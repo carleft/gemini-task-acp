@@ -1,0 +1,39 @@
+T3 Code 0.1.16 ↔ codex app-server 0.178.0
+Recorded 2026-12-18. Raw lines: /tmp/t3-codex-wire.log
+Launch: codex app-server -c thread_unload_delay_secs=0
+
+Client, first-seen order
+  initialize
+  initialized
+  config/read
+  thread/start
+  thread/name/set
+  turn/start
+  thread/sample
+  turn/interrupt
+  thread/backgroundTerminals/terminate
+
+Server methods
+  remoteControl/status/changed
+  thread/started
+  mcpServer/startupStatus/updated
+  thread/name/updated
+  thread/settings/updated
+  thread/status/changed
+  turn/started
+  item/started
+  item/completed
+  item/reasoning/summaryPartAdded
+  item/reasoning/summaryTextDelta
+  item/agentMessage/delta
+  thread/tokenUsage/updated
+  account/rateLimits/updated
+  thread/readState/changed
+  turn/completed
+
+Item types seen: userMessage, reasoning, agentMessage, commandExecution
+Turn statuses seen: completed, interrupted
+
+initialize opts out of turn/diff/updated and sets experimentalApi.
+This session did not call account/read or a model-list method.
+config/read ran before thread/start and again before turn/start.
