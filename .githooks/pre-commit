@@ -1,0 +1,18 @@
+#!/usr/bin/env sh
+# Managed by strict-git-repo
+set -eu
+REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+if [ -n "${STRICT_GIT_REPO_BIN:-}" ] && [ -f "$STRICT_GIT_REPO_BIN" ]; then
+  exec node "$STRICT_GIT_REPO_BIN" hook pre-commit "$@"
+elif [ -f "$REPO_ROOT/skills/strict-git-repo/bin/strict-git-repo.mjs" ]; then
+  exec node "$REPO_ROOT/skills/strict-git-repo/bin/strict-git-repo.mjs" hook pre-commit "$@"
+elif [ -x "$REPO_ROOT/node_modules/.bin/strict-git-repo" ]; then
+  exec "$REPO_ROOT/node_modules/.bin/strict-git-repo" hook pre-commit "$@"
+elif command -v strict-git-repo >/dev/null 2>&1; then
+  exec strict-git-repo hook pre-commit "$@"
+elif command -v npx >/dev/null 2>&1; then
+  exec npx --yes strict-git-repo hook pre-commit "$@"
+else
+  echo "strict-git-repo: CLI not found; install strict-git-repo or set STRICT_GIT_REPO_BIN" >&2
+  exit 1
+fi
