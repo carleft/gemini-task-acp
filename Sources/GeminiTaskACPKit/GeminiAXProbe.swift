@@ -110,7 +110,7 @@ enum AXProbeError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .notTrusted:
-            return "没有辅助功能权限。请在系统设置 > 隐私与安全性 > 辅助功能里允许运行 gemdex 的终端。"
+            return "没有辅助功能权限。请在系统设置 > 隐私与安全性 > 辅助功能里允许运行 \(Product.name) 的终端。"
         case .notRunning:
             return "Gemini.app 没有在运行。这次探针不会把它拉起来。"
         case .noWindow(let message):
