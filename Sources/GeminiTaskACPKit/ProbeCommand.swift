@@ -13,17 +13,31 @@ struct ProbeOptions {
     var intervalMs = 250
 }
 
-public enum GemdexCLI {
+public enum GeminiTaskACPCLI {
     public static func run(arguments: [String]) -> Int32 {
-        if arguments.isEmpty || arguments.contains("--help") || arguments.contains("-h") {
+        if arguments.contains("--help") || arguments.contains("-h") {
             FileHandle.standardOutput.write(Data(helpText.utf8))
-            return arguments.isEmpty ? 2 : 0
+            return 0
         }
-        guard arguments[0] == "probe-ax" else {
-            log("未知命令 \(arguments[0])。\(usage)")
+        let mock = arguments.contains("--mock")
+        let args = arguments.filter { $0 != "--mock" }
+        if args.isEmpty || args == ["acp"] {
+            return AcpServer.run(mock: mock)
+        }
+        if args[0] == "--version" || args[0] == "-v" {
+            FileHandle.standardOutput.write(Data((Product.cliVersionLine + "\n").utf8))
+            return 0
+        }
+        switch args[0] {
+        case "probe-ax":
+            break
+        case "doctor":
+            return DoctorCommand.run(Array(args.dropFirst()))
+        default:
+            log("未知命令 \(args[0])。\(usage)")
             return 2
         }
-        switch parse(Array(arguments.dropFirst())) {
+        switch parse(Array(args.dropFirst())) {
         case .failure(let error):
             log(error.description)
             return 2
@@ -39,7 +53,7 @@ public enum GemdexCLI {
         var snapshots: [AXProbeSnapshot] = []
         let sampleCount = options.watch ? options.samples : 1
         if !options.json {
-            log("gemdex: 读取 Gemini 辅助功能树")
+            log("\(Product.name): 读取 Gemini 辅助功能树")
         }
         for index in 0..<sampleCount {
             do {
@@ -564,7 +578,7 @@ private func makeReport(
         },
         focus: focus,
         outline: options.outline ? first?.outline : nil,
-        deferred: "进 Phase 2 之前，先录一次 T3 Code 和本机 codex app-server 的 stdin/stdout 握手。这次没有录。"
+        deferred: "probe-ax 只读取当前窗口。ACP 会话由 \(Product.name) acp 单独提供。"
     )
 }
 
@@ -691,7 +705,7 @@ private func emit(_ report: ProbeReport, json: Bool) {
         return
     }
     var lines: [String] = []
-    lines.append("gemdex probe-ax")
+    lines.append("\(Product.name) probe-ax")
     lines.append("权限: \(report.trusted ? "已授权" : "未授权")  Gemini 已安装: \(report.geminiInstalled ? "是" : "否")  运行中: \(report.geminiRunning ? "是" : "否")")
     if let pid = report.pid {
         lines.append("进程: \(pid)  窗口: \(report.windowTitle ?? "")")
@@ -828,12 +842,21 @@ private func log(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
 }
 
-private let usage = "用法: gemdex probe-ax [--json] [--full] [--outline] [--copy] [--copy-rich] [--watch] [--samples N] [--interval-ms 250]"
+private let usage = "用法: \(Product.name) [acp|--mock|doctor|probe-ax|--version]"
 
 private let helpText = """
 \(usage)
 
-读取当前 Gemini 窗口里最新一条助手正文，并把它的侧栏 AXIdentifier
+\(Product.name)
+\(Product.name) acp [--mock]
+  启动 ACP v1 stdio 服务。无参数时同样启动。--mock 不碰 Gemini，供协议测试使用。
+\(Product.name) --version
+  输出 \(Product.cliVersionLine)。
+\(Product.name) doctor [--json]
+  检查辅助功能、Gemini.app、账号、ChatInfo2.store、已授权目录和当前模型。
+\(Product.name) probe-ax [--json] [--full] [--outline] [--copy] [--copy-rich] [--watch] [--samples N] [--interval-ms 250]
+
+probe-ax 读取当前 Gemini 窗口里最新一条助手正文，并把它的侧栏 AXIdentifier
 和 ChatInfo2.store 的 ZCHATUUID、ZROBINCONVERSATIONID 对一下。
 
 默认只读，不新建会话，不点「文件夹」，也不抬升窗口。

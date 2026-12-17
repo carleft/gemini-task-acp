@@ -4,6 +4,8 @@ import CoreGraphics
 import Foundation
 
 func axAttr(_ element: AXUIElement, _ name: String) -> AnyObject? {
+    // Bound every AX message. A modal folder menu can otherwise stall a query until the menu closes.
+    AXUIElementSetMessagingTimeout(element, 1.5)
     var value: AnyObject?
     let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
     return error == .success ? value : nil
@@ -67,7 +69,38 @@ func axFindAll(
 
 @discardableResult
 func axPress(_ element: AXUIElement) -> AXError {
-    AXUIElementPerformAction(element, kAXPressAction as CFString)
+    AXUIElementSetMessagingTimeout(element, 1.5)
+    return AXUIElementPerformAction(element, kAXPressAction as CFString)
+}
+
+@discardableResult
+func axCancel(_ element: AXUIElement) -> AXError {
+    AXUIElementPerformAction(element, kAXCancelAction as CFString)
+}
+
+@discardableResult
+func axSet(_ element: AXUIElement, _ name: String, _ value: CFTypeRef) -> AXError {
+    AXUIElementSetAttributeValue(element, name as CFString, value)
+}
+
+func axDouble(_ element: AXUIElement, _ name: String) -> Double? {
+    (axAttr(element, name) as? NSNumber)?.doubleValue
+}
+
+func axFind(
+    _ element: AXUIElement,
+    maxDepth: Int,
+    depth: Int = 0,
+    where predicate: (AXUIElement) -> Bool
+) -> AXUIElement? {
+    if predicate(element) { return element }
+    if depth >= maxDepth { return nil }
+    for child in axChildren(element) {
+        if let found = axFind(child, maxDepth: maxDepth, depth: depth + 1, where: predicate) {
+            return found
+        }
+    }
+    return nil
 }
 
 func isScreenLocked() -> Bool {
@@ -103,7 +136,7 @@ enum GeminiAX {
 
     static func applicationElement(pid: pid_t) -> AXUIElement {
         let element = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(element, 5)
+        AXUIElementSetMessagingTimeout(element, 1.5)
         return element
     }
 
@@ -116,9 +149,12 @@ enum GeminiAX {
             if let frame = axFrame(window), frame.height < minimumWindowHeight { return false }
             return true
         }
+        if let main = candidates.first(where: { axBool($0, kAXMainAttribute) == true }) {
+            return main
+        }
         if let titled = candidates.first(where: { window in
             let title = axString(window, kAXTitleAttribute)
-            return title == "Gemini" || title.hasPrefix("Gemini -") || title.hasPrefix("Gemini –")
+            return title == "Gemini" || title.hasPrefix("Gemini ")
         }) {
             return titled
         }

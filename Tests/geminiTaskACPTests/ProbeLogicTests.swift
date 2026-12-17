@@ -1,12 +1,11 @@
 import CoreGraphics
 import Foundation
 import SQLite3
-import XCTest
-@testable import GemdexKit
 
-final class ProbeLogicTests: XCTestCase {
+final class ProbeLogicTests {
     func testSidebarSuffixStripsPrefix() {
         XCTAssertEqual(ProbeLogic.sidebarSuffix("sidebar.conversation.c_abc"), "c_abc")
+        XCTAssertEqual(ProbeLogic.sidebarSuffix("sidebar.conversation."), "")
         XCTAssertEqual(ProbeLogic.sidebarSuffix("c_abc"), "c_abc")
     }
 
@@ -187,7 +186,7 @@ final class ProbeLogicTests: XCTestCase {
             .deletingLastPathComponent()
             .appendingPathComponent("Sources")
         let files = try FileManager.default.subpathsOfDirectory(atPath: root.path).filter { $0.hasSuffix(".swift") }
-        XCTAssertFalse(files.isEmpty)
+        XCTAssertFalse(files.isEmpty, "Sources 目录里没有 Swift 文件")
         let forbidden = ["AXRaise", "kAXRaiseAction", "activateIgnoringOtherApps", "unhide(", "googlegemini://", "NSApplication.shared"]
         for relative in files {
             let source = try String(contentsOf: root.appendingPathComponent(relative), encoding: .utf8)
@@ -195,6 +194,23 @@ final class ProbeLogicTests: XCTestCase {
                 XCTAssertFalse(source.contains(token), "\(relative) contains \(token)")
             }
         }
+    }
+
+    func runAll() throws {
+        testSidebarSuffixStripsPrefix()
+        testPrefixDeltaAppendsOrResets()
+        testTextStatsCountFencesTablesAndIndent()
+        testCopyClassification()
+        testRenderAtomsJoinsGapsAndLines()
+        testLatestAssistantSkipsRightAlignedUserBubble()
+        testMatchRobinRequiresJoin()
+        testMatchChatUUIDDirectly()
+        testMatchBothWhenIDsAreEqual()
+        testAmbiguousAndMissingMatches()
+        testAccountConfigParserLastFieldWins()
+        testStoreResolverUsesAliasAndOverride()
+        try testReaderJoinsRobinToChatUUIDWithoutBlob()
+        try testSourcesDoNotRaiseOrLaunchGemini()
     }
 
     private func field4(_ alias: String) -> Data {

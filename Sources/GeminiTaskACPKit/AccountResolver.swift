@@ -18,10 +18,9 @@ enum AccountResolver {
             try? Data(contentsOf: URL(fileURLWithPath: path))
         }
     ) -> StoreLocation {
-        if let override = environment["GEMDEX_CHAT_STORE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !override.isEmpty {
+        if let override = RuntimeConfig.first(["GEMINI_TASK_ACP_CHAT_STORE", "GEMDEX_CHAT_STORE"], environment: environment) {
             let identity = alias(environment: environment, home: home, readData: readData)
-            return StoreLocation(alias: identity.alias, aliasSource: identity.source, path: override)
+            return StoreLocation(alias: identity.alias, aliasSource: identity.source, path: override.value)
         }
 
         let identity = alias(environment: environment, home: home, readData: readData)
@@ -50,24 +49,20 @@ enum AccountResolver {
         home: String,
         readData: (String) -> Data?
     ) -> (alias: String?, source: String) {
-        if let raw = cleaned(environment["GEMDEX_USER_ALIAS"]) {
-            return (raw, "GEMDEX_USER_ALIAS")
+        if let match = RuntimeConfig.first(
+            ["GEMINI_TASK_ACP_USER_ALIAS", "GEMDEX_USER_ALIAS", "GEMINI_APP_RUN_USER_ALIAS"],
+            environment: environment
+        ) {
+            return (match.value, match.key)
         }
-        if let raw = cleaned(environment["GEMINI_APP_RUN_USER_ALIAS"]) {
-            return (raw, "GEMINI_APP_RUN_USER_ALIAS")
-        }
-        let configPath = cleaned(environment["GEMDEX_ACCOUNT_CONFIG"])
+        let configPath = RuntimeConfig.first(
+            ["GEMINI_TASK_ACP_ACCOUNT_CONFIG", "GEMDEX_ACCOUNT_CONFIG"],
+            environment: environment
+        )?.value
             ?? (home as NSString).appendingPathComponent("Library/Application Support/com.google.GeminiMacOS/account_config")
         if let data = readData(configPath), let parsed = ProbeLogic.parseActiveUserAlias(data) {
             return (parsed, "account_config")
         }
         return (nil, "unresolved")
-    }
-
-    private static func cleaned(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
-        }
-        return trimmed
     }
 }

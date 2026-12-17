@@ -1,0 +1,1089 @@
+import AppKit
+import ApplicationServices
+import Darwin
+import Foundation
+
+struct TurnObservation: Equatable {
+    var markdown: String
+    var stopVisible: Bool
+    var byteSize: Int
+    var toolCommand: String?
+    var error: String?
+}
+
+protocol AgentDriver: AnyObject {
+    var pollInterval: TimeInterval { get }
+    func health() -> EnvironmentReport
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String
+    func observation(chatUUID: String) -> TurnObservation
+    func resolveToolCard(allow: Bool) -> Bool
+    func stopGeneration() -> Bool
+    func stopConversation(chatUUID: String) -> Bool
+    func focusConversation(chatUUID: String) throws
+    func renameConversation(chatUUID: String, title: String) -> Bool
+}
+
+struct DriverError: Error, CustomStringConvertible {
+    var message: String
+    var description: String { message }
+}
+
+/// One AX operation at a time. Does not raise Gemini or launch it.
+/// Codex-style model ids (`group/...`, `gpt...`) are not fed to Next Model:
+/// they are provider ids, not labels in Gemini's picker.
+/// When `cwd` has no authorized ancestor, the folder menu stays closed and the
+/// first prompt still carries `[Working Directory: ...]`.
+final class LiveGeminiAXDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.25
+    private let queue = DispatchQueue(label: "gemini-task-acp.ax")
+    private let marker = DispatchSpecificKey<Bool>()
+
+    init() {
+        queue.setSpecific(key: marker, value: true)
+    }
+
+    func health() -> EnvironmentReport {
+        sync { healthImpl() }
+    }
+
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        try sync { try submitImpl(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model, prompt: prompt) }
+    }
+
+    func observation(chatUUID: String) -> TurnObservation {
+        sync { observationImpl(chatUUID: chatUUID) }
+    }
+
+    func resolveToolCard(allow: Bool) -> Bool {
+        sync { resolveToolImpl(allow: allow) }
+    }
+
+    func stopGeneration() -> Bool {
+        sync { stopImpl() }
+    }
+
+    func stopConversation(chatUUID: String) -> Bool {
+        sync {
+            if !chatUUID.isEmpty {
+                _ = try? focusImpl(chatUUID)
+            }
+            return stopImpl()
+        }
+    }
+
+    func focusConversation(chatUUID: String) throws {
+        try sync { try focusImpl(chatUUID) }
+    }
+
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        sync { renameImpl(chatUUID: chatUUID, title: title) }
+    }
+
+    private func sync<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: marker) == true {
+            return try body()
+        }
+        return try queue.sync(execute: body)
+    }
+
+    private func healthImpl() -> EnvironmentReport {
+        let location = AccountResolver.resolveStore()
+        var report = EnvironmentReport()
+        report.accessibilityTrusted = AXIsProcessTrusted()
+        report.geminiInstalled = FileManager.default.fileExists(atPath: GeminiAX.appPath)
+        report.screenLocked = isScreenLocked()
+        report.displayAsleep = isDisplayAsleep()
+        report.alias = location.alias
+        report.aliasSource = location.aliasSource
+        report.storePath = location.path
+        report.connectedFolders = FolderAuthResolver.connectedFolders()
+        if !report.accessibilityTrusted {
+            report.notes.append("辅助功能未授权，AX 读写会失败。")
+        }
+        if !report.geminiInstalled {
+            report.notes.append("没有找到 /Applications/Gemini.app。\(Product.name) 不会启动它。")
+        }
+        guard let app = GeminiAX.runningApplication() else {
+            report.notes.append("Gemini.app 没有在运行。")
+            report.storeReadable = readableStore(location.path, into: &report)
+            return report
+        }
+        report.geminiRunning = true
+        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
+        if let window = GeminiAX.mainWindow(in: application) {
+            report.mainWindow = true
+            report.model = readModelName(window: window)
+        } else if let reason = windowUnavailableReason() {
+            report.notes.append(reason)
+        } else {
+            report.notes.append("Gemini 在运行，但没有可读的标准主窗口。")
+        }
+        report.storeReadable = readableStore(location.path, into: &report)
+        if report.connectedFolders.isEmpty {
+            report.notes.append("当前账号没有已授权的父目录。首轮仍会带上 Working Directory，但不会点文件夹菜单。")
+        }
+        return report
+    }
+
+    private func readableStore(_ path: String, into report: inout EnvironmentReport) -> Bool {
+        guard FileManager.default.isReadableFile(atPath: path) else {
+            report.storeError = "ChatInfo2.store 不存在或不可读"
+            return false
+        }
+        do {
+            _ = try ChatStoreReader(path: path).corpus()
+            return true
+        } catch {
+            report.storeError = String(describing: error)
+            return false
+        }
+    }
+
+    private func submitImpl(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        log("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mount=\(mountDir)")
+        let context = try requireApp()
+        if existingChatUUID.isEmpty {
+            let before = try knownChatIDs(window: context.window)
+            log("known chats \(before.count)")
+            let previousLatest = try? openReader()?.latestChatUUID()
+            let previousCount = previousLatest.flatMap { id in try? openReader()?.messageCount(chatUUID: id) } ?? 0
+            try startNewTask(application: context.application, window: context.window)
+            log("new task ready")
+            if !mountDir.isEmpty {
+                let window = try refreshedWindow(context.application)
+                if folderChipPresent(window, mountDir: mountDir) {
+                    log("folder chip already present")
+                } else if folderButton(window) == nil {
+                    // The directory is already authorized. If this Gemini build has no folder
+                    // button on the new-task composer, keep going with the working-directory line.
+                    log("no folder button; sending with working directory only")
+                } else {
+                    log("connecting folder")
+                    try connectFolder(app: context.app, application: context.application, mountDir: mountDir)
+                    log("folder connected")
+                }
+            }
+            let window = try refreshedWindow(context.application)
+            try selectModelIfNeeded(application: context.application, window: window, target: model)
+            log("sending prompt")
+            try writeAndSend(application: context.application, prompt: prompt)
+            log("prompt sent, waiting for chat id")
+            let captured = try captureChatUUID(before: before, previousLatest: previousLatest, previousCount: previousCount)
+            log("captured \(captured)")
+            return captured
+        }
+        try focusImpl(existingChatUUID)
+        let focused = try refreshedWindow(context.application)
+        try selectModelIfNeeded(application: context.application, window: focused, target: model)
+        try writeAndSend(application: context.application, prompt: prompt)
+        return existingChatUUID
+    }
+
+    private func observationImpl(chatUUID: String) -> TurnObservation {
+        guard AXIsProcessTrusted(), let app = GeminiAX.runningApplication() else {
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, toolCommand: nil, error: "Gemini 不可用")
+        }
+        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
+        guard let window = GeminiAX.mainWindow(in: application) else {
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, toolCommand: nil, error: "没有主窗口")
+        }
+        if !chatUUID.isEmpty && selectedChat(in: window) != chatUUID {
+            _ = try? focusImpl(chatUUID)
+        }
+        guard let visible = GeminiAX.mainWindow(in: application) else {
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, toolCommand: nil, error: "没有主窗口")
+        }
+        _ = dismissBackup(in: visible)
+        let markdown = MessageExtractor.lastAssistantMarkdown(in: visible)
+        let command = findToolCard(in: visible)?.name
+        return TurnObservation(
+            markdown: markdown,
+            stopVisible: findStop(in: visible) != nil,
+            byteSize: assistantBytes(chatUUID),
+            toolCommand: command,
+            error: nil
+        )
+    }
+
+    private func resolveToolImpl(allow: Bool) -> Bool {
+        guard let app = GeminiAX.runningApplication() else { return false }
+        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
+        guard let window = GeminiAX.mainWindow(in: application),
+              let card = findToolCard(in: window) else { return false }
+        let button = allow ? card.allow : card.deny
+        guard let button else { return false }
+        return axPress(button) == .success
+    }
+
+    private func stopImpl() -> Bool {
+        guard let app = GeminiAX.runningApplication() else { return false }
+        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
+        guard let window = GeminiAX.mainWindow(in: application),
+              let button = findStop(in: window) else { return true }
+        guard axPress(button) == .success else { return false }
+        return waitUntil(3) {
+            guard let current = GeminiAX.mainWindow(in: application) else { return false }
+            return findStop(in: current) == nil
+        }
+    }
+
+    private func focusImpl(_ chatUUID: String) throws {
+        let context = try requireApp()
+        let search = findConversation(chatUUID, application: context.application)
+        defer { restoreScroll(application: context.application, search: search) }
+        guard let item = search.item else {
+            throw DriverError(message: "侧栏没有会话 \(chatUUID)")
+        }
+        _ = axPress(item)
+    }
+
+    private func renameImpl(chatUUID: String, title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !chatUUID.isEmpty else { return false }
+        guard let app = GeminiAX.runningApplication() else { return false }
+        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
+        let search = findConversation(chatUUID, application: application)
+        defer { restoreScroll(application: application, search: search) }
+        guard let button = search.item else { return false }
+        _ = AXUIElementPerformAction(button, kAXShowMenuAction as CFString)
+        guard waitUntil(1.2, { findRenameItem(application: application, chatUUID: chatUUID) != nil }),
+              let item = findRenameItem(application: application, chatUUID: chatUUID),
+              axPress(item) == .success else {
+            return false
+        }
+        guard waitUntil(1.2, {
+            guard let window = GeminiAX.mainWindow(in: application) else { return false }
+            return axFind(window, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXTextField" }) != nil
+        }), let window = GeminiAX.mainWindow(in: application),
+           let field = axFind(window, maxDepth: 10, where: { axString($0, kAXRoleAttribute) == "AXTextField" }) else {
+            return false
+        }
+        guard axSet(field, kAXValueAttribute, trimmed as CFTypeRef) == .success else { return false }
+        guard let confirm = axFind(window, maxDepth: 8, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+            let label = axString(element, kAXDescriptionAttribute) + axString(element, kAXTitleAttribute)
+            return ["确认", "确定", "保存", "完成", "Confirm", "Save", "Done", "Rename", "重命名"].contains(where: { label.localizedCaseInsensitiveContains($0) })
+        }) else { return false }
+        return axPress(confirm) == .success
+    }
+
+    private struct AppContext {
+        var app: NSRunningApplication
+        var application: AXUIElement
+        var window: AXUIElement
+    }
+
+    private func requireApp() throws -> AppContext {
+        guard AXIsProcessTrusted() else { throw DriverError(message: "没有辅助功能权限") }
+        if isScreenLocked() || isDisplayAsleep() {
+            throw DriverError(message: windowUnavailableReason() ?? "窗口不可用")
+        }
+        guard let app = GeminiAX.runningApplication() else {
+            throw DriverError(message: "Gemini.app 没有在运行")
+        }
+        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
+        guard let window = GeminiAX.mainWindow(in: application) else {
+            throw DriverError(message: windowUnavailableReason() ?? "没有 Gemini 主窗口")
+        }
+        return AppContext(app: app, application: application, window: window)
+    }
+
+    private func refreshedWindow(_ application: AXUIElement) throws -> AXUIElement {
+        guard let window = GeminiAX.mainWindow(in: application) else {
+            throw DriverError(message: "主窗口在操作过程中消失了")
+        }
+        return window
+    }
+
+    private func openReader() throws -> ChatStoreReader? {
+        let path = AccountResolver.resolveStore().path
+        guard FileManager.default.isReadableFile(atPath: path) else { return nil }
+        return try ChatStoreReader(path: path)
+    }
+
+    private func knownChatIDs(window: AXUIElement) throws -> Set<String> {
+        var ids = Set(conversationIDs(in: window))
+        if let reader = try openReader() {
+            ids.formUnion(try reader.recentChats(limit: 200).map(\.chatUUID))
+        }
+        return ids
+    }
+
+    private func assistantBytes(_ chatUUID: String) -> Int {
+        guard !chatUUID.isEmpty, let reader = try? openReader() else { return 0 }
+        return (try? reader.latestTurns(chatUUID: chatUUID).assistant?.byteSize) ?? 0
+    }
+
+    private func captureChatUUID(before: Set<String>, previousLatest: String?, previousCount: Int) throws -> String {
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline {
+            if let app = GeminiAX.runningApplication() {
+                let application = GeminiAX.applicationElement(pid: app.processIdentifier)
+                if let window = GeminiAX.mainWindow(in: application) {
+                    for identifier in conversationIDs(in: window) where !before.contains(identifier) {
+                        if let reader = try? openReader(),
+                           let rows = try? reader.chats(matching: identifier),
+                           rows.contains(where: { $0.chatUUID == identifier }) {
+                            return identifier
+                        }
+                    }
+                }
+            }
+            if let reader = try? openReader(), let latest = try? reader.latestChatUUID(), !before.contains(latest) {
+                return latest
+            }
+            usleep(150_000)
+        }
+        if let previousLatest, let reader = try? openReader(),
+           let count = try? reader.messageCount(chatUUID: previousLatest), count > previousCount {
+            return previousLatest
+        }
+        throw DriverError(message: "发送后没有看到新的 ZCHATUUID。为避免重复发送，没有再点一次发送。")
+    }
+
+    private func selectedChat(in window: AXUIElement) -> String? {
+        guard let hit = chosenSidebar(sidebarHits(in: window)) else { return nil }
+        let suffix = ProbeLogic.sidebarSuffix(hit.identifier)
+        return suffix.isEmpty ? nil : suffix
+    }
+
+    private func conversationIDs(in window: AXUIElement) -> [String] {
+        sidebarHits(in: window).compactMap { hit in
+            let suffix = ProbeLogic.sidebarSuffix(hit.identifier)
+            return suffix.isEmpty ? nil : suffix
+        }
+    }
+
+    private func startNewTask(application: AXUIElement, window: AXUIElement) throws {
+        var triggered = false
+        if let menuBar = axAttr(application, kAXMenuBarAttribute) {
+            let bar = menuBar as! AXUIElement
+            let titles: Set<String> = ["发起新对话", "New Chat", "New chat"]
+            if let item = axFind(bar, maxDepth: 4, where: { titles.contains(axString($0, kAXTitleAttribute)) }),
+               axPress(item) == .success {
+                triggered = true
+            }
+        }
+        if !triggered {
+            if let button = axFind(window, maxDepth: 12, where: { element in
+                guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+                let description = axString(element, kAXDescriptionAttribute)
+                return description == "发起新对话" || description == "New chat" || description == "New Chat"
+            }), axPress(button) == .success {
+                triggered = true
+            }
+        }
+        guard triggered else { throw DriverError(message: "没有找到「发起新对话」") }
+        guard waitUntil(5, {
+            guard let current = GeminiAX.mainWindow(in: application) else { return false }
+            return inTaskMode(current) || axFind(current, maxDepth: 15, where: {
+                axString($0, "AXIdentifier") == "chat-input-mode-assign"
+            }) != nil
+        }) else {
+            throw DriverError(message: "新建对话后没有进入可输入状态")
+        }
+        if let current = GeminiAX.mainWindow(in: application), !inTaskMode(current) {
+            if let task = axFind(current, maxDepth: 15, where: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
+                _ = axPress(task)
+            }
+            guard waitUntil(4, {
+                guard let window = GeminiAX.mainWindow(in: application) else { return false }
+                return inTaskMode(window)
+            }) else {
+                throw DriverError(message: "没有切到任务模式")
+            }
+        }
+        if let current = GeminiAX.mainWindow(in: application), let remove = removeFolderButton(current) {
+            _ = axPress(remove)
+            _ = waitUntil(1.5) {
+                guard let window = GeminiAX.mainWindow(in: application) else { return false }
+                return folderButton(window) != nil
+            }
+        }
+    }
+
+    private func inTaskMode(_ window: AXUIElement) -> Bool {
+        if folderButton(window) != nil || removeFolderButton(window) != nil { return true }
+        if let composer = GeminiAX.composer(in: window) {
+            let description = axString(composer, kAXDescriptionAttribute).lowercased()
+            if description.contains("分配任务") || description.contains("assign") || description.contains("task") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func folderButton(_ window: AXUIElement) -> AXUIElement? {
+        if let composer = GeminiAX.composer(in: window) {
+            var node: AXUIElement? = composer
+            for _ in 0..<6 {
+                guard let current = node else { break }
+                if let found = axFind(current, maxDepth: 3, where: isFolderButton) {
+                    return found
+                }
+                node = axParent(current)
+            }
+        }
+        return axFind(window, maxDepth: 8, where: isFolderButton)
+    }
+
+    /// The folder button opens Gemini's ConnectedFolderNSMenu. Match that identifier
+    /// when it is exposed, otherwise the stable localized button label.
+    private func isFolderButton(_ element: AXUIElement) -> Bool {
+        guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+        let identifier = axString(element, "AXIdentifier")
+        if identifier == "ConnectedFolderNSMenu" || identifier.contains("ConnectedFolder") {
+            return true
+        }
+        let description = axString(element, kAXDescriptionAttribute)
+        return description == "文件夹" || description == "Folders" || description == "Folder"
+    }
+
+    private func removeFolderButton(_ window: AXUIElement) -> AXUIElement? {
+        axFind(window, maxDepth: 15, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+            let help = axString(element, kAXHelpAttribute)
+            let description = axString(element, kAXDescriptionAttribute)
+            return help == "移除此选择" || help == "Remove this selection" || (description == "移除" && help.contains("选择"))
+        })
+    }
+
+    private func folderChipPresent(_ window: AXUIElement, mountDir: String) -> Bool {
+        let name = URL(fileURLWithPath: mountDir).lastPathComponent
+        guard !name.isEmpty else { return false }
+        return axFind(window, maxDepth: 15, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+            return axString(element, kAXDescriptionAttribute) == name && axString(element, kAXHelpAttribute) == name
+        }) != nil
+    }
+
+    private struct DesktopSnapshot {
+        var geminiState: String
+        var previousApp: NSRunningApplication?
+        var previousFocus: AXUIElement?
+    }
+
+    private func captureDesktop(app: NSRunningApplication, window: AXUIElement) -> DesktopSnapshot {
+        let front = NSWorkspace.shared.frontmostApplication
+        let state: String
+        if axBool(window, kAXMinimizedAttribute) == true {
+            state = "minimized"
+        } else if app.isHidden {
+            state = "hidden"
+        } else if front?.processIdentifier == app.processIdentifier {
+            state = "front"
+        } else {
+            state = "behind"
+        }
+        var previous: NSRunningApplication?
+        var focus: AXUIElement?
+        if let front, front.processIdentifier != app.processIdentifier, front.bundleIdentifier != GeminiAX.bundleID, !front.isTerminated {
+            previous = front
+            let element = AXUIElementCreateApplication(front.processIdentifier)
+            if let focused = axAttr(element, kAXFocusedUIElementAttribute) {
+                focus = (focused as! AXUIElement)
+            }
+        }
+        return DesktopSnapshot(geminiState: state, previousApp: previous, previousFocus: focus)
+    }
+
+    private func restoreDesktop(_ snapshot: DesktopSnapshot, app: NSRunningApplication, application: AXUIElement) {
+        if snapshot.geminiState == "minimized", let window = GeminiAX.mainWindow(in: application) {
+            _ = axSet(window, kAXMinimizedAttribute, kCFBooleanTrue)
+        } else if snapshot.geminiState == "hidden" {
+            _ = axSet(application, kAXHiddenAttribute, kCFBooleanTrue)
+        }
+        if let prevApp = snapshot.previousApp,
+           prevApp.bundleIdentifier != GeminiAX.bundleID,
+           prevApp.processIdentifier != app.processIdentifier,
+           !prevApp.isTerminated {
+            _ = prevApp.activate()
+            if let focus = snapshot.previousFocus {
+                _ = axSet(focus, kAXFocusedAttribute, kCFBooleanTrue)
+            }
+        }
+    }
+
+    private func quickString(_ element: AXUIElement, _ name: String) -> String {
+        AXUIElementSetMessagingTimeout(element, 0.3)
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return "" }
+        return value as? String ?? ""
+    }
+
+    private func collectQuickMenus(_ element: AXUIElement, depth: Int, into menus: inout [AXUIElement]) {
+        if depth > 10 { return }
+        let role = quickString(element, kAXRoleAttribute)
+        if role == "AXMenu" {
+            menus.append(element)
+            return
+        }
+        if role == "AXMenuBar" || role == "AXRow" || role == "AXOutline" { return }
+        for child in axChildren(element) {
+            collectQuickMenus(child, depth: depth + 1, into: &menus)
+        }
+    }
+
+    private func menuItemPath(_ item: AXUIElement) -> String {
+        for name in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            let text = quickString(item, name).trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.hasPrefix("/") || text.hasPrefix("~") { return text }
+        }
+        return ""
+    }
+
+    private func collectQuickItems(_ element: AXUIElement, depth: Int, into items: inout [AXUIElement]) {
+        if depth > 6 { return }
+        if quickString(element, kAXRoleAttribute) == "AXMenuItem" {
+            items.append(element)
+        }
+        for child in axChildren(element) {
+            collectQuickItems(child, depth: depth + 1, into: &items)
+        }
+    }
+
+    private func connectFolder(app: NSRunningApplication, application: AXUIElement, mountDir: String) throws {
+        let window = try refreshedWindow(application)
+        guard let button = folderButton(window) else {
+            throw DriverError(message: "任务模式里没有「文件夹」按钮")
+        }
+        let snapshot = captureDesktop(app: app, window: window)
+        defer { restoreDesktop(snapshot, app: app, application: application) }
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            // This action stays open until the menu is dismissed, so it keeps its own longer timeout.
+            AXUIElementSetMessagingTimeout(button, 8)
+            _ = AXUIElementPerformAction(button, kAXPressAction as CFString)
+            finished.signal()
+        }
+        var menu: AXUIElement?
+        var sawMenus = 0
+        let appeared = waitUntil(6) {
+            var menus: [AXUIElement] = []
+            if let current = GeminiAX.mainWindow(in: application) {
+                collectQuickMenus(current, depth: 0, into: &menus)
+            }
+            collectQuickMenus(application, depth: 0, into: &menus)
+            sawMenus = menus.count
+            for candidate in menus {
+                var items: [AXUIElement] = []
+                collectQuickItems(candidate, depth: 0, into: &items)
+                if items.contains(where: { !menuItemPath($0).isEmpty }) {
+                    menu = candidate
+                    return true
+                }
+            }
+            return false
+        }
+        log("folder menu appeared=\(appeared) menus=\(sawMenus)")
+        guard appeared, let menu else {
+            _ = finished.wait(timeout: .now() + 3)
+            throw DriverError(message: "文件夹菜单没有出现")
+        }
+        var items: [AXUIElement] = []
+        axFindAll(menu, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, into: &items)
+        let target = FolderAuthResolver.canonical(mountDir)
+        let match = items.first { item in
+            let value = menuItemPath(item)
+            return !value.isEmpty && FolderAuthResolver.canonical(value) == target
+        }
+        guard let match else {
+            let sample = items.prefix(8).map { item in
+                [axString(item, kAXTitleAttribute), axString(item, kAXValueAttribute), axString(item, kAXDescriptionAttribute)]
+                    .first { !$0.isEmpty } ?? "?"
+            }.joined(separator: " | ")
+            log("folder menu items \(items.count): \(sample)")
+            _ = axCancel(menu)
+            _ = finished.wait(timeout: .now() + 3)
+            throw DriverError(message: "文件夹菜单里没有 \(mountDir)")
+        }
+        guard axPress(match) == .success else {
+            _ = finished.wait(timeout: .now() + 3)
+            throw DriverError(message: "点选文件夹菜单失败")
+        }
+        _ = finished.wait(timeout: .now() + 3)
+        _ = acceptFolderSheet(application: application, folderName: URL(fileURLWithPath: mountDir).lastPathComponent)
+    }
+
+    private func acceptFolderSheet(application: AXUIElement, folderName: String) -> Bool {
+        var sheet: AXUIElement?
+        _ = waitUntil(2) {
+            guard let window = GeminiAX.mainWindow(in: application) else { return false }
+            if folderChipPresent(window, mountDir: folderName) { return true }
+            if let found = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
+                sheet = found
+                return true
+            }
+            return false
+        }
+        guard let sheet else { return true }
+        guard let allow = axFind(sheet, maxDepth: 6, where: { element in
+            ToolConfirmation.isAllow(
+                id: axString(element, "AXIdentifier"),
+                title: axString(element, kAXTitleAttribute),
+                description: axString(element, kAXDescriptionAttribute)
+            )
+        }) else { return false }
+        _ = axPress(allow)
+        return true
+    }
+
+    private func shouldDriveModelPicker(_ model: String) -> Bool {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return false }
+        let folded = trimmed.lowercased()
+        if folded.contains("/") || folded.hasPrefix("group") || folded.hasPrefix("gpt")
+            || folded.hasPrefix("codex") || folded.hasPrefix("claude") {
+            return false
+        }
+        return true
+    }
+
+    private func selectModelIfNeeded(application: AXUIElement, window: AXUIElement, target: String) throws {
+        guard shouldDriveModelPicker(target) else { return }
+        let current = readModelName(window: window) ?? ""
+        if modelMatches(current, target) { return }
+        guard let menuBar = axAttr(application, kAXMenuBarAttribute) else {
+            throw DriverError(message: "没有菜单栏，不能切换模型")
+        }
+        let bar = menuBar as! AXUIElement
+        guard let next = axFind(bar, maxDepth: 6, where: {
+            let title = axString($0, kAXTitleAttribute)
+            return title == "下一个模型" || title == "Next Model"
+        }) else {
+            throw DriverError(message: "菜单栏没有「下一个模型」")
+        }
+        var seen = current
+        for _ in 0..<8 {
+            _ = axPress(next)
+            var updated = seen
+            _ = waitUntil(1.2) {
+                guard let window = GeminiAX.mainWindow(in: application),
+                      let name = readModelName(window: window),
+                      !name.isEmpty else { return false }
+                updated = name
+                return name != seen
+            }
+            seen = updated
+            if modelMatches(seen, target) { return }
+            if seen == current { break }
+        }
+        throw DriverError(message: "模型选择器里没有「\(target)」，当前是「\(seen)」")
+    }
+
+    private func readModelName(window: AXUIElement) -> String? {
+        guard let button = modelButton(window) else { return nil }
+        let raw = [axString(button, kAXDescriptionAttribute), axString(button, kAXTitleAttribute), axString(button, kAXValueAttribute)]
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        let suffixes = ["，选择模型", ", 选择模型", "，Select model", ", Select model", "，Choose model", ", Choose model", "选择模型", "Select model", "Choose model"]
+        for suffix in suffixes {
+            if let range = trimmed.range(of: suffix, options: [.caseInsensitive]) {
+                let head = trimmed[..<range.lowerBound].trimmingCharacters(in: CharacterSet(charactersIn: " ,，\t\n"))
+                if !head.isEmpty { return head }
+            }
+        }
+        return trimmed
+    }
+
+    private func modelButton(_ window: AXUIElement) -> AXUIElement? {
+        if let exact = axFind(window, maxDepth: 18, where: { axString($0, "AXIdentifier") == "tab_stop_model_selector" }) {
+            return exact
+        }
+        return axFind(window, maxDepth: 18, where: { element in
+            let role = axString(element, kAXRoleAttribute)
+            guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
+            let description = axString(element, kAXDescriptionAttribute).lowercased()
+            let help = axString(element, kAXHelpAttribute).lowercased()
+            return description.contains("选择模型") || description.contains("select model")
+                || help.contains("下一个模型") || help.contains("next model")
+        })
+    }
+
+    private func modelMatches(_ actual: String, _ target: String) -> Bool {
+        let left = actual.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let right = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if left.isEmpty || right.isEmpty { return false }
+        return left == right || left.contains(right) || right.contains(left)
+    }
+
+    private func writeAndSend(application: AXUIElement, prompt: String) throws {
+        guard let window = GeminiAX.mainWindow(in: application),
+              let composer = GeminiAX.composer(in: window) else {
+            throw DriverError(message: "没有找到任务输入框")
+        }
+        var wrote = false
+        for _ in 0..<2 {
+            let error = axSet(composer, kAXValueAttribute, prompt as CFTypeRef)
+            usleep(180_000)
+            let readback = axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            if error == .success && !readback.isEmpty {
+                wrote = true
+                break
+            }
+            usleep(120_000)
+        }
+        guard wrote else { throw DriverError(message: "写入任务输入框失败") }
+        guard waitUntil(3, {
+            guard let window = GeminiAX.mainWindow(in: application),
+                  let send = axFind(window, maxDepth: 18, where: { axString($0, "AXIdentifier") == "send_button" }) else {
+                return false
+            }
+            return axBool(send, kAXEnabledAttribute) ?? false
+        }), let window = GeminiAX.mainWindow(in: application),
+           let send = axFind(window, maxDepth: 18, where: { axString($0, "AXIdentifier") == "send_button" }) else {
+            throw DriverError(message: "发送按钮不可用")
+        }
+        guard axPress(send) == .success else { throw DriverError(message: "点击发送失败") }
+        usleep(200_000)
+        if let current = GeminiAX.mainWindow(in: application) {
+            _ = dismissBackup(in: current)
+        }
+        _ = waitUntil(4) {
+            guard let current = GeminiAX.mainWindow(in: application) else { return false }
+            if findStop(in: current) != nil { return true }
+            if let composer = GeminiAX.composer(in: current) {
+                return axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            return true
+        }
+        if let current = GeminiAX.mainWindow(in: application) {
+            _ = dismissBackup(in: current)
+        }
+    }
+
+    private func dismissBackup(in window: AXUIElement) -> Bool {
+        guard let button = findBackupContinue(in: window) else { return false }
+        guard axPress(button) == .success else { return false }
+        return true
+    }
+
+    private func findBackupContinue(in window: AXUIElement) -> AXUIElement? {
+        axFind(window, maxDepth: 18, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+            let identifier = axString(element, "AXIdentifier")
+            let description = axString(element, kAXDescriptionAttribute)
+            if identifier == "tab_stop_继续" || identifier == "tab_stop_Continue" {
+                return backupTextNearby(element)
+            }
+            let continueLabel = description == "继续" || description == "Continue"
+                || description.hasPrefix("继续，") || description.hasPrefix("Continue,")
+            return continueLabel && backupTextNearby(element)
+        })
+    }
+
+    private func backupTextNearby(_ element: AXUIElement) -> Bool {
+        var current: AXUIElement? = element
+        for _ in 0..<4 {
+            guard let node = current else { return false }
+            let blob = axString(node, kAXDescriptionAttribute) + " " + axString(node, kAXValueAttribute)
+            if blob.contains("备份") || blob.lowercased().contains("backup") { return true }
+            current = axParent(node)
+        }
+        return false
+    }
+
+    private struct ToolCard {
+        var name: String
+        var allow: AXUIElement?
+        var deny: AXUIElement?
+    }
+
+    private func findToolCard(in window: AXUIElement) -> ToolCard? {
+        let root = GeminiAX.contentContainer(in: window) ?? window
+        var titles: [(AXUIElement, String)] = []
+        collectToolTitles(root, depth: 0, into: &titles)
+        guard titles.count == 1 else { return nil }
+        let title = titles[0].0
+        let name = titles[0].1
+        var container = axParent(title)
+        for _ in 0..<3 {
+            guard let card = container else { return nil }
+            var allow: AXUIElement?
+            var deny: AXUIElement?
+            var buttons: [AXUIElement] = []
+            axFindAll(card, maxDepth: 3, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
+            for button in buttons {
+                let identifier = axString(button, "AXIdentifier")
+                let label = axString(button, kAXTitleAttribute)
+                let description = axString(button, kAXDescriptionAttribute)
+                if ToolConfirmation.isAllow(id: identifier, title: label, description: description) {
+                    allow = button
+                } else if ToolConfirmation.isDeny(id: identifier, title: label, description: description) {
+                    deny = button
+                }
+            }
+            if allow != nil || deny != nil {
+                return ToolCard(name: name, allow: allow, deny: deny)
+            }
+            container = axParent(card)
+        }
+        return nil
+    }
+
+    private func collectToolTitles(_ element: AXUIElement, depth: Int, into titles: inout [(AXUIElement, String)]) {
+        if depth > 18 || titles.count > 1 { return }
+        let role = axString(element, kAXRoleAttribute)
+        if role == "AXRow" || role == "AXOutline" || role == "AXMenu" { return }
+        if role == "AXStaticText" || role == "AXHeading" {
+            for attribute in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
+                if let name = ToolConfirmation.commandName(axString(element, attribute)) {
+                    titles.append((element, name))
+                    return
+                }
+            }
+        }
+        for child in axChildren(element) {
+            collectToolTitles(child, depth: depth + 1, into: &titles)
+        }
+    }
+
+    private func findStop(in window: AXUIElement) -> AXUIElement? {
+        let root = GeminiAX.contentContainer(in: window) ?? window
+        return findStopNode(root, depth: 0)
+    }
+
+    private func findStopNode(_ element: AXUIElement, depth: Int) -> AXUIElement? {
+        if depth > 18 { return nil }
+        if axString(element, "AXIdentifier") == "stop_button" { return element }
+        let role = axString(element, kAXRoleAttribute)
+        if role == "AXRow" || role == "AXOutline" { return nil }
+        for child in axChildren(element) {
+            if let found = findStopNode(child, depth: depth + 1) { return found }
+        }
+        return nil
+    }
+
+    private struct ScrollSearch {
+        var item: AXUIElement?
+        var scrolled: Bool
+        var before: Double?
+    }
+
+    private func findConversation(_ chatUUID: String, application: AXUIElement) -> ScrollSearch {
+        guard let window = GeminiAX.mainWindow(in: application) else {
+            return ScrollSearch(item: nil, scrolled: false, before: nil)
+        }
+        let before = sidebarScroll(window)
+        if let direct = sidebarButton(window, chatUUID: chatUUID) {
+            return ScrollSearch(item: direct, scrolled: false, before: before)
+        }
+        guard let origin = before else { return ScrollSearch(item: nil, scrolled: false, before: nil) }
+        var targets: [Double] = []
+        var position = origin + 0.18
+        while position < 1, targets.count < 12 {
+            targets.append(position)
+            position += 0.18
+        }
+        if origin < 1 { targets.append(1) }
+        var top = 0.0
+        while top < origin && targets.count < 12 {
+            targets.append(top)
+            top += 0.18
+        }
+        var scrolled = false
+        for target in targets {
+            guard let current = GeminiAX.mainWindow(in: application), setSidebarScroll(current, target) else { break }
+            scrolled = true
+            usleep(80_000)
+            guard let after = GeminiAX.mainWindow(in: application) else { break }
+            if let found = sidebarButton(after, chatUUID: chatUUID) {
+                return ScrollSearch(item: found, scrolled: true, before: before)
+            }
+        }
+        return ScrollSearch(item: nil, scrolled: scrolled, before: before)
+    }
+
+    private func restoreScroll(application: AXUIElement, search: ScrollSearch) {
+        guard search.scrolled, let before = search.before, let window = GeminiAX.mainWindow(in: application) else { return }
+        _ = setSidebarScroll(window, before)
+    }
+
+    private func sidebarButton(_ window: AXUIElement, chatUUID: String) -> AXUIElement? {
+        let root = GeminiAX.sidebarContainer(in: window) ?? window
+        return axFind(root, maxDepth: 14, where: { element in
+            axString(element, kAXRoleAttribute) == "AXButton"
+                && ProbeLogic.sidebarSuffix(axString(element, "AXIdentifier")) == chatUUID
+        })
+    }
+
+    private func sidebarScrollArea(_ window: AXUIElement) -> AXUIElement? {
+        let root = GeminiAX.sidebarContainer(in: window) ?? window
+        return axFind(root, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXScrollArea" })
+    }
+
+    private func sidebarScrollbar(_ window: AXUIElement) -> AXUIElement? {
+        guard let area = sidebarScrollArea(window) else { return nil }
+        if let value = axAttr(area, kAXVerticalScrollBarAttribute) {
+            return (value as! AXUIElement)
+        }
+        return axFind(area, maxDepth: 3, where: {
+            axString($0, kAXRoleAttribute) == "AXScrollBar"
+                && axString($0, kAXOrientationAttribute) == "AXVerticalOrientation"
+        })
+    }
+
+    private func sidebarScroll(_ window: AXUIElement) -> Double? {
+        guard let bar = sidebarScrollbar(window) else { return nil }
+        return axDouble(bar, kAXValueAttribute)
+    }
+
+    private func setSidebarScroll(_ window: AXUIElement, _ value: Double) -> Bool {
+        guard let bar = sidebarScrollbar(window) else { return false }
+        let clamped = min(1, max(0, value))
+        return axSet(bar, kAXValueAttribute, NSNumber(value: clamped) as CFTypeRef) == .success
+    }
+
+    private func findRenameItem(application: AXUIElement, chatUUID: String) -> AXUIElement? {
+        guard let window = GeminiAX.mainWindow(in: application) else { return nil }
+        var menus: [AXUIElement] = []
+        axFindAll(window, maxDepth: 16, where: { axString($0, kAXRoleAttribute) == "AXMenu" }, into: &menus)
+        for menu in menus {
+            let menuID = axString(menu, "AXIdentifier")
+            if !menuID.isEmpty && !menuID.contains(chatUUID) && menuID.contains("sidebar.conversation.") {
+                continue
+            }
+            var items: [AXUIElement] = []
+            axFindAll(menu, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, into: &items)
+            if let rename = items.first(where: { item in
+                let title = axString(item, kAXTitleAttribute) + axString(item, kAXDescriptionAttribute)
+                return title.localizedCaseInsensitiveContains("重命名") || title.localizedCaseInsensitiveContains("rename")
+            }) {
+                return rename
+            }
+        }
+        return nil
+    }
+
+    private func log(_ message: String) {
+        let line = Data(("\(Product.name): " + message + "\n").utf8)
+        line.withUnsafeBytes { raw in
+            _ = Darwin.write(STDERR_FILENO, raw.baseAddress, raw.count)
+        }
+    }
+
+    private func waitUntil(_ timeout: TimeInterval, _ body: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if body() { return true }
+            usleep(40_000)
+        }
+        return body()
+    }
+}
+
+final class MockAgentDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.04
+    private let lock = NSLock()
+    private var chatUUID = ""
+    private var shown = ""
+    private var pending: [String] = []
+    private var nextChunk = Date()
+    private var holdStopUntil = Date()
+    private var stopVisible = false
+    private var approval: String?
+    private var bytes = 0
+    private var streaming = false
+
+    func health() -> EnvironmentReport {
+        var report = EnvironmentReport()
+        report.accessibilityTrusted = true
+        report.geminiInstalled = true
+        report.geminiRunning = true
+        report.mainWindow = true
+        report.alias = "mock"
+        report.aliasSource = "mock"
+        report.storePath = "mock"
+        report.storeReadable = true
+        report.model = "mock"
+        report.notes.append("mock driver")
+        return report
+    }
+
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        if existingChatUUID.isEmpty {
+            chatUUID = "c_" + String(UUID().uuidString.prefix(8)).lowercased()
+        } else {
+            chatUUID = existingChatUUID
+        }
+        shown = ""
+        bytes = 1
+        stopVisible = true
+        streaming = true
+        if prompt.contains("[mock-approval]") {
+            approval = "echo hi"
+            pending = []
+            holdStopUntil = Date().addingTimeInterval(30)
+        } else {
+            approval = nil
+            pending = Array(canned(prompt)).map { String($0) }
+            nextChunk = Date()
+            holdStopUntil = Date().addingTimeInterval(1)
+        }
+        return chatUUID
+    }
+
+    func observation(chatUUID: String) -> TurnObservation {
+        lock.lock()
+        defer { lock.unlock() }
+        if let approval, streaming {
+            return TurnObservation(markdown: shown, stopVisible: true, byteSize: bytes, toolCommand: approval, error: nil)
+        }
+        if streaming, approval == nil, Date() >= nextChunk, !pending.isEmpty {
+            shown += pending.removeFirst()
+            bytes += 1
+            nextChunk = Date().addingTimeInterval(0.05)
+        }
+        if streaming && approval == nil && pending.isEmpty && Date() >= holdStopUntil {
+            streaming = false
+            stopVisible = false
+        }
+        return TurnObservation(markdown: shown, stopVisible: stopVisible, byteSize: bytes, toolCommand: nil, error: nil)
+    }
+
+    func resolveToolCard(allow: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let name = approval ?? "tool"
+        approval = nil
+        shown = allow ? "approved \(name)" : "declined \(name)"
+        pending = []
+        streaming = false
+        stopVisible = false
+        bytes += 4
+        return true
+    }
+
+    func stopGeneration() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        pending = []
+        streaming = false
+        stopVisible = false
+        approval = nil
+        return true
+    }
+
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return stopGeneration()
+    }
+
+    func focusConversation(chatUUID: String) throws {
+        lock.lock()
+        self.chatUUID = chatUUID
+        lock.unlock()
+    }
+
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        !chatUUID.isEmpty && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func canned(_ prompt: String) -> String {
+        if prompt.contains("pong") { return "pong" }
+        return "ok"
+    }
+}

@@ -1,0 +1,268 @@
+import Foundation
+import SQLite3
+
+final class MVPTests {
+    func runAll() throws {
+        try testFolderBookmarkPicksDeepestParent()
+        testFolderTestArrayRequiresCustomPlist()
+        try testStoreQueries()
+        testMessageFencesPreferClosedDescription()
+        testDiffPrefixGlitchAndFinish()
+        testPlaceholderWaitsForAnswer()
+        try testSessionStoreRoundTrip()
+        testStateDirPrefersNewPrefix()
+        testNewEnvPrefixWins()
+        testAcpNegotiationAndPromptText()
+        testPermissionDecision()
+        testToolCardLabels()
+    }
+
+    func testFolderBookmarkPicksDeepestParent() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-auth-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projects = root.appendingPathComponent("Projects")
+        let ai = projects.appendingPathComponent("AI")
+        try FileManager.default.createDirectory(at: ai, withIntermediateDirectories: true)
+        let plist = root.appendingPathComponent("Gemini.plist")
+        let bookmark = try projects.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        let dict: NSDictionary = ["user9_connected_folders_bookmarks": ["projects": bookmark]]
+        XCTAssertTrue(dict.write(toFile: plist.path, atomically: true))
+        let folders = FolderAuthResolver.connectedFolders(
+            environment: ["GEMDEX_PLIST": plist.path, "GEMDEX_USER_ALIAS": "user9"],
+            alias: "user9",
+            plist: plist.path
+        )
+        XCTAssertEqual(folders, [FolderAuthResolver.canonical(projects.path)])
+        let mount = FolderAuthResolver.bestMount(cwd: ai.path, folders: folders)
+        XCTAssertEqual(mount, FolderAuthResolver.canonical(projects.path))
+        XCTAssertNil(FolderAuthResolver.bestMount(cwd: "/Users", folders: folders))
+    }
+
+    func testFolderTestArrayRequiresCustomPlist() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-auth-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Work")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let plist = root.appendingPathComponent("Gemini.plist")
+        let dict: NSDictionary = ["test_connected_folders": [folder.path]]
+        XCTAssertTrue(dict.write(toFile: plist.path, atomically: true))
+        let ignored = FolderAuthResolver.connectedFolders(environment: [:], alias: "user9", plist: plist.path)
+        XCTAssertEqual(ignored, [])
+        let used = FolderAuthResolver.connectedFolders(
+            environment: ["GEMDEX_PLIST": plist.path],
+            alias: "user9",
+            plist: plist.path
+        )
+        XCTAssertEqual(used, [FolderAuthResolver.canonical(folder.path)])
+    }
+
+    func testStoreQueries() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-\(UUID().uuidString).store")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZENCRYPTEDPROTOBYTES BLOB);
+        CREATE TABLE ZCHATMESSAGESTOREDMODEL (
+          ZCHATUUID TEXT, ZISUSERTURN INTEGER, ZMESSAGEINDEX INTEGER, ZBYTESIZE INTEGER, ZENCRYPTEDPROTOBYTES BLOB
+        );
+        INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_old', '', NULL);
+        INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_new', 'c_robin', NULL);
+        INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('c_new', 1, 1, 10, NULL);
+        INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('c_new', 0, 2, 20, NULL);
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let reader = try ChatStoreReader(path: url.path)
+        XCTAssertEqual(try reader.latestChatUUID(), Optional("c_new"))
+        XCTAssertEqual(try reader.messageCount(chatUUID: "c_new"), 2)
+        XCTAssertEqual(try reader.messageCount(chatUUID: "missing"), 0)
+        let recent = try reader.recentChats(limit: 1)
+        XCTAssertEqual(recent, [ChatIDRow(chatUUID: "c_new", robinConversationID: "c_robin")])
+    }
+
+    func testMessageFencesPreferClosedDescription() {
+        let closed = MessageExtractor.fence(
+            description: "```swift\nlet value = 1\n```",
+            language: "swift",
+            body: "let value = 1"
+        )
+        XCTAssertEqual(closed, "```swift\nlet value = 1\n```")
+        let rebuilt = MessageExtractor.fence(description: "```swift", language: "swift", body: "let value = 1")
+        XCTAssertEqual(rebuilt, "```swift\nlet value = 1\n```")
+        let rendered = MessageExtractor.render([
+            .text("标题"),
+            .code(description: "", language: "py", body: "print(1)"),
+        ])
+        XCTAssertEqual(rendered, "标题\n\n```py\nprint(1)\n```")
+        XCTAssertTrue(MessageExtractor.fenceClosed("```\ncode\n```"))
+        XCTAssertFalse(MessageExtractor.fenceClosed("```swift"))
+    }
+
+    func testDiffPrefixGlitchAndFinish() {
+        var engine = StreamingDiffEngine()
+        let first = engine.push(StreamSample(text: "hel", stopVisible: true, byteSize: 3, now: 0))
+        XCTAssertEqual(first.delta, "hel")
+        XCTAssertFalse(first.finished)
+        let grown = engine.push(StreamSample(text: "hello", stopVisible: true, byteSize: 5, now: 0.2))
+        XCTAssertEqual(grown.delta, "lo")
+        let blank = engine.push(StreamSample(text: "", stopVisible: true, byteSize: 5, now: 0.3))
+        XCTAssertEqual(blank.delta, "")
+        XCTAssertTrue(blank.ignoredGlitch)
+        XCTAssertEqual(blank.authoritative, "hello")
+        let truncated = engine.push(StreamSample(text: "hell", stopVisible: false, byteSize: 5, now: 0.4))
+        XCTAssertTrue(truncated.ignoredGlitch)
+        XCTAssertEqual(truncated.authoritative, "hello")
+        let seeded = engine.push(StreamSample(text: "hello world!!", stopVisible: false, byteSize: 8, now: 0.5))
+        XCTAssertEqual(seeded.delta, " world!!")
+        let mild = engine.push(StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 8, now: 1.0))
+        XCTAssertEqual(mild.delta, "")
+        XCTAssertEqual(mild.authoritative, "hello worldXY")
+        XCTAssertFalse(mild.finished)
+        let calming = engine.push(StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 8, now: 1.6))
+        XCTAssertFalse(calming.finished)
+        let settled = engine.push(StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 8, now: 2.2))
+        XCTAssertTrue(settled.finished)
+        var held = StreamingDiffEngine()
+        _ = held.push(StreamSample(text: "pong", stopVisible: true, byteSize: 4, now: 0))
+        let still = held.push(StreamSample(text: "pong", stopVisible: true, byteSize: 4, now: 2))
+        XCTAssertFalse(still.finished)
+    }
+
+    func testPlaceholderWaitsForAnswer() {
+        var engine = StreamingDiffEngine()
+        let thinking = engine.push(StreamSample(text: "Thinking it through", stopVisible: true, byteSize: 10, now: 0))
+        XCTAssertEqual(thinking.delta, "")
+        XCTAssertFalse(thinking.finished)
+        let answer = engine.push(StreamSample(
+            text: "responded with ping-pong signal.\n\npong",
+            stopVisible: false,
+            byteSize: 20,
+            now: 1
+        ))
+        XCTAssertEqual(answer.delta, "responded with ping-pong signal.\n\npong")
+        XCTAssertFalse(answer.finished)
+        let arming = engine.push(StreamSample(
+            text: "responded with ping-pong signal.\n\npong",
+            stopVisible: false,
+            byteSize: 20,
+            now: 1.2
+        ))
+        XCTAssertEqual(arming.delta, "")
+        XCTAssertFalse(arming.finished)
+        let settled = engine.push(StreamSample(
+            text: "responded with ping-pong signal.\n\npong",
+            stopVisible: false,
+            byteSize: 20,
+            now: 1.8
+        ))
+        XCTAssertTrue(settled.finished)
+        XCTAssertTrue(StreamingDiffEngine.isPlaceholder("Thinking it through…"))
+        XCTAssertFalse(StreamingDiffEngine.isPlaceholder("pong"))
+    }
+
+    func testSessionStoreRoundTrip() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-state-\(UUID().uuidString)")
+        let store = SessionStore(directory: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let record = SessionRecord(
+            sessionId: "sess_1",
+            chatUUID: "c_1",
+            cwd: "/tmp/proj",
+            mountDir: "/tmp",
+            model: "flash",
+            title: "probe",
+            createdAt: 10,
+            updatedAt: 11,
+            turnCount: 2
+        )
+        store.upsert(record)
+        let reloaded = SessionStore(directory: directory)
+        XCTAssertEqual(reloaded.get("sess_1"), record)
+        XCTAssertEqual(reloaded.all().count, 1)
+    }
+
+    func testStateDirPrefersNewPrefix() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemini-task-acp-state-\(UUID().uuidString)")
+        let preferred = root.appendingPathComponent("new")
+        let legacy = root.appendingPathComponent("old")
+        let preferredStore = SessionStore(environment: [
+            "GEMINI_TASK_ACP_STATE_DIR": preferred.path,
+            "GEMDEX_STATE_DIR": legacy.path,
+        ])
+        XCTAssertEqual(preferredStore.directory.standardizedFileURL.path, preferred.standardizedFileURL.path)
+        let legacyStore = SessionStore(environment: ["GEMDEX_STATE_DIR": legacy.path])
+        XCTAssertEqual(legacyStore.directory.standardizedFileURL.path, legacy.standardizedFileURL.path)
+    }
+
+    func testNewEnvPrefixWins() {
+        let resolved = AccountResolver.resolveStore(
+            home: "/tmp/unused-home",
+            environment: [
+                "GEMINI_TASK_ACP_CHAT_STORE": "/tmp/new.store",
+                "GEMDEX_CHAT_STORE": "/tmp/old.store",
+                "GEMINI_TASK_ACP_USER_ALIAS": "user-new",
+                "GEMDEX_USER_ALIAS": "user-old",
+            ]
+        )
+        XCTAssertEqual(resolved.path, "/tmp/new.store")
+        XCTAssertEqual(resolved.alias, "user-new")
+        XCTAssertEqual(resolved.aliasSource, "GEMINI_TASK_ACP_USER_ALIAS")
+    }
+
+    func testAcpNegotiationAndPromptText() {
+        XCTAssertEqual(AcpCodec.negotiatedVersion(2), 1)
+        XCTAssertEqual(AcpCodec.negotiatedVersion(1), 1)
+        XCTAssertEqual(AcpCodec.negotiatedVersion(0), 1)
+        let result = AcpCodec.initializeResult(requestedVersion: 2)
+        XCTAssertEqual(result["protocolVersion"] as? Int, 1)
+        let info = result["agentInfo"] as? [String: Any]
+        XCTAssertEqual(info?["name"] as? String, "gemini-task-acp")
+        XCTAssertEqual(info?["version"] as? String, "0.1.0")
+        let capabilities = result["agentCapabilities"] as? [String: Any]
+        XCTAssertEqual(capabilities?["loadSession"] as? Bool, false)
+        let prompt = capabilities?["promptCapabilities"] as? [String: Any]
+        XCTAssertEqual(prompt?["image"] as? Bool, false)
+        XCTAssertEqual(prompt?["audio"] as? Bool, false)
+        XCTAssertEqual(prompt?["embeddedContext"] as? Bool, true)
+        let methods = result["authMethods"] as? [Any]
+        XCTAssertEqual(methods?.count, 0)
+        let blocks: [Any] = [
+            ["type": "text", "text": "hello"],
+            ["type": "resource", "resource": ["uri": "file:///tmp/a.py", "text": "print(1)"]],
+            ["type": "resource_link", "uri": "file:///tmp/b.py", "name": "b.py"],
+        ]
+        XCTAssertEqual(AcpCodec.promptText(blocks), "hello\n\nprint(1)\n\nb.py file:///tmp/b.py")
+    }
+
+    func testPermissionDecision() {
+        let allow = AcpCodec.permissionDecision([
+            "result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]],
+        ])
+        XCTAssertTrue(allow == true)
+        let allowKind = AcpCodec.permissionDecision([
+            "result": ["outcome": "allow_once"],
+        ])
+        XCTAssertTrue(allowKind == true)
+        let reject = AcpCodec.permissionDecision([
+            "result": ["outcome": ["outcome": "selected", "optionId": "reject-once"]],
+        ])
+        XCTAssertTrue(reject == false)
+        XCTAssertNil(AcpCodec.permissionDecision([
+            "result": ["outcome": ["outcome": "cancelled"]],
+        ]))
+        XCTAssertNil(AcpCodec.permissionDecision(nil))
+    }
+
+    func testToolCardLabels() {
+        XCTAssertEqual(ToolConfirmation.commandName("要运行 \"echo hi\" 吗？"), "echo hi")
+        XCTAssertEqual(ToolConfirmation.commandName("Do you want to run \"ls\"?"), "ls")
+        XCTAssertNil(ToolConfirmation.commandName("允许"))
+        XCTAssertTrue(ToolConfirmation.isAllow(id: "tab_stop_允许", title: "", description: ""))
+        XCTAssertTrue(ToolConfirmation.isDeny(id: "", title: "拒绝", description: ""))
+        XCTAssertTrue(ToolConfirmation.isDeny(id: "", title: "", description: "Cancel"))
+        XCTAssertFalse(ToolConfirmation.isAllow(id: "send_button", title: "发送", description: ""))
+    }
+}

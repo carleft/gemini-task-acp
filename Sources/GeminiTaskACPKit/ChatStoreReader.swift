@@ -103,6 +103,54 @@ final class ChatStoreReader {
         )
     }
 
+    func recentChats(limit: Int) throws -> [ChatIDRow] {
+        let capped = max(1, min(limit, 500))
+        let sql = """
+        SELECT ZCHATUUID, IFNULL(ZROBINCONVERSATIONID, '')
+        FROM ZCHATINFOSTOREDMODEL
+        ORDER BY rowid DESC
+        LIMIT ?1
+        """
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        bindInt(capped, to: statement)
+        var rows: [ChatIDRow] = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else {
+                throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+            }
+            rows.append(ChatIDRow(chatUUID: columnText(statement, 0), robinConversationID: columnText(statement, 1)))
+        }
+        return rows
+    }
+
+    func latestChatUUID() throws -> String? {
+        let sql = "SELECT ZCHATUUID FROM ZCHATINFOSTOREDMODEL ORDER BY rowid DESC LIMIT 1"
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW else {
+            throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+        }
+        let value = columnText(statement, 0)
+        return value.isEmpty ? nil : value
+    }
+
+    func messageCount(chatUUID: String) throws -> Int {
+        let sql = "SELECT COUNT(*) FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ?1"
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        bind(chatUUID, to: statement)
+        let step = sqlite3_step(statement)
+        guard step == SQLITE_ROW else {
+            throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+        }
+        return columnInt(statement, 0)
+    }
+
     func latestTurns(chatUUID: String) throws -> (assistant: TurnMeta?, user: TurnMeta?) {
         let sql = """
         SELECT ZISUSERTURN, ZMESSAGEINDEX, IFNULL(ZBYTESIZE, 0)
@@ -150,6 +198,10 @@ final class ChatStoreReader {
             throw StoreError.query(String(cString: sqlite3_errmsg(db)))
         }
         return statement
+    }
+
+    private func bindInt(_ value: Int, to statement: OpaquePointer?) {
+        sqlite3_bind_int64(statement, 1, sqlite3_int64(value))
     }
 
     private func bind(_ text: String, to statement: OpaquePointer?) {
