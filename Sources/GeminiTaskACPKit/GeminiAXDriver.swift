@@ -11,6 +11,8 @@ struct TurnObservation: Equatable {
     var byteSize: Int
     var approval: ApprovalRequest? = nil
     var waitingForInput: Bool = false
+    /// The sample is still the assistant reply from before this prompt. Never `end_turn`.
+    var blocksFinish: Bool = false
     var error: String?
 }
 
@@ -42,6 +44,9 @@ final class LiveGeminiAXDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.25
     private let queue = DispatchQueue(label: "gemini-task-acp.ax")
     private let marker = DispatchSpecificKey<Bool>()
+    private var baselines: [String: TurnBaseline] = [:]
+    private var followUps: [String: FollowUpGate] = [:]
+    private var armedBaseline: TurnBaseline?
 
     init() {
         queue.setSpecific(key: marker, value: true)
@@ -179,17 +184,21 @@ final class LiveGeminiAXDriver: AgentDriver {
             }
             let window = try refreshedWindow(context.application)
             try selectModelIfNeeded(application: context.application, window: window, target: model)
+            armBaseline(application: context.application, chatUUID: "")
             log("sending prompt")
             try writeAndSend(application: context.application, prompt: prompt)
             log("prompt sent, waiting for chat id")
             let captured = try captureChatUUID(before: before, previousLatest: previousLatest, previousCount: previousCount)
+            commitBaseline(chatUUID: captured)
             log("captured \(captured)")
             return captured
         }
         try focusImpl(existingChatUUID)
         let focused = try refreshedWindow(context.application)
         try selectModelIfNeeded(application: context.application, window: focused, target: model)
+        armBaseline(application: context.application, chatUUID: existingChatUUID)
         try writeAndSend(application: context.application, prompt: prompt)
+        commitBaseline(chatUUID: existingChatUUID)
         return existingChatUUID
     }
 
@@ -204,22 +213,92 @@ final class LiveGeminiAXDriver: AgentDriver {
         if !chatUUID.isEmpty && selectedChat(in: window) != chatUUID {
             _ = try? focusImpl(chatUUID)
         }
-        guard let visible = GeminiAX.mainWindow(in: application) else {
+        guard var visible = GeminiAX.mainWindow(in: application) else {
             return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "没有主窗口")
         }
         _ = dismissBackup(in: visible)
-        let extracted = MessageExtractor.extract(in: visible)
+        if scrollContentToBottom(visible) {
+            usleep(80_000)
+            visible = GeminiAX.mainWindow(in: application) ?? visible
+        }
+        let snap = MessageExtractor.snapshot(in: visible)
+        let meta = assistantMeta(chatUUID)
+        let stopVisible = snap.turn.hasStopButton || findStop(in: visible) != nil
+        let baseline = baselines[chatUUID] ?? .empty
+        var gate = followUps[chatUUID] ?? FollowUpGate()
+        let view = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: snap.turn.answerText,
+            thoughtText: snap.turn.thoughtText,
+            rowCount: snap.rowCount,
+            assistantIndex: meta.index,
+            assistantByteSize: meta.byteSize,
+            stopVisible: stopVisible
+        ))
+        if !chatUUID.isEmpty {
+            followUps[chatUUID] = gate
+        }
         let approval = findToolCard(in: visible)?.request
         return TurnObservation(
-            thoughtText: extracted.thoughtText,
-            markdown: extracted.answerText,
-            hasCopyResponse: extracted.hasCopyResponse,
-            stopVisible: extracted.hasStopButton || findStop(in: visible) != nil,
-            byteSize: assistantBytes(chatUUID),
+            thoughtText: view.thoughtText,
+            markdown: view.markdown,
+            hasCopyResponse: snap.turn.hasCopyResponse,
+            stopVisible: stopVisible,
+            byteSize: meta.byteSize,
             approval: approval,
-            waitingForInput: extracted.waitingForInput,
+            waitingForInput: snap.turn.waitingForInput,
+            blocksFinish: view.blocksFinish,
             error: nil
         )
+    }
+
+    /// Scroll the message list to the tail, then record the last assistant reply and the store cursor.
+    private func armBaseline(application: AXUIElement, chatUUID: String) {
+        guard var window = GeminiAX.mainWindow(in: application) else {
+            armedBaseline = .empty
+            return
+        }
+        if scrollContentToBottom(window) {
+            usleep(80_000)
+            window = GeminiAX.mainWindow(in: application) ?? window
+        }
+        let snap = MessageExtractor.snapshot(in: window)
+        let meta = assistantMeta(chatUUID)
+        let baseline = TurnBaseline(
+            answerText: snap.turn.answerText,
+            thoughtText: snap.turn.thoughtText,
+            rowCount: snap.rowCount,
+            assistantIndex: meta.index,
+            assistantByteSize: meta.byteSize
+        )
+        armedBaseline = baseline
+        log("baseline rows=\(baseline.rowCount) answer=\(baseline.answerText.count) index=\(baseline.assistantIndex) bytes=\(baseline.assistantByteSize)")
+    }
+
+    private func commitBaseline(chatUUID: String) {
+        baselines[chatUUID] = armedBaseline ?? .empty
+        followUps[chatUUID] = FollowUpGate()
+        armedBaseline = nil
+    }
+
+    /// The message list is the tall scroll area in the content pane. `1.0` loads the newest rows.
+    private func scrollContentToBottom(_ window: AXUIElement) -> Bool {
+        let root = GeminiAX.contentContainer(in: window) ?? window
+        var areas: [AXUIElement] = []
+        axFindAll(root, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXScrollArea" }, into: &areas)
+        guard let area = areas.max(by: { (axFrame($0)?.height ?? 0) < (axFrame($1)?.height ?? 0) }),
+              (axFrame(area)?.height ?? 0) >= 120 else { return false }
+        let bar: AXUIElement?
+        if let value = axAttr(area, kAXVerticalScrollBarAttribute) {
+            bar = (value as! AXUIElement)
+        } else {
+            bar = axFind(area, maxDepth: 3, where: {
+                axString($0, kAXRoleAttribute) == "AXScrollBar"
+                    && axString($0, kAXOrientationAttribute) == "AXVerticalOrientation"
+            })
+        }
+        guard let bar else { return false }
+        guard MessageExtractor.contentNeedsTailScroll(axDouble(bar, kAXValueAttribute)) else { return false }
+        return axSet(bar, kAXValueAttribute, NSNumber(value: 1.0) as CFTypeRef) == .success
     }
 
     private func resolveToolImpl(allow: Bool) -> Bool {
@@ -353,9 +432,12 @@ final class LiveGeminiAXDriver: AgentDriver {
         return ids
     }
 
-    private func assistantBytes(_ chatUUID: String) -> Int {
-        guard !chatUUID.isEmpty, let reader = try? openReader() else { return 0 }
-        return (try? reader.latestTurns(chatUUID: chatUUID).assistant?.byteSize) ?? 0
+    private func assistantMeta(_ chatUUID: String) -> (index: Int, byteSize: Int) {
+        guard !chatUUID.isEmpty, let reader = try? openReader(),
+              let assistant = try? reader.latestTurns(chatUUID: chatUUID).assistant else {
+            return (0, 0)
+        }
+        return (assistant.index, assistant.byteSize)
     }
 
     private func captureChatUUID(before: Set<String>, previousLatest: String?, previousCount: Int) throws -> String {

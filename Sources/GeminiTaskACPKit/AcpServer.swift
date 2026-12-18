@@ -473,6 +473,10 @@ private final class AcpSessionServer {
             }
             permissions.cardHidden()
             let update = publish(sample, sessionId: stored.sessionId, thought: &thought, answer: &answer, now: now)
+            if sample.blocksFinish {
+                Thread.sleep(forTimeInterval: driver.pollInterval)
+                continue
+            }
             if permissions.blocksFinish(
                 cardVisible: false,
                 stopVisible: sample.stopVisible,
@@ -486,7 +490,7 @@ private final class AcpSessionServer {
             if readyToFinish(sample, update: update, gate: &gate, now: now) {
                 let finalSample = driver.observation(chatUUID: chatUUID)
                 let finalNow = Date().timeIntervalSince1970
-                if finalSample.approval != nil || finalSample.waitingForInput || permissions.blocksFinish(
+                if finalSample.blocksFinish || finalSample.approval != nil || finalSample.waitingForInput || permissions.blocksFinish(
                     cardVisible: finalSample.approval != nil,
                     stopVisible: finalSample.stopVisible,
                     answer: finalSample.markdown,
@@ -609,7 +613,7 @@ private final class AcpSessionServer {
 
     private func observationLine(_ sample: TurnObservation) -> String {
         let tool = sample.approval.map { "\($0.kind):\($0.title)" } ?? "-"
-        return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) card=\(tool)"
+        return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) stale=\(sample.blocksFinish) card=\(tool)"
     }
 
     private func emit(sessionId: String, kind: String, text: String) {
