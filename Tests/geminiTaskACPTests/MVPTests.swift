@@ -22,6 +22,7 @@ final class MVPTests {
         testRunningStepsStayOutOfAnswer()
         testCatalogCardsWaitingAndNoise()
         testStaticAnswerAndCodeWidget()
+        testAppearanceSeparatesThoughtsFromMarkdown()
         try testTurnLogRollsAndReplaces()
         try testTurnLogSerializesConcurrentWrites()
         testFollowUpKeepsThePreviousAnswerOut()
@@ -617,6 +618,205 @@ final class MVPTests {
         XCTAssertTrue(code.answerText.contains("can make mistakes"))
         XCTAssertFalse(code.answerText.contains("Generated the prompt"))
         XCTAssertTrue(code.thoughtText.contains("Generated the prompt."))
+    }
+
+    func testAppearanceSeparatesThoughtsFromMarkdown() {
+        let steps = [
+            "查询 Gemini 4 Neon 和 Hydrogen 的区别",
+            "Google Search",
+            "Translating ...",
+            "Contrasting ...",
+        ]
+        let aligned = "两者都是 Gemini 4 的型号，定位不同"
+        let markdown = "Gemini 4 **Neon** 和 **Hydrogen** 的区别如下。\n\n- Neon\n- Hydrogen"
+        let plain = "Gemini 4 Neon 和 Hydrogen 的区别如下。\n\n- Neon\n- Hydrogen"
+        let folds = ["Expanded", "collapsed", "已展开", "已折叠"]
+        let widths: [CGFloat] = [200, 720, 1400, 2200]
+        for (width, fold) in zip(widths, folds) {
+            let turn = Self.finishedReply(
+                width: width,
+                fold: fold,
+                steps: steps,
+                aligned: aligned,
+                markdown: markdown,
+                plain: plain
+            )
+            XCTAssertEqual(turn.answerText, markdown, "width \(width) fold \(fold)")
+            XCTAssertTrue(turn.answerText.contains("**Neon**"), "width \(width)")
+            XCTAssertTrue(turn.answerText.contains("**Hydrogen**"), "width \(width)")
+            XCTAssertFalse(turn.answerText.contains(plain), "width \(width)")
+            for step in steps {
+                XCTAssertTrue(turn.thoughtText.contains(step), "missing \(step) width \(width): \(turn.thoughtText)")
+                XCTAssertFalse(turn.answerText.contains(step), "leaked \(step) width \(width): \(turn.answerText)")
+            }
+            XCTAssertTrue(turn.thoughtText.contains(aligned), "width \(width): \(turn.thoughtText)")
+            XCTAssertFalse(turn.answerText.contains(aligned), "width \(width)")
+            XCTAssertFalse(turn.thoughtText.contains("Complete"), turn.thoughtText)
+            XCTAssertFalse(turn.thoughtText.contains("完成"), turn.thoughtText)
+            XCTAssertFalse(turn.answerText.contains("Complete"), turn.answerText)
+            XCTAssertFalse(turn.answerText.contains("完成"), turn.answerText)
+            XCTAssertTrue(turn.hasCopyResponse)
+        }
+
+        let alphaOnly = MessageExtractor.extract(MessageNode(role: "AXGroup", children: steps.map { step in
+            MessageNode(role: "AXStaticText", description: "", value: step, foregroundAlpha: 0.55)
+        } + [
+            MessageNode(role: "AXStaticText", description: "", value: "Complete", foregroundAlpha: 0.9),
+            MessageNode(role: "AXStaticText", description: "", value: "完成", foregroundAlpha: 0.9),
+        ]), stopVisible: true)
+        XCTAssertEqual(alphaOnly.answerText, "")
+        for step in steps {
+            XCTAssertTrue(alphaOnly.thoughtText.contains(step), alphaOnly.thoughtText)
+        }
+        XCTAssertFalse(alphaOnly.thoughtText.contains("Complete"))
+        XCTAssertFalse(alphaOnly.thoughtText.contains("完成"))
+
+        for width in widths {
+            let indented = MessageExtractor.extract(
+                Self.anchoredSteps(width: width, indent: max(width * 0.04, 12), lines: steps),
+                stopVisible: true
+            )
+            XCTAssertEqual(indented.answerText, "", "width \(width) thought \(indented.thoughtText)")
+            for step in steps {
+                XCTAssertTrue(indented.thoughtText.contains(step), "width \(width): \(indented.thoughtText)")
+            }
+        }
+
+        // 10pt is past the 6pt floor on a narrow row, and short of 1.5% on a wide row.
+        let narrow = MessageExtractor.extract(
+            Self.anchoredSteps(width: 400, indent: 10, lines: steps),
+            stopVisible: true
+        )
+        XCTAssertEqual(narrow.answerText, "")
+        XCTAssertTrue(narrow.thoughtText.contains("Google Search"), narrow.thoughtText)
+
+        let wide = MessageExtractor.extract(
+            Self.anchoredSteps(width: 2000, indent: 20, lines: ["Google Search"]),
+            stopVisible: false
+        )
+        XCTAssertEqual(wide.answerText, "Google Search")
+        XCTAssertEqual(wide.thoughtText, "")
+
+        let streaming = MessageExtractor.extract(
+            Self.finishedReplyNode(width: 960, fold: "Expanded", steps: steps, aligned: aligned, markdown: markdown, plain: plain, includeBody: false),
+            stopVisible: true
+        )
+        XCTAssertEqual(streaming.answerText, "")
+        for step in steps {
+            XCTAssertTrue(streaming.thoughtText.contains(step), streaming.thoughtText)
+            XCTAssertFalse(streaming.answerText.contains(step))
+        }
+        XCTAssertTrue(streaming.thoughtText.contains(aligned), streaming.thoughtText)
+        XCTAssertFalse(streaming.thoughtText.contains("Complete"))
+        XCTAssertFalse(streaming.answerText.contains("Complete"))
+    }
+
+    private static func finishedReply(
+        width: CGFloat,
+        fold: String,
+        steps: [String],
+        aligned: String,
+        markdown: String,
+        plain: String
+    ) -> ExtractedTurn {
+        MessageExtractor.extract(
+            finishedReplyNode(
+                width: width,
+                fold: fold,
+                steps: steps,
+                aligned: aligned,
+                markdown: markdown,
+                plain: plain,
+                includeBody: true
+            ),
+            stopVisible: false
+        )
+    }
+
+    private static func finishedReplyNode(
+        width: CGFloat,
+        fold: String,
+        steps: [String],
+        aligned: String,
+        markdown: String,
+        plain: String,
+        includeBody: Bool
+    ) -> MessageNode {
+        let baseX = width * 0.02
+        let indent = max(width * 0.04, 12)
+        func line(_ text: String, alpha: Double, x: CGFloat) -> MessageNode {
+            MessageNode(
+                role: "AXStaticText",
+                description: "",
+                value: text,
+                minX: x,
+                width: width * 0.8,
+                foregroundAlpha: alpha
+            )
+        }
+        let thought = MessageNode(role: "AXGroup", minX: baseX, width: width, children: [
+            MessageNode(role: "AXGroup", minX: baseX, width: width, children: [
+                MessageNode(role: "AXGroup", minX: baseX + indent, width: width * 0.8, children: [
+                    line(steps[0], alpha: 0.55, x: baseX + indent),
+                ]),
+            ]),
+            MessageNode(role: "AXGroup", minX: baseX, width: width, children: [
+                MessageNode(role: "AXGroup", minX: baseX + indent, width: width * 0.8, children: [
+                    line(steps[1], alpha: 0.55, x: baseX + indent),
+                ]),
+            ]),
+            MessageNode(role: "AXGroup", minX: baseX + indent, width: width * 0.8, children: [
+                line(steps[2], alpha: 0.55, x: baseX + indent),
+            ]),
+            MessageNode(role: "AXGroup", minX: baseX + indent, width: width * 0.8, children: [
+                line(steps[3], alpha: 0.55, x: baseX + indent),
+            ]),
+            line(aligned, alpha: 0.85, x: baseX),
+            line("Complete", alpha: 0.92, x: baseX + indent),
+            line("完成", alpha: 0.92, x: baseX),
+        ])
+        var children = [
+            MessageNode(
+                role: "AXButton",
+                description: "思考摘要：对比两个模型",
+                value: fold,
+                minX: baseX,
+                width: max(width * 0.4, 80)
+            ),
+            thought,
+        ]
+        if includeBody {
+            children.append(MessageNode(
+                role: "AXStaticText",
+                description: markdown,
+                value: plain,
+                minX: baseX,
+                width: width * 0.9,
+                foregroundAlpha: 0.85
+            ))
+        }
+        children.append(MessageNode(role: "AXGroup", minX: baseX, width: width, children: [
+            MessageNode(role: "AXButton", identifier: "copy-button", description: "Copy response", minX: baseX),
+        ]))
+        return MessageNode(role: "AXGroup", minX: baseX, width: width, children: children)
+    }
+
+    private static func anchoredSteps(width: CGFloat, indent: CGFloat, lines: [String]) -> MessageNode {
+        let baseX: CGFloat = 10
+        let texts = lines.map { text in
+            MessageNode(
+                role: "AXStaticText",
+                description: "",
+                value: text,
+                minX: baseX + indent,
+                width: width * 0.6
+            )
+        }
+        return MessageNode(role: "AXGroup", minX: baseX, width: width, children: [
+            MessageNode(role: "AXGroup", minX: baseX, width: width, children: texts + [
+                MessageNode(role: "AXStaticText", description: "", value: "Complete", minX: baseX, width: width * 0.4),
+            ]),
+        ])
     }
 
     func testTurnLogRollsAndReplaces() throws {
