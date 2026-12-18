@@ -128,15 +128,43 @@ def collect_turn(server, request_id, on_message=None, timeout=8):
 def assert_chunks(updates, require_thought=False):
     check(updates, updates)
     kinds = set()
+    answer_ids = set()
     for message in updates:
         update = message["params"]["update"]
         kinds.add(update["sessionUpdate"])
         check(update["sessionUpdate"] in ("agent_message_chunk", "agent_thought_chunk"), message)
+        check(isinstance(update.get("messageId"), str) and update["messageId"], message)
+        if update["sessionUpdate"] == "agent_message_chunk":
+            answer_ids.add(update["messageId"])
         check(update["content"]["type"] == "text", message)
         check(isinstance(update["content"]["text"], str) and update["content"]["text"], message)
     check("agent_message_chunk" in kinds, updates)
+    check(len(answer_ids) == 1, answer_ids)
     if require_thought:
         check("agent_thought_chunk" in kinds, updates)
+
+
+def message_ids(updates, kind):
+    return {
+        message["params"]["update"]["messageId"]
+        for message in updates
+        if message["params"]["update"]["sessionUpdate"] == kind
+    }
+
+
+def thought_messages(updates):
+    grouped = []
+    for message in updates:
+        update = message["params"]["update"]
+        if update["sessionUpdate"] != "agent_thought_chunk":
+            continue
+        mid = update["messageId"]
+        text = update["content"]["text"]
+        if grouped and grouped[-1][0] == mid:
+            grouped[-1] = (mid, grouped[-1][1] + text)
+        else:
+            grouped.append((mid, text))
+    return grouped
 
 
 def chunk_text(updates, kind):
@@ -265,9 +293,12 @@ def run_protocol(server, authorized):
     finished, updates = collect_turn(server, 7)
     assert_chunks(updates, require_thought=True)
     check(finished["result"]["stopReason"] == "end_turn", finished)
-    thought = chunk_text(updates, "agent_thought_chunk")
-    check("Thinking it through" in thought and "\n\n" in thought, thought)
-    check("Listing your T3 files..." in thought, thought)
+    thoughts = thought_messages(updates)
+    check(len(thoughts) >= 2, thoughts)
+    check(len({mid for mid, _ in thoughts}) == len(thoughts), thoughts)
+    check(any("Thinking it through" in text for _, text in thoughts), thoughts)
+    check(any("Listing your T3 files..." in text for _, text in thoughts), thoughts)
+    check(all(not text.startswith("\n") for _, text in thoughts), thoughts)
 
     server.send({
         "id": 8,
@@ -306,6 +337,8 @@ def run_protocol(server, authorized):
     approved, approval_updates = collect_turn(server, 9, on_message=answer)
     assert_chunks(approval_updates)
     check(approved["result"]["stopReason"] == "end_turn", approved)
+    check(message_ids(updates, "agent_message_chunk").isdisjoint(message_ids(approval_updates, "agent_message_chunk")), (updates, approval_updates))
+    check(message_ids(updates, "agent_thought_chunk").isdisjoint(message_ids(approval_updates, "agent_thought_chunk")), (updates, approval_updates))
     text = "".join(message["params"]["update"]["content"]["text"] for message in approval_updates)
     check("approved" in text, approval_updates)
 
@@ -327,8 +360,10 @@ def run_protocol(server, authorized):
     check(allowed["result"]["stopReason"] == "end_turn", allowed)
     check(allow_count["n"] == 1, folder_updates)
     message_text = chunk_text(folder_updates, "agent_message_chunk")
-    folder_thought = chunk_text(folder_updates, "agent_thought_chunk")
-    check("Locating your ai folder" in folder_thought and "\n\n" in folder_thought, folder_thought)
+    folder_thoughts = thought_messages(folder_updates)
+    check(len(folder_thoughts) >= 2, folder_thoughts)
+    check(len({mid for mid, _ in folder_thoughts}) == len(folder_thoughts), folder_thoughts)
+    check(any("Locating your ai folder" in text for _, text in folder_thoughts), folder_thoughts)
     check("gemini-task-acp" in message_text, folder_updates)
     check("Locating" not in message_text, folder_updates)
     check("Allow access" not in message_text, folder_updates)
