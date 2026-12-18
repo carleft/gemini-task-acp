@@ -10,8 +10,14 @@ struct SessionRecord: Codable, Equatable {
     var createdAt: Double
     var updatedAt: Double
     var turnCount: Int
-    /// Set once the first finished turn has been considered for a sidebar prefix.
+    /// Set once a sidebar rename has been applied.
     var renamed: Bool
+    /// Last title written to the Gemini sidebar. Empty until the first successful rename.
+    var lastSyncedTitle: String
+    /// T3 thread id captured from the process environment or `session/new`.
+    var t3ThreadID: String
+    /// Short fallback taken from the first prompt. Later prompts do not replace it.
+    var titleSeed: String
 
     private enum CodingKeys: String, CodingKey {
         case sessionId
@@ -24,6 +30,9 @@ struct SessionRecord: Codable, Equatable {
         case updatedAt
         case turnCount
         case renamed
+        case lastSyncedTitle
+        case t3ThreadID
+        case titleSeed
     }
 
     init(
@@ -36,7 +45,10 @@ struct SessionRecord: Codable, Equatable {
         createdAt: Double,
         updatedAt: Double,
         turnCount: Int,
-        renamed: Bool = false
+        renamed: Bool = false,
+        lastSyncedTitle: String = "",
+        t3ThreadID: String = "",
+        titleSeed: String = ""
     ) {
         self.sessionId = sessionId
         self.chatUUID = chatUUID
@@ -48,6 +60,9 @@ struct SessionRecord: Codable, Equatable {
         self.updatedAt = updatedAt
         self.turnCount = turnCount
         self.renamed = renamed
+        self.lastSyncedTitle = lastSyncedTitle
+        self.t3ThreadID = t3ThreadID
+        self.titleSeed = titleSeed
     }
 
     init(from decoder: Decoder) throws {
@@ -62,6 +77,9 @@ struct SessionRecord: Codable, Equatable {
         updatedAt = try container.decode(Double.self, forKey: .updatedAt)
         turnCount = try container.decode(Int.self, forKey: .turnCount)
         renamed = try container.decodeIfPresent(Bool.self, forKey: .renamed) ?? false
+        lastSyncedTitle = try container.decodeIfPresent(String.self, forKey: .lastSyncedTitle) ?? ""
+        t3ThreadID = try container.decodeIfPresent(String.self, forKey: .t3ThreadID) ?? ""
+        titleSeed = try container.decodeIfPresent(String.self, forKey: .titleSeed) ?? ""
     }
 
     func encode(to encoder: Encoder) throws {
@@ -76,6 +94,9 @@ struct SessionRecord: Codable, Equatable {
         try container.encode(updatedAt, forKey: .updatedAt)
         try container.encode(turnCount, forKey: .turnCount)
         try container.encode(renamed, forKey: .renamed)
+        try container.encode(lastSyncedTitle, forKey: .lastSyncedTitle)
+        try container.encode(t3ThreadID, forKey: .t3ThreadID)
+        try container.encode(titleSeed, forKey: .titleSeed)
     }
 }
 
@@ -120,26 +141,25 @@ final class SessionStore {
     func upsert(_ record: SessionRecord) {
         lock.lock()
         var incoming = record
-        if let existing = sessions[record.sessionId], existing.renamed {
-            incoming.renamed = true
-            incoming.title = existing.title
+        if let existing = sessions[record.sessionId] {
+            if !existing.lastSyncedTitle.isEmpty {
+                incoming.lastSyncedTitle = existing.lastSyncedTitle
+                incoming.title = existing.title
+                incoming.renamed = true
+            } else if existing.renamed {
+                incoming.renamed = true
+                incoming.title = existing.title
+            }
+            if incoming.t3ThreadID.isEmpty {
+                incoming.t3ThreadID = existing.t3ThreadID
+            }
+            if incoming.titleSeed.isEmpty {
+                incoming.titleSeed = existing.titleSeed
+            }
         }
         sessions[incoming.sessionId] = incoming
         saveLocked()
         lock.unlock()
-    }
-
-    /// Marks the first finished turn so a later prompt cannot rename it again.
-    func claimRename(_ sessionId: String) -> SessionRecord? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard var record = sessions[sessionId] else { return nil }
-        guard record.turnCount == 1, !record.renamed, !record.chatUUID.isEmpty else { return nil }
-        record.renamed = true
-        record.updatedAt = Date().timeIntervalSince1970
-        sessions[sessionId] = record
-        saveLocked()
-        return record
     }
 
     func mutate(_ sessionId: String, _ body: (inout SessionRecord) -> Void) {

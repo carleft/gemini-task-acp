@@ -5,6 +5,7 @@ import json
 import os
 import plistlib
 import select
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,8 @@ class Server:
         env["GEMINI_TASK_ACP_STATE_DIR"] = self.state.name
         env["GEMINI_TASK_ACP_LOG"] = os.path.join(self.state.name, "last-turn.log")
         self.log_path = env["GEMINI_TASK_ACP_LOG"]
+        for key in ("T3CODE_THREAD_ID", "T3CODE_HOME", "GEMINI_TASK_ACP_T3_STATE_DB"):
+            env.pop(key, None)
         if extra_env:
             for key, value in extra_env.items():
                 if value is None:
@@ -102,6 +105,8 @@ def initialize(server, version, request_id, client_info=None):
     check(result["agentInfo"]["version"] == "0.1.0", response)
     check(result["agentCapabilities"]["loadSession"] is False, response)
     check(result["agentCapabilities"]["promptCapabilities"]["embeddedContext"] is True, response)
+    check(result["agentCapabilities"]["sessionCapabilities"]["title"] == {}, response)
+    check(result["agentCapabilities"]["sessionCapabilities"]["resume"] == {}, response)
     check(result["authMethods"] == [], response)
     return result
 
@@ -198,6 +203,22 @@ def main():
             run_title_prefix(title_server, authorized)
         finally:
             title_server.close()
+        db_dir = tempfile.TemporaryDirectory(prefix="gemini-task-acp-t3-")
+        try:
+            database = os.path.join(db_dir.name, "statev2.sqlite")
+            thread_id = "thread-title-sync"
+            write_t3_title(database, thread_id, "查询当前模型身份")
+            t3_server = Server(extra_env={
+                **shared_env,
+                "T3CODE_THREAD_ID": thread_id,
+                "GEMINI_TASK_ACP_T3_STATE_DB": database,
+            })
+            try:
+                run_t3_title_sync(t3_server, authorized, database, thread_id)
+            finally:
+                t3_server.close()
+        finally:
+            db_dir.cleanup()
     finally:
         auth.cleanup()
         plist_dir.cleanup()
@@ -346,70 +367,153 @@ def load_session(server, session_id):
     return next(row for row in rows if row["sessionId"] == session_id)
 
 
-def wait_for_title(server, session_id, prefix):
+def rename_applied_lines(server):
+    return [line for line in list(server.stderr) if "rename applied" in line]
+
+
+def wait_for_renames(server, count):
     deadline = time.time() + 4
-    last = ""
+    applied = rename_applied_lines(server)
+    while time.time() < deadline and len(applied) < count:
+        time.sleep(0.05)
+        applied = rename_applied_lines(server)
+    return applied
+
+
+def write_t3_title(path, thread_id, title):
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA journal_mode=DELETE")
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO orchestration_v2_projection_threads (thread_id, title)
+        VALUES (?, ?)
+        ON CONFLICT(thread_id) DO UPDATE SET title = excluded.title
+        """,
+        (thread_id, title),
+    )
+    connection.commit()
+    connection.close()
+
+
+def wait_for_exact_title(server, session_id, title):
+    deadline = time.time() + 4
+    last = None
     while time.time() < deadline:
         try:
             row = load_session(server, session_id)
         except (OSError, json.JSONDecodeError, StopIteration, KeyError):
             time.sleep(0.05)
             continue
-        title = row.get("title") or ""
-        last = title
-        if row.get("renamed") is True and title.startswith(prefix):
+        last = row
+        if row.get("renamed") is True and row.get("title") == title and row.get("lastSyncedTitle") == title:
             return row
         time.sleep(0.05)
-    raise ProtocolError(f"title {last!r} did not gain {prefix!r}\n" + "".join(server.stderr))
+    raise ProtocolError(f"title did not become {title!r}: {last}\n" + "".join(server.stderr))
 
 
-def rename_applied_lines(server):
-    return [line for line in list(server.stderr) if "rename applied" in line]
+def prompt_turn(server, session_id, request_id, text):
+    server.send({
+        "id": request_id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": text}],
+        },
+    })
+    finished, updates = collect_turn(server, request_id)
+    check(finished["result"]["stopReason"] == "end_turn", finished)
+    assert_chunks(updates, require_thought=True)
 
 
 def run_title_prefix(server, authorized):
     initialize(server, 1, 1, {"name": "T3 Code"})
     created = server.request("session/new", {"cwd": authorized, "mcpServers": []}, 2)
     session_id = created["result"]["sessionId"]
-    server.send({
-        "id": 3,
-        "method": "session/prompt",
-        "params": {
-            "sessionId": session_id,
-            "prompt": [{"type": "text", "text": "给会话加标题"}],
-        },
-    })
-    finished, updates = collect_turn(server, 3)
-    check(finished["result"]["stopReason"] == "end_turn", finished)
-    assert_chunks(updates, require_thought=True)
-    row = wait_for_title(server, session_id, "[T3] ")
-    deadline = time.time() + 4
-    applied = rename_applied_lines(server)
-    while time.time() < deadline and len(applied) < 1:
-        time.sleep(0.05)
-        applied = rename_applied_lines(server)
+    prompt_turn(
+        server,
+        session_id,
+        3,
+        "Gemini Model Identification\n<user_request>\n给会话加标题\n</user_request>\n",
+    )
+    row = wait_for_exact_title(server, session_id, "[T3] 给会话加标题")
+    applied = wait_for_renames(server, 1)
     check(len(applied) == 1, applied or server.stderr)
-    check("[T3] " in applied[0], applied)
-    title = row["title"]
-    check(title.startswith("[T3] "), title)
+    check("source=prompt" in applied[0], applied)
+    check("Listing projects" not in row["title"], row)
 
-    server.send({
-        "id": 4,
-        "method": "session/prompt",
-        "params": {
-            "sessionId": session_id,
-            "prompt": [{"type": "text", "text": "第二轮不要改名"}],
-        },
-    })
-    again, again_updates = collect_turn(server, 4)
-    check(again["result"]["stopReason"] == "end_turn", again)
-    assert_chunks(again_updates, require_thought=True)
+    prompt_turn(server, session_id, 4, "<user_request>第二轮不要改名</user_request>")
     time.sleep(0.4)
     check(rename_applied_lines(server) == applied, rename_applied_lines(server))
     later = load_session(server, session_id)
-    check(later["title"] == title, later)
-    check(later["renamed"] is True, later)
+    check(later["title"] == "[T3] 给会话加标题", later)
+    check(later["lastSyncedTitle"] == "[T3] 给会话加标题", later)
     check(later["turnCount"] == 2, later)
+
+    pushed = server.request("session/set_title", {"sessionId": session_id, "title": "协议标题"}, 5)
+    check(pushed["result"]["title"] == "[T3] 协议标题", pushed)
+    wait_for_exact_title(server, session_id, "[T3] 协议标题")
+    protocol_lines = wait_for_renames(server, 2)
+    check(len(protocol_lines) == 2, protocol_lines)
+    check("source=protocol" in protocol_lines[-1], protocol_lines)
+    prompt_turn(server, session_id, 6, "<user_request>第三轮仍不改名</user_request>")
+    time.sleep(0.4)
+    check(rename_applied_lines(server) == protocol_lines, rename_applied_lines(server))
+    kept = load_session(server, session_id)
+    check(kept["lastSyncedTitle"] == "[T3] 协议标题", kept)
+    check(kept["turnCount"] == 3, kept)
+
+
+def run_t3_title_sync(server, authorized, database, thread_id):
+    initialize(server, 1, 1, {"name": "T3 Code"})
+    created = server.request(
+        "session/new",
+        {
+            "cwd": authorized,
+            "mcpServers": [
+                {
+                    "name": "t3-code",
+                    "env": [{"name": "T3CODE_THREAD_ID", "value": thread_id}],
+                }
+            ],
+        },
+        2,
+    )
+    session_id = created["result"]["sessionId"]
+    prompt_turn(
+        server,
+        session_id,
+        3,
+        "<user_request>这是用户原话不应该被用</user_request>",
+    )
+    first = wait_for_exact_title(server, session_id, "[T3] 查询当前模型身份")
+    applied = wait_for_renames(server, 1)
+    check(len(applied) == 1, applied or server.stderr)
+    check("source=t3" in applied[0], applied)
+    check(first["t3ThreadID"] == thread_id, first)
+    check("不应该被用" not in first["title"], first)
+
+    prompt_turn(server, session_id, 4, "<user_request>第二轮标题没变</user_request>")
+    time.sleep(0.4)
+    check(rename_applied_lines(server) == applied, rename_applied_lines(server))
+    second = load_session(server, session_id)
+    check(second["lastSyncedTitle"] == "[T3] 查询当前模型身份", second)
+    check(second["turnCount"] == 2, second)
+
+    write_t3_title(database, thread_id, "用户改了线程名")
+    prompt_turn(server, session_id, 5, "<user_request>第三轮跟着改名</user_request>")
+    third = wait_for_exact_title(server, session_id, "[T3] 用户改了线程名")
+    renamed = wait_for_renames(server, 2)
+    check(len(renamed) == 2, renamed)
+    check("source=t3" in renamed[-1], renamed)
+    check(third["turnCount"] == 3, third)
 
 
 if __name__ == "__main__":

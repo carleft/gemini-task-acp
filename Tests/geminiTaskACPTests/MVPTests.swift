@@ -28,6 +28,8 @@ final class MVPTests {
         testTitlePrefixDetectsClientAndEnv()
         testTitleCleaningAndIdempotentPrefix()
         testMockRenameRecordsTheTitle()
+        testTitleSyncDetectsChanges()
+        try testT3ThreadTitleStoreReadsFixture()
     }
 
     func testFolderBookmarkPicksDeepestParent() throws {
@@ -247,7 +249,34 @@ final class MVPTests {
         let legacyStore = SessionStore(directory: directory)
         XCTAssertEqual(legacyStore.get("sess_old")?.renamed, false as Bool?)
         XCTAssertEqual(legacyStore.get("sess_old")?.title, "old" as String?)
+        XCTAssertEqual(legacyStore.get("sess_old")?.lastSyncedTitle, "" as String?)
+        XCTAssertEqual(legacyStore.get("sess_old")?.t3ThreadID, "" as String?)
+        XCTAssertEqual(legacyStore.get("sess_old")?.titleSeed, "" as String?)
         XCTAssertNil(legacyStore.get("sess_old")?.mountDir)
+        store.mutate("sess_1") { record in
+            record.title = "[T3] 查询当前模型身份"
+            record.lastSyncedTitle = "[T3] 查询当前模型身份"
+            record.renamed = true
+        }
+        var second = store.get("sess_1")!
+        second.turnCount = 2
+        second.title = "wiped"
+        second.lastSyncedTitle = ""
+        store.upsert(second)
+        XCTAssertEqual(store.get("sess_1")?.lastSyncedTitle, "[T3] 查询当前模型身份" as String?)
+        XCTAssertEqual(store.get("sess_1")?.title, "[T3] 查询当前模型身份" as String?)
+        store.mutate("sess_1") { record in
+            record.title = "[T3] 用户改名"
+            record.lastSyncedTitle = "[T3] 用户改名"
+        }
+        var third = store.get("sess_1")!
+        third.turnCount = 3
+        third.title = "wiped again"
+        third.lastSyncedTitle = "[T3] 查询当前模型身份"
+        store.upsert(third)
+        XCTAssertEqual(store.get("sess_1")?.turnCount, 3 as Int?)
+        XCTAssertEqual(store.get("sess_1")?.lastSyncedTitle, "[T3] 用户改名" as String?)
+        XCTAssertEqual(store.get("sess_1")?.title, "[T3] 用户改名" as String?)
     }
 
     func testStateDirPrefersNewPrefix() {
@@ -311,6 +340,9 @@ final class MVPTests {
         let capabilities = result["agentCapabilities"] as? [String: Any]
         XCTAssertEqual(capabilities?["loadSession"] as? Bool, false)
         let prompt = capabilities?["promptCapabilities"] as? [String: Any]
+        let sessionCaps = capabilities?["sessionCapabilities"] as? [String: Any]
+        let titleCap = sessionCaps?["title"] as? [String: Any]
+        XCTAssertEqual(titleCap?.isEmpty, true)
         XCTAssertEqual(prompt?["image"] as? Bool, false)
         XCTAssertEqual(prompt?["audio"] as? Bool, false)
         XCTAssertEqual(prompt?["embeddedContext"] as? Bool, true)
@@ -1024,5 +1056,154 @@ final class MVPTests {
         XCTAssertFalse(mock.renameConversation(chatUUID: "", title: "x"))
         XCTAssertEqual(mock.renames.count, 1)
         XCTAssertFalse(mock.renameFailure().isEmpty)
+    }
+
+    func testTitleSyncDetectsChanges() {
+        let prefix = TitlePrefix.Choice.text("[T3] ")
+        let wrapped = """
+        Gemini Model Identification
+        <user_request>
+        查询当前模型身份
+        </user_request>
+        """
+        XCTAssertEqual(TitleSync.userRequestBody(wrapped), "查询当前模型身份")
+        XCTAssertFalse(TitleSync.userRequestBody(wrapped).contains("Gemini"))
+        XCTAssertEqual(TitleSync.userRequestBody("  给会话\n加标题  "), "给会话 加标题")
+        let long = String(repeating: "问", count: 30)
+        XCTAssertEqual(TitleSync.userRequestBody("<user_request>\(long)</user_request>"), String(repeating: "问", count: 24))
+        XCTAssertTrue(TitleSync.isPlaceholder("New thread"))
+        XCTAssertTrue(TitleSync.isPlaceholder("  "))
+        XCTAssertTrue(TitleSync.isPlaceholder("Deleted thread"))
+        XCTAssertTrue(TitleSync.isPlaceholder("Parent thread 2"))
+        XCTAssertFalse(TitleSync.isPlaceholder("查询当前模型身份"))
+        XCTAssertEqual(
+            TitleSync.threadID(environment: [TitleSync.threadEnvironmentKey: " from-env "], params: nil),
+            "from-env"
+        )
+        XCTAssertEqual(
+            TitleSync.threadID(environment: [TitleSync.threadEnvironmentKey: "env"], params: ["threadId": " param "]),
+            "param"
+        )
+        XCTAssertEqual(
+            TitleSync.threadID(environment: [:], params: ["_meta": ["threadId": "meta"]]),
+            "meta"
+        )
+        let mcp: [String: Any] = [
+            "mcpServers": [
+                ["name": "t3-code", "env": [["name": "T3CODE_THREAD_ID", "value": " mcp "]]],
+            ],
+        ]
+        XCTAssertEqual(TitleSync.threadID(environment: [:], params: mcp), "mcp")
+        XCTAssertEqual(
+            TitleSync.databasePath(environment: [TitleSync.databaseEnvironmentKey: "/tmp/fixture.sqlite"], homeDirectory: "/Users/me"),
+            "/tmp/fixture.sqlite"
+        )
+        XCTAssertEqual(
+            TitleSync.databasePath(environment: [TitleSync.homeEnvironmentKey: "/custom/t3"], homeDirectory: "/Users/me"),
+            "/custom/t3/userdata/statev2.sqlite"
+        )
+        XCTAssertEqual(
+            TitleSync.databasePath(environment: [:], homeDirectory: "/Users/me"),
+            "/Users/me/.t3/userdata/statev2.sqlite"
+        )
+
+        let first = TitleSync.step(
+            prefix: prefix,
+            pushed: nil,
+            read: .title("查询当前模型身份"),
+            prompt: wrapped,
+            lastSyncedTitle: "",
+            rechecksLeft: 2
+        )
+        XCTAssertEqual(first, .rename("[T3] 查询当前模型身份", source: "t3"))
+        let same = TitleSync.step(
+            prefix: prefix,
+            pushed: nil,
+            read: .title("查询当前模型身份"),
+            prompt: "第二轮",
+            lastSyncedTitle: "[T3] 查询当前模型身份",
+            rechecksLeft: 2
+        )
+        XCTAssertEqual(same, .skip("unchanged"))
+        let renamed = TitleSync.step(
+            prefix: prefix,
+            pushed: nil,
+            read: .title("用户改名"),
+            prompt: "第三轮",
+            lastSyncedTitle: "[T3] 查询当前模型身份",
+            rechecksLeft: 2
+        )
+        XCTAssertEqual(renamed, .rename("[T3] 用户改名", source: "t3"))
+        XCTAssertEqual(
+            TitleSync.step(prefix: prefix, pushed: nil, read: .placeholder, prompt: wrapped, lastSyncedTitle: "", rechecksLeft: 2),
+            .recheck
+        )
+        XCTAssertEqual(
+            TitleSync.step(prefix: prefix, pushed: nil, read: .placeholder, prompt: wrapped, lastSyncedTitle: "", rechecksLeft: 1),
+            .recheck
+        )
+        XCTAssertEqual(
+            TitleSync.step(prefix: prefix, pushed: nil, read: .placeholder, prompt: wrapped, lastSyncedTitle: "", rechecksLeft: 0),
+            .rename("[T3] 查询当前模型身份", source: "prompt")
+        )
+        XCTAssertEqual(
+            TitleSync.step(
+                prefix: prefix,
+                pushed: nil,
+                read: .placeholder,
+                prompt: wrapped,
+                lastSyncedTitle: "[T3] 查询当前模型身份",
+                rechecksLeft: 0
+            ),
+            .skip("placeholder")
+        )
+        XCTAssertEqual(
+            TitleSync.step(prefix: prefix, pushed: nil, read: .unavailable, prompt: wrapped, lastSyncedTitle: "", rechecksLeft: 0),
+            .rename("[T3] 查询当前模型身份", source: "prompt")
+        )
+        XCTAssertEqual(
+            TitleSync.step(
+                prefix: prefix,
+                pushed: "协议标题",
+                read: .title("查询当前模型身份"),
+                prompt: wrapped,
+                lastSyncedTitle: "",
+                rechecksLeft: 0
+            ),
+            .rename("[T3] 协议标题", source: "protocol")
+        )
+        XCTAssertEqual(
+            TitleSync.step(prefix: .disabled, pushed: nil, read: .title("查询当前模型身份"), prompt: wrapped, lastSyncedTitle: "", rechecksLeft: 2),
+            .skip("disabled")
+        )
+        XCTAssertEqual(TitleSync.placeholderRetryDelay, 2)
+        XCTAssertEqual(TitleSync.maxPlaceholderRechecks, 2)
+    }
+
+    func testT3ThreadTitleStoreReadsFixture() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("t3-title-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        let sql = """
+        CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL);
+        INSERT INTO orchestration_v2_projection_threads VALUES ('thread-real', '查询当前模型身份');
+        INSERT INTO orchestration_v2_projection_threads VALUES ('thread-new', 'New thread');
+        INSERT INTO orchestration_v2_projection_threads VALUES ('thread-blank', '   ');
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        XCTAssertTrue(T3ThreadTitleStore.uri(for: url.path).contains("mode=ro"))
+        XCTAssertEqual(T3ThreadTitleStore.read(threadID: "thread-real", databasePath: url.path), .title("查询当前模型身份"))
+        XCTAssertEqual(T3ThreadTitleStore.read(threadID: "thread-new", databasePath: url.path), .placeholder)
+        XCTAssertEqual(T3ThreadTitleStore.read(threadID: "thread-blank", databasePath: url.path), .placeholder)
+        XCTAssertEqual(T3ThreadTitleStore.read(threadID: "missing", databasePath: url.path), .unavailable)
+        XCTAssertEqual(T3ThreadTitleStore.read(threadID: "", databasePath: url.path), .unavailable)
+        XCTAssertTrue(T3ThreadTitleStore.rejectsWrites(databasePath: url.path))
+        let empty = FileManager.default.temporaryDirectory.appendingPathComponent("t3-empty-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: empty) }
+        XCTAssertEqual(sqlite3_open(empty.path, &db), SQLITE_OK)
+        sqlite3_close(db)
+        XCTAssertEqual(T3ThreadTitleStore.read(threadID: "thread-real", databasePath: empty.path), .unavailable)
     }
 }

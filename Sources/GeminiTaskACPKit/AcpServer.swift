@@ -32,6 +32,7 @@ enum AcpCodec {
                 ],
                 "sessionCapabilities": [
                     "resume": [:] as [String: Any],
+                    "title": [:] as [String: Any],
                 ],
             ],
             "authMethods": [] as [Any],
@@ -136,6 +137,7 @@ private final class AcpSessionServer {
     private var clientTitle = ""
     private var clientName = ""
     private var active: [String: TurnControl] = [:]
+    private var syncEpoch: [String: Int] = [:]
     private var turnLog = TurnLog()
 
     init(driver: AgentDriver, sessions: SessionStore, mock: Bool) {
@@ -205,6 +207,9 @@ private final class AcpSessionServer {
                 ]
             }
             transport.respond(id: id, result: ["sessions": sessions])
+        case "session/set_title":
+            guard requireInitialized(id) else { return }
+            setSessionTitle(id: id, params: params)
         case "session/set_mode":
             log("忽略 session/set_mode")
             var result: [String: Any] = [:]
@@ -250,7 +255,11 @@ private final class AcpSessionServer {
             title: "",
             createdAt: now,
             updatedAt: now,
-            turnCount: 0
+            turnCount: 0,
+            t3ThreadID: TitleSync.threadID(
+                environment: ProcessInfo.processInfo.environment,
+                params: params
+            )
         )
         sessions.upsert(record)
         transport.respond(id: id, result: sessionResult(record, includeID: true))
@@ -405,13 +414,6 @@ private final class AcpSessionServer {
         }
     }
 
-    private struct PendingRename {
-        var sessionId: String
-        var chatUUID: String
-        var prefix: String
-        var prompt: String
-    }
-
     private func runTurn(record: SessionRecord, text: String, control: TurnControl) -> TurnOutcome {
         if control.isCancelled() { return .stop("cancelled") }
         var stored = record
@@ -436,8 +438,11 @@ private final class AcpSessionServer {
         stored.chatUUID = chatUUID
         stored.turnCount += 1
         stored.updatedAt = now
+        if stored.titleSeed.isEmpty {
+            stored.titleSeed = TitleSync.userRequestBody(text)
+        }
         if stored.title.isEmpty {
-            stored.title = String(text.replacingOccurrences(of: "\n", with: " ").prefix(80))
+            stored.title = stored.titleSeed
         }
         sessions.upsert(stored)
         turnLog.begin(sessionId: stored.sessionId, chatUUID: chatUUID, prompt: text)
@@ -567,12 +572,10 @@ private final class AcpSessionServer {
         stored.updatedAt = Date().timeIntervalSince1970
         sessions.upsert(stored)
         turnLog.event("stopReason=end_turn because=\(because) \(observationLine(sample))")
-        let renamePrompt = (stored.turnCount == 1 && !stored.renamed) ? prompt : nil
-        return .stop("end_turn", renamePrompt: renamePrompt)
+        return .stop("end_turn", renamePrompt: prompt)
     }
 
     private func deliver(_ outcome: TurnOutcome, id: Any, sessionId: String) {
-        let pending = claimPendingRename(sessionId: sessionId, prompt: outcome.renamePrompt)
         lock.lock()
         active[sessionId] = nil
         lock.unlock()
@@ -581,67 +584,147 @@ private final class AcpSessionServer {
         } else {
             transport.respondError(id: id, code: -32603, message: outcome.failure ?? "回合失败")
         }
-        guard let pending else { return }
+        guard outcome.stopReason == "end_turn", let prompt = outcome.renamePrompt else { return }
+        let epoch = bumpEpoch(sessionId)
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.applyTitlePrefix(pending)
+            self?.syncTitle(sessionId: sessionId, prompt: prompt, pushed: nil, rechecksLeft: TitleSync.maxPlaceholderRechecks, epoch: epoch)
         }
     }
 
-    private func claimPendingRename(sessionId: String, prompt: String?) -> PendingRename? {
-        guard let prompt else { return nil }
-        let (title, name) = clientSnapshot()
-        switch TitlePrefix.resolve(
-            environment: ProcessInfo.processInfo.environment,
-            clientTitle: title,
-            clientName: name,
-            prompt: prompt
-        ) {
-        case .disabled:
-            if sessions.claimRename(sessionId) != nil {
-                note("rename skipped reason=disabled")
+    private func setSessionTitle(id: Any, params: [String: Any]) {
+        guard let sessionId = params["sessionId"] as? String, let record = sessions.get(sessionId) else {
+            transport.respondError(id: id, code: -32002, message: "未知会话")
+            return
+        }
+        guard let raw = params["title"] as? String else {
+            transport.respondError(id: id, code: -32602, message: "session/set_title 需要 title")
+            return
+        }
+        let decision = TitleSync.step(
+            prefix: currentPrefix(prompt: raw),
+            pushed: raw,
+            read: .unavailable,
+            prompt: record.titleSeed,
+            lastSyncedTitle: record.lastSyncedTitle,
+            rechecksLeft: 0
+        )
+        switch decision {
+        case .rename(let title, _):
+            transport.respond(id: id, result: ["title": title])
+            let epoch = bumpEpoch(sessionId)
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.syncTitle(
+                    sessionId: sessionId,
+                    prompt: record.titleSeed,
+                    pushed: raw,
+                    rechecksLeft: 0,
+                    epoch: epoch
+                )
             }
-            return nil
-        case .text(let prefix):
-            guard let record = sessions.claimRename(sessionId) else { return nil }
-            return PendingRename(
-                sessionId: sessionId,
-                chatUUID: record.chatUUID,
-                prefix: prefix,
-                prompt: prompt
-            )
-        }
-    }
-
-    private func applyTitlePrefix(_ pending: PendingRename) {
-        let first = driver.conversationTitle(chatUUID: pending.chatUUID)
-        var body = TitlePrefix.usableSidebar(first)
-        if body == nil {
-            Thread.sleep(forTimeInterval: TitlePrefix.sidebarRetryDelay)
-            body = TitlePrefix.usableSidebar(driver.conversationTitle(chatUUID: pending.chatUUID))
-        }
-        let resolved = body ?? TitlePrefix.promptSnippet(pending.prompt)
-        switch TitlePrefix.decide(prefix: pending.prefix, body: resolved) {
         case .skip(let reason):
-            if reason == "prefixed", !resolved.isEmpty {
-                sessions.mutate(pending.sessionId) { record in
-                    record.title = resolved
-                    record.updatedAt = Date().timeIntervalSince1970
-                }
-            }
+            let current = record.lastSyncedTitle.isEmpty ? record.title : record.lastSyncedTitle
+            transport.respond(id: id, result: ["title": current.isEmpty ? raw : current])
             note("rename skipped reason=\(reason)")
-        case .rename(let title):
-            let ok = driver.renameConversation(chatUUID: pending.chatUUID, title: title)
+        case .recheck:
+            transport.respond(id: id, result: ["title": record.title])
+        }
+    }
+
+    private func syncTitle(
+        sessionId: String,
+        prompt: String,
+        pushed: String?,
+        rechecksLeft: Int,
+        epoch: Int
+    ) {
+        guard epochCurrent(sessionId, epoch) else { return }
+        guard let record = sessions.get(sessionId), !record.chatUUID.isEmpty else {
+            note("rename skipped reason=no-chat")
+            return
+        }
+        let bodyPrompt = record.titleSeed.isEmpty ? prompt : record.titleSeed
+        let read = pushed == nil ? threadTitle(record) : TitleSync.Read.unavailable
+        let decision = TitleSync.step(
+            prefix: currentPrefix(prompt: prompt),
+            pushed: pushed,
+            read: read,
+            prompt: bodyPrompt,
+            lastSyncedTitle: record.lastSyncedTitle,
+            rechecksLeft: rechecksLeft
+        )
+        switch decision {
+        case .recheck:
+            note("rename recheck reason=placeholder thread=\(record.t3ThreadID)")
+            let delay = TitleSync.placeholderRetryDelay
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.syncTitle(
+                    sessionId: sessionId,
+                    prompt: prompt,
+                    pushed: nil,
+                    rechecksLeft: rechecksLeft - 1,
+                    epoch: epoch
+                )
+            }
+        case .skip(let reason):
+            note("rename skipped reason=\(reason)")
+        case .rename(let title, let source):
+            guard sessions.get(sessionId)?.lastSyncedTitle != title else {
+                note("rename skipped reason=unchanged")
+                return
+            }
+            guard epochCurrent(sessionId, epoch) else { return }
+            let ok = driver.renameConversation(chatUUID: record.chatUUID, title: title)
+            guard epochCurrent(sessionId, epoch) else {
+                note("rename skipped reason=stale")
+                return
+            }
             if ok {
-                sessions.mutate(pending.sessionId) { record in
-                    record.title = title
-                    record.updatedAt = Date().timeIntervalSince1970
+                sessions.mutate(sessionId) { stored in
+                    stored.title = title
+                    stored.lastSyncedTitle = title
+                    stored.renamed = true
+                    stored.updatedAt = Date().timeIntervalSince1970
                 }
-                note("rename applied chat=\(pending.chatUUID) title=\(title)")
+                note("rename applied chat=\(record.chatUUID) title=\(title) source=\(source)")
             } else {
                 let detail = driver.renameFailure()
                 note("rename failed reason=\(detail.isEmpty ? "unknown" : detail)")
             }
         }
+    }
+
+    private func threadTitle(_ record: SessionRecord) -> TitleSync.Read {
+        let environment = ProcessInfo.processInfo.environment
+        let threadID = record.t3ThreadID.isEmpty
+            ? TitleSync.threadID(environment: environment, params: nil)
+            : record.t3ThreadID
+        guard !threadID.isEmpty else { return .unavailable }
+        let path = TitleSync.databasePath(environment: environment, homeDirectory: NSHomeDirectory())
+        return T3ThreadTitleStore.read(threadID: threadID, databasePath: path)
+    }
+
+    private func currentPrefix(prompt: String) -> TitlePrefix.Choice {
+        let (title, name) = clientSnapshot()
+        return TitlePrefix.resolve(
+            environment: ProcessInfo.processInfo.environment,
+            clientTitle: title,
+            clientName: name,
+            prompt: prompt
+        )
+    }
+
+    private func bumpEpoch(_ sessionId: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let next = (syncEpoch[sessionId] ?? 0) + 1
+        syncEpoch[sessionId] = next
+        return next
+    }
+
+    private func epochCurrent(_ sessionId: String, _ epoch: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return syncEpoch[sessionId] == epoch
     }
 
     private func rememberClient(_ params: [String: Any]) {
