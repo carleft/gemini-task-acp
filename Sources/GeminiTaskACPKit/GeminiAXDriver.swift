@@ -4,7 +4,9 @@ import Darwin
 import Foundation
 
 struct TurnObservation: Equatable {
+    var thoughtText: String = ""
     var markdown: String
+    var hasCopyResponse: Bool = false
     var stopVisible: Bool
     var byteSize: Int
     var toolCommand: String?
@@ -205,11 +207,13 @@ final class LiveGeminiAXDriver: AgentDriver {
             return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, toolCommand: nil, error: "没有主窗口")
         }
         _ = dismissBackup(in: visible)
-        let markdown = MessageExtractor.lastAssistantMarkdown(in: visible)
+        let extracted = MessageExtractor.extract(in: visible)
         let command = findToolCard(in: visible)?.name
         return TurnObservation(
-            markdown: markdown,
-            stopVisible: findStop(in: visible) != nil,
+            thoughtText: extracted.thoughtText,
+            markdown: extracted.answerText,
+            hasCopyResponse: extracted.hasCopyResponse,
+            stopVisible: extracted.hasStopButton || findStop(in: visible) != nil,
             byteSize: assistantBytes(chatUUID),
             toolCommand: command,
             error: nil
@@ -996,6 +1000,7 @@ final class MockAgentDriver: AgentDriver {
     private var approval: String?
     private var bytes = 0
     private var streaming = false
+    private var phase = 0
 
     func health() -> EnvironmentReport {
         var report = EnvironmentReport()
@@ -1028,6 +1033,7 @@ final class MockAgentDriver: AgentDriver {
         bytes = 1
         stopVisible = true
         streaming = true
+        phase = 0
         if prompt.contains("[mock-approval]") {
             approval = "echo hi"
             pending = []
@@ -1045,7 +1051,19 @@ final class MockAgentDriver: AgentDriver {
         lock.lock()
         defer { lock.unlock() }
         if let approval, streaming {
-            return TurnObservation(markdown: shown, stopVisible: true, byteSize: bytes, toolCommand: approval, error: nil)
+            return TurnObservation(
+                thoughtText: "Thinking it through",
+                markdown: "",
+                stopVisible: true,
+                byteSize: bytes,
+                toolCommand: approval,
+                error: nil
+            )
+        }
+        if streaming, approval == nil, phase < 2 {
+            phase += 1
+            let step = phase == 1 ? "Thinking it through" : "Listing your T3 files..."
+            return TurnObservation(thoughtText: step, markdown: "", hasCopyResponse: false, stopVisible: true, byteSize: bytes, toolCommand: nil, error: nil)
         }
         if streaming, approval == nil, Date() >= nextChunk, !pending.isEmpty {
             shown += pending.removeFirst()
@@ -1056,7 +1074,15 @@ final class MockAgentDriver: AgentDriver {
             streaming = false
             stopVisible = false
         }
-        return TurnObservation(markdown: shown, stopVisible: stopVisible, byteSize: bytes, toolCommand: nil, error: nil)
+        return TurnObservation(
+            thoughtText: "Listing your T3 files...",
+            markdown: shown,
+            hasCopyResponse: !shown.isEmpty && !stopVisible,
+            stopVisible: stopVisible,
+            byteSize: bytes,
+            toolCommand: nil,
+            error: nil
+        )
     }
 
     func resolveToolCard(allow: Bool) -> Bool {
