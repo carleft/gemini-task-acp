@@ -532,8 +532,12 @@ final class AcpSessionServer {
         var gate = TurnEndGate()
         var permissions = PermissionGate()
         var lastLog = Date.distantPast
-        let deadline = Date().addingTimeInterval(180)
-        while Date() < deadline {
+        let environment = ProcessInfo.processInfo.environment
+        let turnTimeout = RuntimeConfig.turnTimeout(environment: environment)
+        let errorGrace = RuntimeConfig.errorGrace(environment: environment)
+        let deadline = turnTimeout.map { Date().addingTimeInterval($0) }
+        var errorSince: Date?
+        while deadline.map({ Date() < $0 }) ?? true {
             if control.isCancelled() {
                 _ = driver.stopConversation(chatUUID: chatUUID)
                 turnLog.event("stopReason=cancelled because=client")
@@ -544,8 +548,20 @@ final class AcpSessionServer {
             turnLog.event(observationLine(sample))
             if Date().timeIntervalSince(lastLog) > 2 {
                 lastLog = Date()
-                log("observe thought=\(sample.thoughtText.count) answer=\(sample.markdown.count) copy=\(sample.hasCopyResponse) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.approval?.target ?? "-")")
+                log("observe thought=\(sample.thoughtText.count) answer=\(sample.markdown.count) copy=\(sample.hasCopyResponse) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.approval?.target ?? "-") error=\(sample.error ?? "-")")
             }
+            if let error = sample.error {
+                let since = errorSince ?? Date()
+                if errorSince == nil { errorSince = since }
+                if Date().timeIntervalSince(since) >= errorGrace {
+                    _ = driver.stopConversation(chatUUID: chatUUID)
+                    turnLog.event("stopReason=failure because=error error=\(error)")
+                    return .failure(error)
+                }
+                driver.waitForNextPoll(timeout: driver.pollInterval)
+                continue
+            }
+            errorSince = nil
             if let approval = sample.approval {
                 _ = publish(sample, sessionId: stored.sessionId, thought: &thought, answer: &answer, now: now)
                 turnLog.event("approval kind=\(approval.kind) title=\(approval.title)")
@@ -640,7 +656,12 @@ final class AcpSessionServer {
         }
         _ = driver.stopConversation(chatUUID: chatUUID)
         turnLog.event("stopReason=failure because=timeout")
-        return .failure("回合在 180 秒内没有结束")
+        return .failure("回合在 \(Self.timeoutLabel(turnTimeout ?? 0)) 秒内没有结束")
+    }
+
+    private static func timeoutLabel(_ seconds: TimeInterval) -> String {
+        if seconds == seconds.rounded() { return String(Int(seconds)) }
+        return String(format: "%g", seconds)
     }
 
     private func ended(
@@ -960,7 +981,8 @@ final class AcpSessionServer {
 
     private func observationLine(_ sample: TurnObservation) -> String {
         let tool = sample.approval.map { "\($0.kind):\($0.title)" } ?? "-"
-        return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) stale=\(sample.blocksFinish) card=\(tool)"
+        let error = sample.error.map { " error=\($0)" } ?? ""
+        return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) stale=\(sample.blocksFinish) card=\(tool)\(error)"
     }
 
     private func emit(sessionId: String, kind: String, text: String) {
