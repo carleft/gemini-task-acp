@@ -7,6 +7,9 @@ final class MVPTests {
         testFolderTestArrayRequiresCustomPlist()
         try testT3ScratchDirectoryDetection()
         try testScratchSessionCompletesFirstPromptWithoutFolderAuth()
+        try testTurnTimeoutIsOptionalAndConfigurable()
+        try testPersistentObservationErrorEndsTurnAfterGrace()
+        try testTransientObservationErrorDoesNotEndTurn()
         try testStoreQueries()
         testMessageFencesPreferClosedDescription()
         testDiffPrefixGlitchAndFinish()
@@ -16,6 +19,7 @@ final class MVPTests {
         try testSessionStoreRoundTrip()
         testStateDirPrefersNewPrefix()
         testNewEnvPrefixWins()
+        testTurnTimeoutAndErrorGraceConfiguration()
         testModelCatalogOrderAndOverride()
         testAcpNegotiationAndPromptText()
         testPermissionDecision()
@@ -27,6 +31,8 @@ final class MVPTests {
         testAppearanceSeparatesThoughtsFromMarkdown()
         testCollapsedFoldLeavesFollowingBody()
         testContentColumnAnchorsIndent()
+        testInfoChromeNeverBecomesThoughtOrAnswer()
+        testSolidBodyInsideExpandedFoldStaysAnswer()
         try testTurnLogRollsAndReplaces()
         try testTurnLogSerializesConcurrentWrites()
         testFollowUpKeepsThePreviousAnswerOut()
@@ -241,6 +247,129 @@ final class MVPTests {
         }
     }
 
+    func testTurnTimeoutIsOptionalAndConfigurable() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-timeout-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("t3home/scratch/2026-12-18-timeout")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("t3home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "0.3",
+        ]) {
+            let driver = MockAgentDriver()
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "[mock-stall]"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            let message = (finished?["error"] as? [String: Any])?["message"] as? String ?? ""
+            XCTAssertTrue(message.contains("0.3 秒"), message)
+        }
+    }
+
+    func testPersistentObservationErrorEndsTurnAfterGrace() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-error-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("t3home/scratch/2026-12-18-error")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("t3home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_ERROR_GRACE": "0.2",
+        ]) {
+            let driver = MockAgentDriver()
+            driver.setObservationError("Gemini 不可用")
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "hello"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            let message = (finished?["error"] as? [String: Any])?["message"] as? String ?? ""
+            XCTAssertEqual(message, "Gemini 不可用")
+        }
+    }
+
+    func testTransientObservationErrorDoesNotEndTurn() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-transient-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("t3home/scratch/2026-12-18-transient")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("t3home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_ERROR_GRACE": "5.0",
+        ]) {
+            let driver = MockAgentDriver()
+            driver.setObservationError("没有主窗口")
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "hello"]]],
+            ])
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.1) {
+                driver.setObservationError(nil)
+            }
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            let stopReason = (finished?["result"] as? [String: Any])?["stopReason"] as? String
+            XCTAssertEqual(stopReason, "end_turn")
+        }
+    }
+
     private func withEnvironment(_ values: [String: String], _ body: () throws -> Void) rethrows {
         var saved: [String: String] = [:]
         for key in values.keys {
@@ -375,13 +504,58 @@ final class MVPTests {
         XCTAssertEqual(stream.push("Listing your T3 files..."), "\n\nListing your T3 files...")
         XCTAssertEqual(stream.push("Listing your T3 files... done"), " done")
         XCTAssertEqual(stream.push("列出 .t3 目录下的配置文件"), "\n\n列出 .t3 目录下的配置文件")
+        XCTAssertTrue(stream.history.contains("Thinking it through"))
+        XCTAssertTrue(stream.history.contains("列出 .t3 目录下的配置文件"))
+
         var glued = ThoughtStream()
         XCTAssertEqual(
             glued.push("Checking project folders in the AI directory\nThinking it through\n尝试列出 AI 项目目录的内容"),
-            "Checking project folders in the AI directory\n\nThinking it through\n\n尝试列出 AI 项目目录的内容"
+            "Checking project folders in the AI directory\n\n尝试列出 AI 项目目录的内容"
         )
-        XCTAssertTrue(stream.history.contains("Thinking it through"))
-        XCTAssertTrue(stream.history.contains("列出 .t3 目录下的配置文件"))
+
+        // A fold header swap re-sends earlier steps; they must not stack again.
+        var stable = ThoughtStream()
+        XCTAssertEqual(
+            stable.push("Inspecting your codebase\n列出项目文件\n查看 AcpServer.swift"),
+            "Inspecting your codebase\n\n列出项目文件\n\n查看 AcpServer.swift"
+        )
+        XCTAssertEqual(
+            stable.push("Thinking it through\n列出项目文件\n查看 AcpServer.swift\n搜索超时设置"),
+            "\n\n搜索超时设置"
+        )
+        XCTAssertEqual(
+            stable.push("Scanning your codebase\n列出项目文件\n查看 AcpServer.swift\n搜索超时设置"),
+            "\n\nScanning your codebase"
+        )
+        XCTAssertEqual(stable.push("正在深入思考"), "")
+        XCTAssertEqual(stable.history.components(separatedBy: "列出项目文件").count - 1, 1)
+        XCTAssertEqual(stable.history.components(separatedBy: "查看 AcpServer.swift").count - 1, 1)
+
+        // A step that grows in place is a suffix only when the old line is gone.
+        var split = ThoughtStream()
+        XCTAssertEqual(split.push("Read"), "Read")
+        XCTAssertEqual(split.push("Read\nReading logs"), "\n\nReading logs")
+        XCTAssertEqual(split.history, "Read\n\nReading logs")
+
+        // The same step text appearing again later is a new step, not a replay.
+        var repeated = ThoughtStream()
+        XCTAssertEqual(repeated.push("查看文件"), "查看文件")
+        XCTAssertEqual(repeated.push("查看文件\n修改代码"), "\n\n修改代码")
+        XCTAssertEqual(repeated.push("查看文件\n修改代码\n查看文件"), "\n\n查看文件")
+        XCTAssertEqual(repeated.push("查看文件\n修改代码\n查看文件"), "")
+
+        // A single-step snapshot may repeat an earlier line after another step.
+        var single = ThoughtStream()
+        XCTAssertEqual(single.push("查看文件"), "查看文件")
+        XCTAssertEqual(single.push("修改代码"), "\n\n修改代码")
+        XCTAssertEqual(single.push("查看文件"), "\n\n查看文件")
+
+        // Extract must keep a later repeat of the same step for ThoughtStream.
+        let steps = ["查看文件", "修改代码", "查看文件"]
+        let row = MessageExtractor.extract(MessageNode(role: "AXGroup", children: steps.map {
+            MessageNode(role: "AXStaticText", description: "", value: $0, foregroundAlpha: 0.55)
+        }), stopVisible: true)
+        XCTAssertEqual(row.thoughtText, steps.joined(separator: "\n"))
     }
 
     func testFoldHeaderAndEndGate() {
@@ -507,6 +681,19 @@ final class MVPTests {
         XCTAssertEqual(resolved.path, "/tmp/new.store")
         XCTAssertEqual(resolved.alias, "user-new")
         XCTAssertEqual(resolved.aliasSource, "GEMINI_TASK_ACP_USER_ALIAS")
+    }
+
+    func testTurnTimeoutAndErrorGraceConfiguration() {
+        XCTAssertNil(RuntimeConfig.turnTimeout(environment: [:]))
+        XCTAssertNil(RuntimeConfig.turnTimeout(environment: ["GEMINI_TASK_ACP_TURN_TIMEOUT": "0"]))
+        XCTAssertNil(RuntimeConfig.turnTimeout(environment: ["GEMINI_TASK_ACP_TURN_TIMEOUT": "-5"]))
+        XCTAssertEqual(RuntimeConfig.turnTimeout(environment: ["GEMINI_TASK_ACP_TURN_TIMEOUT": "600"]), 600)
+        XCTAssertEqual(RuntimeConfig.turnTimeout(environment: ["GEMDEX_TURN_TIMEOUT": "30"]), 30)
+        XCTAssertEqual(RuntimeConfig.errorGrace(environment: [:]), 15)
+        XCTAssertEqual(RuntimeConfig.errorGrace(environment: ["GEMINI_TASK_ACP_ERROR_GRACE": "2.5"]), 2.5)
+        XCTAssertEqual(RuntimeConfig.errorGrace(environment: ["GEMINI_TASK_ACP_ERROR_GRACE": "0"]), 0)
+        XCTAssertEqual(RuntimeConfig.errorGrace(environment: ["GEMINI_TASK_ACP_ERROR_GRACE": "-1"]), 15)
+        XCTAssertEqual(RuntimeConfig.errorGrace(environment: ["GEMINI_TASK_ACP_ERROR_GRACE": "abc"]), 15)
     }
 
     func testModelCatalogOrderAndOverride() {
@@ -960,6 +1147,85 @@ final class MVPTests {
         XCTAssertFalse(turn.thoughtText.contains("普通正文"), turn.thoughtText)
         XCTAssertTrue(turn.thoughtText.contains("某个步骤"), turn.thoughtText)
         XCTAssertFalse(turn.answerText.contains("某个步骤"), turn.answerText)
+    }
+
+    func testInfoChromeNeverBecomesThoughtOrAnswer() {
+        let body = "修改已经完成，测试通过。"
+        let turn = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXButton", description: "info"),
+            MessageNode(role: "AXButton", description: "info_outline"),
+            MessageNode(role: "AXStaticText", description: body, value: body, foregroundAlpha: 0.85),
+            MessageNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+        ]), stopVisible: false)
+        XCTAssertEqual(turn.answerText, body)
+        XCTAssertFalse(turn.thoughtText.contains("info"), turn.thoughtText)
+        XCTAssertTrue(GeminiUICatalog.isNoise("info"))
+        XCTAssertTrue(GeminiUICatalog.isNoise("info_outline"))
+
+        let buttonOnly = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXButton", description: "info"),
+        ]), stopVisible: true)
+        XCTAssertEqual(buttonOnly.thoughtText, "")
+        XCTAssertEqual(buttonOnly.answerText, "")
+    }
+
+    func testSolidBodyInsideExpandedFoldStaysAnswer() {
+        let body = "已完成修改，并补上了单元测试。"
+        let step = "查看 AcpServer.swift"
+        let turn = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXButton", description: "思考过程", value: "Expanded"),
+            MessageNode(role: "AXGroup", children: [
+                MessageNode(role: "AXStaticText", description: "", value: step, foregroundAlpha: 0.55),
+                MessageNode(role: "AXStaticText", description: body, value: body, foregroundAlpha: 0.85),
+            ]),
+        ]), stopVisible: false)
+        XCTAssertEqual(turn.answerText, body)
+        XCTAssertFalse(turn.thoughtText.contains(body), turn.thoughtText)
+        XCTAssertTrue(turn.thoughtText.contains(step), turn.thoughtText)
+
+        let heading = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXButton", description: "思考过程", value: "已展开"),
+            MessageNode(role: "AXGroup", children: [
+                MessageNode(role: "AXStaticText", description: "", value: step, foregroundAlpha: 0.55),
+                MessageNode(role: "AXHeading", description: body, value: body, foregroundAlpha: 0.85),
+            ]),
+        ]), stopVisible: false)
+        XCTAssertEqual(heading.answerText, body)
+        XCTAssertFalse(heading.thoughtText.contains(body), heading.thoughtText)
+        XCTAssertTrue(heading.thoughtText.contains(step), heading.thoughtText)
+
+        // A progress-shaped heading at body opacity is still the answer.
+        let progressHeading = "查看 AcpServer.swift，超时已经去掉。"
+        let progress = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXButton", description: "思考过程", value: "Expanded"),
+            MessageNode(role: "AXGroup", children: [
+                MessageNode(role: "AXStaticText", description: "", value: step, foregroundAlpha: 0.55),
+                MessageNode(
+                    role: "AXHeading",
+                    description: progressHeading,
+                    value: progressHeading,
+                    foregroundAlpha: 0.85
+                ),
+            ]),
+        ]), stopVisible: false)
+        XCTAssertEqual(progress.answerText, progressHeading)
+        XCTAssertFalse(progress.thoughtText.contains(progressHeading), progress.thoughtText)
+        XCTAssertTrue(progress.thoughtText.contains(step), progress.thoughtText)
+
+        // A value-only heading is body structure even when indented.
+        let indentedHeading = "正文标题"
+        let indented = MessageExtractor.extract(MessageNode(role: "AXGroup", minX: 10, width: 800, children: [
+            MessageNode(
+                role: "AXHeading",
+                description: "",
+                value: indentedHeading,
+                minX: 40,
+                width: 600,
+                foregroundAlpha: 0.85
+            ),
+        ]), stopVisible: false)
+        XCTAssertEqual(indented.answerText, indentedHeading)
+        XCTAssertEqual(indented.thoughtText, "")
     }
 
     private static func finishedReply(

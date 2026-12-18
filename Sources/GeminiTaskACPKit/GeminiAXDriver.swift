@@ -1879,6 +1879,7 @@ final class MockAgentDriver: AgentDriver {
     private var phase = 0
     private var sidebarTitle = "Listing projects"
     private var renameError = ""
+    private(set) var observationError: String?
     private(set) var renames: [(chatUUID: String, title: String)] = []
     private(set) var submissions: [(mountDir: String, prompt: String)] = []
     private(set) var prewarms: [(mountDir: String, model: String)] = []
@@ -1938,6 +1939,10 @@ final class MockAgentDriver: AgentDriver {
             )
             pending = []
             holdStopUntil = Date().addingTimeInterval(30)
+        } else if prompt.contains("[mock-stall]") {
+            pendingApproval = nil
+            pending = []
+            holdStopUntil = Date().addingTimeInterval(3600)
         } else {
             pendingApproval = nil
             pending = Array(canned(prompt)).map { String($0) }
@@ -1953,9 +1958,18 @@ final class MockAgentDriver: AgentDriver {
         lock.unlock()
     }
 
+    func setObservationError(_ message: String?) {
+        lock.lock()
+        observationError = message
+        lock.unlock()
+    }
+
     func observation(chatUUID: String) -> TurnObservation {
         lock.lock()
         defer { lock.unlock() }
+        if let observationError {
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: observationError)
+        }
         if let pendingApproval, streaming {
             return TurnObservation(
                 thoughtText: folder

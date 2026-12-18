@@ -159,6 +159,7 @@ enum GeminiUICatalog {
             "good response", "bad response", "copy response", "regenerate", "more actions",
             "collapse", "expand", "collapsed", "expanded", "已收起", "已展开", "已折叠",
             "copy", "复制", "复制回复", "重新生成", "更多",
+            "info", "info_outline",
         ]
         return exact.contains(folded) || exact.contains(trimmed)
     }

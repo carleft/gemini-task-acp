@@ -35,42 +35,63 @@ struct StreamUpdate: Equatable {
 /// holds finish until the next poll confirms or discards it.
 /// The turn is finished once `stop_button` is gone and both the text and `ZBYTESIZE`
 /// stay unchanged for `settle` (500ms).
-/// One Gemini thought line at a time. A replacement is appended on its own line
-/// so an in-place step change is not dropped the way an answer prefix-diff would drop it.
+/// Deduplicates Gemini thought snapshots line by line so fold-header changes
+/// never re-emit prior tool steps, while still preserving suffix streaming on
+/// the current line and filtering repeated transient placeholders.
 struct ThoughtStream: Equatable {
     private(set) var history = ""
-    private var lastStep = ""
+    private var previousLines: [String] = []
+    private var lastEmittedLine = ""
+    private var hasRealStep = false
+    private var emittedPlaceholder = false
 
     mutating func push(_ current: String) -> String {
-        let step = current.trimmingCharacters(in: .whitespacesAndNewlines)
-        if step.isEmpty || step == lastStep { return "" }
-        if !lastStep.isEmpty && step.hasPrefix(lastStep) {
-            let raw = String(step.dropFirst(lastStep.count))
-            let delta = Self.breakDelta(raw)
-            history += delta
-            lastStep = step
-            return delta
-        }
-        let rendered = Self.paragraphs(step)
-        let delta = history.isEmpty ? rendered : "\n\n" + rendered
-        history += delta
-        lastStep = step
-        return delta
-    }
-
-    /// A single newline is a soft break in T3's thought fold, so each new step is a paragraph.
-    private static func paragraphs(_ text: String) -> String {
-        text.components(separatedBy: .newlines)
+        let lines = current
+            .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
-    }
+        if lines.isEmpty { return "" }
 
-    private static func breakDelta(_ raw: String) -> String {
-        guard raw.first == "\n" else { return raw }
-        let rest = raw.drop(while: { $0 == "\n" || $0 == " " })
-        if rest.isEmpty { return "" }
-        return "\n\n" + paragraphs(String(rest))
+        let hasRealInSnapshot = lines.contains { !StreamingDiffEngine.isPlaceholder($0) }
+        let lastStillPresent = lines.contains(lastEmittedLine)
+        var carried = previousLines
+        previousLines = lines
+        var delta = ""
+
+        for line in lines {
+            if let index = carried.firstIndex(of: line) {
+                carried.remove(at: index)
+                continue
+            }
+            if StreamingDiffEngine.isPlaceholder(line) {
+                if hasRealStep || hasRealInSnapshot || emittedPlaceholder { continue }
+                emittedPlaceholder = true
+            }
+
+            // In-place growth: the old last line is gone from this snapshot and the
+            // new line extends it. A line still shown beside a new step is separate.
+            if delta.isEmpty,
+               !lastEmittedLine.isEmpty,
+               !lastStillPresent,
+               !StreamingDiffEngine.isPlaceholder(lastEmittedLine),
+               line.hasPrefix(lastEmittedLine) {
+                let suffix = String(line.dropFirst(lastEmittedLine.count))
+                if !suffix.isEmpty {
+                    delta += suffix
+                    history += suffix
+                }
+                lastEmittedLine = line
+                hasRealStep = true
+                continue
+            }
+
+            let piece = history.isEmpty ? line : "\n\n" + line
+            delta += piece
+            history += piece
+            lastEmittedLine = line
+            if !StreamingDiffEngine.isPlaceholder(line) { hasRealStep = true }
+        }
+        return delta
     }
 }
 
@@ -194,8 +215,10 @@ struct StreamingDiffEngine: Equatable {
         let placeholders: Set<String> = [
             "thinking it through",
             "thinking",
+            "figuring this out",
             "思考中",
             "正在思考",
+            "正在深入思考",
             "正在输入",
         ]
         return placeholders.contains(trimmed)
@@ -605,7 +628,7 @@ enum MessageExtractor {
             answer = ""
         }
         return ExtractedTurn(
-            thoughtText: unique(thoughts).joined(separator: "\n"),
+            thoughtText: thoughts.joined(separator: "\n"),
             answerText: answer.trimmingCharacters(in: .whitespacesAndNewlines),
             hasCopyResponse: draft.hasCopy,
             hasStopButton: stopVisible,
@@ -825,7 +848,9 @@ enum MessageExtractor {
         guard node.role == "AXStaticText" || node.role == "AXHeading" else { return false }
         if let alpha = node.foregroundAlpha, alpha <= 0.65 { return true }
         let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard description.isEmpty,
+        // A heading is body structure; only a plain value leaf can be an indented step.
+        guard node.role == "AXStaticText",
+              description.isEmpty,
               let minX = node.minX,
               let baseX = geometry.baseX,
               let baseWidth = geometry.baseWidth,
@@ -883,6 +908,16 @@ enum MessageExtractor {
             let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
             let solid = node.foregroundAlpha == nil || node.foregroundAlpha! > 0.65
             if !description.isEmpty && solid { return true }
+        }
+        if node.role == "AXHeading" || node.role == "AXTextArea" {
+            let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = description.isEmpty ? value : description
+            let solid = node.foregroundAlpha == nil || node.foregroundAlpha! > 0.65
+            // Opacity separates body from dim steps; only a legacy node without
+            // alpha falls back to the progress-verb heuristic.
+            let progressAllowed = node.foregroundAlpha != nil || !isProgressLine(text)
+            if !text.isEmpty && solid && progressAllowed && !GeminiUICatalog.isNoise(text) { return true }
         }
         return node.children.contains(where: containsSolidBodyText)
     }
@@ -1120,17 +1155,13 @@ enum MessageExtractor {
 
     private static func appendThought(_ text: String, into draft: inout RowDraft) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isStatus(trimmed), !isActionLabel(trimmed), !GeminiUICatalog.isWaiting(trimmed) else { return }
+        guard !trimmed.isEmpty,
+              !isStatus(trimmed),
+              !isActionLabel(trimmed),
+              !GeminiUICatalog.isWaiting(trimmed),
+              !GeminiUICatalog.isNoise(trimmed) else { return }
         if draft.thoughts.last == trimmed { return }
         draft.thoughts.append(trimmed)
-    }
-
-    private static func unique(_ lines: [String]) -> [String] {
-        var seen: [String] = []
-        for line in lines where !seen.contains(line) {
-            seen.append(line)
-        }
-        return seen
     }
 
     private static func isStatus(_ text: String) -> Bool {
