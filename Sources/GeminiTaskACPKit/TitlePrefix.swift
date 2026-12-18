@@ -5,7 +5,6 @@ import Foundation
 /// including a missing trailing space.
 enum TitlePrefix {
     static let environmentKey = "GEMINI_TASK_ACP_TITLE_PREFIX"
-    static let sidebarRetryDelay: TimeInterval = 0.75
 
     enum Choice: Equatable {
         case disabled
