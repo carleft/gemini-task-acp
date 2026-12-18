@@ -164,6 +164,25 @@ enum GeminiUICatalog {
         return exact.contains(folded) || exact.contains(trimmed)
     }
 
+    /// Gemini.app's signed-out window (`LOGIN_WINDOW_TITLE`, `LOGIN_WELCOME_MESSAGE`,
+    /// `LOGIN_BUTTON_TITLE`, `CREATE_ACCOUNT_LINK_TITLE`). A real chat always has a composer.
+    static func isSignInScreen(
+        windowTitle: String,
+        texts: [String],
+        buttons: [String],
+        hasComposer: Bool
+    ) -> Bool {
+        if hasComposer { return false }
+        let title = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if title == "gemini sign in" || title == "登录 gemini" { return true }
+        let textSet = Set(texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let buttonSet = Set(buttons.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let hasWelcome = textSet.contains("welcome to gemini") || textSet.contains("欢迎使用 gemini")
+        let hasSignIn = buttonSet.contains("sign in") || buttonSet.contains("登录")
+        let hasCreate = buttonSet.contains("create account") || buttonSet.contains("创建账号")
+        return (hasWelcome && hasSignIn) || (hasSignIn && hasCreate)
+    }
+
     private static func folder(_ text: String, target: String) -> ApprovalRequest {
         let chinese = text.contains("连接文件夹") || text.contains("允许访问") || text.contains("授予") || text.contains("跳过")
         let title = chinese && !text.lowercased().contains("allow access")

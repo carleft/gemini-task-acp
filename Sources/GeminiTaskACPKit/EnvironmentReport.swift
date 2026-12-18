@@ -5,6 +5,7 @@ struct EnvironmentReport: Equatable {
     var geminiInstalled = false
     var geminiRunning = false
     var mainWindow = false
+    var geminiSignedIn: Bool?
     var screenLocked = false
     var displayAsleep = false
     var alias: String?
@@ -18,7 +19,7 @@ struct EnvironmentReport: Equatable {
 
     var ready: Bool {
         accessibilityTrusted && geminiInstalled && geminiRunning && mainWindow
-            && !screenLocked && !displayAsleep && storeReadable
+            && !screenLocked && !displayAsleep && storeReadable && geminiSignedIn != false
     }
 
     func jsonObject() -> [String: Any] {
@@ -28,6 +29,7 @@ struct EnvironmentReport: Equatable {
             "geminiInstalled": geminiInstalled,
             "geminiRunning": geminiRunning,
             "mainWindow": mainWindow,
+            "geminiSignedIn": geminiSignedIn ?? NSNull(),
             "screenLocked": screenLocked,
             "displayAsleep": displayAsleep,
             "alias": alias ?? NSNull(),
@@ -43,10 +45,17 @@ struct EnvironmentReport: Equatable {
     }
 
     func text() -> String {
+        let signedInText: String
+        switch geminiSignedIn {
+        case .some(true): signedInText = "已登录"
+        case .some(false): signedInText = "未登录"
+        case .none: signedInText = "未知"
+        }
         var lines = [
             "\(Product.name) doctor",
             "辅助功能: \(accessibilityTrusted ? "已授权" : "未授权")",
             "Gemini.app: \(geminiInstalled ? "已安装" : "未安装") / \(geminiRunning ? "运行中" : "未运行") / 主窗口 \(mainWindow ? "可读" : "不可读")",
+            "登录: \(signedInText)",
             "锁屏: \(screenLocked ? "是" : "否")  休眠: \(displayAsleep ? "是" : "否")",
             "账号: \(alias ?? "(未知)")（\(aliasSource)）",
             "数据库: \(storePath)  可读: \(storeReadable ? "是" : "否")",
