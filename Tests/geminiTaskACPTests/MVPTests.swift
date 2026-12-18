@@ -12,6 +12,7 @@ final class MVPTests {
         try testSessionStoreRoundTrip()
         testStateDirPrefersNewPrefix()
         testNewEnvPrefixWins()
+        testModelCatalogOrderAndOverride()
         testAcpNegotiationAndPromptText()
         testPermissionDecision()
         testToolCardLabels()
@@ -210,6 +211,27 @@ final class MVPTests {
         XCTAssertEqual(resolved.path, "/tmp/new.store")
         XCTAssertEqual(resolved.alias, "user-new")
         XCTAssertEqual(resolved.aliasSource, "GEMINI_TASK_ACP_USER_ALIAS")
+    }
+
+    func testModelCatalogOrderAndOverride() {
+        XCTAssertEqual(ModelCatalog.names(current: "Neon", environment: [:]), ["Neon", "Hydrogen"])
+        XCTAssertEqual(ModelCatalog.names(current: "Hydrogen", environment: [:]), ["Hydrogen", "Neon"])
+        XCTAssertEqual(ModelCatalog.names(current: "Fast", environment: [:]), ["Fast", "Neon", "Hydrogen"])
+        XCTAssertEqual(
+            ModelCatalog.names(current: "Neon", environment: ["GEMINI_TASK_ACP_MODELS": "Flash, Neon, flash"]),
+            ["Neon", "Flash"]
+        )
+        XCTAssertEqual(
+            ModelCatalog.names(current: nil, environment: ["GEMINI_TASK_ACP_MODELS": "Pro"]),
+            ["Pro"]
+        )
+        let state = ModelCatalog.state(selected: "Hydrogen", environment: [:])
+        let option = state.configOptions[0]
+        XCTAssertEqual(option["id"] as? String, "model")
+        XCTAssertEqual(option["category"] as? String, "model")
+        XCTAssertEqual(option["type"] as? String, "select")
+        XCTAssertEqual(option["currentValue"] as? String, "Hydrogen")
+        XCTAssertEqual(state.models["currentModelId"] as? String, "Hydrogen")
     }
 
     func testAcpNegotiationAndPromptText() {

@@ -14,6 +14,8 @@ struct TurnObservation: Equatable {
 protocol AgentDriver: AnyObject {
     var pollInterval: TimeInterval { get }
     func health() -> EnvironmentReport
+    /// The model label currently shown in Gemini. Does not press Next Model.
+    func currentModelName() -> String?
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String
     func observation(chatUUID: String) -> TurnObservation
     func resolveToolCard(allow: Bool) -> Bool
@@ -44,6 +46,15 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     func health() -> EnvironmentReport {
         sync { healthImpl() }
+    }
+
+    func currentModelName() -> String? {
+        sync {
+            guard AXIsProcessTrusted(), let app = GeminiAX.runningApplication() else { return nil }
+            let application = GeminiAX.applicationElement(pid: app.processIdentifier)
+            guard let window = GeminiAX.mainWindow(in: application) else { return nil }
+            return readModelName(window: window)
+        }
     }
 
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
@@ -996,9 +1007,13 @@ final class MockAgentDriver: AgentDriver {
         report.aliasSource = "mock"
         report.storePath = "mock"
         report.storeReadable = true
-        report.model = "mock"
+        report.model = "Neon"
         report.notes.append("mock driver")
         return report
+    }
+
+    func currentModelName() -> String? {
+        "Neon"
     }
 
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {

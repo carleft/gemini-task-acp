@@ -3,6 +3,7 @@
 
 import json
 import os
+import plistlib
 import select
 import subprocess
 import sys
@@ -23,10 +24,12 @@ def check(condition, detail):
 
 
 class Server:
-    def __init__(self):
+    def __init__(self, extra_env=None):
         self.state = tempfile.TemporaryDirectory(prefix="gemini-task-acp-")
         env = os.environ.copy()
         env["GEMINI_TASK_ACP_STATE_DIR"] = self.state.name
+        if extra_env:
+            env.update(extra_env)
         self.proc = subprocess.Popen(
             [BIN, "acp", "--mock"],
             stdin=subprocess.PIPE,
@@ -116,70 +119,122 @@ def assert_chunks(updates):
         check(isinstance(update["content"]["text"], str) and update["content"]["text"], message)
 
 
+def assert_model_config(result):
+    options = result["configOptions"]
+    model_option = next(item for item in options if item.get("category") == "model")
+    check(model_option["id"] == "model", result)
+    check(model_option["type"] == "select", result)
+    check(model_option["currentValue"], result)
+    check(model_option["options"], result)
+    models = result["models"]
+    check(models["currentModelId"] == model_option["currentValue"], result)
+    check(models["availableModels"], result)
+    return model_option
+
+
 def main():
     check(os.path.isfile(BIN), f"missing {BIN}; run make first")
-    server = Server()
+    auth = tempfile.TemporaryDirectory(prefix="gemini-task-acp-auth-")
+    plist_dir = tempfile.TemporaryDirectory(prefix="gemini-task-acp-plist-")
     try:
-        initialize(server, 2, 1)
-        initialize(server, 1, 2)
-        created = server.request("session/new", {"cwd": "/tmp/gemini-task-acp-mock", "mcpServers": []}, 3)
-        session_id = created["result"]["sessionId"]
-        check(isinstance(session_id, str) and session_id, created)
-
-        server.send({
-            "id": 4,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id,
-                "prompt": [{"type": "text", "text": "hello"}],
-            },
+        authorized = os.path.realpath(auth.name)
+        plist_path = os.path.join(plist_dir.name, "Gemini.plist")
+        with open(plist_path, "wb") as handle:
+            plistlib.dump({"test_connected_folders": [authorized]}, handle)
+        server = Server(extra_env={
+            "GEMINI_TASK_ACP_PLIST": plist_path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
         })
-        finished, updates = collect_turn(server, 4)
-        assert_chunks(updates)
-        check(finished["result"]["stopReason"] == "end_turn", finished)
-
-        server.send({
-            "id": 5,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id,
-                "prompt": [{"type": "text", "text": "second"}],
-            },
-        })
-        server.send({"method": "session/cancel", "params": {"sessionId": session_id}})
-        cancelled, _ = collect_turn(server, 5)
-        check(cancelled["result"]["stopReason"] == "cancelled", cancelled)
-
-        server.send({
-            "id": 6,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id,
-                "prompt": [{"type": "text", "text": "please [mock-approval]"}],
-            },
-        })
-
-        def answer(message):
-            if message.get("method") != "session/request_permission":
-                return False
-            options = message["params"]["options"]
-            kinds = [option["kind"] for option in options]
-            check("allow_once" in kinds and "reject_once" in kinds, message)
-            option_id = next(option["optionId"] for option in options if option["kind"] == "allow_once")
-            server.send({
-                "id": message["id"],
-                "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
-            })
-            return True
-
-        approved, approval_updates = collect_turn(server, 6, on_message=answer)
-        assert_chunks(approval_updates)
-        check(approved["result"]["stopReason"] == "end_turn", approved)
-        text = "".join(message["params"]["update"]["content"]["text"] for message in approval_updates)
-        check("approved" in text, approval_updates)
+        try:
+            run_protocol(server, authorized)
+        finally:
+            server.close()
     finally:
-        server.close()
+        auth.cleanup()
+        plist_dir.cleanup()
     print("acp mock protocol ok")
+
+
+def run_protocol(server, authorized):
+    initialize(server, 2, 1)
+    initialize(server, 1, 2)
+
+    probed = server.request("session/new", {"cwd": "/tmp", "mcpServers": []}, 3)
+    probe_id = probed["result"]["sessionId"]
+    check(isinstance(probe_id, str) and probe_id, probed)
+    assert_model_config(probed["result"])
+
+    switched = server.request("session/set_config_option", {
+        "sessionId": probe_id,
+        "configId": "model",
+        "value": "Hydrogen",
+    }, 4)
+    current = assert_model_config(switched["result"])
+    check(current["currentValue"] == "Hydrogen", switched)
+
+    denied = server.request("session/prompt", {
+        "sessionId": probe_id,
+        "prompt": [{"type": "text", "text": "hello"}],
+    }, 5)
+    check("error" in denied, denied)
+    check("关联的文件夹" in denied["error"]["message"], denied)
+
+    created = server.request("session/new", {"cwd": authorized, "mcpServers": []}, 6)
+    session_id = created["result"]["sessionId"]
+    check(isinstance(session_id, str) and session_id, created)
+    assert_model_config(created["result"])
+
+    server.send({
+        "id": 7,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "hello"}],
+        },
+    })
+    finished, updates = collect_turn(server, 7)
+    assert_chunks(updates)
+    check(finished["result"]["stopReason"] == "end_turn", finished)
+
+    server.send({
+        "id": 8,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "second"}],
+        },
+    })
+    server.send({"method": "session/cancel", "params": {"sessionId": session_id}})
+    cancelled, _ = collect_turn(server, 8)
+    check(cancelled["result"]["stopReason"] == "cancelled", cancelled)
+
+    server.send({
+        "id": 9,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "please [mock-approval]"}],
+        },
+    })
+
+    def answer(message):
+        if message.get("method") != "session/request_permission":
+            return False
+        options = message["params"]["options"]
+        kinds = [option["kind"] for option in options]
+        check("allow_once" in kinds and "reject_once" in kinds, message)
+        option_id = next(option["optionId"] for option in options if option["kind"] == "allow_once")
+        server.send({
+            "id": message["id"],
+            "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
+        })
+        return True
+
+    approved, approval_updates = collect_turn(server, 9, on_message=answer)
+    assert_chunks(approval_updates)
+    check(approved["result"]["stopReason"] == "end_turn", approved)
+    text = "".join(message["params"]["update"]["content"]["text"] for message in approval_updates)
+    check("approved" in text, approval_updates)
 
 
 if __name__ == "__main__":

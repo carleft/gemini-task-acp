@@ -207,11 +207,11 @@ private final class AcpSessionServer {
             if let mode = params["mode"] { result["mode"] = mode }
             transport.respond(id: id, result: result)
         case "session/set_config_option":
-            log("忽略 session/set_config_option")
-            var result: [String: Any] = [:]
-            if let configId = params["configId"] ?? params["id"] { result["configId"] = configId }
-            if let value = params["value"] { result["value"] = value }
-            transport.respond(id: id, result: result)
+            guard requireInitialized(id) else { return }
+            setConfigOption(id: id, params: params)
+        case "session/set_model", "unstable_setSessionModel":
+            guard requireInitialized(id) else { return }
+            setModel(id: id, params: params)
         case "session/close":
             cancel(params)
             transport.respond(id: id, result: [:])
@@ -233,48 +233,23 @@ private final class AcpSessionServer {
             return
         }
         let cwd = FolderAuthResolver.canonical(raw)
-        let folders = FolderAuthResolver.connectedFolders()
-        let mount: String
-        if let found = FolderAuthResolver.bestMount(cwd: cwd, folders: folders) {
-            mount = found
-        } else if mock {
-            mount = cwd
-        } else {
-            let known = folders.isEmpty ? "无" : folders.joined(separator: ", ")
-            transport.respondError(
-                id: id,
-                code: -32602,
-                message: "目录 \(cwd) 不在 Gemini 已授权的父目录里。请打开 Gemini 设置 → 任务 → 关联的文件夹，添加这个目录或其父目录后再创建会话。当前已授权：\(known)"
-            )
-            return
-        }
+        let mount = FolderAuthResolver.bestMount(cwd: cwd, folders: FolderAuthResolver.connectedFolders())
+        let requested = (params["model"] as? String) ?? (params["modelId"] as? String) ?? ""
+        let model = preferredModel(requested: requested)
         let now = Date().timeIntervalSince1970
-        let model = (params["model"] as? String) ?? (params["modelId"] as? String) ?? ""
         let record = SessionRecord(
             sessionId: "sess_" + String(UUID().uuidString.prefix(12)).lowercased(),
             chatUUID: "",
             cwd: cwd,
             mountDir: mount,
-            model: model.trimmingCharacters(in: .whitespacesAndNewlines),
+            model: model,
             title: "",
             createdAt: now,
             updatedAt: now,
             turnCount: 0
         )
         sessions.upsert(record)
-        var result: [String: Any] = ["sessionId": record.sessionId]
-        if !record.model.isEmpty {
-            result["models"] = [
-                "currentModelId": record.model,
-                "availableModels": [["modelId": record.model, "name": record.model]],
-            ]
-        } else if let current = driver.health().model, !current.isEmpty {
-            result["models"] = [
-                "currentModelId": current,
-                "availableModels": [["modelId": current, "name": current]],
-            ]
-        }
-        transport.respond(id: id, result: result)
+        transport.respond(id: id, result: sessionResult(record, includeID: true))
     }
 
     private func resumeSession(id: Any, params: [String: Any]) {
@@ -295,8 +270,86 @@ private final class AcpSessionServer {
             }
         }
         record.updatedAt = Date().timeIntervalSince1970
+        if record.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            record.model = preferredModel(requested: "")
+        }
+        sessions.upsert(record)
+        transport.respond(id: id, result: sessionResult(record, includeID: false))
+    }
+
+    private func setConfigOption(id: Any, params: [String: Any]) {
+        let configID = ((params["configId"] as? String) ?? (params["id"] as? String) ?? "model")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard configID.isEmpty || configID == "model" else {
+            transport.respondError(id: id, code: -32602, message: "未知配置项 \(configID)")
+            return
+        }
+        guard let model = configValue(params) else {
+            transport.respondError(id: id, code: -32602, message: "session/set_config_option 需要模型 value")
+            return
+        }
+        guard var record = storedSession(params) else {
+            transport.respondError(id: id, code: -32002, message: "未知会话")
+            return
+        }
+        record.model = model
+        record.updatedAt = Date().timeIntervalSince1970
+        sessions.upsert(record)
+        let state = ModelCatalog.state(selected: model)
+        transport.respond(id: id, result: ["configOptions": state.configOptions, "models": state.models])
+    }
+
+    private func setModel(id: Any, params: [String: Any]) {
+        guard let model = configValue(params) else {
+            transport.respondError(id: id, code: -32602, message: "需要 modelId")
+            return
+        }
+        guard var record = storedSession(params) else {
+            transport.respondError(id: id, code: -32002, message: "未知会话")
+            return
+        }
+        record.model = model
+        record.updatedAt = Date().timeIntervalSince1970
         sessions.upsert(record)
         transport.respond(id: id, result: [:])
+    }
+
+    private func storedSession(_ params: [String: Any]) -> SessionRecord? {
+        guard let sessionId = params["sessionId"] as? String else { return nil }
+        return sessions.get(sessionId)
+    }
+
+    private func configValue(_ params: [String: Any]) -> String? {
+        let raw = (params["value"] as? String) ?? (params["modelId"] as? String) ?? (params["model"] as? String)
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func preferredModel(requested: String) -> String {
+        let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let live = driver.currentModelName()?.trimmingCharacters(in: .whitespacesAndNewlines), !live.isEmpty {
+            return live
+        }
+        return ModelCatalog.names(current: nil).first ?? ModelCatalog.builtInTiers[0]
+    }
+
+    private func sessionResult(_ record: SessionRecord, includeID: Bool) -> [String: Any] {
+        let state = ModelCatalog.state(selected: record.model)
+        var result: [String: Any] = [
+            "configOptions": state.configOptions,
+            "models": state.models,
+        ]
+        if includeID {
+            result["sessionId"] = record.sessionId
+        }
+        return result
+    }
+
+    private func unauthorizedMessage(cwd: String) -> String {
+        let folders = FolderAuthResolver.connectedFolders()
+        let known = folders.isEmpty ? "无" : folders.joined(separator: ", ")
+        return "目录 \(cwd) 不在 Gemini 已授权的父目录里。请打开 Gemini 设置 → 任务 → 关联的文件夹，添加这个目录或其父目录后再派发任务。当前已授权：\(known)"
     }
 
     private func startPrompt(id: Any, params: [String: Any]) {
@@ -309,6 +362,15 @@ private final class AcpSessionServer {
             transport.respondError(id: id, code: -32602, message: "prompt 里没有可用的 text、resource 或 resource_link")
             return
         }
+        var ready = record
+        if ready.chatUUID.isEmpty {
+            guard let mount = FolderAuthResolver.bestMount(cwd: ready.cwd, folders: FolderAuthResolver.connectedFolders()) else {
+                transport.respondError(id: id, code: -32602, message: unauthorizedMessage(cwd: ready.cwd))
+                return
+            }
+            ready.mountDir = mount
+            sessions.upsert(ready)
+        }
         let control = TurnControl()
         lock.lock()
         if active[sessionId] != nil {
@@ -320,7 +382,7 @@ private final class AcpSessionServer {
         lock.unlock()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let outcome = self.runTurn(record: record, text: text, control: control)
+            let outcome = self.runTurn(record: ready, text: text, control: control)
             self.lock.lock()
             self.active[sessionId] = nil
             self.lock.unlock()
@@ -347,7 +409,7 @@ private final class AcpSessionServer {
         do {
             chatUUID = try driver.submit(
                 existingChatUUID: stored.chatUUID,
-                mountDir: firstTurn ? stored.mountDir : "",
+                mountDir: firstTurn ? (stored.mountDir ?? "") : "",
                 model: stored.model,
                 prompt: prompt
             )
