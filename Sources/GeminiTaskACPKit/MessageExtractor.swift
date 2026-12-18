@@ -270,6 +270,8 @@ struct ExtractedTurn: Equatable {
 struct MessageSnapshot: Equatable {
     var turn: ExtractedTurn
     var rowCount: Int
+    /// Rows in this tree whose extract saw `Copy response`.
+    var copyRowCount: Int
 }
 
 /// One accessibility node, so card and thought parsing can be tested without Gemini.
@@ -336,7 +338,8 @@ enum MessageExtractor {
         var chosen = latestAssistant(parsed)
         chosen.hasStopButton = containsStop(window, depth: 0)
         chosen.waitingForInput = chosen.waitingForInput || parsed.contains { $0.part.waitingForInput }
-        return MessageSnapshot(turn: chosen, rowCount: rows.count)
+        let copyRowCount = parsed.filter(\.part.hasCopyResponse).count
+        return MessageSnapshot(turn: chosen, rowCount: rows.count, copyRowCount: copyRowCount)
     }
 
     /// `1.0` is the bottom of the message list. A missing value still needs a pull

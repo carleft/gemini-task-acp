@@ -7,13 +7,16 @@ struct TurnBaseline: Equatable {
     var rowCount: Int
     var assistantIndex: Int
     var assistantByteSize: Int
+    /// Rows in the current tree that expose `Copy response`.
+    var copyRowCount: Int = 0
 
     static let empty = TurnBaseline(
         answerText: "",
         thoughtText: "",
         rowCount: 0,
         assistantIndex: 0,
-        assistantByteSize: 0
+        assistantByteSize: 0,
+        copyRowCount: 0
     )
 }
 
@@ -25,6 +28,8 @@ struct FollowUpSample: Equatable {
     var assistantByteSize: Int
     var stopVisible: Bool
     var hasCopyResponse: Bool = false
+    /// Rows in the current tree that expose `Copy response`.
+    var copyRowCount: Int = 0
 }
 
 struct FollowUpView: Equatable {
@@ -36,12 +41,13 @@ struct FollowUpView: Equatable {
 }
 
 /// A follow-up keeps reading the previous assistant row until Gemini paints the new one.
-/// That previous text must not enter the stream until this turn is confirmed, because a
-/// later replacement is not a prefix and the diff engine would keep the stale reply.
-/// Confirmation is sticky: the store cursor moved and a copy row or a new row is on
-/// screen, or Stop has gone and the list grew a row that still has Copy response.
-/// A thought row while Stop is showing is not confirmation, so an identical reply can
-/// be published once the new message is actually there.
+/// That previous text must not enter the stream, because a later replacement is not a
+/// prefix and the diff engine would keep the stale reply.
+/// While Stop is visible and the body still matches the baseline, the old reply stays
+/// blocked. The store index and the row count both move before the new message does,
+/// and `hasCopyResponse` is still true on the previous row.
+/// A different non-empty body is this turn immediately. The same body is this turn only
+/// after a new `Copy response` row is on screen and Stop is gone.
 struct FollowUpGate: Equatable {
     private var sawStop = false
     private var sawThought = false
@@ -58,13 +64,14 @@ struct FollowUpGate: Equatable {
         let newRow = sample.rowCount > baseline.rowCount
         let newIndex = sample.assistantIndex > baseline.assistantIndex
         let newBytes = baseline.assistantByteSize > 0 && sample.assistantByteSize != baseline.assistantByteSize
-        let indexConfirmed = newIndex && (sample.hasCopyResponse || newRow)
-        let rowConfirmed = newRow && sample.hasCopyResponse && !sample.stopVisible
-        if !answer.isEmpty && (indexConfirmed || rowConfirmed) {
+        let newCopy = sample.copyRowCount > baseline.copyRowCount
+        if !answer.isEmpty && answer != baseAnswer {
+            enteredNewReply = true
+        } else if !answer.isEmpty && newCopy && !sample.stopVisible {
             enteredNewReply = true
         }
         let hasPrior = !baseAnswer.isEmpty
-        let showingPrior = hasPrior && answer == baseAnswer && !enteredNewReply
+        let showingPrior = hasPrior && answer == baseAnswer && (sample.stopVisible || !enteredNewReply)
         let freshAnswer = !answer.isEmpty && !showingPrior
         let sawNewMessage = enteredNewReply || freshAnswer || sawStop || sawThought || newRow || newIndex || newBytes
         let publishThought = thought == baseThought ? "" : sample.thoughtText
