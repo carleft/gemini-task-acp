@@ -714,4 +714,155 @@ final class MVPTests {
             "图标 后"
         )
     }
+
+    func testIdenticalFollowUpPublishesAndEnds() {
+        let baseline = TurnBaseline(
+            answerText: "pong",
+            thoughtText: "",
+            rowCount: 2,
+            assistantIndex: 1,
+            assistantByteSize: 4
+        )
+        var gate = FollowUpGate()
+        let held = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "pong",
+            thoughtText: "",
+            rowCount: 2,
+            assistantIndex: 1,
+            assistantByteSize: 4,
+            stopVisible: false,
+            hasCopyResponse: true
+        ))
+        XCTAssertEqual(held.markdown, "")
+        XCTAssertTrue(held.blocksFinish)
+
+        let thinking = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "pong",
+            thoughtText: "Thinking it through",
+            rowCount: 3,
+            assistantIndex: 1,
+            assistantByteSize: 4,
+            stopVisible: true,
+            hasCopyResponse: true
+        ))
+        XCTAssertEqual(thinking.markdown, "")
+        XCTAssertTrue(thinking.blocksFinish)
+
+        let again = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "pong",
+            thoughtText: "",
+            rowCount: 4,
+            assistantIndex: 2,
+            assistantByteSize: 4,
+            stopVisible: false,
+            hasCopyResponse: true
+        ))
+        XCTAssertEqual(again.markdown, "pong")
+        XCTAssertFalse(again.blocksFinish)
+        XCTAssertTrue(again.sawNewMessage)
+
+        var byRow = FollowUpGate()
+        _ = byRow.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "pong",
+            thoughtText: "",
+            rowCount: 2,
+            assistantIndex: 1,
+            assistantByteSize: 4,
+            stopVisible: true,
+            hasCopyResponse: true
+        ))
+        let rowOnly = byRow.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "pong",
+            thoughtText: "",
+            rowCount: 4,
+            assistantIndex: 1,
+            assistantByteSize: 4,
+            stopVisible: false,
+            hasCopyResponse: true
+        ))
+        XCTAssertEqual(rowOnly.markdown, "pong")
+        XCTAssertFalse(rowOnly.blocksFinish)
+
+        var engine = StreamingDiffEngine()
+        var end = TurnEndGate(emptyWait: 6)
+        let chunk = engine.push(StreamSample(text: again.markdown, stopVisible: false, byteSize: 4, now: 3))
+        XCTAssertEqual(chunk.delta, "pong")
+        XCTAssertEqual(chunk.emitted, "pong")
+        let arming = engine.push(StreamSample(text: "pong", stopVisible: false, byteSize: 4, now: 3.2))
+        XCTAssertFalse(arming.finished)
+        let settled = engine.push(StreamSample(text: "pong", stopVisible: false, byteSize: 4, now: 3.8))
+        XCTAssertTrue(settled.finished)
+        XCTAssertTrue(end.ready(
+            stopVisible: false,
+            answerEmpty: false,
+            waiting: false,
+            approving: false,
+            updateFinished: settled.finished,
+            now: 3.8
+        ))
+        XCTAssertFalse(again.blocksFinish)
+    }
+
+    func testReflowKeepsTheFinalMarkdown() {
+        let draft = "Looking through the folder, the writeup is next."
+        let table = """
+        | 工程 | 简介 |
+        |---|---|
+        | gemini-task-acp | bridge |
+        | other | demo |
+        """
+        var engine = StreamingDiffEngine()
+        let opened = engine.push(StreamSample(text: draft, stopVisible: true, byteSize: 10, now: 0))
+        XCTAssertEqual(opened.delta, draft)
+        let flicker = engine.push(StreamSample(text: table, stopVisible: false, byteSize: 80, now: 1))
+        XCTAssertEqual(flicker.delta, "")
+        XCTAssertTrue(flicker.ignoredGlitch)
+        XCTAssertFalse(flicker.reflowed)
+        XCTAssertFalse(flicker.finished)
+        XCTAssertEqual(flicker.emitted, draft)
+        let stable = engine.push(StreamSample(text: table, stopVisible: false, byteSize: 80, now: 1.2))
+        XCTAssertTrue(stable.reflowed)
+        XCTAssertFalse(stable.ignoredGlitch)
+        XCTAssertEqual(stable.delta, "\n\n" + table)
+        XCTAssertEqual(stable.authoritative, table)
+        XCTAssertTrue(stable.emitted.contains("| gemini-task-acp | bridge |"))
+        let repeated = engine.push(StreamSample(text: table, stopVisible: false, byteSize: 80, now: 1.4))
+        XCTAssertEqual(repeated.delta, "")
+        XCTAssertFalse(repeated.reflowed)
+
+        let head = "AI 目录下的工程如下。\n\n"
+        let transitional = head + "先给一个过渡句，表格还在整理，终稿马上替换这一行。"
+        let rewritten = head + "| 工程 | 简介 |\n|---|---|\n| gemini-task-acp | bridge |"
+        var shared = StreamingDiffEngine()
+        _ = shared.push(StreamSample(text: transitional, stopVisible: false, byteSize: 20, now: 0))
+        let patched = shared.push(
+            StreamSample(text: rewritten, stopVisible: false, byteSize: 40, now: 1),
+            commitReflow: true
+        )
+        XCTAssertTrue(patched.reflowed)
+        XCTAssertEqual(patched.delta, "| 工程 | 简介 |\n|---|---|\n| gemini-task-acp | bridge |")
+        XCTAssertEqual(patched.authoritative, rewritten)
+        XCTAssertFalse(patched.delta.hasPrefix("\n\n"))
+
+        var late = StreamingDiffEngine()
+        _ = late.push(StreamSample(text: draft, stopVisible: false, byteSize: 10, now: 0))
+        let forced = late.push(
+            StreamSample(text: table, stopVisible: false, byteSize: 80, now: 2),
+            commitReflow: true
+        )
+        XCTAssertTrue(forced.reflowed)
+        XCTAssertTrue(forced.delta.contains("| gemini-task-acp | bridge |"))
+        XCTAssertEqual(forced.authoritative, table)
+
+        var rolled = StreamingDiffEngine()
+        _ = rolled.push(StreamSample(text: "hello world", stopVisible: false, byteSize: 11, now: 0))
+        let cut = rolled.push(
+            StreamSample(text: "hello", stopVisible: false, byteSize: 5, now: 1),
+            commitReflow: true
+        )
+        XCTAssertTrue(cut.ignoredGlitch)
+        XCTAssertFalse(cut.reflowed)
+        XCTAssertEqual(cut.delta, "")
+        XCTAssertEqual(cut.emitted, "hello world")
+    }
 }

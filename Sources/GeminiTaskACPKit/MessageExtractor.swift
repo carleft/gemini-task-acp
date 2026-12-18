@@ -20,12 +20,18 @@ struct StreamUpdate: Equatable {
     var authoritative: String
     var finished: Bool
     var ignoredGlitch: Bool
+    /// The visible body replaced the pushed text and the replacement was delivered.
+    var reflowed: Bool = false
 }
 
 /// Prefix diffs for the last assistant row.
 /// An empty read or a short truncation keeps the previous text.
 /// A mild tail reorder (long common prefix, at most 16 characters of drift)
 /// does not append a broken delta.
+/// A non-prefix body that is unchanged for two polls, or that appears on the
+/// final read, is delivered from the common prefix. A tiny overlap is separated
+/// with a blank line so the final markdown is not dropped. One differing frame
+/// holds finish until the next poll confirms or discards it.
 /// The turn is finished once `stop_button` is gone and both the text and `ZBYTESIZE`
 /// stay unchanged for `settle` (500ms).
 /// One Gemini thought line at a time. A replacement is appended on its own line
@@ -109,15 +115,29 @@ struct StreamingDiffEngine: Equatable {
     private(set) var authoritative = ""
     private var calmSince: TimeInterval = -1
     private var byteSize = Int.min
+    private var reflowCandidate = ""
+    private var reflowStreak = 0
 
-    mutating func push(_ sample: StreamSample, settle: TimeInterval = 0.5) -> StreamUpdate {
+    /// `commitReflow` is the confirmation read before `end_turn`. A non-prefix body
+    /// there is delivered immediately instead of waiting for a second identical poll.
+    mutating func push(_ sample: StreamSample, settle: TimeInterval = 0.5, commitReflow: Bool = false) -> StreamUpdate {
         // Gemini paints "Thinking it through" in the assistant row before the answer
         // replaces it. That status is not a prefix of the answer, so emitting it
         // would stick, and treating the replacement as an AX glitch would end the turn early.
         let text = Self.isPlaceholder(sample.text) ? "" : sample.text
-        let decision = Self.delta(emitted: emitted, current: text)
+        let decision = Self.classify(
+            emitted: emitted,
+            current: text,
+            candidate: reflowCandidate,
+            streak: reflowStreak,
+            force: commitReflow
+        )
+        reflowCandidate = decision.candidate
+        reflowStreak = decision.streak
         var changed = false
-        if decision.glitch {
+        if decision.holding {
+            calmSince = -1
+        } else if decision.glitch {
             // Transient AX miss. Leave the timer alone when we already have text.
         } else if decision.emitted != emitted || decision.authoritative != authoritative {
             emitted = decision.emitted
@@ -129,12 +149,13 @@ struct StreamingDiffEngine: Equatable {
             byteSize = sample.byteSize
             byteChanged = true
         }
-        if sample.stopVisible || changed || byteChanged {
+        if !decision.holding && (sample.stopVisible || changed || byteChanged) {
             calmSince = -1
-        } else if calmSince < 0 {
+        } else if !decision.holding && calmSince < 0 {
             calmSince = sample.now
         }
-        let finished = !sample.stopVisible
+        let finished = !decision.holding
+            && !sample.stopVisible
             && !authoritative.isEmpty
             && calmSince >= 0
             && sample.now - calmSince >= settle
@@ -143,7 +164,8 @@ struct StreamingDiffEngine: Equatable {
             emitted: emitted,
             authoritative: authoritative,
             finished: finished,
-            ignoredGlitch: decision.glitch
+            ignoredGlitch: decision.glitch,
+            reflowed: decision.reflowed
         )
     }
 
@@ -162,21 +184,69 @@ struct StreamingDiffEngine: Equatable {
         return placeholders.contains(trimmed)
     }
 
-    static func delta(emitted: String, current: String) -> (delta: String, emitted: String, authoritative: String, glitch: Bool) {
+    private struct DiffChoice {
+        var delta = ""
+        var emitted = ""
+        var authoritative = ""
+        var glitch = false
+        var reflowed = false
+        var holding = false
+        var candidate = ""
+        var streak = 0
+    }
+
+    /// Empty reads and short rollbacks stay glitches. A non-prefix body is held for
+    /// one poll, then appended. `force` is the last read before `end_turn`.
+    private static func classify(
+        emitted: String,
+        current: String,
+        candidate: String,
+        streak: Int,
+        force: Bool
+    ) -> DiffChoice {
         if current.isEmpty && !emitted.isEmpty {
-            return ("", emitted, emitted, true)
+            return DiffChoice(emitted: emitted, authoritative: emitted, glitch: true)
         }
         if current.hasPrefix(emitted) {
-            return (String(current.dropFirst(emitted.count)), current, current, false)
+            return DiffChoice(
+                delta: String(current.dropFirst(emitted.count)),
+                emitted: current,
+                authoritative: current
+            )
         }
-        if !current.isEmpty && emitted.hasPrefix(current) {
-            return ("", emitted, emitted, true)
+        if emitted.hasPrefix(current) {
+            return DiffChoice(emitted: emitted, authoritative: emitted, glitch: true)
         }
         let shared = commonPrefixCount(emitted, current)
         if shared >= 8 && emitted.count - shared <= 16 {
-            return ("", emitted, current, false)
+            return DiffChoice(emitted: emitted, authoritative: current)
         }
-        return ("", emitted, emitted, true)
+        let nextStreak = current == candidate ? streak + 1 : 1
+        if nextStreak >= 2 || force {
+            return DiffChoice(
+                delta: reflowDelta(emitted: emitted, current: current, shared: shared),
+                emitted: current,
+                authoritative: current,
+                reflowed: true
+            )
+        }
+        return DiffChoice(
+            emitted: emitted,
+            authoritative: emitted,
+            glitch: true,
+            holding: true,
+            candidate: current,
+            streak: nextStreak
+        )
+    }
+
+    /// Shared head: send only the unsent tail. Almost no overlap: keep the previous
+    /// chunk and append the whole final body after a blank line.
+    private static func reflowDelta(emitted: String, current: String, shared: Int) -> String {
+        if shared < 8 {
+            return emitted.isEmpty ? current : "\n\n" + current
+        }
+        return String(current.dropFirst(shared))
     }
 
     private static func commonPrefixCount(_ lhs: String, _ rhs: String) -> Int {

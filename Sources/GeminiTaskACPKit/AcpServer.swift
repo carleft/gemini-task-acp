@@ -505,8 +505,30 @@ private final class AcpSessionServer {
                     sessionId: stored.sessionId,
                     thought: &thought,
                     answer: &answer,
-                    now: finalNow
+                    now: finalNow,
+                    commitReflow: true
                 )
+                if finalUpdate.reflowed
+                    && !finalSample.stopVisible
+                    && !finalSample.blocksFinish
+                    && finalSample.approval == nil
+                    && !finalSample.waitingForInput
+                    && !permissions.blocksFinish(
+                        cardVisible: false,
+                        stopVisible: finalSample.stopVisible,
+                        answer: finalSample.markdown,
+                        byteSize: finalSample.byteSize,
+                        now: finalNow
+                    ) {
+                    if control.isCancelled() {
+                        _ = driver.stopConversation(chatUUID: chatUUID)
+                        return .stop("cancelled")
+                    }
+                    stored.updatedAt = Date().timeIntervalSince1970
+                    sessions.upsert(stored)
+                    turnLog.event("stopReason=end_turn because=reflow \(observationLine(finalSample))")
+                    return .stop("end_turn")
+                }
                 let changed = finalSample.markdown != sample.markdown || finalSample.thoughtText != sample.thoughtText
                 if changed || !readyToFinish(finalSample, update: finalUpdate, gate: &gate, now: finalNow) {
                     Thread.sleep(forTimeInterval: driver.pollInterval)
@@ -575,7 +597,8 @@ private final class AcpSessionServer {
         sessionId: String,
         thought: inout ThoughtStream,
         answer: inout StreamingDiffEngine,
-        now: TimeInterval
+        now: TimeInterval,
+        commitReflow: Bool = false
     ) -> StreamUpdate {
         let thoughtDelta = thought.push(sample.thoughtText)
         if !thoughtDelta.isEmpty {
@@ -587,7 +610,10 @@ private final class AcpSessionServer {
             stopVisible: sample.stopVisible || answerEmpty || sample.approval != nil,
             byteSize: sample.byteSize,
             now: now
-        ))
+        ), commitReflow: commitReflow)
+        if update.reflowed {
+            turnLog.event("answer_reflow chars=\(update.authoritative.count)")
+        }
         if !update.delta.isEmpty {
             emit(sessionId: sessionId, kind: "agent_message_chunk", text: update.delta)
         }
