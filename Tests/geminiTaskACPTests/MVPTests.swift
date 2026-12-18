@@ -9,6 +9,8 @@ final class MVPTests {
         testMessageFencesPreferClosedDescription()
         testDiffPrefixGlitchAndFinish()
         testPlaceholderWaitsForAnswer()
+        testThoughtReplacementKeepsSteps()
+        testFoldHeaderAndEndGate()
         try testSessionStoreRoundTrip()
         testStateDirPrefersNewPrefix()
         testNewEnvPrefixWins()
@@ -162,6 +164,31 @@ final class MVPTests {
         XCTAssertTrue(settled.finished)
         XCTAssertTrue(StreamingDiffEngine.isPlaceholder("Thinking it through…"))
         XCTAssertFalse(StreamingDiffEngine.isPlaceholder("pong"))
+    }
+
+    func testThoughtReplacementKeepsSteps() {
+        var stream = ThoughtStream()
+        XCTAssertEqual(stream.push("Thinking it through"), "Thinking it through")
+        XCTAssertEqual(stream.push("Thinking it through"), "")
+        XCTAssertEqual(stream.push("Listing your T3 files..."), "\nListing your T3 files...")
+        XCTAssertEqual(stream.push("Listing your T3 files... done"), " done")
+        XCTAssertEqual(stream.push("列出 .t3 目录下的配置文件"), "\n列出 .t3 目录下的配置文件")
+        XCTAssertTrue(stream.history.contains("Thinking it through"))
+        XCTAssertTrue(stream.history.contains("列出 .t3 目录下的配置文件"))
+    }
+
+    func testFoldHeaderAndEndGate() {
+        let split = MessageExtractor.splitFoldHeader("Sent the requested pong character.\n\npong")
+        XCTAssertEqual(split.header, "Sent the requested pong character.")
+        XCTAssertEqual(split.body, "pong")
+        XCTAssertTrue(MessageExtractor.isProgressLine("Listing directories for your configuration files"))
+        XCTAssertTrue(MessageExtractor.isProgressLine("列出 .t3 目录下的配置文件"))
+        XCTAssertFalse(MessageExtractor.isProgressLine("当前 ~/.t3 目录下的配置主要分布在核心设置"))
+        var gate = TurnEndGate(emptyWait: 4)
+        XCTAssertTrue(gate.holdingForAnswer(stopVisible: false, answerEmpty: true, now: 10))
+        XCTAssertTrue(gate.holdingForAnswer(stopVisible: false, answerEmpty: true, now: 13))
+        XCTAssertFalse(gate.holdingForAnswer(stopVisible: false, answerEmpty: true, now: 14.1))
+        XCTAssertFalse(gate.holdingForAnswer(stopVisible: false, answerEmpty: false, now: 20))
     }
 
     func testSessionStoreRoundTrip() throws {

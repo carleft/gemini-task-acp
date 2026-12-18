@@ -110,13 +110,18 @@ def collect_turn(server, request_id, on_message=None, timeout=8):
         raise ProtocolError(message)
 
 
-def assert_chunks(updates):
+def assert_chunks(updates, require_thought=False):
     check(updates, updates)
+    kinds = set()
     for message in updates:
         update = message["params"]["update"]
-        check(update["sessionUpdate"] == "agent_message_chunk", message)
+        kinds.add(update["sessionUpdate"])
+        check(update["sessionUpdate"] in ("agent_message_chunk", "agent_thought_chunk"), message)
         check(update["content"]["type"] == "text", message)
         check(isinstance(update["content"]["text"], str) and update["content"]["text"], message)
+    check("agent_message_chunk" in kinds, updates)
+    if require_thought:
+        check("agent_thought_chunk" in kinds, updates)
 
 
 def assert_model_config(result):
@@ -193,7 +198,7 @@ def run_protocol(server, authorized):
         },
     })
     finished, updates = collect_turn(server, 7)
-    assert_chunks(updates)
+    assert_chunks(updates, require_thought=True)
     check(finished["result"]["stopReason"] == "end_turn", finished)
 
     server.send({

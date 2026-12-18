@@ -429,7 +429,9 @@ private final class AcpSessionServer {
         }
         sessions.upsert(stored)
 
-        var engine = StreamingDiffEngine()
+        var thought = ThoughtStream()
+        var answer = StreamingDiffEngine()
+        var gate = TurnEndGate()
         var asked: String?
         var lastLog = Date.distantPast
         let deadline = Date().addingTimeInterval(180)
@@ -439,9 +441,10 @@ private final class AcpSessionServer {
                 return .stop("cancelled")
             }
             let sample = driver.observation(chatUUID: chatUUID)
+            let now = Date().timeIntervalSince1970
             if Date().timeIntervalSince(lastLog) > 2 {
                 lastLog = Date()
-                log("observe chars=\(sample.markdown.count) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.toolCommand ?? "-")")
+                log("observe thought=\(sample.thoughtText.count) answer=\(sample.markdown.count) copy=\(sample.hasCopyResponse) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.toolCommand ?? "-")")
             }
             if let command = sample.toolCommand {
                 if asked != command {
@@ -460,16 +463,21 @@ private final class AcpSessionServer {
                 continue
             }
             asked = nil
-            let update = engine.push(StreamSample(
-                text: sample.markdown,
-                stopVisible: sample.stopVisible,
-                byteSize: sample.byteSize,
-                now: Date().timeIntervalSince1970
-            ))
-            if !update.delta.isEmpty {
-                emitChunk(sessionId: stored.sessionId, text: update.delta)
-            }
-            if update.finished {
+            let update = publish(sample, sessionId: stored.sessionId, thought: &thought, answer: &answer, now: now)
+            if readyToFinish(sample, update: update, gate: &gate, now: now) {
+                let finalSample = driver.observation(chatUUID: chatUUID)
+                let finalUpdate = publish(
+                    finalSample,
+                    sessionId: stored.sessionId,
+                    thought: &thought,
+                    answer: &answer,
+                    now: Date().timeIntervalSince1970
+                )
+                let changed = finalSample.markdown != sample.markdown || finalSample.thoughtText != sample.thoughtText
+                if changed || !readyToFinish(finalSample, update: finalUpdate, gate: &gate, now: Date().timeIntervalSince1970) {
+                    Thread.sleep(forTimeInterval: driver.pollInterval)
+                    continue
+                }
                 if control.isCancelled() {
                     _ = driver.stopConversation(chatUUID: chatUUID)
                     return .stop("cancelled")
@@ -521,11 +529,49 @@ private final class AcpSessionServer {
         }
     }
 
-    private func emitChunk(sessionId: String, text: String) {
+    private func publish(
+        _ sample: TurnObservation,
+        sessionId: String,
+        thought: inout ThoughtStream,
+        answer: inout StreamingDiffEngine,
+        now: TimeInterval
+    ) -> StreamUpdate {
+        let thoughtDelta = thought.push(sample.thoughtText)
+        if !thoughtDelta.isEmpty {
+            emit(sessionId: sessionId, kind: "agent_thought_chunk", text: thoughtDelta)
+        }
+        let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let update = answer.push(StreamSample(
+            text: sample.markdown,
+            stopVisible: sample.stopVisible || answerEmpty,
+            byteSize: sample.byteSize,
+            now: now
+        ))
+        if !update.delta.isEmpty {
+            emit(sessionId: sessionId, kind: "agent_message_chunk", text: update.delta)
+        }
+        return update
+    }
+
+    private func readyToFinish(
+        _ sample: TurnObservation,
+        update: StreamUpdate,
+        gate: inout TurnEndGate,
+        now: TimeInterval
+    ) -> Bool {
+        let empty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if gate.holdingForAnswer(stopVisible: sample.stopVisible, answerEmpty: empty, now: now) {
+            return false
+        }
+        if empty { return !sample.stopVisible }
+        return update.finished && !sample.stopVisible
+    }
+
+    private func emit(sessionId: String, kind: String, text: String) {
         transport.notify(method: "session/update", params: [
             "sessionId": sessionId,
             "update": [
-                "sessionUpdate": "agent_message_chunk",
+                "sessionUpdate": kind,
                 "content": [
                     "type": "text",
                     "text": text,
