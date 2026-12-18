@@ -23,6 +23,8 @@ final class MVPTests {
         testCatalogCardsWaitingAndNoise()
         testStaticAnswerAndCodeWidget()
         try testTurnLogRollsAndReplaces()
+        testFollowUpKeepsThePreviousAnswerOut()
+        testObjectReplacementIsStripped()
     }
 
     func testFolderBookmarkPicksDeepestParent() throws {
@@ -566,5 +568,150 @@ final class MVPTests {
         let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
         XCTAssertEqual(lines.count, 200)
         XCTAssertTrue(text.contains("thoughtLen=209"))
+    }
+
+    func testFollowUpKeepsThePreviousAnswerOut() {
+        let denial = "当前会话只连接了 `.t3`，没有权限读取 /Users/carlzuo/Projects/AI"
+        let table = """
+        /Users/carlzuo/Projects/AI 目录下共有 **12** 个工程目录：
+
+        | 工程 | 简介 |
+        |---|---|
+        | gemini-task-acp | bridge |
+        """
+        let baseline = TurnBaseline(
+            answerText: denial,
+            thoughtText: "Checking project folders in the AI directory",
+            rowCount: 4,
+            assistantIndex: 4,
+            assistantByteSize: 1646
+        )
+        let rows = MessageExtractor.latestAssistant([
+            (y: -2272, part: ExtractedTurn(
+                thoughtText: "",
+                answerText: "[Working Directory: /Users/carlzuo/.t3]",
+                hasCopyResponse: false,
+                hasStopButton: false
+            )),
+            (y: -1740, part: ExtractedTurn(
+                thoughtText: "Checking project folders in the AI directory",
+                answerText: "",
+                hasCopyResponse: true,
+                hasStopButton: false
+            )),
+            (y: -1103, part: ExtractedTurn(
+                thoughtText: "old step",
+                answerText: denial,
+                hasCopyResponse: true,
+                hasStopButton: false
+            )),
+            (y: -278, part: ExtractedTurn(
+                thoughtText: "Listed 12 projects",
+                answerText: table,
+                hasCopyResponse: true,
+                hasStopButton: false
+            )),
+        ])
+        XCTAssertEqual(rows.answerText, table)
+        XCTAssertTrue(MessageExtractor.contentNeedsTailScroll(0.2))
+        XCTAssertTrue(MessageExtractor.contentNeedsTailScroll(nil))
+        XCTAssertFalse(MessageExtractor.contentNeedsTailScroll(1))
+
+        var gate = FollowUpGate()
+        let stuck = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: denial,
+            thoughtText: baseline.thoughtText,
+            rowCount: 4,
+            assistantIndex: 4,
+            assistantByteSize: 1646,
+            stopVisible: false
+        ))
+        XCTAssertEqual(stuck.markdown, "")
+        XCTAssertEqual(stuck.thoughtText, "")
+        XCTAssertTrue(stuck.blocksFinish)
+        XCTAssertFalse(stuck.sawNewMessage)
+
+        let thinking = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: denial,
+            thoughtText: "Checking project folders in the AI directory\nListing the twelve projects",
+            rowCount: 5,
+            assistantIndex: 4,
+            assistantByteSize: 8000,
+            stopVisible: true
+        ))
+        XCTAssertEqual(thinking.markdown, "")
+        XCTAssertTrue(thinking.blocksFinish)
+        XCTAssertTrue(thinking.sawNewMessage)
+        XCTAssertTrue(thinking.thoughtText.contains("Listing the twelve projects"))
+        XCTAssertFalse(thinking.markdown.contains("没有权限"))
+
+        var engine = StreamingDiffEngine()
+        var end = TurnEndGate(emptyWait: 6)
+        let held = engine.push(StreamSample(text: thinking.markdown, stopVisible: true, byteSize: 8000, now: 1))
+        XCTAssertEqual(held.delta, "")
+        XCTAssertEqual(held.emitted, "")
+        let wouldFinish = !thinking.blocksFinish && end.ready(
+            stopVisible: false,
+            answerEmpty: held.emitted.isEmpty,
+            waiting: false,
+            approving: false,
+            updateFinished: held.finished,
+            now: 20
+        )
+        XCTAssertFalse(wouldFinish)
+
+        let fresh = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: table,
+            thoughtText: "Listed 12 projects",
+            rowCount: 6,
+            assistantIndex: 8,
+            assistantByteSize: 12115,
+            stopVisible: false
+        ))
+        XCTAssertEqual(fresh.markdown, table)
+        XCTAssertFalse(fresh.blocksFinish)
+        XCTAssertFalse(fresh.markdown.contains("没有权限"))
+        XCTAssertFalse(fresh.markdown.contains("\u{FFFC}"))
+        let chunk = engine.push(StreamSample(text: fresh.markdown, stopVisible: false, byteSize: 12115, now: 21))
+        XCTAssertEqual(chunk.delta, table)
+        XCTAssertEqual(chunk.emitted, table)
+
+        var poisoned = StreamingDiffEngine()
+        _ = poisoned.push(StreamSample(text: denial, stopVisible: false, byteSize: 1646, now: 0))
+        let ignored = poisoned.push(StreamSample(text: table, stopVisible: false, byteSize: 12115, now: 1))
+        XCTAssertEqual(ignored.delta, "")
+        XCTAssertEqual(ignored.authoritative, denial)
+
+        var firstTurn = FollowUpGate()
+        let opened = firstTurn.observe(baseline: .empty, sample: FollowUpSample(
+            answerText: "pong",
+            thoughtText: "Thinking it through",
+            rowCount: 2,
+            assistantIndex: 1,
+            assistantByteSize: 4,
+            stopVisible: false
+        ))
+        XCTAssertEqual(opened.markdown, "pong")
+        XCTAssertFalse(opened.blocksFinish)
+    }
+
+    func testObjectReplacementIsStripped() {
+        let denial = "当前会话只连接了 \u{FFFC} `.t3`，没有权限读取 /Users/carlzuo/Projects/AI"
+        let turn = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXButton", description: "Checking \u{FFFC} folders", value: "Collapsed"),
+            MessageNode(role: "AXStaticText", value: denial),
+            MessageNode(role: "AXStaticText", value: "见下：\n\n```\n    a  b\n```"),
+            MessageNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+        ]), stopVisible: false)
+        XCTAssertFalse(turn.answerText.contains("\u{FFFC}"))
+        XCTAssertFalse(turn.thoughtText.contains("\u{FFFC}"))
+        XCTAssertTrue(turn.answerText.contains("只连接了 `.t3`"))
+        XCTAssertFalse(turn.answerText.contains("  `.t3`"))
+        XCTAssertTrue(turn.answerText.contains("    a  b"))
+        XCTAssertEqual(turn.thoughtText, "Checking folders")
+        XCTAssertEqual(
+            MessageExtractor.sanitizeText("图标\u{FFFC}后"),
+            "图标 后"
+        )
     }
 }

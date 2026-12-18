@@ -197,6 +197,11 @@ struct ExtractedTurn: Equatable {
     var waitingForInput: Bool = false
 }
 
+struct MessageSnapshot: Equatable {
+    var turn: ExtractedTurn
+    var rowCount: Int
+}
+
 /// One accessibility node, so card and thought parsing can be tested without Gemini.
 struct MessageNode: Equatable {
     var role: String = ""
@@ -242,30 +247,79 @@ enum MessageExtractor {
         return markers >= 2 && markers % 2 == 0
     }
 
-    /// The latest assistant row is the lowest one with `Copy response`.
-    /// Its fold button and the sibling step list are thoughts. The answer is the
+    /// Accessibility `minY` grows downward, so the newest assistant row is the
+    /// greatest `minY` among rows that have `Copy response`. Picking the smallest
+    /// `minY` would replay the first reply of a long chat.
+    /// The fold button and the sibling step list are thoughts. The answer is the
     /// separate group's `AXDescription`. Permission-card copy never becomes the answer.
     static func extract(in window: AXUIElement) -> ExtractedTurn {
+        snapshot(in: window).turn
+    }
+
+    static func snapshot(in window: AXUIElement) -> MessageSnapshot {
         let content = GeminiAX.contentContainer(in: window) ?? window
         var rows: [AXUIElement] = []
         collectRows(content, depth: 0, into: &rows)
         let parsed = rows.map { row -> (y: CGFloat, part: ExtractedTurn) in
             (axFrame(row)?.minY ?? 0, extract(node(from: row), stopVisible: false))
         }
+        var chosen = latestAssistant(parsed)
+        chosen.hasStopButton = containsStop(window, depth: 0)
+        chosen.waitingForInput = chosen.waitingForInput || parsed.contains { $0.part.waitingForInput }
+        return MessageSnapshot(turn: chosen, rowCount: rows.count)
+    }
+
+    /// `1.0` is the bottom of the message list. A missing value still needs a pull
+    /// because a long chat can leave the newest row out of the loaded tree.
+    static func contentNeedsTailScroll(_ value: Double?) -> Bool {
+        guard let value else { return true }
+        return value < 0.98
+    }
+
+    static func latestAssistant(_ parsed: [(y: CGFloat, part: ExtractedTurn)]) -> ExtractedTurn {
         let copies = parsed.filter(\.part.hasCopyResponse)
         let pool = (copies.isEmpty ? parsed : copies).filter { item in
             let text = item.part.thoughtText + item.part.answerText
             return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isDisclaimer(text)
         }
-        var chosen = pool.max { lhs, rhs in lhs.y < rhs.y }?.part ?? ExtractedTurn(
+        return pool.max { lhs, rhs in lhs.y < rhs.y }?.part ?? ExtractedTurn(
             thoughtText: "",
             answerText: "",
             hasCopyResponse: false,
             hasStopButton: false
         )
-        chosen.hasStopButton = containsStop(window, depth: 0)
-        chosen.waitingForInput = chosen.waitingForInput || parsed.contains { $0.part.waitingForInput }
-        return chosen
+    }
+
+    /// SwiftUI leaves `U+FFFC` where an inline icon was. Drop the placeholder and the
+    /// padding spaces that belonged to it. Other spacing, including code and tables, stays.
+    static func sanitizeText(_ text: String) -> String {
+        guard text.contains("\u{FFFC}") else { return text }
+        var result = ""
+        var index = text.startIndex
+        while index < text.endIndex {
+            let character = text[index]
+            if character != "\u{FFFC}" {
+                result.append(character)
+                index = text.index(after: index)
+                continue
+            }
+            while let last = result.last, last == " " || last == "\t" {
+                result.removeLast()
+            }
+            var next = text.index(after: index)
+            while next < text.endIndex, text[next] == " " || text[next] == "\t" {
+                next = text.index(after: next)
+            }
+            let left = result.last
+            let right: Character? = next < text.endIndex ? text[next] : nil
+            let leftSolid = left.map { $0 != "\n" && $0 != "\r" } ?? false
+            let rightSolid = right.map { $0 != "\n" && $0 != "\r" } ?? false
+            if leftSolid && rightSolid {
+                result.append(" ")
+            }
+            index = next
+        }
+        return result
     }
 
     static func node(from element: AXUIElement, depth: Int = 0) -> MessageNode {
@@ -306,6 +360,8 @@ enum MessageExtractor {
             thoughts.append(split.header)
             answer = split.body
         }
+        thoughts = thoughts.map { sanitizeText($0) }
+        answer = sanitizeText(answer)
         var waiting = draft.waiting
         if isCardText(answer) || isProgressLine(answer) || GeminiUICatalog.isNoise(answer) {
             if !answer.isEmpty && !GeminiUICatalog.isNoise(answer) { thoughts.append(answer) }
