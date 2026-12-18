@@ -124,6 +124,33 @@ def assert_chunks(updates, require_thought=False):
         check("agent_thought_chunk" in kinds, updates)
 
 
+def chunk_text(updates, kind):
+    parts = []
+    for message in updates:
+        update = message["params"]["update"]
+        if update["sessionUpdate"] == kind:
+            parts.append(update["content"]["text"])
+    return "".join(parts)
+
+
+def decide_folder(server, message, kind, counter):
+    if message.get("method") != "session/request_permission":
+        return False
+    counter["n"] += 1
+    check(counter["n"] == 1, message)
+    call = message["params"]["toolCall"]
+    check(call["kind"] == "read", message)
+    check(call["rawInput"]["path"] == "/Users/carlzuo/Projects/AI", message)
+    check("/Users/carlzuo/Projects/AI" in call["title"], message)
+    options = message["params"]["options"]
+    option_id = next(option["optionId"] for option in options if option["kind"] == kind)
+    server.send({
+        "id": message["id"],
+        "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
+    })
+    return True
+
+
 def assert_model_config(result):
     options = result["configOptions"]
     model_option = next(item for item in options if item.get("category") == "model")
@@ -240,6 +267,45 @@ def run_protocol(server, authorized):
     check(approved["result"]["stopReason"] == "end_turn", approved)
     text = "".join(message["params"]["update"]["content"]["text"] for message in approval_updates)
     check("approved" in text, approval_updates)
+
+    allow_count = {"n": 0}
+    reject_count = {"n": 0}
+
+    def allow_folder(message):
+        return decide_folder(server, message, "allow_once", allow_count)
+
+    server.send({
+        "id": 10,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "please [mock-folders]"}],
+        },
+    })
+    allowed, folder_updates = collect_turn(server, 10, on_message=allow_folder, timeout=12)
+    check(allowed["result"]["stopReason"] == "end_turn", allowed)
+    check(allow_count["n"] == 1, folder_updates)
+    message_text = chunk_text(folder_updates, "agent_message_chunk")
+    check("gemini-task-acp" in message_text, folder_updates)
+    check("Locating" not in message_text, folder_updates)
+    check("Allow access" not in message_text, folder_updates)
+    check("查找" not in message_text, folder_updates)
+
+    def reject_folder(message):
+        return decide_folder(server, message, "reject_once", reject_count)
+
+    server.send({
+        "id": 11,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "please [mock-folders] again"}],
+        },
+    })
+    rejected, reject_updates = collect_turn(server, 11, on_message=reject_folder, timeout=12)
+    check(rejected["result"]["stopReason"] == "end_turn", rejected)
+    check(reject_count["n"] == 1, reject_updates)
+    check("Skipped folder access." in chunk_text(reject_updates, "agent_message_chunk"), reject_updates)
 
 
 if __name__ == "__main__":

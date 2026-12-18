@@ -9,7 +9,7 @@ struct TurnObservation: Equatable {
     var hasCopyResponse: Bool = false
     var stopVisible: Bool
     var byteSize: Int
-    var toolCommand: String?
+    var approval: ApprovalRequest? = nil
     var error: String?
 }
 
@@ -194,28 +194,28 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     private func observationImpl(chatUUID: String) -> TurnObservation {
         guard AXIsProcessTrusted(), let app = GeminiAX.runningApplication() else {
-            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, toolCommand: nil, error: "Gemini 不可用")
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "Gemini 不可用")
         }
         let application = GeminiAX.applicationElement(pid: app.processIdentifier)
         guard let window = GeminiAX.mainWindow(in: application) else {
-            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, toolCommand: nil, error: "没有主窗口")
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "没有主窗口")
         }
         if !chatUUID.isEmpty && selectedChat(in: window) != chatUUID {
             _ = try? focusImpl(chatUUID)
         }
         guard let visible = GeminiAX.mainWindow(in: application) else {
-            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, toolCommand: nil, error: "没有主窗口")
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "没有主窗口")
         }
         _ = dismissBackup(in: visible)
         let extracted = MessageExtractor.extract(in: visible)
-        let command = findToolCard(in: visible)?.name
+        let approval = findToolCard(in: visible)?.request
         return TurnObservation(
             thoughtText: extracted.thoughtText,
             markdown: extracted.answerText,
             hasCopyResponse: extracted.hasCopyResponse,
             stopVisible: extracted.hasStopButton || findStop(in: visible) != nil,
             byteSize: assistantBytes(chatUUID),
-            toolCommand: command,
+            approval: approval,
             error: nil
         )
     }
@@ -227,7 +227,34 @@ final class LiveGeminiAXDriver: AgentDriver {
               let card = findToolCard(in: window) else { return false }
         let button = allow ? card.allow : card.deny
         guard let button else { return false }
-        return axPress(button) == .success
+        guard axPress(button) == .success else { return false }
+        pressDecisionSheet(application: application, allow: allow)
+        return true
+    }
+
+    /// A folder Allow can open a second AXSheet. Apply the same decision when that sheet shows up.
+    private func pressDecisionSheet(application: AXUIElement, allow: Bool) {
+        let deadline = Date().addingTimeInterval(1.0)
+        var quiet = 0
+        while Date() < deadline && quiet < 8 {
+            guard let window = GeminiAX.mainWindow(in: application),
+                  let sheet = axFind(window, maxDepth: 5, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) else {
+                quiet += 1
+                usleep(50_000)
+                continue
+            }
+            guard let button = axFind(sheet, maxDepth: 6, where: { element in
+                guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+                let id = axString(element, "AXIdentifier")
+                let title = axString(element, kAXTitleAttribute)
+                let description = axString(element, kAXDescriptionAttribute)
+                return allow
+                    ? ToolConfirmation.isAllow(id: id, title: title, description: description)
+                    : ToolConfirmation.isDeny(id: id, title: title, description: description)
+            }) else { return }
+            _ = axPress(button)
+            return
+        }
     }
 
     private func stopImpl() -> Bool {
@@ -800,58 +827,76 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     private struct ToolCard {
-        var name: String
+        var request: ApprovalRequest
         var allow: AXUIElement?
         var deny: AXUIElement?
+        var anchor: AXUIElement
     }
 
     private func findToolCard(in window: AXUIElement) -> ToolCard? {
         let root = GeminiAX.contentContainer(in: window) ?? window
-        var titles: [(AXUIElement, String)] = []
-        collectToolTitles(root, depth: 0, into: &titles)
-        guard titles.count == 1 else { return nil }
-        let title = titles[0].0
-        let name = titles[0].1
-        var container = axParent(title)
-        for _ in 0..<3 {
-            guard let card = container else { return nil }
-            var allow: AXUIElement?
-            var deny: AXUIElement?
-            var buttons: [AXUIElement] = []
-            axFindAll(card, maxDepth: 3, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
-            for button in buttons {
-                let identifier = axString(button, "AXIdentifier")
-                let label = axString(button, kAXTitleAttribute)
-                let description = axString(button, kAXDescriptionAttribute)
-                if ToolConfirmation.isAllow(id: identifier, title: label, description: description) {
-                    allow = button
-                } else if ToolConfirmation.isDeny(id: identifier, title: label, description: description) {
-                    deny = button
-                }
-            }
-            if allow != nil || deny != nil {
-                return ToolCard(name: name, allow: allow, deny: deny)
-            }
-            container = axParent(card)
+        var found: [ToolCard] = []
+        collectCards(root, depth: 0, into: &found)
+        return found.max { lhs, rhs in
+            (axFrame(lhs.anchor)?.minY ?? 0) < (axFrame(rhs.anchor)?.minY ?? 0)
         }
-        return nil
     }
 
-    private func collectToolTitles(_ element: AXUIElement, depth: Int, into titles: inout [(AXUIElement, String)]) {
-        if depth > 18 || titles.count > 1 { return }
+    private func collectCards(_ element: AXUIElement, depth: Int, into found: inout [ToolCard]) {
+        if depth > 24 { return }
         let role = axString(element, kAXRoleAttribute)
-        if role == "AXRow" || role == "AXOutline" || role == "AXMenu" { return }
-        if role == "AXStaticText" || role == "AXHeading" {
-            for attribute in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
-                if let name = ToolConfirmation.commandName(axString(element, attribute)) {
-                    titles.append((element, name))
-                    return
-                }
+        if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return }
+        var nested = false
+        for child in axChildren(element) {
+            let before = found.count
+            collectCards(child, depth: depth + 1, into: &found)
+            if found.count > before { nested = true }
+        }
+        if nested { return }
+        guard let card = card(from: element) else { return }
+        found.append(card)
+    }
+
+    private func card(from element: AXUIElement) -> ToolCard? {
+        let role = axString(element, kAXRoleAttribute)
+        guard role == "AXGroup" || role == "AXSheet" else { return nil }
+        var buttons: [AXUIElement] = []
+        axFindAll(element, maxDepth: 6, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
+        var allow: AXUIElement?
+        var deny: AXUIElement?
+        for button in buttons {
+            let identifier = axString(button, "AXIdentifier")
+            let label = axString(button, kAXTitleAttribute)
+            let description = axString(button, kAXDescriptionAttribute)
+            if ToolConfirmation.isAllow(id: identifier, title: label, description: description) {
+                allow = button
+            } else if ToolConfirmation.isDeny(id: identifier, title: label, description: description) {
+                deny = button
             }
         }
-        for child in axChildren(element) {
-            collectToolTitles(child, depth: depth + 1, into: &titles)
+        guard allow != nil, deny != nil else { return nil }
+        guard let request = ToolConfirmation.parseApproval(approvalText(element, depth: 0)) else { return nil }
+        return ToolCard(request: request, allow: allow, deny: deny, anchor: element)
+    }
+
+    private func approvalText(_ element: AXUIElement, depth: Int) -> String {
+        if depth > 6 { return "" }
+        let role = axString(element, kAXRoleAttribute)
+        if role == "AXButton" || role == "AXLink" || role == "AXMenu" || role == "AXOutline" { return "" }
+        var lines: [String] = []
+        for raw in [axString(element, kAXTitleAttribute), axString(element, kAXDescriptionAttribute), axString(element, kAXValueAttribute)] {
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty && !lines.contains(text) { lines.append(text) }
         }
+        for child in axChildren(element) {
+            let nested = approvalText(child, depth: depth + 1)
+            if nested.isEmpty { continue }
+            for line in nested.split(separator: "\n", omittingEmptySubsequences: false) {
+                let text = String(line)
+                if !text.isEmpty && !lines.contains(text) { lines.append(text) }
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func findStop(in window: AXUIElement) -> AXUIElement? {
@@ -997,7 +1042,9 @@ final class MockAgentDriver: AgentDriver {
     private var nextChunk = Date()
     private var holdStopUntil = Date()
     private var stopVisible = false
-    private var approval: String?
+    private var pendingApproval: ApprovalRequest?
+    private var stallUntil: Date?
+    private var folder = false
     private var bytes = 0
     private var streaming = false
     private var phase = 0
@@ -1034,12 +1081,30 @@ final class MockAgentDriver: AgentDriver {
         stopVisible = true
         streaming = true
         phase = 0
-        if prompt.contains("[mock-approval]") {
-            approval = "echo hi"
+        stallUntil = nil
+        folder = false
+        if prompt.contains("[mock-folders]") {
+            folder = true
+            stopVisible = false
+            pendingApproval = ApprovalRequest(
+                kind: "folder",
+                title: "Allow access to /Users/carlzuo/Projects/AI",
+                target: "/Users/carlzuo/Projects/AI",
+                identity: "folder:/Users/carlzuo/Projects/AI"
+            )
+            pending = []
+            holdStopUntil = Date().addingTimeInterval(30)
+        } else if prompt.contains("[mock-approval]") {
+            pendingApproval = ApprovalRequest(
+                kind: "execute",
+                title: "要运行 \"echo hi\" 吗？",
+                target: "echo hi",
+                identity: "execute:echo hi"
+            )
             pending = []
             holdStopUntil = Date().addingTimeInterval(30)
         } else {
-            approval = nil
+            pendingApproval = nil
             pending = Array(canned(prompt)).map { String($0) }
             nextChunk = Date()
             holdStopUntil = Date().addingTimeInterval(1)
@@ -1050,37 +1115,55 @@ final class MockAgentDriver: AgentDriver {
     func observation(chatUUID: String) -> TurnObservation {
         lock.lock()
         defer { lock.unlock() }
-        if let approval, streaming {
+        if let pendingApproval, streaming {
             return TurnObservation(
-                thoughtText: "Thinking it through",
+                thoughtText: folder
+                    ? "Locating your ai folder to list your local engineering projects\n查找电脑上名为 ai 的文件夹"
+                    : "Thinking it through",
                 markdown: "",
-                stopVisible: true,
+                hasCopyResponse: folder,
+                stopVisible: !folder,
                 byteSize: bytes,
-                toolCommand: approval,
+                approval: pendingApproval,
                 error: nil
             )
         }
-        if streaming, approval == nil, phase < 2 {
+        if let stallUntil, Date() < stallUntil {
+            return TurnObservation(
+                thoughtText: "Locating your ai folder to list your local engineering projects",
+                markdown: "",
+                hasCopyResponse: true,
+                stopVisible: false,
+                byteSize: bytes,
+                error: nil
+            )
+        }
+        if stallUntil != nil {
+            self.stallUntil = nil
+            stopVisible = true
+            nextChunk = Date()
+            holdStopUntil = Date().addingTimeInterval(0.35)
+        }
+        if streaming, pendingApproval == nil, phase < 2, !folder {
             phase += 1
             let step = phase == 1 ? "Thinking it through" : "Listing your T3 files..."
-            return TurnObservation(thoughtText: step, markdown: "", hasCopyResponse: false, stopVisible: true, byteSize: bytes, toolCommand: nil, error: nil)
+            return TurnObservation(thoughtText: step, markdown: "", hasCopyResponse: false, stopVisible: true, byteSize: bytes, error: nil)
         }
-        if streaming, approval == nil, Date() >= nextChunk, !pending.isEmpty {
+        if streaming, pendingApproval == nil, Date() >= nextChunk, !pending.isEmpty {
             shown += pending.removeFirst()
             bytes += 1
             nextChunk = Date().addingTimeInterval(0.05)
         }
-        if streaming && approval == nil && pending.isEmpty && Date() >= holdStopUntil {
+        if streaming && pendingApproval == nil && pending.isEmpty && Date() >= holdStopUntil {
             streaming = false
             stopVisible = false
         }
         return TurnObservation(
-            thoughtText: "Listing your T3 files...",
+            thoughtText: folder ? "Checking project folders in the AI directory" : "Listing your T3 files...",
             markdown: shown,
             hasCopyResponse: !shown.isEmpty && !stopVisible,
             stopVisible: stopVisible,
             byteSize: bytes,
-            toolCommand: nil,
             error: nil
         )
     }
@@ -1088,8 +1171,19 @@ final class MockAgentDriver: AgentDriver {
     func resolveToolCard(allow: Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        let name = approval ?? "tool"
-        approval = nil
+        let name = pendingApproval?.target ?? "tool"
+        let wasFolder = folder
+        pendingApproval = nil
+        if wasFolder {
+            let text = allow ? "AI projects: gemini-task-acp" : "Skipped folder access."
+            pending = Array(text).map { String($0) }
+            shown = ""
+            streaming = true
+            stopVisible = false
+            stallUntil = Date().addingTimeInterval(0.25)
+            phase = 2
+            return true
+        }
         shown = allow ? "approved \(name)" : "declined \(name)"
         pending = []
         streaming = false
@@ -1104,7 +1198,8 @@ final class MockAgentDriver: AgentDriver {
         pending = []
         streaming = false
         stopVisible = false
-        approval = nil
+        pendingApproval = nil
+        stallUntil = nil
         return true
     }
 

@@ -18,6 +18,8 @@ final class MVPTests {
         testAcpNegotiationAndPromptText()
         testPermissionDecision()
         testToolCardLabels()
+        testFolderCardsAndPermissionGate()
+        testRunningStepsStayOutOfAnswer()
     }
 
     func testFolderBookmarkPicksDeepestParent() throws {
@@ -183,6 +185,9 @@ final class MVPTests {
         XCTAssertEqual(split.body, "pong")
         XCTAssertTrue(MessageExtractor.isProgressLine("Listing directories for your configuration files"))
         XCTAssertTrue(MessageExtractor.isProgressLine("列出 .t3 目录下的配置文件"))
+        XCTAssertTrue(MessageExtractor.isProgressLine("Locating your ai folder to list your local engineering projects"))
+        XCTAssertTrue(MessageExtractor.isProgressLine("查找电脑上名为 ai 的文件夹"))
+        XCTAssertTrue(MessageExtractor.isProgressLine("Checking project folders in the AI directory"))
         XCTAssertFalse(MessageExtractor.isProgressLine("当前 ~/.t3 目录下的配置主要分布在核心设置"))
         var gate = TurnEndGate(emptyWait: 4)
         XCTAssertTrue(gate.holdingForAnswer(stopVisible: false, answerEmpty: true, now: 10))
@@ -312,6 +317,118 @@ final class MVPTests {
         XCTAssertTrue(ToolConfirmation.isAllow(id: "tab_stop_允许", title: "", description: ""))
         XCTAssertTrue(ToolConfirmation.isDeny(id: "", title: "拒绝", description: ""))
         XCTAssertTrue(ToolConfirmation.isDeny(id: "", title: "", description: "Cancel"))
+        XCTAssertTrue(ToolConfirmation.isDeny(id: "tab_stop_Skip", title: "", description: "Skip"))
+        XCTAssertTrue(ToolConfirmation.isDeny(id: "", title: "跳过", description: ""))
+        XCTAssertTrue(ToolConfirmation.isAllow(id: "tab_stop_Allow", title: "", description: "Allow"))
         XCTAssertFalse(ToolConfirmation.isAllow(id: "send_button", title: "发送", description: ""))
+        XCTAssertFalse(ToolConfirmation.isAllow(id: "", title: "Allow access to AI?", description: ""))
+    }
+
+    func testFolderCardsAndPermissionGate() {
+        let english = ToolConfirmation.parseApproval("""
+        Connect Folders
+        Allow access to the following folder(s):
+        • /Users/carlzuo/Projects/AI
+        """)
+        XCTAssertEqual(english?.kind, "folder")
+        XCTAssertEqual(english?.target, "/Users/carlzuo/Projects/AI")
+        XCTAssertEqual(english?.title, "Allow access to /Users/carlzuo/Projects/AI")
+        let chinese = ToolConfirmation.parseApproval("""
+        连接文件夹
+        允许访问以下文件夹：
+        • /Users/carlzuo/Projects/AI
+        """)
+        XCTAssertEqual(chinese?.kind, "folder")
+        XCTAssertEqual(chinese?.target, "/Users/carlzuo/Projects/AI")
+        XCTAssertEqual(chinese?.title, "允许访问 /Users/carlzuo/Projects/AI")
+        let live = ToolConfirmation.parseApproval("""
+        Allow access to AI?
+        Allow Gemini to see and control AI to complete your task? Learn more
+        """)
+        XCTAssertEqual(live?.kind, "folder")
+        XCTAssertEqual(live?.target, "AI")
+        XCTAssertEqual(live?.identity, "folder:AI")
+        let command = ToolConfirmation.parseApproval("Do you want to run \"ls\"?")
+        XCTAssertEqual(command?.kind, "execute")
+        XCTAssertEqual(command?.target, "ls")
+
+        var gate = PermissionGate()
+        let card = english!
+        XCTAssertTrue(gate.claim(card))
+        XCTAssertFalse(gate.claim(card))
+        XCTAssertTrue(gate.claim(live!))
+        XCTAssertTrue(gate.blocksFinish(
+            cardVisible: true,
+            stopVisible: false,
+            answer: "Locating your ai folder to list your local engineering projects",
+            byteSize: 20,
+            now: 10
+        ))
+        gate.resolved(now: 10, byteSize: 20, answer: "")
+        gate.cardHidden()
+        XCTAssertTrue(gate.blocksFinish(cardVisible: false, stopVisible: false, answer: "", byteSize: 20, now: 12))
+        XCTAssertFalse(gate.blocksFinish(cardVisible: false, stopVisible: true, answer: "", byteSize: 20, now: 12.2))
+        gate.resolved(now: 20, byteSize: 4, answer: "")
+        XCTAssertFalse(gate.blocksFinish(
+            cardVisible: false,
+            stopVisible: false,
+            answer: "AI projects: gemini-task-acp",
+            byteSize: 30,
+            now: 21
+        ))
+    }
+
+    func testRunningStepsStayOutOfAnswer() {
+        let steps = MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXStaticText", value: "Locating your ai folder to list your local engineering projects"),
+            MessageNode(role: "AXStaticText", value: "查找电脑上名为 ai 的文件夹"),
+            MessageNode(role: "AXStaticText", value: "查找名称包含 ai 和 project 的文件夹"),
+        ])
+        let card = MessageNode(role: "AXGroup", description: "Allow access to AI?", children: [
+            MessageNode(role: "AXHeading", description: "Allow access to AI?"),
+            MessageNode(role: "AXStaticText", value: "Allow Gemini to see and control AI to complete your task? Learn more"),
+            MessageNode(role: "AXButton", identifier: "tab_stop_Cancel", description: "Cancel"),
+            MessageNode(role: "AXButton", identifier: "tab_stop_Allow", description: "Allow"),
+        ])
+        let running = MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXButton", description: "Checking project folders in the AI directory", value: "Expanded"),
+            steps,
+            card,
+            MessageNode(role: "AXStaticText", value: "Waiting for input"),
+            MessageNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+        ])
+        let leaked = MessageExtractor.extract(running, stopVisible: true)
+        XCTAssertEqual(leaked.answerText, "")
+        XCTAssertTrue(leaked.hasCopyResponse)
+        XCTAssertTrue(leaked.thoughtText.contains("Locating your ai folder to list your local engineering projects"))
+        XCTAssertTrue(leaked.thoughtText.contains("查找电脑上名为 ai 的文件夹"))
+        XCTAssertTrue(leaked.thoughtText.contains("查找名称包含 ai 和 project 的文件夹"))
+        XCTAssertTrue(leaked.thoughtText.contains("Allow access to AI?"))
+        XCTAssertFalse(leaked.answerText.contains("Allow access"))
+        XCTAssertFalse(leaked.thoughtText.contains("Waiting for input"))
+
+        let connect = MessageNode(role: "AXGroup", description: "Connect Folders", children: [
+            MessageNode(role: "AXStaticText", value: "Allow access to the following folder(s):\n• /Users/carlzuo/Projects/AI"),
+            MessageNode(role: "AXButton", identifier: "tab_stop_Skip", description: "Skip"),
+            MessageNode(role: "AXButton", identifier: "tab_stop_Allow", description: "Allow"),
+        ])
+        let connectTurn = MessageExtractor.extract(
+            MessageNode(role: "AXGroup", children: [steps, connect]),
+            stopVisible: false
+        )
+        XCTAssertEqual(connectTurn.answerText, "")
+        XCTAssertTrue(connectTurn.thoughtText.contains("/Users/carlzuo/Projects/AI"))
+        XCTAssertFalse(connectTurn.answerText.contains("Connect Folders"))
+
+        let answered = MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXButton", description: "Checking project folders in the AI directory", value: ""),
+            steps,
+            MessageNode(role: "AXGroup", description: "Projects under AI.\n\n- gemini-task-acp"),
+        ])
+        let done = MessageExtractor.extract(answered, stopVisible: false)
+        XCTAssertEqual(done.answerText, "Projects under AI.\n\n- gemini-task-acp")
+        XCTAssertFalse(done.answerText.contains("Locating"))
+        XCTAssertFalse(done.answerText.contains("查找"))
+        XCTAssertTrue(done.thoughtText.contains("查找名称包含 ai 和 project 的文件夹"))
     }
 }
