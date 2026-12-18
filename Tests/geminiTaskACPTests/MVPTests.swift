@@ -23,13 +23,18 @@ final class MVPTests {
         testCatalogCardsWaitingAndNoise()
         testStaticAnswerAndCodeWidget()
         try testTurnLogRollsAndReplaces()
+        try testTurnLogSerializesConcurrentWrites()
         testFollowUpKeepsThePreviousAnswerOut()
         testObjectReplacementIsStripped()
         testTitlePrefixDetectsClientAndEnv()
+        testTitlePrefixSticksAcrossTurns()
         testTitleCleaningAndIdempotentPrefix()
         testMockRenameRecordsTheTitle()
         testTitleSyncDetectsChanges()
+        testTitleSyncSkipsARepeatedPrefix()
+        testTitleSyncRetriesABusyRead()
         try testT3ThreadTitleStoreReadsFixture()
+        try testT3ThreadTitleStoreReportsABusyDatabase()
     }
 
     func testFolderBookmarkPicksDeepestParent() throws {
@@ -252,6 +257,7 @@ final class MVPTests {
         XCTAssertEqual(legacyStore.get("sess_old")?.lastSyncedTitle, "" as String?)
         XCTAssertEqual(legacyStore.get("sess_old")?.t3ThreadID, "" as String?)
         XCTAssertEqual(legacyStore.get("sess_old")?.titleSeed, "" as String?)
+        XCTAssertEqual(legacyStore.get("sess_old")?.titlePrefix, "" as String?)
         XCTAssertNil(legacyStore.get("sess_old")?.mountDir)
         store.mutate("sess_1") { record in
             record.title = "[T3] 查询当前模型身份"
@@ -277,6 +283,17 @@ final class MVPTests {
         XCTAssertEqual(store.get("sess_1")?.turnCount, 3 as Int?)
         XCTAssertEqual(store.get("sess_1")?.lastSyncedTitle, "[T3] 用户改名" as String?)
         XCTAssertEqual(store.get("sess_1")?.title, "[T3] 用户改名" as String?)
+        store.mutate("sess_1") { record in
+            record.titlePrefix = "[T3] "
+        }
+        let keptPrefix = SessionStore(directory: directory)
+        XCTAssertEqual(keptPrefix.get("sess_1")?.titlePrefix, "[T3] " as String?)
+        var cleared = keptPrefix.get("sess_1")!
+        cleared.turnCount = 4
+        cleared.titlePrefix = ""
+        keptPrefix.upsert(cleared)
+        XCTAssertEqual(keptPrefix.get("sess_1")?.turnCount, 4 as Int?)
+        XCTAssertEqual(keptPrefix.get("sess_1")?.titlePrefix, "[T3] " as String?)
     }
 
     func testStateDirPrefersNewPrefix() {
@@ -606,7 +623,7 @@ final class MVPTests {
         let path = FileManager.default.temporaryDirectory
             .appendingPathComponent("gemini-task-acp-log-\(UUID().uuidString).log").path
         defer { try? FileManager.default.removeItem(atPath: path) }
-        var log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": path])
+        let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": path])
         log.begin(sessionId: "sess", chatUUID: "c_1", prompt: "first\nline")
         log.event("approval kind=folder title=Allow access to AI")
         log.event("approval kind=folder title=Allow access to AI")
@@ -623,6 +640,30 @@ final class MVPTests {
         let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
         XCTAssertEqual(lines.count, 200)
         XCTAssertTrue(text.contains("thoughtLen=209"))
+    }
+
+    func testTurnLogSerializesConcurrentWrites() throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gemini-task-acp-log-\(UUID().uuidString).log").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": path])
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "turn-log-race", attributes: .concurrent)
+        for index in 0..<48 {
+            group.enter()
+            queue.async {
+                if index % 8 == 0 {
+                    log.begin(sessionId: "sess", chatUUID: "c_\(index)", prompt: "prompt \(index)")
+                }
+                log.event("event \(index) answerLen=\(index)")
+                group.leave()
+            }
+        }
+        group.wait()
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertFalse(lines.isEmpty)
+        XCTAssertTrue(lines.count <= 200)
     }
 
     func testFollowUpKeepsThePreviousAnswerOut() {
@@ -1044,6 +1085,55 @@ final class MVPTests {
         XCTAssertEqual(TitlePrefix.decide(prefix: "[T3] ", body: cleaned), .skip("prefixed"))
     }
 
+    func testTitlePrefixSticksAcrossTurns() {
+        let instructions = "<t3_code_instructions>\nrunning a task\n</t3_code_instructions>\nhello"
+        let first = TitlePrefix.sticky(
+            environment: [:],
+            stored: "",
+            clientTitle: "",
+            clientName: "",
+            prompt: instructions
+        )
+        XCTAssertEqual(first.choice, .text("[T3] "))
+        XCTAssertEqual(first.remember, "[T3] ")
+        let later = TitlePrefix.sticky(
+            environment: [:],
+            stored: first.remember,
+            clientTitle: "",
+            clientName: "",
+            prompt: "第二轮没有客户端信息"
+        )
+        XCTAssertEqual(later.choice, .text("[T3] "))
+        XCTAssertEqual(later.remember, "")
+        let overridden = TitlePrefix.sticky(
+            environment: [TitlePrefix.environmentKey: "[Zed] "],
+            stored: "[T3] ",
+            clientTitle: "",
+            clientName: "",
+            prompt: instructions
+        )
+        XCTAssertEqual(overridden.choice, .text("[Zed] "))
+        XCTAssertEqual(overridden.remember, "")
+        let disabled = TitlePrefix.sticky(
+            environment: [TitlePrefix.environmentKey: "   "],
+            stored: "[T3] ",
+            clientTitle: "T3 Code",
+            clientName: "",
+            prompt: instructions
+        )
+        XCTAssertEqual(disabled.choice, .disabled)
+        XCTAssertEqual(disabled.remember, "")
+        let generic = TitlePrefix.sticky(
+            environment: [:],
+            stored: "",
+            clientTitle: "",
+            clientName: "",
+            prompt: "协议标题"
+        )
+        XCTAssertEqual(generic.choice, .text("[ACP] "))
+        XCTAssertEqual(generic.remember, "[ACP] ")
+    }
+
     func testMockRenameRecordsTheTitle() {
         let mock = MockAgentDriver()
         XCTAssertEqual(mock.conversationTitle(chatUUID: "c_1"), "Listing projects")
@@ -1074,7 +1164,12 @@ final class MVPTests {
         XCTAssertTrue(TitleSync.isPlaceholder("New thread"))
         XCTAssertTrue(TitleSync.isPlaceholder("  "))
         XCTAssertTrue(TitleSync.isPlaceholder("Deleted thread"))
-        XCTAssertTrue(TitleSync.isPlaceholder("Parent thread 2"))
+        XCTAssertTrue(TitleSync.isPlaceholder("Untitled thread"))
+        XCTAssertTrue(TitleSync.isPlaceholder("New thread 2"))
+        XCTAssertTrue(TitleSync.isPlaceholder("untitled thread 3"))
+        XCTAssertTrue(TitleSync.isPlaceholder("Deleted thread 1"))
+        XCTAssertFalse(TitleSync.isPlaceholder("Parent thread 2"))
+        XCTAssertFalse(TitleSync.isPlaceholder("Debug thread 2"))
         XCTAssertFalse(TitleSync.isPlaceholder("查询当前模型身份"))
         XCTAssertEqual(
             TitleSync.threadID(environment: [TitleSync.threadEnvironmentKey: " from-env "], params: nil),
@@ -1180,6 +1275,101 @@ final class MVPTests {
         XCTAssertEqual(TitleSync.maxPlaceholderRechecks, 2)
     }
 
+    func testTitleSyncSkipsARepeatedPrefix() {
+        let prefix = TitlePrefix.Choice.text("[T3] ")
+        XCTAssertEqual(
+            TitleSync.step(
+                prefix: prefix,
+                pushed: nil,
+                read: .title("[T3] 用户改名"),
+                prompt: "第三轮",
+                lastSyncedTitle: "[T3] 查询当前模型身份",
+                rechecksLeft: 2
+            ),
+            .rename("[T3] 用户改名", source: "t3")
+        )
+        XCTAssertEqual(
+            TitleSync.step(
+                prefix: prefix,
+                pushed: nil,
+                read: .title("[t3] 用户改名"),
+                prompt: "第三轮",
+                lastSyncedTitle: "",
+                rechecksLeft: 2
+            ),
+            .rename("[t3] 用户改名", source: "t3")
+        )
+        XCTAssertEqual(
+            TitleSync.step(
+                prefix: .text("[T3]"),
+                pushed: nil,
+                read: .title("[T3] 用户改名"),
+                prompt: "第三轮",
+                lastSyncedTitle: "",
+                rechecksLeft: 2
+            ),
+            .rename("[T3] 用户改名", source: "t3")
+        )
+        XCTAssertEqual(
+            TitleSync.step(
+                prefix: prefix,
+                pushed: "[T3] 协议标题",
+                read: .unavailable,
+                prompt: "协议标题",
+                lastSyncedTitle: "",
+                rechecksLeft: 0
+            ),
+            .rename("[T3] 协议标题", source: "protocol")
+        )
+        XCTAssertEqual(
+            TitleSync.step(
+                prefix: prefix,
+                pushed: nil,
+                read: .title("[T3] 查询当前模型身份"),
+                prompt: "第二轮",
+                lastSyncedTitle: "[T3] 查询当前模型身份",
+                rechecksLeft: 2
+            ),
+            .skip("unchanged")
+        )
+    }
+
+    func testTitleSyncRetriesABusyRead() {
+        let prefix = TitlePrefix.Choice.text("[T3] ")
+        let wrapped = """
+        <user_request>
+        查询当前模型身份
+        </user_request>
+        """
+        XCTAssertEqual(
+            TitleSync.step(prefix: prefix, pushed: nil, read: .busy, prompt: wrapped, lastSyncedTitle: "", rechecksLeft: 2),
+            .recheck
+        )
+        XCTAssertEqual(
+            TitleSync.step(prefix: prefix, pushed: nil, read: .busy, prompt: wrapped, lastSyncedTitle: "", rechecksLeft: 1),
+            .recheck
+        )
+        XCTAssertEqual(
+            TitleSync.step(prefix: prefix, pushed: nil, read: .busy, prompt: wrapped, lastSyncedTitle: "", rechecksLeft: 0),
+            .rename("[T3] 查询当前模型身份", source: "prompt")
+        )
+        XCTAssertEqual(
+            TitleSync.step(
+                prefix: prefix,
+                pushed: nil,
+                read: .busy,
+                prompt: wrapped,
+                lastSyncedTitle: "[T3] 查询当前模型身份",
+                rechecksLeft: 0
+            ),
+            .skip("busy")
+        )
+        XCTAssertEqual(
+            TitleSync.step(prefix: prefix, pushed: nil, read: .unavailable, prompt: wrapped, lastSyncedTitle: "", rechecksLeft: 2),
+            .rename("[T3] 查询当前模型身份", source: "prompt")
+        )
+    }
+
     func testT3ThreadTitleStoreReadsFixture() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("t3-title-\(UUID().uuidString).sqlite")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -1205,5 +1395,25 @@ final class MVPTests {
         XCTAssertEqual(sqlite3_open(empty.path, &db), SQLITE_OK)
         sqlite3_close(db)
         XCTAssertEqual(T3ThreadTitleStore.read(threadID: "thread-real", databasePath: empty.path), .unavailable)
+        let missing = url.deletingLastPathComponent().appendingPathComponent("t3-missing-\(UUID().uuidString).sqlite")
+        XCTAssertEqual(T3ThreadTitleStore.read(threadID: "thread-real", databasePath: missing.path), .unavailable)
+    }
+
+    func testT3ThreadTitleStoreReportsABusyDatabase() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("t3-busy-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &writer), SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        let sql = """
+        PRAGMA journal_mode = DELETE;
+        CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL);
+        INSERT INTO orchestration_v2_projection_threads VALUES ('thread-real', '查询当前模型身份');
+        BEGIN EXCLUSIVE;
+        """
+        XCTAssertEqual(sqlite3_exec(writer, sql, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(T3ThreadTitleStore.read(threadID: "thread-real", databasePath: url.path), .busy)
+        XCTAssertEqual(sqlite3_exec(writer, "COMMIT;", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(T3ThreadTitleStore.read(threadID: "thread-real", databasePath: url.path), .title("查询当前模型身份"))
     }
 }

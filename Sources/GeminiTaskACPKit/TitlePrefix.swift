@@ -41,6 +41,42 @@ enum TitlePrefix {
         return .text("[ACP] ")
     }
 
+    /// Reuses `stored` once a turn has resolved a prefix.
+    /// A set `GEMINI_TASK_ACP_TITLE_PREFIX` still wins, including an empty value that turns renaming off.
+    /// `remember` is empty when nothing new should be written onto the session.
+    static func sticky(
+        environment: [String: String],
+        stored: String,
+        clientTitle: String,
+        clientName: String,
+        prompt: String
+    ) -> (choice: Choice, remember: String) {
+        if environment[environmentKey] != nil {
+            return (
+                resolve(
+                    environment: environment,
+                    clientTitle: clientTitle,
+                    clientName: clientName,
+                    prompt: prompt
+                ),
+                ""
+            )
+        }
+        if !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (.text(stored), "")
+        }
+        let choice = resolve(
+            environment: environment,
+            clientTitle: clientTitle,
+            clientName: clientName,
+            prompt: prompt
+        )
+        if case .text(let mark) = choice, !mark.isEmpty {
+            return (choice, mark)
+        }
+        return (choice, "")
+    }
+
     /// Drops sidebar status badges from either end. A badge glued into a real word stays.
     static func clean(_ raw: String) -> String {
         var text = raw.replacingOccurrences(of: "\n", with: " ")

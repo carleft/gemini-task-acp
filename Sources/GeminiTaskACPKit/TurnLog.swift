@@ -2,8 +2,9 @@ import Foundation
 
 /// One line per state change in `~/.config/gemini-task-acp/last-turn.log`.
 /// `GEMINI_TASK_ACP_LOG` overrides the path. Nothing here is written to stdout.
-struct TurnLog {
-    var path: String
+/// `begin` and `event` share one lock, so a delayed title recheck can log beside the next turn.
+final class TurnLog {
+    let path: String
     private var previous = ""
     private let limit = 200
     private let gate = NSLock()
@@ -17,7 +18,7 @@ struct TurnLog {
     }
 
     /// Starts a turn by replacing the file, then keeps at most 200 lines.
-    mutating func begin(sessionId: String, chatUUID: String, prompt: String) {
+    func begin(sessionId: String, chatUUID: String, prompt: String) {
         gate.lock()
         defer { gate.unlock() }
         previous = ""
@@ -25,7 +26,7 @@ struct TurnLog {
         write(line, truncate: true)
     }
 
-    mutating func event(_ line: String) {
+    func event(_ line: String) {
         gate.lock()
         defer { gate.unlock() }
         let flat = Self.flat(line, 500)
