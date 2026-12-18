@@ -8,10 +8,24 @@ struct ApprovalRequest: Equatable {
     /// Stable while the same card is on screen. A second card (a new path or a follow-up prompt) differs.
     var identity: String
 
-    var acpKind: String { kind == "folder" ? "read" : "execute" }
+    var acpKind: String {
+        switch kind {
+        case "folder":
+            return "read"
+        case "file":
+            return "edit"
+        default:
+            return "execute"
+        }
+    }
 
     var rawInput: [String: String] {
-        kind == "folder" ? ["path": target] : ["command": target]
+        switch kind {
+        case "folder", "file":
+            return ["path": target]
+        default:
+            return ["command": target]
+        }
     }
 }
 
@@ -29,7 +43,7 @@ struct PermissionGate {
         return true
     }
 
-    mutating func resolved(now: TimeInterval, byteSize: Int, answer: String, grace: TimeInterval = 4) {
+    mutating func resolved(now: TimeInterval, byteSize: Int, answer: String, grace: TimeInterval = 8) {
         resumeUntil = now + grace
         baselineBytes = byteSize
         baselineAnswer = answer
@@ -76,42 +90,15 @@ enum ToolConfirmation {
     }
 
     static func parseApproval(_ text: String) -> ApprovalRequest? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return nil }
-        let lines = trimmed.split(whereSeparator: \.isNewline).map {
-            String($0).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        for line in lines {
-            if let command = commandName(line) {
-                return ApprovalRequest(
-                    kind: "execute",
-                    title: "要运行 \"\(command)\" 吗？",
-                    target: command,
-                    identity: "execute:\(command)"
-                )
-            }
-        }
-        guard isFolderPrompt(trimmed), let target = folderTarget(trimmed) else { return nil }
-        let chinese = trimmed.contains("连接文件夹") || trimmed.contains("允许访问") || trimmed.contains("跳过")
-        let title = chinese && !trimmed.lowercased().contains("allow access")
-            ? "允许访问 \(target)"
-            : "Allow access to \(target)"
-        return ApprovalRequest(kind: "folder", title: title, target: target, identity: "folder:\(target)")
+        GeminiUICatalog.parse(text)
     }
 
     static func isAllow(id: String, title: String, description: String) -> Bool {
-        if id == "tab_stop_允许" || id == "tab_stop_Allow" { return true }
-        return isLabeled(title, prefixes: ["允许", "Allow"]) || isLabeled(description, prefixes: ["允许", "Allow"])
+        GeminiUICatalog.isAllow(id: id, title: title, description: description)
     }
 
     static func isDeny(id: String, title: String, description: String) -> Bool {
-        let folded = id.lowercased()
-        let denyIDs = [
-            "tab_stop_拒绝", "tab_stop_deny", "tab_stop_取消", "tab_stop_cancel", "tab_stop_skip", "tab_stop_跳过",
-        ]
-        if denyIDs.contains(folded) { return true }
-        let prefixes = ["拒绝", "Deny", "取消", "Cancel", "跳过", "Skip"]
-        return isLabeled(title, prefixes: prefixes) || isLabeled(description, prefixes: prefixes)
+        GeminiUICatalog.isDeny(id: id, title: title, description: description)
     }
 
     static func isFolderPrompt(_ text: String) -> Bool {
@@ -165,17 +152,5 @@ enum ToolConfirmation {
               let range = Range(match.range(at: 1), in: text) else { return nil }
         let value = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? nil : value
-    }
-
-    private static func isLabeled(_ text: String, prefixes: [String]) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in prefixes {
-            if trimmed == prefix { return true }
-            if trimmed.hasPrefix(prefix) {
-                let rest = trimmed.dropFirst(prefix.count)
-                if rest.hasPrefix("，") || rest.hasPrefix(",") { return true }
-            }
-        }
-        return false
     }
 }

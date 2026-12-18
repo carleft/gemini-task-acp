@@ -28,6 +28,8 @@ class Server:
         self.state = tempfile.TemporaryDirectory(prefix="gemini-task-acp-")
         env = os.environ.copy()
         env["GEMINI_TASK_ACP_STATE_DIR"] = self.state.name
+        env["GEMINI_TASK_ACP_LOG"] = os.path.join(self.state.name, "last-turn.log")
+        self.log_path = env["GEMINI_TASK_ACP_LOG"]
         if extra_env:
             env.update(extra_env)
         self.proc = subprocess.Popen(
@@ -227,6 +229,9 @@ def run_protocol(server, authorized):
     finished, updates = collect_turn(server, 7)
     assert_chunks(updates, require_thought=True)
     check(finished["result"]["stopReason"] == "end_turn", finished)
+    thought = chunk_text(updates, "agent_thought_chunk")
+    check("Thinking it through" in thought and "\n\n" in thought, thought)
+    check("Listing your T3 files..." in thought, thought)
 
     server.send({
         "id": 8,
@@ -286,6 +291,8 @@ def run_protocol(server, authorized):
     check(allowed["result"]["stopReason"] == "end_turn", allowed)
     check(allow_count["n"] == 1, folder_updates)
     message_text = chunk_text(folder_updates, "agent_message_chunk")
+    folder_thought = chunk_text(folder_updates, "agent_thought_chunk")
+    check("Locating your ai folder" in folder_thought and "\n\n" in folder_thought, folder_thought)
     check("gemini-task-acp" in message_text, folder_updates)
     check("Locating" not in message_text, folder_updates)
     check("Allow access" not in message_text, folder_updates)
@@ -306,6 +313,15 @@ def run_protocol(server, authorized):
     check(rejected["result"]["stopReason"] == "end_turn", rejected)
     check(reject_count["n"] == 1, reject_updates)
     check("Skipped folder access." in chunk_text(reject_updates, "agent_message_chunk"), reject_updates)
+    check(os.path.isfile(server.log_path), server.log_path)
+    with open(server.log_path, encoding="utf-8") as handle:
+        turn_log = handle.read()
+    check("session/prompt" in turn_log, turn_log)
+    check("session/request_permission" in turn_log, turn_log)
+    check("outcome" in turn_log, turn_log)
+    check("click decision=reject" in turn_log, turn_log)
+    check("stopReason=end_turn" in turn_log, turn_log)
+    check("stdout" not in turn_log, turn_log)
 
 
 if __name__ == "__main__":

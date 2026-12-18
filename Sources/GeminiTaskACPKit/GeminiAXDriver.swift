@@ -10,6 +10,7 @@ struct TurnObservation: Equatable {
     var stopVisible: Bool
     var byteSize: Int
     var approval: ApprovalRequest? = nil
+    var waitingForInput: Bool = false
     var error: String?
 }
 
@@ -216,6 +217,7 @@ final class LiveGeminiAXDriver: AgentDriver {
             stopVisible: extracted.hasStopButton || findStop(in: visible) != nil,
             byteSize: assistantBytes(chatUUID),
             approval: approval,
+            waitingForInput: extracted.waitingForInput,
             error: nil
         )
     }

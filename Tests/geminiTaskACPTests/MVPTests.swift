@@ -20,6 +20,9 @@ final class MVPTests {
         testToolCardLabels()
         testFolderCardsAndPermissionGate()
         testRunningStepsStayOutOfAnswer()
+        testCatalogCardsWaitingAndNoise()
+        testStaticAnswerAndCodeWidget()
+        try testTurnLogRollsAndReplaces()
     }
 
     func testFolderBookmarkPicksDeepestParent() throws {
@@ -172,9 +175,14 @@ final class MVPTests {
         var stream = ThoughtStream()
         XCTAssertEqual(stream.push("Thinking it through"), "Thinking it through")
         XCTAssertEqual(stream.push("Thinking it through"), "")
-        XCTAssertEqual(stream.push("Listing your T3 files..."), "\nListing your T3 files...")
+        XCTAssertEqual(stream.push("Listing your T3 files..."), "\n\nListing your T3 files...")
         XCTAssertEqual(stream.push("Listing your T3 files... done"), " done")
-        XCTAssertEqual(stream.push("列出 .t3 目录下的配置文件"), "\n列出 .t3 目录下的配置文件")
+        XCTAssertEqual(stream.push("列出 .t3 目录下的配置文件"), "\n\n列出 .t3 目录下的配置文件")
+        var glued = ThoughtStream()
+        XCTAssertEqual(
+            glued.push("Checking project folders in the AI directory\nThinking it through\n尝试列出 AI 项目目录的内容"),
+            "Checking project folders in the AI directory\n\nThinking it through\n\n尝试列出 AI 项目目录的内容"
+        )
         XCTAssertTrue(stream.history.contains("Thinking it through"))
         XCTAssertTrue(stream.history.contains("列出 .t3 目录下的配置文件"))
     }
@@ -406,6 +414,7 @@ final class MVPTests {
         XCTAssertTrue(leaked.thoughtText.contains("Allow access to AI?"))
         XCTAssertFalse(leaked.answerText.contains("Allow access"))
         XCTAssertFalse(leaked.thoughtText.contains("Waiting for input"))
+        XCTAssertTrue(leaked.waitingForInput)
 
         let connect = MessageNode(role: "AXGroup", description: "Connect Folders", children: [
             MessageNode(role: "AXStaticText", value: "Allow access to the following folder(s):\n• /Users/carlzuo/Projects/AI"),
@@ -430,5 +439,132 @@ final class MVPTests {
         XCTAssertFalse(done.answerText.contains("Locating"))
         XCTAssertFalse(done.answerText.contains("查找"))
         XCTAssertTrue(done.thoughtText.contains("查找名称包含 ai 和 project 的文件夹"))
+    }
+
+    func testCatalogCardsWaitingAndNoise() {
+        let granted = GeminiUICatalog.parse("要授予对“AI”的访问权限吗？")
+        XCTAssertEqual(granted?.kind, "folder")
+        XCTAssertEqual(granted?.target, "AI")
+        XCTAssertEqual(granted?.acpKind, "read")
+        let files = GeminiUICatalog.parse("Allow Gemini to access files in /Users/carlzuo/Projects/AI?")
+        XCTAssertEqual(files?.kind, "folder")
+        XCTAssertEqual(files?.target, "/Users/carlzuo/Projects/AI")
+        let run = GeminiUICatalog.parse("Run ls?")
+        XCTAssertEqual(run?.kind, "execute")
+        XCTAssertEqual(run?.target, "ls")
+        let network = GeminiUICatalog.parse("Always allow Gemini to use network access?")
+        XCTAssertEqual(network?.kind, "network")
+        XCTAssertEqual(network?.acpKind, "execute")
+        let browser = GeminiUICatalog.parse("Confirm this action\nGemini wants to click “OK” on example.com.")
+        XCTAssertEqual(browser?.kind, "browser")
+        let chineseNet = GeminiUICatalog.parse("允许 Gemini 在此对话中访问网络吗？")
+        XCTAssertEqual(chineseNet?.kind, "network")
+        XCTAssertTrue(GeminiUICatalog.isAllow(id: "", title: "Continue", description: ""))
+        XCTAssertTrue(GeminiUICatalog.isAllow(id: "", title: "确认", description: ""))
+        XCTAssertTrue(GeminiUICatalog.isDeny(id: "", title: "Not now", description: ""))
+        XCTAssertTrue(GeminiUICatalog.isDeny(id: "", title: "Don’t allow", description: ""))
+        XCTAssertFalse(GeminiUICatalog.isAllow(id: "", title: "Don’t allow", description: ""))
+        XCTAssertTrue(GeminiUICatalog.isWaiting("Waiting for input"))
+        XCTAssertTrue(GeminiUICatalog.isWaiting("正在等待输入"))
+        XCTAssertTrue(GeminiUICatalog.isWaiting("需要注意"))
+        XCTAssertTrue(GeminiUICatalog.isNoise("Gemini is AI and can make mistakes."))
+        XCTAssertTrue(GeminiUICatalog.isNoise(
+            "Files in your connected folders are backed up for this task. Backups are available for up to 24 hours."
+        ))
+        XCTAssertFalse(GeminiUICatalog.isNoise("AI 目录下的工程：\n\n- gemini-task-acp"))
+        let quoted = "直接复制下面这段发给 Agent 即可：\n```markdown\n" + String(repeating: "正文 ", count: 80) + "\nGemini is AI and can make mistakes.\n```"
+        XCTAssertFalse(GeminiUICatalog.isNoise(quoted))
+        var gate = PermissionGate()
+        gate.resolved(now: 0, byteSize: 1, answer: "")
+        XCTAssertTrue(gate.blocksFinish(cardVisible: false, stopVisible: false, answer: "", byteSize: 1, now: 7))
+        XCTAssertFalse(gate.blocksFinish(cardVisible: false, stopVisible: false, answer: "", byteSize: 1, now: 8.1))
+        var end = TurnEndGate(emptyWait: 6)
+        XCTAssertFalse(end.ready(
+            stopVisible: false,
+            answerEmpty: true,
+            waiting: true,
+            approving: false,
+            updateFinished: true,
+            now: 30
+        ))
+        XCTAssertFalse(end.ready(
+            stopVisible: false,
+            answerEmpty: false,
+            waiting: false,
+            approving: true,
+            updateFinished: true,
+            now: 31
+        ))
+    }
+
+    func testStaticAnswerAndCodeWidget() {
+        let steps = MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXStaticText", value: "Checking project folders in the AI directory"),
+            MessageNode(role: "AXStaticText", value: "Thinking it through"),
+            MessageNode(role: "AXStaticText", value: "尝试列出 AI 项目目录的内容"),
+        ])
+        let answered = MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXButton", description: "Checking project folders in the AI directory", value: "Collapsed"),
+            steps,
+            MessageNode(role: "AXStaticText", value: "AI 目录下的工程：\n\n- gemini-task-acp\n- geminidock"),
+            MessageNode(
+                role: "AXTextArea",
+                value: "Files in your connected folders are backed up for this task. Backups are available for up to 24 hours or until you send your next prompt."
+            ),
+            MessageNode(role: "AXStaticText", value: "Gemini is AI and can make mistakes."),
+            MessageNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+        ])
+        let turn = MessageExtractor.extract(answered, stopVisible: false)
+        XCTAssertEqual(turn.answerText, "AI 目录下的工程：\n\n- gemini-task-acp\n- geminidock")
+        XCTAssertTrue(turn.thoughtText.contains("尝试列出 AI 项目目录的内容"))
+        XCTAssertFalse(turn.answerText.contains("Thinking it through"))
+        XCTAssertFalse(turn.answerText.contains("backed up"))
+        XCTAssertFalse(turn.answerText.contains("can make mistakes"))
+        XCTAssertTrue(turn.hasCopyResponse)
+
+        let names = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXStaticText", value: "gemini-task-acp"),
+            MessageNode(role: "AXStaticText", value: "geminidock"),
+        ]), stopVisible: false)
+        XCTAssertEqual(names.answerText, "gemini-task-acp\n\ngeminidock")
+
+        let code = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXButton", description: "Generated the prompt.", value: "Collapsed"),
+            MessageNode(
+                role: "AXButton",
+                identifier: "code-widget-copy-button",
+                description: "直接复制下面这段发给 Agent 即可：\n```markdown\nhello\nGemini is AI and can make mistakes.\n```",
+                value: "直接复制"
+            ),
+            MessageNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+        ]), stopVisible: false)
+        XCTAssertTrue(code.answerText.contains("```markdown"))
+        XCTAssertTrue(code.answerText.contains("hello"))
+        XCTAssertTrue(code.answerText.contains("can make mistakes"))
+        XCTAssertFalse(code.answerText.contains("Generated the prompt"))
+        XCTAssertTrue(code.thoughtText.contains("Generated the prompt."))
+    }
+
+    func testTurnLogRollsAndReplaces() throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gemini-task-acp-log-\(UUID().uuidString).log").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        var log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": path])
+        log.begin(sessionId: "sess", chatUUID: "c_1", prompt: "first\nline")
+        log.event("approval kind=folder title=Allow access to AI")
+        log.event("approval kind=folder title=Allow access to AI")
+        var text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertEqual(text.components(separatedBy: "\n").filter { !$0.isEmpty }.count, 2)
+        log.begin(sessionId: "sess", chatUUID: "c_7a79c3593fb987dd", prompt: "看下我电脑上的ai项目")
+        text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(text.contains("c_7a79c3593fb987dd"))
+        XCTAssertFalse(text.contains("first line"))
+        for index in 0..<210 {
+            log.event("thoughtLen=\(index) answerLen=0 hasStop=true hasCopy=false byteSize=1")
+        }
+        text = try String(contentsOfFile: path, encoding: .utf8)
+        let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(lines.count, 200)
+        XCTAssertTrue(text.contains("thoughtLen=209"))
     }
 }
