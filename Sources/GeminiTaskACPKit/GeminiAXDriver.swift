@@ -244,7 +244,8 @@ final class LiveGeminiAXDriver: AgentDriver {
             assistantIndex: meta.index,
             assistantByteSize: meta.byteSize,
             stopVisible: stopVisible,
-            hasCopyResponse: snap.turn.hasCopyResponse
+            hasCopyResponse: snap.turn.hasCopyResponse,
+            copyRowCount: snap.copyRowCount
         ))
         if !chatUUID.isEmpty {
             followUps[chatUUID] = gate
@@ -280,10 +281,11 @@ final class LiveGeminiAXDriver: AgentDriver {
             thoughtText: snap.turn.thoughtText,
             rowCount: snap.rowCount,
             assistantIndex: meta.index,
-            assistantByteSize: meta.byteSize
+            assistantByteSize: meta.byteSize,
+            copyRowCount: snap.copyRowCount
         )
         armedBaseline = baseline
-        log("baseline rows=\(baseline.rowCount) answer=\(baseline.answerText.count) index=\(baseline.assistantIndex) bytes=\(baseline.assistantByteSize)")
+        log("baseline rows=\(baseline.rowCount) copy=\(baseline.copyRowCount) answer=\(baseline.answerText.count) index=\(baseline.assistantIndex) bytes=\(baseline.assistantByteSize)")
     }
 
     private func commitBaseline(chatUUID: String) {

@@ -680,7 +680,8 @@ final class MVPTests {
             thoughtText: "Checking project folders in the AI directory",
             rowCount: 4,
             assistantIndex: 4,
-            assistantByteSize: 1646
+            assistantByteSize: 1646,
+            copyRowCount: 2
         )
         let rows = MessageExtractor.latestAssistant([
             (y: -2272, part: ExtractedTurn(
@@ -720,7 +721,8 @@ final class MVPTests {
             rowCount: 4,
             assistantIndex: 4,
             assistantByteSize: 1646,
-            stopVisible: false
+            stopVisible: false,
+            copyRowCount: 2
         ))
         XCTAssertEqual(stuck.markdown, "")
         XCTAssertEqual(stuck.thoughtText, "")
@@ -733,7 +735,8 @@ final class MVPTests {
             rowCount: 5,
             assistantIndex: 4,
             assistantByteSize: 8000,
-            stopVisible: true
+            stopVisible: true,
+            copyRowCount: 2
         ))
         XCTAssertEqual(thinking.markdown, "")
         XCTAssertTrue(thinking.blocksFinish)
@@ -762,7 +765,8 @@ final class MVPTests {
             rowCount: 6,
             assistantIndex: 8,
             assistantByteSize: 12115,
-            stopVisible: false
+            stopVisible: false,
+            copyRowCount: 3
         ))
         XCTAssertEqual(fresh.markdown, table)
         XCTAssertFalse(fresh.blocksFinish)
@@ -785,7 +789,8 @@ final class MVPTests {
             rowCount: 2,
             assistantIndex: 1,
             assistantByteSize: 4,
-            stopVisible: false
+            stopVisible: false,
+            copyRowCount: 1
         ))
         XCTAssertEqual(opened.markdown, "pong")
         XCTAssertFalse(opened.blocksFinish)
@@ -811,13 +816,106 @@ final class MVPTests {
         )
     }
 
+    func testFollowUpDoesNotReplayPriorAnswerWhileGenerating() {
+        let prior = "第一轮正文"
+        let baseline = TurnBaseline(
+            answerText: prior,
+            thoughtText: "",
+            rowCount: 4,
+            assistantIndex: 2,
+            assistantByteSize: 120,
+            copyRowCount: 1
+        )
+        var gate = FollowUpGate()
+        let replayed = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: prior,
+            thoughtText: "",
+            rowCount: 6,
+            assistantIndex: 4,
+            assistantByteSize: 120,
+            stopVisible: true,
+            hasCopyResponse: true,
+            copyRowCount: 1
+        ))
+        XCTAssertEqual(replayed.markdown, "")
+        XCTAssertTrue(replayed.blocksFinish)
+
+        let thinking = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: prior,
+            thoughtText: "第二轮开始思考",
+            rowCount: 7,
+            assistantIndex: 4,
+            assistantByteSize: 400,
+            stopVisible: true,
+            hasCopyResponse: true,
+            copyRowCount: 1
+        ))
+        XCTAssertEqual(thinking.markdown, "")
+        XCTAssertTrue(thinking.blocksFinish)
+        XCTAssertFalse(thinking.markdown.contains(prior))
+        XCTAssertTrue(thinking.thoughtText.contains("第二轮开始思考"))
+
+        let copying = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: prior,
+            thoughtText: "第二轮开始思考",
+            rowCount: 8,
+            assistantIndex: 5,
+            assistantByteSize: 400,
+            stopVisible: true,
+            hasCopyResponse: true,
+            copyRowCount: 2
+        ))
+        XCTAssertEqual(copying.markdown, "")
+        XCTAssertTrue(copying.blocksFinish)
+
+        let fresh = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "第二轮正文",
+            thoughtText: "第二轮开始思考",
+            rowCount: 8,
+            assistantIndex: 5,
+            assistantByteSize: 480,
+            stopVisible: true,
+            hasCopyResponse: false,
+            copyRowCount: 1
+        ))
+        XCTAssertEqual(fresh.markdown, "第二轮正文")
+        XCTAssertFalse(fresh.blocksFinish)
+
+        var identical = FollowUpGate()
+        let held = identical.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: prior,
+            thoughtText: "",
+            rowCount: 6,
+            assistantIndex: 4,
+            assistantByteSize: 120,
+            stopVisible: true,
+            hasCopyResponse: true,
+            copyRowCount: 1
+        ))
+        XCTAssertEqual(held.markdown, "")
+        XCTAssertTrue(held.blocksFinish)
+        let same = identical.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: prior,
+            thoughtText: "",
+            rowCount: 8,
+            assistantIndex: 5,
+            assistantByteSize: 120,
+            stopVisible: false,
+            hasCopyResponse: true,
+            copyRowCount: 2
+        ))
+        XCTAssertEqual(same.markdown, prior)
+        XCTAssertFalse(same.blocksFinish)
+    }
+
     func testIdenticalFollowUpPublishesAndEnds() {
         let baseline = TurnBaseline(
             answerText: "pong",
             thoughtText: "",
             rowCount: 2,
             assistantIndex: 1,
-            assistantByteSize: 4
+            assistantByteSize: 4,
+            copyRowCount: 1
         )
         var gate = FollowUpGate()
         let held = gate.observe(baseline: baseline, sample: FollowUpSample(
@@ -827,7 +925,8 @@ final class MVPTests {
             assistantIndex: 1,
             assistantByteSize: 4,
             stopVisible: false,
-            hasCopyResponse: true
+            hasCopyResponse: true,
+            copyRowCount: 1
         ))
         XCTAssertEqual(held.markdown, "")
         XCTAssertTrue(held.blocksFinish)
@@ -839,7 +938,8 @@ final class MVPTests {
             assistantIndex: 1,
             assistantByteSize: 4,
             stopVisible: true,
-            hasCopyResponse: true
+            hasCopyResponse: true,
+            copyRowCount: 1
         ))
         XCTAssertEqual(thinking.markdown, "")
         XCTAssertTrue(thinking.blocksFinish)
@@ -851,7 +951,8 @@ final class MVPTests {
             assistantIndex: 2,
             assistantByteSize: 4,
             stopVisible: false,
-            hasCopyResponse: true
+            hasCopyResponse: true,
+            copyRowCount: 2
         ))
         XCTAssertEqual(again.markdown, "pong")
         XCTAssertFalse(again.blocksFinish)
@@ -865,7 +966,8 @@ final class MVPTests {
             assistantIndex: 1,
             assistantByteSize: 4,
             stopVisible: true,
-            hasCopyResponse: true
+            hasCopyResponse: true,
+            copyRowCount: 1
         ))
         let rowOnly = byRow.observe(baseline: baseline, sample: FollowUpSample(
             answerText: "pong",
@@ -874,7 +976,8 @@ final class MVPTests {
             assistantIndex: 1,
             assistantByteSize: 4,
             stopVisible: false,
-            hasCopyResponse: true
+            hasCopyResponse: true,
+            copyRowCount: 2
         ))
         XCTAssertEqual(rowOnly.markdown, "pong")
         XCTAssertFalse(rowOnly.blocksFinish)
