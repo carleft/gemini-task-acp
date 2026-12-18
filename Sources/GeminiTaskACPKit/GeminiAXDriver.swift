@@ -232,7 +232,8 @@ final class LiveGeminiAXDriver: AgentDriver {
             rowCount: snap.rowCount,
             assistantIndex: meta.index,
             assistantByteSize: meta.byteSize,
-            stopVisible: stopVisible
+            stopVisible: stopVisible,
+            hasCopyResponse: snap.turn.hasCopyResponse
         ))
         if !chatUUID.isEmpty {
             followUps[chatUUID] = gate
