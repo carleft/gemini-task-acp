@@ -127,11 +127,11 @@ enum AcpServer {
     }
 }
 
-private final class AcpSessionServer {
+final class AcpSessionServer {
     private let driver: AgentDriver
     private let sessions: SessionStore
     private let mock: Bool
-    private let transport = JsonRpcTransport()
+    private let transport: AcpTransport
     private let lock = NSLock()
     /// Serializes turns across sessions so Gemini.app's single foreground window is never contended.
     private let turnQueue = DispatchQueue(label: "gemini-task-acp.turns")
@@ -146,32 +146,37 @@ private final class AcpSessionServer {
     private var syncEpoch: [String: Int] = [:]
     private var turnLog = TurnLog()
 
-    init(driver: AgentDriver, sessions: SessionStore, mock: Bool) {
+    init(driver: AgentDriver, sessions: SessionStore, mock: Bool, transport: AcpTransport = JsonRpcTransport()) {
         self.driver = driver
         self.sessions = sessions
         self.mock = mock
+        self.transport = transport
     }
 
     func serve() -> Int32 {
         let mode = mock ? " --mock" : ""
         log("\(Product.cliVersionLine) ACP v1\(mode)")
         while let message = transport.readMessage() {
-            if transport.deliverIfResponse(message) { continue }
-            guard let method = message["method"] as? String else {
-                if let id = message["id"] {
-                    transport.respondError(id: id, code: -32600, message: "Invalid Request")
-                }
-                continue
-            }
-            let params = message["params"] as? [String: Any] ?? [:]
-            if method == "session/cancel" {
-                cancel(params)
-                continue
-            }
-            guard let id = message["id"] else { continue }
-            dispatch(method: method, id: id, params: params)
+            handle(message)
         }
         return 0
+    }
+
+    func handle(_ message: [String: Any]) {
+        if transport.deliverIfResponse(message) { return }
+        guard let method = message["method"] as? String else {
+            if let id = message["id"] {
+                transport.respondError(id: id, code: -32600, message: "Invalid Request")
+            }
+            return
+        }
+        let params = message["params"] as? [String: Any] ?? [:]
+        if method == "session/cancel" {
+            cancel(params)
+            return
+        }
+        guard let id = message["id"] else { return }
+        dispatch(method: method, id: id, params: params)
     }
 
     private func dispatch(method: String, id: Any, params: [String: Any]) {
@@ -248,7 +253,8 @@ private final class AcpSessionServer {
             return
         }
         let cwd = FolderAuthResolver.canonical(raw)
-        let mount = FolderAuthResolver.bestMount(cwd: cwd, folders: FolderAuthResolver.connectedFolders())
+        let scratch = FolderAuthResolver.isT3ScratchDirectory(cwd)
+        let mount = scratch ? nil : FolderAuthResolver.bestMount(cwd: cwd, folders: FolderAuthResolver.connectedFolders())
         let requested = (params["model"] as? String) ?? (params["modelId"] as? String) ?? ""
         let model = preferredModel(requested: requested)
         let now = Date().timeIntervalSince1970
@@ -269,8 +275,13 @@ private final class AcpSessionServer {
         )
         sessions.upsert(record)
         transport.respond(id: id, result: sessionResult(record, includeID: true))
-        if !mock, prewarmEnabled(), let mount, !mount.isEmpty {
-            schedulePrewarm(sessionId: record.sessionId, mountDir: mount)
+        if !mock, prewarmEnabled() {
+            if scratch {
+                // Scratch sessions prewarm the blank task composer with no folder chip.
+                schedulePrewarm(sessionId: record.sessionId, mountDir: "")
+            } else if let mount, !mount.isEmpty {
+                schedulePrewarm(sessionId: record.sessionId, mountDir: mount)
+            }
         }
     }
 
@@ -414,11 +425,16 @@ private final class AcpSessionServer {
         }
         var ready = record
         if ready.chatUUID.isEmpty {
-            guard let mount = FolderAuthResolver.bestMount(cwd: ready.cwd, folders: FolderAuthResolver.connectedFolders()) else {
-                transport.respondError(id: id, code: -32602, message: unauthorizedMessage(cwd: ready.cwd))
-                return
+            if FolderAuthResolver.isT3ScratchDirectory(ready.cwd) {
+                // T3 scratch sessions have no project folder to connect.
+                ready.mountDir = nil
+            } else {
+                guard let mount = FolderAuthResolver.bestMount(cwd: ready.cwd, folders: FolderAuthResolver.connectedFolders()) else {
+                    transport.respondError(id: id, code: -32602, message: unauthorizedMessage(cwd: ready.cwd))
+                    return
+                }
+                ready.mountDir = mount
             }
-            ready.mountDir = mount
             sessions.upsert(ready)
         }
         let control = TurnControl()
@@ -468,12 +484,13 @@ private final class AcpSessionServer {
         if control.isCancelled() { return .stop("cancelled") }
         var stored = record
         let firstTurn = stored.chatUUID.isEmpty
-        let prompt = firstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(text)" : text
+        let scratchFirstTurn = firstTurn && FolderAuthResolver.isT3ScratchDirectory(stored.cwd)
+        let prompt = firstTurn && !scratchFirstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(text)" : text
         let chatUUID: String
         do {
             chatUUID = try driver.submit(
                 existingChatUUID: stored.chatUUID,
-                mountDir: firstTurn ? (stored.mountDir ?? "") : "",
+                mountDir: scratchFirstTurn ? "" : (firstTurn ? (stored.mountDir ?? "") : ""),
                 model: stored.model,
                 prompt: prompt
             )
