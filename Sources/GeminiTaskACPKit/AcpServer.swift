@@ -134,6 +134,7 @@ private final class AcpSessionServer {
     private let lock = NSLock()
     private var initialized = false
     private var active: [String: TurnControl] = [:]
+    private var turnLog = TurnLog()
 
     init(driver: AgentDriver, sessions: SessionStore, mock: Bool) {
         self.driver = driver
@@ -428,6 +429,7 @@ private final class AcpSessionServer {
             stored.title = String(text.replacingOccurrences(of: "\n", with: " ").prefix(80))
         }
         sessions.upsert(stored)
+        turnLog.begin(sessionId: stored.sessionId, chatUUID: chatUUID, prompt: text)
 
         var thought = ThoughtStream()
         var answer = StreamingDiffEngine()
@@ -438,24 +440,30 @@ private final class AcpSessionServer {
         while Date() < deadline {
             if control.isCancelled() {
                 _ = driver.stopConversation(chatUUID: chatUUID)
+                turnLog.event("stopReason=cancelled because=client")
                 return .stop("cancelled")
             }
             let sample = driver.observation(chatUUID: chatUUID)
             let now = Date().timeIntervalSince1970
+            turnLog.event(observationLine(sample))
             if Date().timeIntervalSince(lastLog) > 2 {
                 lastLog = Date()
                 log("observe thought=\(sample.thoughtText.count) answer=\(sample.markdown.count) copy=\(sample.hasCopyResponse) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.approval?.target ?? "-")")
             }
             if let approval = sample.approval {
                 _ = publish(sample, sessionId: stored.sessionId, thought: &thought, answer: &answer, now: now)
+                turnLog.event("approval kind=\(approval.kind) title=\(approval.title)")
                 if permissions.claim(approval) {
                     switch requestPermission(sessionId: stored.sessionId, approval: approval) {
                     case .allow:
-                        _ = driver.resolveToolCard(allow: true)
+                        let clicked = driver.resolveToolCard(allow: true)
+                        turnLog.event("click decision=allow result=\(clicked)")
                     case .reject:
-                        _ = driver.resolveToolCard(allow: false)
+                        let clicked = driver.resolveToolCard(allow: false)
+                        turnLog.event("click decision=reject result=\(clicked)")
                     case .cancelled:
                         _ = driver.stopConversation(chatUUID: chatUUID)
+                        turnLog.event("stopReason=cancelled because=permission")
                         return .stop("cancelled")
                     }
                     permissions.resolved(now: Date().timeIntervalSince1970, byteSize: sample.byteSize, answer: sample.markdown)
@@ -478,7 +486,7 @@ private final class AcpSessionServer {
             if readyToFinish(sample, update: update, gate: &gate, now: now) {
                 let finalSample = driver.observation(chatUUID: chatUUID)
                 let finalNow = Date().timeIntervalSince1970
-                if finalSample.approval != nil || permissions.blocksFinish(
+                if finalSample.approval != nil || finalSample.waitingForInput || permissions.blocksFinish(
                     cardVisible: finalSample.approval != nil,
                     stopVisible: finalSample.stopVisible,
                     answer: finalSample.markdown,
@@ -506,11 +514,16 @@ private final class AcpSessionServer {
                 }
                 stored.updatedAt = Date().timeIntervalSince1970
                 sessions.upsert(stored)
+                let because = finalSample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "empty-settled"
+                    : "settled"
+                turnLog.event("stopReason=end_turn because=\(because) \(observationLine(finalSample))")
                 return .stop("end_turn")
             }
             Thread.sleep(forTimeInterval: driver.pollInterval)
         }
         _ = driver.stopConversation(chatUUID: chatUUID)
+        turnLog.event("stopReason=failure because=timeout")
         return .failure("回合在 180 秒内没有结束")
     }
 
@@ -536,11 +549,13 @@ private final class AcpSessionServer {
                 ["optionId": "reject-once", "name": "Reject once", "kind": "reject_once"],
             ],
         ]
+        turnLog.event("session/request_permission kind=\(approval.acpKind) title=\(approval.title)")
         let response = transport.sendReverseRequest(
             method: "session/request_permission",
             params: params,
             timeout: 600
         )
+        turnLog.event("outcome \(TurnLog.json(response))")
         switch AcpCodec.permissionDecision(response) {
         case true:
             return .allow
@@ -582,11 +597,19 @@ private final class AcpSessionServer {
         now: TimeInterval
     ) -> Bool {
         let empty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if gate.holdingForAnswer(stopVisible: sample.stopVisible, answerEmpty: empty, now: now) {
-            return false
-        }
-        if empty { return !sample.stopVisible }
-        return update.finished && !sample.stopVisible
+        return gate.ready(
+            stopVisible: sample.stopVisible,
+            answerEmpty: empty,
+            waiting: sample.waitingForInput,
+            approving: sample.approval != nil,
+            updateFinished: update.finished,
+            now: now
+        )
+    }
+
+    private func observationLine(_ sample: TurnObservation) -> String {
+        let tool = sample.approval.map { "\($0.kind):\($0.title)" } ?? "-"
+        return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) card=\(tool)"
     }
 
     private func emit(sessionId: String, kind: String, text: String) {

@@ -38,15 +38,32 @@ struct ThoughtStream: Equatable {
         let step = current.trimmingCharacters(in: .whitespacesAndNewlines)
         if step.isEmpty || step == lastStep { return "" }
         if !lastStep.isEmpty && step.hasPrefix(lastStep) {
-            let delta = String(step.dropFirst(lastStep.count))
+            let raw = String(step.dropFirst(lastStep.count))
+            let delta = Self.breakDelta(raw)
             history += delta
             lastStep = step
             return delta
         }
-        let delta = history.isEmpty ? step : "\n" + step
+        let rendered = Self.paragraphs(step)
+        let delta = history.isEmpty ? rendered : "\n\n" + rendered
         history += delta
         lastStep = step
         return delta
+    }
+
+    /// A single newline is a soft break in T3's thought fold, so each new step is a paragraph.
+    private static func paragraphs(_ text: String) -> String {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+    }
+
+    private static func breakDelta(_ raw: String) -> String {
+        guard raw.first == "\n" else { return raw }
+        let rest = raw.drop(while: { $0 == "\n" || $0 == " " })
+        if rest.isEmpty { return "" }
+        return "\n\n" + paragraphs(String(rest))
     }
 }
 
@@ -56,8 +73,25 @@ struct TurnEndGate: Equatable {
     var emptyWait: TimeInterval
     private var emptySince: TimeInterval = -1
 
-    init(emptyWait: TimeInterval = 4) {
+    init(emptyWait: TimeInterval = 6) {
         self.emptyWait = emptyWait
+    }
+
+    /// Waiting for a person, or an approval card, is never `end_turn`.
+    mutating func ready(
+        stopVisible: Bool,
+        answerEmpty: Bool,
+        waiting: Bool,
+        approving: Bool,
+        updateFinished: Bool,
+        now: TimeInterval
+    ) -> Bool {
+        if waiting || approving { return false }
+        if holdingForAnswer(stopVisible: stopVisible, answerEmpty: answerEmpty, now: now) {
+            return false
+        }
+        if answerEmpty { return !stopVisible }
+        return updateFinished && !stopVisible
     }
 
     mutating func holdingForAnswer(stopVisible: Bool, answerEmpty: Bool, now: TimeInterval) -> Bool {
@@ -160,6 +194,7 @@ struct ExtractedTurn: Equatable {
     var answerText: String
     var hasCopyResponse: Bool
     var hasStopButton: Bool
+    var waitingForInput: Bool = false
 }
 
 /// One accessibility node, so card and thought parsing can be tested without Gemini.
@@ -229,6 +264,7 @@ enum MessageExtractor {
             hasStopButton: false
         )
         chosen.hasStopButton = containsStop(window, depth: 0)
+        chosen.waitingForInput = chosen.waitingForInput || parsed.contains { $0.part.waitingForInput }
         return chosen
     }
 
@@ -253,6 +289,9 @@ enum MessageExtractor {
         read(node, into: &draft)
         var thoughts = draft.thoughts
         var answer = draft.body
+        if answer.isEmpty {
+            answer = draft.fallback.joined(separator: "\n\n")
+        }
         if !draft.segments.isEmpty && !answer.contains("```") {
             let extra = render(draft.segments)
             if !extra.isEmpty {
@@ -267,15 +306,21 @@ enum MessageExtractor {
             thoughts.append(split.header)
             answer = split.body
         }
-        if isCardText(answer) || isProgressLine(answer) {
-            if !answer.isEmpty { thoughts.append(answer) }
+        var waiting = draft.waiting
+        if isCardText(answer) || isProgressLine(answer) || GeminiUICatalog.isNoise(answer) {
+            if !answer.isEmpty && !GeminiUICatalog.isNoise(answer) { thoughts.append(answer) }
+            answer = ""
+        }
+        if GeminiUICatalog.isWaiting(answer) {
+            waiting = true
             answer = ""
         }
         return ExtractedTurn(
             thoughtText: unique(thoughts).joined(separator: "\n"),
             answerText: answer.trimmingCharacters(in: .whitespacesAndNewlines),
             hasCopyResponse: draft.hasCopy,
-            hasStopButton: stopVisible
+            hasStopButton: stopVisible,
+            waitingForInput: waiting
         )
     }
 
@@ -287,12 +332,22 @@ enum MessageExtractor {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.contains("\n") || trimmed.count > 180 { return false }
         let folded = trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".。…"))
-        if folded == "thinking it through" || folded == "thinking" || folded == "思考中" || folded == "正在思考" {
-            return true
+        if trimmed.contains("：") || trimmed.contains(": ") || trimmed.contains("、") || trimmed.contains("**") {
+            return false
         }
-        let english = ["listing ", "locating ", "checking ", "looking ", "searching ", "connecting ", "opening ", "reading "]
+        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("#") { return false }
+        let statuses: Set<String> = [
+            "thinking it through", "thinking", "思考中", "正在思考", "正在深入思考", "思考",
+            "figuring this out", "working on it", "getting it done", "正在处理", "正在处理中",
+        ]
+        if statuses.contains(folded) { return true }
+        let english = [
+            "listing ", "locating ", "checking ", "looking ", "searching ", "connecting ",
+            "opening ", "reading ", "trying ", "reviewing ", "inspecting ", "scanning ",
+            "preparing ", "working ",
+        ]
         if english.contains(where: { folded.hasPrefix($0) }) { return true }
-        let chinese = ["列出", "查找", "正在", "连接", "搜索", "读取", "打开"]
+        let chinese = ["列出", "查找", "正在", "连接", "搜索", "读取", "打开", "尝试", "查看", "检查", "定位", "扫描"]
         if chinese.contains(where: { trimmed.hasPrefix($0) }) { return true }
         if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") || trimmed.hasSuffix("character.") { return true }
         return false
@@ -325,8 +380,7 @@ enum MessageExtractor {
     }
 
     static func isDisclaimer(_ text: String) -> Bool {
-        let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return folded.contains("can make mistakes") || folded.contains("可能会出错") || folded.contains("可能会犯错")
+        GeminiUICatalog.isDisclaimer(text)
     }
 
     static func segments(in row: AXUIElement) -> [DraftSegment] {
@@ -338,8 +392,10 @@ enum MessageExtractor {
     private struct RowDraft {
         var thoughts: [String] = []
         var body = ""
+        var fallback: [String] = []
         var segments: [DraftSegment] = []
         var hasCopy = false
+        var waiting = false
     }
 
     private static func read(_ node: MessageNode, into draft: inout RowDraft) {
@@ -351,7 +407,11 @@ enum MessageExtractor {
         }
         if isStepContainer(node) {
             for line in staticLines(node) {
-                appendThought(line, into: &draft)
+                if GeminiUICatalog.isWaiting(line) {
+                    draft.waiting = true
+                } else {
+                    appendThought(line, into: &draft)
+                }
             }
             return
         }
@@ -373,15 +433,13 @@ enum MessageExtractor {
         if role == "AXTextArea" {
             let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
             let text = value.isEmpty ? description : value
-            if qualifiesAsAnswer(text) && text.count > draft.body.count {
-                draft.body = text
-            }
+            noteProse(text, into: &draft, preferBody: true)
         }
-        if role == "AXStaticText" {
+        if role == "AXStaticText" || role == "AXHeading" {
             let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
             let text = value.isEmpty ? description : value
-            if isProgressLine(text) { appendThought(text, into: &draft) }
-            return
+            noteProse(text, into: &draft, preferBody: false)
+            if role == "AXStaticText" { return }
         }
         for child in node.children {
             read(child, into: &draft)
@@ -414,7 +472,33 @@ enum MessageExtractor {
         if trimmed.isEmpty || isDisclaimer(trimmed) || isProgressLine(trimmed) || isCardText(trimmed) || isStatus(trimmed) {
             return false
         }
+        if GeminiUICatalog.isNoise(trimmed) || GeminiUICatalog.isWaiting(trimmed) { return false }
         return true
+    }
+
+    private static func noteProse(_ text: String, into draft: inout RowDraft, preferBody: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return }
+        if GeminiUICatalog.isWaiting(trimmed) {
+            draft.waiting = true
+            return
+        }
+        if isDisclaimer(trimmed) || GeminiUICatalog.isNoise(trimmed) || isStatus(trimmed) { return }
+        if isProgressLine(trimmed) {
+            appendThought(trimmed, into: &draft)
+            return
+        }
+        if isCardText(trimmed) {
+            appendThought(trimmed, into: &draft)
+            return
+        }
+        guard qualifiesAsAnswer(trimmed) else { return }
+        if preferBody {
+            if trimmed.count > draft.body.count { draft.body = trimmed }
+            return
+        }
+        if draft.fallback.contains(trimmed) || draft.thoughts.contains(trimmed) { return }
+        draft.fallback.append(trimmed)
     }
 
     private static func isPermissionCard(_ node: MessageNode) -> Bool {
@@ -429,8 +513,9 @@ enum MessageExtractor {
         if isPermissionCard(node) || containsButton(node) || containsAnswer(node) { return false }
         let lines = staticLines(node)
         guard !lines.isEmpty else { return false }
+        if qualifiesAsAnswer(node.description) { return false }
         return lines.allSatisfy { line in
-            !line.contains("\n") && line.count <= 180 && !isDisclaimer(line)
+            isProgressLine(line) || isStatus(line) || GeminiUICatalog.isWaiting(line)
         }
     }
 
@@ -496,7 +581,7 @@ enum MessageExtractor {
 
     private static func appendThought(_ text: String, into draft: inout RowDraft) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isStatus(trimmed), !isActionLabel(trimmed) else { return }
+        guard !trimmed.isEmpty, !isStatus(trimmed), !isActionLabel(trimmed), !GeminiUICatalog.isWaiting(trimmed) else { return }
         if draft.thoughts.last == trimmed { return }
         draft.thoughts.append(trimmed)
     }

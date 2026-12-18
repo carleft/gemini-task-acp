@@ -158,7 +158,14 @@ enum GeminiAX {
         }) {
             return titled
         }
-        return candidates.first
+        if let listed = candidates.first { return listed }
+        if let main = axAttr(application, kAXMainWindowAttribute) {
+            return (main as! AXUIElement)
+        }
+        if let focused = axAttr(application, kAXFocusedWindowAttribute) {
+            return (focused as! AXUIElement)
+        }
+        return nil
     }
 
     static func splitPanes(in window: AXUIElement) -> [AXUIElement] {
