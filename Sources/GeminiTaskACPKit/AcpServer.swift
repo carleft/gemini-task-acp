@@ -432,7 +432,7 @@ private final class AcpSessionServer {
         var thought = ThoughtStream()
         var answer = StreamingDiffEngine()
         var gate = TurnEndGate()
-        var asked: String?
+        var permissions = PermissionGate()
         var lastLog = Date.distantPast
         let deadline = Date().addingTimeInterval(180)
         while Date() < deadline {
@@ -444,12 +444,12 @@ private final class AcpSessionServer {
             let now = Date().timeIntervalSince1970
             if Date().timeIntervalSince(lastLog) > 2 {
                 lastLog = Date()
-                log("observe thought=\(sample.thoughtText.count) answer=\(sample.markdown.count) copy=\(sample.hasCopyResponse) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.toolCommand ?? "-")")
+                log("observe thought=\(sample.thoughtText.count) answer=\(sample.markdown.count) copy=\(sample.hasCopyResponse) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.approval?.target ?? "-")")
             }
-            if let command = sample.toolCommand {
-                if asked != command {
-                    asked = command
-                    switch requestPermission(sessionId: stored.sessionId, command: command) {
+            if let approval = sample.approval {
+                _ = publish(sample, sessionId: stored.sessionId, thought: &thought, answer: &answer, now: now)
+                if permissions.claim(approval) {
+                    switch requestPermission(sessionId: stored.sessionId, approval: approval) {
                     case .allow:
                         _ = driver.resolveToolCard(allow: true)
                     case .reject:
@@ -458,23 +458,45 @@ private final class AcpSessionServer {
                         _ = driver.stopConversation(chatUUID: chatUUID)
                         return .stop("cancelled")
                     }
+                    permissions.resolved(now: Date().timeIntervalSince1970, byteSize: sample.byteSize, answer: sample.markdown)
                 }
                 Thread.sleep(forTimeInterval: driver.pollInterval)
                 continue
             }
-            asked = nil
+            permissions.cardHidden()
             let update = publish(sample, sessionId: stored.sessionId, thought: &thought, answer: &answer, now: now)
+            if permissions.blocksFinish(
+                cardVisible: false,
+                stopVisible: sample.stopVisible,
+                answer: sample.markdown,
+                byteSize: sample.byteSize,
+                now: now
+            ) {
+                Thread.sleep(forTimeInterval: driver.pollInterval)
+                continue
+            }
             if readyToFinish(sample, update: update, gate: &gate, now: now) {
                 let finalSample = driver.observation(chatUUID: chatUUID)
+                let finalNow = Date().timeIntervalSince1970
+                if finalSample.approval != nil || permissions.blocksFinish(
+                    cardVisible: finalSample.approval != nil,
+                    stopVisible: finalSample.stopVisible,
+                    answer: finalSample.markdown,
+                    byteSize: finalSample.byteSize,
+                    now: finalNow
+                ) {
+                    Thread.sleep(forTimeInterval: driver.pollInterval)
+                    continue
+                }
                 let finalUpdate = publish(
                     finalSample,
                     sessionId: stored.sessionId,
                     thought: &thought,
                     answer: &answer,
-                    now: Date().timeIntervalSince1970
+                    now: finalNow
                 )
                 let changed = finalSample.markdown != sample.markdown || finalSample.thoughtText != sample.thoughtText
-                if changed || !readyToFinish(finalSample, update: finalUpdate, gate: &gate, now: Date().timeIntervalSince1970) {
+                if changed || !readyToFinish(finalSample, update: finalUpdate, gate: &gate, now: finalNow) {
                     Thread.sleep(forTimeInterval: driver.pollInterval)
                     continue
                 }
@@ -498,16 +520,16 @@ private final class AcpSessionServer {
         case cancelled
     }
 
-    private func requestPermission(sessionId: String, command: String) -> PermissionChoice {
+    private func requestPermission(sessionId: String, approval: ApprovalRequest) -> PermissionChoice {
         let callID = "call-" + String(UUID().uuidString.prefix(8)).lowercased()
         let params: [String: Any] = [
             "sessionId": sessionId,
             "toolCall": [
                 "toolCallId": callID,
-                "title": "要运行 \"\(command)\" 吗？",
-                "kind": "execute",
+                "title": approval.title,
+                "kind": approval.acpKind,
                 "status": "pending",
-                "rawInput": ["command": command],
+                "rawInput": approval.rawInput,
             ],
             "options": [
                 ["optionId": "allow-once", "name": "Allow once", "kind": "allow_once"],
@@ -543,7 +565,7 @@ private final class AcpSessionServer {
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let update = answer.push(StreamSample(
             text: sample.markdown,
-            stopVisible: sample.stopVisible || answerEmpty,
+            stopVisible: sample.stopVisible || answerEmpty || sample.approval != nil,
             byteSize: sample.byteSize,
             now: now
         ))

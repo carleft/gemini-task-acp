@@ -162,6 +162,16 @@ struct ExtractedTurn: Equatable {
     var hasStopButton: Bool
 }
 
+/// One accessibility node, so card and thought parsing can be tested without Gemini.
+struct MessageNode: Equatable {
+    var role: String = ""
+    var identifier: String = ""
+    var title: String = ""
+    var description: String = ""
+    var value: String = ""
+    var children: [MessageNode] = []
+}
+
 enum MessageExtractor {
     static func render(_ segments: [DraftSegment]) -> String {
         var parts: [String] = []
@@ -198,26 +208,74 @@ enum MessageExtractor {
     }
 
     /// The latest assistant row is the lowest one with `Copy response`.
-    /// Its collapsed fold button is the thought summary. The sibling group's
-    /// `AXDescription` is the markdown answer. The disclaimer row underneath is ignored.
+    /// Its fold button and the sibling step list are thoughts. The answer is the
+    /// separate group's `AXDescription`. Permission-card copy never becomes the answer.
     static func extract(in window: AXUIElement) -> ExtractedTurn {
         let content = GeminiAX.contentContainer(in: window) ?? window
         var rows: [AXUIElement] = []
         collectRows(content, depth: 0, into: &rows)
-        let parsed = rows.map { row -> (y: CGFloat, part: RowPart) in
-            (axFrame(row)?.minY ?? 0, parse(row))
+        let parsed = rows.map { row -> (y: CGFloat, part: ExtractedTurn) in
+            (axFrame(row)?.minY ?? 0, extract(node(from: row), stopVisible: false))
         }
         let copies = parsed.filter(\.part.hasCopyResponse)
         let pool = (copies.isEmpty ? parsed : copies).filter { item in
             let text = item.part.thoughtText + item.part.answerText
             return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isDisclaimer(text)
         }
-        let chosen = pool.max { lhs, rhs in lhs.y < rhs.y }?.part
+        var chosen = pool.max { lhs, rhs in lhs.y < rhs.y }?.part ?? ExtractedTurn(
+            thoughtText: "",
+            answerText: "",
+            hasCopyResponse: false,
+            hasStopButton: false
+        )
+        chosen.hasStopButton = containsStop(window, depth: 0)
+        return chosen
+    }
+
+    static func node(from element: AXUIElement, depth: Int = 0) -> MessageNode {
+        let role = axString(element, kAXRoleAttribute)
+        var node = MessageNode(
+            role: role,
+            identifier: axString(element, "AXIdentifier"),
+            title: axString(element, kAXTitleAttribute),
+            description: axString(element, kAXDescriptionAttribute),
+            value: axString(element, kAXValueAttribute)
+        )
+        if depth >= 14 || role == "AXMenu" || role == "AXMenuBar" || role == "AXOutline" {
+            return node
+        }
+        node.children = axChildren(element).map { Self.node(from: $0, depth: depth + 1) }
+        return node
+    }
+
+    static func extract(_ node: MessageNode, stopVisible: Bool) -> ExtractedTurn {
+        var draft = RowDraft()
+        read(node, into: &draft)
+        var thoughts = draft.thoughts
+        var answer = draft.body
+        if !draft.segments.isEmpty && !answer.contains("```") {
+            let extra = render(draft.segments)
+            if !extra.isEmpty {
+                answer = answer.isEmpty ? extra : answer + "\n\n" + extra
+            }
+        }
+        if let header = thoughts.first {
+            answer = stripParagraph(answer, equalTo: header)
+        }
+        let split = splitFoldHeader(answer)
+        if !split.header.isEmpty {
+            thoughts.append(split.header)
+            answer = split.body
+        }
+        if isCardText(answer) || isProgressLine(answer) {
+            if !answer.isEmpty { thoughts.append(answer) }
+            answer = ""
+        }
         return ExtractedTurn(
-            thoughtText: chosen?.thoughtText ?? "",
-            answerText: chosen?.answerText ?? "",
-            hasCopyResponse: chosen?.hasCopyResponse ?? false,
-            hasStopButton: containsStop(window, depth: 0)
+            thoughtText: unique(thoughts).joined(separator: "\n"),
+            answerText: answer.trimmingCharacters(in: .whitespacesAndNewlines),
+            hasCopyResponse: draft.hasCopy,
+            hasStopButton: stopVisible
         )
     }
 
@@ -227,14 +285,25 @@ enum MessageExtractor {
 
     static func isProgressLine(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.contains("\n") { return false }
+        if trimmed.isEmpty || trimmed.contains("\n") || trimmed.count > 180 { return false }
         let folded = trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".。…"))
         if folded == "thinking it through" || folded == "thinking" || folded == "思考中" || folded == "正在思考" {
             return true
         }
-        if folded.hasPrefix("listing ") || folded.hasPrefix("列出") { return true }
+        let english = ["listing ", "locating ", "checking ", "looking ", "searching ", "connecting ", "opening ", "reading "]
+        if english.contains(where: { folded.hasPrefix($0) }) { return true }
+        let chinese = ["列出", "查找", "正在", "连接", "搜索", "读取", "打开"]
+        if chinese.contains(where: { trimmed.hasPrefix($0) }) { return true }
         if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") || trimmed.hasSuffix("character.") { return true }
         return false
+    }
+
+    /// Short permission-card copy. A long reply that merely mentions access stays an answer.
+    static func isCardText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.count > 500 || trimmed.contains("```") { return false }
+        if trimmed.contains("\n- ") || trimmed.contains("\n#") || trimmed.contains("\n * ") { return false }
+        return ToolConfirmation.parseApproval(trimmed) != nil
     }
 
     /// A one-line fold summary such as "Sent the requested pong character." sits above the reply.
@@ -262,44 +331,8 @@ enum MessageExtractor {
 
     static func segments(in row: AXUIElement) -> [DraftSegment] {
         var output: [DraftSegment] = []
-        walk(row, into: &output)
+        walk(node(from: row), into: &output)
         return output
-    }
-
-    private struct RowPart {
-        var thoughtText = ""
-        var answerText = ""
-        var hasCopyResponse = false
-    }
-
-    private static func parse(_ row: AXUIElement) -> RowPart {
-        var draft = RowDraft()
-        read(row, into: &draft)
-        var thoughts = draft.thoughts
-        var answer = draft.body
-        if answer.isEmpty {
-            answer = render(draft.segments)
-        } else if !draft.segments.isEmpty && !answer.contains("```") {
-            let extra = render(draft.segments)
-            if !extra.isEmpty { answer += "\n\n" + extra }
-        }
-        if let header = thoughts.first {
-            answer = stripParagraph(answer, equalTo: header)
-        }
-        let split = splitFoldHeader(answer)
-        if !split.header.isEmpty {
-            thoughts.append(split.header)
-            answer = split.body
-        }
-        if !draft.hasCopy && isProgressOnly(answer) {
-            if !answer.isEmpty { thoughts.append(answer) }
-            answer = ""
-        }
-        return RowPart(
-            thoughtText: thoughts.joined(separator: "\n"),
-            answerText: answer.trimmingCharacters(in: .whitespacesAndNewlines),
-            hasCopyResponse: draft.hasCopy
-        )
     }
 
     private struct RowDraft {
@@ -307,74 +340,183 @@ enum MessageExtractor {
         var body = ""
         var segments: [DraftSegment] = []
         var hasCopy = false
-        var tookBody = false
     }
 
-    private static func read(_ element: AXUIElement, into draft: inout RowDraft) {
-        let role = axString(element, kAXRoleAttribute)
-        let identifier = axString(element, "AXIdentifier")
+    private static func read(_ node: MessageNode, into draft: inout RowDraft) {
+        let role = node.role
         if role == "AXMenu" || role == "AXMenuBar" || role == "AXOutline" { return }
-        if role != "AXButton" && identifier.contains("code-widget") {
-            draft.segments.append(codeSegment(in: element))
+        if isPermissionCard(node) {
+            appendThought(cardSummary(node), into: &draft)
+            return
+        }
+        if isStepContainer(node) {
+            for line in staticLines(node) {
+                appendThought(line, into: &draft)
+            }
             return
         }
         if role == "AXButton" {
-            noteButton(element, identifier: identifier, into: &draft)
+            noteButton(node, into: &draft)
             return
         }
-        let description = axString(element, kAXDescriptionAttribute)
-        if !draft.tookBody && looksLikeAnswer(description) {
-            draft.body = description.trimmingCharacters(in: .whitespacesAndNewlines)
-            draft.tookBody = true
-            if description.contains("```") || !containsCodeWidget(element, depth: 0) {
-                return
+        if role != "AXButton" && node.identifier.contains("code-widget") {
+            draft.segments.append(codeSegment(node))
+            return
+        }
+        let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if role == "AXGroup" && qualifiesAsAnswer(description) && description.count > draft.body.count {
+            draft.body = description
+        }
+        if role == "AXGroup" && isProgressLine(description) {
+            appendThought(description, into: &draft)
+        }
+        if role == "AXTextArea" {
+            let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = value.isEmpty ? description : value
+            if qualifiesAsAnswer(text) && text.count > draft.body.count {
+                draft.body = text
             }
         }
-        let children = axChildren(element)
-        let textRoles: Set<String> = ["AXStaticText", "AXHeading", "AXTextField", "AXTextArea"]
-        if !draft.tookBody && textRoles.contains(role) {
-            let nested = children.contains { textRoles.contains(axString($0, kAXRoleAttribute)) }
-            if !nested {
-                let value = axString(element, kAXValueAttribute)
-                let text = (value.isEmpty ? description : value).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty && !isDisclaimer(text) { draft.segments.append(.text(text)) }
-            }
-            if role == "AXStaticText" { return }
+        if role == "AXStaticText" {
+            let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = value.isEmpty ? description : value
+            if isProgressLine(text) { appendThought(text, into: &draft) }
+            return
         }
-        for child in children {
+        for child in node.children {
             read(child, into: &draft)
         }
     }
 
-    private static func noteButton(_ element: AXUIElement, identifier: String, into draft: inout RowDraft) {
-        let description = axString(element, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        let value = axString(element, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        if identifier == "copy-button" || isCopyLabel(description) || isCopyLabel(axString(element, kAXTitleAttribute)) {
+    private static func noteButton(_ node: MessageNode, into draft: inout RowDraft) {
+        let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = node.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if node.identifier == "copy-button" || isCopyLabel(description) || isCopyLabel(title) {
             draft.hasCopy = true
             return
         }
-        if description.contains("```") || identifier.contains("code-widget") {
+        if description.contains("```") || node.identifier.contains("code-widget") {
             draft.segments.append(.code(description: description, language: "", body: ""))
             return
         }
-        if isToolbarLabel(description) || isToolbarLabel(identifier) { return }
+        if isToolbarLabel(description) || isToolbarLabel(node.identifier) || isToolbarLabel(title) { return }
+        if isActionLabel(description) || isActionLabel(title) { return }
         let folded = value.lowercased()
-        if folded == "collapsed" || folded == "expanded" || value == "已折叠" || value == "已展开" || isProgressLine(description) {
-            if !description.isEmpty { draft.thoughts.append(description) }
+        let fold = folded == "collapsed" || folded == "expanded" || value == "已折叠" || value == "已展开"
+        if !description.isEmpty && (fold || isProgressLine(description) || (!description.contains("\n") && description.count <= 180)) {
+            appendThought(description, into: &draft)
         }
     }
 
-    private static func looksLikeAnswer(_ text: String) -> Bool {
+    private static func qualifiesAsAnswer(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.count >= 80 { return true }
-        if trimmed.contains("```") || trimmed.contains("\n###") || trimmed.contains("\n * ") || trimmed.contains("\n- ") {
-            return true
+        if trimmed.isEmpty || isDisclaimer(trimmed) || isProgressLine(trimmed) || isCardText(trimmed) || isStatus(trimmed) {
+            return false
         }
-        return false
+        return true
     }
 
-    private static func isProgressOnly(_ text: String) -> Bool {
-        isProgressLine(text)
+    private static func isPermissionCard(_ node: MessageNode) -> Bool {
+        if node.children.contains(where: isPermissionCard) { return false }
+        guard node.role == "AXGroup" || node.role == "AXSheet" else { return false }
+        guard hasDecisionPair(node) else { return false }
+        return ToolConfirmation.parseApproval(cardSummary(node)) != nil
+    }
+
+    private static func isStepContainer(_ node: MessageNode) -> Bool {
+        guard node.role == "AXGroup" else { return false }
+        if isPermissionCard(node) || containsButton(node) || containsAnswer(node) { return false }
+        let lines = staticLines(node)
+        guard !lines.isEmpty else { return false }
+        return lines.allSatisfy { line in
+            !line.contains("\n") && line.count <= 180 && !isDisclaimer(line)
+        }
+    }
+
+    private static func containsAnswer(_ node: MessageNode) -> Bool {
+        let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if node.role == "AXGroup" && qualifiesAsAnswer(description) { return true }
+        let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if node.role == "AXTextArea" && qualifiesAsAnswer(value.isEmpty ? description : value) { return true }
+        return node.children.contains(where: containsAnswer)
+    }
+
+    private static func containsButton(_ node: MessageNode) -> Bool {
+        if node.role == "AXButton" { return true }
+        return node.children.contains(where: containsButton)
+    }
+
+    private static func hasDecisionPair(_ node: MessageNode) -> Bool {
+        var allow = false
+        var deny = false
+        func visit(_ item: MessageNode) {
+            if item.role == "AXButton" {
+                if ToolConfirmation.isAllow(id: item.identifier, title: item.title, description: item.description) {
+                    allow = true
+                }
+                if ToolConfirmation.isDeny(id: item.identifier, title: item.title, description: item.description) {
+                    deny = true
+                }
+            }
+            for child in item.children { visit(child) }
+        }
+        visit(node)
+        return allow && deny
+    }
+
+    private static func staticLines(_ node: MessageNode) -> [String] {
+        var lines: [String] = []
+        func visit(_ item: MessageNode) {
+            if item.role == "AXStaticText" || item.role == "AXHeading" {
+                let value = item.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = value.isEmpty ? item.description.trimmingCharacters(in: .whitespacesAndNewlines) : value
+                if !text.isEmpty { lines.append(text) }
+            }
+            for child in item.children { visit(child) }
+        }
+        visit(node)
+        return lines
+    }
+
+    private static func cardSummary(_ node: MessageNode) -> String {
+        var lines: [String] = []
+        func visit(_ item: MessageNode) {
+            if item.role == "AXButton" || item.role == "AXLink" { return }
+            for raw in [item.title, item.description, item.value] {
+                let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty || lines.contains(text) || isStatus(text) || isActionLabel(text) { continue }
+                lines.append(text)
+            }
+            for child in item.children { visit(child) }
+        }
+        visit(node)
+        return lines.joined(separator: "\n")
+    }
+
+    private static func appendThought(_ text: String, into draft: inout RowDraft) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isStatus(trimmed), !isActionLabel(trimmed) else { return }
+        if draft.thoughts.last == trimmed { return }
+        draft.thoughts.append(trimmed)
+    }
+
+    private static func unique(_ lines: [String]) -> [String] {
+        var seen: [String] = []
+        for line in lines where !seen.contains(line) {
+            seen.append(line)
+        }
+        return seen
+    }
+
+    private static func isStatus(_ text: String) -> Bool {
+        let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return folded == "waiting for input" || folded == "等待输入" || folded == "learn more" || folded == "了解更多"
+    }
+
+    private static func isActionLabel(_ text: String) -> Bool {
+        ToolConfirmation.isAllow(id: "", title: text, description: "")
+            || ToolConfirmation.isDeny(id: "", title: text, description: "")
     }
 
     private static func isCopyLabel(_ text: String) -> Bool {
@@ -397,15 +539,6 @@ enum MessageExtractor {
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return parts.dropFirst().joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func containsCodeWidget(_ element: AXUIElement, depth: Int) -> Bool {
-        if depth > 6 { return false }
-        if axString(element, "AXIdentifier").contains("code-widget") { return true }
-        for child in axChildren(element) {
-            if containsCodeWidget(child, depth: depth + 1) { return true }
-        }
-        return false
     }
 
     private static func containsStop(_ element: AXUIElement, depth: Int) -> Bool {
@@ -432,40 +565,32 @@ enum MessageExtractor {
         }
     }
 
-    private static func walk(_ element: AXUIElement, into output: inout [DraftSegment]) {
-        let role = axString(element, kAXRoleAttribute)
-        let identifier = axString(element, "AXIdentifier")
-        if role != "AXButton" && identifier.contains("code-widget") {
-            output.append(codeSegment(in: element))
+    private static func walk(_ node: MessageNode, into output: inout [DraftSegment]) {
+        if node.role != "AXButton" && node.identifier.contains("code-widget") {
+            output.append(codeSegment(node))
             return
         }
-        if role == "AXButton" {
-            let description = axString(element, kAXDescriptionAttribute)
-            if description.contains("```") || identifier.contains("code-widget") {
-                output.append(.code(description: description, language: "", body: ""))
+        if node.role == "AXButton" {
+            if node.description.contains("```") || node.identifier.contains("code-widget") {
+                output.append(.code(description: node.description, language: "", body: ""))
             }
             return
         }
-        let children = axChildren(element)
         let textRoles: Set<String> = ["AXStaticText", "AXHeading", "AXTextField", "AXTextArea"]
-        if textRoles.contains(role) {
-            let nested = children.contains { textRoles.contains(axString($0, kAXRoleAttribute)) }
+        if textRoles.contains(node.role) {
+            let nested = node.children.contains { textRoles.contains($0.role) }
             if !nested {
-                let value = axString(element, kAXValueAttribute)
-                let description = axString(element, kAXDescriptionAttribute)
-                let text = value.isEmpty ? description : value
-                if !text.isEmpty {
-                    output.append(.text(text))
-                }
+                let text = node.value.isEmpty ? node.description : node.value
+                if !text.isEmpty { output.append(.text(text)) }
             }
-            if role == "AXStaticText" { return }
+            if node.role == "AXStaticText" { return }
         }
-        for child in children {
+        for child in node.children {
             walk(child, into: &output)
         }
     }
 
-    private static func codeSegment(in root: AXUIElement) -> DraftSegment {
+    private static func codeSegment(_ root: MessageNode) -> DraftSegment {
         var description = ""
         var language = ""
         var body: [String] = []
@@ -474,27 +599,24 @@ enum MessageExtractor {
     }
 
     private static func collectCode(
-        _ element: AXUIElement,
+        _ node: MessageNode,
         description: inout String,
         language: inout String,
         body: inout [String]
     ) {
-        let role = axString(element, kAXRoleAttribute)
-        let buttonDescription = axString(element, kAXDescriptionAttribute)
-        if role == "AXButton" && buttonDescription.contains("```") && buttonDescription.count > description.count {
-            description = buttonDescription
+        if node.role == "AXButton" && node.description.contains("```") && node.description.count > description.count {
+            description = node.description
         }
-        let value = axString(element, kAXValueAttribute)
-        let text = value.isEmpty ? buttonDescription : value
-        if role == "AXStaticText" || role == "AXHeading" || role == "AXTextField" {
+        let text = node.value.isEmpty ? node.description : node.value
+        if node.role == "AXStaticText" || node.role == "AXHeading" || node.role == "AXTextField" {
             if language.isEmpty && isLanguageBadge(text) {
                 language = text.trimmingCharacters(in: .whitespacesAndNewlines)
             } else if !text.isEmpty && !text.contains("```") && !isLanguageBadge(text) {
                 body.append(text)
             }
-            if role == "AXStaticText" { return }
+            if node.role == "AXStaticText" { return }
         }
-        for child in axChildren(element) {
+        for child in node.children {
             collectCode(child, description: &description, language: &language, body: &body)
         }
     }
