@@ -6,6 +6,7 @@ struct TurnLog {
     var path: String
     private var previous = ""
     private let limit = 200
+    private let gate = NSLock()
 
     init(environment: [String: String] = ProcessInfo.processInfo.environment) {
         if let override = RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_LOG"]) {
@@ -17,12 +18,16 @@ struct TurnLog {
 
     /// Starts a turn by replacing the file, then keeps at most 200 lines.
     mutating func begin(sessionId: String, chatUUID: String, prompt: String) {
+        gate.lock()
+        defer { gate.unlock() }
         previous = ""
         let line = "session/prompt session=\(sessionId) chat=\(chatUUID) prompt=\(Self.flat(prompt, 180))"
         write(line, truncate: true)
     }
 
     mutating func event(_ line: String) {
+        gate.lock()
+        defer { gate.unlock() }
         let flat = Self.flat(line, 500)
         if flat.isEmpty || flat == previous { return }
         previous = flat
