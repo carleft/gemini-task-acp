@@ -13,6 +13,8 @@ enum TitleSync {
     enum Read: Equatable {
         case unavailable
         case placeholder
+        /// `SQLITE_BUSY` or `SQLITE_LOCKED`. Retried like a placeholder, then the prompt fallback.
+        case busy
         case title(String)
     }
 
@@ -46,7 +48,11 @@ enum TitleSync {
     static func isPlaceholder(_ raw: String) -> Bool {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if key.isEmpty || placeholders.contains(key) { return true }
-        return key.range(of: #" thread \d+$"#, options: .regularExpression) != nil
+        // Numbered defaults only. `Debug thread 2` is a title the user chose.
+        return key.range(
+            of: #"^(new|untitled|deleted)\s+thread\s+\d+$"#,
+            options: .regularExpression
+        ) != nil
     }
 
     /// Text inside `<user_request>`, otherwise the prompt itself. Whitespace is collapsed.
@@ -71,9 +77,11 @@ enum TitleSync {
         switch read {
         case .title(let body):
             return renameOrSkip(prefix: mark, body: body, lastSyncedTitle: lastSyncedTitle, source: "t3")
-        case .placeholder:
+        case .placeholder, .busy:
             if rechecksLeft > 0 { return .recheck }
-            if !lastSyncedTitle.isEmpty { return .skip("placeholder") }
+            if !lastSyncedTitle.isEmpty {
+                return .skip(read == .busy ? "busy" : "placeholder")
+            }
             return fallback(prefix: mark, prompt: prompt, lastSyncedTitle: lastSyncedTitle)
         case .unavailable:
             if !lastSyncedTitle.isEmpty { return .skip("kept") }
@@ -107,9 +115,17 @@ enum TitleSync {
     ) -> Step {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return .skip("empty") }
-        let desired = prefix + trimmed
+        let desired = carriesPrefix(trimmed, prefix: prefix) ? trimmed : prefix + trimmed
         if desired == lastSyncedTitle { return .skip("unchanged") }
         return .rename(desired, source: source)
+    }
+
+    /// True when `body` already starts with `prefix`, ignoring a trailing space and letter case.
+    private static func carriesPrefix(_ body: String, prefix: String) -> Bool {
+        if !prefix.isEmpty, body.hasPrefix(prefix) { return true }
+        let mark = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mark.isEmpty { return false }
+        return body.range(of: mark, options: [.anchored, .caseInsensitive]) != nil
     }
 
     private static func usable(_ raw: String?) -> String? {
@@ -181,8 +197,14 @@ enum TitleSync {
 }
 
 /// Read-only view of T3's `userdata/statev2.sqlite`.
-/// Opens with `?mode=ro` and `PRAGMA query_only = ON`. Never writes `~/.t3`.
+/// Opens with `?mode=ro`, `PRAGMA busy_timeout = 1000`, and `PRAGMA query_only = ON`.
+/// A locked database is `.busy` so the caller can retry. A missing file stays `.unavailable`.
+/// Never writes `~/.t3`.
 enum T3ThreadTitleStore {
+    private enum ReadFailure: Error {
+        case busy
+    }
+
     static func read(threadID: String, databasePath: String) -> TitleSync.Read {
         let id = threadID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty, FileManager.default.fileExists(atPath: databasePath) else {
@@ -193,6 +215,8 @@ enum T3ThreadTitleStore {
             guard let title = try reader.title(threadID: id) else { return .unavailable }
             if TitleSync.isPlaceholder(title) { return .placeholder }
             return .title(title)
+        } catch ReadFailure.busy {
+            return .busy
         } catch {
             return .unavailable
         }
@@ -219,8 +243,10 @@ enum T3ThreadTitleStore {
                     sqlite3_close(db)
                 }
                 self.db = nil
+                if Self.isTransient(rc) { throw ReadFailure.busy }
                 throw StoreError.open(message)
             }
+            try exec("PRAGMA busy_timeout = 1000;")
             try exec("PRAGMA query_only = ON;")
         }
 
@@ -240,6 +266,7 @@ enum T3ThreadTitleStore {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { return nil }
             guard step == SQLITE_ROW else {
+                if Self.isTransient(step) { throw ReadFailure.busy }
                 throw StoreError.query(String(cString: sqlite3_errmsg(db)))
             }
             let title = columnText(statement, 0).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -261,6 +288,7 @@ enum T3ThreadTitleStore {
             guard rc == SQLITE_OK else {
                 let message = error.map { String(cString: $0) } ?? "pragma failed \(rc)"
                 sqlite3_free(error)
+                if Self.isTransient(rc) { throw ReadFailure.busy }
                 throw StoreError.query(message)
             }
         }
@@ -269,9 +297,15 @@ enum T3ThreadTitleStore {
             var statement: OpaquePointer?
             let rc = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
             guard rc == SQLITE_OK else {
+                if Self.isTransient(rc) { throw ReadFailure.busy }
                 throw StoreError.query(String(cString: sqlite3_errmsg(db)))
             }
             return statement
+        }
+
+        private static func isTransient(_ code: Int32) -> Bool {
+            let primary = code & 0xFF
+            return primary == SQLITE_BUSY || primary == SQLITE_LOCKED
         }
 
         private func bind(_ text: String, to statement: OpaquePointer?) {

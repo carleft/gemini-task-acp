@@ -18,6 +18,9 @@ struct SessionRecord: Codable, Equatable {
     var t3ThreadID: String
     /// Short fallback taken from the first prompt. Later prompts do not replace it.
     var titleSeed: String
+    /// Prefix resolved for this session, such as `[T3] `. Later turns reuse it.
+    /// A set `GEMINI_TASK_ACP_TITLE_PREFIX` still overrides this.
+    var titlePrefix: String
 
     private enum CodingKeys: String, CodingKey {
         case sessionId
@@ -33,6 +36,7 @@ struct SessionRecord: Codable, Equatable {
         case lastSyncedTitle
         case t3ThreadID
         case titleSeed
+        case titlePrefix
     }
 
     init(
@@ -48,7 +52,8 @@ struct SessionRecord: Codable, Equatable {
         renamed: Bool = false,
         lastSyncedTitle: String = "",
         t3ThreadID: String = "",
-        titleSeed: String = ""
+        titleSeed: String = "",
+        titlePrefix: String = ""
     ) {
         self.sessionId = sessionId
         self.chatUUID = chatUUID
@@ -63,6 +68,7 @@ struct SessionRecord: Codable, Equatable {
         self.lastSyncedTitle = lastSyncedTitle
         self.t3ThreadID = t3ThreadID
         self.titleSeed = titleSeed
+        self.titlePrefix = titlePrefix
     }
 
     init(from decoder: Decoder) throws {
@@ -80,6 +86,7 @@ struct SessionRecord: Codable, Equatable {
         lastSyncedTitle = try container.decodeIfPresent(String.self, forKey: .lastSyncedTitle) ?? ""
         t3ThreadID = try container.decodeIfPresent(String.self, forKey: .t3ThreadID) ?? ""
         titleSeed = try container.decodeIfPresent(String.self, forKey: .titleSeed) ?? ""
+        titlePrefix = try container.decodeIfPresent(String.self, forKey: .titlePrefix) ?? ""
     }
 
     func encode(to encoder: Encoder) throws {
@@ -97,6 +104,7 @@ struct SessionRecord: Codable, Equatable {
         try container.encode(lastSyncedTitle, forKey: .lastSyncedTitle)
         try container.encode(t3ThreadID, forKey: .t3ThreadID)
         try container.encode(titleSeed, forKey: .titleSeed)
+        try container.encode(titlePrefix, forKey: .titlePrefix)
     }
 }
 
@@ -155,6 +163,9 @@ final class SessionStore {
             }
             if incoming.titleSeed.isEmpty {
                 incoming.titleSeed = existing.titleSeed
+            }
+            if incoming.titlePrefix.isEmpty {
+                incoming.titlePrefix = existing.titlePrefix
             }
         }
         sessions[incoming.sessionId] = incoming

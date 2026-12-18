@@ -444,6 +444,19 @@ private final class AcpSessionServer {
         if stored.title.isEmpty {
             stored.title = stored.titleSeed
         }
+        if stored.titlePrefix.isEmpty {
+            let (clientTitle, clientName) = clientSnapshot()
+            let sticky = TitlePrefix.sticky(
+                environment: ProcessInfo.processInfo.environment,
+                stored: "",
+                clientTitle: clientTitle,
+                clientName: clientName,
+                prompt: text
+            )
+            if !sticky.remember.isEmpty {
+                stored.titlePrefix = sticky.remember
+            }
+        }
         sessions.upsert(stored)
         turnLog.begin(sessionId: stored.sessionId, chatUUID: chatUUID, prompt: text)
 
@@ -601,7 +614,7 @@ private final class AcpSessionServer {
             return
         }
         let decision = TitleSync.step(
-            prefix: currentPrefix(prompt: raw),
+            prefix: prefixChoice(record: record, prompt: raw, remember: false),
             pushed: raw,
             read: .unavailable,
             prompt: record.titleSeed,
@@ -645,7 +658,7 @@ private final class AcpSessionServer {
         let bodyPrompt = record.titleSeed.isEmpty ? prompt : record.titleSeed
         let read = pushed == nil ? threadTitle(record) : TitleSync.Read.unavailable
         let decision = TitleSync.step(
-            prefix: currentPrefix(prompt: prompt),
+            prefix: prefixChoice(record: record, prompt: prompt, remember: true),
             pushed: pushed,
             read: read,
             prompt: bodyPrompt,
@@ -654,7 +667,8 @@ private final class AcpSessionServer {
         )
         switch decision {
         case .recheck:
-            note("rename recheck reason=placeholder thread=\(record.t3ThreadID)")
+            let reason = read == .busy ? "busy" : "placeholder"
+            note("rename recheck reason=\(reason) thread=\(record.t3ThreadID)")
             let delay = TitleSync.placeholderRetryDelay
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.syncTitle(
@@ -703,14 +717,25 @@ private final class AcpSessionServer {
         return T3ThreadTitleStore.read(threadID: threadID, databasePath: path)
     }
 
-    private func currentPrefix(prompt: String) -> TitlePrefix.Choice {
-        let (title, name) = clientSnapshot()
-        return TitlePrefix.resolve(
+    /// Env override wins. Otherwise the prefix saved on the session is reused,
+    /// so a later turn or `session/set_title` does not fall back to `[ACP] `.
+    private func prefixChoice(record: SessionRecord, prompt: String, remember: Bool) -> TitlePrefix.Choice {
+        let (clientTitle, clientName) = clientSnapshot()
+        let sticky = TitlePrefix.sticky(
             environment: ProcessInfo.processInfo.environment,
-            clientTitle: title,
-            clientName: name,
+            stored: record.titlePrefix,
+            clientTitle: clientTitle,
+            clientName: clientName,
             prompt: prompt
         )
+        if remember, !sticky.remember.isEmpty {
+            sessions.mutate(record.sessionId) { stored in
+                if stored.titlePrefix.isEmpty {
+                    stored.titlePrefix = sticky.remember
+                }
+            }
+        }
+        return sticky.choice
     }
 
     private func bumpEpoch(_ sessionId: String) -> Int {
@@ -744,9 +769,7 @@ private final class AcpSessionServer {
     }
 
     private func note(_ line: String) {
-        lock.lock()
         turnLog.event(line)
-        lock.unlock()
         log(line)
     }
 
