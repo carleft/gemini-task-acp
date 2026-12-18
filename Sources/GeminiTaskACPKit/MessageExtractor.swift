@@ -12,6 +12,7 @@ struct StreamSample: Equatable {
     var stopVisible: Bool
     var byteSize: Int
     var now: TimeInterval
+    var hasCopyResponse: Bool = false
 }
 
 struct StreamUpdate: Equatable {
@@ -120,7 +121,15 @@ struct StreamingDiffEngine: Equatable {
 
     /// `commitReflow` is the confirmation read before `end_turn`. A non-prefix body
     /// there is delivered immediately instead of waiting for a second identical poll.
-    mutating func push(_ sample: StreamSample, settle: TimeInterval = 0.5, commitReflow: Bool = false) -> StreamUpdate {
+    /// When `sample.hasCopyResponse` is true and `stopVisible` is false, Gemini has already
+    /// rendered the finished toolbar, so `copySettle` (120ms) is used and late SQLite
+    /// `ZBYTESIZE` flushes do not reset the calm timer.
+    mutating func push(
+        _ sample: StreamSample,
+        settle: TimeInterval = 0.5,
+        copySettle: TimeInterval = 0.12,
+        commitReflow: Bool = false
+    ) -> StreamUpdate {
         // Gemini paints "Thinking it through" in the assistant row before the answer
         // replaces it. That status is not a prefix of the answer, so emitting it
         // would stick, and treating the replacement as an AX glitch would end the turn early.
@@ -149,16 +158,24 @@ struct StreamingDiffEngine: Equatable {
             byteSize = sample.byteSize
             byteChanged = true
         }
-        if !decision.holding && (sample.stopVisible || changed || byteChanged) {
-            calmSince = -1
-        } else if !decision.holding && calmSince < 0 {
-            calmSince = sample.now
+        let fastCopy = sample.hasCopyResponse && !sample.stopVisible
+        if !decision.holding {
+            if fastCopy {
+                if changed || calmSince < 0 {
+                    calmSince = sample.now
+                }
+            } else if sample.stopVisible || changed || byteChanged {
+                calmSince = -1
+            } else if calmSince < 0 {
+                calmSince = sample.now
+            }
         }
+        let effectiveSettle = fastCopy ? copySettle : settle
         let finished = !decision.holding
             && !sample.stopVisible
             && !authoritative.isEmpty
             && calmSince >= 0
-            && sample.now - calmSince >= settle
+            && sample.now - calmSince >= effectiveSettle
         return StreamUpdate(
             delta: decision.glitch ? "" : decision.delta,
             emitted: emitted,
@@ -272,6 +289,15 @@ struct MessageSnapshot: Equatable {
     var rowCount: Int
     /// Rows in this tree whose extract saw `Copy response`.
     var copyRowCount: Int
+    /// Tool approval card discovered inside the parsed tail rows.
+    var approval: ApprovalRequest? = nil
+}
+
+struct LiveMessageSnapshot {
+    var snapshot: MessageSnapshot
+    var latestRowElement: AXUIElement?
+    var tailRowElements: [AXUIElement]
+    var parsedRowCount: Int
 }
 
 /// One accessibility node, so card and thought parsing can be tested without Gemini.
@@ -283,6 +309,8 @@ struct MessageNode: Equatable {
     var value: String = ""
     /// Left edge of `AXFrame`, in points. Nil when the frame could not be read.
     var minX: CGFloat? = nil
+    /// Top edge of `AXFrame`, in points. Nil when the frame could not be read.
+    var minY: CGFloat? = nil
     /// Width of `AXFrame`, in points.
     var width: CGFloat? = nil
     /// Normalized `AXForegroundColor` alpha (0...1). Nil when the text has no color.
@@ -340,17 +368,90 @@ enum MessageExtractor {
     }
 
     static func snapshot(in window: AXUIElement) -> MessageSnapshot {
-        let content = GeminiAX.contentContainer(in: window) ?? window
+        liveTailSnapshot(in: window, content: nil, tailLimit: Int.max, checkStop: true).snapshot
+    }
+
+    static func liveTailSnapshot(
+        in window: AXUIElement,
+        content: AXUIElement? = nil,
+        tailLimit: Int = 4,
+        checkStop: Bool = false
+    ) -> LiveMessageSnapshot {
+        let root = content ?? GeminiAX.contentContainer(in: window) ?? window
         var rows: [AXUIElement] = []
-        collectRows(content, depth: 0, into: &rows)
-        let parsed = rows.map { row -> (y: CGFloat, part: ExtractedTurn) in
-            (axFrame(row)?.minY ?? 0, extract(node(from: row), stopVisible: false))
+        collectRows(root, depth: 0, into: &rows)
+
+        let selectedIndices: [Int]
+        var precomputedYs: [Int: CGFloat] = [:]
+        if rows.count <= tailLimit {
+            selectedIndices = Array(rows.indices)
+        } else {
+            let ys = rows.map { axPositionY($0) }
+            selectedIndices = tailIndices(ys: ys, limit: tailLimit)
+            for idx in selectedIndices {
+                if let y = ys[idx] { precomputedYs[idx] = y }
+            }
         }
-        var chosen = latestAssistant(parsed)
-        chosen.hasStopButton = containsStop(window, depth: 0)
+
+        var parsed: [(y: CGFloat, part: ExtractedTurn, row: AXUIElement, approval: ApprovalRequest?)] = []
+        parsed.reserveCapacity(selectedIndices.count)
+        var tailElements: [AXUIElement] = []
+        tailElements.reserveCapacity(selectedIndices.count)
+
+        for idx in selectedIndices {
+            let row = rows[idx]
+            tailElements.append(row)
+            let tree = node(from: row)
+            let y = precomputedYs[idx] ?? tree.minY ?? CGFloat(idx)
+            let part = extract(tree, stopVisible: false)
+            let approval = extractApproval(from: tree)
+            parsed.append((y: y, part: part, row: row, approval: approval))
+        }
+
+        let chosenEntry = latestAssistantEntry(parsed)
+        var chosen = chosenEntry?.part ?? ExtractedTurn(
+            thoughtText: "",
+            answerText: "",
+            hasCopyResponse: false,
+            hasStopButton: false
+        )
+        if checkStop {
+            chosen.hasStopButton = containsStop(window, depth: 0)
+        }
         chosen.waitingForInput = chosen.waitingForInput || parsed.contains { $0.part.waitingForInput }
         let copyRowCount = parsed.filter(\.part.hasCopyResponse).count
-        return MessageSnapshot(turn: chosen, rowCount: rows.count, copyRowCount: copyRowCount)
+        let approval = parsed
+            .compactMap { entry -> (y: CGFloat, request: ApprovalRequest)? in
+                guard let req = entry.approval else { return nil }
+                return (entry.y, req)
+            }
+            .max { $0.y < $1.y }?
+            .request
+        return LiveMessageSnapshot(
+            snapshot: MessageSnapshot(
+                turn: chosen,
+                rowCount: rows.count,
+                copyRowCount: copyRowCount,
+                approval: approval
+            ),
+            latestRowElement: chosenEntry?.row,
+            tailRowElements: tailElements,
+            parsedRowCount: selectedIndices.count
+        )
+    }
+
+    /// Pick up to `limit` indices with the greatest visual `minY`, preserving visual order.
+    /// Maps each element to a deterministic `(roundedY, index)` key so `sorted(by:)` obeys
+    /// strict weak ordering even with `nil` coordinates or fractional jitter.
+    static func tailIndices(ys: [CGFloat?], limit: Int) -> [Int] {
+        guard limit > 0, !ys.isEmpty else { return [] }
+        if ys.count <= limit { return Array(ys.indices) }
+        let ranked = ys.indices.sorted { lhs, rhs in
+            let lY = ys[lhs].flatMap { $0.isFinite ? Int($0.rounded()) : nil } ?? Int.min
+            let rY = ys[rhs].flatMap { $0.isFinite ? Int($0.rounded()) : nil } ?? Int.min
+            return (lY, lhs) < (rY, rhs)
+        }
+        return Array(ranked.suffix(limit))
     }
 
     /// `1.0` is the bottom of the message list. A missing value still needs a pull
@@ -372,6 +473,36 @@ enum MessageExtractor {
             hasCopyResponse: false,
             hasStopButton: false
         )
+    }
+
+    private static func latestAssistantEntry(
+        _ parsed: [(y: CGFloat, part: ExtractedTurn, row: AXUIElement, approval: ApprovalRequest?)]
+    ) -> (y: CGFloat, part: ExtractedTurn, row: AXUIElement, approval: ApprovalRequest?)? {
+        let copies = parsed.filter(\.part.hasCopyResponse)
+        let pool = (copies.isEmpty ? parsed : copies).filter { item in
+            let text = item.part.thoughtText + item.part.answerText
+            return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isDisclaimer(text)
+        }
+        return pool.max { lhs, rhs in lhs.y < rhs.y }
+    }
+
+    static func extractApproval(from node: MessageNode) -> ApprovalRequest? {
+        var cards: [ApprovalRequest] = []
+        func visit(_ item: MessageNode) -> Bool {
+            if item.role == "AXMenu" || item.role == "AXMenuBar" || item.role == "AXOutline" { return false }
+            var nested = false
+            for child in item.children {
+                if visit(child) { nested = true }
+            }
+            if nested { return true }
+            if isPermissionCard(item), let request = ToolConfirmation.parseApproval(cardSummary(item)) {
+                cards.append(request)
+                return true
+            }
+            return false
+        }
+        _ = visit(node)
+        return cards.last
     }
 
     /// SwiftUI leaves `U+FFFC` where an inline icon was. Drop the placeholder and the
@@ -406,27 +537,36 @@ enum MessageExtractor {
         return result
     }
 
-    static func node(from element: AXUIElement, depth: Int = 0) -> MessageNode {
-        let role = axString(element, kAXRoleAttribute)
+    static func node(from element: AXUIElement, depth: Int = 0, skipAlpha: Bool = false) -> MessageNode {
+        guard let values = axNodeValues(element) else {
+            return MessageNode()
+        }
+        let role = values.role
         var node = MessageNode(
             role: role,
-            identifier: axString(element, "AXIdentifier"),
-            title: axString(element, kAXTitleAttribute),
-            description: axString(element, kAXDescriptionAttribute),
-            value: axString(element, kAXValueAttribute)
+            identifier: values.identifier,
+            title: values.title,
+            description: values.description,
+            value: values.value
         )
-        if let frame = axFrame(element) {
+        if let frame = values.frame {
             node.minX = frame.minX
+            node.minY = frame.minY
             node.width = frame.width
         }
-        // One parameterized read per text leaf. Containers skip it so polling stays cheap.
-        if role == "AXStaticText" || role == "AXTextArea" || role == "AXHeading" {
-            node.foregroundAlpha = axForegroundAlpha(element)
+        // Only query parameterized foreground alpha on non-empty static text / heading leaves.
+        if !skipAlpha && (role == "AXStaticText" || role == "AXHeading") {
+            let hasText = !values.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !values.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasText {
+                node.foregroundAlpha = axForegroundAlpha(element)
+            }
         }
         if depth >= 14 || role == "AXMenu" || role == "AXMenuBar" || role == "AXOutline" {
             return node
         }
-        node.children = axChildren(element).map { Self.node(from: $0, depth: depth + 1) }
+        let childSkipAlpha = skipAlpha || role == "AXButton" || values.identifier.contains("code-widget")
+        node.children = values.children.map { Self.node(from: $0, depth: depth + 1, skipAlpha: childSkipAlpha) }
         return node
     }
 
@@ -1037,15 +1177,22 @@ enum MessageExtractor {
         return false
     }
 
+    private static let rowScanAttributes: CFArray = [
+        kAXRoleAttribute,
+        kAXChildrenAttribute,
+    ] as CFArray
+
     private static func collectRows(_ element: AXUIElement, depth: Int, into rows: inout [AXUIElement]) {
         if depth > 30 { return }
-        let role = axString(element, kAXRoleAttribute)
+        guard let values = axCopyMultiple(element, attributes: rowScanAttributes), values.count == 2 else { return }
+        let role = values[0] as? String ?? ""
         if role == "AXRow" {
             rows.append(element)
             return
         }
         if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return }
-        for child in axChildren(element) {
+        let children = values[1] as? [AXUIElement] ?? []
+        for child in children {
             collectRows(child, depth: depth + 1, into: &rows)
         }
     }

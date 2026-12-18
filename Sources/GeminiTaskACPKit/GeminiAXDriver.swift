@@ -18,11 +18,15 @@ struct TurnObservation: Equatable {
 
 protocol AgentDriver: AnyObject {
     var pollInterval: TimeInterval { get }
+    var fastPollInterval: TimeInterval { get }
     func health() -> EnvironmentReport
     /// The model label currently shown in Gemini. Does not press Next Model.
     func currentModelName() -> String?
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String
     func observation(chatUUID: String) -> TurnObservation
+    func waitForNextPoll(timeout: TimeInterval)
+    func endObservation()
+    func prepareNewTask(mountDir: String, model: String)
     func resolveToolCard(allow: Bool) -> Bool
     func stopGeneration() -> Bool
     func stopConversation(chatUUID: String) -> Bool
@@ -30,6 +34,20 @@ protocol AgentDriver: AnyObject {
     func conversationTitle(chatUUID: String) -> String
     func renameConversation(chatUUID: String, title: String) -> Bool
     func renameFailure() -> String
+}
+
+extension AgentDriver {
+    var fastPollInterval: TimeInterval { pollInterval }
+    func waitForNextPoll(timeout: TimeInterval) {
+        if timeout > 0 {
+            Thread.sleep(forTimeInterval: timeout)
+        }
+    }
+    func endObservation() {}
+    func prepareNewTask(mountDir: String, model: String) {
+        _ = mountDir
+        _ = model
+    }
 }
 
 struct DriverError: Error, CustomStringConvertible {
@@ -43,16 +61,91 @@ struct DriverError: Error, CustomStringConvertible {
 /// When `cwd` has no authorized ancestor, the folder menu stays closed and the
 /// first prompt still carries `[Working Directory: ...]`.
 final class LiveGeminiAXDriver: AgentDriver {
-    let pollInterval: TimeInterval = 0.25
+    let pollInterval: TimeInterval = 0.20
+    let fastPollInterval: TimeInterval = 0.10
+    private let tailRowLimit = 4
     private let queue = DispatchQueue(label: "gemini-task-acp.ax")
     private let marker = DispatchSpecificKey<Bool>()
+    private let chatStore = PersistentChatStore()
+    private let eventMonitor = AXEventMonitor()
+    private lazy var walWatcher = WALWatcher { [weak self] in
+        self?.eventMonitor.signal()
+    }
     private var baselines: [String: TurnBaseline] = [:]
+    private var baselineRows: [String: AXUIElement] = [:]
     private var followUps: [String: FollowUpGate] = [:]
     private var armedBaseline: TurnBaseline?
+    private var armedBaselineRow: AXUIElement?
     private var renameError = ""
+    private var lastObservedGeneration: UInt64 = 0
+    private var cache = AXCache()
+
+    private struct AXCache {
+        var pid: pid_t = 0
+        var application: AXUIElement?
+        var window: AXUIElement?
+        var contentContainer: AXUIElement?
+        var sidebarContainer: AXUIElement?
+        var messageScrollArea: AXUIElement?
+        var verticalScrollBar: AXUIElement?
+        var composer: AXUIElement?
+        var composerContainer: AXUIElement?
+        var stopButton: AXUIElement?
+        var modelButton: AXUIElement?
+        var cachedModelName: String?
+        var cachedModelAt: TimeInterval = 0
+        var selectedChatUUID = ""
+        var selectedSidebarButton: AXUIElement?
+        var lastRowCount = -1
+        var lastTailRows: [AXUIElement] = []
+        var didInitialScroll = false
+        var backupChecksRemaining = 0
+        var warnedHidden = false
+        var prewarmedAt: TimeInterval = 0
+        var prewarmedMountDir = ""
+        var prewarmedModel = ""
+        var lastObserveLogAt: TimeInterval = 0
+
+        mutating func clearWindowRefs() {
+            window = nil
+            contentContainer = nil
+            sidebarContainer = nil
+            messageScrollArea = nil
+            verticalScrollBar = nil
+            composer = nil
+            composerContainer = nil
+            stopButton = nil
+            modelButton = nil
+            selectedChatUUID = ""
+            selectedSidebarButton = nil
+            lastRowCount = -1
+            lastTailRows = []
+            didInitialScroll = false
+            prewarmedAt = 0
+        }
+
+        mutating func clearConversationRefs() {
+            messageScrollArea = nil
+            verticalScrollBar = nil
+            composer = nil
+            composerContainer = nil
+            stopButton = nil
+            lastRowCount = -1
+            lastTailRows = []
+            didInitialScroll = false
+            backupChecksRemaining = 2
+            warnedHidden = false
+            prewarmedAt = 0
+        }
+    }
 
     init() {
         queue.setSpecific(key: marker, value: true)
+    }
+
+    deinit {
+        walWatcher.stop()
+        eventMonitor.stop()
     }
 
     func health() -> EnvironmentReport {
@@ -61,10 +154,18 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     func currentModelName() -> String? {
         sync {
+            let now = CFAbsoluteTimeGetCurrent()
+            if let cached = cache.cachedModelName, !cached.isEmpty, now - cache.cachedModelAt < 5 {
+                return cached
+            }
             guard AXIsProcessTrusted(), let app = GeminiAX.runningApplication() else { return nil }
-            let application = GeminiAX.applicationElement(pid: app.processIdentifier)
-            guard let window = GeminiAX.mainWindow(in: application) else { return nil }
-            return readModelName(window: window)
+            guard let (_, window) = cachedWindow(for: app) else { return nil }
+            let name = readModelName(window: window)
+            if let name, !name.isEmpty {
+                cache.cachedModelName = name
+                cache.cachedModelAt = now
+            }
+            return name
         }
     }
 
@@ -76,16 +177,37 @@ final class LiveGeminiAXDriver: AgentDriver {
         sync { observationImpl(chatUUID: chatUUID) }
     }
 
+    func waitForNextPoll(timeout: TimeInterval) {
+        let seen = sync { lastObservedGeneration }
+        eventMonitor.wait(after: seen, timeout: timeout, coalesce: 0.025)
+    }
+
+    func endObservation() {
+        sync {
+            cache.stopButton = nil
+            cache.warnedHidden = false
+            eventMonitor.detach()
+        }
+    }
+
+    func prepareNewTask(mountDir: String, model: String) {
+        sync {
+            prepareNewTaskImpl(mountDir: mountDir, model: model)
+        }
+    }
+
     func resolveToolCard(allow: Bool) -> Bool {
         sync { resolveToolImpl(allow: allow) }
     }
 
     func stopGeneration() -> Bool {
-        sync { stopImpl() }
+        eventMonitor.signal()
+        return sync { stopImpl() }
     }
 
     func stopConversation(chatUUID: String) -> Bool {
-        sync {
+        eventMonitor.signal()
+        return sync {
             if !chatUUID.isEmpty {
                 _ = try? focusImpl(chatUUID)
             }
@@ -170,18 +292,29 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     private func submitImpl(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        let startedAt = CFAbsoluteTimeGetCurrent()
         log("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mount=\(mountDir)")
         let context = try requireApp()
+        walWatcher.watch(storePath: chatStore.currentPath())
+
         if existingChatUUID.isEmpty {
-            let before = try knownChatIDs(window: context.window)
-            log("known chats \(before.count)")
-            let previousLatest = try? openReader()?.latestChatUUID()
-            let previousCount = previousLatest.flatMap { id in try? openReader()?.messageCount(chatUUID: id) } ?? 0
-            try startNewTask(application: context.application, window: context.window)
-            log("new task ready")
+            let beforeStore = snapshotStoreBeforeNewChat()
+            let tNewTaskStart = CFAbsoluteTimeGetCurrent()
+            let reusedPrewarm = isPrewarmReusable(window: context.window)
+            if reusedPrewarm {
+                log("reusing prewarmed blank task")
+                cache.prewarmedAt = 0
+                try ensureTaskFolderMatch(window: context.window, mountDir: mountDir)
+            } else {
+                try startNewTask(application: context.application, window: context.window, mountDir: mountDir)
+            }
+            let newTaskMs = Int(((CFAbsoluteTimeGetCurrent() - tNewTaskStart) * 1000).rounded())
+            log("new task ready (\(newTaskMs)ms prewarm=\(reusedPrewarm))")
+
+            let tFolderStart = CFAbsoluteTimeGetCurrent()
             if !mountDir.isEmpty {
-                let window = try refreshedWindow(context.application)
-                if folderChipPresent(window, mountDir: mountDir) {
+                let window = try refreshedWindow(context.app, context.application)
+                if canReuseFolderChip(window, mountDir: mountDir) {
                     log("folder chip already present")
                 } else if folderButton(window) == nil {
                     // The directory is already authorized. If this Gemini build has no folder
@@ -193,49 +326,170 @@ final class LiveGeminiAXDriver: AgentDriver {
                     log("folder connected")
                 }
             }
-            let window = try refreshedWindow(context.application)
+            let folderMs = Int(((CFAbsoluteTimeGetCurrent() - tFolderStart) * 1000).rounded())
+
+            let tModelStart = CFAbsoluteTimeGetCurrent()
+            let window = try refreshedWindow(context.app, context.application)
             try selectModelIfNeeded(application: context.application, window: window, target: model)
-            armBaseline(application: context.application, chatUUID: "")
+            let modelMs = Int(((CFAbsoluteTimeGetCurrent() - tModelStart) * 1000).rounded())
+
+            // Brand new task starts empty — no need to scroll or snapshot prior rows.
+            armedBaseline = .empty
+            armedBaselineRow = nil
+
+            let tSendStart = CFAbsoluteTimeGetCurrent()
             log("sending prompt")
-            try writeAndSend(application: context.application, prompt: prompt)
+            try writeAndSend(app: context.app, application: context.application, prompt: prompt)
+            let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
+
+            let tUUIDStart = CFAbsoluteTimeGetCurrent()
             log("prompt sent, waiting for chat id")
-            let captured = try captureChatUUID(before: before, previousLatest: previousLatest, previousCount: previousCount)
+            let captured = try captureChatUUID(
+                beforeRowID: beforeStore.maxRowID,
+                beforeIDs: beforeStore.recentIDs,
+                previousLatest: beforeStore.latestUUID,
+                previousCount: beforeStore.latestCount
+            )
+            let uuidMs = Int(((CFAbsoluteTimeGetCurrent() - tUUIDStart) * 1000).rounded())
             commitBaseline(chatUUID: captured)
-            log("captured \(captured)")
+            cache.clearConversationRefs()
+            cache.selectedChatUUID = captured
+            cache.selectedSidebarButton = nil
+            let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+            log("captured \(captured) timing total=\(totalMs)ms newTask=\(newTaskMs)ms folder=\(folderMs)ms model=\(modelMs)ms send=\(sendMs)ms uuid=\(uuidMs)ms")
             return captured
         }
+
+        let tFocusStart = CFAbsoluteTimeGetCurrent()
         try focusImpl(existingChatUUID)
-        let focused = try refreshedWindow(context.application)
+        let focusMs = Int(((CFAbsoluteTimeGetCurrent() - tFocusStart) * 1000).rounded())
+        let focused = try refreshedWindow(context.app, context.application)
+        let tModelStart = CFAbsoluteTimeGetCurrent()
         try selectModelIfNeeded(application: context.application, window: focused, target: model)
-        armBaseline(application: context.application, chatUUID: existingChatUUID)
-        try writeAndSend(application: context.application, prompt: prompt)
+        let modelMs = Int(((CFAbsoluteTimeGetCurrent() - tModelStart) * 1000).rounded())
+        let tBaseStart = CFAbsoluteTimeGetCurrent()
+        armBaseline(app: context.app, application: context.application, chatUUID: existingChatUUID)
+        let baseMs = Int(((CFAbsoluteTimeGetCurrent() - tBaseStart) * 1000).rounded())
+        let tSendStart = CFAbsoluteTimeGetCurrent()
+        try writeAndSend(app: context.app, application: context.application, prompt: prompt)
+        let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
         commitBaseline(chatUUID: existingChatUUID)
+        cache.backupChecksRemaining = 2
+        cache.didInitialScroll = false
+        let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+        log("followup sent timing total=\(totalMs)ms focus=\(focusMs)ms model=\(modelMs)ms baseline=\(baseMs)ms send=\(sendMs)ms")
         return existingChatUUID
     }
 
+    private func prepareNewTaskImpl(mountDir: String, model: String) {
+        guard AXIsProcessTrusted(), !isScreenLocked(), !isDisplayAsleep() else { return }
+        guard let app = GeminiAX.runningApplication(), !app.isHidden else { return }
+        guard let (application, window) = cachedWindow(for: app) else { return }
+        if axBool(window, kAXMinimizedAttribute) == true { return }
+        // Never disturb an active generation or an unsent user draft in the composer.
+        let content = cachedContentContainer(in: window)
+        if findStopFast(in: window, content: content) != nil { return }
+        if let composer = cachedComposer(in: window),
+           !axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return
+        }
+        do {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            try startNewTask(application: application, window: window, mountDir: mountDir)
+            if let current = cachedWindow(for: app)?.window {
+                try? selectModelIfNeeded(application: application, window: current, target: model)
+            }
+            cache.prewarmedAt = CFAbsoluteTimeGetCurrent()
+            cache.prewarmedMountDir = mountDir
+            cache.prewarmedModel = model
+            let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
+            log("prewarm ready (\(ms)ms mount=\(mountDir))")
+        } catch {
+            cache.prewarmedAt = 0
+        }
+    }
+
+    private func isPrewarmReusable(window: AXUIElement) -> Bool {
+        guard cache.prewarmedAt > 0, CFAbsoluteTimeGetCurrent() - cache.prewarmedAt < 30 else { return false }
+        let content = cachedContentContainer(in: window)
+        let snap = MessageExtractor.liveTailSnapshot(in: window, content: content, tailLimit: 1, checkStop: false)
+        guard snap.snapshot.rowCount == 0 else { return false }
+        return inTaskMode(window)
+    }
+
+    private func ensureTaskFolderMatch(window: AXUIElement, mountDir: String) throws {
+        if !mountDir.isEmpty && canReuseFolderChip(window, mountDir: mountDir) { return }
+        if let remove = removeFolderButton(window) {
+            _ = axPress(remove)
+            _ = waitUntil(1.5, intervalUs: 20_000) {
+                self.folderButton(window) != nil
+            }
+        }
+    }
+
     private func observationImpl(chatUUID: String) -> TurnObservation {
+        let obsStart = CFAbsoluteTimeGetCurrent()
+        lastObservedGeneration = eventMonitor.currentGeneration()
         guard AXIsProcessTrusted(), let app = GeminiAX.runningApplication() else {
             return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "Gemini 不可用")
         }
-        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
-        guard let window = GeminiAX.mainWindow(in: application) else {
+        guard var (application, visible) = cachedWindow(for: app) else {
             return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "没有主窗口")
         }
-        if !chatUUID.isEmpty && selectedChat(in: window) != chatUUID {
+        if (app.isHidden || axBool(visible, kAXMinimizedAttribute) == true) && !cache.warnedHidden {
+            cache.warnedHidden = true
+            log("warning: Gemini window is hidden or minimized; AX updates may stall")
+        }
+        if !chatUUID.isEmpty && !isSelectedChat(chatUUID, in: visible) {
             _ = try? focusImpl(chatUUID)
+            guard let refreshed = cachedWindow(for: app) else {
+                return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "没有主窗口")
+            }
+            application = refreshed.application
+            visible = refreshed.window
         }
-        guard var visible = GeminiAX.mainWindow(in: application) else {
-            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "没有主窗口")
+        let content = cachedContentContainer(in: visible)
+        if cache.backupChecksRemaining > 0 {
+            cache.backupChecksRemaining -= 1
+            _ = dismissBackupFast(in: content)
         }
-        _ = dismissBackup(in: visible)
-        if scrollContentToBottom(visible) {
-            usleep(80_000)
-            visible = GeminiAX.mainWindow(in: application) ?? visible
+        if !cache.didInitialScroll {
+            if scrollContentToBottomFast(window: visible, content: content) {
+                usleep(40_000)
+            }
+            cache.didInitialScroll = true
         }
-        let snap = MessageExtractor.snapshot(in: visible)
+
+        var live = MessageExtractor.liveTailSnapshot(
+            in: visible,
+            content: content,
+            tailLimit: tailRowLimit,
+            checkStop: false
+        )
+        if cache.lastRowCount >= 0 && live.snapshot.rowCount != cache.lastRowCount {
+            if scrollContentToBottomFast(window: visible, content: content) {
+                usleep(40_000)
+                live = MessageExtractor.liveTailSnapshot(
+                    in: visible,
+                    content: content,
+                    tailLimit: tailRowLimit,
+                    checkStop: false
+                )
+            }
+        }
+        cache.lastRowCount = live.snapshot.rowCount
+        cache.lastTailRows = live.tailRowElements
+
+        let snap = live.snapshot
+        let stopElement = findStopFast(in: visible, content: content)
+        let stopVisible = stopElement != nil
         let meta = assistantMeta(chatUUID)
-        let stopVisible = snap.turn.hasStopButton || findStop(in: visible) != nil
         let baseline = baselines[chatUUID] ?? .empty
+        let baselineRow = baselineRows[chatUUID]
+        let isNewRow: Bool = {
+            guard let latest = live.latestRowElement, let prior = baselineRow else { return false }
+            return !axSame(latest, prior)
+        }()
         var gate = followUps[chatUUID] ?? FollowUpGate()
         let view = gate.observe(baseline: baseline, sample: FollowUpSample(
             answerText: snap.turn.answerText,
@@ -245,12 +499,30 @@ final class LiveGeminiAXDriver: AgentDriver {
             assistantByteSize: meta.byteSize,
             stopVisible: stopVisible,
             hasCopyResponse: snap.turn.hasCopyResponse,
-            copyRowCount: snap.copyRowCount
+            copyRowCount: snap.copyRowCount,
+            isNewRow: isNewRow
         ))
         if !chatUUID.isEmpty {
             followUps[chatUUID] = gate
         }
-        let approval = findToolCard(in: visible)?.request
+        let approval = snap.approval ?? findSheetToolCard(in: visible)?.request
+
+        let scrollArea = cachedScrollBar(in: visible, content: content).area
+        eventMonitor.updateTargets(
+            pid: app.processIdentifier,
+            application: application,
+            window: visible,
+            scrollArea: scrollArea,
+            stopButton: stopElement
+        )
+
+        let obsMs = Int(((CFAbsoluteTimeGetCurrent() - obsStart) * 1000).rounded())
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - cache.lastObserveLogAt >= 2 {
+            cache.lastObserveLogAt = now
+            log("observe ms=\(obsMs) rows=\(snap.rowCount) parsed=\(live.parsedRowCount) stop=\(stopVisible) copy=\(snap.turn.hasCopyResponse)")
+        }
+
         return TurnObservation(
             thoughtText: view.thoughtText,
             markdown: view.markdown,
@@ -265,16 +537,23 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     /// Scroll the message list to the tail, then record the last assistant reply and the store cursor.
-    private func armBaseline(application: AXUIElement, chatUUID: String) {
-        guard var window = GeminiAX.mainWindow(in: application) else {
+    private func armBaseline(app: NSRunningApplication, application: AXUIElement, chatUUID: String) {
+        guard let (_, window) = cachedWindow(for: app) else {
             armedBaseline = .empty
+            armedBaselineRow = nil
             return
         }
-        if scrollContentToBottom(window) {
-            usleep(80_000)
-            window = GeminiAX.mainWindow(in: application) ?? window
+        let content = cachedContentContainer(in: window)
+        if scrollContentToBottomFast(window: window, content: content) {
+            usleep(40_000)
         }
-        let snap = MessageExtractor.snapshot(in: window)
+        let live = MessageExtractor.liveTailSnapshot(
+            in: window,
+            content: content,
+            tailLimit: tailRowLimit,
+            checkStop: false
+        )
+        let snap = live.snapshot
         let meta = assistantMeta(chatUUID)
         let baseline = TurnBaseline(
             answerText: snap.turn.answerText,
@@ -285,41 +564,37 @@ final class LiveGeminiAXDriver: AgentDriver {
             copyRowCount: snap.copyRowCount
         )
         armedBaseline = baseline
+        armedBaselineRow = live.latestRowElement
+        cache.lastRowCount = snap.rowCount
         log("baseline rows=\(baseline.rowCount) copy=\(baseline.copyRowCount) answer=\(baseline.answerText.count) index=\(baseline.assistantIndex) bytes=\(baseline.assistantByteSize)")
     }
 
     private func commitBaseline(chatUUID: String) {
         baselines[chatUUID] = armedBaseline ?? .empty
+        if let row = armedBaselineRow {
+            baselineRows[chatUUID] = row
+        } else {
+            baselineRows.removeValue(forKey: chatUUID)
+        }
         followUps[chatUUID] = FollowUpGate()
         armedBaseline = nil
+        armedBaselineRow = nil
     }
 
     /// The message list is the tall scroll area in the content pane. `1.0` loads the newest rows.
-    private func scrollContentToBottom(_ window: AXUIElement) -> Bool {
-        let root = GeminiAX.contentContainer(in: window) ?? window
-        var areas: [AXUIElement] = []
-        axFindAll(root, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXScrollArea" }, into: &areas)
-        guard let area = areas.max(by: { (axFrame($0)?.height ?? 0) < (axFrame($1)?.height ?? 0) }),
-              (axFrame(area)?.height ?? 0) >= 120 else { return false }
-        let bar: AXUIElement?
-        if let value = axAttr(area, kAXVerticalScrollBarAttribute) {
-            bar = (value as! AXUIElement)
-        } else {
-            bar = axFind(area, maxDepth: 3, where: {
-                axString($0, kAXRoleAttribute) == "AXScrollBar"
-                    && axString($0, kAXOrientationAttribute) == "AXVerticalOrientation"
-            })
-        }
-        guard let bar else { return false }
+    private func scrollContentToBottomFast(window: AXUIElement, content: AXUIElement) -> Bool {
+        guard let bar = cachedScrollBar(in: window, content: content).bar else { return false }
         guard MessageExtractor.contentNeedsTailScroll(axDouble(bar, kAXValueAttribute)) else { return false }
         return axSet(bar, kAXValueAttribute, NSNumber(value: 1.0) as CFTypeRef) == .success
     }
 
     private func resolveToolImpl(allow: Bool) -> Bool {
         guard let app = GeminiAX.runningApplication() else { return false }
-        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
-        guard let window = GeminiAX.mainWindow(in: application),
-              let card = findToolCard(in: window) else { return false }
+        guard let (application, window) = cachedWindow(for: app) else { return false }
+        let card = findSheetToolCard(in: window)
+            ?? findToolCard(inRows: cache.lastTailRows)
+            ?? findToolCard(in: window)
+        guard let card else { return false }
         let button = allow ? card.allow : card.deny
         guard let button else { return false }
         guard axPress(button) == .success else { return false }
@@ -354,13 +629,15 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     private func stopImpl() -> Bool {
         guard let app = GeminiAX.runningApplication() else { return false }
-        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
-        guard let window = GeminiAX.mainWindow(in: application),
-              let button = findStop(in: window) else { return true }
+        guard let (_, window) = cachedWindow(for: app) else { return true }
+        let content = cachedContentContainer(in: window)
+        guard let button = findStopFast(in: window, content: content) else { return true }
         guard axPress(button) == .success else { return false }
-        return waitUntil(3) {
-            guard let current = GeminiAX.mainWindow(in: application) else { return false }
-            return findStop(in: current) == nil
+        cache.stopButton = nil
+        return waitUntil(3, intervalUs: 25_000) {
+            guard let (_, current) = cachedWindow(for: app) else { return false }
+            let pane = cachedContentContainer(in: current)
+            return findStopFast(in: current, content: pane) == nil
         }
     }
 
@@ -372,6 +649,9 @@ final class LiveGeminiAXDriver: AgentDriver {
             throw DriverError(message: "侧栏没有会话 \(chatUUID)")
         }
         _ = axPress(item)
+        cache.clearConversationRefs()
+        cache.selectedChatUUID = chatUUID
+        cache.selectedSidebarButton = item
     }
 
     private func conversationTitleImpl(_ chatUUID: String) -> String {
@@ -447,83 +727,219 @@ final class LiveGeminiAXDriver: AgentDriver {
         guard let app = GeminiAX.runningApplication() else {
             throw DriverError(message: "Gemini.app 没有在运行")
         }
-        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
-        guard let window = GeminiAX.mainWindow(in: application) else {
+        guard let (application, window) = cachedWindow(for: app) else {
             throw DriverError(message: windowUnavailableReason() ?? "没有 Gemini 主窗口")
         }
         return AppContext(app: app, application: application, window: window)
     }
 
-    private func refreshedWindow(_ application: AXUIElement) throws -> AXUIElement {
+    private func refreshedWindow(_ app: NSRunningApplication, _ application: AXUIElement) throws -> AXUIElement {
+        if let (_, window) = cachedWindow(for: app) {
+            return window
+        }
         guard let window = GeminiAX.mainWindow(in: application) else {
+            cache.clearWindowRefs()
             throw DriverError(message: "主窗口在操作过程中消失了")
+        }
+        updateCachedWindow(window)
+        return window
+    }
+
+    private func updateCachedWindow(_ current: AXUIElement) {
+        if let existing = cache.window, !axSame(existing, current) {
+            cache.clearWindowRefs()
+        }
+        cache.window = current
+    }
+
+    private func cachedWindow(for app: NSRunningApplication) -> (application: AXUIElement, window: AXUIElement)? {
+        let pid = app.processIdentifier
+        if cache.pid != pid {
+            cache = AXCache()
+            cache.pid = pid
+            cache.application = GeminiAX.applicationElement(pid: pid)
+        }
+        let application = cache.application ?? GeminiAX.applicationElement(pid: pid)
+        cache.application = application
+        if let existing = cache.window, axIsValid(existing) {
+            return (application, existing)
+        }
+        cache.clearWindowRefs()
+        guard let fresh = GeminiAX.mainWindow(in: application) else { return nil }
+        cache.window = fresh
+        return (application, fresh)
+    }
+
+    private func cachedContentContainer(in window: AXUIElement) -> AXUIElement {
+        if let cached = cache.contentContainer, axIsValid(cached) {
+            return cached
+        }
+        if let found = GeminiAX.contentContainer(in: window) {
+            cache.contentContainer = found
+            return found
         }
         return window
     }
 
-    private func openReader() throws -> ChatStoreReader? {
-        let path = AccountResolver.resolveStore().path
-        guard FileManager.default.isReadableFile(atPath: path) else { return nil }
-        return try ChatStoreReader(path: path)
+    private func cachedSidebarContainer(in window: AXUIElement) -> AXUIElement? {
+        if let cached = cache.sidebarContainer, axIsValid(cached) {
+            return cached
+        }
+        let found = GeminiAX.sidebarContainer(in: window)
+        cache.sidebarContainer = found
+        return found
     }
 
-    private func knownChatIDs(window: AXUIElement) throws -> Set<String> {
-        var ids = Set(conversationIDs(in: window))
-        if let reader = try openReader() {
-            ids.formUnion(try reader.recentChats(limit: 200).map(\.chatUUID))
+    private func cachedScrollBar(in window: AXUIElement, content: AXUIElement) -> (area: AXUIElement?, bar: AXUIElement?) {
+        if let area = cache.messageScrollArea, let bar = cache.verticalScrollBar,
+           axIsValid(area), axIsValid(bar) {
+            return (area, bar)
         }
-        return ids
+        var areas: [AXUIElement] = []
+        axFindAll(content, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXScrollArea" }, into: &areas)
+        guard let area = areas.max(by: { (axFrame($0)?.height ?? 0) < (axFrame($1)?.height ?? 0) }),
+              (axFrame(area)?.height ?? 0) >= 120 else {
+            cache.messageScrollArea = nil
+            cache.verticalScrollBar = nil
+            return (nil, nil)
+        }
+        let bar: AXUIElement?
+        if let value = axAttr(area, kAXVerticalScrollBarAttribute) {
+            bar = (value as! AXUIElement)
+        } else {
+            bar = axFind(area, maxDepth: 3, where: {
+                axString($0, kAXRoleAttribute) == "AXScrollBar"
+                    && axString($0, kAXOrientationAttribute) == "AXVerticalOrientation"
+            })
+        }
+        cache.messageScrollArea = area
+        cache.verticalScrollBar = bar
+        return (area, bar)
+    }
+
+    private func cachedComposer(in window: AXUIElement) -> AXUIElement? {
+        if let existing = cache.composer, axIsValid(existing) {
+            return existing
+        }
+        let content = cachedContentContainer(in: window)
+        guard let found = GeminiAX.composer(in: content) ?? GeminiAX.composer(in: window) else {
+            cache.composer = nil
+            cache.composerContainer = nil
+            return nil
+        }
+        cache.composer = found
+        cache.composerContainer = composerParentContainer(from: found)
+        return found
+    }
+
+    private func composerParentContainer(from composer: AXUIElement) -> AXUIElement? {
+        var current: AXUIElement? = composer
+        var best: AXUIElement? = composer
+        for _ in 0..<4 {
+            guard let parent = current.flatMap(axParent) else { break }
+            let role = axString(parent, kAXRoleAttribute)
+            if role == "AXWindow" || role == "AXSplitGroup" || role == "AXScrollArea" { break }
+            best = parent
+            current = parent
+        }
+        return best
+    }
+
+    private func isSelectedChat(_ chatUUID: String, in window: AXUIElement) -> Bool {
+        if cache.selectedChatUUID == chatUUID,
+           let button = cache.selectedSidebarButton,
+           let selected = isSidebarButtonSelected(button, expectedChatUUID: chatUUID) {
+            if selected { return true }
+        }
+        let sidebar = cachedSidebarContainer(in: window)
+        guard let chosen = sidebarSelectedButton(in: window, sidebar: sidebar, preferredChatUUID: chatUUID) else {
+            cache.selectedChatUUID = ""
+            cache.selectedSidebarButton = nil
+            return false
+        }
+        cache.selectedChatUUID = chosen.chatUUID
+        cache.selectedSidebarButton = chosen.button
+        return chosen.chatUUID == chatUUID
+    }
+
+    private struct StoreSnapshot {
+        var maxRowID: Int64
+        var recentIDs: Set<String>
+        var latestUUID: String?
+        var latestCount: Int
+    }
+
+    private func snapshotStoreBeforeNewChat() -> StoreSnapshot {
+        let result: StoreSnapshot? = try? chatStore.withReader { reader in
+            let maxID = (try? reader.maxChatRowID()) ?? 0
+            let recent = Set(((try? reader.recentChats(limit: 200)) ?? []).map(\.chatUUID))
+            let latest = try? reader.latestChatUUID()
+            let count = latest.flatMap { id in try? reader.messageCount(chatUUID: id) } ?? 0
+            return StoreSnapshot(maxRowID: maxID, recentIDs: recent, latestUUID: latest, latestCount: count)
+        }
+        return result ?? StoreSnapshot(maxRowID: 0, recentIDs: [], latestUUID: nil, latestCount: 0)
     }
 
     private func assistantMeta(_ chatUUID: String) -> (index: Int, byteSize: Int) {
-        guard !chatUUID.isEmpty, let reader = try? openReader(),
-              let assistant = try? reader.latestTurns(chatUUID: chatUUID).assistant else {
-            return (0, 0)
+        guard !chatUUID.isEmpty else { return (0, 0) }
+        let meta: (Int, Int)? = try? chatStore.withReader { reader in
+            guard let assistant = try reader.latestTurns(chatUUID: chatUUID).assistant else {
+                return (0, 0)
+            }
+            return (assistant.index, assistant.byteSize)
         }
-        return (assistant.index, assistant.byteSize)
+        return meta ?? (0, 0)
     }
 
-    private func captureChatUUID(before: Set<String>, previousLatest: String?, previousCount: Int) throws -> String {
-        let deadline = Date().addingTimeInterval(8)
-        while Date() < deadline {
-            if let app = GeminiAX.runningApplication() {
-                let application = GeminiAX.applicationElement(pid: app.processIdentifier)
-                if let window = GeminiAX.mainWindow(in: application) {
-                    for identifier in conversationIDs(in: window) where !before.contains(identifier) {
-                        if let reader = try? openReader(),
-                           let rows = try? reader.chats(matching: identifier),
-                           rows.contains(where: { $0.chatUUID == identifier }) {
-                            return identifier
-                        }
+    private func captureChatUUID(
+        beforeRowID: Int64,
+        beforeIDs: Set<String>,
+        previousLatest: String?,
+        previousCount: Int
+    ) throws -> String {
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let deadline = startedAt + 8
+        var lastSidebarCheck = startedAt
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            let gen = eventMonitor.currentGeneration()
+            if beforeRowID > 0,
+               let fresh: String = (try? chatStore.withReader { try $0.latestChatUUID(afterRowID: beforeRowID) }) ?? nil,
+               !fresh.isEmpty {
+                return fresh
+            }
+            if let latest: String = (try? chatStore.withReader { try $0.latestChatUUID() }) ?? nil,
+               !latest.isEmpty,
+               !beforeIDs.contains(latest) {
+                return latest
+            }
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - startedAt >= 0.45 && now - lastSidebarCheck >= 0.25 {
+                lastSidebarCheck = now
+                if let app = GeminiAX.runningApplication(), let (_, window) = cachedWindow(for: app) {
+                    let sidebar = cachedSidebarContainer(in: window)
+                    for identifier in sidebarConversationIDs(in: window, sidebar: sidebar) where !beforeIDs.contains(identifier) {
+                        let matched: Bool = (try? chatStore.withReader { reader in
+                            let rows = try reader.chats(matching: identifier)
+                            return rows.contains(where: { $0.chatUUID == identifier })
+                        }) ?? false
+                        if matched { return identifier }
                     }
                 }
             }
-            if let reader = try? openReader(), let latest = try? reader.latestChatUUID(), !before.contains(latest) {
-                return latest
-            }
-            usleep(150_000)
+            let remaining = deadline - CFAbsoluteTimeGetCurrent()
+            if remaining <= 0 { break }
+            eventMonitor.wait(after: gen, timeout: min(0.05, remaining), coalesce: 0.005)
         }
-        if let previousLatest, let reader = try? openReader(),
-           let count = try? reader.messageCount(chatUUID: previousLatest), count > previousCount {
-            return previousLatest
+        if let previousLatest {
+            let count: Int = (try? chatStore.withReader { try $0.messageCount(chatUUID: previousLatest) }) ?? 0
+            if count > previousCount {
+                return previousLatest
+            }
         }
         throw DriverError(message: "发送后没有看到新的 ZCHATUUID。为避免重复发送，没有再点一次发送。")
     }
 
-    private func selectedChat(in window: AXUIElement) -> String? {
-        guard let hit = chosenSidebar(sidebarHits(in: window)) else { return nil }
-        let suffix = ProbeLogic.sidebarSuffix(hit.identifier)
-        return suffix.isEmpty ? nil : suffix
-    }
-
-    private func conversationIDs(in window: AXUIElement) -> [String] {
-        sidebarHits(in: window).compactMap { hit in
-            let suffix = ProbeLogic.sidebarSuffix(hit.identifier)
-            return suffix.isEmpty ? nil : suffix
-        }
-    }
-
-    private func startNewTask(application: AXUIElement, window: AXUIElement) throws {
+    private func startNewTask(application: AXUIElement, window: AXUIElement, mountDir: String) throws {
         var triggered = false
         if let menuBar = axAttr(application, kAXMenuBarAttribute) {
             let bar = menuBar as! AXUIElement
@@ -543,37 +959,72 @@ final class LiveGeminiAXDriver: AgentDriver {
             }
         }
         guard triggered else { throw DriverError(message: "没有找到「发起新对话」") }
-        guard waitUntil(5, {
+        cache.clearConversationRefs()
+        var assignButton: AXUIElement?
+        guard waitUntil(5, intervalUs: 25_000, {
             guard let current = GeminiAX.mainWindow(in: application) else { return false }
-            return inTaskMode(current) || axFind(current, maxDepth: 15, where: {
-                axString($0, "AXIdentifier") == "chat-input-mode-assign"
-            }) != nil
+            self.updateCachedWindow(current)
+            if self.inTaskMode(current) { return true }
+            let root = self.cachedContentContainer(in: current)
+            if let task = axFind(root, maxDepth: 15, where: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
+                assignButton = task
+                return true
+            }
+            return false
         }) else {
             throw DriverError(message: "新建对话后没有进入可输入状态")
         }
-        if let current = GeminiAX.mainWindow(in: application), !inTaskMode(current) {
-            if let task = axFind(current, maxDepth: 15, where: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
+        if let current = cache.window ?? GeminiAX.mainWindow(in: application), !inTaskMode(current) {
+            let root = cachedContentContainer(in: current)
+            let task = assignButton ?? axFind(root, maxDepth: 15, where: { axString($0, "AXIdentifier") == "chat-input-mode-assign" })
+            if let task {
                 _ = axPress(task)
             }
-            guard waitUntil(4, {
-                guard let window = GeminiAX.mainWindow(in: application) else { return false }
-                return inTaskMode(window)
+            guard waitUntil(4, intervalUs: 25_000, {
+                guard let win = GeminiAX.mainWindow(in: application) else { return false }
+                self.updateCachedWindow(win)
+                return self.inTaskMode(win)
             }) else {
                 throw DriverError(message: "没有切到任务模式")
             }
+            cache.clearConversationRefs()
         }
-        if let current = GeminiAX.mainWindow(in: application), let remove = removeFolderButton(current) {
-            _ = axPress(remove)
-            _ = waitUntil(1.5) {
-                guard let window = GeminiAX.mainWindow(in: application) else { return false }
-                return folderButton(window) != nil
+        // Only remove an existing folder chip if it does NOT already match `mountDir`
+        // (or if multiple authorized roots share the same basename).
+        if let current = cache.window ?? GeminiAX.mainWindow(in: application) {
+            let alreadyMatched = !mountDir.isEmpty && canReuseFolderChip(current, mountDir: mountDir)
+            if !alreadyMatched, let remove = removeFolderButton(current) {
+                _ = axPress(remove)
+                _ = waitUntil(1.5, intervalUs: 20_000) {
+                    guard let win = GeminiAX.mainWindow(in: application) else { return false }
+                    return self.folderButton(win) != nil
+                }
             }
         }
     }
 
+    static func isUniqueAuthorizedMount(_ mountDir: String, folders: [String]) -> Bool {
+        guard !mountDir.isEmpty else { return false }
+        let canonicalTarget = FolderAuthResolver.canonical(mountDir)
+        let targetName = URL(fileURLWithPath: canonicalTarget).lastPathComponent
+        guard !targetName.isEmpty else { return false }
+        let matchingRoots = folders.filter {
+            URL(fileURLWithPath: FolderAuthResolver.canonical($0)).lastPathComponent == targetName
+        }
+        guard matchingRoots.count == 1 else { return false }
+        return FolderAuthResolver.canonical(matchingRoots[0]) == canonicalTarget
+    }
+
+    private func canReuseFolderChip(_ window: AXUIElement, mountDir: String) -> Bool {
+        guard Self.isUniqueAuthorizedMount(mountDir, folders: FolderAuthResolver.connectedFolders()) else {
+            return false
+        }
+        return folderChipPresent(window, mountDir: mountDir)
+    }
+
     private func inTaskMode(_ window: AXUIElement) -> Bool {
         if folderButton(window) != nil || removeFolderButton(window) != nil { return true }
-        if let composer = GeminiAX.composer(in: window) {
+        if let composer = cachedComposer(in: window) {
             let description = axString(composer, kAXDescriptionAttribute).lowercased()
             if description.contains("分配任务") || description.contains("assign") || description.contains("task") {
                 return true
@@ -583,7 +1034,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     private func folderButton(_ window: AXUIElement) -> AXUIElement? {
-        if let composer = GeminiAX.composer(in: window) {
+        if let composer = cachedComposer(in: window) {
             var node: AXUIElement? = composer
             for _ in 0..<6 {
                 guard let current = node else { break }
@@ -593,7 +1044,8 @@ final class LiveGeminiAXDriver: AgentDriver {
                 node = axParent(current)
             }
         }
-        return axFind(window, maxDepth: 8, where: isFolderButton)
+        let root = cachedContentContainer(in: window)
+        return axFind(root, maxDepth: 8, where: isFolderButton)
     }
 
     /// The folder button opens Gemini's ConnectedFolderNSMenu. Match that identifier
@@ -609,7 +1061,8 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     private func removeFolderButton(_ window: AXUIElement) -> AXUIElement? {
-        axFind(window, maxDepth: 15, where: { element in
+        let root = cache.composerContainer.flatMap { axIsValid($0) ? $0 : nil } ?? cachedContentContainer(in: window)
+        return axFind(root, maxDepth: 12, where: { element in
             guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
             let help = axString(element, kAXHelpAttribute)
             let description = axString(element, kAXDescriptionAttribute)
@@ -620,7 +1073,8 @@ final class LiveGeminiAXDriver: AgentDriver {
     private func folderChipPresent(_ window: AXUIElement, mountDir: String) -> Bool {
         let name = URL(fileURLWithPath: mountDir).lastPathComponent
         guard !name.isEmpty else { return false }
-        return axFind(window, maxDepth: 15, where: { element in
+        let root = cache.composerContainer.flatMap { axIsValid($0) ? $0 : nil } ?? cachedContentContainer(in: window)
+        return axFind(root, maxDepth: 12, where: { element in
             guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
             return axString(element, kAXDescriptionAttribute) == name && axString(element, kAXHelpAttribute) == name
         }) != nil
@@ -712,7 +1166,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     private func connectFolder(app: NSRunningApplication, application: AXUIElement, mountDir: String) throws {
-        let window = try refreshedWindow(application)
+        let window = try refreshedWindow(app, application)
         guard let button = folderButton(window) else {
             throw DriverError(message: "任务模式里没有「文件夹」按钮")
         }
@@ -727,11 +1181,9 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
         var menu: AXUIElement?
         var sawMenus = 0
-        let appeared = waitUntil(6) {
+        let appeared = waitUntil(6, intervalUs: 20_000) {
             var menus: [AXUIElement] = []
-            if let current = GeminiAX.mainWindow(in: application) {
-                collectQuickMenus(current, depth: 0, into: &menus)
-            }
+            // Scanning `application` covers both the main window and floating NSMenu windows.
             collectQuickMenus(application, depth: 0, into: &menus)
             sawMenus = menus.count
             for candidate in menus {
@@ -776,7 +1228,7 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     private func acceptFolderSheet(application: AXUIElement, folderName: String) -> Bool {
         var sheet: AXUIElement?
-        _ = waitUntil(2) {
+        _ = waitUntil(2, intervalUs: 20_000) {
             guard let window = GeminiAX.mainWindow(in: application) else { return false }
             if folderChipPresent(window, mountDir: folderName) { return true }
             if let found = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
@@ -825,25 +1277,40 @@ final class LiveGeminiAXDriver: AgentDriver {
         var seen = current
         for _ in 0..<8 {
             _ = axPress(next)
+            cache.cachedModelName = nil
             var updated = seen
-            _ = waitUntil(1.2) {
-                guard let window = GeminiAX.mainWindow(in: application),
-                      let name = readModelName(window: window),
+            _ = waitUntil(1.2, intervalUs: 25_000) {
+                guard let win = self.cache.window ?? GeminiAX.mainWindow(in: application),
+                      let name = self.readModelName(window: win),
                       !name.isEmpty else { return false }
                 updated = name
                 return name != seen
             }
             seen = updated
-            if modelMatches(seen, target) { return }
+            if modelMatches(seen, target) {
+                cache.cachedModelName = seen
+                cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
+                return
+            }
             if seen == current { break }
         }
         throw DriverError(message: "模型选择器里没有「\(target)」，当前是「\(seen)」")
     }
 
+    private static let modelLabelAttributes: CFArray = [
+        kAXDescriptionAttribute,
+        kAXTitleAttribute,
+        kAXValueAttribute,
+    ] as CFArray
+
     private func readModelName(window: AXUIElement) -> String? {
         guard let button = modelButton(window) else { return nil }
-        let raw = [axString(button, kAXDescriptionAttribute), axString(button, kAXTitleAttribute), axString(button, kAXValueAttribute)]
-            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+        let values = axCopyMultiple(button, attributes: Self.modelLabelAttributes)
+        let raw = [
+            values?[0] as? String ?? "",
+            values?[1] as? String ?? "",
+            values?[2] as? String ?? "",
+        ].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
         let suffixes = ["，选择模型", ", 选择模型", "，Select model", ", Select model", "，Choose model", ", Choose model", "选择模型", "Select model", "Choose model"]
@@ -857,10 +1324,16 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     private func modelButton(_ window: AXUIElement) -> AXUIElement? {
-        if let exact = axFind(window, maxDepth: 18, where: { axString($0, "AXIdentifier") == "tab_stop_model_selector" }) {
+        if let cached = cache.modelButton, axIsValid(cached) {
+            return cached
+        }
+        let searchRoot = cache.composerContainer.flatMap { axIsValid($0) ? $0 : nil } ?? cachedContentContainer(in: window)
+        if let exact = findIdentifier("tab_stop_model_selector", in: searchRoot, maxDepth: 14)
+            ?? findIdentifier("tab_stop_model_selector", in: window, maxDepth: 18) {
+            cache.modelButton = exact
             return exact
         }
-        return axFind(window, maxDepth: 18, where: { element in
+        let fallback = axFind(searchRoot, maxDepth: 16, where: { element in
             let role = axString(element, kAXRoleAttribute)
             guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
             let description = axString(element, kAXDescriptionAttribute).lowercased()
@@ -868,6 +1341,8 @@ final class LiveGeminiAXDriver: AgentDriver {
             return description.contains("选择模型") || description.contains("select model")
                 || help.contains("下一个模型") || help.contains("next model")
         })
+        cache.modelButton = fallback
+        return fallback
     }
 
     private func modelMatches(_ actual: String, _ target: String) -> Bool {
@@ -877,69 +1352,93 @@ final class LiveGeminiAXDriver: AgentDriver {
         return left == right || left.contains(right) || right.contains(left)
     }
 
-    private func writeAndSend(application: AXUIElement, prompt: String) throws {
-        guard let window = GeminiAX.mainWindow(in: application),
-              let composer = GeminiAX.composer(in: window) else {
+    private func writeAndSend(app: NSRunningApplication, application: AXUIElement, prompt: String) throws {
+        guard let (_, window) = cachedWindow(for: app),
+              let composer = cachedComposer(in: window) else {
             throw DriverError(message: "没有找到任务输入框")
         }
         var wrote = false
         for _ in 0..<2 {
             let error = axSet(composer, kAXValueAttribute, prompt as CFTypeRef)
-            usleep(180_000)
-            let readback = axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-            if error == .success && !readback.isEmpty {
-                wrote = true
-                break
+            if error == .success {
+                let confirmed = waitUntil(0.35, intervalUs: 15_000) {
+                    !axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                if confirmed {
+                    wrote = true
+                    break
+                }
             }
-            usleep(120_000)
+            usleep(40_000)
         }
         guard wrote else { throw DriverError(message: "写入任务输入框失败") }
-        guard waitUntil(3, {
-            guard let window = GeminiAX.mainWindow(in: application),
-                  let send = axFind(window, maxDepth: 18, where: { axString($0, "AXIdentifier") == "send_button" }) else {
-                return false
+        var sendButton: AXUIElement?
+        let content = cachedContentContainer(in: window)
+        let composerRoot = cache.composerContainer.flatMap { axIsValid($0) ? $0 : nil } ?? content
+        guard waitUntil(3, intervalUs: 20_000, {
+            if let existing = sendButton, axIsValid(existing) {
+                return axBool(existing, kAXEnabledAttribute) ?? false
             }
-            return axBool(send, kAXEnabledAttribute) ?? false
-        }), let window = GeminiAX.mainWindow(in: application),
-           let send = axFind(window, maxDepth: 18, where: { axString($0, "AXIdentifier") == "send_button" }) else {
+            let found = self.findIdentifier("send_button", in: composerRoot, maxDepth: 8)
+                ?? self.findIdentifier("send_button", in: content, maxDepth: 18)
+            guard let found else { return false }
+            sendButton = found
+            return axBool(found, kAXEnabledAttribute) ?? false
+        }), let send = sendButton else {
             throw DriverError(message: "发送按钮不可用")
         }
         guard axPress(send) == .success else { throw DriverError(message: "点击发送失败") }
-        usleep(200_000)
-        if let current = GeminiAX.mainWindow(in: application) {
-            _ = dismissBackup(in: current)
-        }
-        _ = waitUntil(4) {
-            guard let current = GeminiAX.mainWindow(in: application) else { return false }
-            if findStop(in: current) != nil { return true }
-            if let composer = GeminiAX.composer(in: current) {
+        var dismissedBackup = false
+        _ = waitUntil(4, intervalUs: 20_000) {
+            if self.findStopFast(in: window, content: content) != nil { return true }
+            if !dismissedBackup && self.dismissBackupFast(in: content) {
+                dismissedBackup = true
+                return false
+            }
+            if axIsValid(composer) {
                 return axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             return true
         }
-        if let current = GeminiAX.mainWindow(in: application) {
-            _ = dismissBackup(in: current)
+        if !dismissedBackup {
+            _ = dismissBackupFast(in: content)
         }
     }
 
-    private func dismissBackup(in window: AXUIElement) -> Bool {
-        guard let button = findBackupContinue(in: window) else { return false }
+    private static let backupScanAttributes: CFArray = [
+        kAXRoleAttribute,
+        "AXIdentifier",
+        kAXDescriptionAttribute,
+        kAXChildrenAttribute,
+    ] as CFArray
+
+    private func dismissBackupFast(in root: AXUIElement) -> Bool {
+        guard let button = findBackupContinueFast(in: root, depth: 0) else { return false }
         guard axPress(button) == .success else { return false }
         return true
     }
 
-    private func findBackupContinue(in window: AXUIElement) -> AXUIElement? {
-        axFind(window, maxDepth: 18, where: { element in
-            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
-            let identifier = axString(element, "AXIdentifier")
-            let description = axString(element, kAXDescriptionAttribute)
+    private func findBackupContinueFast(in element: AXUIElement, depth: Int) -> AXUIElement? {
+        if depth > 12 { return nil }
+        guard let values = axCopyMultiple(element, attributes: Self.backupScanAttributes), values.count == 4 else { return nil }
+        let role = values[0] as? String ?? ""
+        if role == "AXRow" || role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return nil }
+        if role == "AXButton" {
+            let identifier = values[1] as? String ?? ""
+            let description = values[2] as? String ?? ""
             if identifier == "tab_stop_继续" || identifier == "tab_stop_Continue" {
-                return backupTextNearby(element)
+                if backupTextNearby(element) { return element }
             }
             let continueLabel = description == "继续" || description == "Continue"
                 || description.hasPrefix("继续，") || description.hasPrefix("Continue,")
-            return continueLabel && backupTextNearby(element)
-        })
+            if continueLabel && backupTextNearby(element) { return element }
+            return nil
+        }
+        let children = values[3] as? [AXUIElement] ?? []
+        for child in children {
+            if let found = findBackupContinueFast(in: child, depth: depth + 1) { return found }
+        }
+        return nil
     }
 
     private func backupTextNearby(_ element: AXUIElement) -> Bool {
@@ -960,12 +1459,32 @@ final class LiveGeminiAXDriver: AgentDriver {
         var anchor: AXUIElement
     }
 
+    private func findSheetToolCard(in window: AXUIElement) -> ToolCard? {
+        guard let sheet = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) else {
+            return nil
+        }
+        var found: [ToolCard] = []
+        collectCards(sheet, depth: 0, into: &found)
+        return found.last
+    }
+
+    private func findToolCard(inRows rows: [AXUIElement]) -> ToolCard? {
+        guard !rows.isEmpty else { return nil }
+        var found: [ToolCard] = []
+        for row in rows {
+            collectCards(row, depth: 0, into: &found)
+        }
+        return found.max { lhs, rhs in
+            (axPositionY(lhs.anchor) ?? 0) < (axPositionY(rhs.anchor) ?? 0)
+        }
+    }
+
     private func findToolCard(in window: AXUIElement) -> ToolCard? {
-        let root = GeminiAX.contentContainer(in: window) ?? window
+        let root = cachedContentContainer(in: window)
         var found: [ToolCard] = []
         collectCards(root, depth: 0, into: &found)
         return found.max { lhs, rhs in
-            (axFrame(lhs.anchor)?.minY ?? 0) < (axFrame(rhs.anchor)?.minY ?? 0)
+            (axPositionY(lhs.anchor) ?? 0) < (axPositionY(rhs.anchor) ?? 0)
         }
     }
 
@@ -1026,18 +1545,47 @@ final class LiveGeminiAXDriver: AgentDriver {
         return lines.joined(separator: "\n")
     }
 
-    private func findStop(in window: AXUIElement) -> AXUIElement? {
-        let root = GeminiAX.contentContainer(in: window) ?? window
-        return findStopNode(root, depth: 0)
+    private static let idScanAttributes: CFArray = [
+        kAXRoleAttribute,
+        "AXIdentifier",
+        kAXChildrenAttribute,
+    ] as CFArray
+
+    private func findIdentifier(_ target: String, in element: AXUIElement, maxDepth: Int, depth: Int = 0) -> AXUIElement? {
+        if depth > maxDepth { return nil }
+        guard let values = axCopyMultiple(element, attributes: Self.idScanAttributes), values.count == 3 else { return nil }
+        let identifier = values[1] as? String ?? ""
+        if identifier == target { return element }
+        let role = values[0] as? String ?? ""
+        if role == "AXRow" || role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return nil }
+        let children = values[2] as? [AXUIElement] ?? []
+        for child in children {
+            if let found = findIdentifier(target, in: child, maxDepth: maxDepth, depth: depth + 1) {
+                return found
+            }
+        }
+        return nil
     }
 
-    private func findStopNode(_ element: AXUIElement, depth: Int) -> AXUIElement? {
-        if depth > 18 { return nil }
-        if axString(element, "AXIdentifier") == "stop_button" { return element }
-        let role = axString(element, kAXRoleAttribute)
-        if role == "AXRow" || role == "AXOutline" { return nil }
-        for child in axChildren(element) {
-            if let found = findStopNode(child, depth: depth + 1) { return found }
+    private func findStopFast(in window: AXUIElement, content: AXUIElement) -> AXUIElement? {
+        if let cached = cache.stopButton {
+            let status = axAttrStatus(cached, "AXIdentifier", timeout: 0.4)
+            if status.error == .success, (status.value as? String) == "stop_button" {
+                return cached
+            }
+            cache.stopButton = nil
+        }
+        if let container = cache.composerContainer, axIsValid(container),
+           let local = findIdentifier("stop_button", in: container, maxDepth: 6) {
+            cache.stopButton = local
+            return local
+        }
+        if let found = findIdentifier("stop_button", in: content, maxDepth: 18) {
+            cache.stopButton = found
+            if cache.composerContainer == nil {
+                cache.composerContainer = composerParentContainer(from: found)
+            }
+            return found
         }
         return nil
     }
@@ -1304,11 +1852,11 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
     }
 
-    private func waitUntil(_ timeout: TimeInterval, _ body: () -> Bool) -> Bool {
+    private func waitUntil(_ timeout: TimeInterval, intervalUs: useconds_t = 30_000, _ body: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if body() { return true }
-            usleep(40_000)
+            usleep(intervalUs)
         }
         return body()
     }

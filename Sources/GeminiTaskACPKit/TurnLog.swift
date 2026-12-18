@@ -6,6 +6,7 @@ import Foundation
 final class TurnLog {
     let path: String
     private var previous = ""
+    private var lineCount = 0
     private let limit = 200
     private let gate = NSLock()
 
@@ -50,23 +51,34 @@ final class TurnLog {
         let payload = Data((line + "\n").utf8)
         if truncate || !FileManager.default.fileExists(atPath: path) {
             try? payload.write(to: url, options: .atomic)
+            lineCount = 1
+            return
         } else if let handle = FileHandle(forWritingAtPath: path) {
             handle.seekToEndOfFile()
             handle.write(payload)
             try? handle.close()
+            lineCount += 1
         } else {
             try? payload.write(to: url, options: .atomic)
+            lineCount = 1
+            return
         }
-        trim()
+        if lineCount > limit {
+            trim()
+        }
     }
 
     private func trim() {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return }
         var lines = text.components(separatedBy: "\n")
         if lines.last == "" { lines.removeLast() }
-        guard lines.count > limit else { return }
+        guard lines.count > limit else {
+            lineCount = lines.count
+            return
+        }
         let kept = lines.suffix(limit).joined(separator: "\n") + "\n"
         try? Data(kept.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+        lineCount = limit
     }
 
     private static func flat(_ text: String, _ limit: Int) -> String {
