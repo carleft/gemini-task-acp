@@ -25,6 +25,9 @@ final class MVPTests {
         try testTurnLogRollsAndReplaces()
         testFollowUpKeepsThePreviousAnswerOut()
         testObjectReplacementIsStripped()
+        testTitlePrefixDetectsClientAndEnv()
+        testTitleCleaningAndIdempotentPrefix()
+        testMockRenameRecordsTheTitle()
     }
 
     func testFolderBookmarkPicksDeepestParent() throws {
@@ -225,6 +228,26 @@ final class MVPTests {
         let reloaded = SessionStore(directory: directory)
         XCTAssertEqual(reloaded.get("sess_1"), record)
         XCTAssertEqual(reloaded.all().count, 1)
+        var renamed = record
+        renamed.renamed = true
+        renamed.title = "[T3] kept"
+        store.upsert(renamed)
+        renamed.turnCount = 3
+        renamed.title = "wiped"
+        store.upsert(renamed)
+        let kept = store.get("sess_1")
+        XCTAssertEqual(kept?.title, "[T3] kept" as String?)
+        XCTAssertEqual(kept?.turnCount, 3 as Int?)
+        XCTAssertEqual(kept?.renamed, true as Bool?)
+        let legacy = directory.appendingPathComponent("sessions.json")
+        let old = """
+        [{"sessionId":"sess_old","chatUUID":"c_old","cwd":"/tmp","model":"flash","title":"old","createdAt":1,"updatedAt":2,"turnCount":1}]
+        """
+        try old.write(to: legacy, atomically: true, encoding: .utf8)
+        let legacyStore = SessionStore(directory: directory)
+        XCTAssertEqual(legacyStore.get("sess_old")?.renamed, false as Bool?)
+        XCTAssertEqual(legacyStore.get("sess_old")?.title, "old" as String?)
+        XCTAssertNil(legacyStore.get("sess_old")?.mountDir)
     }
 
     func testStateDirPrefersNewPrefix() {
@@ -864,5 +887,142 @@ final class MVPTests {
         XCTAssertFalse(cut.reflowed)
         XCTAssertEqual(cut.delta, "")
         XCTAssertEqual(cut.emitted, "hello world")
+    }
+
+    func testTitlePrefixDetectsClientAndEnv() {
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "T3 Code", clientName: "", prompt: "hi"),
+            .text("[T3] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "", clientName: "t3code", prompt: "hi"),
+            .text("[T3] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "t3-code", clientName: "zed", prompt: "hi"),
+            .text("[T3] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "", clientName: "Zed Editor", prompt: "hi"),
+            .text("[Zed] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "JetBrains IDE", clientName: "", prompt: "hi"),
+            .text("[JetBrains] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "", clientName: "IntelliJ IDEA", prompt: "hi"),
+            .text("[JetBrains] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "Neovim", clientName: "", prompt: "hi"),
+            .text("[Nvim] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "", clientName: "nvim", prompt: "hi"),
+            .text("[Nvim] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "", clientName: "Cursor 1.2.3", prompt: "hi"),
+            .text("[Cursor] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "client", clientName: "Cursor", prompt: "hi"),
+            .text("[Cursor] ")
+        )
+        let instructions = "before <t3_code_instructions> after"
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "", clientName: "", prompt: instructions),
+            .text("[T3] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "", clientName: "acp", prompt: "You are running in T3 Code."),
+            .text("[T3] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "", clientName: "", prompt: "hello"),
+            .text("[ACP] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(
+                environment: [TitlePrefix.environmentKey: "[Custom] "],
+                clientTitle: "T3 Code",
+                clientName: "zed",
+                prompt: instructions
+            ),
+            .text("[Custom] ")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(
+                environment: [TitlePrefix.environmentKey: "[T3]"],
+                clientTitle: "",
+                clientName: "",
+                prompt: "hello"
+            ),
+            .text("[T3]")
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(
+                environment: [TitlePrefix.environmentKey: ""],
+                clientTitle: "T3 Code",
+                clientName: "",
+                prompt: instructions
+            ),
+            .disabled
+        )
+        XCTAssertEqual(
+            TitlePrefix.resolve(
+                environment: [TitlePrefix.environmentKey: "   "],
+                clientTitle: "nvim",
+                clientName: "",
+                prompt: "hello"
+            ),
+            .disabled
+        )
+        let long = String(repeating: "A", count: 30)
+        XCTAssertEqual(
+            TitlePrefix.resolve(environment: [:], clientTitle: "", clientName: long, prompt: "hi"),
+            .text("[\(String(repeating: "A", count: 24))] ")
+        )
+    }
+
+    func testTitleCleaningAndIdempotentPrefix() {
+        XCTAssertEqual(TitlePrefix.clean("进行中 · 列出项目"), "列出项目")
+        XCTAssertEqual(TitlePrefix.clean("列出项目 未读"), "列出项目")
+        XCTAssertEqual(TitlePrefix.clean("Needs attention · Ship the fix"), "Ship the fix")
+        XCTAssertEqual(TitlePrefix.clean("In progress · [T3] 已经有了"), "[T3] 已经有了")
+        XCTAssertEqual(TitlePrefix.clean("未读完的计划"), "未读完的计划")
+        XCTAssertNil(TitlePrefix.usableSidebar("新对话"))
+        XCTAssertNil(TitlePrefix.usableSidebar("进行中 · New chat"))
+        XCTAssertEqual(TitlePrefix.usableSidebar("进行中 · 列出项目"), "列出项目")
+        XCTAssertEqual(
+            TitlePrefix.preferredSidebarLabel(title: "列出项目", description: "进行中", value: ""),
+            "列出项目"
+        )
+        XCTAssertEqual(TitlePrefix.promptSnippet("  hello\nworld  "), "hello world")
+        XCTAssertEqual(TitlePrefix.promptSnippet(String(repeating: "题", count: 30)).count, 24)
+        XCTAssertEqual(TitlePrefix.decide(prefix: "[T3] ", body: "列出项目"), .rename("[T3] 列出项目"))
+        XCTAssertEqual(TitlePrefix.decide(prefix: "[T3]", body: "列出项目"), .rename("[T3]列出项目"))
+        XCTAssertEqual(TitlePrefix.decide(prefix: "[T3] ", body: "[T3] 列出项目"), .skip("prefixed"))
+        XCTAssertEqual(TitlePrefix.decide(prefix: "[T3] ", body: "[T3]列出项目"), .skip("prefixed"))
+        XCTAssertEqual(TitlePrefix.decide(prefix: "[ACP] ", body: "[ACP]ok"), .skip("prefixed"))
+        XCTAssertEqual(TitlePrefix.decide(prefix: "[T3] ", body: "[ACP] 列出项目"), .rename("[T3] [ACP] 列出项目"))
+        XCTAssertEqual(TitlePrefix.decide(prefix: "[T3] ", body: "   "), .skip("empty"))
+        let cleaned = TitlePrefix.clean("未读 · [T3] 已经有了")
+        XCTAssertEqual(TitlePrefix.decide(prefix: "[T3] ", body: cleaned), .skip("prefixed"))
+    }
+
+    func testMockRenameRecordsTheTitle() {
+        let mock = MockAgentDriver()
+        XCTAssertEqual(mock.conversationTitle(chatUUID: "c_1"), "Listing projects")
+        XCTAssertTrue(mock.renameConversation(chatUUID: "c_1", title: " [T3] Listing projects "))
+        XCTAssertEqual(mock.renames.count, 1)
+        XCTAssertEqual(mock.renames[0].chatUUID, "c_1")
+        XCTAssertEqual(mock.renames[0].title, "[T3] Listing projects")
+        XCTAssertEqual(mock.conversationTitle(chatUUID: "c_1"), "[T3] Listing projects")
+        XCTAssertEqual(mock.renameFailure(), "")
+        XCTAssertFalse(mock.renameConversation(chatUUID: "", title: "x"))
+        XCTAssertEqual(mock.renames.count, 1)
+        XCTAssertFalse(mock.renameFailure().isEmpty)
     }
 }

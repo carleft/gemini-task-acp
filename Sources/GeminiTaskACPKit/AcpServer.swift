@@ -133,6 +133,8 @@ private final class AcpSessionServer {
     private let transport = JsonRpcTransport()
     private let lock = NSLock()
     private var initialized = false
+    private var clientTitle = ""
+    private var clientName = ""
     private var active: [String: TurnControl] = [:]
     private var turnLog = TurnLog()
 
@@ -168,6 +170,7 @@ private final class AcpSessionServer {
         switch method {
         case "initialize":
             initialized = true
+            rememberClient(params)
             let requested = AcpCodec.intValue(params["protocolVersion"]) ?? 1
             transport.respond(id: id, result: AcpCodec.initializeResult(requestedVersion: requested))
         case "authenticate":
@@ -384,21 +387,29 @@ private final class AcpSessionServer {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let outcome = self.runTurn(record: ready, text: text, control: control)
-            self.lock.lock()
-            self.active[sessionId] = nil
-            self.lock.unlock()
-            switch outcome {
-            case .stop(let reason):
-                self.transport.respond(id: id, result: ["stopReason": reason])
-            case .failure(let message):
-                self.transport.respondError(id: id, code: -32603, message: message)
-            }
+            self.deliver(outcome, id: id, sessionId: sessionId)
         }
     }
 
-    private enum TurnOutcome {
-        case stop(String)
-        case failure(String)
+    private struct TurnOutcome {
+        var stopReason: String?
+        var failure: String?
+        var renamePrompt: String?
+
+        static func stop(_ reason: String, renamePrompt: String? = nil) -> TurnOutcome {
+            TurnOutcome(stopReason: reason, failure: nil, renamePrompt: renamePrompt)
+        }
+
+        static func failure(_ message: String) -> TurnOutcome {
+            TurnOutcome(stopReason: nil, failure: message, renamePrompt: nil)
+        }
+    }
+
+    private struct PendingRename {
+        var sessionId: String
+        var chatUUID: String
+        var prefix: String
+        var prompt: String
     }
 
     private func runTurn(record: SessionRecord, text: String, control: TurnControl) -> TurnOutcome {
@@ -524,10 +535,7 @@ private final class AcpSessionServer {
                         _ = driver.stopConversation(chatUUID: chatUUID)
                         return .stop("cancelled")
                     }
-                    stored.updatedAt = Date().timeIntervalSince1970
-                    sessions.upsert(stored)
-                    turnLog.event("stopReason=end_turn because=reflow \(observationLine(finalSample))")
-                    return .stop("end_turn")
+                    return ended(&stored, prompt: text, because: "reflow", sample: finalSample)
                 }
                 let changed = finalSample.markdown != sample.markdown || finalSample.thoughtText != sample.thoughtText
                 if changed || !readyToFinish(finalSample, update: finalUpdate, gate: &gate, now: finalNow) {
@@ -538,19 +546,125 @@ private final class AcpSessionServer {
                     _ = driver.stopConversation(chatUUID: chatUUID)
                     return .stop("cancelled")
                 }
-                stored.updatedAt = Date().timeIntervalSince1970
-                sessions.upsert(stored)
                 let because = finalSample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "empty-settled"
                     : "settled"
-                turnLog.event("stopReason=end_turn because=\(because) \(observationLine(finalSample))")
-                return .stop("end_turn")
+                return ended(&stored, prompt: text, because: because, sample: finalSample)
             }
             Thread.sleep(forTimeInterval: driver.pollInterval)
         }
         _ = driver.stopConversation(chatUUID: chatUUID)
         turnLog.event("stopReason=failure because=timeout")
         return .failure("回合在 180 秒内没有结束")
+    }
+
+    private func ended(
+        _ stored: inout SessionRecord,
+        prompt: String,
+        because: String,
+        sample: TurnObservation
+    ) -> TurnOutcome {
+        stored.updatedAt = Date().timeIntervalSince1970
+        sessions.upsert(stored)
+        turnLog.event("stopReason=end_turn because=\(because) \(observationLine(sample))")
+        let renamePrompt = (stored.turnCount == 1 && !stored.renamed) ? prompt : nil
+        return .stop("end_turn", renamePrompt: renamePrompt)
+    }
+
+    private func deliver(_ outcome: TurnOutcome, id: Any, sessionId: String) {
+        let pending = claimPendingRename(sessionId: sessionId, prompt: outcome.renamePrompt)
+        lock.lock()
+        active[sessionId] = nil
+        lock.unlock()
+        if let reason = outcome.stopReason {
+            transport.respond(id: id, result: ["stopReason": reason])
+        } else {
+            transport.respondError(id: id, code: -32603, message: outcome.failure ?? "回合失败")
+        }
+        guard let pending else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.applyTitlePrefix(pending)
+        }
+    }
+
+    private func claimPendingRename(sessionId: String, prompt: String?) -> PendingRename? {
+        guard let prompt else { return nil }
+        let (title, name) = clientSnapshot()
+        switch TitlePrefix.resolve(
+            environment: ProcessInfo.processInfo.environment,
+            clientTitle: title,
+            clientName: name,
+            prompt: prompt
+        ) {
+        case .disabled:
+            if sessions.claimRename(sessionId) != nil {
+                note("rename skipped reason=disabled")
+            }
+            return nil
+        case .text(let prefix):
+            guard let record = sessions.claimRename(sessionId) else { return nil }
+            return PendingRename(
+                sessionId: sessionId,
+                chatUUID: record.chatUUID,
+                prefix: prefix,
+                prompt: prompt
+            )
+        }
+    }
+
+    private func applyTitlePrefix(_ pending: PendingRename) {
+        let first = driver.conversationTitle(chatUUID: pending.chatUUID)
+        var body = TitlePrefix.usableSidebar(first)
+        if body == nil {
+            Thread.sleep(forTimeInterval: TitlePrefix.sidebarRetryDelay)
+            body = TitlePrefix.usableSidebar(driver.conversationTitle(chatUUID: pending.chatUUID))
+        }
+        let resolved = body ?? TitlePrefix.promptSnippet(pending.prompt)
+        switch TitlePrefix.decide(prefix: pending.prefix, body: resolved) {
+        case .skip(let reason):
+            if reason == "prefixed", !resolved.isEmpty {
+                sessions.mutate(pending.sessionId) { record in
+                    record.title = resolved
+                    record.updatedAt = Date().timeIntervalSince1970
+                }
+            }
+            note("rename skipped reason=\(reason)")
+        case .rename(let title):
+            let ok = driver.renameConversation(chatUUID: pending.chatUUID, title: title)
+            if ok {
+                sessions.mutate(pending.sessionId) { record in
+                    record.title = title
+                    record.updatedAt = Date().timeIntervalSince1970
+                }
+                note("rename applied chat=\(pending.chatUUID) title=\(title)")
+            } else {
+                let detail = driver.renameFailure()
+                note("rename failed reason=\(detail.isEmpty ? "unknown" : detail)")
+            }
+        }
+    }
+
+    private func rememberClient(_ params: [String: Any]) {
+        let info = params["clientInfo"] as? [String: Any] ?? [:]
+        let title = info["title"] as? String ?? ""
+        let name = info["name"] as? String ?? ""
+        lock.lock()
+        clientTitle = title
+        clientName = name
+        lock.unlock()
+    }
+
+    private func clientSnapshot() -> (String, String) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (clientTitle, clientName)
+    }
+
+    private func note(_ line: String) {
+        lock.lock()
+        turnLog.event(line)
+        lock.unlock()
+        log(line)
     }
 
     private enum PermissionChoice {

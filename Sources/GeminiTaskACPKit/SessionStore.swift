@@ -10,6 +10,73 @@ struct SessionRecord: Codable, Equatable {
     var createdAt: Double
     var updatedAt: Double
     var turnCount: Int
+    /// Set once the first finished turn has been considered for a sidebar prefix.
+    var renamed: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId
+        case chatUUID
+        case cwd
+        case mountDir
+        case model
+        case title
+        case createdAt
+        case updatedAt
+        case turnCount
+        case renamed
+    }
+
+    init(
+        sessionId: String,
+        chatUUID: String,
+        cwd: String,
+        mountDir: String?,
+        model: String,
+        title: String,
+        createdAt: Double,
+        updatedAt: Double,
+        turnCount: Int,
+        renamed: Bool = false
+    ) {
+        self.sessionId = sessionId
+        self.chatUUID = chatUUID
+        self.cwd = cwd
+        self.mountDir = mountDir
+        self.model = model
+        self.title = title
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.turnCount = turnCount
+        self.renamed = renamed
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try container.decode(String.self, forKey: .sessionId)
+        chatUUID = try container.decode(String.self, forKey: .chatUUID)
+        cwd = try container.decode(String.self, forKey: .cwd)
+        mountDir = try container.decodeIfPresent(String.self, forKey: .mountDir)
+        model = try container.decode(String.self, forKey: .model)
+        title = try container.decode(String.self, forKey: .title)
+        createdAt = try container.decode(Double.self, forKey: .createdAt)
+        updatedAt = try container.decode(Double.self, forKey: .updatedAt)
+        turnCount = try container.decode(Int.self, forKey: .turnCount)
+        renamed = try container.decodeIfPresent(Bool.self, forKey: .renamed) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(sessionId, forKey: .sessionId)
+        try container.encode(chatUUID, forKey: .chatUUID)
+        try container.encode(cwd, forKey: .cwd)
+        try container.encodeIfPresent(mountDir, forKey: .mountDir)
+        try container.encode(model, forKey: .model)
+        try container.encode(title, forKey: .title)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(updatedAt, forKey: .updatedAt)
+        try container.encode(turnCount, forKey: .turnCount)
+        try container.encode(renamed, forKey: .renamed)
+    }
 }
 
 /// Thread-safe `sessionId` map.
@@ -52,9 +119,36 @@ final class SessionStore {
 
     func upsert(_ record: SessionRecord) {
         lock.lock()
-        sessions[record.sessionId] = record
+        var incoming = record
+        if let existing = sessions[record.sessionId], existing.renamed {
+            incoming.renamed = true
+            incoming.title = existing.title
+        }
+        sessions[incoming.sessionId] = incoming
         saveLocked()
         lock.unlock()
+    }
+
+    /// Marks the first finished turn so a later prompt cannot rename it again.
+    func claimRename(_ sessionId: String) -> SessionRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var record = sessions[sessionId] else { return nil }
+        guard record.turnCount == 1, !record.renamed, !record.chatUUID.isEmpty else { return nil }
+        record.renamed = true
+        record.updatedAt = Date().timeIntervalSince1970
+        sessions[sessionId] = record
+        saveLocked()
+        return record
+    }
+
+    func mutate(_ sessionId: String, _ body: (inout SessionRecord) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var record = sessions[sessionId] else { return }
+        body(&record)
+        sessions[sessionId] = record
+        saveLocked()
     }
 
     func remove(_ sessionId: String) {

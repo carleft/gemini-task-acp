@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, ".build", "gemini-task-acp")
@@ -31,7 +32,11 @@ class Server:
         env["GEMINI_TASK_ACP_LOG"] = os.path.join(self.state.name, "last-turn.log")
         self.log_path = env["GEMINI_TASK_ACP_LOG"]
         if extra_env:
-            env.update(extra_env)
+            for key, value in extra_env.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
         self.proc = subprocess.Popen(
             [BIN, "acp", "--mock"],
             stdin=subprocess.PIPE,
@@ -86,8 +91,11 @@ class Server:
         self.state.cleanup()
 
 
-def initialize(server, version, request_id):
-    response = server.request("initialize", {"protocolVersion": version, "clientCapabilities": {}}, request_id)
+def initialize(server, version, request_id, client_info=None):
+    params = {"protocolVersion": version, "clientCapabilities": {}}
+    if client_info is not None:
+        params["clientInfo"] = client_info
+    response = server.request("initialize", params, request_id)
     result = response["result"]
     check(result["protocolVersion"] == 1, response)
     check(result["agentInfo"]["name"] == "gemini-task-acp", response)
@@ -175,14 +183,21 @@ def main():
         plist_path = os.path.join(plist_dir.name, "Gemini.plist")
         with open(plist_path, "wb") as handle:
             plistlib.dump({"test_connected_folders": [authorized]}, handle)
-        server = Server(extra_env={
+        shared_env = {
             "GEMINI_TASK_ACP_PLIST": plist_path,
             "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-        })
+            "GEMINI_TASK_ACP_TITLE_PREFIX": None,
+        }
+        server = Server(extra_env=shared_env)
         try:
             run_protocol(server, authorized)
         finally:
             server.close()
+        title_server = Server(extra_env=shared_env)
+        try:
+            run_title_prefix(title_server, authorized)
+        finally:
+            title_server.close()
     finally:
         auth.cleanup()
         plist_dir.cleanup()
@@ -322,6 +337,79 @@ def run_protocol(server, authorized):
     check("click decision=reject" in turn_log, turn_log)
     check("stopReason=end_turn" in turn_log, turn_log)
     check("stdout" not in turn_log, turn_log)
+
+
+def load_session(server, session_id):
+    path = os.path.join(server.state.name, "sessions.json")
+    with open(path, encoding="utf-8") as handle:
+        rows = json.load(handle)
+    return next(row for row in rows if row["sessionId"] == session_id)
+
+
+def wait_for_title(server, session_id, prefix):
+    deadline = time.time() + 4
+    last = ""
+    while time.time() < deadline:
+        try:
+            row = load_session(server, session_id)
+        except (OSError, json.JSONDecodeError, StopIteration, KeyError):
+            time.sleep(0.05)
+            continue
+        title = row.get("title") or ""
+        last = title
+        if row.get("renamed") is True and title.startswith(prefix):
+            return row
+        time.sleep(0.05)
+    raise ProtocolError(f"title {last!r} did not gain {prefix!r}\n" + "".join(server.stderr))
+
+
+def rename_applied_lines(server):
+    return [line for line in list(server.stderr) if "rename applied" in line]
+
+
+def run_title_prefix(server, authorized):
+    initialize(server, 1, 1, {"name": "T3 Code"})
+    created = server.request("session/new", {"cwd": authorized, "mcpServers": []}, 2)
+    session_id = created["result"]["sessionId"]
+    server.send({
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "给会话加标题"}],
+        },
+    })
+    finished, updates = collect_turn(server, 3)
+    check(finished["result"]["stopReason"] == "end_turn", finished)
+    assert_chunks(updates, require_thought=True)
+    row = wait_for_title(server, session_id, "[T3] ")
+    deadline = time.time() + 4
+    applied = rename_applied_lines(server)
+    while time.time() < deadline and len(applied) < 1:
+        time.sleep(0.05)
+        applied = rename_applied_lines(server)
+    check(len(applied) == 1, applied or server.stderr)
+    check("[T3] " in applied[0], applied)
+    title = row["title"]
+    check(title.startswith("[T3] "), title)
+
+    server.send({
+        "id": 4,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "第二轮不要改名"}],
+        },
+    })
+    again, again_updates = collect_turn(server, 4)
+    check(again["result"]["stopReason"] == "end_turn", again)
+    assert_chunks(again_updates, require_thought=True)
+    time.sleep(0.4)
+    check(rename_applied_lines(server) == applied, rename_applied_lines(server))
+    later = load_session(server, session_id)
+    check(later["title"] == title, later)
+    check(later["renamed"] is True, later)
+    check(later["turnCount"] == 2, later)
 
 
 if __name__ == "__main__":
