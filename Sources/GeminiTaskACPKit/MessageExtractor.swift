@@ -328,11 +328,13 @@ enum MessageExtractor {
     /// Accessibility `minY` grows downward, so the newest assistant row is the
     /// greatest `minY` among rows that have `Copy response`. Picking the smallest
     /// `minY` would replay the first reply of a long chat.
-    /// The fold button's following sibling group is the thought region. Text that is
-    /// still translucent or indented relative to that button is a thought too, so a
-    /// streaming frame can be split before the button exists. The answer prefers
-    /// the static text's `AXDescription`, which keeps Markdown. Permission-card
-    /// copy never becomes the answer.
+    /// An expanded fold button's following sibling group is the thought region.
+    /// A collapsed button leaves that group alone: the steps are not in the tree,
+    /// and the next group may be the reply. Text that is still translucent or
+    /// indented relative to the content column is a thought too, so a streaming
+    /// frame can be split before the button exists. The answer prefers the static
+    /// text's `AXDescription`, which keeps Markdown. Permission-card copy never
+    /// becomes the answer.
     static func extract(in window: AXUIElement) -> ExtractedTurn {
         snapshot(in: window).turn
     }
@@ -600,7 +602,9 @@ enum MessageExtractor {
         var index = 0
         while index < node.children.count {
             let child = node.children[index]
-            if isThoughtFoldButton(child),
+            // Collapsed steps are not in the tree. The next sibling group is often
+            // the reply, so only an expanded fold absorbs that group wholesale.
+            if isExpandedThoughtFold(child),
                index + 1 < node.children.count,
                let region = thoughtRegion(node.children[index + 1]) {
                 noteButton(child, into: &draft)
@@ -618,8 +622,43 @@ enum MessageExtractor {
         if let fold = firstFoldButton(node), let x = validMinX(fold) {
             return ReplyGeometry(baseX: x, baseWidth: baseWidth)
         }
-        let xs = node.children.filter { !isToolbarNode($0) }.compactMap { validMinX($0) }
+        // AXRow -> AXCell -> AXGroup sits left of the text column. Pierce those
+        // single-child wrappers, then measure the content itself.
+        let content = contentColumn(node)
+        var xs = content.children.filter { !isToolbarNode($0) }.compactMap { validMinX($0) }
+        if xs.isEmpty {
+            xs = textLeaves(content).compactMap { validMinX($0) }
+        }
         return ReplyGeometry(baseX: xs.min(), baseWidth: baseWidth)
+    }
+
+    /// Single-child `AXRow` / `AXCell` / `AXGroup` shells around the real column.
+    private static func contentColumn(_ node: MessageNode) -> MessageNode {
+        var current = node
+        while isStructuralWrapper(current),
+              current.children.count == 1,
+              isStructuralWrapper(current.children[0]) {
+            current = current.children[0]
+        }
+        return current
+    }
+
+    private static func isStructuralWrapper(_ node: MessageNode) -> Bool {
+        node.role == "AXRow" || node.role == "AXCell" || node.role == "AXGroup"
+    }
+
+    private static func textLeaves(_ node: MessageNode) -> [MessageNode] {
+        var leaves: [MessageNode] = []
+        func visit(_ item: MessageNode) {
+            if item.role == "AXStaticText" || item.role == "AXHeading" || item.role == "AXTextArea" {
+                leaves.append(item)
+            }
+            for child in item.children where !isToolbarNode(child) {
+                visit(child)
+            }
+        }
+        visit(node)
+        return leaves
     }
 
     private static func containerWidth(_ node: MessageNode) -> CGFloat? {
@@ -681,13 +720,31 @@ enum MessageExtractor {
         noteProse(text, into: &draft, preferBody: false, legacyProgress: legacy)
     }
 
-    /// The group immediately after a fold button is the thought region unless it
-    /// is the reply itself (its description is the answer, or it owns Copy response).
+    /// The group immediately after an expanded fold button is the thought region
+    /// unless it is the reply itself: a copy control, an answer description, a
+    /// code widget, or body text that is not drawn at thought opacity.
     private static func thoughtRegion(_ node: MessageNode) -> MessageNode? {
         guard node.role == "AXGroup", !containsCopyResponse(node) else { return nil }
         let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
         if qualifiesAsAnswer(description) { return nil }
+        if containsCodeWidget(node) || containsSolidBodyText(node) { return nil }
         return node
+    }
+
+    private static func containsCodeWidget(_ node: MessageNode) -> Bool {
+        if node.identifier.contains("code-widget") { return true }
+        return node.children.contains(where: containsCodeWidget)
+    }
+
+    /// Body copy keeps a non-empty `AXDescription` and is not the dim thought color.
+    /// Missing alpha counts as solid, so a legacy node is not swallowed either.
+    private static func containsSolidBodyText(_ node: MessageNode) -> Bool {
+        if node.role == "AXStaticText" {
+            let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            let solid = node.foregroundAlpha == nil || node.foregroundAlpha! > 0.65
+            if !description.isEmpty && solid { return true }
+        }
+        return node.children.contains(where: containsSolidBodyText)
     }
 
     private static func absorbThoughtRegion(_ node: MessageNode, into draft: inout RowDraft) {
@@ -721,8 +778,19 @@ enum MessageExtractor {
 
     private static func isThoughtFoldButton(_ node: MessageNode) -> Bool {
         guard node.role == "AXButton" else { return false }
-        let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let value = foldValue(node)
         return value == "collapsed" || value == "expanded" || value == "已折叠" || value == "已展开"
+    }
+
+    /// Thought steps are present only while the fold is open.
+    private static func isExpandedThoughtFold(_ node: MessageNode) -> Bool {
+        guard isThoughtFoldButton(node) else { return false }
+        let value = foldValue(node)
+        return value == "expanded" || value == "已展开"
+    }
+
+    private static func foldValue(_ node: MessageNode) -> String {
+        node.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private static func firstFoldButton(_ node: MessageNode) -> MessageNode? {
