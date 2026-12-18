@@ -107,6 +107,21 @@ An exact match blocks `end_turn`. A sentence that only mentions the words does n
 | `COLLAPSIBLE_BLOCK_EXPANDED_STATE` | Expanded | 已展开 |
 | `RESPONSE_ACTIONS_SEE_THINKING_STEPS` | See thinking steps | 查看思考步骤 |
 
+## Signed-out screen
+
+Observed read-only on a logged-out Gemini.app window (`probe-ax --outline`):
+
+| Item | English | 简体中文 |
+| --- | --- | --- |
+| Window title (`LOGIN_WINDOW_TITLE`) | `Gemini Sign In` | `登录 Gemini` |
+| Heading (`LOGIN_WELCOME_MESSAGE`) | `Welcome to Gemini` | `欢迎使用 Gemini` |
+| Button (`LOGIN_BUTTON_TITLE`) | `Sign in` | `登录` |
+| Button (`CREATE_ACCOUNT_LINK_TITLE`) | `Create account` | `创建账号` |
+
+There is no composer (`AXTextArea`) on this screen. `LiveGeminiAXDriver` checks for it before
+creating a task, so dispatch fails fast with `Gemini.app 尚未登录…` instead of the generic
+`新建对话后没有进入可输入状态`. `doctor` reports `登录: 未登录` and `ready: false`.
+
 ## Control identifiers seen in the AX tree
 
 These are not localization keys.

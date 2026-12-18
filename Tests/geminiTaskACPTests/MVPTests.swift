@@ -27,6 +27,8 @@ final class MVPTests {
         testFolderCardsAndPermissionGate()
         testRunningStepsStayOutOfAnswer()
         testCatalogCardsWaitingAndNoise()
+        testSignedOutScreenDetection()
+        testDoctorReportsSignedOutState()
         testStaticAnswerAndCodeWidget()
         testAppearanceSeparatesThoughtsFromMarkdown()
         testCollapsedFoldLeavesFollowingBody()
@@ -941,6 +943,62 @@ final class MVPTests {
             updateFinished: true,
             now: 31
         ))
+    }
+
+    func testSignedOutScreenDetection() {
+        XCTAssertTrue(GeminiUICatalog.isSignInScreen(
+            windowTitle: "Gemini Sign In",
+            texts: ["Welcome to Gemini"],
+            buttons: ["Sign in", "Create account"],
+            hasComposer: false
+        ))
+        XCTAssertTrue(GeminiUICatalog.isSignInScreen(
+            windowTitle: "登录 Gemini",
+            texts: ["欢迎使用 Gemini"],
+            buttons: ["登录", "创建账号"],
+            hasComposer: false
+        ))
+        XCTAssertTrue(GeminiUICatalog.isSignInScreen(
+            windowTitle: "Gemini",
+            texts: ["Welcome to Gemini"],
+            buttons: ["Sign in"],
+            hasComposer: false
+        ))
+        XCTAssertFalse(GeminiUICatalog.isSignInScreen(
+            windowTitle: "Gemini Sign In",
+            texts: ["Welcome to Gemini"],
+            buttons: ["Sign in", "Create account"],
+            hasComposer: true
+        ))
+        XCTAssertFalse(GeminiUICatalog.isSignInScreen(
+            windowTitle: "Gemini",
+            texts: ["Welcome to Gemini", "A chat about sign-in buttons"],
+            buttons: ["Sign in"],
+            hasComposer: true
+        ))
+        XCTAssertFalse(GeminiUICatalog.isSignInScreen(
+            windowTitle: "Gemini",
+            texts: ["Welcome to Gemini"],
+            buttons: ["Copy response"],
+            hasComposer: false
+        ))
+    }
+
+    func testDoctorReportsSignedOutState() {
+        var report = EnvironmentReport()
+        report.accessibilityTrusted = true
+        report.geminiInstalled = true
+        report.geminiRunning = true
+        report.mainWindow = true
+        report.storeReadable = true
+        XCTAssertTrue(report.ready)
+        report.geminiSignedIn = false
+        XCTAssertFalse(report.ready)
+        XCTAssertEqual(report.jsonObject()["geminiSignedIn"] as? Bool, false)
+        XCTAssertTrue(report.text().contains("登录: 未登录"))
+        report.geminiSignedIn = true
+        XCTAssertTrue(report.ready)
+        XCTAssertTrue(report.text().contains("登录: 已登录"))
     }
 
     func testStaticAnswerAndCodeWidget() {

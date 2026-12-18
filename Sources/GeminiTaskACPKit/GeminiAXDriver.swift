@@ -63,6 +63,7 @@ struct DriverError: Error, CustomStringConvertible {
 final class LiveGeminiAXDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.20
     let fastPollInterval: TimeInterval = 0.10
+    private static let signInMessage = "Gemini.app 尚未登录。请先打开 Gemini 并登录，再重试。"
     private let tailRowLimit = 4
     private let queue = DispatchQueue(label: "gemini-task-acp.ax")
     private let marker = DispatchSpecificKey<Bool>()
@@ -265,6 +266,15 @@ final class LiveGeminiAXDriver: AgentDriver {
         if let window = GeminiAX.mainWindow(in: application) {
             report.mainWindow = true
             report.model = readModelName(window: window)
+            if signInScreenVisible(application: application, window: window) {
+                report.geminiSignedIn = false
+                report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
+            } else if cachedComposer(in: window) != nil {
+                report.geminiSignedIn = true
+            }
+        } else if anySignInWindow(in: application) {
+            report.geminiSignedIn = false
+            report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
         } else if let reason = windowUnavailableReason() {
             report.notes.append(reason)
         } else {
@@ -295,6 +305,9 @@ final class LiveGeminiAXDriver: AgentDriver {
         let startedAt = CFAbsoluteTimeGetCurrent()
         log("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mount=\(mountDir)")
         let context = try requireApp()
+        if signInScreenVisible(application: context.application, window: context.window) {
+            throw DriverError(message: Self.signInMessage)
+        }
         walWatcher.watch(storePath: chatStore.currentPath())
 
         if existingChatUUID.isEmpty {
@@ -385,6 +398,7 @@ final class LiveGeminiAXDriver: AgentDriver {
         guard AXIsProcessTrusted(), !isScreenLocked(), !isDisplayAsleep() else { return }
         guard let app = GeminiAX.runningApplication(), !app.isHidden else { return }
         guard let (application, window) = cachedWindow(for: app) else { return }
+        if signInScreenVisible(application: application, window: window) { return }
         if axBool(window, kAXMinimizedAttribute) == true { return }
         // Never disturb an active generation or an unsent user draft in the composer.
         let content = cachedContentContainer(in: window)
@@ -728,6 +742,10 @@ final class LiveGeminiAXDriver: AgentDriver {
             throw DriverError(message: "Gemini.app 没有在运行")
         }
         guard let (application, window) = cachedWindow(for: app) else {
+            let application = cache.application ?? GeminiAX.applicationElement(pid: app.processIdentifier)
+            if anySignInWindow(in: application) {
+                throw DriverError(message: Self.signInMessage)
+            }
             throw DriverError(message: windowUnavailableReason() ?? "没有 Gemini 主窗口")
         }
         return AppContext(app: app, application: application, window: window)
@@ -822,7 +840,11 @@ final class LiveGeminiAXDriver: AgentDriver {
             return existing
         }
         let content = cachedContentContainer(in: window)
-        guard let found = GeminiAX.composer(in: content) ?? GeminiAX.composer(in: window) else {
+        var found = GeminiAX.composer(in: content)
+        if found == nil && !axSame(content, window) {
+            found = GeminiAX.composer(in: window)
+        }
+        guard let found else {
             cache.composer = nil
             cache.composerContainer = nil
             return nil
@@ -843,6 +865,52 @@ final class LiveGeminiAXDriver: AgentDriver {
             current = parent
         }
         return best
+    }
+
+    private func signInScreenVisible(application: AXUIElement, window: AXUIElement) -> Bool {
+        if cachedComposer(in: window) != nil { return false }
+        if isSignInWindow(window, composerChecked: true) { return true }
+        let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        return windows.contains { !axSame($0, window) && isSignInWindow($0, composerChecked: false) }
+    }
+
+    private func anySignInWindow(in application: AXUIElement) -> Bool {
+        let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        return windows.contains { isSignInWindow($0, composerChecked: false) }
+    }
+
+    private func isSignInWindow(_ window: AXUIElement, composerChecked: Bool) -> Bool {
+        if !composerChecked && GeminiAX.composer(in: window) != nil { return false }
+        let title = axString(window, kAXTitleAttribute)
+        if GeminiUICatalog.isSignInScreen(windowTitle: title, texts: [], buttons: [], hasComposer: false) {
+            return true
+        }
+        var texts: [String] = []
+        var buttons: [String] = []
+        var stack: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+        while let current = stack.popLast() {
+            let role = axString(current.element, kAXRoleAttribute)
+            if role == "AXStaticText" || role == "AXHeading" {
+                for attribute in [kAXValueAttribute, kAXDescriptionAttribute, kAXTitleAttribute] {
+                    texts.append(axString(current.element, attribute))
+                }
+            } else if role == "AXButton" {
+                for attribute in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+                    buttons.append(axString(current.element, attribute))
+                }
+            }
+            if current.depth < 8 {
+                for child in axChildren(current.element) {
+                    stack.append((child, current.depth + 1))
+                }
+            }
+        }
+        return GeminiUICatalog.isSignInScreen(
+            windowTitle: title,
+            texts: texts,
+            buttons: buttons,
+            hasComposer: false
+        )
     }
 
     private func isSelectedChat(_ chatUUID: String, in window: AXUIElement) -> Bool {
@@ -940,6 +1008,9 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     private func startNewTask(application: AXUIElement, window: AXUIElement, mountDir: String) throws {
+        if signInScreenVisible(application: application, window: window) {
+            throw DriverError(message: Self.signInMessage)
+        }
         var triggered = false
         if let menuBar = axAttr(application, kAXMenuBarAttribute) {
             let bar = menuBar as! AXUIElement
@@ -972,6 +1043,10 @@ final class LiveGeminiAXDriver: AgentDriver {
             }
             return false
         }) else {
+            if let current = cache.window ?? GeminiAX.mainWindow(in: application),
+               signInScreenVisible(application: application, window: current) {
+                throw DriverError(message: Self.signInMessage)
+            }
             throw DriverError(message: "新建对话后没有进入可输入状态")
         }
         if let current = cache.window ?? GeminiAX.mainWindow(in: application), !inTaskMode(current) {
@@ -985,6 +1060,10 @@ final class LiveGeminiAXDriver: AgentDriver {
                 self.updateCachedWindow(win)
                 return self.inTaskMode(win)
             }) else {
+                if let win = cache.window ?? GeminiAX.mainWindow(in: application),
+                   signInScreenVisible(application: application, window: win) {
+                    throw DriverError(message: Self.signInMessage)
+                }
                 throw DriverError(message: "没有切到任务模式")
             }
             cache.clearConversationRefs()
@@ -1353,8 +1432,13 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     private func writeAndSend(app: NSRunningApplication, application: AXUIElement, prompt: String) throws {
-        guard let (_, window) = cachedWindow(for: app),
-              let composer = cachedComposer(in: window) else {
+        guard let (_, window) = cachedWindow(for: app) else {
+            throw DriverError(message: "没有找到任务输入框")
+        }
+        if signInScreenVisible(application: application, window: window) {
+            throw DriverError(message: Self.signInMessage)
+        }
+        guard let composer = cachedComposer(in: window) else {
             throw DriverError(message: "没有找到任务输入框")
         }
         var wrote = false
@@ -1890,6 +1974,7 @@ final class MockAgentDriver: AgentDriver {
         report.geminiInstalled = true
         report.geminiRunning = true
         report.mainWindow = true
+        report.geminiSignedIn = true
         report.alias = "mock"
         report.aliasSource = "mock"
         report.storePath = "mock"
