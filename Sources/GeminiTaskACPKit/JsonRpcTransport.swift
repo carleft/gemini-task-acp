@@ -1,10 +1,19 @@
 import Darwin
 import Foundation
 
+protocol AcpTransport: AnyObject {
+    func readMessage() -> [String: Any]?
+    func deliverIfResponse(_ message: [String: Any]) -> Bool
+    func respond(id: Any, result: Any)
+    func respondError(id: Any, code: Int, message: String)
+    func notify(method: String, params: [String: Any])
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]?
+}
+
 /// JSON-RPC 2.0 over stdio NDJSON. Every frame includes `"jsonrpc": "2.0"`.
 /// Logs go to stderr. A short read uses `Darwin.read` so a single line is not held
 /// until the buffer fills.
-final class JsonRpcTransport {
+final class JsonRpcTransport: AcpTransport {
     private let writeLock = NSLock()
     private let waitLock = NSLock()
     private var waiters: [String: ([String: Any]) -> Void] = [:]

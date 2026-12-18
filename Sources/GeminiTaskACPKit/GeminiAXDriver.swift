@@ -1880,6 +1880,8 @@ final class MockAgentDriver: AgentDriver {
     private var sidebarTitle = "Listing projects"
     private var renameError = ""
     private(set) var renames: [(chatUUID: String, title: String)] = []
+    private(set) var submissions: [(mountDir: String, prompt: String)] = []
+    private(set) var prewarms: [(mountDir: String, model: String)] = []
 
     func health() -> EnvironmentReport {
         var report = EnvironmentReport()
@@ -1903,6 +1905,7 @@ final class MockAgentDriver: AgentDriver {
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
         lock.lock()
         defer { lock.unlock() }
+        submissions.append((mountDir: mountDir, prompt: prompt))
         if existingChatUUID.isEmpty {
             chatUUID = "c_" + String(UUID().uuidString.prefix(8)).lowercased()
         } else {
@@ -1942,6 +1945,12 @@ final class MockAgentDriver: AgentDriver {
             holdStopUntil = Date().addingTimeInterval(1)
         }
         return chatUUID
+    }
+
+    func prepareNewTask(mountDir: String, model: String) {
+        lock.lock()
+        prewarms.append((mountDir: mountDir, model: model))
+        lock.unlock()
     }
 
     func observation(chatUUID: String) -> TurnObservation {
@@ -2071,6 +2080,18 @@ final class MockAgentDriver: AgentDriver {
         lock.lock()
         defer { lock.unlock() }
         return renameError
+    }
+
+    func recordedSubmissions() -> [(mountDir: String, prompt: String)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return submissions
+    }
+
+    func recordedPrewarms() -> [(mountDir: String, model: String)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return prewarms
     }
 
     private func canned(_ prompt: String) -> String {
