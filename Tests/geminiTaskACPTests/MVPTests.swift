@@ -23,6 +23,8 @@ final class MVPTests {
         testCatalogCardsWaitingAndNoise()
         testStaticAnswerAndCodeWidget()
         testAppearanceSeparatesThoughtsFromMarkdown()
+        testCollapsedFoldLeavesFollowingBody()
+        testContentColumnAnchorsIndent()
         try testTurnLogRollsAndReplaces()
         try testTurnLogSerializesConcurrentWrites()
         testFollowUpKeepsThePreviousAnswerOut()
@@ -630,7 +632,8 @@ final class MVPTests {
         let aligned = "两者都是 Gemini 4 的型号，定位不同"
         let markdown = "Gemini 4 **Neon** 和 **Hydrogen** 的区别如下。\n\n- Neon\n- Hydrogen"
         let plain = "Gemini 4 Neon 和 Hydrogen 的区别如下。\n\n- Neon\n- Hydrogen"
-        let folds = ["Expanded", "collapsed", "已展开", "已折叠"]
+        // Collapsed folds do not absorb the next group; that case is separate.
+        let folds = ["Expanded", "已展开", "Expanded", "已展开"]
         let widths: [CGFloat] = [200, 720, 1400, 2200]
         for (width, fold) in zip(widths, folds) {
             let turn = Self.finishedReply(
@@ -709,6 +712,72 @@ final class MVPTests {
         XCTAssertTrue(streaming.thoughtText.contains(aligned), streaming.thoughtText)
         XCTAssertFalse(streaming.thoughtText.contains("Complete"))
         XCTAssertFalse(streaming.answerText.contains("Complete"))
+    }
+
+    /// A collapsed fold has no step list. The anonymous group after it is the reply,
+    /// and the copy button sits on a later sibling, so copy-detection cannot save it.
+    func testCollapsedFoldLeavesFollowingBody() {
+        let body = "这是已经写完的正文，包含 **重点**。"
+        let plain = "这是已经写完的正文，包含 重点。"
+        for fold in ["Collapsed", "已折叠"] {
+            let turn = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+                MessageNode(role: "AXButton", value: fold),
+                MessageNode(role: "AXGroup", description: "", children: [
+                    MessageNode(
+                        role: "AXStaticText",
+                        description: body,
+                        value: plain,
+                        foregroundAlpha: 0.85
+                    ),
+                ]),
+                MessageNode(role: "AXGroup", children: [
+                    MessageNode(role: "AXButton", identifier: "copy-button", description: "Copy response"),
+                ]),
+            ]), stopVisible: false)
+            XCTAssertEqual(turn.answerText, body, fold)
+            XCTAssertFalse(turn.thoughtText.contains(body), "\(fold) \(turn.thoughtText)")
+            XCTAssertFalse(turn.thoughtText.contains(plain), "\(fold) \(turn.thoughtText)")
+            XCTAssertTrue(turn.hasCopyResponse, fold)
+        }
+    }
+
+    /// The row and cell sit at 496. Text starts at 551. Using the cell edge would
+    /// indent the body past the thought threshold and swallow it.
+    func testContentColumnAnchorsIndent() {
+        let width: CGFloat = 720
+        let rowX: CGFloat = 496
+        let columnX: CGFloat = 551
+        let turn = MessageExtractor.extract(MessageNode(
+            role: "AXRow",
+            minX: rowX,
+            width: width,
+            children: [
+                MessageNode(role: "AXCell", minX: rowX, width: width, children: [
+                    MessageNode(role: "AXGroup", minX: rowX, width: width, children: [
+                        MessageNode(
+                            role: "AXStaticText",
+                            description: "",
+                            value: "普通正文",
+                            minX: columnX,
+                            width: 400,
+                            foregroundAlpha: 0.85
+                        ),
+                        MessageNode(
+                            role: "AXStaticText",
+                            description: "",
+                            value: "某个步骤",
+                            minX: 583,
+                            width: 360,
+                            foregroundAlpha: 0.85
+                        ),
+                    ]),
+                ]),
+            ]
+        ), stopVisible: false)
+        XCTAssertEqual(turn.answerText, "普通正文")
+        XCTAssertFalse(turn.thoughtText.contains("普通正文"), turn.thoughtText)
+        XCTAssertTrue(turn.thoughtText.contains("某个步骤"), turn.thoughtText)
+        XCTAssertFalse(turn.answerText.contains("某个步骤"), turn.answerText)
     }
 
     private static func finishedReply(
