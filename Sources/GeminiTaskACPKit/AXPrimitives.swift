@@ -30,6 +30,32 @@ func axParent(_ element: AXUIElement) -> AXUIElement? {
     return (value as! AXUIElement)
 }
 
+/// Normalized alpha of the first character's `AXForegroundColor`, or nil when
+/// the parameterized attribute is missing. Call this only for text leaves.
+func axForegroundAlpha(_ element: AXUIElement) -> Double? {
+    var range = CFRange(location: 0, length: 1)
+    guard let parameter = AXValueCreate(.cfRange, &range) else { return nil }
+    AXUIElementSetMessagingTimeout(element, 1.5)
+    var value: CFTypeRef?
+    let error = AXUIElementCopyParameterizedAttributeValue(
+        element,
+        kAXAttributedStringForRangeParameterizedAttribute as CFString,
+        parameter,
+        &value
+    )
+    guard error == .success, let value else { return nil }
+    guard let attributed = value as? NSAttributedString, attributed.length > 0 else { return nil }
+    let name = kAXForegroundColorTextAttribute.takeUnretainedValue() as String
+    let key = NSAttributedString.Key(name)
+    guard let raw = attributed.attribute(key, at: 0, effectiveRange: nil) else { return nil }
+    if let color = raw as? NSColor {
+        return Double(color.cgColor.alpha)
+    }
+    let object = raw as CFTypeRef
+    guard CFGetTypeID(object) == CGColor.typeID else { return nil }
+    return Double((object as! CGColor).alpha)
+}
+
 func axFrame(_ element: AXUIElement) -> CGRect? {
     var origin = CGPoint.zero
     var size = CGSize.zero

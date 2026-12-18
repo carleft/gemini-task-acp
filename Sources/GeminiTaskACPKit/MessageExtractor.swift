@@ -281,6 +281,12 @@ struct MessageNode: Equatable {
     var title: String = ""
     var description: String = ""
     var value: String = ""
+    /// Left edge of `AXFrame`, in points. Nil when the frame could not be read.
+    var minX: CGFloat? = nil
+    /// Width of `AXFrame`, in points.
+    var width: CGFloat? = nil
+    /// Normalized `AXForegroundColor` alpha (0...1). Nil when the text has no color.
+    var foregroundAlpha: Double? = nil
     var children: [MessageNode] = []
 }
 
@@ -322,8 +328,11 @@ enum MessageExtractor {
     /// Accessibility `minY` grows downward, so the newest assistant row is the
     /// greatest `minY` among rows that have `Copy response`. Picking the smallest
     /// `minY` would replay the first reply of a long chat.
-    /// The fold button and the sibling step list are thoughts. The answer is the
-    /// separate group's `AXDescription`. Permission-card copy never becomes the answer.
+    /// The fold button's following sibling group is the thought region. Text that is
+    /// still translucent or indented relative to that button is a thought too, so a
+    /// streaming frame can be split before the button exists. The answer prefers
+    /// the static text's `AXDescription`, which keeps Markdown. Permission-card
+    /// copy never becomes the answer.
     static func extract(in window: AXUIElement) -> ExtractedTurn {
         snapshot(in: window).turn
     }
@@ -404,6 +413,14 @@ enum MessageExtractor {
             description: axString(element, kAXDescriptionAttribute),
             value: axString(element, kAXValueAttribute)
         )
+        if let frame = axFrame(element) {
+            node.minX = frame.minX
+            node.width = frame.width
+        }
+        // One parameterized read per text leaf. Containers skip it so polling stays cheap.
+        if role == "AXStaticText" || role == "AXTextArea" || role == "AXHeading" {
+            node.foregroundAlpha = axForegroundAlpha(element)
+        }
         if depth >= 14 || role == "AXMenu" || role == "AXMenuBar" || role == "AXOutline" {
             return node
         }
@@ -413,7 +430,7 @@ enum MessageExtractor {
 
     static func extract(_ node: MessageNode, stopVisible: Bool) -> ExtractedTurn {
         var draft = RowDraft()
-        read(node, into: &draft)
+        read(node, into: &draft, geometry: replyGeometry(node))
         var thoughts = draft.thoughts
         var answer = draft.body
         if answer.isEmpty {
@@ -436,7 +453,8 @@ enum MessageExtractor {
         thoughts = thoughts.map { sanitizeText($0) }
         answer = sanitizeText(answer)
         var waiting = draft.waiting
-        if isCardText(answer) || isProgressLine(answer) || GeminiUICatalog.isNoise(answer) {
+        let progressLeak = !draft.bodyFromAppearance && isProgressLine(answer)
+        if isCardText(answer) || progressLeak || GeminiUICatalog.isNoise(answer) {
             if !answer.isEmpty && !GeminiUICatalog.isNoise(answer) { thoughts.append(answer) }
             answer = ""
         }
@@ -525,9 +543,19 @@ enum MessageExtractor {
         var segments: [DraftSegment] = []
         var hasCopy = false
         var waiting = false
+        /// The body came from a node that had a frame or a foreground alpha.
+        var bodyFromAppearance = false
     }
 
-    private static func read(_ node: MessageNode, into draft: inout RowDraft) {
+    /// Baseline for one assistant row. `baseX` prefers the thought-fold button.
+    /// `baseWidth` is the row width, so indent is a fraction of the container
+    /// rather than a hardcoded point size.
+    private struct ReplyGeometry {
+        var baseX: CGFloat?
+        var baseWidth: CGFloat?
+    }
+
+    private static func read(_ node: MessageNode, into draft: inout RowDraft, geometry: ReplyGeometry) {
         let role = node.role
         if role == "AXMenu" || role == "AXMenuBar" || role == "AXOutline" { return }
         if isPermissionCard(node) {
@@ -555,24 +583,174 @@ enum MessageExtractor {
         let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
         if role == "AXGroup" && qualifiesAsAnswer(description) && description.count > draft.body.count {
             draft.body = description
+            if !lacksAppearance(node) { draft.bodyFromAppearance = true }
         }
-        if role == "AXGroup" && isProgressLine(description) {
+        if role == "AXGroup" && lacksAppearance(node) && isProgressLine(description) {
             appendThought(description, into: &draft)
         }
         if role == "AXTextArea" {
             let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
             let text = value.isEmpty ? description : value
-            noteProse(text, into: &draft, preferBody: true)
+            noteProse(text, into: &draft, preferBody: true, legacyProgress: lacksAppearance(node))
         }
         if role == "AXStaticText" || role == "AXHeading" {
-            let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            let text = value.isEmpty ? description : value
-            noteProse(text, into: &draft, preferBody: false)
+            noteLeaf(node, into: &draft, geometry: geometry)
             if role == "AXStaticText" { return }
         }
-        for child in node.children {
-            read(child, into: &draft)
+        var index = 0
+        while index < node.children.count {
+            let child = node.children[index]
+            if isThoughtFoldButton(child),
+               index + 1 < node.children.count,
+               let region = thoughtRegion(node.children[index + 1]) {
+                noteButton(child, into: &draft)
+                absorbThoughtRegion(region, into: &draft)
+                index += 2
+                continue
+            }
+            read(child, into: &draft, geometry: geometry)
+            index += 1
         }
+    }
+
+    private static func replyGeometry(_ node: MessageNode) -> ReplyGeometry {
+        let baseWidth = containerWidth(node)
+        if let fold = firstFoldButton(node), let x = validMinX(fold) {
+            return ReplyGeometry(baseX: x, baseWidth: baseWidth)
+        }
+        let xs = node.children.filter { !isToolbarNode($0) }.compactMap { validMinX($0) }
+        return ReplyGeometry(baseX: xs.min(), baseWidth: baseWidth)
+    }
+
+    private static func containerWidth(_ node: MessageNode) -> CGFloat? {
+        if let width = node.width, width > 1 { return width }
+        return node.children.compactMap { child -> CGFloat? in
+            guard let width = child.width, width > 1, !isToolbarNode(child) else { return nil }
+            return width
+        }.max()
+    }
+
+    private static func validMinX(_ node: MessageNode) -> CGFloat? {
+        if let width = node.width, width <= 1 { return nil }
+        return node.minX
+    }
+
+    private static func lacksAppearance(_ node: MessageNode) -> Bool {
+        node.minX == nil && node.foregroundAlpha == nil
+    }
+
+    /// Measured thought steps sit near alpha 0.55. Body text sits near 0.85.
+    /// Indent is relative to the row: `max(width * 1.5%, 6pt)` ignores sub-pixel
+    /// jitter without freezing a pixel indent or a font size.
+    private static func isThoughtLeaf(_ node: MessageNode, geometry: ReplyGeometry) -> Bool {
+        guard node.role == "AXStaticText" || node.role == "AXHeading" else { return false }
+        if let alpha = node.foregroundAlpha, alpha <= 0.65 { return true }
+        let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard description.isEmpty,
+              let minX = node.minX,
+              let baseX = geometry.baseX,
+              let baseWidth = geometry.baseWidth,
+              baseWidth > 0 else { return false }
+        let threshold = max(baseWidth * 0.015, 6)
+        return (minX - baseX) > threshold
+    }
+
+    private static func noteLeaf(_ node: MessageNode, into draft: inout RowDraft, geometry: ReplyGeometry) {
+        let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isThoughtLeaf(node, geometry: geometry) {
+            let text = value.isEmpty ? description : value
+            if GeminiUICatalog.isWaiting(text) {
+                draft.waiting = true
+                return
+            }
+            appendThought(text, into: &draft)
+            return
+        }
+        let legacy = lacksAppearance(node)
+        if node.role == "AXStaticText" {
+            if !description.isEmpty {
+                let prefer = qualifiesAsAnswer(description, legacyProgress: legacy)
+                noteProse(description, into: &draft, preferBody: prefer, legacyProgress: legacy)
+            } else {
+                noteProse(value, into: &draft, preferBody: false, legacyProgress: legacy)
+            }
+            return
+        }
+        let text = value.isEmpty ? description : value
+        noteProse(text, into: &draft, preferBody: false, legacyProgress: legacy)
+    }
+
+    /// The group immediately after a fold button is the thought region unless it
+    /// is the reply itself (its description is the answer, or it owns Copy response).
+    private static func thoughtRegion(_ node: MessageNode) -> MessageNode? {
+        guard node.role == "AXGroup", !containsCopyResponse(node) else { return nil }
+        let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if qualifiesAsAnswer(description) { return nil }
+        return node
+    }
+
+    private static func absorbThoughtRegion(_ node: MessageNode, into draft: inout RowDraft) {
+        if isPermissionCard(node) {
+            appendThought(cardSummary(node), into: &draft)
+            return
+        }
+        if node.role == "AXButton" {
+            if node.identifier == "copy-button" || isCopyLabel(node.description) || isCopyLabel(node.title) {
+                return
+            }
+            let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !description.isEmpty { appendThought(description, into: &draft) }
+            return
+        }
+        if node.role == "AXStaticText" || node.role == "AXHeading" || node.role == "AXTextArea" {
+            let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = value.isEmpty ? description : value
+            if GeminiUICatalog.isWaiting(text) {
+                draft.waiting = true
+            } else {
+                appendThought(text, into: &draft)
+            }
+            if node.role == "AXStaticText" { return }
+        }
+        for child in node.children {
+            absorbThoughtRegion(child, into: &draft)
+        }
+    }
+
+    private static func isThoughtFoldButton(_ node: MessageNode) -> Bool {
+        guard node.role == "AXButton" else { return false }
+        let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return value == "collapsed" || value == "expanded" || value == "已折叠" || value == "已展开"
+    }
+
+    private static func firstFoldButton(_ node: MessageNode) -> MessageNode? {
+        if isThoughtFoldButton(node) { return node }
+        for child in node.children {
+            if let found = firstFoldButton(child) { return found }
+        }
+        return nil
+    }
+
+    private static func containsCopyResponse(_ node: MessageNode) -> Bool {
+        if node.role == "AXButton" {
+            if node.identifier == "copy-button" { return true }
+            if isCopyLabel(node.description) || isCopyLabel(node.title) { return true }
+        }
+        return node.children.contains(where: containsCopyResponse)
+    }
+
+    private static func isToolbarNode(_ node: MessageNode) -> Bool {
+        if node.role == "AXButton" {
+            if node.identifier == "copy-button" || isCopyLabel(node.description) || isCopyLabel(node.title) {
+                return true
+            }
+            if isToolbarLabel(node.description) || isToolbarLabel(node.identifier) || isToolbarLabel(node.title) {
+                return true
+            }
+        }
+        return node.role == "AXGroup" && containsCopyResponse(node) && firstFoldButton(node) == nil
     }
 
     private static func noteButton(_ node: MessageNode, into draft: inout RowDraft) {
@@ -596,16 +774,22 @@ enum MessageExtractor {
         }
     }
 
-    private static func qualifiesAsAnswer(_ text: String) -> Bool {
+    private static func qualifiesAsAnswer(_ text: String, legacyProgress: Bool = true) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || isDisclaimer(trimmed) || isProgressLine(trimmed) || isCardText(trimmed) || isStatus(trimmed) {
+        if trimmed.isEmpty || isDisclaimer(trimmed) || isCardText(trimmed) || isStatus(trimmed) {
             return false
         }
+        if legacyProgress && isProgressLine(trimmed) { return false }
         if GeminiUICatalog.isNoise(trimmed) || GeminiUICatalog.isWaiting(trimmed) { return false }
         return true
     }
 
-    private static func noteProse(_ text: String, into draft: inout RowDraft, preferBody: Bool) {
+    private static func noteProse(
+        _ text: String,
+        into draft: inout RowDraft,
+        preferBody: Bool,
+        legacyProgress: Bool
+    ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return }
         if GeminiUICatalog.isWaiting(trimmed) {
@@ -613,7 +797,7 @@ enum MessageExtractor {
             return
         }
         if isDisclaimer(trimmed) || GeminiUICatalog.isNoise(trimmed) || isStatus(trimmed) { return }
-        if isProgressLine(trimmed) {
+        if legacyProgress && isProgressLine(trimmed) {
             appendThought(trimmed, into: &draft)
             return
         }
@@ -621,13 +805,17 @@ enum MessageExtractor {
             appendThought(trimmed, into: &draft)
             return
         }
-        guard qualifiesAsAnswer(trimmed) else { return }
+        guard qualifiesAsAnswer(trimmed, legacyProgress: legacyProgress) else { return }
         if preferBody {
-            if trimmed.count > draft.body.count { draft.body = trimmed }
+            if trimmed.count > draft.body.count {
+                draft.body = trimmed
+                if !legacyProgress { draft.bodyFromAppearance = true }
+            }
             return
         }
         if draft.fallback.contains(trimmed) || draft.thoughts.contains(trimmed) { return }
         draft.fallback.append(trimmed)
+        if !legacyProgress { draft.bodyFromAppearance = true }
     }
 
     private static func isPermissionCard(_ node: MessageNode) -> Bool {
@@ -643,9 +831,23 @@ enum MessageExtractor {
         let lines = staticLines(node)
         guard !lines.isEmpty else { return false }
         if qualifiesAsAnswer(node.description) { return false }
+        // Verb prefixes are only a fallback for nodes captured without a frame or color.
+        if staticTextNodes(node).contains(where: { !lacksAppearance($0) }) { return false }
         return lines.allSatisfy { line in
             isProgressLine(line) || isStatus(line) || GeminiUICatalog.isWaiting(line)
         }
+    }
+
+    private static func staticTextNodes(_ node: MessageNode) -> [MessageNode] {
+        var nodes: [MessageNode] = []
+        func visit(_ item: MessageNode) {
+            if item.role == "AXStaticText" || item.role == "AXHeading" {
+                nodes.append(item)
+            }
+            for child in item.children { visit(child) }
+        }
+        visit(node)
+        return nodes
     }
 
     private static func containsAnswer(_ node: MessageNode) -> Bool {
@@ -726,6 +928,7 @@ enum MessageExtractor {
     private static func isStatus(_ text: String) -> Bool {
         let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return folded == "waiting for input" || folded == "等待输入" || folded == "learn more" || folded == "了解更多"
+            || folded == "complete" || folded == "完成"
     }
 
     private static func isActionLabel(_ text: String) -> Bool {
