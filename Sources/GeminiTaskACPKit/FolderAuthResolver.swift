@@ -3,6 +3,31 @@ import Foundation
 enum FolderAuthResolver {
     static let bookmarkSuffix = "_connected_folders_bookmarks"
 
+    private struct CacheKey: Equatable {
+        var file: String
+        var alias: String?
+        var customPlist: Bool
+        var inode: UInt64
+        var size: Int64
+        var mtimeSec: Int
+        var mtimeNsec: Int
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cachedKey: CacheKey?
+    private static var cachedFolders: [String] = []
+
+    private static func fileStamp(_ path: String) -> (inode: UInt64, size: Int64, mtimeSec: Int, mtimeNsec: Int)? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return (
+            UInt64(info.st_ino),
+            Int64(info.st_size),
+            info.st_mtimespec.tv_sec,
+            info.st_mtimespec.tv_nsec
+        )
+    }
+
     static func plistPath(
         home: String = NSHomeDirectory(),
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -27,10 +52,39 @@ enum FolderAuthResolver {
             ["GEMINI_TASK_ACP_PLIST", "GEMDEX_PLIST", "GEMINI_APP_RUN_PLIST"],
             environment: environment
         ) != nil
-        guard let dict = NSDictionary(contentsOfFile: file) else { return [] }
         let resolvedAlias = alias ?? AccountResolver.resolveStore(home: home, environment: environment).alias
+        if let stamp = fileStamp(file) {
+            let key = CacheKey(
+                file: file,
+                alias: resolvedAlias,
+                customPlist: customPlist,
+                inode: stamp.inode,
+                size: stamp.size,
+                mtimeSec: stamp.mtimeSec,
+                mtimeNsec: stamp.mtimeNsec
+            )
+            cacheLock.lock()
+            if cachedKey == key {
+                let hit = cachedFolders
+                cacheLock.unlock()
+                return hit
+            }
+            cacheLock.unlock()
+            guard let dict = NSDictionary(contentsOfFile: file) else { return [] }
+            let resolved = resolveFolders(in: dict, alias: resolvedAlias, customPlist: customPlist)
+            cacheLock.lock()
+            cachedKey = key
+            cachedFolders = resolved
+            cacheLock.unlock()
+            return resolved
+        }
+        guard let dict = NSDictionary(contentsOfFile: file) else { return [] }
+        return resolveFolders(in: dict, alias: resolvedAlias, customPlist: customPlist)
+    }
+
+    private static func resolveFolders(in dict: NSDictionary, alias: String?, customPlist: Bool) -> [String] {
         var paths: Set<String> = []
-        for bookmarks in bookmarkDicts(in: dict, alias: resolvedAlias) {
+        for bookmarks in bookmarkDicts(in: dict, alias: alias) {
             for (_, data) in bookmarks {
                 if let resolved = resolveBookmark(data) {
                     paths.insert(resolved)

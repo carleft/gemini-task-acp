@@ -38,6 +38,13 @@ final class MVPTests {
         testTitleSyncRetriesABusyRead()
         try testT3ThreadTitleStoreReadsFixture()
         try testT3ThreadTitleStoreReportsABusyDatabase()
+        testTailIndicesAndNodeApprovalExtraction()
+        testUniqueAuthorizedMountValidation()
+        testCopyResponseFastFinishAndByteLag()
+        testFollowUpGateNewRowIdentity()
+        try testStoreMaxRowIDAndAfterRowID()
+        try testEventMonitorAndWALWatcherWakeup()
+        try testWALWatcherReentrantDeinitDoesNotDeadlock()
     }
 
     func testFolderBookmarkPicksDeepestParent() throws {
@@ -1787,5 +1794,211 @@ final class MVPTests {
         XCTAssertEqual(T3ThreadTitleStore.read(threadID: "thread-real", databasePath: url.path), .busy)
         XCTAssertEqual(sqlite3_exec(writer, "COMMIT;", nil, nil, nil), SQLITE_OK)
         XCTAssertEqual(T3ThreadTitleStore.read(threadID: "thread-real", databasePath: url.path), .title("查询当前模型身份"))
+    }
+
+    func testTailIndicesAndNodeApprovalExtraction() {
+        // Out-of-order minY simulates SwiftUI virtualized/recycled AXRows.
+        let ys: [CGFloat?] = [300, 100, 500, 200, 400]
+        XCTAssertEqual(MessageExtractor.tailIndices(ys: ys, limit: 3), [0, 4, 2])
+        XCTAssertEqual(MessageExtractor.tailIndices(ys: [10, 20], limit: 4), [0, 1])
+        XCTAssertEqual(MessageExtractor.tailIndices(ys: [], limit: 4), [])
+        // Strict weak ordering regression: mixed nil/NaN and 0.4-step jitter must not cycle or trap.
+        XCTAssertEqual(MessageExtractor.tailIndices(ys: [100, nil, 50], limit: 2), [2, 0])
+        XCTAssertEqual(MessageExtractor.tailIndices(ys: [10.4, 10.0, 9.6, .nan, nil], limit: 3), [0, 1, 2])
+        XCTAssertEqual(MessageExtractor.tailIndices(ys: [10.6, 10.0, 9.4, .nan, nil], limit: 3), [2, 1, 0])
+        let jitter: [CGFloat?] = (0..<40).map { idx in
+            idx % 5 == 0 ? nil : CGFloat(idx % 7) * 0.4
+        }
+        let picked = MessageExtractor.tailIndices(ys: jitter, limit: 4)
+        XCTAssertEqual(picked.count, 4)
+
+        let card = MessageNode(role: "AXGroup", description: "Allow access to AI?", children: [
+            MessageNode(role: "AXHeading", description: "Allow access to AI?"),
+            MessageNode(role: "AXStaticText", value: "Allow Gemini to see and control AI to complete your task?"),
+            MessageNode(role: "AXButton", identifier: "tab_stop_Cancel", description: "Cancel"),
+            MessageNode(role: "AXButton", identifier: "tab_stop_Allow", description: "Allow"),
+        ])
+        let row = MessageNode(role: "AXRow", children: [
+            MessageNode(role: "AXGroup", children: [card]),
+        ])
+        let extracted = MessageExtractor.extractApproval(from: row)
+        XCTAssertEqual(extracted?.kind, "folder")
+        XCTAssertEqual(extracted?.target, "AI")
+        XCTAssertNil(MessageExtractor.extractApproval(from: MessageNode(role: "AXRow", children: [
+            MessageNode(role: "AXStaticText", value: "plain answer"),
+        ])))
+    }
+
+    func testCopyResponseFastFinishAndByteLag() {
+        var engine = StreamingDiffEngine()
+        let streaming = engine.push(StreamSample(
+            text: "final answer",
+            stopVisible: true,
+            byteSize: 10,
+            now: 0,
+            hasCopyResponse: true
+        ))
+        XCTAssertFalse(streaming.finished)
+
+        // Stop disappears and Copy response appears on the same frame text finalizes.
+        let appeared = engine.push(StreamSample(
+            text: "final answer!",
+            stopVisible: false,
+            byteSize: 10,
+            now: 1.0,
+            hasCopyResponse: true
+        ))
+        XCTAssertEqual(appeared.delta, "!")
+        XCTAssertFalse(appeared.finished)
+
+        // Even if SQLite ZBYTESIZE flushes slightly later (10 -> 24), fastCopy finishes after 120ms.
+        let finished = engine.push(StreamSample(
+            text: "final answer!",
+            stopVisible: false,
+            byteSize: 24,
+            now: 1.13,
+            hasCopyResponse: true
+        ))
+        XCTAssertTrue(finished.finished)
+
+        // Without hasCopyResponse, ZBYTESIZE change still resets the 500ms fallback timer.
+        var fallback = StreamingDiffEngine()
+        _ = fallback.push(StreamSample(text: "hello", stopVisible: false, byteSize: 5, now: 0, hasCopyResponse: false))
+        let lag = fallback.push(StreamSample(text: "hello", stopVisible: false, byteSize: 12, now: 0.4, hasCopyResponse: false))
+        XCTAssertFalse(lag.finished)
+    }
+
+    func testFollowUpGateNewRowIdentity() {
+        let baseline = TurnBaseline(
+            answerText: "pong",
+            thoughtText: "",
+            rowCount: 10,
+            assistantIndex: 5,
+            assistantByteSize: 4,
+            copyRowCount: 2
+        )
+        var gate = FollowUpGate()
+        // Same row while generating: stay blocked.
+        let whileStop = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "pong",
+            thoughtText: "",
+            rowCount: 10,
+            assistantIndex: 6,
+            assistantByteSize: 4,
+            stopVisible: true,
+            hasCopyResponse: true,
+            copyRowCount: 2,
+            isNewRow: true
+        ))
+        XCTAssertEqual(whileStop.markdown, "")
+        XCTAssertTrue(whileStop.blocksFinish)
+
+        // Tail-only mode keeps copyRowCount constant (window of 4 rows), but isNewRow confirms a fresh row.
+        let freshSameText = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "pong",
+            thoughtText: "",
+            rowCount: 10,
+            assistantIndex: 6,
+            assistantByteSize: 4,
+            stopVisible: false,
+            hasCopyResponse: true,
+            copyRowCount: 2,
+            isNewRow: true
+        ))
+        XCTAssertEqual(freshSameText.markdown, "pong")
+        XCTAssertFalse(freshSameText.blocksFinish)
+    }
+
+    func testStoreMaxRowIDAndAfterRowID() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-rowid-\(UUID().uuidString).store")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZENCRYPTEDPROTOBYTES BLOB);
+        INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_1', '', NULL);
+        INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_2', '', NULL);
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let reader = try ChatStoreReader(path: url.path)
+        let before = try reader.maxChatRowID()
+        XCTAssertEqual(before, 2)
+        XCTAssertNil(try reader.latestChatUUID(afterRowID: before))
+        XCTAssertEqual(sqlite3_exec(db, "INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_3', '', NULL);", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(try reader.latestChatUUID(afterRowID: before), Optional("c_3"))
+    }
+
+    func testEventMonitorAndWALWatcherWakeup() throws {
+        let monitor = AXEventMonitor()
+        defer { monitor.stop() }
+        let gen = monitor.currentGeneration()
+        let started = CFAbsoluteTimeGetCurrent()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.04) {
+            monitor.signal()
+        }
+        let woke = monitor.wait(after: gen, timeout: 1.5, coalesce: 0.005)
+        let elapsed = CFAbsoluteTimeGetCurrent() - started
+        XCTAssertTrue(woke)
+        XCTAssertTrue(elapsed < 0.6, "expected fast wakeup, took \(elapsed)s")
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-wal-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storePath = dir.appendingPathComponent("ChatInfo2.store").path
+        let walPath = storePath + "-wal"
+        FileManager.default.createFile(atPath: storePath, contents: Data())
+        FileManager.default.createFile(atPath: walPath, contents: Data())
+        let walSignal = DispatchSemaphore(value: 0)
+        let watcher = WALWatcher {
+            walSignal.signal()
+        }
+        defer { watcher.stop() }
+        watcher.watch(storePath: storePath)
+        usleep(40_000)
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: walPath))
+        handle.seekToEndOfFile()
+        handle.write(Data("wal-frame".utf8))
+        try handle.close()
+        XCTAssertEqual(walSignal.wait(timeout: .now() + 1.0), .success)
+    }
+
+    func testUniqueAuthorizedMountValidation() {
+        XCTAssertFalse(LiveGeminiAXDriver.isUniqueAuthorizedMount("/Personal/app", folders: []))
+        XCTAssertFalse(LiveGeminiAXDriver.isUniqueAuthorizedMount("/Personal/app", folders: ["/Work/app"]))
+        XCTAssertFalse(LiveGeminiAXDriver.isUniqueAuthorizedMount(
+            "/Personal/app",
+            folders: ["/Work/app", "/Personal/app"]
+        ))
+        XCTAssertTrue(LiveGeminiAXDriver.isUniqueAuthorizedMount(
+            "/Personal/app",
+            folders: ["/Work/other", "/Personal/app"]
+        ))
+        XCTAssertFalse(LiveGeminiAXDriver.isUniqueAuthorizedMount("", folders: ["/Personal/app"]))
+    }
+
+    func testWALWatcherReentrantDeinitDoesNotDeadlock() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-wal-deinit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storePath = dir.appendingPathComponent("ChatInfo2.store").path
+        let walPath = storePath + "-wal"
+        FileManager.default.createFile(atPath: storePath, contents: Data())
+        FileManager.default.createFile(atPath: walPath, contents: Data())
+
+        let done = DispatchSemaphore(value: 0)
+        var holder: WALWatcher?
+        holder = WALWatcher {
+            // Releasing the last reference inside the watcher's own queue must not deadlock in deinit -> stop().
+            holder = nil
+            done.signal()
+        }
+        holder?.watch(storePath: storePath)
+        usleep(40_000)
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: walPath))
+        handle.seekToEndOfFile()
+        handle.write(Data("trigger".utf8))
+        try handle.close()
+        XCTAssertEqual(done.wait(timeout: .now() + 1.5), .success)
     }
 }

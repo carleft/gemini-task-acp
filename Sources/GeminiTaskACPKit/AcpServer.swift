@@ -133,10 +133,16 @@ private final class AcpSessionServer {
     private let mock: Bool
     private let transport = JsonRpcTransport()
     private let lock = NSLock()
+    /// Serializes turns across sessions so Gemini.app's single foreground window is never contended.
+    private let turnQueue = DispatchQueue(label: "gemini-task-acp.turns")
+    private let prewarmQueue = DispatchQueue(label: "gemini-task-acp.prewarm", qos: .utility)
     private var initialized = false
     private var clientTitle = ""
     private var clientName = ""
     private var active: [String: TurnControl] = [:]
+    private var activeTurnCount = 0
+    private var runningSessionId: String?
+    private var prewarmEpoch = 0
     private var syncEpoch: [String: Int] = [:]
     private var turnLog = TurnLog()
 
@@ -263,6 +269,37 @@ private final class AcpSessionServer {
         )
         sessions.upsert(record)
         transport.respond(id: id, result: sessionResult(record, includeID: true))
+        if !mock, prewarmEnabled(), let mount, !mount.isEmpty {
+            schedulePrewarm(sessionId: record.sessionId, mountDir: mount)
+        }
+    }
+
+    private func prewarmEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let raw = RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_PREWARM"]) else {
+            return true
+        }
+        let folded = raw.lowercased()
+        return folded != "0" && folded != "false" && folded != "off" && folded != "no"
+    }
+
+    private func schedulePrewarm(sessionId: String, mountDir: String) {
+        lock.lock()
+        let busy = activeTurnCount > 0
+        prewarmEpoch += 1
+        let epoch = prewarmEpoch
+        lock.unlock()
+        guard !busy else { return }
+        // Debounce briefly so any immediate `session/set_model` or `session/prompt` lands first.
+        prewarmQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let valid = self.prewarmEpoch == epoch && self.activeTurnCount == 0
+            self.lock.unlock()
+            guard valid, let current = self.sessions.get(sessionId), current.chatUUID.isEmpty else { return }
+            self.driver.prepareNewTask(mountDir: mountDir, model: current.model)
+        }
     }
 
     private func resumeSession(id: Any, params: [String: Any]) {
@@ -392,8 +429,10 @@ private final class AcpSessionServer {
             return
         }
         active[sessionId] = control
+        activeTurnCount += 1
+        prewarmEpoch += 1
         lock.unlock()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        turnQueue.async { [weak self] in
             guard let self else { return }
             let outcome = self.runTurn(record: ready, text: text, control: control)
             self.deliver(outcome, id: id, sessionId: sessionId)
@@ -415,6 +454,17 @@ private final class AcpSessionServer {
     }
 
     private func runTurn(record: SessionRecord, text: String, control: TurnControl) -> TurnOutcome {
+        lock.lock()
+        runningSessionId = record.sessionId
+        lock.unlock()
+        defer {
+            lock.lock()
+            if runningSessionId == record.sessionId {
+                runningSessionId = nil
+            }
+            lock.unlock()
+            driver.endObservation()
+        }
         if control.isCancelled() { return .stop("cancelled") }
         var stored = record
         let firstTurn = stored.chatUUID.isEmpty
@@ -497,13 +547,13 @@ private final class AcpSessionServer {
                     }
                     permissions.resolved(now: Date().timeIntervalSince1970, byteSize: sample.byteSize, answer: sample.markdown)
                 }
-                Thread.sleep(forTimeInterval: driver.pollInterval)
+                driver.waitForNextPoll(timeout: driver.pollInterval)
                 continue
             }
             permissions.cardHidden()
             let update = publish(sample, sessionId: stored.sessionId, thought: &thought, answer: &answer, now: now)
             if sample.blocksFinish {
-                Thread.sleep(forTimeInterval: driver.pollInterval)
+                driver.waitForNextPoll(timeout: pollTimeout(for: sample))
                 continue
             }
             if permissions.blocksFinish(
@@ -513,7 +563,7 @@ private final class AcpSessionServer {
                 byteSize: sample.byteSize,
                 now: now
             ) {
-                Thread.sleep(forTimeInterval: driver.pollInterval)
+                driver.waitForNextPoll(timeout: pollTimeout(for: sample))
                 continue
             }
             if readyToFinish(sample, update: update, gate: &gate, now: now) {
@@ -526,7 +576,7 @@ private final class AcpSessionServer {
                     byteSize: finalSample.byteSize,
                     now: finalNow
                 ) {
-                    Thread.sleep(forTimeInterval: driver.pollInterval)
+                    driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
                     continue
                 }
                 let finalUpdate = publish(
@@ -557,7 +607,7 @@ private final class AcpSessionServer {
                 }
                 let changed = finalSample.markdown != sample.markdown || finalSample.thoughtText != sample.thoughtText
                 if changed || !readyToFinish(finalSample, update: finalUpdate, gate: &gate, now: finalNow) {
-                    Thread.sleep(forTimeInterval: driver.pollInterval)
+                    driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
                     continue
                 }
                 if control.isCancelled() {
@@ -566,10 +616,10 @@ private final class AcpSessionServer {
                 }
                 let because = finalSample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "empty-settled"
-                    : "settled"
+                    : (finalSample.hasCopyResponse ? "copy-settled" : "settled")
                 return ended(&stored, prompt: text, because: because, sample: finalSample)
             }
-            Thread.sleep(forTimeInterval: driver.pollInterval)
+            driver.waitForNextPoll(timeout: pollTimeout(for: sample))
         }
         _ = driver.stopConversation(chatUUID: chatUUID)
         turnLog.event("stopReason=failure because=timeout")
@@ -588,9 +638,17 @@ private final class AcpSessionServer {
         return .stop("end_turn", renamePrompt: prompt)
     }
 
+    private func pollTimeout(for sample: TurnObservation) -> TimeInterval {
+        if sample.stopVisible || sample.hasCopyResponse || !sample.markdown.isEmpty {
+            return driver.fastPollInterval
+        }
+        return driver.pollInterval
+    }
+
     private func deliver(_ outcome: TurnOutcome, id: Any, sessionId: String) {
         lock.lock()
         active[sessionId] = nil
+        activeTurnCount = max(0, activeTurnCount - 1)
         lock.unlock()
         if let reason = outcome.stopReason {
             transport.respond(id: id, result: ["stopReason": reason])
@@ -687,6 +745,19 @@ private final class AcpSessionServer {
                 return
             }
             guard epochCurrent(sessionId, epoch) else { return }
+            if !mock && hasActiveTurns() {
+                note("rename deferred reason=turn-active")
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    self?.syncTitle(
+                        sessionId: sessionId,
+                        prompt: prompt,
+                        pushed: pushed,
+                        rechecksLeft: rechecksLeft,
+                        epoch: epoch
+                    )
+                }
+                return
+            }
             let ok = driver.renameConversation(chatUUID: record.chatUUID, title: title)
             guard epochCurrent(sessionId, epoch) else {
                 note("rename skipped reason=stale")
@@ -750,6 +821,12 @@ private final class AcpSessionServer {
         lock.lock()
         defer { lock.unlock() }
         return syncEpoch[sessionId] == epoch
+    }
+
+    private func hasActiveTurns() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTurnCount > 0
     }
 
     private func rememberClient(_ params: [String: Any]) {
@@ -825,11 +902,18 @@ private final class AcpSessionServer {
             emit(sessionId: sessionId, kind: "agent_thought_chunk", text: thoughtDelta)
         }
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let fastCopy = sample.hasCopyResponse
+            && !sample.blocksFinish
+            && !sample.stopVisible
+            && !answerEmpty
+            && sample.approval == nil
+            && !sample.waitingForInput
         let update = answer.push(StreamSample(
             text: sample.markdown,
             stopVisible: sample.stopVisible || answerEmpty || sample.approval != nil,
             byteSize: sample.byteSize,
-            now: now
+            now: now,
+            hasCopyResponse: fastCopy
         ), commitReflow: commitReflow)
         if update.reflowed {
             turnLog.event("answer_reflow chars=\(update.authoritative.count)")
@@ -879,10 +963,13 @@ private final class AcpSessionServer {
         guard let sessionId = params["sessionId"] as? String else { return }
         lock.lock()
         let control = active[sessionId]
+        let isRunning = runningSessionId == sessionId
         lock.unlock()
         control?.cancel()
-        let chatUUID = sessions.get(sessionId)?.chatUUID ?? ""
-        _ = driver.stopConversation(chatUUID: chatUUID)
+        if isRunning {
+            let chatUUID = sessions.get(sessionId)?.chatUUID ?? ""
+            _ = driver.stopConversation(chatUUID: chatUUID)
+        }
     }
 
     private func log(_ message: String) {

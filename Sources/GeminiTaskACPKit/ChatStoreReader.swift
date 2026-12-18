@@ -139,6 +139,31 @@ final class ChatStoreReader {
         return value.isEmpty ? nil : value
     }
 
+    func maxChatRowID() throws -> Int64 {
+        let sql = "SELECT IFNULL(MAX(rowid), 0) FROM ZCHATINFOSTOREDMODEL"
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        let step = sqlite3_step(statement)
+        guard step == SQLITE_ROW else {
+            throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+        }
+        return sqlite3_column_int64(statement, 0)
+    }
+
+    func latestChatUUID(afterRowID: Int64) throws -> String? {
+        let sql = "SELECT ZCHATUUID FROM ZCHATINFOSTOREDMODEL WHERE rowid > ?1 ORDER BY rowid DESC LIMIT 1"
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, afterRowID)
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW else {
+            throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+        }
+        let value = columnText(statement, 0)
+        return value.isEmpty ? nil : value
+    }
+
     func messageCount(chatUUID: String) throws -> Int {
         let sql = "SELECT COUNT(*) FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ?1"
         let statement = try prepare(sql)

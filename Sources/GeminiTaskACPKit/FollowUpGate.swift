@@ -30,6 +30,8 @@ struct FollowUpSample: Equatable {
     var hasCopyResponse: Bool = false
     /// Rows in the current tree that expose `Copy response`.
     var copyRowCount: Int = 0
+    /// True when the latest assistant `AXRow` element differs from the baseline `AXRow`.
+    var isNewRow: Bool = false
 }
 
 struct FollowUpView: Equatable {
@@ -64,7 +66,7 @@ struct FollowUpGate: Equatable {
         let newRow = sample.rowCount > baseline.rowCount
         let newIndex = sample.assistantIndex > baseline.assistantIndex
         let newBytes = baseline.assistantByteSize > 0 && sample.assistantByteSize != baseline.assistantByteSize
-        let newCopy = sample.copyRowCount > baseline.copyRowCount
+        let newCopy = sample.copyRowCount > baseline.copyRowCount || (sample.isNewRow && sample.hasCopyResponse)
         if !answer.isEmpty && answer != baseAnswer {
             enteredNewReply = true
         } else if !answer.isEmpty && newCopy && !sample.stopVisible {
