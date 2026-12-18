@@ -4,7 +4,7 @@ struct SessionRecord: Codable, Equatable {
     var sessionId: String
     var chatUUID: String
     var cwd: String
-    var mountDir: String
+    var mountDir: String?
     var model: String
     var title: String
     var createdAt: Double
