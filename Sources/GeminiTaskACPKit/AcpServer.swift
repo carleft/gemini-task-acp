@@ -135,14 +135,12 @@ final class AcpSessionServer {
     private let lock = NSLock()
     /// Serializes turns across sessions so Gemini.app's single foreground window is never contended.
     private let turnQueue = DispatchQueue(label: "gemini-task-acp.turns")
-    private let prewarmQueue = DispatchQueue(label: "gemini-task-acp.prewarm", qos: .utility)
     private var initialized = false
     private var clientTitle = ""
     private var clientName = ""
     private var active: [String: TurnControl] = [:]
     private var activeTurnCount = 0
     private var runningSessionId: String?
-    private var prewarmEpoch = 0
     private var syncEpoch: [String: Int] = [:]
     private var turnLog = TurnLog()
 
@@ -256,7 +254,16 @@ final class AcpSessionServer {
         let scratch = FolderAuthResolver.isT3ScratchDirectory(cwd)
         let mount = scratch ? nil : FolderAuthResolver.bestMount(cwd: cwd, folders: FolderAuthResolver.connectedFolders())
         let requested = (params["model"] as? String) ?? (params["modelId"] as? String) ?? ""
-        let model = preferredModel(requested: requested)
+        let prepared = prepareSessionIfIdle(
+            existingChatUUID: "",
+            mountDir: scratch ? "" : (mount ?? ""),
+            model: requested
+        )
+        let model = preferredModel(
+            requested: requested,
+            probedCurrent: prepared.currentModel,
+            discovered: prepared.availableModels
+        )
         let now = Date().timeIntervalSince1970
         let record = SessionRecord(
             sessionId: "sess_" + String(UUID().uuidString.prefix(12)).lowercased(),
@@ -274,15 +281,7 @@ final class AcpSessionServer {
             )
         )
         sessions.upsert(record)
-        transport.respond(id: id, result: sessionResult(record, includeID: true))
-        if !mock, prewarmEnabled() {
-            if scratch {
-                // Scratch sessions prewarm the blank task composer with no folder chip.
-                schedulePrewarm(sessionId: record.sessionId, mountDir: "")
-            } else if let mount, !mount.isEmpty {
-                schedulePrewarm(sessionId: record.sessionId, mountDir: mount)
-            }
-        }
+        transport.respond(id: id, result: sessionResult(record, includeID: true, discovered: prepared.availableModels))
     }
 
     private func prewarmEnabled(
@@ -295,22 +294,15 @@ final class AcpSessionServer {
         return folded != "0" && folded != "false" && folded != "off" && folded != "no"
     }
 
-    private func schedulePrewarm(sessionId: String, mountDir: String) {
-        lock.lock()
-        let busy = activeTurnCount > 0
-        prewarmEpoch += 1
-        let epoch = prewarmEpoch
-        lock.unlock()
-        guard !busy else { return }
-        // Debounce briefly so any immediate `session/set_model` or `session/prompt` lands first.
-        prewarmQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let valid = self.prewarmEpoch == epoch && self.activeTurnCount == 0
-            self.lock.unlock()
-            guard valid, let current = self.sessions.get(sessionId), current.chatUUID.isEmpty else { return }
-            self.driver.prepareNewTask(mountDir: mountDir, model: current.model)
+    private func prepareSessionIfIdle(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String
+    ) -> SessionPreparationResult {
+        guard !mock, prewarmEnabled(), !hasActiveTurns() else {
+            return SessionPreparationResult(availableModels: driver.availableModels(), currentModel: nil)
         }
+        return driver.prepareSession(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model)
     }
 
     private func resumeSession(id: Any, params: [String: Any]) {
@@ -331,11 +323,21 @@ final class AcpSessionServer {
             }
         }
         record.updatedAt = Date().timeIntervalSince1970
+        let resumeMount = record.chatUUID.isEmpty ? (record.mountDir ?? "") : ""
+        let prepared = prepareSessionIfIdle(
+            existingChatUUID: record.chatUUID,
+            mountDir: resumeMount,
+            model: record.model
+        )
         if record.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            record.model = preferredModel(requested: "")
+            record.model = preferredModel(
+                requested: "",
+                probedCurrent: prepared.currentModel,
+                discovered: prepared.availableModels
+            )
         }
         sessions.upsert(record)
-        transport.respond(id: id, result: sessionResult(record, includeID: false))
+        transport.respond(id: id, result: sessionResult(record, includeID: false, discovered: prepared.availableModels))
     }
 
     private func setConfigOption(id: Any, params: [String: Any]) {
@@ -356,7 +358,7 @@ final class AcpSessionServer {
         record.model = model
         record.updatedAt = Date().timeIntervalSince1970
         sessions.upsert(record)
-        let state = ModelCatalog.state(selected: model)
+        let state = ModelCatalog.state(selected: model, discovered: driver.availableModels())
         transport.respond(id: id, result: ["configOptions": state.configOptions, "models": state.models])
     }
 
@@ -386,17 +388,24 @@ final class AcpSessionServer {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private func preferredModel(requested: String) -> String {
+    private func preferredModel(
+        requested: String,
+        probedCurrent: String? = nil,
+        discovered: [String] = []
+    ) -> String {
         let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
+        if let probed = probedCurrent?.trimmingCharacters(in: .whitespacesAndNewlines), !probed.isEmpty {
+            return probed
+        }
         if let live = driver.currentModelName()?.trimmingCharacters(in: .whitespacesAndNewlines), !live.isEmpty {
             return live
         }
-        return ModelCatalog.names(current: nil).first ?? ModelCatalog.builtInTiers[0]
+        return ModelCatalog.names(current: nil, discovered: discovered).first ?? ModelCatalog.builtInTiers[0]
     }
 
-    private func sessionResult(_ record: SessionRecord, includeID: Bool) -> [String: Any] {
-        let state = ModelCatalog.state(selected: record.model)
+    private func sessionResult(_ record: SessionRecord, includeID: Bool, discovered: [String]) -> [String: Any] {
+        let state = ModelCatalog.state(selected: record.model, discovered: discovered)
         var result: [String: Any] = [
             "configOptions": state.configOptions,
             "models": state.models,
@@ -446,7 +455,6 @@ final class AcpSessionServer {
         }
         active[sessionId] = control
         activeTurnCount += 1
-        prewarmEpoch += 1
         lock.unlock()
         turnQueue.async { [weak self] in
             guard let self else { return }
