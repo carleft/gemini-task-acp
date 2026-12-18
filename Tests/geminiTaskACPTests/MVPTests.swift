@@ -56,6 +56,7 @@ final class MVPTests {
         try testEventMonitorAndWALWatcherWakeup()
         try testWALWatcherReentrantDeinitDoesNotDeadlock()
         testUserPromptRowsAreExcludedFromLatestAssistant()
+        try testPrepareSessionOnNewAndResumeReturnsLiveModels()
     }
 
     func testFolderBookmarkPicksDeepestParent() throws {
@@ -759,6 +760,18 @@ final class MVPTests {
             ModelCatalog.names(current: nil, environment: ["GEMINI_TASK_ACP_MODELS": "Pro"]),
             ["Pro"]
         )
+        XCTAssertEqual(
+            ModelCatalog.names(current: "Neon", discovered: ["Neon", "Helium"], environment: [:]),
+            ["Neon", "Helium"]
+        )
+        XCTAssertEqual(
+            ModelCatalog.names(current: "Helium", discovered: ["Neon", "Helium"], environment: [:]),
+            ["Helium", "Neon"]
+        )
+        XCTAssertEqual(
+            ModelCatalog.names(current: "Neon", discovered: ["Neon", "Helium"], environment: ["GEMINI_TASK_ACP_MODELS": "Flash"]),
+            ["Neon", "Flash"]
+        )
         let state = ModelCatalog.state(selected: "Hydrogen", environment: [:])
         let option = state.configOptions[0]
         XCTAssertEqual(option["id"] as? String, "model")
@@ -766,6 +779,105 @@ final class MVPTests {
         XCTAssertEqual(option["type"] as? String, "select")
         XCTAssertEqual(option["currentValue"] as? String, "Hydrogen")
         XCTAssertEqual(state.models["currentModelId"] as? String, "Hydrogen")
+    }
+
+    func testPrepareSessionOnNewAndResumeReturnsLiveModels() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-prepare-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let t3Home = root.appendingPathComponent("t3home")
+        let scratchCwd = t3Home.appendingPathComponent("scratch/2026-12-19-prep")
+        let workspaceCwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: scratchCwd, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: workspaceCwd, withIntermediateDirectories: true)
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        withEnvironment([
+            "T3CODE_HOME": t3Home.path,
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_PREWARM": "1",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+        ]) {
+            let driver = MockAgentDriver()
+            driver.setMockModels(available: ["Neon", "Helium"], current: "Neon")
+            let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+
+            // 1. session/new prepares New Chat + Task mode and returns live probed models immediately.
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": scratchCwd.path, "mcpServers": []],
+            ])
+            let created = transport.response(id: 2)
+            let createdResult = created?["result"] as? [String: Any]
+            let newSessionId = createdResult?["sessionId"] as? String ?? ""
+            XCTAssertFalse(newSessionId.isEmpty)
+            let createdModels = (createdResult?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
+            XCTAssertEqual(createdModels.compactMap { $0["modelId"] as? String }, ["Neon", "Helium"])
+            XCTAssertEqual((createdResult?["models"] as? [String: Any])?["currentModelId"] as? String, "Neon")
+            XCTAssertEqual(driver.recordedSessionPreparations().count, 1)
+            XCTAssertEqual(driver.recordedSessionPreparations()[0].existingChatUUID, "")
+            XCTAssertEqual(driver.recordedSessionPreparations()[0].mountDir, "")
+
+            // 2. Unauthorized non-scratch session/new still prepares empty New Chat + Task mode to probe models.
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/new",
+                "params": ["cwd": workspaceCwd.path, "mcpServers": []],
+            ])
+            XCTAssertEqual(driver.recordedSessionPreparations().count, 2)
+            XCTAssertEqual(driver.recordedSessionPreparations()[1].existingChatUUID, "")
+            XCTAssertEqual(driver.recordedSessionPreparations()[1].mountDir, "")
+
+            // 3. session/resume on an existing chat focuses that chatUUID and returns live probed models.
+            let existing = SessionRecord(
+                sessionId: "sess_existing",
+                chatUUID: "chat-abc-123",
+                cwd: FolderAuthResolver.canonical(scratchCwd.path),
+                mountDir: nil,
+                model: "Neon",
+                title: "Existing",
+                createdAt: 1,
+                updatedAt: 1,
+                turnCount: 2
+            )
+            store.upsert(existing)
+            driver.setMockModels(available: ["Helium", "Neon"], current: "Helium")
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/resume",
+                "params": ["sessionId": "sess_existing"],
+            ])
+            let resumed = transport.response(id: 4)
+            let resumedResult = resumed?["result"] as? [String: Any]
+            let resumedModels = (resumedResult?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
+            XCTAssertEqual(resumedModels.compactMap { $0["modelId"] as? String }, ["Neon", "Helium"])
+            XCTAssertEqual(driver.recordedSessionPreparations().count, 3)
+            XCTAssertEqual(driver.recordedSessionPreparations()[2].existingChatUUID, "chat-abc-123")
+            XCTAssertEqual(driver.recordedSessionPreparations()[2].mountDir, "")
+            XCTAssertEqual(driver.recordedSessionPreparations()[2].model, "Neon")
+            // Confirm prewarmed new-task list does not record existing-chat resumes.
+            XCTAssertEqual(driver.recordedPrewarms().count, 2)
+
+            // 4. session/set_config_option keeps the live probed model list instead of reverting to builtInTiers.
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/set_config_option",
+                "params": ["sessionId": "sess_existing", "configId": "model", "value": "Helium"],
+            ])
+            let switched = transport.response(id: 5)
+            let switchedModels = ((switched?["result"] as? [String: Any])?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
+            XCTAssertEqual(switchedModels.compactMap { $0["modelId"] as? String }, ["Helium", "Neon"])
+        }
     }
 
     func testAcpNegotiationAndPromptText() {

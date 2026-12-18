@@ -16,17 +16,26 @@ struct TurnObservation: Equatable {
     var error: String?
 }
 
+struct SessionPreparationResult: Equatable {
+    var availableModels: [String] = []
+    var currentModel: String? = nil
+}
+
 protocol AgentDriver: AnyObject {
     var pollInterval: TimeInterval { get }
     var fastPollInterval: TimeInterval { get }
     func health() -> EnvironmentReport
     /// The model label currently shown in Gemini. Does not press Next Model.
     func currentModelName() -> String?
+    /// Last live model list discovered from Gemini. Does not interact with UI.
+    func availableModels() -> [String]
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String
     func observation(chatUUID: String) -> TurnObservation
     func waitForNextPoll(timeout: TimeInterval)
     func endObservation()
     func prepareNewTask(mountDir: String, model: String)
+    /// Moves Gemini into working state (existing chat or New Chat + Task mode) and probes available models.
+    func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult
     func resolveToolCard(allow: Bool) -> Bool
     func stopGeneration() -> Bool
     func stopConversation(chatUUID: String) -> Bool
@@ -38,6 +47,7 @@ protocol AgentDriver: AnyObject {
 
 extension AgentDriver {
     var fastPollInterval: TimeInterval { pollInterval }
+    func availableModels() -> [String] { [] }
     func waitForNextPoll(timeout: TimeInterval) {
         if timeout > 0 {
             Thread.sleep(forTimeInterval: timeout)
@@ -47,6 +57,12 @@ extension AgentDriver {
     func prepareNewTask(mountDir: String, model: String) {
         _ = mountDir
         _ = model
+    }
+    func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
+        if existingChatUUID.isEmpty {
+            prepareNewTask(mountDir: mountDir, model: model)
+        }
+        return SessionPreparationResult(availableModels: availableModels(), currentModel: currentModelName())
     }
 }
 
@@ -64,6 +80,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.20
     let fastPollInterval: TimeInterval = 0.10
     private static let signInMessage = "Gemini.app 尚未登录。请先打开 Gemini 并登录，再重试。"
+    private static let modelProbeTTL: TimeInterval = 5
     private let tailRowLimit = 4
     private let queue = DispatchQueue(label: "gemini-task-acp.ax")
     private let marker = DispatchSpecificKey<Bool>()
@@ -96,6 +113,8 @@ final class LiveGeminiAXDriver: AgentDriver {
         var modelButton: AXUIElement?
         var cachedModelName: String?
         var cachedModelAt: TimeInterval = 0
+        var cachedAvailableModels: [String] = []
+        var cachedAvailableModelsAt: TimeInterval = 0
         var selectedChatUUID = ""
         var selectedSidebarButton: AXUIElement?
         var lastRowCount = -1
@@ -132,6 +151,8 @@ final class LiveGeminiAXDriver: AgentDriver {
             composer = nil
             composerContainer = nil
             stopButton = nil
+            modelButton = nil
+            cachedModelName = nil
             lastRowCount = -1
             lastTailRows = []
             didInitialScroll = false
@@ -192,9 +213,17 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
     }
 
+    func availableModels() -> [String] {
+        sync { cache.cachedAvailableModels }
+    }
+
     func prepareNewTask(mountDir: String, model: String) {
+        _ = prepareSession(existingChatUUID: "", mountDir: mountDir, model: model)
+    }
+
+    func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
         sync {
-            prepareNewTaskImpl(mountDir: mountDir, model: model)
+            prepareSessionImpl(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model)
         }
     }
 
@@ -397,33 +426,70 @@ final class LiveGeminiAXDriver: AgentDriver {
         return existingChatUUID
     }
 
-    private func prepareNewTaskImpl(mountDir: String, model: String) {
-        guard AXIsProcessTrusted(), !isScreenLocked(), !isDisplayAsleep() else { return }
-        guard let app = GeminiAX.runningApplication(), !app.isHidden else { return }
-        guard let (application, window) = cachedWindow(for: app) else { return }
-        if signInScreenVisible(application: application, window: window) { return }
-        if axBool(window, kAXMinimizedAttribute) == true { return }
+    private func cachedPreparation() -> SessionPreparationResult {
+        SessionPreparationResult(
+            availableModels: cache.cachedAvailableModels,
+            currentModel: cache.cachedModelName
+        )
+    }
+
+    private func prepareSessionImpl(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
+        guard AXIsProcessTrusted(), !isScreenLocked(), !isDisplayAsleep() else { return cachedPreparation() }
+        guard let app = GeminiAX.runningApplication(), !app.isHidden else { return cachedPreparation() }
+        guard let (application, window) = cachedWindow(for: app) else { return cachedPreparation() }
+        if signInScreenVisible(application: application, window: window) { return cachedPreparation() }
+        if axBool(window, kAXMinimizedAttribute) == true { return cachedPreparation() }
         // Never disturb an active generation or an unsent user draft in the composer.
         let content = cachedContentContainer(in: window)
-        if findStopFast(in: window, content: content) != nil { return }
+        if findStopFast(in: window, content: content) != nil { return cachedPreparation() }
         if let composer = cachedComposer(in: window),
            !axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return
+            return cachedPreparation()
         }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        var switched = false
+        var activeWindow = window
+        let mode: String
         do {
-            let t0 = CFAbsoluteTimeGetCurrent()
-            try startNewTask(application: application, window: window, mountDir: mountDir)
-            if let current = cachedWindow(for: app)?.window {
-                try? selectModelIfNeeded(application: application, window: current, target: model)
+            if !existingChatUUID.isEmpty {
+                mode = "existing:\(existingChatUUID)"
+                try focusImpl(existingChatUUID)
+                switched = true
+                _ = waitUntil(2.0, intervalUs: 25_000) {
+                    guard let win = GeminiAX.mainWindow(in: application) else { return false }
+                    self.updateCachedWindow(win)
+                    return self.readModelName(window: win) != nil
+                }
+                activeWindow = cache.window ?? GeminiAX.mainWindow(in: application) ?? window
+            } else {
+                mode = "new-task"
+                if isPrewarmReusable(window: window) {
+                    try ensureTaskFolderMatch(window: window, mountDir: mountDir)
+                } else {
+                    try startNewTask(application: application, window: window, mountDir: mountDir)
+                    switched = true
+                }
+                cache.prewarmedAt = CFAbsoluteTimeGetCurrent()
+                cache.prewarmedMountDir = mountDir
+                cache.prewarmedModel = model
+                activeWindow = cache.window ?? GeminiAX.mainWindow(in: application) ?? window
             }
-            cache.prewarmedAt = CFAbsoluteTimeGetCurrent()
-            cache.prewarmedMountDir = mountDir
-            cache.prewarmedModel = model
-            let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
-            log("prewarm ready (\(ms)ms mount=\(mountDir))")
         } catch {
-            cache.prewarmedAt = 0
+            if existingChatUUID.isEmpty {
+                cache.prewarmedAt = 0
+            }
+            log("prepare skipped mode=\(mode) error=\(error)")
+            return cachedPreparation()
         }
+        let result = probeModelsImpl(
+            application: application,
+            window: activeWindow,
+            preferredModel: model,
+            forceProbe: switched
+        )
+        let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
+        log("prepare ready (\(ms)ms mode=\(mode) mount=\(mountDir) models=\(result.availableModels) current=\(result.currentModel ?? "-"))")
+        return result
     }
 
     private func isPrewarmReusable(window: AXUIElement) -> Bool {
@@ -1360,18 +1426,115 @@ final class LiveGeminiAXDriver: AgentDriver {
         return true
     }
 
+    private func nextModelMenuItem(application: AXUIElement) -> AXUIElement? {
+        guard let menuBar = axAttr(application, kAXMenuBarAttribute) else { return nil }
+        let bar = menuBar as! AXUIElement
+        return axFind(bar, maxDepth: 6, where: {
+            let title = axString($0, kAXTitleAttribute)
+            return title == "下一个模型" || title == "Next Model"
+        })
+    }
+
+    private func probeModelsImpl(
+        application: AXUIElement,
+        window: AXUIElement,
+        preferredModel: String,
+        forceProbe: Bool
+    ) -> SessionPreparationResult {
+        var start = ""
+        let ready = waitUntil(1.5, intervalUs: 25_000) {
+            guard let win = self.cache.window ?? GeminiAX.mainWindow(in: application),
+                  let name = self.readModelName(window: win),
+                  !name.isEmpty else { return false }
+            start = name
+            return true
+        }
+        guard ready, !start.isEmpty else {
+            return cachedPreparation()
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        let activeWindow = cache.window ?? GeminiAX.mainWindow(in: application) ?? window
+        if !forceProbe,
+           !cache.cachedAvailableModels.isEmpty,
+           now - cache.cachedAvailableModelsAt < Self.modelProbeTTL {
+            var finalModel = start
+            if shouldDriveModelPicker(preferredModel),
+               let match = cache.cachedAvailableModels.first(where: { modelMatches($0, preferredModel) }),
+               !exactModelMatch(finalModel, match) {
+                try? selectModelIfNeeded(application: application, window: activeWindow, target: match)
+                if let win = cache.window ?? GeminiAX.mainWindow(in: application),
+                   let updated = readModelName(window: win), !updated.isEmpty {
+                    finalModel = updated
+                }
+            }
+            cache.cachedModelName = finalModel
+            cache.cachedModelAt = now
+            return SessionPreparationResult(availableModels: cache.cachedAvailableModels, currentModel: finalModel)
+        }
+        guard let next = nextModelMenuItem(application: application),
+              axBool(next, kAXEnabledAttribute) != false else {
+            let single = [start]
+            cache.cachedAvailableModels = single
+            cache.cachedAvailableModelsAt = now
+            cache.cachedModelName = start
+            cache.cachedModelAt = now
+            return SessionPreparationResult(availableModels: single, currentModel: start)
+        }
+        var discovered = [start]
+        var seen = start
+        for _ in 0..<8 {
+            guard axPress(next) == .success else { break }
+            cache.cachedModelName = nil
+            var updated = seen
+            let changed = waitUntil(1.2, intervalUs: 25_000) {
+                guard let win = self.cache.window ?? GeminiAX.mainWindow(in: application),
+                      let name = self.readModelName(window: win),
+                      !name.isEmpty else { return false }
+                updated = name
+                return !self.exactModelMatch(name, seen)
+            }
+            guard changed else { break }
+            if exactModelMatch(updated, start) {
+                seen = updated
+                break
+            }
+            if !discovered.contains(where: { exactModelMatch($0, updated) }) {
+                discovered.append(updated)
+            }
+            seen = updated
+        }
+        let targetModel: String
+        if shouldDriveModelPicker(preferredModel),
+           let match = discovered.first(where: { modelMatches($0, preferredModel) }) {
+            targetModel = match
+        } else {
+            targetModel = start
+        }
+        var finalModel = seen
+        if !exactModelMatch(seen, targetModel) {
+            let currentWin = cache.window ?? GeminiAX.mainWindow(in: application) ?? activeWindow
+            try? selectModelIfNeeded(application: application, window: currentWin, target: targetModel)
+            if let win = cache.window ?? GeminiAX.mainWindow(in: application),
+               let refreshed = readModelName(window: win), !refreshed.isEmpty {
+                finalModel = refreshed
+            }
+        }
+        let finishedAt = CFAbsoluteTimeGetCurrent()
+        cache.cachedAvailableModels = discovered
+        cache.cachedAvailableModelsAt = finishedAt
+        cache.cachedModelName = finalModel
+        cache.cachedModelAt = finishedAt
+        return SessionPreparationResult(availableModels: discovered, currentModel: finalModel)
+    }
+
     private func selectModelIfNeeded(application: AXUIElement, window: AXUIElement, target: String) throws {
         guard shouldDriveModelPicker(target) else { return }
         let current = readModelName(window: window) ?? ""
         if modelMatches(current, target) { return }
-        guard let menuBar = axAttr(application, kAXMenuBarAttribute) else {
+        guard axAttr(application, kAXMenuBarAttribute) != nil else {
             throw DriverError(message: "没有菜单栏，不能切换模型")
         }
-        let bar = menuBar as! AXUIElement
-        guard let next = axFind(bar, maxDepth: 6, where: {
-            let title = axString($0, kAXTitleAttribute)
-            return title == "下一个模型" || title == "Next Model"
-        }) else {
+        guard let next = nextModelMenuItem(application: application) else {
             throw DriverError(message: "菜单栏没有「下一个模型」")
         }
         var seen = current
@@ -1443,6 +1606,12 @@ final class LiveGeminiAXDriver: AgentDriver {
         })
         cache.modelButton = fallback
         return fallback
+    }
+
+    private func exactModelMatch(_ left: String, _ right: String) -> Bool {
+        let a = left.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let b = right.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !a.isEmpty && a == b
     }
 
     private func modelMatches(_ actual: String, _ target: String) -> Bool {
@@ -1988,6 +2157,9 @@ final class MockAgentDriver: AgentDriver {
     private(set) var renames: [(chatUUID: String, title: String)] = []
     private(set) var submissions: [(mountDir: String, prompt: String)] = []
     private(set) var prewarms: [(mountDir: String, model: String)] = []
+    private(set) var sessionPreparations: [(existingChatUUID: String, mountDir: String, model: String)] = []
+    private var mockModels: [String] = ["Neon", "Hydrogen"]
+    private var mockCurrentModel: String? = "Neon"
 
     func health() -> EnvironmentReport {
         var report = EnvironmentReport()
@@ -2006,7 +2178,22 @@ final class MockAgentDriver: AgentDriver {
     }
 
     func currentModelName() -> String? {
-        "Neon"
+        lock.lock()
+        defer { lock.unlock() }
+        return mockCurrentModel
+    }
+
+    func availableModels() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return mockModels
+    }
+
+    func setMockModels(available: [String], current: String?) {
+        lock.lock()
+        mockModels = available
+        mockCurrentModel = current
+        lock.unlock()
     }
 
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
@@ -2059,9 +2246,18 @@ final class MockAgentDriver: AgentDriver {
     }
 
     func prepareNewTask(mountDir: String, model: String) {
+        _ = prepareSession(existingChatUUID: "", mountDir: mountDir, model: model)
+    }
+
+    func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
         lock.lock()
-        prewarms.append((mountDir: mountDir, model: model))
+        sessionPreparations.append((existingChatUUID: existingChatUUID, mountDir: mountDir, model: model))
+        if existingChatUUID.isEmpty {
+            prewarms.append((mountDir: mountDir, model: model))
+        }
+        let result = SessionPreparationResult(availableModels: mockModels, currentModel: mockCurrentModel)
         lock.unlock()
+        return result
     }
 
     func setObservationError(_ message: String?) {
@@ -2212,6 +2408,12 @@ final class MockAgentDriver: AgentDriver {
         lock.lock()
         defer { lock.unlock() }
         return prewarms
+    }
+
+    func recordedSessionPreparations() -> [(existingChatUUID: String, mountDir: String, model: String)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessionPreparations
     }
 
     private func canned(_ prompt: String) -> String {
