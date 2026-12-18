@@ -527,7 +527,9 @@ final class AcpSessionServer {
         sessions.upsert(stored)
         turnLog.begin(sessionId: stored.sessionId, chatUUID: chatUUID, prompt: text)
 
-        var thought = ThoughtStream()
+        let turnTag = "t\(stored.turnCount)-\(String(UUID().uuidString.prefix(8)).lowercased())"
+        var thought = ThoughtStream(idPrefix: "thought-\(turnTag)")
+        let answerMessageID = "msg-\(turnTag)"
         var answer = StreamingDiffEngine()
         var gate = TurnEndGate()
         var permissions = PermissionGate()
@@ -563,7 +565,7 @@ final class AcpSessionServer {
             }
             errorSince = nil
             if let approval = sample.approval {
-                _ = publish(sample, sessionId: stored.sessionId, thought: &thought, answer: &answer, now: now)
+                _ = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now)
                 turnLog.event("approval kind=\(approval.kind) title=\(approval.title)")
                 if permissions.claim(approval) {
                     switch requestPermission(sessionId: stored.sessionId, approval: approval) {
@@ -584,7 +586,7 @@ final class AcpSessionServer {
                 continue
             }
             permissions.cardHidden()
-            let update = publish(sample, sessionId: stored.sessionId, thought: &thought, answer: &answer, now: now)
+            let update = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now)
             if sample.blocksFinish {
                 driver.waitForNextPoll(timeout: pollTimeout(for: sample))
                 continue
@@ -615,6 +617,7 @@ final class AcpSessionServer {
                 let finalUpdate = publish(
                     finalSample,
                     sessionId: stored.sessionId,
+                    answerMessageID: answerMessageID,
                     thought: &thought,
                     answer: &answer,
                     now: finalNow,
@@ -930,14 +933,14 @@ final class AcpSessionServer {
     private func publish(
         _ sample: TurnObservation,
         sessionId: String,
+        answerMessageID: String,
         thought: inout ThoughtStream,
         answer: inout StreamingDiffEngine,
         now: TimeInterval,
         commitReflow: Bool = false
     ) -> StreamUpdate {
-        let thoughtDelta = thought.push(sample.thoughtText)
-        if !thoughtDelta.isEmpty {
-            emit(sessionId: sessionId, kind: "agent_thought_chunk", text: thoughtDelta)
+        for chunk in thought.pushChunks(sample.thoughtText) {
+            emit(sessionId: sessionId, kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
         }
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let fastCopy = sample.hasCopyResponse
@@ -957,7 +960,7 @@ final class AcpSessionServer {
             turnLog.event("answer_reflow chars=\(update.authoritative.count)")
         }
         if !update.delta.isEmpty {
-            emit(sessionId: sessionId, kind: "agent_message_chunk", text: update.delta)
+            emit(sessionId: sessionId, kind: "agent_message_chunk", text: update.delta, messageId: answerMessageID)
         }
         return update
     }
@@ -985,16 +988,20 @@ final class AcpSessionServer {
         return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) stale=\(sample.blocksFinish) card=\(tool)\(error)"
     }
 
-    private func emit(sessionId: String, kind: String, text: String) {
+    private func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) {
+        var update: [String: Any] = [
+            "sessionUpdate": kind,
+            "content": [
+                "type": "text",
+                "text": text,
+            ],
+        ]
+        if let messageId, !messageId.isEmpty {
+            update["messageId"] = messageId
+        }
         transport.notify(method: "session/update", params: [
             "sessionId": sessionId,
-            "update": [
-                "sessionUpdate": kind,
-                "content": [
-                    "type": "text",
-                    "text": text,
-                ],
-            ],
+            "update": update,
         ])
     }
 

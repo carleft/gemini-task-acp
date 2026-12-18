@@ -55,6 +55,7 @@ final class MVPTests {
         try testStoreMaxRowIDAndAfterRowID()
         try testEventMonitorAndWALWatcherWakeup()
         try testWALWatcherReentrantDeinitDoesNotDeadlock()
+        testUserPromptRowsAreExcludedFromLatestAssistant()
     }
 
     func testFolderBookmarkPicksDeepestParent() throws {
@@ -558,6 +559,54 @@ final class MVPTests {
             MessageNode(role: "AXStaticText", description: "", value: $0, foregroundAlpha: 0.55)
         }), stopVisible: true)
         XCTAssertEqual(row.thoughtText, steps.joined(separator: "\n"))
+
+        // Distinct steps emit separate messageIds so ACP clients do not collapse them into one block.
+        var chunked = ThoughtStream(idPrefix: "thought-t1")
+        XCTAssertEqual(
+            chunked.pushChunks("Browsing online to check current Mac mini M6 prices in China"),
+            [ThoughtChunk(messageId: "thought-t1-1", text: "Browsing online to check current Mac mini M6 prices in China")]
+        )
+        XCTAssertEqual(
+            chunked.pushChunks(
+                "Browsing online to check current Mac mini M6 prices in China\nGoogle Search"
+            ),
+            [ThoughtChunk(messageId: "thought-t1-2", text: "Google Search")]
+        )
+        XCTAssertEqual(
+            chunked.pushChunks(
+                "Browsing online to find current Mac mini M6 pricing in China\nGoogle Search"
+            ),
+            [ThoughtChunk(messageId: "thought-t1-3", text: "Browsing online to find current Mac mini M6 pricing in China")]
+        )
+        // Multiple new lines in one snapshot split into separate chunks with clean text.
+        XCTAssertEqual(
+            chunked.pushChunks(
+                "Searching online for December pricing details\nBrowsing JD online"
+            ),
+            [
+                ThoughtChunk(messageId: "thought-t1-4", text: "Searching online for December pricing details"),
+                ThoughtChunk(messageId: "thought-t1-5", text: "Browsing JD online"),
+            ]
+        )
+        // In-place suffix growth reuses the previous step's messageId.
+        XCTAssertEqual(
+            chunked.pushChunks("Browsing JD online to check December prices"),
+            [ThoughtChunk(messageId: "thought-t1-5", text: " to check December prices")]
+        )
+        // Simultaneous fold-header swap and tail-line suffix growth in one frame
+        // must still reuse the tail line's messageId instead of duplicating it.
+        XCTAssertEqual(
+            chunked.pushChunks("Checking official Apple stores\nBrowsing JD online to check December prices in China"),
+            [
+                ThoughtChunk(messageId: "thought-t1-6", text: "Checking official Apple stores"),
+                ThoughtChunk(messageId: "thought-t1-5", text: " in China"),
+            ]
+        )
+        // Repeated step later gets a fresh messageId.
+        XCTAssertEqual(
+            chunked.pushChunks("Google Search"),
+            [ThoughtChunk(messageId: "thought-t1-7", text: "Google Search")]
+        )
     }
 
     func testFoldHeaderAndEndGate() {
@@ -2499,6 +2548,121 @@ final class MVPTests {
         handle.write(Data("trigger".utf8))
         try handle.close()
         XCTAssertEqual(done.wait(timeout: .now() + 1.5), .success)
+    }
+
+    func testUserPromptRowsAreExcludedFromLatestAssistant() {
+        let t3Submitted = """
+        <t3_code_instructions>
+        ## T3 Code interaction mode: Default
+        Use `preview_*` when asked.
+        </t3_code_instructions>
+
+        <pull_request_linking>
+        PR <full URL>, head <SHA>, checks and reviews <state>
+        </pull_request_linking>
+
+        请你帮我检查一下最近的改动
+        """
+        // Gemini renders Markdown and strips angle-bracket placeholders in the user bubble.
+        let t3Rendered = """
+        <t3_code_instructions>
+        T3 Code interaction mode: Default
+        Use preview_* when asked.
+        </t3_code_instructions>
+
+        <pull_request_linking>
+        PR , head , checks and reviews
+        </pull_request_linking>
+
+        请你帮我检查一下最近的改动
+        """
+        // When a long follow-up prompt pushes the previous Copy response row out of the
+        // virtualized tail, latestAssistant must return empty instead of emitting the prompt.
+        let envelopeOnly = MessageExtractor.latestAssistant([
+            (y: 420, part: ExtractedTurn(
+                thoughtText: "",
+                answerText: t3Rendered,
+                hasCopyResponse: false,
+                hasStopButton: false
+            )),
+        ])
+        XCTAssertEqual(envelopeOnly.answerText, "")
+        XCTAssertEqual(envelopeOnly.thoughtText, "")
+        XCTAssertTrue(MessageExtractor.matchesSubmittedPrompt(t3Rendered, prompt: t3Submitted))
+
+        // Plain user prompts without T3 wrappers are filtered via ignoredPrompts.
+        let plainPrompt = "## 请检查\n- `AcpServer.swift` 的改动"
+        let plainRendered = "请检查\n• AcpServer.swift 的改动"
+        let plainFiltered = MessageExtractor.latestAssistant([
+            (y: 500, part: ExtractedTurn(
+                thoughtText: "",
+                answerText: plainRendered,
+                hasCopyResponse: false,
+                hasStopButton: false
+            )),
+        ], ignoredPrompts: [plainPrompt])
+        XCTAssertEqual(plainFiltered.answerText, "")
+
+        // An identical assistant reply WITH Copy response is never filtered out.
+        let pongReply = MessageExtractor.latestAssistant([
+            (y: 100, part: ExtractedTurn(
+                thoughtText: "",
+                answerText: "pong",
+                hasCopyResponse: false,
+                hasStopButton: false
+            )),
+            (y: 220, part: ExtractedTurn(
+                thoughtText: "",
+                answerText: "pong",
+                hasCopyResponse: true,
+                hasStopButton: false
+            )),
+        ], ignoredPrompts: ["pong"])
+        XCTAssertEqual(pongReply.answerText, "pong")
+        XCTAssertTrue(pongReply.hasCopyResponse)
+
+        // An active thinking assistant row below a prior Copy response row is preferred,
+        // while the user prompt row between them is ignored.
+        let activeThinking = MessageExtractor.latestAssistant([
+            (y: 100, part: ExtractedTurn(
+                thoughtText: "old thought",
+                answerText: "Turn 1 reply",
+                hasCopyResponse: true,
+                hasStopButton: false
+            )),
+            (y: 250, part: ExtractedTurn(
+                thoughtText: "",
+                answerText: plainRendered,
+                hasCopyResponse: false,
+                hasStopButton: false
+            )),
+            (y: 400, part: ExtractedTurn(
+                thoughtText: "Inspecting AcpServer.swift",
+                answerText: "",
+                hasCopyResponse: false,
+                hasStopButton: false
+            )),
+        ], ignoredPrompts: [plainPrompt])
+        XCTAssertEqual(activeThinking.thoughtText, "Inspecting AcpServer.swift")
+        XCTAssertEqual(activeThinking.answerText, "")
+
+        // Auxiliary copy buttons (Copy / Copy table / 复制) must not set hasCopyResponse
+        // or leak into thoughtText; only Copy response / 复制回复 / non-auxiliary copy-button do.
+        let tableCopyOnly = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXStaticText", value: "Some user text"),
+            MessageNode(role: "AXButton", identifier: "copy-button", description: "Copy table"),
+            MessageNode(role: "AXButton", identifier: "code-widget-copy-button", description: "Copy"),
+            MessageNode(role: "AXButton", description: "复制"),
+        ]), stopVisible: false)
+        XCTAssertFalse(tableCopyOnly.hasCopyResponse)
+        XCTAssertEqual(tableCopyOnly.thoughtText, "")
+
+        let chineseCopyResponse = MessageExtractor.extract(MessageNode(role: "AXGroup", children: [
+            MessageNode(role: "AXStaticText", value: "助手回复"),
+            MessageNode(role: "AXButton", description: "复制回复"),
+        ]), stopVisible: false)
+        XCTAssertTrue(chineseCopyResponse.hasCopyResponse)
+        XCTAssertEqual(chineseCopyResponse.answerText, "助手回复")
     }
 }
 

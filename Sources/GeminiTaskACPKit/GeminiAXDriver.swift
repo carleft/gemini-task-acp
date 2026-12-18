@@ -75,6 +75,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     private var baselines: [String: TurnBaseline] = [:]
     private var baselineRows: [String: AXUIElement] = [:]
     private var followUps: [String: FollowUpGate] = [:]
+    private var submittedPrompts: [String: [String]] = [:]
     private var armedBaseline: TurnBaseline?
     private var armedBaselineRow: AXUIElement?
     private var renameError = ""
@@ -365,6 +366,7 @@ final class LiveGeminiAXDriver: AgentDriver {
             )
             let uuidMs = Int(((CFAbsoluteTimeGetCurrent() - tUUIDStart) * 1000).rounded())
             commitBaseline(chatUUID: captured)
+            recordSubmittedPrompt(prompt, chatUUID: captured)
             cache.clearConversationRefs()
             cache.selectedChatUUID = captured
             cache.selectedSidebarButton = nil
@@ -387,6 +389,7 @@ final class LiveGeminiAXDriver: AgentDriver {
         try writeAndSend(app: context.app, application: context.application, prompt: prompt)
         let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
         commitBaseline(chatUUID: existingChatUUID)
+        recordSubmittedPrompt(prompt, chatUUID: existingChatUUID)
         cache.backupChecksRemaining = 2
         cache.didInitialScroll = false
         let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
@@ -474,11 +477,13 @@ final class LiveGeminiAXDriver: AgentDriver {
             cache.didInitialScroll = true
         }
 
+        let ignoredPrompts = submittedPrompts[chatUUID] ?? []
         var live = MessageExtractor.liveTailSnapshot(
             in: visible,
             content: content,
             tailLimit: tailRowLimit,
-            checkStop: false
+            checkStop: false,
+            ignoredPrompts: ignoredPrompts
         )
         if cache.lastRowCount >= 0 && live.snapshot.rowCount != cache.lastRowCount {
             if scrollContentToBottomFast(window: visible, content: content) {
@@ -487,7 +492,8 @@ final class LiveGeminiAXDriver: AgentDriver {
                     in: visible,
                     content: content,
                     tailLimit: tailRowLimit,
-                    checkStop: false
+                    checkStop: false,
+                    ignoredPrompts: ignoredPrompts
                 )
             }
         }
@@ -565,7 +571,8 @@ final class LiveGeminiAXDriver: AgentDriver {
             in: window,
             content: content,
             tailLimit: tailRowLimit,
-            checkStop: false
+            checkStop: false,
+            ignoredPrompts: submittedPrompts[chatUUID] ?? []
         )
         let snap = live.snapshot
         let meta = assistantMeta(chatUUID)
@@ -581,6 +588,20 @@ final class LiveGeminiAXDriver: AgentDriver {
         armedBaselineRow = live.latestRowElement
         cache.lastRowCount = snap.rowCount
         log("baseline rows=\(baseline.rowCount) copy=\(baseline.copyRowCount) answer=\(baseline.answerText.count) index=\(baseline.assistantIndex) bytes=\(baseline.assistantByteSize)")
+    }
+
+    private func recordSubmittedPrompt(_ prompt: String, chatUUID: String) {
+        guard !chatUUID.isEmpty else { return }
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var list = submittedPrompts[chatUUID] ?? []
+        if list.last != trimmed {
+            list.append(trimmed)
+            if list.count > 16 {
+                list.removeFirst(list.count - 16)
+            }
+            submittedPrompts[chatUUID] = list
+        }
     }
 
     private func commitBaseline(chatUUID: String) {

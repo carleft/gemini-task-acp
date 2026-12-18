@@ -35,28 +35,52 @@ struct StreamUpdate: Equatable {
 /// holds finish until the next poll confirms or discards it.
 /// The turn is finished once `stop_button` is gone and both the text and `ZBYTESIZE`
 /// stay unchanged for `settle` (500ms).
+struct ThoughtChunk: Equatable {
+    var messageId: String
+    var text: String
+}
+
 /// Deduplicates Gemini thought snapshots line by line so fold-header changes
 /// never re-emit prior tool steps, while still preserving suffix streaming on
 /// the current line and filtering repeated transient placeholders.
+/// Each distinct thought step gets its own `messageId` so ACP clients such as
+/// T3 Code render steps as separate reasoning rows instead of collapsing them
+/// into one run-on preview block.
 struct ThoughtStream: Equatable {
+    private let idPrefix: String
     private(set) var history = ""
     private var previousLines: [String] = []
     private var lastEmittedLine = ""
+    private var lastEmittedID = ""
+    private var nextSequence = 0
     private var hasRealStep = false
     private var emittedPlaceholder = false
 
+    init(idPrefix: String = "thought") {
+        self.idPrefix = idPrefix
+    }
+
     mutating func push(_ current: String) -> String {
+        let before = history.count
+        _ = pushChunks(current)
+        return String(history.dropFirst(before))
+    }
+
+    mutating func pushChunks(_ current: String) -> [ThoughtChunk] {
         let lines = current
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        if lines.isEmpty { return "" }
+        if lines.isEmpty { return [] }
 
         let hasRealInSnapshot = lines.contains { !StreamingDiffEngine.isPlaceholder($0) }
-        let lastStillPresent = lines.contains(lastEmittedLine)
+        let priorLine = lastEmittedLine
+        let priorID = lastEmittedID
+        let lastStillPresent = lines.contains(priorLine)
+        var extendedPrior = false
         var carried = previousLines
         previousLines = lines
-        var delta = ""
+        var chunks: [ThoughtChunk] = []
 
         for line in lines {
             if let index = carried.firstIndex(of: line) {
@@ -69,29 +93,40 @@ struct ThoughtStream: Equatable {
             }
 
             // In-place growth: the old last line is gone from this snapshot and the
-            // new line extends it. A line still shown beside a new step is separate.
-            if delta.isEmpty,
-               !lastEmittedLine.isEmpty,
+            // new line extends it. Match against the frame-start `priorLine` so a
+            // simultaneous fold-header swap earlier in the same frame still reuses
+            // the tail line's `messageId` instead of duplicating it.
+            if !extendedPrior,
+               !priorLine.isEmpty,
+               !priorID.isEmpty,
                !lastStillPresent,
-               !StreamingDiffEngine.isPlaceholder(lastEmittedLine),
-               line.hasPrefix(lastEmittedLine) {
-                let suffix = String(line.dropFirst(lastEmittedLine.count))
+               !StreamingDiffEngine.isPlaceholder(priorLine),
+               line.hasPrefix(priorLine) {
+                let suffix = String(line.dropFirst(priorLine.count))
                 if !suffix.isEmpty {
-                    delta += suffix
-                    history += suffix
+                    chunks.append(ThoughtChunk(messageId: priorID, text: suffix))
+                    if chunks.count == 1 {
+                        history += suffix
+                    } else {
+                        history += history.isEmpty ? line : "\n\n" + line
+                    }
                 }
                 lastEmittedLine = line
+                lastEmittedID = priorID
+                extendedPrior = true
                 hasRealStep = true
                 continue
             }
 
-            let piece = history.isEmpty ? line : "\n\n" + line
-            delta += piece
-            history += piece
+            nextSequence += 1
+            let messageId = "\(idPrefix)-\(nextSequence)"
+            chunks.append(ThoughtChunk(messageId: messageId, text: line))
+            history += history.isEmpty ? line : "\n\n" + line
             lastEmittedLine = line
+            lastEmittedID = messageId
             if !StreamingDiffEngine.isPlaceholder(line) { hasRealStep = true }
         }
-        return delta
+        return chunks
     }
 }
 
@@ -398,7 +433,8 @@ enum MessageExtractor {
         in window: AXUIElement,
         content: AXUIElement? = nil,
         tailLimit: Int = 4,
-        checkStop: Bool = false
+        checkStop: Bool = false,
+        ignoredPrompts: [String] = []
     ) -> LiveMessageSnapshot {
         let root = content ?? GeminiAX.contentContainer(in: window) ?? window
         var rows: [AXUIElement] = []
@@ -431,7 +467,7 @@ enum MessageExtractor {
             parsed.append((y: y, part: part, row: row, approval: approval))
         }
 
-        let chosenEntry = latestAssistantEntry(parsed)
+        let chosenEntry = latestAssistantEntry(parsed, ignoredPrompts: ignoredPrompts)
         var chosen = chosenEntry?.part ?? ExtractedTurn(
             thoughtText: "",
             answerText: "",
@@ -484,13 +520,28 @@ enum MessageExtractor {
         return value < 0.98
     }
 
-    static func latestAssistant(_ parsed: [(y: CGFloat, part: ExtractedTurn)]) -> ExtractedTurn {
-        let copies = parsed.filter(\.part.hasCopyResponse)
-        let pool = (copies.isEmpty ? parsed : copies).filter { item in
+    static func latestAssistant(
+        _ parsed: [(y: CGFloat, part: ExtractedTurn)],
+        ignoredPrompts: [String] = []
+    ) -> ExtractedTurn {
+        let candidates = parsed.filter { item in
             let text = item.part.thoughtText + item.part.answerText
-            return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isDisclaimer(text)
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isDisclaimer(text) else {
+                return false
+            }
+            return !isUserPrompt(item.part, ignoredPrompts: ignoredPrompts)
         }
-        return pool.max { lhs, rhs in lhs.y < rhs.y }?.part ?? ExtractedTurn(
+        let copies = candidates.filter(\.part.hasCopyResponse)
+        if let newestCopy = copies.max(by: { $0.y < $1.y }) {
+            let newerThinking = candidates.filter {
+                !$0.part.hasCopyResponse && $0.y > newestCopy.y && !$0.part.thoughtText.isEmpty
+            }
+            if let active = newerThinking.max(by: { $0.y < $1.y }) {
+                return active.part
+            }
+            return newestCopy.part
+        }
+        return candidates.max { lhs, rhs in lhs.y < rhs.y }?.part ?? ExtractedTurn(
             thoughtText: "",
             answerText: "",
             hasCopyResponse: false,
@@ -499,14 +550,148 @@ enum MessageExtractor {
     }
 
     private static func latestAssistantEntry(
-        _ parsed: [(y: CGFloat, part: ExtractedTurn, row: AXUIElement, approval: ApprovalRequest?)]
+        _ parsed: [(y: CGFloat, part: ExtractedTurn, row: AXUIElement, approval: ApprovalRequest?)],
+        ignoredPrompts: [String] = []
     ) -> (y: CGFloat, part: ExtractedTurn, row: AXUIElement, approval: ApprovalRequest?)? {
-        let copies = parsed.filter(\.part.hasCopyResponse)
-        let pool = (copies.isEmpty ? parsed : copies).filter { item in
+        let candidates = parsed.filter { item in
             let text = item.part.thoughtText + item.part.answerText
-            return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isDisclaimer(text)
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isDisclaimer(text) else {
+                return false
+            }
+            return !isUserPrompt(item.part, ignoredPrompts: ignoredPrompts)
         }
-        return pool.max { lhs, rhs in lhs.y < rhs.y }
+        let copies = candidates.filter(\.part.hasCopyResponse)
+        if let newestCopy = copies.max(by: { $0.y < $1.y }) {
+            let newerThinking = candidates.filter {
+                !$0.part.hasCopyResponse && $0.y > newestCopy.y && !$0.part.thoughtText.isEmpty
+            }
+            if let active = newerThinking.max(by: { $0.y < $1.y }) {
+                return active
+            }
+            return newestCopy
+        }
+        return candidates.max { lhs, rhs in lhs.y < rhs.y }
+    }
+
+    /// User prompt rows never carry `Copy response` or thought steps. When a long
+    /// prompt pushes the prior assistant row out of the virtualized tail, exclude
+    /// the user row so it can never be emitted as the assistant reply.
+    static func isUserPrompt(_ part: ExtractedTurn, ignoredPrompts: [String]) -> Bool {
+        if part.hasCopyResponse || !part.thoughtText.isEmpty { return false }
+        let answer = part.answerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if answer.isEmpty { return false }
+        if isPromptEnvelope(answer) { return true }
+        return ignoredPrompts.contains { matchesSubmittedPrompt(answer, prompt: $0) }
+    }
+
+    static func isPromptEnvelope(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[Working Directory:")
+            || trimmed.hasPrefix("<t3_code_instructions>")
+            || trimmed.hasPrefix("<user_request>") {
+            return true
+        }
+        if trimmed.contains("<t3_code_instructions>") && trimmed.contains("</t3_code_instructions>") {
+            return true
+        }
+        if trimmed.contains("<pull_request_linking>") && trimmed.contains("</pull_request_linking>") {
+            return true
+        }
+        if trimmed.contains("<t3_context ") && trimmed.contains("</t3_context>") {
+            return true
+        }
+        return false
+    }
+
+    static func matchesSubmittedPrompt(_ candidate: String, prompt: String) -> Bool {
+        let rawCandidate = normalizePromptText(candidate, stripAngleTags: false)
+        let rawPrompt = normalizePromptText(prompt, stripAngleTags: false)
+        guard !rawCandidate.isEmpty, !rawPrompt.isEmpty else { return false }
+        if rawCandidate == rawPrompt { return true }
+        let normCandidate = normalizePromptText(candidate, stripAngleTags: true)
+        let normPrompt = normalizePromptText(prompt, stripAngleTags: true)
+        guard !normCandidate.isEmpty, !normPrompt.isEmpty else { return false }
+        if normCandidate == normPrompt { return true }
+        if normCandidate.count >= 24 && (normPrompt.contains(normCandidate) || normCandidate.contains(normPrompt)) {
+            return true
+        }
+        if normCandidate.count >= 40 && normPrompt.count >= 40 {
+            var shared = 0
+            for (lhs, rhs) in zip(normCandidate, normPrompt) {
+                if lhs != rhs { break }
+                shared += 1
+                if shared >= 40 { return true }
+            }
+        }
+        return false
+    }
+
+    private static func normalizePromptText(_ text: String, stripAngleTags: Bool) -> String {
+        var working = text
+        if stripAngleTags {
+            working = stripShortAngleTags(working)
+        }
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(working.unicodeScalars.count)
+        var lastWasSpace = true
+        for scalar in working.lowercased().unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                if !lastWasSpace {
+                    scalars.append(" ")
+                    lastWasSpace = true
+                }
+                continue
+            }
+            switch scalar {
+            case "#", "*", "`", "_", "~", ">", "•", "-":
+                if !lastWasSpace {
+                    scalars.append(" ")
+                    lastWasSpace = true
+                }
+            default:
+                scalars.append(scalar)
+                lastWasSpace = false
+            }
+        }
+        var normalized = String(scalars)
+        if normalized.hasSuffix(" ") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    private static func stripShortAngleTags(_ text: String) -> String {
+        guard text.contains("<") else { return text }
+        var output = ""
+        output.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            if text[index] == "<" {
+                var cursor = text.index(after: index)
+                var length = 0
+                var closed: String.Index?
+                while cursor < text.endIndex && length < 64 {
+                    let ch = text[cursor]
+                    if ch == ">" {
+                        closed = cursor
+                        break
+                    }
+                    if ch == "\n" || ch == "\r" || ch == "<" {
+                        break
+                    }
+                    cursor = text.index(after: cursor)
+                    length += 1
+                }
+                if let end = closed, length > 0 {
+                    output.append(" ")
+                    index = text.index(after: end)
+                    continue
+                }
+            }
+            output.append(text[index])
+            index = text.index(after: index)
+        }
+        return output
     }
 
     static func extractApproval(from node: MessageNode) -> ApprovalRequest? {
@@ -928,7 +1113,7 @@ enum MessageExtractor {
             return
         }
         if node.role == "AXButton" {
-            if node.identifier == "copy-button" || isCopyLabel(node.description) || isCopyLabel(node.title) {
+            if isResponseCopyButton(node) || isAuxiliaryCopyLabel(node.description) || isAuxiliaryCopyLabel(node.title) {
                 return
             }
             let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -976,19 +1161,25 @@ enum MessageExtractor {
         return nil
     }
 
-    private static func containsCopyResponse(_ node: MessageNode) -> Bool {
-        if node.role == "AXButton" {
-            if node.identifier == "copy-button" { return true }
-            if isCopyLabel(node.description) || isCopyLabel(node.title) { return true }
+    private static func isResponseCopyButton(_ node: MessageNode) -> Bool {
+        guard node.role == "AXButton" else { return false }
+        let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = node.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isCopyLabel(description) || isCopyLabel(title) { return true }
+        if node.identifier == "copy-button" {
+            return !isAuxiliaryCopyLabel(description) && !isAuxiliaryCopyLabel(title)
         }
+        return false
+    }
+
+    private static func containsCopyResponse(_ node: MessageNode) -> Bool {
+        if isResponseCopyButton(node) { return true }
         return node.children.contains(where: containsCopyResponse)
     }
 
     private static func isToolbarNode(_ node: MessageNode) -> Bool {
         if node.role == "AXButton" {
-            if node.identifier == "copy-button" || isCopyLabel(node.description) || isCopyLabel(node.title) {
-                return true
-            }
+            if isResponseCopyButton(node) { return true }
             if isToolbarLabel(node.description) || isToolbarLabel(node.identifier) || isToolbarLabel(node.title) {
                 return true
             }
@@ -1000,8 +1191,11 @@ enum MessageExtractor {
         let description = node.description.trimmingCharacters(in: .whitespacesAndNewlines)
         let value = node.value.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = node.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if node.identifier == "copy-button" || isCopyLabel(description) || isCopyLabel(title) {
+        if isResponseCopyButton(node) {
             draft.hasCopy = true
+            return
+        }
+        if isAuxiliaryCopyLabel(description) || isAuxiliaryCopyLabel(title) {
             return
         }
         if description.contains("```") || node.identifier.contains("code-widget") {
@@ -1177,7 +1371,13 @@ enum MessageExtractor {
 
     private static func isCopyLabel(_ text: String) -> Bool {
         let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return folded == "copy response" || folded == "copy" || folded == "复制" || folded == "复制回复"
+        return folded == "copy response" || folded == "复制回复"
+    }
+
+    private static func isAuxiliaryCopyLabel(_ text: String) -> Bool {
+        let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return folded == "copy" || folded == "复制" || folded == "copy table" || folded == "复制表格"
+            || folded == "copy code" || folded == "复制代码"
     }
 
     private static func isToolbarLabel(_ text: String) -> Bool {
