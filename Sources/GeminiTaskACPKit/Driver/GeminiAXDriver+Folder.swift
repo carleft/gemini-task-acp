@@ -102,19 +102,12 @@ extension LiveGeminiAXDriver {
         return DesktopSnapshot(geminiState: state, previousApp: previous, previousFocus: focus)
     }
     func restoreDesktop(_ snapshot: DesktopSnapshot, app: NSRunningApplication, application: AXUIElement) {
+        let geminiFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+        guard !geminiFront else { return }
         if snapshot.geminiState == "minimized", let window = GeminiAX.mainWindow(in: application) {
             _ = axSet(window, kAXMinimizedAttribute, kCFBooleanTrue)
         } else if snapshot.geminiState == "hidden" {
             _ = axSet(application, kAXHiddenAttribute, kCFBooleanTrue)
-        }
-        if let prevApp = snapshot.previousApp,
-           prevApp.bundleIdentifier != GeminiAX.bundleID,
-           prevApp.processIdentifier != app.processIdentifier,
-           !prevApp.isTerminated {
-            _ = prevApp.activate()
-            if let focus = snapshot.previousFocus {
-                _ = axSet(focus, kAXFocusedAttribute, kCFBooleanTrue)
-            }
         }
     }
     func quickString(_ element: AXUIElement, _ name: String) -> String {
@@ -158,6 +151,18 @@ extension LiveGeminiAXDriver {
         }
         let snapshot = captureDesktop(app: app, window: window)
         defer { restoreDesktop(snapshot, app: app, application: application) }
+        let connected = try preservingFocus("connectFolder", settleMs: 60) {
+            try connectFolderMenu(app: app, application: application, button: button, mountDir: mountDir)
+        }
+        guard connected else { throw DriverError(message: "点选文件夹菜单失败") }
+    }
+
+    private func connectFolderMenu(
+        app: NSRunningApplication,
+        application: AXUIElement,
+        button: AXUIElement,
+        mountDir: String
+    ) throws -> Bool {
         let finished = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
             // This action stays open until the menu is dismissed, so it keeps its own longer timeout.
@@ -206,10 +211,10 @@ extension LiveGeminiAXDriver {
         }
         guard axPress(match) == .success else {
             _ = finished.wait(timeout: .now() + 3)
-            throw DriverError(message: "点选文件夹菜单失败")
+            return false
         }
         _ = finished.wait(timeout: .now() + 3)
-        _ = acceptFolderSheet(application: application, folderName: URL(fileURLWithPath: mountDir).lastPathComponent)
+        return acceptFolderSheet(application: application, folderName: URL(fileURLWithPath: mountDir).lastPathComponent)
     }
     func acceptFolderSheet(application: AXUIElement, folderName: String) -> Bool {
         var sheet: AXUIElement?
@@ -241,8 +246,9 @@ extension LiveGeminiAXDriver {
     ] as CFArray
     func dismissBackupFast(in root: AXUIElement) -> Bool {
         guard let button = findBackupContinueFast(in: root, depth: 0) else { return false }
-        guard axPress(button) == .success else { return false }
-        return true
+        return preservingFocus("dismissBackupFast") {
+            axPress(button) == .success
+        }
     }
     func findBackupContinueFast(in element: AXUIElement, depth: Int) -> AXUIElement? {
         if depth > 12 { return nil }

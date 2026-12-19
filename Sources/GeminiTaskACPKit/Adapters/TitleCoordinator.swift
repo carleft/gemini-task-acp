@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Sidebar title sync for one ACP server.
@@ -37,11 +38,62 @@ final class TitleCoordinator {
     private var configureGeneration: UInt64 = 0
     private var isRenameBlocked: () -> Bool = { false }
     private var noteLine: (String) -> Void = { StderrLog.write($0) }
+    private var allowBackgroundAutoRename: () -> Bool = TitleCoordinator.defaultAllowBackgroundAutoRename
+    private var isGeminiFrontmost: () -> Bool = TitleCoordinator.defaultIsGeminiFrontmost
+    private var geminiIsRunning: () -> Bool = TitleCoordinator.defaultGeminiIsRunning
 
     init(sessions: SessionStore, driver: AgentDriver, mock: Bool) {
         self.sessions = sessions
         self.driver = driver
         self.mock = mock
+        // Fake drivers used by unit tests never touch Gemini AX, so they must not
+        // inherit the live background-rename focus gate or query the running app.
+        if !(driver is LiveGeminiAXDriver) {
+            allowBackgroundAutoRename = { true }
+        }
+    }
+
+    /// Unit tests can inject background-rename policy without env vars.
+    func configureBackgroundRename(
+        allowBackgroundAutoRename: (() -> Bool)? = nil,
+        isGeminiFrontmost: (() -> Bool)? = nil,
+        geminiIsRunning: (() -> Bool)? = nil
+    ) {
+        if let allowBackgroundAutoRename {
+            self.allowBackgroundAutoRename = allowBackgroundAutoRename
+        }
+        if let isGeminiFrontmost {
+            self.isGeminiFrontmost = isGeminiFrontmost
+        }
+        if let geminiIsRunning {
+            self.geminiIsRunning = geminiIsRunning
+        }
+    }
+
+    private static func defaultAllowBackgroundAutoRename() -> Bool {
+        let raw = ProcessInfo.processInfo.environment["GEMINI_TASK_ACP_AUTO_RENAME"]?.lowercased() ?? ""
+        switch raw {
+        case "1", "true", "yes", "on":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func defaultIsGeminiFrontmost() -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        return front.bundleIdentifier == GeminiAX.bundleID
+    }
+
+    private static func defaultGeminiIsRunning() -> Bool {
+        GeminiAX.runningApplication() != nil
+    }
+
+    private func shouldAllowBackgroundRename() -> Bool {
+        if allowBackgroundAutoRename() { return true }
+        if isGeminiFrontmost() { return true }
+        if !geminiIsRunning() { return true }
+        return false
     }
 
     deinit {
@@ -399,6 +451,15 @@ final class TitleCoordinator {
             guard sessions.get(sessionId)?.lastSyncedTitle != title else {
                 if !fromWatcher {
                     note("rename skipped reason=unchanged")
+                }
+                finishExplicit(sessionId, explicitToken)
+                return
+            }
+            if explicitToken == 0, !shouldAllowBackgroundRename() {
+                if fromWatcher {
+                    clearWatcherAttempt(sessionId)
+                } else {
+                    note("rename skipped reason=background-guard")
                 }
                 finishExplicit(sessionId, explicitToken)
                 return

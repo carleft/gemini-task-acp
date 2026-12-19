@@ -16,16 +16,20 @@ extension LiveGeminiAXDriver {
     }
 
     func focusImpl(_ chatUUID: String) throws {
-        let context = try requireApp()
-        let search = findConversation(chatUUID, application: context.application)
-        defer { restoreScroll(application: context.application, search: search) }
-        guard let item = search.item else {
-            throw DriverError(message: "侧栏没有会话 \(chatUUID)")
+        try preservingFocus("focusImpl", settleMs: 40) {
+            let context = try requireApp()
+            let search = findConversation(chatUUID, application: context.application)
+            defer { restoreScroll(application: context.application, search: search) }
+            guard let item = search.item else {
+                throw DriverError(message: "侧栏没有会话 \(chatUUID)")
+            }
+            guard axPress(item) == .success else {
+                throw DriverError(message: "侧栏选中会话失败")
+            }
+            cache.clearConversationRefs()
+            cache.selectedChatUUID = chatUUID
+            cache.selectedSidebarButton = item
         }
-        _ = axPress(item)
-        cache.clearConversationRefs()
-        cache.selectedChatUUID = chatUUID
-        cache.selectedSidebarButton = item
     }
     func renameImpl(chatUUID: String, title: String) -> Bool {
         renameError = ""

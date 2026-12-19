@@ -113,20 +113,28 @@ extension LiveGeminiAXDriver {
     }
 
     func resolveToolImpl(allow: Bool) -> Bool {
-        guard let app = GeminiAX.runningApplication() else { return false }
-        guard let (application, window) = cachedWindow(for: app) else { return false }
-        let card = findSheetToolCard(in: window)
-            ?? findToolCard(inRows: cache.lastTailRows)
-            ?? findToolCard(in: window)
-        guard let card else { return false }
-        let button = allow ? card.allow : card.deny
-        guard let button else { return false }
-        guard axPress(button) == .success else { return false }
-        pressDecisionSheet(application: application, allow: allow)
-        return true
+        preservingFocus("resolveToolImpl", settleMs: 40) {
+            guard let app = GeminiAX.runningApplication() else { return false }
+            guard let (application, window) = cachedWindow(for: app) else { return false }
+            let card = findSheetToolCard(in: window)
+                ?? findToolCard(inRows: cache.lastTailRows)
+                ?? findToolCard(in: window)
+            guard let card else { return false }
+            let button = allow ? card.allow : card.deny
+            guard let button else { return false }
+            guard axPress(button) == .success else { return false }
+            pressDecisionSheet(application: application, allow: allow)
+            return true
+        }
     }
     /// A folder Allow can open a second AXSheet. Apply the same decision when that sheet shows up.
     func pressDecisionSheet(application: AXUIElement, allow: Bool) {
+        preservingFocus("pressDecisionSheet", settleMs: 40) {
+            pressDecisionSheetImpl(application: application, allow: allow)
+        }
+    }
+
+    private func pressDecisionSheetImpl(application: AXUIElement, allow: Bool) {
         let deadline = Date().addingTimeInterval(1.0)
         var quiet = 0
         while Date() < deadline && quiet < 8 {
