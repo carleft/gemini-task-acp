@@ -70,6 +70,30 @@ enum RuntimeConfig {
         return seconds
     }
 
+    /// `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE` in seconds. Used when the proto reports `.complete` or `.stopped`.
+    static func dbCompleteSettleInterval(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
+        guard let raw = first(
+            ["GEMINI_TASK_ACP_DB_COMPLETE_SETTLE"],
+            environment: environment
+        )?.value,
+        let seconds = TimeInterval(raw),
+        seconds > 0 else { return 0.15 }
+        return seconds
+    }
+
+    /// `GEMINI_TASK_ACP_DB_THOUGHTS` — default `true`. `0` / `false` / `no` / `off` disables DB thoughts.
+    static func dbThoughtsEnabled(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        guard let raw = first(["GEMINI_TASK_ACP_DB_THOUGHTS"], environment: environment)?.value.lowercased() else {
+            return true
+        }
+        switch raw {
+        case "0", "false", "no", "off":
+            return false
+        default:
+            return true
+        }
+    }
+
     /// `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` — `0` / `false` / `no` disables interactive Keychain prompts.
     static func keychainInteractionAllowed(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         guard let raw = first(["GEMINI_TASK_ACP_KEYCHAIN_INTERACTION"], environment: environment)?.value.lowercased() else {

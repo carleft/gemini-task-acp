@@ -29,13 +29,25 @@ struct ProbeDBSample: Equatable {
     var stopVisible: Bool?
     var hasCopyResponse: Bool?
     var error: String?
+    var completenessLabel: String? = nil
+    var segmentLabel: String? = nil
+    var wasStopped: Bool? = nil
+    var abortReasonLabel: String? = nil
+    var deliveryStatusLabel: String? = nil
+    var waitingForUser: Bool? = nil
+    var hasToolConsentBlock: Bool? = nil
+    var hasElicitationsBlock: Bool? = nil
+    var goalStatusLabel: String? = nil
+    var thoughtChars: Int? = nil
+    var modelName: String? = nil
+    var completionSignal: String? = nil
 
     func jsonObject() -> [String: Any] {
         var varints: [String: Any] = [:]
         for key in topLevelVarints.keys.sorted() {
             varints[String(key)] = NSNumber(value: topLevelVarints[key] ?? 0)
         }
-        return [
+        var object: [String: Any] = [
             "sample": sample,
             "elapsedMs": elapsedMs,
             "pk": pk.map { NSNumber(value: $0) } ?? NSNull(),
@@ -52,8 +64,23 @@ struct ProbeDBSample: Equatable {
             "topLevelVarints": varints,
             "stopVisible": stopVisible.map { $0 as Any } ?? NSNull(),
             "hasCopyResponse": hasCopyResponse.map { $0 as Any } ?? NSNull(),
+            "completenessState": completenessLabel ?? NSNull(),
+            "segmentType": segmentLabel ?? NSNull(),
+            "wasStopped": wasStopped.map { $0 as Any } ?? NSNull(),
+            "abortReason": abortReasonLabel ?? NSNull(),
+            "deliveryStatus": deliveryStatusLabel ?? NSNull(),
+            "waitingForUser": waitingForUser.map { $0 as Any } ?? NSNull(),
+            "hasToolConsentBlock": hasToolConsentBlock.map { $0 as Any } ?? NSNull(),
+            "hasElicitationsBlock": hasElicitationsBlock.map { $0 as Any } ?? NSNull(),
+            "goalStatus": goalStatusLabel ?? NSNull(),
+            "thoughtChars": thoughtChars.map { NSNumber(value: $0) } ?? NSNull(),
+            "completionSignal": completionSignal ?? NSNull(),
             "error": error ?? NSNull(),
         ]
+        if let modelName, !modelName.isEmpty {
+            object["modelName"] = modelName
+        }
+        return object
     }
 
     func text() -> String {
@@ -65,7 +92,14 @@ struct ProbeDBSample: Equatable {
         }
         let stop = stopVisible.map { $0 ? "1" : "0" } ?? "-"
         let copy = hasCopyResponse.map { $0 ? "1" : "0" } ?? "-"
-        var line = "sample=\(sample) elapsedMs=\(elapsedMs) pk=\(pk.map(String.init) ?? "-") opt=\(opt.map(String.init) ?? "-") idx=\(messageIndex.map(String.init) ?? "-") bytes=\(byteSize.map(String.init) ?? "-") rows=\(rowCount.map(String.init) ?? "-") cipher=\(cipherBytes.map(String.init) ?? "-") plain=\(plainBytes.map(String.init) ?? "-") chars=\(textChars.map(String.init) ?? "-") act=\(activityBlockCount.map(String.init) ?? "-") t19=\(thought19Count.map(String.init) ?? "-") t21=\(thought21Count.map(String.init) ?? "-") varints=\(varints) stop=\(stop) copy=\(copy)"
+        let stopped = wasStopped.map { $0 ? "1" : "0" } ?? "-"
+        let wait = waitingForUser.map { $0 ? "1" : "0" } ?? "-"
+        let consent = hasToolConsentBlock.map { $0 ? "1" : "0" } ?? "-"
+        let elicit = hasElicitationsBlock.map { $0 ? "1" : "0" } ?? "-"
+        var line = "sample=\(sample) elapsedMs=\(elapsedMs) pk=\(pk.map(String.init) ?? "-") opt=\(opt.map(String.init) ?? "-") idx=\(messageIndex.map(String.init) ?? "-") bytes=\(byteSize.map(String.init) ?? "-") rows=\(rowCount.map(String.init) ?? "-") cipher=\(cipherBytes.map(String.init) ?? "-") plain=\(plainBytes.map(String.init) ?? "-") chars=\(textChars.map(String.init) ?? "-") act=\(activityBlockCount.map(String.init) ?? "-") t19=\(thought19Count.map(String.init) ?? "-") t21=\(thought21Count.map(String.init) ?? "-") varints=\(varints) stop=\(stop) copy=\(copy) comp=\(completenessLabel ?? "-") seg=\(segmentLabel ?? "-") stopped=\(stopped) abort=\(abortReasonLabel ?? "-") deliv=\(deliveryStatusLabel ?? "-") wait=\(wait) consent=\(consent) elicit=\(elicit) goal=\(goalStatusLabel ?? "-") thChars=\(thoughtChars.map(String.init) ?? "-")"
+        if let modelName, !modelName.isEmpty {
+            line += " model=\(modelName)"
+        }
         if let error, !error.isEmpty {
             line += " error=\(error)"
         }
@@ -228,7 +262,19 @@ enum ProbeDBCommand {
                 topLevelVarints: snapshot.topLevelVarints,
                 stopVisible: stopVisible,
                 hasCopyResponse: hasCopyResponse,
-                error: nil
+                error: nil,
+                completenessLabel: snapshot.completenessLabel,
+                segmentLabel: snapshot.segmentLabel,
+                wasStopped: snapshot.wasStopped,
+                abortReasonLabel: snapshot.abortReasonLabel,
+                deliveryStatusLabel: snapshot.deliveryStatusLabel,
+                waitingForUser: snapshot.waitingForUser,
+                hasToolConsentBlock: snapshot.hasToolConsentBlock,
+                hasElicitationsBlock: snapshot.hasElicitationsBlock,
+                goalStatusLabel: snapshot.goalStatusLabel,
+                thoughtChars: snapshot.thoughtChars,
+                modelName: snapshot.modelName,
+                completionSignal: snapshot.completionSignal.label
             )
         case .noNewRow:
             return ProbeDBSample(

@@ -21,6 +21,14 @@ final class ArgoCryptTests {
         try testChatMessageEdgeCases()
         try testChatMessageUnknownFieldsSkipped()
         testChatMessageErrors()
+        try testChatMessageCompletionSignals()
+        try testChatMessageDeliveryStatus()
+        try testChatMessageBlocks()
+        try testChatMessageThinkingState()
+        try testChatMessageRemyProcessingStates()
+        try testChatMessageTimestampAndModelName()
+        try testChatMessageMalformedNestedFields()
+        try testChatMessagePhase2RegressionGuards()
     }
 
     func testProtobufWireReaderValues() throws {
@@ -598,6 +606,564 @@ final class ArgoCryptTests {
         expectChatError(.malformedProtobuf(.malformedVarint)) {
             _ = try ChatMessageProto.decode(Data([0x10] + Array(repeating: 0x80, count: 9) + [0x02]))
         }
+    }
+
+    func testChatMessageCompletionSignals() throws {
+        let unknown = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(messageUUID: "m", text: "answer", chatUUID: "c")
+        )
+        XCTAssertEqual(unknown.completionSignal, .unknown)
+        XCTAssertEqual(unknown.role, .unspecified)
+        XCTAssertEqual(unknown.segmentType, .unspecified)
+        XCTAssertEqual(unknown.completenessState, .unspecified)
+        XCTAssertEqual(unknown.abortReason, .unspecified)
+        XCTAssertEqual(unknown.completionSignal.label, "unknown")
+
+        let partial = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .partial
+        ))
+        XCTAssertEqual(partial.completenessState, .partial)
+        XCTAssertEqual(partial.completionSignal, .streaming)
+
+        let complete = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete
+        ))
+        XCTAssertEqual(complete.completenessState, .complete)
+        XCTAssertEqual(complete.completionSignal, .complete)
+
+        let partialSegment = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            segmentType: .partial
+        ))
+        XCTAssertEqual(partialSegment.segmentType, .partial)
+        XCTAssertEqual(partialSegment.completionSignal, .streaming)
+
+        let finalSegment = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            segmentType: .final
+        ))
+        XCTAssertEqual(finalSegment.segmentType, .final)
+        XCTAssertEqual(finalSegment.completionSignal, .complete)
+
+        let stopped = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            wasStopped: true
+        ))
+        XCTAssertTrue(stopped.wasStopped)
+        XCTAssertEqual(stopped.completionSignal, .stopped)
+
+        let aborted = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            abortReason: .userStopped
+        ))
+        XCTAssertEqual(aborted.abortReason, .userStopped)
+        XCTAssertEqual(aborted.abortReason.label, "user_stopped")
+        XCTAssertEqual(aborted.completionSignal, .stopped)
+
+        let unknownAbort = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            abortReason: .unknown(42)
+        ))
+        XCTAssertEqual(unknownAbort.abortReason, .unknown(42))
+        XCTAssertEqual(unknownAbort.abortReason.rawValue, 42)
+        XCTAssertTrue(unknownAbort.hasNonUserAbort)
+        XCTAssertFalse(unknownAbort.completionSignal == .stopped)
+
+        let agentRole = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            role: .agent
+        ))
+        XCTAssertEqual(agentRole.role, .agent)
+        XCTAssertEqual(agentRole.role.rawValue, 2)
+        XCTAssertEqual(agentRole.role.label, "agent")
+
+        XCTAssertEqual(ChatMessageRole(raw: 6), .pcontext)
+        XCTAssertEqual(ChatMessageRole(raw: 7), .sianProfile)
+        XCTAssertEqual(ChatMessageRole(raw: 9), .error)
+        XCTAssertEqual(ChatMessageRole(raw: 123), .unknown(123))
+        XCTAssertEqual(ChatMessageRole(raw: 123).label, "unknown(123)")
+        XCTAssertEqual(ChatMessageSegmentType(raw: 99), .unknown(99))
+        XCTAssertEqual(ChatMessageCompletenessState(raw: 99), .unknown(99))
+        XCTAssertEqual(ChatMessageAbortReason(raw: 5), .serverResponseAborted)
+        XCTAssertEqual(ChatMessageAbortReason(raw: 5).rawValue, 5)
+        XCTAssertEqual(RemyGoalStatus(raw: 4), .running)
+        XCTAssertEqual(RemyGoalStatus(raw: 4).label, "running")
+        XCTAssertEqual(RemyGoalStatus(raw: 9), .unknown(9))
+        XCTAssertEqual(
+            ChatMessageDeliveryStatus.pending(retryCount: 2).label,
+            "pending(retry:2)"
+        )
+        XCTAssertEqual(
+            ChatMessageDeliveryStatus.failed(message: "secret body", retryable: true, isAuthError: false).label,
+            "failed(retryable:true,auth:false)"
+        )
+    }
+
+    func testChatMessageDeliveryStatus() throws {
+        let pending = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            deliveryStatus: .pending(retryCount: 3)
+        ))
+        XCTAssertEqual(pending.deliveryStatus, .pending(retryCount: 3))
+        XCTAssertNil(pending.deliveryFailureMessage)
+        XCTAssertEqual(pending.completionSignal, .streaming)
+
+        let delivered = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            deliveryStatus: .delivered(messageIndex: 7)
+        ))
+        XCTAssertEqual(delivered.deliveryStatus, .delivered(messageIndex: 7))
+        XCTAssertNil(delivered.deliveryFailureMessage)
+        XCTAssertEqual(delivered.completionSignal, .complete)
+
+        let failed = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            deliveryStatus: .failed(message: "network down", retryable: true, isAuthError: false)
+        ))
+        XCTAssertEqual(
+            failed.deliveryStatus,
+            .failed(message: "network down", retryable: true, isAuthError: false)
+        )
+        XCTAssertEqual(failed.deliveryFailureMessage, "network down")
+
+        let authFailed = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            deliveryStatus: .failed(message: "", retryable: false, isAuthError: true)
+        ))
+        XCTAssertEqual(authFailed.deliveryFailureMessage, "delivery failed")
+        XCTAssertEqual(authFailed.completionSignal, .unknown)
+    }
+
+    func testChatMessageBlocks() throws {
+        let consent = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            messageTree: ChatMessageProto.encodeMessageTreeForTesting(hasToolConsentBlock: true)
+        ))
+        XCTAssertEqual(consent.thoughtField19Count, 1)
+        XCTAssertTrue(consent.hasToolConsentBlock)
+        XCTAssertFalse(consent.hasElicitationsBlock)
+        XCTAssertFalse(consent.waitingForUserFromDB)
+        XCTAssertEqual(consent.completionSignal, .streaming)
+
+        let elicitation = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            messageTree: ChatMessageProto.encodeMessageTreeForTesting(hasElicitationsBlock: true)
+        ))
+        XCTAssertFalse(elicitation.hasToolConsentBlock)
+        XCTAssertTrue(elicitation.hasElicitationsBlock)
+        XCTAssertTrue(elicitation.waitingForUserFromDB)
+        XCTAssertEqual(elicitation.completionSignal, .streaming)
+
+        let both = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            messageTree: ChatMessageProto.encodeMessageTreeForTesting(
+                hasToolConsentBlock: true,
+                hasElicitationsBlock: true
+            )
+        ))
+        XCTAssertTrue(both.hasToolConsentBlock)
+        XCTAssertTrue(both.hasElicitationsBlock)
+        XCTAssertTrue(both.waitingForUserFromDB)
+
+        let emptyTree = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            messageTree: Data()
+        ))
+        XCTAssertEqual(emptyTree.thoughtField19Count, 1)
+        XCTAssertFalse(emptyTree.hasToolConsentBlock)
+        XCTAssertFalse(emptyTree.hasElicitationsBlock)
+        XCTAssertEqual(emptyTree.completionSignal, .complete)
+    }
+
+    func testChatMessageThinkingState() throws {
+        let state = ChatMessageProto.encodeThinkingStateForTesting(
+            header: "  Checking files  ",
+            body: "Reading the repository",
+            snippet: "snippet",
+            steps: [
+                ChatMessageProto.encodeThoughtStepForTesting(
+                    header: "Step one",
+                    toolHeader: "Tool header",
+                    toolName: "grep",
+                    body: "Searching sources"
+                )
+            ]
+        )
+        let duplicate = ChatMessageProto.encodeThinkingStateForTesting(
+            header: "Checking files",
+            body: "   ",
+            snippet: "Reading the repository"
+        )
+        let decoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            thinkingStates: [state, duplicate]
+        ))
+        XCTAssertEqual(decoded.thoughtField21Count, 2)
+        XCTAssertEqual(decoded.thoughtLines, [
+            "Checking files",
+            "Reading the repository",
+            "snippet",
+            "Step one",
+            "Tool header",
+            "grep",
+            "Searching sources",
+        ])
+        XCTAssertEqual(decoded.thoughtText, decoded.thoughtLines.joined(separator: "\n"))
+
+        var invalidState = Data()
+        ProtobufWireWriter.appendString(1, "Valid header", to: &invalidState)
+        ProtobufWireWriter.appendBytes(2, Data([0xFF, 0xFE]), to: &invalidState)
+        let invalid = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            thinkingStates: [invalidState]
+        ))
+        XCTAssertEqual(invalid.text, "answer")
+        XCTAssertEqual(invalid.thoughtText, "Valid header")
+    }
+
+    func testChatMessageRemyProcessingStates() throws {
+        let tools = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            toolCalls: [
+                (summary: "Listed project files", explanation: "verbose explanation", name: "list_dir"),
+                (summary: nil, explanation: "only explanation", name: "run_command"),
+                (summary: nil, explanation: "fallback explanation", name: nil),
+            ],
+            modelThoughtSummary: "Model thought summary",
+            summary: "Block summary"
+        )
+        let milestones = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            modelThoughtText: "Long thought text",
+            milestoneSummaries: ["Milestone one", "Milestone two"]
+        )
+        let textOnly = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            modelThoughtText: "Only thought text"
+        )
+        let decoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            remyProcessingStates: [tools, milestones, textOnly]
+        ))
+        XCTAssertEqual(decoded.activityBlockCount, 3)
+        XCTAssertEqual(decoded.thoughtLines, [
+            "Listed project files",
+            "run_command",
+            "fallback explanation",
+            "Model thought summary",
+            "Block summary",
+            "Milestone one",
+            "Milestone two",
+            "Only thought text",
+        ])
+
+        let running = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .running)
+            ]
+        ))
+        XCTAssertEqual(running.latestGoalStatus, .running)
+        XCTAssertEqual(running.completionSignal, .streaming)
+
+        let blocked = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .blocked)
+            ]
+        ))
+        XCTAssertEqual(blocked.latestGoalStatus, .blocked)
+        XCTAssertEqual(blocked.completionSignal, .streaming)
+
+        let done = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .running),
+                ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .done),
+            ]
+        ))
+        XCTAssertEqual(done.latestGoalStatus, .done)
+        XCTAssertEqual(done.completionSignal, .complete)
+
+        let waiting = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(browserActuationState: 2)
+            ]
+        ))
+        XCTAssertEqual(waiting.latestBrowserActuationState, 2)
+        XCTAssertTrue(waiting.browserWaitingForUser)
+        XCTAssertTrue(waiting.waitingForUserFromDB)
+        XCTAssertEqual(waiting.completionSignal, .streaming)
+
+        let cleared = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(browserActuationState: 8),
+                ChatMessageProto.encodeRemyProcessingStateForTesting(browserActuationState: 4),
+            ]
+        ))
+        XCTAssertEqual(cleared.latestBrowserActuationState, 4)
+        XCTAssertFalse(cleared.browserWaitingForUser)
+        XCTAssertFalse(cleared.waitingForUserFromDB)
+        XCTAssertEqual(cleared.completionSignal, .complete)
+
+        let completeTask = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(isTaskComplete: true)
+            ]
+        ))
+        XCTAssertTrue(completeTask.remyTaskComplete)
+
+        let manyCalls: [(summary: String?, explanation: String?, name: String?)] = (0..<300).map { index in
+            ("Tool call \(index)", nil, nil)
+        }
+        let capped = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(toolCalls: manyCalls)
+            ]
+        ))
+        XCTAssertEqual(capped.thoughtLines.count, 256)
+        XCTAssertEqual(capped.thoughtLines.last, "Tool call 255")
+    }
+
+    func testChatMessageTimestampAndModelName() throws {
+        let varintTimestamp = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            timestamp: 1_700_000_123
+        ))
+        XCTAssertEqual(varintTimestamp.timestamp, 1_700_000_123)
+
+        var timestampMessage = ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c"
+        )
+        ProtobufWireWriter.appendBytes(
+            13,
+            ChatMessageProto.encodeTimestampForTesting(seconds: 1_700_000_456, nanos: 789),
+            to: &timestampMessage
+        )
+        let submessageTimestamp = try ChatMessageProto.decode(timestampMessage)
+        XCTAssertEqual(submessageTimestamp.timestamp, 1_700_000_456)
+
+        let attributionOnly = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            modelAttributionName: "Attribution Model"
+        ))
+        XCTAssertEqual(attributionOnly.modelName, "Attribution Model")
+
+        let displayOnly = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            modelDisplayName: "Display Model"
+        ))
+        XCTAssertEqual(displayOnly.modelName, "Display Model")
+
+        let both = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            modelAttributionName: "Attribution Model",
+            modelDisplayName: "Display Model"
+        ))
+        XCTAssertEqual(both.modelName, "Display Model")
+        XCTAssertEqual(both.modelAttributionName, "Attribution Model")
+
+        let emptyDisplay = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            modelAttributionName: "Attribution Model",
+            modelDisplayName: ""
+        ))
+        XCTAssertEqual(emptyDisplay.modelName, "Attribution Model")
+
+        var invalidModels = ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c"
+        )
+        ProtobufWireWriter.appendBytes(28, Data([0xFF, 0xFE]), to: &invalidModels)
+        ProtobufWireWriter.appendBytes(47, Data([0xFF, 0xFE]), to: &invalidModels)
+        let invalidDecoded = try ChatMessageProto.decode(invalidModels)
+        XCTAssertEqual(invalidDecoded.text, "answer")
+        XCTAssertEqual(invalidDecoded.modelName, "")
+    }
+
+    func testChatMessageMalformedNestedFields() throws {
+        var data = ChatMessageProto.encodeForTesting(
+            messageUUID: "m-ok",
+            text: "valid reply",
+            chatUUID: "c-ok"
+        )
+        ProtobufWireWriter.appendBytes(9, Data([0xFF]), to: &data)
+        ProtobufWireWriter.appendBytes(19, Data([0x0B]), to: &data)
+        ProtobufWireWriter.appendBytes(21, Data([0xFF]), to: &data)
+        ProtobufWireWriter.appendBytes(31, Data([0x0B]), to: &data)
+
+        var badTree = Data()
+        ProtobufWireWriter.appendBytes(1, Data([0x6B]), to: &badTree)
+        ProtobufWireWriter.appendBytes(1, Data([0x68, 0x01]), to: &badTree)
+        ProtobufWireWriter.appendBytes(19, badTree, to: &data)
+
+        var badThinking = Data()
+        ProtobufWireWriter.appendString(1, "Header survives", to: &badThinking)
+        ProtobufWireWriter.appendBytes(7, Data([0x1A, 0x05, 0x08]), to: &badThinking)
+        ProtobufWireWriter.appendBytes(21, badThinking, to: &data)
+
+        var badRemy = Data()
+        ProtobufWireWriter.appendString(10, "Summary survives", to: &badRemy)
+        ProtobufWireWriter.appendBytes(5, Data([0x08]), to: &badRemy)
+        ProtobufWireWriter.appendBytes(12, Data([0x12, 0x03, 0x08]), to: &badRemy)
+        ProtobufWireWriter.appendBytes(31, badRemy, to: &data)
+
+        let decoded = try ChatMessageProto.decode(data)
+        XCTAssertEqual(decoded.messageUUID, "m-ok")
+        XCTAssertEqual(decoded.text, "valid reply")
+        XCTAssertEqual(decoded.chatUUID, "c-ok")
+        XCTAssertEqual(decoded.thoughtField19Count, 2)
+        XCTAssertEqual(decoded.thoughtField21Count, 2)
+        XCTAssertEqual(decoded.activityBlockCount, 2)
+        XCTAssertTrue(decoded.thoughtText.contains("Header survives"))
+        XCTAssertTrue(decoded.thoughtText.contains("Summary survives"))
+    }
+
+    func testChatMessagePhase2RegressionGuards() throws {
+        let largeTree = ChatMessageProto.encodeMessageTreeBlocksForTesting(
+            blockCount: 600,
+            consentAtIndex: 599
+        )
+        let consentAtTail = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            messageTree: largeTree
+        ))
+        XCTAssertTrue(consentAtTail.hasToolConsentBlock)
+        XCTAssertEqual(consentAtTail.completionSignal, .streaming)
+
+        let giantLine = String(repeating: "x", count: 100_000)
+        let truncated = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            thinkingStates: [ChatMessageProto.encodeThinkingStateForTesting(body: giantLine)]
+        ))
+        XCTAssertTrue((truncated.thoughtLines.first?.count ?? 0) <= ChatMessageProto.maxThoughtLineChars)
+
+        var manyThinking = ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "visible answer",
+            chatUUID: "c"
+        )
+        for index in 0..<300 {
+            let state = ChatMessageProto.encodeThinkingStateForTesting(header: "thought \(index)")
+            ProtobufWireWriter.appendBytes(21, state, to: &manyThinking)
+        }
+        let manyF21 = try ChatMessageProto.decode(manyThinking)
+        XCTAssertEqual(manyF21.text, "visible answer")
+        XCTAssertEqual(manyF21.thoughtField21Count, 300)
+
+        let dirtyModel = "Line1\nLine2\u{0007}" + String(repeating: "M", count: 200)
+        let sanitized = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            modelDisplayName: dirtyModel
+        ))
+        XCTAssertFalse(sanitized.modelName.contains("\n"))
+        XCTAssertTrue(sanitized.modelName.count <= 128)
+
+        let mixedPartialComplete = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            segmentType: .partial,
+            completenessState: .complete
+        ))
+        XCTAssertEqual(mixedPartialComplete.completionSignal, DBCompletionSignal.streaming)
+
+        let responseFailed = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            abortReason: .responseFailed
+        ))
+        XCTAssertTrue(responseFailed.hasNonUserAbort)
+        XCTAssertFalse(responseFailed.completionSignal == .stopped)
     }
 
     private func parseWire(_ data: Data) throws {

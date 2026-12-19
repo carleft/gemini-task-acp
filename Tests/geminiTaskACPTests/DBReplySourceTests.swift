@@ -83,6 +83,134 @@ private final class SlowLateTailDBDriver: AgentDriver {
     func renameFailure() -> String { "" }
 }
 
+private final class Phase2TurnDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.05
+    let fastPollInterval: TimeInterval = 0.05
+    private let lock = NSLock()
+    private var startedAt = Date()
+    private let first: String
+    private let full: String
+    private let lateAfter: TimeInterval
+    private let completeAfter: TimeInterval
+    private let completion: DBCompletionSignal
+    private let waitingForInput: Bool
+
+    init(
+        first: String,
+        full: String? = nil,
+        lateAfter: TimeInterval = 0,
+        completeAfter: TimeInterval = 0,
+        completion: DBCompletionSignal,
+        waitingForInput: Bool = false
+    ) {
+        self.first = first
+        self.full = full ?? first
+        self.lateAfter = lateAfter
+        self.completeAfter = completeAfter
+        self.completion = completion
+        self.waitingForInput = waitingForInput
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        startedAt = Date()
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_phase2" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        let elapsed = Date().timeIntervalSince(startedAt)
+        lock.unlock()
+        let late = elapsed >= lateAfter
+        let signal: DBCompletionSignal
+        if waitingForInput {
+            signal = .streaming
+        } else if completion == .streaming, elapsed < completeAfter {
+            signal = .streaming
+        } else if completion == .streaming {
+            signal = .complete
+        } else {
+            signal = completion
+        }
+        return TurnObservation(
+            markdown: late ? full : first,
+            hasCopyResponse: true,
+            stopVisible: false,
+            byteSize: late ? 80 : 40,
+            waitingForInput: waitingForInput,
+            replyFromDB: true,
+            dbCompletion: signal
+        )
+    }
+    func resolveToolCard(allow: Bool) -> Bool {
+        _ = allow
+        return true
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+    func renameFailure() -> String { "" }
+}
+
+private final class ReflowStreamingGuardDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.05
+    let fastPollInterval: TimeInterval = 0.05
+    private let lock = NSLock()
+    private var startedAt = Date()
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        startedAt = Date()
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_reflow_guard" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        let elapsed = Date().timeIntervalSince(startedAt)
+        lock.unlock()
+        let bumped = elapsed >= 0.2
+        return TurnObservation(
+            markdown: bumped ? "Reflow guard body updated." : "Reflow guard body",
+            stopVisible: false,
+            byteSize: bumped ? 80 : 40,
+            replyFromDB: true,
+            dbCompletion: .streaming
+        )
+    }
+    func resolveToolCard(allow: Bool) -> Bool {
+        _ = allow
+        return true
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+    func renameFailure() -> String { "" }
+}
+
 private final class LateTailDBDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.05
     let fastPollInterval: TimeInterval = 0.05
@@ -160,6 +288,524 @@ final class DBReplySourceTests {
         try testDoctorCLIExitCodes()
         testProbeDBCLIExitCodes()
         testProbeDBFlagParsing()
+        testPhase2RuntimeConfig()
+        try testFastDBCompleteSettle()
+        try testStreamingProtectsLateDBWrite()
+        try testStoppedTurnSettlesPromptly()
+        try testDBThoughtsAndZeroPlaintextDiagnostics()
+        try testDBWaitingAndConsentHoldTurn()
+        testShouldUseLightweightAXMatrix()
+        try testMultiRowCombineCompletionAggregation()
+        try testDeliveryFailurePrivacyAndRetryableHandling()
+        try testReflowConfirmationStreamingGuard()
+    }
+
+    func testPhase2RuntimeConfig() {
+        XCTAssertEqual(RuntimeConfig.dbCompleteSettleInterval(environment: [:]), 0.15)
+        XCTAssertEqual(RuntimeConfig.dbCompleteSettleInterval(environment: ["GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.25"]), 0.25)
+        XCTAssertEqual(RuntimeConfig.dbCompleteSettleInterval(environment: ["GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0"]), 0.15)
+        XCTAssertEqual(RuntimeConfig.dbCompleteSettleInterval(environment: ["GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "-1"]), 0.15)
+        XCTAssertTrue(RuntimeConfig.dbThoughtsEnabled(environment: [:]))
+        XCTAssertTrue(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "1"]))
+        XCTAssertTrue(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "true"]))
+        XCTAssertFalse(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "0"]))
+        XCTAssertFalse(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "FALSE"]))
+        XCTAssertFalse(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "No"]))
+        XCTAssertFalse(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "off"]))
+    }
+
+    func testFastDBCompleteSettle() throws {
+        let elapsed = try runPhase2Turn(
+            name: "fast-complete",
+            timeout: 4,
+            extraEnv: [
+                "GEMINI_TASK_ACP_DB_SETTLE": "2",
+                "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.15",
+            ],
+            driver: Phase2TurnDriver(
+                first: "Phase 2 complete body",
+                completion: .complete
+            )
+        )
+        XCTAssertTrue(elapsed.finished, "complete DB turn should finish")
+        XCTAssertTrue(elapsed.seconds < 1.5, "fast settle took \(elapsed.seconds)s")
+        XCTAssertTrue(elapsed.seconds < 2.0, "fast settle exceeded fast-path budget: \(elapsed.seconds)s")
+        XCTAssertTrue(elapsed.log.contains("because=db-complete"), elapsed.log)
+        XCTAssertTrue(elapsed.emitted.contains("Phase 2 complete body"), elapsed.emitted)
+    }
+
+    func testStreamingProtectsLateDBWrite() throws {
+        let elapsed = try runPhase2Turn(
+            name: "streaming-late",
+            timeout: 6,
+            extraEnv: [
+                "GEMINI_TASK_ACP_DB_SETTLE": "2",
+                "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.15",
+            ],
+            driver: Phase2TurnDriver(
+                first: "Hello from the database reply",
+                full: "Hello from the database reply with a late tail",
+                lateAfter: 0.35,
+                completeAfter: 0.50,
+                completion: .streaming
+            )
+        )
+        XCTAssertTrue(elapsed.finished, "streaming turn should finish after complete")
+        XCTAssertTrue(elapsed.seconds >= 0.35, "streaming finished too early: \(elapsed.seconds)s")
+        XCTAssertTrue(elapsed.emitted.contains("late tail"), "late DB tail was truncated: \(elapsed.emitted)")
+        XCTAssertTrue(elapsed.log.contains("because=db-complete") || elapsed.log.contains("because=db-settled"), elapsed.log)
+    }
+
+    func testStoppedTurnSettlesPromptly() throws {
+        let elapsed = try runPhase2Turn(
+            name: "stopped",
+            timeout: 4,
+            extraEnv: [
+                "GEMINI_TASK_ACP_DB_SETTLE": "2",
+                "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.15",
+            ],
+            driver: Phase2TurnDriver(
+                first: "Stopped reply body",
+                completion: .stopped
+            )
+        )
+        XCTAssertTrue(elapsed.finished, "stopped DB turn should finish")
+        XCTAssertTrue(elapsed.seconds < 1.5, "stopped settle took \(elapsed.seconds)s")
+        XCTAssertTrue(elapsed.seconds < 2.0, "stopped settle exceeded fast-path budget: \(elapsed.seconds)s")
+        XCTAssertTrue(elapsed.log.contains("because=db-stopped"), elapsed.log)
+    }
+
+    func testDBThoughtsAndZeroPlaintextDiagnostics() throws {
+        let thoughtSecret = "SECRET_THOUGHT_SHOULD_NEVER_APPEAR"
+        let answerSecret = "SECRET_ANSWER_SHOULD_NEVER_APPEAR"
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let thinking = ChatMessageProto.encodeThinkingStateForTesting(
+            header: thoughtSecret,
+            body: "Reading the repository",
+            snippet: thoughtSecret
+        )
+        let remy = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            toolCalls: [(summary: "Listed project files", explanation: nil, name: "list_dir")],
+            modelThoughtSummary: "Reading the repository",
+            summary: "Block summary"
+        )
+        try fixture.insertAssistant(
+            pk: 110,
+            opt: 1,
+            chatUUID: "c_thoughts",
+            index: 1,
+            text: answerSecret,
+            completenessState: .complete,
+            thinkingStates: [thinking],
+            remyProcessingStates: [remy],
+            modelDisplayName: "Gemini Test"
+        )
+        try fixture.insertAssistant(
+            pk: 111,
+            opt: 1,
+            chatUUID: "c_thoughts",
+            index: 2,
+            text: "",
+            completenessState: .complete,
+            thinkingStates: [ChatMessageProto.encodeThinkingStateForTesting(header: "Reading the repository")],
+            modelDisplayName: "Gemini Test"
+        )
+
+        let enabled = fixture.decryptor.readLatestReply(chatUUID: "c_thoughts", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let snapshot) = enabled else {
+            TestLog.fail("expected decrypted thoughts, got \(enabled)")
+            return
+        }
+        XCTAssertTrue(snapshot.thoughtText.contains(thoughtSecret))
+        XCTAssertTrue(snapshot.thoughtText.contains("Reading the repository"))
+        XCTAssertTrue(snapshot.thoughtText.contains("Listed project files"))
+        XCTAssertEqual(snapshot.thoughtText.components(separatedBy: "\n").filter { $0 == "Reading the repository" }.count, 1)
+        XCTAssertEqual(snapshot.completionSignal, .complete)
+        XCTAssertEqual(snapshot.modelName, "Gemini Test")
+        XCTAssertGreaterThan(snapshot.thoughtChars, 0)
+        XCTAssertFalse(snapshot.diagnosticSummary.contains(thoughtSecret))
+        XCTAssertFalse(snapshot.diagnosticSummary.contains(answerSecret))
+        XCTAssertTrue(snapshot.diagnosticSummary.contains("thChars=\(snapshot.thoughtChars)"))
+        XCTAssertTrue(snapshot.diagnosticSummary.contains("comp=complete"))
+
+        var state = TurnReplyState()
+        let emitted = DBTurnCoordinator.observation(
+            mode: .db,
+            state: &state,
+            result: .decrypted(snapshot),
+            thoughtText: "ax thought fallback",
+            stopVisible: false,
+            approval: nil,
+            waitingForInput: false,
+            metaByteSize: snapshot.byteSize,
+            baselineByteSize: snapshot.byteSize,
+            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
+            dbThoughtsEnabled: true,
+            log: { _ in }
+        )
+        XCTAssertEqual(emitted.thoughtText, snapshot.thoughtText)
+        XCTAssertEqual(emitted.dbCompletion, .complete)
+        XCTAssertFalse((emitted.dbDiagnostic ?? "").contains(thoughtSecret))
+        XCTAssertFalse((emitted.dbDiagnostic ?? "").contains(answerSecret))
+
+        let disabledDecryptor = ChatMessageDecryptor(
+            chatStore: fixture.store,
+            keystore: fixture.keystore,
+            dbThoughtsEnabled: false
+        )
+        let disabledRead = disabledDecryptor.readLatestReply(chatUUID: "c_thoughts", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let disabledSnap) = disabledRead else {
+            TestLog.fail("expected disabled-thoughts decrypt, got \(disabledRead)")
+            return
+        }
+        XCTAssertEqual(disabledSnap.thoughtText, "")
+        XCTAssertEqual(disabledSnap.thoughtChars, 0)
+        var disabledState = TurnReplyState()
+        let fallback = DBTurnCoordinator.observation(
+            mode: .db,
+            state: &disabledState,
+            result: .decrypted(disabledSnap),
+            thoughtText: "ax thought fallback",
+            stopVisible: false,
+            approval: nil,
+            waitingForInput: false,
+            metaByteSize: disabledSnap.byteSize,
+            baselineByteSize: disabledSnap.byteSize,
+            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
+            dbThoughtsEnabled: false,
+            log: { _ in }
+        )
+        XCTAssertEqual(fallback.thoughtText, "ax thought fallback")
+
+        let report = fixture.decryptor.checkDecrypt(chatUUID: "c_thoughts", mode: .db, allowInteraction: false)
+        XCTAssertTrue(report.ok)
+        XCTAssertGreaterThan(report.thoughtChars ?? 0, 0)
+        XCTAssertEqual(report.completionSignal, "complete")
+        let text = report.text()
+        XCTAssertFalse(text.contains(thoughtSecret))
+        XCTAssertFalse(text.contains(answerSecret))
+        let json = report.jsonObject()
+        let encoded = try JSONSerialization.data(withJSONObject: json, options: [])
+        let jsonText = String(data: encoded, encoding: .utf8) ?? ""
+        XCTAssertFalse(jsonText.contains(thoughtSecret))
+        XCTAssertFalse(jsonText.contains(answerSecret))
+
+        let probe = ProbeDBSample(
+            sample: 0,
+            elapsedMs: 1,
+            pk: snapshot.pk,
+            opt: snapshot.opt,
+            messageIndex: snapshot.messageIndex,
+            byteSize: snapshot.byteSize,
+            rowCount: snapshot.rowCount,
+            cipherBytes: snapshot.cipherBytes,
+            plainBytes: snapshot.plainBytes,
+            textChars: snapshot.markdown.count,
+            activityBlockCount: snapshot.activityBlockCount,
+            thought19Count: snapshot.thoughtField19Count,
+            thought21Count: snapshot.thoughtField21Count,
+            topLevelVarints: snapshot.topLevelVarints,
+            stopVisible: false,
+            hasCopyResponse: false,
+            error: nil,
+            completenessLabel: snapshot.completenessLabel,
+            segmentLabel: snapshot.segmentLabel,
+            wasStopped: snapshot.wasStopped,
+            abortReasonLabel: snapshot.abortReasonLabel,
+            deliveryStatusLabel: snapshot.deliveryStatusLabel,
+            waitingForUser: snapshot.waitingForUser,
+            hasToolConsentBlock: snapshot.hasToolConsentBlock,
+            hasElicitationsBlock: snapshot.hasElicitationsBlock,
+            goalStatusLabel: snapshot.goalStatusLabel,
+            thoughtChars: snapshot.thoughtChars,
+            modelName: snapshot.modelName,
+            completionSignal: snapshot.completionSignal.label
+        )
+        XCTAssertFalse(probe.text().contains(thoughtSecret))
+        XCTAssertFalse(probe.text().contains(answerSecret))
+        XCTAssertTrue(probe.text().contains("thChars=\(snapshot.thoughtChars)"))
+        let probeJSON = try JSONSerialization.data(withJSONObject: probe.jsonObject(), options: [])
+        let probeJSONText = String(data: probeJSON, encoding: .utf8) ?? ""
+        XCTAssertFalse(probeJSONText.contains(thoughtSecret))
+        XCTAssertFalse(probeJSONText.contains(answerSecret))
+    }
+
+    func testDBWaitingAndConsentHoldTurn() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try fixture.insertAssistant(
+            pk: 120,
+            opt: 1,
+            chatUUID: "c_wait",
+            index: 1,
+            text: "Need a decision",
+            completenessState: .complete,
+            messageTree: ChatMessageProto.encodeMessageTreeForTesting(hasElicitationsBlock: true)
+        )
+        let waitingRead = fixture.decryptor.readLatestReply(chatUUID: "c_wait", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let waitingSnap) = waitingRead else {
+            TestLog.fail("expected waiting decrypt, got \(waitingRead)")
+            return
+        }
+        XCTAssertTrue(waitingSnap.waitingForUser)
+        XCTAssertTrue(waitingSnap.hasElicitationsBlock)
+        XCTAssertEqual(waitingSnap.completionSignal, .streaming)
+        var waitingState = TurnReplyState()
+        let waitingObs = DBTurnCoordinator.observation(
+            mode: .db,
+            state: &waitingState,
+            result: .decrypted(waitingSnap),
+            thoughtText: "",
+            stopVisible: false,
+            approval: nil,
+            waitingForInput: false,
+            metaByteSize: waitingSnap.byteSize,
+            baselineByteSize: waitingSnap.byteSize,
+            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
+            log: { _ in }
+        )
+        XCTAssertTrue(waitingObs.waitingForInput)
+        XCTAssertEqual(waitingObs.dbCompletion, .streaming)
+        var gate = TurnEndGate()
+        XCTAssertFalse(gate.ready(
+            stopVisible: false,
+            answerEmpty: false,
+            waiting: waitingObs.waitingForInput,
+            approving: false,
+            updateFinished: true,
+            now: 10
+        ))
+
+        try fixture.insertAssistant(
+            pk: 121,
+            opt: 1,
+            chatUUID: "c_consent",
+            index: 1,
+            text: "Allow this tool?",
+            completenessState: .complete,
+            messageTree: ChatMessageProto.encodeMessageTreeForTesting(hasToolConsentBlock: true)
+        )
+        let consentRead = fixture.decryptor.readLatestReply(chatUUID: "c_consent", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let consentSnap) = consentRead else {
+            TestLog.fail("expected consent decrypt, got \(consentRead)")
+            return
+        }
+        XCTAssertTrue(consentSnap.hasToolConsentBlock)
+        XCTAssertEqual(consentSnap.completionSignal, .streaming)
+        var consentState = TurnReplyState()
+        let consentObs = DBTurnCoordinator.observation(
+            mode: .db,
+            state: &consentState,
+            result: .decrypted(consentSnap),
+            thoughtText: "",
+            stopVisible: false,
+            approval: nil,
+            waitingForInput: false,
+            metaByteSize: consentSnap.byteSize,
+            baselineByteSize: consentSnap.byteSize,
+            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
+            log: { _ in }
+        )
+        XCTAssertEqual(consentObs.dbCompletion, .streaming)
+    }
+
+    func testMultiRowCombineCompletionAggregation() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try fixture.insertAssistant(
+            pk: 301,
+            opt: 1,
+            chatUUID: "c_multi_signal",
+            index: 1,
+            text: "row one",
+            completenessState: .complete
+        )
+        try fixture.insertAssistant(
+            pk: 302,
+            opt: 1,
+            chatUUID: "c_multi_signal",
+            index: 2,
+            text: "row two",
+            completenessState: .partial
+        )
+        let joined = fixture.decryptor.readLatestReply(chatUUID: "c_multi_signal", afterIndex: 0, excludingPK: nil)
+        guard case .decrypted(let snapshot) = joined else {
+            TestLog.fail("expected joined decrypt, got \(joined)")
+            return
+        }
+        XCTAssertEqual(snapshot.completionSignal, .streaming)
+        XCTAssertEqual(snapshot.markdown, "row one\n\nrow two")
+    }
+
+    func testDeliveryFailurePrivacyAndRetryableHandling() throws {
+        let secret = "SECRET_DELIVERY_MSG"
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try fixture.insertAssistant(
+            pk: 310,
+            opt: 1,
+            chatUUID: "c_delivery_fail",
+            index: 1,
+            text: "",
+            completenessState: .partial,
+            deliveryStatus: .failed(message: secret, retryable: false, isAuthError: false)
+        )
+        let read = fixture.decryptor.readLatestReply(chatUUID: "c_delivery_fail", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let snapshot) = read else {
+            TestLog.fail("expected decrypt, got \(read)")
+            return
+        }
+        XCTAssertFalse(snapshot.diagnosticSummary.contains(secret))
+        var state = TurnReplyState()
+        let obs = DBTurnCoordinator.observation(
+            mode: .db,
+            state: &state,
+            result: .decrypted(snapshot),
+            thoughtText: "",
+            stopVisible: false,
+            approval: nil,
+            waitingForInput: false,
+            metaByteSize: snapshot.byteSize,
+            baselineByteSize: snapshot.byteSize,
+            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
+            log: { _ in }
+        )
+        XCTAssertEqual(obs.error, DBTurnCoordinator.deliveryFailureError)
+        XCTAssertFalse((obs.error ?? "").contains(secret))
+
+        let report = fixture.decryptor.checkDecrypt(chatUUID: "c_delivery_fail", mode: .db, allowInteraction: false)
+        XCTAssertTrue(report.ok)
+        let reportJSON = String(data: try JSONSerialization.data(withJSONObject: report.jsonObject()), encoding: .utf8) ?? ""
+        XCTAssertFalse(report.text().contains(secret))
+        XCTAssertFalse(reportJSON.contains(secret))
+
+        try fixture.insertAssistant(
+            pk: 311,
+            opt: 1,
+            chatUUID: "c_delivery_retry",
+            index: 1,
+            text: "",
+            completenessState: .partial,
+            deliveryStatus: .failed(message: secret, retryable: true, isAuthError: false)
+        )
+        let retryRead = fixture.decryptor.readLatestReply(chatUUID: "c_delivery_retry", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let retrySnap) = retryRead else {
+            TestLog.fail("expected retry decrypt, got \(retryRead)")
+            return
+        }
+        var retryState = TurnReplyState()
+        let retryObs = DBTurnCoordinator.observation(
+            mode: .db,
+            state: &retryState,
+            result: .decrypted(retrySnap),
+            thoughtText: "",
+            stopVisible: false,
+            approval: nil,
+            waitingForInput: false,
+            metaByteSize: retrySnap.byteSize,
+            baselineByteSize: retrySnap.byteSize,
+            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
+            log: { _ in }
+        )
+        XCTAssertNil(retryObs.error)
+    }
+
+    func testReflowConfirmationStreamingGuard() throws {
+        let elapsed = try runPhase2Turn(
+            name: "reflow-streaming-guard",
+            timeout: 4,
+            extraEnv: [
+                "GEMINI_TASK_ACP_DB_SETTLE": "0.15",
+                "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.15",
+            ],
+            driver: ReflowStreamingGuardDriver()
+        )
+        XCTAssertTrue(elapsed.finished, "streaming reflow guard turn should finish")
+        XCTAssertFalse(elapsed.log.contains("because=reflow"), elapsed.log)
+    }
+
+    func testShouldUseLightweightAXMatrix() {
+        XCTAssertTrue(LiveGeminiAXDriver.shouldUseLightweightAX(
+            mode: .db, dbThoughtsEnabled: true, baselineValid: true, emittedFromDB: false
+        ))
+        XCTAssertFalse(LiveGeminiAXDriver.shouldUseLightweightAX(
+            mode: .auto, dbThoughtsEnabled: true, baselineValid: true, emittedFromDB: false
+        ))
+        XCTAssertTrue(LiveGeminiAXDriver.shouldUseLightweightAX(
+            mode: .auto, dbThoughtsEnabled: true, baselineValid: true, emittedFromDB: true
+        ))
+        XCTAssertFalse(LiveGeminiAXDriver.shouldUseLightweightAX(
+            mode: .ax, dbThoughtsEnabled: true, baselineValid: true, emittedFromDB: true
+        ))
+        XCTAssertFalse(LiveGeminiAXDriver.shouldUseLightweightAX(
+            mode: .db, dbThoughtsEnabled: true, baselineValid: false, emittedFromDB: true
+        ))
+        XCTAssertFalse(LiveGeminiAXDriver.shouldUseLightweightAX(
+            mode: .db, dbThoughtsEnabled: false, baselineValid: true, emittedFromDB: true
+        ))
+        XCTAssertFalse(LiveGeminiAXDriver.shouldUseLightweightAX(
+            mode: .auto, dbThoughtsEnabled: false, baselineValid: true, emittedFromDB: true
+        ))
+    }
+
+    private struct Phase2TurnResult {
+        var finished: Bool
+        var seconds: TimeInterval
+        var emitted: String
+        var log: String
+    }
+
+    private func runPhase2Turn(
+        name: String,
+        timeout: TimeInterval,
+        extraEnv: [String: String],
+        driver: AgentDriver
+    ) throws -> Phase2TurnResult {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-db-\(name)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("home/scratch/\(name)")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        var env = [
+            "T3CODE_HOME": root.appendingPathComponent("home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": String(Int(timeout)),
+        ]
+        for (key, value) in extraEnv {
+            env[key] = value
+        }
+        var result = Phase2TurnResult(finished: false, seconds: timeout, emitted: "", log: "")
+        withEnvironment(env) {
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            let started = Date()
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "hello"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: timeout)
+            result.seconds = Date().timeIntervalSince(started)
+            result.finished = finished != nil && finished?["error"] == nil
+            result.emitted = transport.recordedMessageText()
+            result.log = (try? String(contentsOfFile: root.appendingPathComponent("last-turn.log").path, encoding: .utf8)) ?? ""
+        }
+        return result
     }
 
     func testRuntimeConfig() {
@@ -952,7 +1598,14 @@ final class DBReplySourceTests {
             extraVarints: [UInt64: UInt64] = [:],
             activityBlocks: Int = 0,
             messageUUID: String? = nil,
-            protoMessageUUID: String? = nil
+            protoMessageUUID: String? = nil,
+            completenessState: ChatMessageCompletenessState? = nil,
+            segmentType: ChatMessageSegmentType? = nil,
+            deliveryStatus: ChatMessageDeliveryStatus? = nil,
+            messageTree: Data? = nil,
+            thinkingStates: [Data] = [],
+            remyProcessingStates: [Data] = [],
+            modelDisplayName: String? = nil
         ) throws {
             let rowUUID = messageUUID ?? "m\(pk)"
             let blob = try encrypt(
@@ -961,7 +1614,14 @@ final class DBReplySourceTests {
                 extraVarints: extraVarints,
                 activityBlocks: activityBlocks,
                 nonceSeed: pk,
-                messageUUID: protoMessageUUID ?? rowUUID
+                messageUUID: protoMessageUUID ?? rowUUID,
+                completenessState: completenessState,
+                segmentType: segmentType,
+                deliveryStatus: deliveryStatus,
+                messageTree: messageTree,
+                thinkingStates: thinkingStates,
+                remyProcessingStates: remyProcessingStates,
+                modelDisplayName: modelDisplayName
             )
             try exec("""
             INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID)
@@ -1019,14 +1679,28 @@ final class DBReplySourceTests {
             extraVarints: [UInt64: UInt64],
             activityBlocks: Int,
             nonceSeed: Int64,
-            messageUUID: String
+            messageUUID: String,
+            completenessState: ChatMessageCompletenessState? = nil,
+            segmentType: ChatMessageSegmentType? = nil,
+            deliveryStatus: ChatMessageDeliveryStatus? = nil,
+            messageTree: Data? = nil,
+            thinkingStates: [Data] = [],
+            remyProcessingStates: [Data] = [],
+            modelDisplayName: String? = nil
         ) throws -> Data {
             let proto = ChatMessageProto.encodeForTesting(
                 messageUUID: messageUUID,
                 text: text,
                 chatUUID: chatUUID,
                 extraVarints: extraVarints,
-                activityBlocks: activityBlocks
+                activityBlocks: activityBlocks,
+                segmentType: segmentType,
+                completenessState: completenessState,
+                deliveryStatus: deliveryStatus,
+                messageTree: messageTree,
+                thinkingStates: thinkingStates,
+                remyProcessingStates: remyProcessingStates,
+                modelDisplayName: modelDisplayName
             )
             var nonce = Data(repeating: 0, count: 12)
             nonce[0] = UInt8(truncatingIfNeeded: nonceSeed)
@@ -1061,7 +1735,11 @@ final class DBReplySourceTests {
         try createEmptyStore(at: path)
         let store = PersistentChatStore(pathProvider: { path }, pathRefreshInterval: 15)
         let keystore = CountingKeystore(key: testKey)
-        let decryptor = ChatMessageDecryptor(chatStore: store, keystore: keystore)
+        let decryptor = ChatMessageDecryptor(
+            chatStore: store,
+            keystore: keystore,
+            dbThoughtsEnabled: true
+        )
         return Fixture(dir: dir, path: path, store: store, keystore: keystore, decryptor: decryptor, key: testKey)
     }
 

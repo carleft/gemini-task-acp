@@ -205,6 +205,7 @@ extension AcpSessionServer {
                     commitReflow: true
                 )
                 if finalUpdate.reflowed
+                    && finalSample.dbCompletion != .streaming
                     && !finalSample.stopVisible
                     && !finalSample.blocksFinish
                     && finalSample.approval == nil
@@ -222,7 +223,9 @@ extension AcpSessionServer {
                     }
                     return ended(&stored, prompt: text, because: "reflow", sample: finalSample)
                 }
-                let changed = finalSample.markdown != sample.markdown || finalSample.thoughtText != sample.thoughtText
+                let changed = finalSample.markdown != sample.markdown
+                    || finalSample.thoughtText != sample.thoughtText
+                    || finalSample.dbCompletion != sample.dbCompletion
                 if changed || !readyToFinish(finalSample, update: finalUpdate, gate: &gate, now: finalNow) {
                     driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
                     continue
@@ -233,9 +236,20 @@ extension AcpSessionServer {
                 }
                 let because: String
                 if finalSample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    because = "empty-settled"
+                    if finalSample.dbCompletion == .stopped {
+                        because = "db-stopped-empty"
+                    } else {
+                        because = "empty-settled"
+                    }
                 } else if finalSample.replyFromDB {
-                    because = "db-settled"
+                    switch finalSample.dbCompletion {
+                    case .complete:
+                        because = "db-complete"
+                    case .stopped:
+                        because = "db-stopped"
+                    case .streaming, .unknown:
+                        because = "db-settled"
+                    }
                 } else if finalSample.hasCopyResponse {
                     because = "copy-settled"
                 } else {
@@ -350,14 +364,27 @@ extension AcpSessionServer {
             && !answerEmpty
             && sample.approval == nil
             && !sample.waitingForInput
-        let dbSettle = RuntimeConfig.dbSettleInterval(environment: ProcessInfo.processInfo.environment)
+        let environment = ProcessInfo.processInfo.environment
+        let dbSettle = RuntimeConfig.dbSettleInterval(environment: environment)
+        let dbCompleteSettle = RuntimeConfig.dbCompleteSettleInterval(environment: environment)
+        let settle: TimeInterval
+        if sample.replyFromDB {
+            let protoFinished = sample.dbCompletion == .complete || sample.dbCompletion == .stopped
+            if protoFinished && !sample.stopVisible && !sample.waitingForInput && sample.approval == nil {
+                settle = dbCompleteSettle
+            } else {
+                settle = dbSettle
+            }
+        } else {
+            settle = 0.5
+        }
         let update = answer.push(StreamSample(
             text: sample.markdown,
             stopVisible: sample.stopVisible || answerEmpty || sample.approval != nil,
             byteSize: sample.byteSize,
             now: now,
             hasCopyResponse: fastCopy
-        ), settle: sample.replyFromDB ? dbSettle : 0.5, commitReflow: commitReflow)
+        ), settle: settle, commitReflow: commitReflow)
         if update.reflowed {
             turnLog.event("answer_reflow chars=\(update.authoritative.count)")
         }
