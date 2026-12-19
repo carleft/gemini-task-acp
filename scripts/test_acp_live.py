@@ -29,7 +29,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -97,6 +97,8 @@ class RunContext:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.turn_log_dir = self.run_dir / "turn-logs"
         self.turn_log_dir.mkdir(parents=True, exist_ok=True)
+        self.trace_dir = self.run_dir / "traces"
+        self.trace_dir.mkdir(parents=True, exist_ok=True)
         self.run_log_path = self.run_dir / "run.log"
         self.rpc_trace_path = self.run_dir / "rpc-trace.jsonl"
         self.stderr_path = self.run_dir / "stderr.log"
@@ -299,6 +301,241 @@ def find_sentinel_leaks(text: str, sentinels: list[str]) -> list[str]:
     return [s for s in sentinels if s and s in text]
 
 
+def _first_diff_snippet(left: str, right: str, limit: int = 40) -> str:
+    common = min(len(left), len(right))
+    index = 0
+    while index < common and left[index] == right[index]:
+        index += 1
+    start = max(0, index - limit // 2)
+    left_snip = left[start : start + limit].replace("\n", "↵")
+    right_snip = right[start : start + limit].replace("\n", "↵")
+    return (
+        f"firstDiffAt={index} dbSnippet={left_snip!r} "
+        f"clientSnippet={right_snip!r}"
+    )
+
+
+@dataclass
+class TraceVerification:
+    trace_present: bool = False
+    path: str = ""
+    turn_id: Optional[str] = None
+    stop_reason: Optional[str] = None
+    turn_begin_present: bool = False
+    turn_end_present: bool = False
+    answer_exact_match: Optional[bool] = None
+    answer_diff: Optional[str] = None
+    thoughts_glued: bool = False
+    thought_order_drift: Optional[bool] = None
+    thought_chunk_count: int = 0
+    final_client_answer: str = ""
+    final_db_answer: str = ""
+    final_client_thoughts: str = ""
+    final_db_thoughts: list[str] = field(default_factory=list)
+    thoughts_preview: str = ""
+    held_tail_at_end: str = ""
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.trace_present and not self.errors
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "traceVerified": self.ok,
+            "tracePresent": self.trace_present,
+            "traceFile": Path(self.path).name if self.path else "",
+            "traceTurnId": self.turn_id,
+            "traceStopReason": self.stop_reason,
+            "traceAnswerExactMatch": self.answer_exact_match,
+            "traceThoughtOrderDrift": self.thought_order_drift,
+            "traceThoughtsGlued": self.thoughts_glued,
+            "traceThoughtsPreview": self.thoughts_preview,
+            "traceErrors": list(self.errors),
+        }
+
+
+def verify_turn_trace(
+    trace_path: Optional[Path], expect_answer: bool = True
+) -> TraceVerification:
+    """Verify one TurnTrace JSONL against automated content-consistency gates."""
+    result = TraceVerification()
+    if trace_path is None:
+        result.errors.append("trace file missing: no fresh JSONL trace discovered")
+        return result
+    path = Path(trace_path)
+    result.path = str(path)
+    if not path.is_file():
+        result.errors.append(f"trace file missing: {path.name}")
+        return result
+    result.trace_present = True
+
+    events: list[dict[str, Any]] = []
+    malformed = 0
+    try:
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                obj = json.loads(raw_line)
+            except Exception:
+                malformed += 1
+                continue
+            if isinstance(obj, dict):
+                events.append(obj)
+            else:
+                malformed += 1
+    except OSError as exc:
+        result.trace_present = False
+        result.errors.append(f"trace read failed: {exc}")
+        return result
+    if malformed:
+        result.errors.append(f"trace integrity: {malformed} malformed JSONL line(s)")
+    if not events:
+        result.errors.append("trace integrity: JSONL is empty")
+        return result
+
+    begin = next((ev for ev in events if ev.get("type") == "turn_begin"), None)
+    end = next((ev for ev in reversed(events) if ev.get("type") == "turn_end"), None)
+    result.turn_begin_present = begin is not None
+    result.turn_end_present = end is not None
+    if begin is not None:
+        result.turn_id = str(begin.get("turnId") or "") or None
+    if not result.turn_begin_present:
+        result.errors.append("trace integrity: missing turn_begin")
+    if expect_answer and not result.turn_end_present:
+        result.errors.append("trace integrity: missing turn_end for completed turn")
+
+    unreleased_answer_tail = ""
+    for ev in events:
+        if ev.get("type") != "diff_decision":
+            continue
+        if str(ev.get("stream") or "answer") != "answer":
+            continue
+        held = str(ev.get("heldTail") or "")
+        kind = str(ev.get("kind") or "")
+        if held:
+            unreleased_answer_tail = held
+        elif kind in ("flush_tail", "reflow"):
+            unreleased_answer_tail = ""
+    result.held_tail_at_end = unreleased_answer_tail
+
+    if end is None:
+        return result
+
+    result.stop_reason = str(end.get("stopReason") or "") or None
+    final_db_answer = str(end.get("finalDbAnswer") or "")
+    final_client_answer = (
+        str(end.get("finalClientAnswer") or "")
+        if "finalClientAnswer" in end
+        else ""
+    )
+    result.final_db_answer = final_db_answer
+    result.final_client_answer = final_client_answer
+
+    db_thoughts_raw = end.get("finalDbThoughts")
+    final_db_thoughts = (
+        [str(item) for item in db_thoughts_raw]
+        if isinstance(db_thoughts_raw, list)
+        else []
+    )
+    result.final_db_thoughts = final_db_thoughts
+    client_thoughts_raw = end.get("finalClientThoughts")
+    if isinstance(client_thoughts_raw, list):
+        final_client_thoughts = "\n\n".join(str(item) for item in client_thoughts_raw)
+    else:
+        final_client_thoughts = str(client_thoughts_raw or "")
+    result.final_client_thoughts = final_client_thoughts
+    result.thoughts_preview = final_client_thoughts.replace("\n", "↵")[:200]
+    thought_chunk_count = int(end.get("thoughtChunkCount") or 0)
+    result.thought_chunk_count = thought_chunk_count
+
+    explicit_drift = end.get("thoughtOrderDrift")
+    explicit_drift_bool = explicit_drift if isinstance(explicit_drift, bool) else None
+
+    db_thoughts = [t.strip() for t in final_db_thoughts if t.strip()]
+    unique_db_thoughts = list(dict.fromkeys(db_thoughts))
+    client_lines = [
+        line.strip() for line in final_client_thoughts.splitlines() if line.strip()
+    ]
+    glued_pairs: list[tuple[str, str]] = []
+    for a in unique_db_thoughts:
+        for b in unique_db_thoughts:
+            if a == b:
+                continue
+            if a + b in final_client_thoughts:
+                glued_pairs.append((a, b))
+    missing_newline = (
+        len(db_thoughts) >= 2
+        and thought_chunk_count >= 2
+        and "\n" not in final_client_thoughts
+    )
+    glued = bool(glued_pairs) or missing_newline
+    result.thoughts_glued = glued
+
+    if len(db_thoughts) >= 2 and thought_chunk_count >= 2:
+        if "\n" not in final_client_thoughts:
+            result.errors.append(
+                "thoughts glued without newline: finalClientThoughts has no newline "
+                f"separator (dbThoughts={len(db_thoughts)} "
+                f"thoughtChunks={thought_chunk_count})"
+            )
+        if glued_pairs:
+            pairs_text = "; ".join(f"{a!r} + {b!r}" for a, b in glued_pairs[:3])
+            result.errors.append(
+                "thoughts glued without newline: directly concatenated pair(s): "
+                + pairs_text
+            )
+        missing_lines = [
+            line for line in unique_db_thoughts if line not in final_client_thoughts
+        ]
+        if missing_lines:
+            result.errors.append(
+                "thoughts dropped: unique DB thought line(s) missing from "
+                "finalClientThoughts: "
+                + "; ".join(repr(line[:60]) for line in missing_lines[:3])
+            )
+
+    clean_complete = (
+        len(db_thoughts) >= 2
+        and not glued
+        and len(client_lines) == len(db_thoughts)
+        and sorted(client_lines) == sorted(db_thoughts)
+    )
+    auto_drift = clean_complete and client_lines != db_thoughts
+    result.thought_order_drift = (
+        explicit_drift_bool if explicit_drift_bool is not None else auto_drift
+    )
+
+    if expect_answer:
+        exact = final_client_answer == final_db_answer
+        result.answer_exact_match = exact
+        flag = end.get("answerExactMatch")
+        if not exact:
+            result.answer_diff = _first_diff_snippet(
+                final_db_answer, final_client_answer
+            )
+            result.errors.append(
+                f"answer mismatch: dbChars={len(final_db_answer)} "
+                f"clientChars={len(final_client_answer)} {result.answer_diff}"
+            )
+        elif isinstance(flag, bool) and flag is False:
+            result.errors.append(
+                "answer mismatch: answerExactMatch=false despite identical strings"
+            )
+        if final_db_answer and exact and unreleased_answer_tail:
+            result.errors.append(
+                "unreleased holdback tail at turn end: "
+                f"heldChars={len(unreleased_answer_tail)} "
+                f"heldTail={unreleased_answer_tail.replace(chr(10), '↵')!r}"
+            )
+    else:
+        result.answer_exact_match = None
+
+    return result
+
+
 def snapshot_turnlogs(ctx: RunContext) -> dict[str, tuple[int, int]]:
     snap: dict[str, tuple[int, int]] = {}
     for base in (ctx.turn_log_dir, ctx.turn_log_dir / "turns"):
@@ -312,6 +549,75 @@ def snapshot_turnlogs(ctx: RunContext) -> dict[str, tuple[int, int]]:
                 except OSError:
                     pass
     return snap
+
+
+def snapshot_traces(ctx: RunContext) -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {}
+    candidates: list[Path] = []
+    if ctx.trace_dir.is_dir():
+        candidates.extend(ctx.trace_dir.glob("*.jsonl"))
+    candidates.append(ctx.turn_log_dir / "last-trace.jsonl")
+    for path in candidates:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        snap[str(path)] = (st.st_mtime_ns, st.st_size)
+    return snap
+
+
+def read_latest_trace(
+    ctx: RunContext,
+    before: Optional[dict[str, tuple[int, int]]] = None,
+    timeout: float = 1.5,
+) -> Optional[Path]:
+    deadline = time.monotonic() + timeout
+    before = before or {}
+
+    def is_fresh(path: Path) -> bool:
+        try:
+            st = path.stat()
+        except OSError:
+            return False
+        if st.st_size <= 0:
+            return False
+        key = str(path)
+        return key not in before or (st.st_mtime_ns, st.st_size) != before[key]
+
+    def has_turn_end(path: Path) -> bool:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return '"type":"turn_end"' in text or '"type": "turn_end"' in text
+
+    while True:
+        archives: list[Path] = []
+        if ctx.trace_dir.is_dir():
+            archives = [
+                p
+                for p in ctx.trace_dir.glob("*.jsonl")
+                if p.name != "last-trace.jsonl" and p.is_file()
+            ]
+        fresh_archives = [p for p in archives if is_fresh(p)]
+        fallbacks = (
+            ctx.turn_log_dir / "last-trace.jsonl",
+            ctx.trace_dir / "last-trace.jsonl",
+        )
+        fresh_fallbacks = [p for p in fallbacks if p.is_file() and is_fresh(p)]
+        chosen: Optional[Path] = None
+        if fresh_archives:
+            chosen = max(
+                fresh_archives, key=lambda p: (p.stat().st_mtime_ns, p.name)
+            )
+        elif fresh_fallbacks:
+            chosen = fresh_fallbacks[0]
+        if chosen is not None:
+            if has_turn_end(chosen) or time.monotonic() >= deadline:
+                return chosen
+        elif time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
 
 
 def read_latest_turnlog(
@@ -897,6 +1203,8 @@ class TurnRecord:
     session_id: str
     outcome: PromptOutcome
     turn_log: TurnLogMeta
+    trace_path: Optional[Path] = None
+    trace: Optional[TraceVerification] = None
 
 
 class CaseRecorder:
@@ -932,15 +1240,23 @@ class CaseRecorder:
         session_id: str,
         outcome: PromptOutcome,
         turn_log: TurnLogMeta,
+        trace_path: Optional[Path] = None,
     ) -> TurnRecord:
-        record = TurnRecord(label=label, session_id=session_id, outcome=outcome, turn_log=turn_log)
+        record = TurnRecord(
+            label=label,
+            session_id=session_id,
+            outcome=outcome,
+            turn_log=turn_log,
+            trace_path=trace_path,
+        )
         self.turns.append(record)
         self.ctx.log(
             f"TURN {self.case_id}.{label} stopReason={outcome.stop_reason} "
             f"chunks={outcome.chunk_count} thoughtChunks={outcome.thought_chunk_count} "
             f"emittedChars={outcome.emitted_chars} thoughtChars={outcome.thought_chars} "
             f"permissions={len(outcome.permission_events)} durationMs={outcome.duration_ms} "
-            f"turnLog=({turn_log.one_line()})"
+            f"turnLog=({turn_log.one_line()}) "
+            f"trace={trace_path.name if trace_path is not None else 'none'}"
         )
         return record
 
@@ -981,27 +1297,76 @@ class CaseRecorder:
             "assertions": self.assertions,
             "turns": [
                 {
-                    "label": t.label,
-                    "sessionId": t.session_id,
-                    "stopReason": t.outcome.stop_reason,
-                    "chunkCount": t.outcome.chunk_count,
-                    "thoughtChunkCount": t.outcome.thought_chunk_count,
-                    "emittedChars": t.outcome.emitted_chars,
-                    "thoughtChars": t.outcome.thought_chars,
-                    "permissionCount": len(t.outcome.permission_events),
-                    "cancelSent": t.outcome.cancel_sent,
-                    "cancelTrigger": t.outcome.cancel_trigger,
-                    "cancelToResponseMs": t.outcome.cancel_to_response_ms,
-                    "cancelPhase": t.outcome.cancel_phase,
-                    "cancelAnswerChars": t.outcome.cancel_answer_chars,
-                    "cancelSentAfterAnswer": t.outcome.cancel_phase == "mid_answer",
-                    "durationMs": t.outcome.duration_ms,
-                    "turnLogMeta": t.turn_log.to_dict(),
-                    "permissionEvents": [e.summary() for e in t.outcome.permission_events],
+                    **{
+                        "label": t.label,
+                        "sessionId": t.session_id,
+                        "stopReason": t.outcome.stop_reason,
+                        "chunkCount": t.outcome.chunk_count,
+                        "thoughtChunkCount": t.outcome.thought_chunk_count,
+                        "emittedChars": t.outcome.emitted_chars,
+                        "thoughtChars": t.outcome.thought_chars,
+                        "permissionCount": len(t.outcome.permission_events),
+                        "cancelSent": t.outcome.cancel_sent,
+                        "cancelTrigger": t.outcome.cancel_trigger,
+                        "cancelToResponseMs": t.outcome.cancel_to_response_ms,
+                        "cancelPhase": t.outcome.cancel_phase,
+                        "cancelAnswerChars": t.outcome.cancel_answer_chars,
+                        "cancelSentAfterAnswer": t.outcome.cancel_phase == "mid_answer",
+                        "durationMs": t.outcome.duration_ms,
+                        "turnLogMeta": t.turn_log.to_dict(),
+                        "permissionEvents": [
+                            e.summary() for e in t.outcome.permission_events
+                        ],
+                    },
+                    **(
+                        t.trace.to_dict()
+                        if t.trace is not None
+                        else {
+                            "traceVerified": False,
+                            "traceAnswerExactMatch": None,
+                            "traceThoughtOrderDrift": None,
+                            "traceThoughtsGlued": None,
+                            "traceThoughtsPreview": "",
+                        }
+                    ),
                 }
                 for t in self.turns
             ],
         }
+        verifications = [t.trace for t in self.turns if t.trace is not None]
+        if verifications:
+            last_trace = verifications[-1]
+            answer_flags = [
+                v.answer_exact_match
+                for v in verifications
+                if v.answer_exact_match is not None
+            ]
+            drift_flags = [
+                v.thought_order_drift
+                for v in verifications
+                if v.thought_order_drift is not None
+            ]
+            result["traceVerified"] = all(v.ok for v in verifications)
+            result["traceAnswerExactMatch"] = (
+                answer_flags[-1] if answer_flags else None
+            )
+            result["traceThoughtOrderDrift"] = (
+                True
+                if any(flag is True for flag in drift_flags)
+                else (False if drift_flags else None)
+            )
+            result["traceThoughtsGlued"] = any(v.thoughts_glued for v in verifications)
+            result["traceThoughtsPreview"] = last_trace.thoughts_preview
+            result["traceErrors"] = [
+                error for v in verifications for error in v.errors
+            ]
+        else:
+            result["traceVerified"] = False
+            result["traceAnswerExactMatch"] = None
+            result["traceThoughtOrderDrift"] = None
+            result["traceThoughtsGlued"] = None
+            result["traceThoughtsPreview"] = ""
+            result["traceErrors"] = ["no trace verification recorded"]
         cancel_turn = next((t for t in self.turns if t.outcome.cancel_sent), None)
         if cancel_turn is not None:
             result["cancelPhase"] = cancel_turn.outcome.cancel_phase
@@ -1061,9 +1426,63 @@ def run_prompt_turn(
 ) -> TurnRecord:
     del sentinels
     before = snapshot_turnlogs(ctx)
+    before_traces = snapshot_traces(ctx)
     outcome = client.prompt(session_id, text, timeout=ctx.timeout, cancel_policy=cancel_policy)
     turn_log = read_latest_turnlog(ctx, before)
-    return rec.add_turn(label, session_id, outcome, turn_log)
+    trace_path = read_latest_trace(ctx, before_traces)
+    return rec.add_turn(label, session_id, outcome, turn_log, trace_path=trace_path)
+
+
+def verify_turn_trace_for(
+    rec: CaseRecorder,
+    turn: TurnRecord,
+    label: str,
+    expect_answer: bool = True,
+) -> TraceVerification:
+    verification = verify_turn_trace(turn.trace_path, expect_answer=expect_answer)
+    turn.trace = verification
+    rec.check(
+        f"{label}.trace_present",
+        verification.trace_present,
+        verification.path or "no fresh trace JSONL found under traces/",
+    )
+    rec.check(
+        f"{label}.trace_verified",
+        verification.ok,
+        "trace content consistent"
+        if verification.ok
+        else "; ".join(verification.errors),
+    )
+    if expect_answer:
+        rec.check(
+            f"{label}.trace_answer_exact",
+            verification.answer_exact_match is True,
+            f"dbChars={len(verification.final_db_answer)} "
+            f"clientChars={len(verification.final_client_answer)} "
+            f"exact={verification.answer_exact_match}",
+        )
+        rec.check(
+            f"{label}.trace_no_unreleased_holdback",
+            not any("holdback" in error for error in verification.errors),
+            f"heldTailChars={len(verification.held_tail_at_end)}",
+        )
+    else:
+        rec.soft(
+            f"{label}.trace_answer_exact",
+            f"non-answer turn; answerExactMatch={verification.answer_exact_match} "
+            f"stopReason={verification.stop_reason}",
+        )
+    rec.check(
+        f"{label}.trace_thoughts_not_glued",
+        not verification.thoughts_glued,
+        f"thoughtChunks={verification.thought_chunk_count} "
+        f"thoughtsPreview={verification.thoughts_preview!r}",
+    )
+    rec.soft(
+        f"{label}.trace_thought_order_drift",
+        f"thoughtOrderDrift={verification.thought_order_drift}",
+    )
+    return verification
 
 
 def verify_common_turnlog(
@@ -1147,6 +1566,7 @@ def case_t1(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
             f"expected count=1 actual={answer.count(end)}",
         )
         verify_common_turnlog(rec, turn, [begin, end, token], "t1")
+        verify_turn_trace_for(rec, turn, "t1")
         meta = turn.turn_log
         if meta.present:
             rec.check("t1.turnlog_src_db", meta.src == "db", f"expected=db actual={meta.src}")
@@ -1217,6 +1637,7 @@ def case_t2(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
             f"bullets={has_bullets} bold={has_bold} table={has_table} swiftFence={has_swift}",
         )
         verify_common_turnlog(rec, turn, [begin, end, token], "t2")
+        verify_turn_trace_for(rec, turn, "t2")
     finally:
         close_session(ctx, client, sid)
 
@@ -1247,6 +1668,7 @@ def case_t3(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
         )
         rec.check("t3a.contains_end", e1 in out_a.answer, f"answerLen={len(out_a.answer)}")
         verify_common_turnlog(rec, turn_a, [b1, e1, keyword, t1], "t3a")
+        verify_turn_trace_for(rec, turn_a, "t3a")
 
         prompt_b = (
             "Repeat the keyword from my previous message. "
@@ -1293,6 +1715,7 @@ def case_t3(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
             f"sessionA={turn_a.session_id} sessionB={turn_b.session_id}",
         )
         verify_common_turnlog(rec, turn_b, [b2, e2, b1, e1, keyword, t1, t2], "t3b")
+        verify_turn_trace_for(rec, turn_b, "t3b")
     finally:
         close_session(ctx, client, sid)
 
@@ -1358,6 +1781,7 @@ def case_t4(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
                 "(assertion applies only when TurnLog thoughtLen>0)",
             )
         verify_common_turnlog(rec, turn, [begin, end, token], "t4")
+        verify_turn_trace_for(rec, turn, "t4")
     finally:
         close_session(ctx, client, sid)
 
@@ -1442,6 +1866,7 @@ def case_t5(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
                 f"sandboxFlagCreated={sandbox_flag_created})",
             )
         verify_common_turnlog(rec, turn, [begin, end, code, token], "t5")
+        verify_turn_trace_for(rec, turn, "t5")
     finally:
         close_session(ctx, client, sid)
 
@@ -1528,6 +1953,12 @@ def case_t6(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
         else:
             rec.soft("t6.cancel_turnlog_stop_reason", "TurnLog missing for cancelled turn")
         verify_common_turnlog(rec, turn, [b1, e1, t1], "t6a")
+        cancel_trace = verify_turn_trace_for(rec, turn, "t6a", expect_answer=False)
+        rec.check(
+            "t6a.trace_stop_reason_cancelled",
+            cancel_trace.stop_reason == "cancelled",
+            f"traceStopReason={cancel_trace.stop_reason}",
+        )
     finally:
         close_session(ctx, client, sid)
 
@@ -1556,6 +1987,7 @@ def case_t6(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
         )
         rec.check("t6.recovery_contains_end", e2 in out2.answer, f"answerLen={len(out2.answer)}")
         verify_common_turnlog(rec, turn2, [b2, e2, t2], "t6b")
+        verify_turn_trace_for(rec, turn2, "t6b")
     finally:
         close_session(ctx, client, sid2)
 
@@ -1659,12 +2091,16 @@ def build_env(ctx: RunContext) -> dict[str, str]:
         "GEMINI_TASK_ACP_ALLOW_FOLDERLESS",
         "GEMINI_TASK_ACP_TURN_TIMEOUT",
         "GEMDEX_TURN_TIMEOUT",
+        "GEMINI_TASK_ACP_TRACE_CONTENT",
+        "GEMINI_TASK_ACP_TRACE_DIR",
     ):
         env.pop(key, None)
     env["GEMINI_TASK_ACP_LOG_DIR"] = str(ctx.turn_log_dir)
     env["GEMINI_TASK_ACP_LOG"] = str(ctx.turn_log_dir / "last-turn.log")
     env["GEMINI_TASK_ACP_STATE_DIR"] = str(ctx.state_dir)
     env["GEMINI_TASK_ACP_ALLOW_FOLDERLESS"] = "1"
+    env["GEMINI_TASK_ACP_TRACE_CONTENT"] = "1"
+    env["GEMINI_TASK_ACP_TRACE_DIR"] = str(ctx.trace_dir)
     return env
 
 
@@ -1902,6 +2338,24 @@ def print_human_summary(summary: dict[str, Any]) -> None:
             f"chunks={case['chunkCount']}, thoughts={case['thoughtChunkCount']}, "
             f"emitted={case['emittedChars']}, permissions={case['permissionCount']})"
         )
+        if "traceVerified" in case:
+            print(
+                f"    trace: verified={case.get('traceVerified')} "
+                f"answerExact={case.get('traceAnswerExactMatch')} "
+                f"orderDrift={case.get('traceThoughtOrderDrift')} "
+                f"glued={case.get('traceThoughtsGlued')} "
+                f"thoughts={case.get('traceThoughtsPreview')!r}"
+            )
+            turns = case.get("turns") or []
+            if len(turns) > 1 or not case.get("traceVerified"):
+                for turn in turns:
+                    print(
+                        f"      {turn.get('label')}: verified={turn.get('traceVerified')} "
+                        f"answerExact={turn.get('traceAnswerExactMatch')} "
+                        f"orderDrift={turn.get('traceThoughtOrderDrift')} "
+                        f"glued={turn.get('traceThoughtsGlued')} "
+                        f"thoughts={turn.get('traceThoughtsPreview')!r}"
+                    )
         for assertion in case["assertions"]:
             if not assertion["passed"]:
                 print(f"    FAIL {assertion['name']}: {assertion['detail']}")
@@ -1984,6 +2438,10 @@ def run_self_test(args: argparse.Namespace) -> int:
             "permissionCount",
             "turnLogMeta",
             "assertions",
+            "traceVerified",
+            "traceAnswerExactMatch",
+            "traceThoughtOrderDrift",
+            "traceThoughtsPreview",
         )
         for cid in CASE_ORDER:
             case = by_id.get(cid)
@@ -2029,6 +2487,30 @@ def run_self_test(args: argparse.Namespace) -> int:
             by_id["T4"]["thoughtChunkCount"] >= 1,
             f"thoughtChunkCount={by_id['T4']['thoughtChunkCount']}",
         )
+        check(
+            "trace_env_isolated",
+            env.get("GEMINI_TASK_ACP_TRACE_CONTENT") == "1"
+            and env.get("GEMINI_TASK_ACP_TRACE_DIR") == str(ctx.trace_dir)
+            and str(ctx.trace_dir).startswith(str(ctx.run_dir) + os.sep),
+            f"traceDir={env.get('GEMINI_TASK_ACP_TRACE_DIR')} runDir={ctx.run_dir}",
+        )
+        check(
+            "all_cases_trace_verified",
+            all(by_id[cid].get("traceVerified") is True for cid in CASE_ORDER),
+            f"traceVerified={[by_id[cid].get('traceVerified') for cid in CASE_ORDER]}",
+        )
+        check(
+            "all_cases_trace_answer_exact",
+            all(by_id[cid].get("traceAnswerExactMatch") is True for cid in CASE_ORDER),
+            f"answerExact={[by_id[cid].get('traceAnswerExactMatch') for cid in CASE_ORDER]}",
+        )
+        check(
+            "t4_trace_thoughts_preview_has_newlines",
+            "↵" in str(by_id["T4"].get("traceThoughtsPreview") or "")
+            and by_id["T4"].get("traceThoughtOrderDrift") is False,
+            f"preview={by_id['T4'].get('traceThoughtsPreview')!r} "
+            f"orderDrift={by_id['T4'].get('traceThoughtOrderDrift')}",
+        )
         t6_cancel_turn = next(
             (t for t in by_id["T6"].get("turns", []) if t.get("cancelSent")), {}
         )
@@ -2067,6 +2549,13 @@ def run_self_test(args: argparse.Namespace) -> int:
             "artifact_turn_logs",
             bool(turn_log_files) or (ctx.turn_log_dir / "last-turn.log").is_file(),
             f"turns={len(turn_log_files)} dir={ctx.turn_log_dir}",
+        )
+        trace_files = list(ctx.trace_dir.glob("*.jsonl")) if ctx.trace_dir.is_dir() else []
+        check(
+            "artifact_traces",
+            len(trace_files) >= len(CASE_ORDER)
+            and (ctx.trace_dir / "last-trace.jsonl").is_file(),
+            f"traces={len(trace_files)} dir={ctx.trace_dir}",
         )
         on_disk_summary = json.loads(ctx.summary_path.read_text(encoding="utf-8"))
         check(
@@ -2249,6 +2738,163 @@ def run_self_test(args: argparse.Namespace) -> int:
             and current_meta.stop_reason == "end_turn",
             current_meta.one_line(),
         )
+        unit_trace_dir = ctx.run_dir / "unit-traces"
+        unit_trace_dir.mkdir(parents=True, exist_ok=True)
+
+        def write_unit_trace(
+            name: str,
+            *,
+            db_answer: str,
+            client_answer: str,
+            db_thoughts: list[str],
+            client_thoughts: str,
+            thought_chunks: int,
+            held_tail: str = "",
+            stop_reason: str = "end_turn",
+        ) -> Path:
+            events = [
+                {
+                    "v": 1,
+                    "type": "turn_begin",
+                    "ts": now_iso(),
+                    "elapsedMs": 0,
+                    "turnId": name,
+                },
+                {
+                    "v": 1,
+                    "type": "observation_change",
+                    "ts": now_iso(),
+                    "elapsedMs": 1,
+                    "turnId": name,
+                    "seq": 1,
+                    "source": "db",
+                    "answer": db_answer,
+                    "thoughts": db_thoughts,
+                    "completionSignal": "complete",
+                },
+                {
+                    "v": 1,
+                    "type": "diff_decision",
+                    "ts": now_iso(),
+                    "elapsedMs": 2,
+                    "turnId": name,
+                    "stream": "answer",
+                    "kind": "holdback" if held_tail else "flush_tail",
+                    "heldTail": held_tail,
+                },
+                {
+                    "v": 1,
+                    "type": "turn_end",
+                    "ts": now_iso(),
+                    "elapsedMs": 3,
+                    "turnId": name,
+                    "stopReason": stop_reason,
+                    "because": "db-complete",
+                    "finalDbAnswer": db_answer,
+                    "finalClientAnswer": client_answer,
+                    "answerExactMatch": db_answer == client_answer,
+                    "finalDbThoughts": db_thoughts,
+                    "finalClientThoughts": client_thoughts,
+                    "thoughtChunkCount": thought_chunks,
+                },
+            ]
+            path = unit_trace_dir / f"{name}.jsonl"
+            path.write_text(
+                "\n".join(json.dumps(ev, ensure_ascii=False) for ev in events) + "\n",
+                encoding="utf-8",
+            )
+            return path
+
+        clean_trace = verify_turn_trace(
+            write_unit_trace(
+                "clean",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A", "Line B"],
+                client_thoughts="Line A\n\nLine B",
+                thought_chunks=2,
+            )
+        )
+        check(
+            "trace_verify_clean",
+            clean_trace.ok
+            and clean_trace.answer_exact_match is True
+            and clean_trace.thought_order_drift is False,
+            f"ok={clean_trace.ok} errors={clean_trace.errors}",
+        )
+        glued_trace = verify_turn_trace(
+            write_unit_trace(
+                "glued",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A", "Line B"],
+                client_thoughts="Line ALine B",
+                thought_chunks=2,
+            )
+        )
+        check(
+            "trace_verify_glued",
+            not glued_trace.ok
+            and glued_trace.thoughts_glued
+            and any(
+                "glued" in error and "newline" in error
+                for error in glued_trace.errors
+            ),
+            f"errors={glued_trace.errors}",
+        )
+        drifted_trace = verify_turn_trace(
+            write_unit_trace(
+                "drifted",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A", "Line B"],
+                client_thoughts="Line B\n\nLine A",
+                thought_chunks=2,
+            )
+        )
+        check(
+            "trace_verify_order_drift",
+            drifted_trace.ok
+            and drifted_trace.thought_order_drift is True
+            and not drifted_trace.thoughts_glued,
+            f"ok={drifted_trace.ok} drift={drifted_trace.thought_order_drift} "
+            f"errors={drifted_trace.errors}",
+        )
+        truncated_trace = verify_turn_trace(
+            write_unit_trace(
+                "truncated",
+                db_answer="Complete answer text",
+                client_answer="Complete answer",
+                db_thoughts=["Line A"],
+                client_thoughts="Line A",
+                thought_chunks=1,
+            )
+        )
+        check(
+            "trace_verify_truncated",
+            not truncated_trace.ok
+            and truncated_trace.answer_exact_match is False
+            and truncated_trace.answer_diff is not None
+            and any("answer mismatch" in error for error in truncated_trace.errors),
+            f"errors={truncated_trace.errors}",
+        )
+        holdback_trace = verify_turn_trace(
+            write_unit_trace(
+                "holdback",
+                db_answer="Answer text",
+                client_answer="Answer text",
+                db_thoughts=["Line A"],
+                client_thoughts="Line A",
+                thought_chunks=1,
+                held_tail="text",
+            )
+        )
+        check(
+            "trace_verify_unreleased_holdback",
+            not holdback_trace.ok
+            and any("holdback" in error for error in holdback_trace.errors),
+            f"errors={holdback_trace.errors}",
+        )
         check(
             "leak_detector",
             find_sentinel_leaks("x BEGIN-Sabc123 y", ["BEGIN-Sabc123", "END-Sabc123"])
@@ -2323,6 +2969,8 @@ class MockTurnLog:
             server.turn_seq += 1
             seq = server.turn_seq
         self.server = server
+        self.seq = seq
+        self.turn_id = f"mock{seq:04d}"
         self.started = time.monotonic()
         self.lines: list[str] = []
         self.path: Optional[Path] = None
@@ -2356,6 +3004,253 @@ class MockTurnLog:
             atomic_write_text(Path(self.server.legacy_log), text)
 
 
+class MockTurnTrace:
+    def __init__(
+        self,
+        server: "MockAcpServer",
+        turn_id: str,
+        sid: str,
+        chat: str,
+        prompt_len: int,
+        prompt_preview: str,
+    ) -> None:
+        self.server = server
+        self.turn_id = turn_id
+        self.started = time.monotonic()
+        self.events: list[dict[str, Any]] = []
+        self.client_answer = ""
+        self.client_thoughts = ""
+        self.answer_chunks = 0
+        self.thought_chunks = 0
+        self.send_seq = 0
+        self.thought_order_drift = False
+        self.enabled = bool(server.trace_dir and server.trace_content)
+        if self.enabled:
+            self.events.append(
+                self._event(
+                    "turn_begin",
+                    {
+                        "sessionId": sid,
+                        "chatUUID": chat,
+                        "promptLen": prompt_len,
+                        "promptPreview": prompt_preview,
+                        "replySourceMode": "db",
+                        "traceTrigger": "env",
+                    },
+                )
+            )
+
+    def _event(self, ev_type: str, fields: dict[str, Any]) -> dict[str, Any]:
+        elapsed = int(round((time.monotonic() - self.started) * 1000))
+        stamp = (
+            dt.datetime.now(dt.timezone.utc)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
+        payload: dict[str, Any] = {
+            "v": 1,
+            "type": ev_type,
+            "ts": stamp,
+            "elapsedMs": elapsed,
+            "turnId": self.turn_id,
+        }
+        payload.update(fields)
+        return payload
+
+    def observation(
+        self,
+        answer: str,
+        thoughts: list[str],
+        *,
+        completion: str = "complete",
+        thought_field21_count: int = 0,
+        seq: int = 1,
+    ) -> None:
+        if not self.enabled:
+            return
+        thought_text = "\n\n".join(thoughts)
+        self.events.append(
+            self._event(
+                "observation_change",
+                {
+                    "seq": seq,
+                    "source": "db",
+                    "lightweightAX": False,
+                    "stopVisible": True,
+                    "waitingForInput": False,
+                    "approvalTitle": None,
+                    "answer": answer,
+                    "answerLen": len(answer),
+                    "answerChangeKind": "initial" if seq == 1 else "append",
+                    "thoughts": list(thoughts),
+                    "thoughtText": thought_text,
+                    "thoughtChangeKind": "initial" if seq == 1 else "append",
+                    "completionSignal": completion,
+                    "deliveryStatus": "delivered(index:2)",
+                    "wasStopped": False,
+                    "abortReason": "",
+                    "activityBlockCount": seq,
+                    "operationCount": seq,
+                    "hasToolConsentBlock": False,
+                    "hasTaskArtifacts": False,
+                    "rowCount": 1,
+                    "latestRowPK": seq,
+                    "unknownVarints": [],
+                    "thoughtField21Count": thought_field21_count,
+                },
+            )
+        )
+
+    def diff_holdback(self, answer: str, held_tail: str) -> None:
+        if not self.enabled or not held_tail:
+            return
+        self.events.append(
+            self._event(
+                "diff_decision",
+                {
+                    "stream": "answer",
+                    "kind": "holdback",
+                    "emittedLen": max(0, len(answer) - len(held_tail)),
+                    "authoritativeLen": len(answer),
+                    "heldTail": held_tail,
+                    "delta": "",
+                    "note": f"held={len(held_tail)}",
+                },
+            )
+        )
+
+    def diff_flush(self, answer: str, delta: str) -> None:
+        if not self.enabled:
+            return
+        self.events.append(
+            self._event(
+                "diff_decision",
+                {
+                    "stream": "answer",
+                    "kind": "flush_tail",
+                    "emittedLen": len(answer),
+                    "authoritativeLen": len(answer),
+                    "heldTail": "",
+                    "delta": delta,
+                    "note": "calm",
+                },
+            )
+        )
+
+    def thought_send(self, text: str, message_id: str) -> None:
+        self.client_thoughts += text
+        self.thought_chunks += 1
+        if not self.enabled:
+            return
+        self.send_seq += 1
+        self.events.append(
+            self._event(
+                "acp_send",
+                {
+                    "seq": self.send_seq,
+                    "kind": "agent_thought_chunk",
+                    "text": text,
+                    "deltaLen": len(text),
+                    "cumulativeLen": len(self.client_thoughts),
+                    "reflowed": False,
+                    "messageId": message_id,
+                    "obsSeq": 1,
+                },
+            )
+        )
+
+    def answer_send(self, text: str, message_id: str) -> None:
+        self.client_answer += text
+        self.answer_chunks += 1
+        if not self.enabled:
+            return
+        self.send_seq += 1
+        self.events.append(
+            self._event(
+                "acp_send",
+                {
+                    "seq": self.send_seq,
+                    "kind": "agent_message_chunk",
+                    "text": text,
+                    "deltaLen": len(text),
+                    "cumulativeLen": len(self.client_answer),
+                    "reflowed": False,
+                    "messageId": message_id,
+                    "obsSeq": 1,
+                },
+            )
+        )
+
+    def permission_send(self, kind: str, text: str) -> None:
+        if not self.enabled:
+            return
+        self.send_seq += 1
+        self.events.append(
+            self._event(
+                "acp_send",
+                {
+                    "seq": self.send_seq,
+                    "kind": kind,
+                    "text": text,
+                    "deltaLen": len(text),
+                    "cumulativeLen": 0,
+                    "reflowed": False,
+                    "messageId": None,
+                    "obsSeq": None,
+                },
+            )
+        )
+
+    def finish(
+        self,
+        stop_reason: str,
+        because: str,
+        final_db_answer: str,
+        final_db_thoughts: list[str],
+    ) -> None:
+        if not self.enabled:
+            return
+        self.events.append(
+            self._event(
+                "turn_end",
+                {
+                    "stopReason": stop_reason,
+                    "because": because,
+                    "finalDbAnswer": final_db_answer,
+                    "finalClientAnswer": self.client_answer,
+                    "answerExactMatch": final_db_answer == self.client_answer,
+                    "finalDbThoughts": list(final_db_thoughts),
+                    "finalClientThoughts": self.client_thoughts,
+                    "thoughtChunkCount": self.thought_chunks,
+                    "answerChunkCount": self.answer_chunks,
+                    "reflowCount": 0,
+                    "finalCompletionSignal": (
+                        "complete" if stop_reason == "end_turn" else "none"
+                    ),
+                    "finalDeliveryStatus": "delivered(index:2)",
+                    "finalWasStopped": stop_reason == "cancelled",
+                    "finalActivityBlockCount": 1,
+                    "finalOperationCount": 1,
+                    "thoughtOrderDrift": self.thought_order_drift,
+                },
+            )
+        )
+        trace_dir = Path(self.server.trace_dir)
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        now = dt.datetime.now(dt.timezone.utc)
+        stamp = now.strftime("%Y%m%d-%H%M%S-") + f"{now.microsecond // 1000:03d}"
+        short_id = self.turn_id[:8].lower()
+        text = (
+            "\n".join(
+                json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+                for ev in self.events
+            )
+            + "\n"
+        )
+        atomic_write_text(trace_dir / f"{stamp}-{short_id}.jsonl", text)
+        atomic_write_text(trace_dir / "last-trace.jsonl", text)
+
+
 class MockAcpServer:
     def __init__(self) -> None:
         self.out_lock = threading.Lock()
@@ -2368,6 +3263,10 @@ class MockAcpServer:
         self.sessions: dict[str, dict[str, Any]] = {}
         self.log_dir = os.environ.get("GEMINI_TASK_ACP_LOG_DIR", "")
         self.legacy_log = os.environ.get("GEMINI_TASK_ACP_LOG", "")
+        self.trace_dir = os.environ.get("GEMINI_TASK_ACP_TRACE_DIR", "")
+        self.trace_content = os.environ.get(
+            "GEMINI_TASK_ACP_TRACE_CONTENT", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
         self.turn_seq = 0
         self.turn_seq_lock = threading.Lock()
 
@@ -2398,10 +3297,20 @@ class MockAcpServer:
             }
         )
 
-    def stream_thought(self, sid: str, text: str, message_id: str) -> None:
-        for i in range(0, len(text), 12):
-            self.emit(sid, "agent_thought_chunk", text[i : i + 12], message_id)
+    def stream_thought(
+        self,
+        sid: str,
+        chunks: list[tuple[str, str]],
+        trace: Optional[MockTurnTrace] = None,
+    ) -> int:
+        total = 0
+        for text, message_id in chunks:
+            self.emit(sid, "agent_thought_chunk", text, message_id)
+            if trace is not None:
+                trace.thought_send(text, message_id)
+            total += len(text)
             time.sleep(0.008)
+        return total
 
     def stream_answer(
         self,
@@ -2409,6 +3318,7 @@ class MockAcpServer:
         text: str,
         message_id: str,
         cancel_check: Any,
+        trace: Optional[MockTurnTrace] = None,
         delay: float = 0.012,
         chunk_size: int = 7,
     ) -> tuple[bool, int]:
@@ -2418,6 +3328,8 @@ class MockAcpServer:
                 return False, emitted
             chunk = text[i : i + chunk_size]
             self.emit(sid, "agent_message_chunk", chunk, message_id)
+            if trace is not None:
+                trace.answer_send(chunk, message_id)
             emitted += len(chunk)
             time.sleep(delay)
         return True, emitted
@@ -2440,6 +3352,7 @@ class MockAcpServer:
         title: str,
         kind: str,
         raw_input: dict[str, Any],
+        trace: Optional[MockTurnTrace] = None,
     ) -> Optional[str]:
         with self.reverse_lock:
             self.reverse_id += 1
@@ -2447,6 +3360,8 @@ class MockAcpServer:
         turn_log.append(
             [f"permission_req session/request_permission kind={kind} optionCount=2"]
         )
+        if trace is not None:
+            trace.permission_send("permission_request", f"[{kind}] {title}")
         self.send(
             {
                 "id": rid,
@@ -2480,6 +3395,8 @@ class MockAcpServer:
                 "elapsedMs=0"
             ]
         )
+        if trace is not None:
+            trace.permission_send("permission_response", f"outcome={option_id or 'none'}")
         return option_id
 
     def handle(self, msg: dict[str, Any]) -> None:
@@ -2607,6 +3524,17 @@ class MockAcpServer:
             turn_log = MockTurnLog(self, sid, chat, prompt_len)
             message_id = f"msg-{sid}-{turn_no}"
             thought_chars = 0
+            thought_chunk_count = 0
+            thought_lines: list[str] = []
+            thought_chunks: list[tuple[str, str]] = []
+            trace = MockTurnTrace(
+                self,
+                turn_log.turn_id,
+                sid,
+                chat,
+                prompt_len,
+                text[:120].replace("\n", " "),
+            )
 
             if scenario == "cancel_essay":
                 begin = f"BEGIN-{token}"
@@ -2615,11 +3543,13 @@ class MockAcpServer:
                     "vacuum-tube machines, transistors, personal computers, and modern networks. "
                     * 160
                 )
+                trace.observation(answer, [], completion="streaming")
                 completed, emitted = self.stream_answer(
                     sid,
                     answer,
                     message_id=message_id,
                     cancel_check=lambda: sess["cancel"].is_set(),
+                    trace=trace,
                     delay=0.02,
                     chunk_size=8,
                 )
@@ -2632,6 +3562,7 @@ class MockAcpServer:
                             f"authLen={emitted} thoughtLen=0 src=db",
                         ]
                     )
+                    trace.finish("cancelled", "client", answer, [])
                     self.send({"id": rid, "result": {"stopReason": "cancelled"}})
                     return
                 turn_log.append(
@@ -2644,6 +3575,7 @@ class MockAcpServer:
                         f"authLen={len(answer)} thoughtLen=0 src=db",
                     ]
                 )
+                trace.finish("end_turn", "db-complete", answer, [])
                 self.send({"id": rid, "result": {"stopReason": "end_turn"}})
                 return
 
@@ -2665,14 +3597,22 @@ class MockAcpServer:
                     cm = re.search(r"SANDBOX-[0-9a-f]+", text)
                     content = cm.group(0) if cm else "SANDBOX-missing"
                 thought = "I need permission to run the requested shell command. "
-                self.stream_thought(sid, thought, message_id=f"thought-{sid}-{turn_no}")
-                thought_chars = len(thought)
+                thought_lines = [thought.strip()]
+                thought_chunks = [
+                    (thought[i : i + 12], "thought-1")
+                    for i in range(0, len(thought), 12)
+                ]
+                trace.observation("", thought_lines, completion="streaming")
+                thought_chars = self.stream_thought(sid, thought_chunks, trace=trace)
+                thought_chunk_count = len(thought_chunks)
+                thought_chunks = []
                 option = self.request_permission(
                     sid,
                     turn_log,
                     title=f"Run shell command: {command}",
                     kind="execute",
                     raw_input={"command": command},
+                    trace=trace,
                 )
                 if option is None or "allow" not in option.lower():
                     answer = "Skipped shell command execution."
@@ -2693,12 +3633,16 @@ class MockAcpServer:
                 sess["keywords"].append(keyword)
                 answer = f"BEGIN-{token} ACK {keyword} END-{token}"
             elif scenario == "thought":
-                thought = (
-                    "Let the ball cost x cents. The bat costs x + 100 cents. "
-                    "Then 2x + 100 = 110, so x = 5 cents. "
-                )
-                self.stream_thought(sid, thought, message_id=f"thought-{sid}-{turn_no}")
-                thought_chars = len(thought)
+                thought_lines = [
+                    "Let the ball cost x cents.",
+                    "The bat costs x + 100 cents.",
+                    "Then 2x + 100 = 110, so x = 5 cents.",
+                ]
+                thought_chunks = [
+                    (line if index == 0 else "\n\n" + line, f"thought-{index + 1}")
+                    for index, line in enumerate(thought_lines)
+                ]
+                thought_chars = sum(len(chunk) for chunk, _ in thought_chunks)
                 answer = f"BEGIN-{token} 5 cents END-{token}"
             elif scenario == "markdown":
                 answer = (
@@ -2721,6 +3665,28 @@ class MockAcpServer:
             else:
                 answer = f"BEGIN-{token} OK END-{token}"
 
+            if scenario != "permission":
+                trace.observation(
+                    answer,
+                    thought_lines,
+                    completion="complete",
+                    thought_field21_count=len(thought_lines),
+                )
+            else:
+                trace.observation(
+                    answer,
+                    thought_lines,
+                    completion="complete",
+                    thought_field21_count=len(thought_lines),
+                    seq=2,
+                )
+            if thought_chunks:
+                thought_chars = self.stream_thought(sid, thought_chunks, trace=trace)
+                thought_chunk_count = len(thought_chunks)
+            held_tail = answer[-4:] if len(answer) >= 8 else ""
+            trace.diff_holdback(answer, held_tail)
+            trace.diff_flush(answer, held_tail or answer)
+
             turn_log.append(
                 [
                     f"obs opt=1 src=db stop=0 comp=complete signal=complete deliv=- goal=- "
@@ -2733,6 +3699,7 @@ class MockAcpServer:
                 answer,
                 message_id=message_id,
                 cancel_check=lambda: sess["cancel"].is_set(),
+                trace=trace,
                 delay=0.012,
                 chunk_size=7,
             )
@@ -2745,10 +3712,10 @@ class MockAcpServer:
                         f"authLen={emitted} thoughtLen=0 src=db",
                     ]
                 )
+                trace.finish("cancelled", "client", answer, thought_lines)
                 self.send({"id": rid, "result": {"stopReason": "cancelled"}})
                 return
             answer_chunks = max(1, (len(answer) + 6) // 7)
-            thought_chunks = 1 if thought_chars else 0
             turn_log.append(
                 [
                     f"stopReason=end_turn because=db-complete obs opt=1 src=db stop=0 "
@@ -2756,11 +3723,12 @@ class MockAcpServer:
                     f"answerLen={len(answer)} emittedLen={len(answer)} authLen={len(answer)} "
                     f"held=0 thLen={thought_chars} wait=0 card=- lw=0",
                     f"end stopReason=end_turn because=db-complete elapsedMs=0 polls=1 "
-                    f"answerChunks={answer_chunks} thoughtChunks={thought_chunks} reflows=0 "
+                    f"answerChunks={answer_chunks} thoughtChunks={thought_chunk_count} reflows=0 "
                     f"emittedLen={len(answer)} authLen={len(answer)} "
                     f"thoughtLen={thought_chars} src=db",
                 ]
             )
+            trace.finish("end_turn", "db-complete", answer, thought_lines)
             self.send({"id": rid, "result": {"stopReason": "end_turn"}})
 
     def run(self) -> None:

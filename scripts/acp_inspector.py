@@ -1541,6 +1541,8 @@ def list_turn_summaries(
             summary["has_trace"] = True
             summary["trace_id"] = entry["id"]
             summary["answer_exact_match"] = meta.get("answer_exact_match")
+            summary["thoughts_glued"] = meta.get("thoughts_glued")
+            summary["thought_order_drift"] = meta.get("thought_order_drift")
             summary["prompt_preview"] = meta.get("prompt_preview")
             summary["db_answer_len"] = int(meta.get("db_answer_len") or 0)
             summary["client_answer_len"] = int(meta.get("client_answer_len") or 0)
@@ -1550,6 +1552,8 @@ def list_turn_summaries(
             summary["has_trace"] = False
             summary["trace_id"] = None
             summary["answer_exact_match"] = None
+            summary["thoughts_glued"] = None
+            summary["thought_order_drift"] = None
             summary["prompt_preview"] = None
             summary["db_answer_len"] = None
             summary["client_answer_len"] = None
@@ -1842,6 +1846,10 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
         "final_db_thoughts_count": 0,
         "answer_chunk_count": 0,
         "thought_chunk_count": 0,
+        "thought_field21_count": 0,
+        "thoughts_exact_match": None,
+        "thoughts_glued": None,
+        "thought_order_drift": None,
         "reflow_count": 0,
         "final_completion_signal": "",
         "final_delivery_status": "",
@@ -1859,6 +1867,9 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
         ev_type = ev.get("type")
         if ev_type == "observation_change":
             last_obs = ev
+            f21 = as_int(ev.get("thoughtField21Count"))
+            if f21 is not None and f21 > meta["thought_field21_count"]:
+                meta["thought_field21_count"] = f21
         elif ev_type == "acp_send":
             kind = str(ev.get("kind") or "")
             text = str(ev.get("text") or "")
@@ -1931,6 +1942,16 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
             meta["answer_exact_match"] = db_answer == client_answer
         meta["answer_chunk_count"] = as_int(end.get("answerChunkCount"), 0) or 0
         meta["thought_chunk_count"] = as_int(end.get("thoughtChunkCount"), 0) or 0
+        explicit_drift = end.get("thoughtOrderDrift")
+        thought_consistency = analyze_thought_consistency(
+            db_thoughts if isinstance(db_thoughts, list) else [],
+            client_thoughts_text,
+            meta["thought_chunk_count"],
+            explicit_drift if isinstance(explicit_drift, bool) else None,
+        )
+        meta["thoughts_exact_match"] = thought_consistency["exact_match"]
+        meta["thoughts_glued"] = thought_consistency["glued"]
+        meta["thought_order_drift"] = thought_consistency["order_drift"]
         meta["reflow_count"] = as_int(end.get("reflowCount"), 0) or 0
         meta["final_completion_signal"] = str(end.get("finalCompletionSignal") or "")
         meta["final_delivery_status"] = str(end.get("finalDeliveryStatus") or "")
@@ -2184,6 +2205,66 @@ def compute_thoughts_diff(previous: list[str], current: list[str]) -> dict[str, 
     }
 
 
+def analyze_thought_consistency(
+    db_thoughts: list[str],
+    client_thoughts: str,
+    thought_chunk_count: int,
+    explicit_order_drift: bool | None = None,
+) -> dict[str, Any]:
+    """Separate missing-newline gluing (bug) from clean order drift (benign)."""
+    db_lines = [
+        str(item).strip() for item in (db_thoughts or []) if str(item).strip()
+    ]
+    client_text = str(client_thoughts or "")
+    client_lines = [
+        line.strip() for line in client_text.splitlines() if line.strip()
+    ]
+    unique_db_lines = list(dict.fromkeys(db_lines))
+    glued_pairs: list[tuple[str, str]] = []
+    for first in unique_db_lines:
+        for second in unique_db_lines:
+            if first == second:
+                continue
+            if first + second in client_text:
+                glued_pairs.append((first, second))
+    missing_newline = (
+        len(db_lines) >= 2
+        and thought_chunk_count >= 2
+        and "\n" not in client_text
+    )
+    glued = bool(glued_pairs) or missing_newline
+    missing_lines = [
+        line for line in unique_db_lines if line not in client_text
+    ]
+    complete_lines = not missing_lines
+    db_text = "\n\n".join(db_lines)
+    exact_match = client_text.strip() == db_text
+    clean_complete = (
+        len(db_lines) >= 2
+        and not glued
+        and len(client_lines) == len(db_lines)
+        and sorted(client_lines) == sorted(db_lines)
+    )
+    auto_drift = clean_complete and client_lines != db_lines
+    if isinstance(explicit_order_drift, bool):
+        order_drift = explicit_order_drift
+    else:
+        order_drift = auto_drift
+    return {
+        "db_lines": db_lines,
+        "client_lines": client_lines,
+        "glued": glued,
+        "glued_pairs": glued_pairs,
+        "missing_newline": missing_newline,
+        "missing_lines": missing_lines,
+        "complete_lines": complete_lines,
+        "exact_match": exact_match,
+        "thoughts_complete": complete_lines and not glued,
+        "order_drift": order_drift,
+        "order_drift_auto": auto_drift,
+    }
+
+
 def detect_trace_anomalies(
     frames: list[dict[str, Any]],
     comparison: dict[str, Any],
@@ -2199,6 +2280,25 @@ def detect_trace_anomalies(
     client_answer = str(comparison.get("client_answer") or "")
     db_len = int(comparison.get("db_answer_len") or len(db_answer))
     client_len = int(comparison.get("client_answer_len") or len(client_answer))
+
+    if comparison.get("thoughts_glued"):
+        glued_pairs = comparison.get("thoughts_glued_pairs") or []
+        pair_text = "；".join(
+            f"「{trace_preview(a, 30)}」+「{trace_preview(b, 30)}」"
+            for a, b in glued_pairs[:3]
+        )
+        anomalies.append(
+            {
+                "severity": "error",
+                "code": "thoughts_glued",
+                "title": "❌ 思考条目黏连无换行（缺少分隔符）",
+                "detail": (
+                    "T3 收到的思考条目之间缺少换行分隔符，出现直接黏连"
+                    + (f"：{pair_text}" if pair_text else "")
+                    + "。这会污染 T3 的思考展示，需要修复 ACP 增量分隔。"
+                ),
+            }
+        )
 
     if final:
         mismatch = exact is False or (exact is None and db_answer != client_answer)
@@ -2228,16 +2328,40 @@ def detect_trace_anomalies(
                     "detail": detail,
                 }
             )
-        if comparison.get("thoughts_exact_match") is False:
+        if not comparison.get("thoughts_glued") and comparison.get(
+            "thought_order_drift"
+        ) and comparison.get(
+            "thoughts_complete"
+        ):
+            anomalies.append(
+                {
+                    "severity": "info",
+                    "code": "thought_order_drift",
+                    "title": "⚠️ 思考顺序漂移（DB 后来在前排插入了新思考，ACP 按先到先发追加，内容完整且已换行）",
+                    "detail": (
+                        "DB 最终思考顺序与 T3 拼接顺序不同，但所有思考行均完整出现"
+                        "且换行分隔正常；属于异步 DB 前排插入导致的正常顺序漂移。"
+                    ),
+                }
+            )
+        elif not comparison.get("thoughts_glued") and comparison.get(
+            "thoughts_exact_match"
+        ) is False:
+            missing_lines = comparison.get("thought_missing_lines") or []
+            detail = (
+                f"DB 思考摘要 {len(str(comparison.get('db_thoughts_text') or ''))} 字，"
+                f"T3 收到思考 {len(str(comparison.get('client_thoughts_text') or ''))} 字，内容不一致。"
+            )
+            if missing_lines:
+                detail += " 缺失行：" + "；".join(
+                    trace_preview(line, 40) for line in missing_lines[:3]
+                )
             anomalies.append(
                 {
                     "severity": "warn",
                     "code": "thoughts_mismatch",
                     "title": "思考摘要不一致",
-                    "detail": (
-                        f"DB 思考摘要 {len(str(comparison.get('db_thoughts_text') or ''))} 字，"
-                        f"T3 收到思考 {len(str(comparison.get('client_thoughts_text') or ''))} 字，内容不一致。"
-                    ),
+                    "detail": detail,
                 }
             )
 
@@ -2699,6 +2823,9 @@ def analyze_trace(
                 f"正文 {len(answer)} 字（{answer_kind}）",
                 f"思考 {len(thoughts)} 行（{thought_kind}）",
             ]
+            thought_field21_count = as_int(ev.get("thoughtField21Count"))
+            if thought_field21_count and thought_field21_count > 0:
+                parts.append(f"f21={thought_field21_count}")
             if ev.get("completionSignal") not in (None, ""):
                 parts.append(f"完成信号 {ev.get('completionSignal')}")
             if ev.get("deliveryStatus") not in (None, ""):
@@ -2713,6 +2840,7 @@ def analyze_trace(
                     "answer_len": len(answer),
                     "answer_change_kind": answer_kind,
                     "thought_change_kind": thought_kind,
+                    "thought_field21_count": thought_field21_count,
                     "answer_diff": answer_diff,
                     "thoughts_diff": thoughts_diff,
                     "streams": streams,
@@ -2729,6 +2857,7 @@ def analyze_trace(
                     "answer_len": len(answer),
                     "answer_change_kind": answer_kind,
                     "thought_change_kind": thought_kind,
+                    "thought_field21_count": thought_field21_count,
                     "answer_diff": answer_diff,
                     "thoughts_diff": thoughts_diff,
                 }
@@ -2805,6 +2934,12 @@ def analyze_trace(
             cumulative_len = as_int(ev.get("cumulativeLen"))
             reflowed = bool(ev.get("reflowed"))
             obs_seq = ev.get("obsSeq")
+            message_id_raw = ev.get("messageId")
+            message_id = (
+                message_id_raw
+                if isinstance(message_id_raw, str) and message_id_raw
+                else None
+            )
             ts_ms = parse_iso_epoch(str(ev.get("ts") or ""))
             obs_ts = obs_ts_by_seq.get(str(obs_seq)) if obs_seq is not None else None
             if obs_ts is None:
@@ -2840,6 +2975,8 @@ def analyze_trace(
                 parts.append(f"T3 拼接正文共 {len(client_answer)} 字")
             elif kind == "agent_thought_chunk":
                 parts.append(f"T3 拼接思考共 {len(client_thoughts)} 字")
+                if message_id:
+                    parts.append(f"id={message_id}")
             if latency_ms is not None:
                 parts.append(f"距 DB 读取延迟 {latency_ms}ms")
             if reflowed:
@@ -2852,6 +2989,7 @@ def analyze_trace(
                     "type": "acp_send",
                     "seq": seq,
                     "kind": kind,
+                    "message_id": message_id,
                     "data": ev,
                     "summary": "；".join(parts),
                     "latency_ms": latency_ms,
@@ -2875,6 +3013,7 @@ def analyze_trace(
                     "cumulative_len": cumulative_len,
                     "reflowed": reflowed,
                     "obs_seq": obs_seq,
+                    "message_id": message_id,
                     "latency_ms": latency_ms,
                     "client_answer_len": len(client_answer),
                     "client_thoughts_len": len(client_thoughts),
@@ -2907,8 +3046,30 @@ def analyze_trace(
                 answer_exact_match = final_db_answer == final_client_answer
             else:
                 answer_exact_match = None
+            explicit_drift = ev.get("thoughtOrderDrift")
+            explicit_drift_bool = (
+                explicit_drift if isinstance(explicit_drift, bool) else None
+            )
             db_thoughts_text = "\n\n".join(final_db_thoughts)
-            thoughts_exact = db_thoughts_text == final_client_thoughts_text
+            thought_chunks_for_end = as_int(ev.get("thoughtChunkCount"), 0) or 0
+            thought_consistency = analyze_thought_consistency(
+                final_db_thoughts,
+                final_client_thoughts_text,
+                thought_chunks_for_end,
+                explicit_drift_bool,
+            )
+            thoughts_exact = thought_consistency["exact_match"]
+            if thought_consistency["glued"]:
+                thought_summary_text = "思考黏连无换行"
+            elif (
+                thought_consistency["order_drift"]
+                and thought_consistency["thoughts_complete"]
+            ):
+                thought_summary_text = "思考顺序漂移（内容完整且已换行）"
+            elif thoughts_exact:
+                thought_summary_text = "思考一致"
+            else:
+                thought_summary_text = "思考不一致"
             stop_reason = str(ev.get("stopReason") or "")
             because = str(ev.get("because") or "")
             summary_text = (
@@ -2916,7 +3077,7 @@ def analyze_trace(
                 f"原因 {because_cn(because)}，"
                 f"正文{'一致' if answer_exact_match else '不一致'}"
                 f"（DB {len(final_db_answer)} 字 vs T3 {len(final_client_answer)} 字），"
-                f"思考{'一致' if thoughts_exact else '不一致'}"
+                f"{thought_summary_text}"
             )
             frame = frame_common(ev, elapsed)
             frame.update(
@@ -2925,7 +3086,12 @@ def analyze_trace(
                     "data": ev,
                     "summary": summary_text,
                     "streams": ["answer", "thought"],
-                    "is_diff": answer_exact_match is False or not thoughts_exact,
+                    "is_diff": answer_exact_match is False
+                    or thought_consistency["glued"]
+                    or (
+                        not thoughts_exact
+                        and not thought_consistency["order_drift"]
+                    ),
                 }
             )
             frames.append(frame)
@@ -2940,6 +3106,7 @@ def analyze_trace(
                 "answerExactMatch": answer_exact_match,
                 "answerChunkCount": as_int(ev.get("answerChunkCount")),
                 "thoughtChunkCount": as_int(ev.get("thoughtChunkCount")),
+                "thoughtOrderDrift": explicit_drift_bool,
                 "reflowCount": as_int(ev.get("reflowCount")),
                 "finalCompletionSignal": str(ev.get("finalCompletionSignal") or ""),
                 "finalDeliveryStatus": str(ev.get("finalDeliveryStatus") or ""),
@@ -3024,10 +3191,23 @@ def analyze_trace(
         final = False
 
     db_thoughts_text = "\n\n".join(str(item) for item in db_thoughts)
-    db_thoughts_concat = "".join(str(item) for item in db_thoughts)
-    thoughts_exact_match = (
-        db_thoughts_text == client_thoughts_final
-        or db_thoughts_concat == client_thoughts_final
+    explicit_order_drift = (
+        turn_end_info.get("thoughtOrderDrift")
+        if turn_end_info is not None
+        else None
+    )
+    thought_consistency = analyze_thought_consistency(
+        db_thoughts,
+        client_thoughts_final,
+        thought_chunks_count,
+        explicit_order_drift,
+    )
+    thoughts_exact_match = thought_consistency["exact_match"]
+    thoughts_complete = thought_consistency["thoughts_complete"]
+    thoughts_glued = thought_consistency["glued"]
+    thought_order_drift = thought_consistency["order_drift"]
+    thought_field21_count = max(
+        [int(obs.get("thought_field21_count") or 0) for obs in observations] or [0]
     )
     thoughts_compare_client = (
         db_thoughts_text if thoughts_exact_match else client_thoughts_final
@@ -3050,9 +3230,19 @@ def analyze_trace(
         "db_thoughts_text": db_thoughts_text,
         "client_thoughts_text": client_thoughts_final,
         "thoughts_exact_match": thoughts_exact_match,
+        "thoughts_complete": thoughts_complete,
+        "thoughts_glued": thoughts_glued,
+        "thoughts_glued_pairs": thought_consistency["glued_pairs"],
+        "thought_missing_lines": thought_consistency["missing_lines"],
+        "thought_order_drift": thought_order_drift,
+        "thought_order_drift_auto": thought_consistency["order_drift_auto"],
+        "thought_field21_count": thought_field21_count,
         "thoughts_diff_ops": thoughts_diff_ops,
         "thoughts_comparison": {
             "exact_match": thoughts_exact_match,
+            "complete": thoughts_complete,
+            "glued": thoughts_glued,
+            "order_drift": thought_order_drift,
             "db_text": db_thoughts_text,
             "client_text": client_thoughts_final,
             "diff_ops": thoughts_diff_ops,
@@ -3107,6 +3297,10 @@ def analyze_trace(
         "client_answer_len": len(client_answer_final),
         "db_thoughts_len": len(db_thoughts_text),
         "client_thoughts_len": len(client_thoughts_final),
+        "thoughts_exact_match": thoughts_exact_match,
+        "thoughts_glued": thoughts_glued,
+        "thought_order_drift": thought_order_drift,
+        "thought_field21_count": thought_field21_count,
         "final_completion_signal": final_completion_signal,
         "final_delivery_status": final_delivery_status,
         "final_was_stopped": final_was_stopped,
@@ -3263,6 +3457,8 @@ def summarize_trace_only(entry: dict[str, Any]) -> dict[str, Any]:
         "has_trace": True,
         "trace_id": entry["id"],
         "answer_exact_match": meta.get("answer_exact_match"),
+        "thoughts_glued": meta.get("thoughts_glued"),
+        "thought_order_drift": meta.get("thought_order_drift"),
         "prompt_preview": meta.get("prompt_preview"),
         "trace_only": True,
     }
@@ -3277,6 +3473,8 @@ def attach_trace_to_turn(
         turn["has_trace"] = False
         turn["trace_id"] = None
         turn["answer_exact_match"] = None
+        turn["thoughts_glued"] = None
+        turn["thought_order_drift"] = None
         turn["prompt_preview"] = None
         return turn
     trace = analyze_trace(
@@ -3288,6 +3486,8 @@ def attach_trace_to_turn(
     turn["has_trace"] = True
     turn["trace_id"] = entry["id"]
     turn["answer_exact_match"] = trace["comparison"].get("answer_exact_match")
+    turn["thoughts_glued"] = trace["comparison"].get("thoughts_glued")
+    turn["thought_order_drift"] = trace["comparison"].get("thought_order_drift")
     turn["prompt_preview"] = trace["summary"].get("prompt_preview")
     turn["trace"] = trace
     return turn
@@ -3413,6 +3613,8 @@ def build_trace_only_turn(
         "has_trace": True,
         "trace_id": entry["id"],
         "answer_exact_match": comparison.get("answer_exact_match"),
+        "thoughts_glued": comparison.get("thoughts_glued"),
+        "thought_order_drift": comparison.get("thought_order_drift"),
         "prompt_preview": summary.get("prompt_preview"),
         "trace": trace,
     }
@@ -3693,10 +3895,21 @@ def print_trace_report(trace: dict[str, Any]) -> None:
         f"正文长度   : DB {comparison.get('db_answer_len', 0)} 字 vs "
         f"T3 拼接 {comparison.get('client_answer_len', 0)} 字"
     )
+    if comparison.get("thoughts_glued"):
+        thought_status = "❌ 黏连无换行"
+    elif (
+        comparison.get("thought_order_drift")
+        and comparison.get("thoughts_complete")
+    ):
+        thought_status = "⚠️ 顺序漂移（内容完整且已换行）"
+    elif comparison.get("thoughts_exact_match"):
+        thought_status = "一致"
+    else:
+        thought_status = "不一致"
     print(
         f"思考长度   : DB {summary.get('db_thoughts_len', 0)} 字 vs "
         f"T3 收到 {summary.get('client_thoughts_len', 0)} 字"
-        f"（{'一致' if comparison.get('thoughts_exact_match') else '不一致'}）"
+        f"（{thought_status}）"
     )
     print(
         f"发送包数   : 正文 {comparison.get('answer_chunk_count', 0)} / "
@@ -3747,6 +3960,11 @@ def print_trace_report(trace: dict[str, Any]) -> None:
                 f"stopVisible={data.get('stopVisible')}，"
                 f"act={data.get('activityBlockCount')}，"
                 f"opt={data.get('operationCount')}，rows={data.get('rowCount')}"
+                + (
+                    f"，f21={data.get('thoughtField21Count')}"
+                    if as_int(data.get("thoughtField21Count")) not in (None, 0)
+                    else ""
+                )
             )
             if (
                 thoughts_diff.get("added")
@@ -3797,12 +4015,19 @@ def print_trace_report(trace: dict[str, Any]) -> None:
                 )
         elif frame_type == "acp_send":
             data = frame.get("data") or {}
+            message_id = data.get("messageId")
+            message_suffix = (
+                f"，id={message_id}"
+                if isinstance(message_id, str) and message_id
+                and frame.get("kind") == "agent_thought_chunk"
+                else ""
+            )
             print(
                 f"+{elapsed}ms（本机 {wall}，间隔 +{gap}ms）🟩 发给 T3 #{frame.get('seq')} "
                 f"{frame.get('kind')}：deltaLen={data.get('deltaLen')}，"
                 f"cumulativeLen={data.get('cumulativeLen')}，"
                 f"reflowed={data.get('reflowed')}，obsSeq={data.get('obsSeq')}，"
-                f"延迟={frame.get('latency_ms')}ms"
+                f"延迟={frame.get('latency_ms')}ms{message_suffix}"
             )
             print_exact_text_block(str(data.get("text") or ""))
         elif frame_type == "turn_end":
@@ -3899,6 +4124,11 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
                 f"stopVisible={event.get('stopVisible')}，"
                 f"act={event.get('activityBlockCount')}，"
                 f"opt={event.get('operationCount')}，rows={event.get('rowCount')}"
+                + (
+                    f"，f21={event.get('thoughtField21Count')}"
+                    if as_int(event.get("thoughtField21Count")) not in (None, 0)
+                    else ""
+                )
             )
             for item in thoughts_diff.get("added") or []:
                 print(f"    思考 + [{item.get('index')}] {item.get('text')}")
@@ -3953,12 +4183,21 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
                 client_answer += text
             elif kind == "agent_thought_chunk":
                 client_thoughts += text
+            message_id = event.get("messageId")
+            id_suffix = (
+                f"，id={message_id}"
+                if isinstance(message_id, str)
+                and message_id
+                and kind == "agent_thought_chunk"
+                else ""
+            )
             print(
                 f"+{elapsed}ms（本机 {fmt_local_time(event.get('ts'))}）"
                 f"🟩 发给 T3 #{event.get('seq')} {kind}："
                 f"deltaLen={event.get('deltaLen')}，"
                 f"cumulativeLen={event.get('cumulativeLen')}，"
                 f"reflowed={event.get('reflowed')}，obsSeq={obs_seq}，延迟={latency}ms"
+                f"{id_suffix}"
             )
             print_exact_text_block(text)
             return
@@ -4113,7 +4352,7 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
     anomalies = trace.get("anomalies") or []
     if anomalies:
         anomaly_html = '<div class="diag">' + "".join(
-            f'<div class="diag-item {esc(item.get("severity", "warn"))}">'
+            f'<div class="diag-item {esc("warn" if item.get("code") == "thought_order_drift" else item.get("severity", "warn"))}">'
             f'<div class="diag-title">{esc(item.get("title"))}</div>'
             f'<div class="diag-detail">{esc(item.get("detail"))}</div></div>'
             for item in anomalies
@@ -4185,10 +4424,15 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
                     f'<div class="thought-line thought-removed">- {esc(item.get("text"))}</div>'
                 )
             thought_html = "".join(thought_lines) or '<span class="muted">（无思考摘要）</span>'
+            f21 = as_int(data.get("thoughtField21Count")) or 0
+            f21_tag = (
+                f'<span class="trace-tag">f21={esc(f21)}</span>' if f21 > 0 else ""
+            )
             frames_html_parts.append(
                 f'<div class="trace-frame"><div class="trace-frame-head">{time_html}'
                 f'<span class="trace-tag">🟦 DB 读取变化 #{esc(frame.get("seq"))}</span>'
                 f'<span class="trace-tag">来源 {esc(data.get("source") or "-")}</span>'
+                f'{f21_tag}'
                 f'<span class="trace-tag">completionSignal {esc(data.get("completionSignal") or "-")}</span>'
                 f'<span class="trace-tag">stopVisible={esc(data.get("stopVisible"))}</span>'
                 f'<span class="trace-tag">act={esc(data.get("activityBlockCount"))}</span>'
@@ -4212,10 +4456,19 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
                 f'<div class="trace-frame-body">{held_html}</div></div>'
             )
         elif frame_type == "acp_send":
+            message_id = data.get("messageId")
+            id_tag = (
+                f'<span class="trace-tag">id:{esc(message_id)}</span>'
+                if isinstance(message_id, str)
+                and message_id
+                and frame.get("kind") == "agent_thought_chunk"
+                else ""
+            )
             frames_html_parts.append(
                 f'<div class="trace-frame"><div class="trace-frame-head">{time_html}'
                 f'<span class="trace-tag">🟩 发给 T3 #{esc(frame.get("seq"))}</span>'
                 f'<span class="trace-tag">{esc(frame.get("kind"))}</span>'
+                f'{id_tag}'
                 f'<span class="trace-tag">增量 {esc(data.get("deltaLen"))} 字</span>'
                 f'<span class="trace-tag">累计 {esc(data.get("cumulativeLen"))} 字</span>'
                 f'<span class="trace-tag">延迟 {esc(frame.get("latency_ms"))}ms</span>'
@@ -4381,16 +4634,16 @@ button{font:inherit;color:inherit;cursor:pointer}.top{display:flex;flex-wrap:wra
 .turn-card{border:1px solid var(--line);background:linear-gradient(180deg,#121a31,#0f172c);border-radius:11px;padding:10px 11px;margin:8px 0;cursor:pointer}.turn-card:hover{border-color:#3c4f82}.turn-card.active{border-color:var(--cyan);box-shadow:0 0 0 1px rgba(6,182,212,.35)}
 .turn-head{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap}.turn-title{font-weight:800;font-size:13px}.turn-time{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--cyan)}
 .turn-meta{display:flex;gap:6px;align-items:center;margin-top:3px;font-size:11px}.turn-prompt{font-size:12.5px;margin:5px 0;color:#cdd9f2;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}.turn-badges{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
-.tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:999px;background:#26345b;color:#c5d4f1}.tag.test{background:#3b2a16;color:#ffd18a}.tag.ok{background:#163a2a;color:#9df3c4}.tag.bad{background:#3d1d24;color:#ffb3bd}.tag.blue{background:#1a2f55;color:#a9c9ff}.tag.trace{background:#1d2b4d;color:#a9c4ff}
+.tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:999px;background:#26345b;color:#c5d4f1}.tag.test{background:#3b2a16;color:#ffd18a}.tag.ok{background:#163a2a;color:#9df3c4}.tag.bad{background:#3d1d24;color:#ffb3bd}.tag.blue{background:#1a2f55;color:#a9c9ff}.tag.warn{background:#3a2c10;color:#ffd98f}.tag.trace{background:#1d2b4d;color:#a9c4ff}
 .main{padding:18px 22px 48px;min-width:0}
 .empty-state{max-width:640px;margin:70px auto;text-align:center;padding:36px 28px;border:1px solid var(--line);border-radius:18px;background:linear-gradient(180deg,rgba(18,26,49,.85),rgba(13,20,40,.85));box-shadow:0 18px 50px rgba(0,0,0,.25)}.empty-icon{font-size:42px;margin-bottom:6px}.empty-state h2{font-size:18px;margin:8px 0}.empty-desc{color:var(--muted);margin:6px 0 20px;font-size:14px}
 .wait-on{display:inline-flex;align-items:center;gap:10px;background:#0f2d21;border:1px solid #1f6b45;color:#9df3c4;border-radius:12px;padding:13px 18px;font-weight:700;font-size:14px}.pulse-dot{width:10px;height:10px;border-radius:50%;background:var(--green);box-shadow:0 0 0 0 rgba(34,197,94,.55);animation:pulse 1.6s infinite}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.55)}70%{box-shadow:0 0 0 10px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
 .empty-hint{color:var(--muted);font-size:13px;margin-top:10px}.link-btn{border:0;background:transparent;color:#8fb7ff;text-decoration:underline;font-size:13px;margin-top:18px;padding:4px 8px}
-.summary-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin:4px 0 10px}.turn-heading{font-size:15px;font-weight:800}.verdict{display:inline-flex;align-items:center;border-radius:999px;padding:5px 12px;font-weight:800;font-size:13px;border:1px solid var(--line)}.verdict.ok{background:#123324;border-color:#1f6b45;color:#9df3c4}.verdict.bad{background:#3d1d24;border-color:#7f2a35;color:#ffb3bd}.verdict.pending{background:#1a2f55;border-color:#2f4c85;color:#a9c9ff}
+.summary-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin:4px 0 10px}.turn-heading{font-size:15px;font-weight:800}.verdict{display:inline-flex;align-items:center;border-radius:999px;padding:5px 12px;font-weight:800;font-size:13px;border:1px solid var(--line)}.verdict.ok{background:#123324;border-color:#1f6b45;color:#9df3c4}.verdict.bad{background:#3d1d24;border-color:#7f2a35;color:#ffb3bd}.verdict.warn{background:#3a2c10;border-color:#7a5a1f;color:#ffd98f}.verdict.pending{background:#1a2f55;border-color:#2f4c85;color:#a9c9ff}
 .mode-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0 14px;border-bottom:1px solid var(--line);padding-bottom:10px}.mode-tab{border:1px solid var(--line);background:#111a31;border-radius:10px;padding:7px 12px;color:var(--muted);font-weight:650;font-size:12.5px}.mode-tab.active{background:#23315a;color:#fff;border-color:var(--cyan);box-shadow:0 0 0 1px rgba(6,182,212,.25)}.check-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);cursor:pointer;margin-left:4px}.small{font-size:12px}
 .split-pane{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:18px}.pane{border:1px solid var(--line);border-radius:14px;background:linear-gradient(180deg,var(--panel),var(--panel2));padding:13px 14px;min-width:0}.pane-db{border-top:3px solid var(--cyan)}.pane-t3{border-top:3px solid var(--green)}
-.pane-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px}.pane-title{font-weight:800;font-size:14px}.pane-pills{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.status-pill{display:inline-flex;align-items:center;border-radius:999px;padding:3px 9px;font-size:11.5px;font-weight:700;border:1px solid var(--line);background:#10192f;color:var(--muted)}.status-pill.ok{background:#123324;border-color:#1f6b45;color:#9df3c4}.status-pill.pending{background:#1a2f55;border-color:#2f4c85;color:#a9c9ff}.status-pill.stop{background:#3a2a16;border-color:#6b4a1f;color:#ffd18a}.status-pill.info{background:#1d2b4d;color:#a9c4ff}.raw-signal{font-size:10.5px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.pane-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px}.pane-title{font-weight:800;font-size:14px}.pane-pills{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.status-pill{display:inline-flex;align-items:center;border-radius:999px;padding:3px 9px;font-size:11.5px;font-weight:700;border:1px solid var(--line);background:#10192f;color:var(--muted)}.status-pill.ok{background:#123324;border-color:#1f6b45;color:#9df3c4}.status-pill.pending{background:#1a2f55;border-color:#2f4c85;color:#a9c9ff}.status-pill.stop,.status-pill.warn{background:#3a2a16;border-color:#6b4a1f;color:#ffd18a}.status-pill.error{background:#3d1d24;border-color:#7f2a35;color:#ffb3bd}.status-pill.info{background:#1d2b4d;color:#a9c4ff}.raw-signal{font-size:10.5px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}.id-badge{display:inline-block;font-size:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#8fa6d6;background:#1a2747;border-radius:5px;padding:1px 5px}
 .pane-sub{margin-top:12px}.sub-title{font-size:12.5px;font-weight:700;color:#cfe0ff;margin-bottom:6px}.thought-list{margin:0;padding-left:22px}.thought-list li{margin:3px 0;white-space:pre-wrap;word-break:break-word;font-size:13px}
 .trace-text{margin:0;white-space:pre-wrap;word-break:break-word;color:#c9d6f0;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border:1px solid var(--line);border-radius:9px;padding:10px 12px;min-height:40px;max-height:420px;overflow:auto}.trace-text.mini{font-size:12px;padding:7px 9px;min-height:0;max-height:220px}
 .diff-add{background:rgba(34,197,94,.28);color:#c9f9da;border-radius:3px;padding:0 1px}.diff-miss,.diff-del{background:rgba(239,68,68,.28);color:#ffd0d5;border-radius:3px;padding:0 1px}.diff-eq{color:#c9d6f0}
@@ -4511,7 +4764,9 @@ function renderTurnCard(t) {
     const dbLen = (t.db_answer_len === null || t.db_answer_len === undefined) ? 0 : t.db_answer_len;
     const t3Len = (t.client_answer_len === null || t.client_answer_len === undefined) ? 0 : t.client_answer_len;
     let verdict;
-    if (t.answer_exact_match === true) verdict = '<span class="tag ok">✅ 一致</span>';
+    if (t.thoughts_glued === true) verdict = '<span class="tag bad">❌ 思考黏连</span>';
+    else if (t.answer_exact_match === true && t.thought_order_drift === true) verdict = '<span class="tag warn">⚠️ 顺序漂移</span>';
+    else if (t.answer_exact_match === true) verdict = '<span class="tag ok">✅ 一致</span>';
     else if (t.answer_exact_match === false) verdict = '<span class="tag bad">❌ 不一致</span>';
     else if (t.trace_in_progress) verdict = '<span class="tag blue">⏳ 生成中</span>';
     else verdict = '<span class="tag">⏳ 待结束</span>';
@@ -4617,7 +4872,7 @@ function renderTraceAnomalies(t) {
     return '<div class="diag"><div class="diag-item ok"><div class="diag-title">未发现同步异常</div><div class="diag-detail">正文、思考与扣留释放均未检测到异常。</div></div></div>';
   }
   return '<div class="diag">' + list.map(a => {
-    const sev = ['warn','info','ok','error'].includes(a.severity) ? a.severity : 'warn';
+    const sev = a.code === 'thought_order_drift' ? 'warn' : (['warn','info','ok','error'].includes(a.severity) ? a.severity : 'warn');
     return '<div class="diag-item ' + sev + '"><div class="diag-title">' + esc(a.title) + '</div><div class="diag-detail">' + esc(a.detail) + '</div></div>';
   }).join('') + '</div>';
 }
@@ -4663,7 +4918,10 @@ function dbStatusPill(c) {
   else text = '✅ 已完成';
   const cls = text.indexOf('✅') >= 0 ? 'ok' : (text.indexOf('⏹') >= 0 ? 'stop' : 'pending');
   const raw = c.final_completion_signal || '-';
+  const f21 = Number(c.thought_field21_count || 0);
+  const f21Pill = f21 > 0 ? '<span class="status-pill info" title="thoughtField21Count">f21=' + esc(f21) + '</span>' : '';
   return '<span class="status-pill ' + cls + '" title="completionSignal=' + esc(raw) + '">状态：' + text + '</span>'
+    + f21Pill
     + '<span class="raw-signal">completionSignal=' + esc(raw) + '</span>';
 }
 function renderSectionA(t) {
@@ -4674,20 +4932,27 @@ function renderSectionA(t) {
     : '<div class="muted">（DB 未读到思考摘要）</div>';
   const dbAnswer = String(c.db_answer || '');
   const dbAnswerHtml = dbAnswer ? esc(visText(dbAnswer)) : '<span class="muted">（空）</span>';
-  const thoughtsExact = c.thoughts_exact_match !== false;
+  const glued = c.thoughts_glued === true;
+  const orderDrift = c.thought_order_drift === true && c.thoughts_complete !== false && !glued;
+  const thoughtsExact = (c.thoughts_exact_match !== false || orderDrift) && !glued;
   const rightThoughts = thoughtsExact
     ? (esc(visText(c.client_thoughts_text || '')) || '<span class="muted">（空）</span>')
     : renderClientDiff(c.thoughts_diff_ops || []);
   const rightAnswer = renderClientDiff(c.answer_diff_ops || []);
   const held = c.unreleased_held_tail || '';
   const heldHtml = held ? '<div class="held-callout">🟡 当前被暂存扣留未发的尾部：『' + esc(visText(held)) + '』（' + esc(held.length) + ' 字）</div>' : '';
+  const gluedHtml = glued ? '<div class="held-callout" style="background:#3d1d24;border-color:#7f2a35;color:#ffb3bd">❌ 思考条目黏连无换行（缺少分隔符）</div>' : '';
+  const driftHtml = orderDrift ? '<div class="held-callout">⚠️ 思考顺序漂移（DB 后来在前排插入了新思考，ACP 按先到先发追加，内容完整且已换行）</div>' : '';
+  const thoughtFlagPill = glued
+    ? '<span class="status-pill error">❌ 思考黏连无换行</span>'
+    : (orderDrift ? '<span class="status-pill warn">⚠️ 思考顺序漂移</span>' : '');
   return '<div class="split-pane">'
     + '<section class="pane pane-db"><div class="pane-head"><div class="pane-title">📥 从 Gemini 数据库 (DB) 抓取的数据</div><div class="pane-pills">' + dbStatusPill(c) + '</div></div>'
     + '<div class="pane-sub"><div class="sub-title">思考摘要（DB 读到 ' + esc(dbThoughts.length) + ' 条）</div>' + thoughtsHtml + '</div>'
     + '<div class="pane-sub"><div class="sub-title">回复正文（DB 读到 ' + esc(dbAnswer.length) + ' 字）</div><pre class="trace-text">' + dbAnswerHtml + '</pre></div>'
     + '</section>'
-    + '<section class="pane pane-t3"><div class="pane-head"><div class="pane-title">📤 T3 Code 实际收到的数据</div><div class="pane-pills"><span class="status-pill info">共发出 ' + esc(c.thought_chunk_count || 0) + ' 个思考增量 / ' + esc(c.answer_chunk_count || 0) + ' 个正文增量</span></div></div>'
-    + '<div class="pane-sub"><div class="sub-title">T3 收到的思考内容（拼接结果）</div><pre class="trace-text">' + rightThoughts + '</pre></div>'
+    + '<section class="pane pane-t3"><div class="pane-head"><div class="pane-title">📤 T3 Code 实际收到的数据</div><div class="pane-pills">' + thoughtFlagPill + '<span class="status-pill info">共发出 ' + esc(c.thought_chunk_count || 0) + ' 个思考增量 / ' + esc(c.answer_chunk_count || 0) + ' 个正文增量</span></div></div>'
+    + '<div class="pane-sub"><div class="sub-title">T3 收到的思考内容（拼接结果）</div>' + gluedHtml + driftHtml + '<pre class="trace-text">' + rightThoughts + '</pre></div>'
     + '<div class="pane-sub"><div class="sub-title">T3 收到的回复正文（拼接结果）</div><pre class="trace-text">' + rightAnswer + '</pre>' + heldHtml + '</div>'
     + '</section>'
     + '</div>';
@@ -4711,6 +4976,8 @@ function renderStepRow(step) {
     leftParts.push('<div class="muted">' + esc(frame.summary || '') + '</div>');
   } else if (obs) {
     leftParts.push('<span class="step-tag db">📥 DB 读取 #' + esc(step.seq === null || step.seq === undefined ? '-' : step.seq) + '</span>');
+    const obsF21 = Number((obs.data || {}).thoughtField21Count || 0);
+    if (obsF21 > 0) leftParts.push('<span class="step-tag">f21=' + esc(obsF21) + '</span>');
     const sig = signalChangeText(step.signal_change);
     if (sig) leftParts.push('<span class="step-tag">' + esc(sig) + '</span>');
     if (step.activity_change && step.activity_change.from !== null && step.activity_change.from !== undefined) {
@@ -4792,6 +5059,8 @@ function renderStepRow(step) {
     const num = (data.seq === null || data.seq === undefined) ? (idx + 1) : data.seq;
     const label = kind === 'agent_thought_chunk' ? '思考增量' : (kind === 'agent_message_chunk' ? '正文增量' : (kind || '增量'));
     let head = '<span class="send-badge">【' + esc(label) + ' #' + esc(num) + '】</span>';
+    const msgId = data.messageId || send.message_id || '';
+    if (kind === 'agent_thought_chunk' && msgId) head += '<span class="id-badge">id:' + esc(msgId) + '</span>';
     if (send.latency_ms !== null && send.latency_ms !== undefined) head += '<span class="muted">+' + esc(send.latency_ms) + 'ms</span>';
     if (data.cumulativeLen !== null && data.cumulativeLen !== undefined) head += '<span class="muted">累计 ' + esc(data.cumulativeLen) + ' 字</span>';
     if (data.reflowed) head += '<span class="step-tag bad">⚠️ 触发整段重发 (reflow)</span>';
@@ -4886,8 +5155,10 @@ function renderVerdict(d) {
   const t = d.trace;
   if (!t) return '<span class="verdict pending">无内容抓包</span>';
   const c = t.comparison || {};
-  if (c.answer_exact_match === true && c.thoughts_exact_match !== false) return '<span class="verdict ok">✅ 内容完全一致</span>';
+  if (c.thoughts_glued === true) return '<span class="verdict bad">❌ 发现差异（思考条目黏连无换行）</span>';
   if (c.answer_exact_match === false) return '<span class="verdict bad">❌ 发现差异（DB ' + esc(c.db_answer_len) + '字 vs T3 ' + esc(c.client_answer_len) + '字）</span>';
+  if (c.thought_order_drift === true && c.thoughts_complete !== false && c.thoughts_exact_match !== true) return '<span class="verdict warn">⚠️ 内容完整（思考顺序漂移）</span>';
+  if (c.answer_exact_match === true && c.thoughts_exact_match !== false) return '<span class="verdict ok">✅ 内容完全一致</span>';
   if (c.answer_exact_match === true) return '<span class="verdict bad">❌ 发现差异（思考内容不一致）</span>';
   return '<span class="verdict pending">⏳ 正在实时接收...</span>';
 }
@@ -5619,12 +5890,14 @@ def run_self_tests() -> int:
                 "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
                 "hasToolConsentBlock": False, "hasTaskArtifacts": False,
                 "rowCount": 1, "latestRowPK": 254, "unknownVarints": [],
+                "thoughtField21Count": 2,
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 13100),
                 "elapsedMs": 13100, "turnId": "a3f3a728", "seq": 1,
                 "kind": "agent_thought_chunk", "text": "步骤一",
                 "deltaLen": 3, "cumulativeLen": 3, "reflowed": False, "obsSeq": 1,
+                "messageId": "thought-1",
             },
             {
                 "v": 1, "type": "observation_change", "ts": make_stamp(real_base, 17053),
@@ -5638,12 +5911,14 @@ def run_self_tests() -> int:
                 "abortReason": "", "activityBlockCount": 3, "operationCount": 3,
                 "hasToolConsentBlock": False, "hasTaskArtifacts": False,
                 "rowCount": 1, "latestRowPK": 255, "unknownVarints": [],
+                "thoughtField21Count": 2,
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 17200),
                 "elapsedMs": 17200, "turnId": "a3f3a728", "seq": 2,
-                "kind": "agent_thought_chunk", "text": "步骤二",
-                "deltaLen": 3, "cumulativeLen": 6, "reflowed": False, "obsSeq": 2,
+                "kind": "agent_thought_chunk", "text": "\n\n步骤二",
+                "deltaLen": 5, "cumulativeLen": 8, "reflowed": False, "obsSeq": 2,
+                "messageId": "thought-2",
             },
             {
                 "v": 1, "type": "diff_decision", "ts": make_stamp(real_base, 17500),
@@ -5675,6 +5950,7 @@ def run_self_tests() -> int:
                 "abortReason": "", "activityBlockCount": 3, "operationCount": 3,
                 "hasToolConsentBlock": False, "hasTaskArtifacts": False,
                 "rowCount": 1, "latestRowPK": 255, "unknownVarints": [],
+                "thoughtField21Count": 2,
             },
             {
                 "v": 1, "type": "turn_end", "ts": make_stamp(real_base, 31000),
@@ -5682,12 +5958,13 @@ def run_self_tests() -> int:
                 "stopReason": "end_turn", "because": "db-complete",
                 "finalDbAnswer": "你好，世界！", "finalClientAnswer": "你好，世界！",
                 "answerExactMatch": True, "finalDbThoughts": ["步骤一", "步骤二"],
-                "finalClientThoughts": "步骤一步骤二", "thoughtChunkCount": 2,
+                "finalClientThoughts": "步骤一\n\n步骤二", "thoughtChunkCount": 2,
                 "answerChunkCount": 1, "reflowCount": 0,
                 "finalCompletionSignal": "complete",
                 "finalDeliveryStatus": "delivered(index:2)",
                 "finalWasStopped": False, "finalActivityBlockCount": 3,
                 "finalOperationCount": 3,
+                "thoughtOrderDrift": False,
             },
         ]
         real_trace_path = write_trace(
@@ -5901,6 +6178,177 @@ def run_self_tests() -> int:
         ]
         xss_path = write_trace("20261219-120000-000-xss1.jsonl", xss_events)
 
+        glued_base = datetime(2026, 12, 19, 13, 0, 0, tzinfo=timezone.utc)
+        glued_events = [
+            {
+                "v": 1, "type": "turn_begin", "ts": make_stamp(glued_base, 0),
+                "elapsedMs": 0, "turnId": "glued1", "sessionId": "sess_glued",
+                "chatUUID": "c_glued", "promptLen": 5, "promptPreview": "黏连测试",
+                "replySourceMode": "db", "traceTrigger": "file",
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(glued_base, 1000),
+                "elapsedMs": 1000, "turnId": "glued1", "seq": 1,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "Answer", "answerLen": 6, "answerChangeKind": "initial",
+                "thoughts": ["Line A", "Line B"], "thoughtText": "Line A\n\nLine B",
+                "thoughtChangeKind": "initial", "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 50, "unknownVarints": [],
+                "thoughtField21Count": 2,
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(glued_base, 1100),
+                "elapsedMs": 1100, "turnId": "glued1", "seq": 1,
+                "kind": "agent_thought_chunk", "text": "Line A",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False, "obsSeq": 1,
+                "messageId": "thought-1",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(glued_base, 1200),
+                "elapsedMs": 1200, "turnId": "glued1", "seq": 2,
+                "kind": "agent_thought_chunk", "text": "Line B",
+                "deltaLen": 6, "cumulativeLen": 12, "reflowed": False, "obsSeq": 1,
+                "messageId": "thought-2",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(glued_base, 1300),
+                "elapsedMs": 1300, "turnId": "glued1", "seq": 3,
+                "kind": "agent_message_chunk", "text": "Answer",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False, "obsSeq": 1,
+                "messageId": "answer-1",
+            },
+            {
+                "v": 1, "type": "turn_end", "ts": make_stamp(glued_base, 2000),
+                "elapsedMs": 2000, "turnId": "glued1",
+                "stopReason": "end_turn", "because": "db-complete",
+                "finalDbAnswer": "Answer", "finalClientAnswer": "Answer",
+                "answerExactMatch": True,
+                "finalDbThoughts": ["Line A", "Line B"],
+                "finalClientThoughts": "Line ALine B", "thoughtChunkCount": 2,
+                "answerChunkCount": 1, "reflowCount": 0,
+                "finalCompletionSignal": "complete",
+                "finalDeliveryStatus": "delivered(index:2)",
+                "finalWasStopped": False, "finalActivityBlockCount": 1,
+                "finalOperationCount": 1, "thoughtOrderDrift": False,
+            },
+        ]
+        glued_path = write_trace("20261219-130000-000-glued1.jsonl", glued_events)
+
+        drift_base = datetime(2026, 12, 19, 13, 10, 0, tzinfo=timezone.utc)
+        drift_events = [
+            {
+                "v": 1, "type": "turn_begin", "ts": make_stamp(drift_base, 0),
+                "elapsedMs": 0, "turnId": "drift1", "sessionId": "sess_drift",
+                "chatUUID": "c_drift", "promptLen": 5, "promptPreview": "漂移测试",
+                "replySourceMode": "db", "traceTrigger": "file",
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(drift_base, 1000),
+                "elapsedMs": 1000, "turnId": "drift1", "seq": 1,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "Answer", "answerLen": 6, "answerChangeKind": "initial",
+                "thoughts": ["New thought", "Line A", "Line B"],
+                "thoughtText": "New thought\n\nLine A\n\nLine B",
+                "thoughtChangeKind": "initial", "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 51, "unknownVarints": [],
+                "thoughtField21Count": 3,
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(drift_base, 1100),
+                "elapsedMs": 1100, "turnId": "drift1", "seq": 1,
+                "kind": "agent_thought_chunk", "text": "Line A",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False, "obsSeq": 1,
+                "messageId": "thought-1",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(drift_base, 1200),
+                "elapsedMs": 1200, "turnId": "drift1", "seq": 2,
+                "kind": "agent_thought_chunk", "text": "\n\nLine B",
+                "deltaLen": 8, "cumulativeLen": 14, "reflowed": False, "obsSeq": 1,
+                "messageId": "thought-2",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(drift_base, 1300),
+                "elapsedMs": 1300, "turnId": "drift1", "seq": 3,
+                "kind": "agent_thought_chunk", "text": "\n\nNew thought",
+                "deltaLen": 13, "cumulativeLen": 27, "reflowed": False, "obsSeq": 1,
+                "messageId": "thought-3",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(drift_base, 1400),
+                "elapsedMs": 1400, "turnId": "drift1", "seq": 4,
+                "kind": "agent_message_chunk", "text": "Answer",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False, "obsSeq": 1,
+                "messageId": "answer-1",
+            },
+            {
+                "v": 1, "type": "turn_end", "ts": make_stamp(drift_base, 2000),
+                "elapsedMs": 2000, "turnId": "drift1",
+                "stopReason": "end_turn", "because": "db-complete",
+                "finalDbAnswer": "Answer", "finalClientAnswer": "Answer",
+                "answerExactMatch": True,
+                "finalDbThoughts": ["New thought", "Line A", "Line B"],
+                "finalClientThoughts": "Line A\n\nLine B\n\nNew thought",
+                "thoughtChunkCount": 3,
+                "answerChunkCount": 1, "reflowCount": 0,
+                "finalCompletionSignal": "complete",
+                "finalDeliveryStatus": "delivered(index:2)",
+                "finalWasStopped": False, "finalActivityBlockCount": 1,
+                "finalOperationCount": 1,
+            },
+        ]
+        drift_path = write_trace("20261219-131000-000-drift1.jsonl", drift_events)
+
+        drift_explicit_base = datetime(2026, 12, 19, 13, 20, 0, tzinfo=timezone.utc)
+        drift_explicit_events = [
+            {
+                "v": 1, "type": "turn_begin", "ts": make_stamp(drift_explicit_base, 0),
+                "elapsedMs": 0, "turnId": "drift2", "sessionId": "sess_drift2",
+                "chatUUID": "c_drift2", "promptLen": 5, "promptPreview": "显式漂移",
+                "replySourceMode": "db", "traceTrigger": "file",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(drift_explicit_base, 1000),
+                "elapsedMs": 1000, "turnId": "drift2", "seq": 1,
+                "kind": "agent_thought_chunk", "text": "Line A",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False, "obsSeq": 1,
+                "messageId": "thought-1",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(drift_explicit_base, 1100),
+                "elapsedMs": 1100, "turnId": "drift2", "seq": 2,
+                "kind": "agent_thought_chunk", "text": "\n\nLine B",
+                "deltaLen": 8, "cumulativeLen": 14, "reflowed": False, "obsSeq": 1,
+                "messageId": "thought-2",
+            },
+            {
+                "v": 1, "type": "turn_end", "ts": make_stamp(drift_explicit_base, 2000),
+                "elapsedMs": 2000, "turnId": "drift2",
+                "stopReason": "end_turn", "because": "db-complete",
+                "finalDbAnswer": "Answer", "finalClientAnswer": "Answer",
+                "answerExactMatch": True,
+                "finalDbThoughts": ["Line B", "Line A"],
+                "finalClientThoughts": "Line A\n\nLine B",
+                "thoughtChunkCount": 2,
+                "answerChunkCount": 0, "reflowCount": 0,
+                "finalCompletionSignal": "complete",
+                "finalDeliveryStatus": "delivered(index:2)",
+                "finalWasStopped": False, "finalActivityBlockCount": 1,
+                "finalOperationCount": 1, "thoughtOrderDrift": True,
+            },
+        ]
+        drift_explicit_path = write_trace(
+            "20261219-132000-000-drift2.jsonl", drift_explicit_events
+        )
+
         real_trace = analyze_trace(
             real_trace_path,
             "20261219-090908-492-a3f3a728",
@@ -5947,8 +6395,30 @@ def run_self_tests() -> int:
         check(real_trace["anomalies"] == [], "trace clean exact trace has no anomalies")
         check(
             real_trace["acp_sends"][2]["client_answer_after"] == "你好，世界！"
-            and real_trace["acp_sends"][1]["client_thoughts_after"] == "步骤一步骤二",
+            and real_trace["acp_sends"][1]["client_thoughts_after"] == "步骤一\n\n步骤二",
             "trace running client-assembled text at each acp_send",
+        )
+        check(
+            real_trace["acp_sends"][0]["message_id"] == "thought-1"
+            and real_trace["acp_sends"][1]["message_id"] == "thought-2",
+            "trace parses acp_send messageId",
+        )
+        check(
+            real_trace["comparison"]["thought_field21_count"] == 2
+            and real_trace["summary"]["thought_field21_count"] == 2
+            and read_trace_meta(real_trace_path)["thought_field21_count"] == 2,
+            "trace parses observation thoughtField21Count",
+        )
+        check(
+            real_trace["comparison"]["thought_order_drift"] is False
+            and real_trace["comparison"]["thoughts_glued"] is False
+            and read_trace_meta(real_trace_path)["thought_order_drift"] is False,
+            "clean trace reports no thought order drift or gluing",
+        )
+        real_export = render_trace_report_html(real_trace)
+        check(
+            "f21=2" in real_export and "id:thought-1" in real_export,
+            "trace HTML export shows f21 count and thought messageId",
         )
         check(
             real_trace["turn_log"]
@@ -5994,6 +6464,77 @@ def run_self_tests() -> int:
         check(
             real_trace["comparison"]["unreleased_held_tail"] == "",
             "released holdback tail is not flagged as unreleased",
+        )
+
+        glued_trace = analyze_trace(
+            glued_path, "20261219-130000-000-glued1", log_dir=log_dir, trace_dir=trace_dir
+        )
+        glued_titles = [item["title"] for item in glued_trace["anomalies"]]
+        check(
+            glued_trace["comparison"]["thoughts_glued"] is True
+            and glued_trace["comparison"]["thought_order_drift"] is False
+            and glued_trace["comparison"]["thoughts_exact_match"] is False,
+            "glued thoughts detected as gluing, not order drift",
+        )
+        check(
+            any(
+                item["severity"] == "error"
+                and item["title"] == "❌ 思考条目黏连无换行（缺少分隔符）"
+                for item in glued_trace["anomalies"]
+            ),
+            f"glued thought high-severity anomaly: {glued_titles}",
+        )
+        check(
+            not any("顺序漂移" in title for title in glued_titles),
+            "glued thoughts are not mislabeled as order drift",
+        )
+        check(
+            "❌ 思考条目黏连无换行" in render_trace_report_html(glued_trace),
+            "glued trace HTML export shows gluing anomaly",
+        )
+
+        drift_trace = analyze_trace(
+            drift_path, "20261219-131000-000-drift1", log_dir=log_dir, trace_dir=trace_dir
+        )
+        drift_titles = [item["title"] for item in drift_trace["anomalies"]]
+        check(
+            drift_trace["comparison"]["thought_order_drift"] is True
+            and drift_trace["comparison"]["thoughts_complete"] is True
+            and drift_trace["comparison"]["thoughts_glued"] is False
+            and drift_trace["comparison"]["thoughts_exact_match"] is False,
+            "order drift auto-detected when turn_end flag is absent",
+        )
+        check(
+            any(
+                item["severity"] == "info"
+                and item["title"].startswith("⚠️ 思考顺序漂移")
+                for item in drift_trace["anomalies"]
+            )
+            and not any(
+                item["code"] in ("thoughts_mismatch", "thoughts_glued")
+                for item in drift_trace["anomalies"]
+            ),
+            f"order drift is amber info, not missing-text error: {drift_titles}",
+        )
+        check(
+            "⚠️ 思考顺序漂移" in render_trace_report_html(drift_trace),
+            "order drift trace HTML export shows amber drift note",
+        )
+
+        drift_explicit_trace = analyze_trace(
+            drift_explicit_path,
+            "20261219-132000-000-drift2",
+            log_dir=log_dir,
+            trace_dir=trace_dir,
+        )
+        check(
+            drift_explicit_trace["comparison"]["thought_order_drift"] is True
+            and drift_explicit_trace["comparison"]["thoughts_glued"] is False
+            and not any(
+                item["code"] == "thoughts_mismatch"
+                for item in drift_explicit_trace["anomalies"]
+            ),
+            "explicit turn_end thoughtOrderDrift is honored",
         )
         synthetic_steps = build_paired_steps(
             [
@@ -6321,6 +6862,13 @@ def run_self_tests() -> int:
                 and "每次增量过程对照" in index_text
                 and "data-step-filter" in index_text,
                 "HTTP UI has side-by-side compare and step table",
+            )
+            check(
+                "f21=" in index_text
+                and "id-badge" in index_text
+                and "思考条目黏连无换行" in index_text
+                and "思考顺序漂移" in index_text,
+                "HTTP UI exposes f21 count, thought messageId, glued and order-drift diagnostics",
             )
             check(
                 "fmtLocalTime" in index_text
