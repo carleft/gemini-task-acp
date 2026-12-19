@@ -60,9 +60,8 @@ struct ThoughtChunk: Equatable {
 /// Deduplicates Gemini thought snapshots line by line so fold-header changes
 /// never re-emit prior tool steps, while still preserving suffix streaming on
 /// the current line and filtering repeated transient placeholders.
-/// Each distinct thought step gets its own `messageId` so ACP clients such as
-/// T3 Code render steps as separate reasoning rows instead of collapsing them
-/// into one run-on preview block.
+/// Every thought chunk in a turn reuses one stable `messageId` (`idPrefix`) so
+/// ACP clients such as T3 Code render a single collapsible thinking block.
 struct ThoughtStream: Equatable {
     private let idPrefix: String
     private let dedupAcrossTurn: Bool
@@ -70,7 +69,6 @@ struct ThoughtStream: Equatable {
     private var previousLines: [String] = []
     private var lastEmittedLine = ""
     private var lastEmittedID = ""
-    private var nextSequence = 0
     private var hasRealStep = false
     private var emittedPlaceholder = false
     private var hasEmittedAny = false
@@ -145,8 +143,7 @@ struct ThoughtStream: Equatable {
                 continue
             }
 
-            nextSequence += 1
-            let messageId = "\(idPrefix)-\(nextSequence)"
+            let messageId = idPrefix
             let text = hasEmittedAny ? "\n\n" + line : line
             chunks.append(ThoughtChunk(messageId: messageId, text: text))
             history += history.isEmpty ? line : "\n\n" + line

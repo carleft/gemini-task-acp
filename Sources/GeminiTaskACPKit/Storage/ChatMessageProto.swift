@@ -261,6 +261,10 @@ struct DecodedChatMessage: Equatable {
     var remyTaskComplete: Bool = false
     var modelDisplayName: String = ""
     var modelAttributionName: String = ""
+    /// `f21` ThinkingState lines only. ACP `agent_thought_chunk` uses this list.
+    var thinkingLines: [String] = []
+    /// `f31` RemyProcessingState status/completion strings. Never mixed into thoughts.
+    var remyStatusLines: [String] = []
     var thoughtLines: [String] = []
 
     var modelName: String {
@@ -405,8 +409,10 @@ enum ChatMessageProto {
         var remyTaskComplete = false
         var modelDisplayName = ""
         var modelAttributionName = ""
-        var thoughtLines: [String] = []
-        var seenThoughts: Set<String> = []
+        var thinkingLines: [String] = []
+        var remyStatusLines: [String] = []
+        var seenThinking: Set<String> = []
+        var seenRemyStatus: Set<String> = []
         var topLevelFieldCount = 0
         var decodedTreeInstances = 0
         var decodedThinkingInstances = 0
@@ -495,7 +501,7 @@ enum ChatMessageProto {
                        let stateData = nestedSlice(data, base: base, range: range) {
                         decodedThinkingInstances += 1
                         if let parsed = decodeThinkingState(stateData, depth: 1) {
-                            mergeThoughtLines(parsed.lines, into: &thoughtLines, seen: &seenThoughts)
+                            mergeThoughtLines(parsed.lines, into: &thinkingLines, seen: &seenThinking)
                         }
                     }
                 case 28:
@@ -514,7 +520,7 @@ enum ChatMessageProto {
                        let blockData = nestedSlice(data, base: base, range: range) {
                         decodedRemyInstances += 1
                         if let parsed = decodeRemyProcessingState(blockData, depth: 1) {
-                            mergeThoughtLines(parsed.lines, into: &thoughtLines, seen: &seenThoughts)
+                            mergeThoughtLines(parsed.lines, into: &remyStatusLines, seen: &seenRemyStatus)
                             if let goalStatus = parsed.goalStatus {
                                 latestGoalStatus = goalStatus
                             }
@@ -577,7 +583,9 @@ enum ChatMessageProto {
             remyTaskComplete: remyTaskComplete,
             modelDisplayName: modelDisplayName,
             modelAttributionName: modelAttributionName,
-            thoughtLines: thoughtLines
+            thinkingLines: thinkingLines,
+            remyStatusLines: remyStatusLines,
+            thoughtLines: thinkingLines
         )
     }
 

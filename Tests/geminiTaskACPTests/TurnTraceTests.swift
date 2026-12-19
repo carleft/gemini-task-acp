@@ -10,6 +10,7 @@ final class TurnTraceTests {
         try testObservationDedupAndChangeKinds()
         try testTurnExecutorWritesHoldbackReflowAndExactClientAnswer()
         try testGoldenTraceThoughtOrderDriftAndMessageIds()
+        try test2045ThoughtOrderDriftStaysFalseWhenF31StaysOutOfThoughts()
     }
 
     func testDefaultOffCreatesZeroFiles() throws {
@@ -358,9 +359,9 @@ final class TurnTraceTests {
         XCTAssertEqual(sends[0]["text"] as? String, line1)
         XCTAssertEqual(sends[1]["text"] as? String, "\n\n" + line2)
         XCTAssertEqual(sends[2]["text"] as? String, "\n\n" + line3)
-        XCTAssertEqual(sends[0]["messageId"] as? String, "thought-0b38f3c2-1")
-        XCTAssertEqual(sends[1]["messageId"] as? String, "thought-0b38f3c2-2")
-        XCTAssertEqual(sends[2]["messageId"] as? String, "thought-0b38f3c2-3")
+        XCTAssertEqual(sends[0]["messageId"] as? String, "thought-0b38f3c2")
+        XCTAssertEqual(sends[1]["messageId"] as? String, "thought-0b38f3c2")
+        XCTAssertEqual(sends[2]["messageId"] as? String, "thought-0b38f3c2")
 
         let end = events.last { $0["type"] as? String == "turn_end" }
         let clientThoughts = end?["finalClientThoughts"] as? String ?? ""
@@ -371,6 +372,89 @@ final class TurnTraceTests {
         XCTAssertEqual(clientThoughts.components(separatedBy: line3).count - 1, 1)
         let drift = end?["thoughtOrderDrift"] as? Bool ?? ((end?["thoughtOrderDrift"] as? NSNumber)?.boolValue ?? false)
         XCTAssertTrue(drift, "prepended thought line must set thoughtOrderDrift")
+    }
+
+    func test2045ThoughtOrderDriftStaysFalseWhenF31StaysOutOfThoughts() throws {
+        let stating = "Stating the required model identity"
+        let drafting = "Drafting the identity reply"
+        let frames: [[String]] = [
+            [],
+            [stating],
+            [stating, drafting],
+            [stating, drafting],
+            [stating, drafting],
+        ]
+        let root = try makeTempDir("trace-2045")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tracer = TurnTrace(
+            logDir: root.path,
+            env: ["GEMINI_TASK_ACP_TRACE_CONTENT": "1"]
+        )
+        tracer.begin(
+            sessionId: "sess-2045",
+            chatUUID: "c_2045",
+            prompt: "who are you",
+            turnId: "187083df",
+            replySourceMode: "db"
+        )
+        var stream = ThoughtStream(idPrefix: "thought-t1-187083df", dedupAcrossTurn: true)
+        var emittedChunks: [ThoughtChunk] = []
+        for (index, thoughts) in frames.enumerated() {
+            let answer = index >= 3 ? "I am Gemini." : ""
+            tracer.recordObservation(TurnObservation(
+                thoughtText: thoughts.joined(separator: "\n"),
+                markdown: answer,
+                stopVisible: index < 3,
+                byteSize: index + 1,
+                replyFromDB: true,
+                thoughts: thoughts,
+                thoughtField21Count: thoughts.count
+            ))
+            if index < 3 {
+                let chunks = stream.pushChunks(thoughts.joined(separator: "\n"))
+                emittedChunks.append(contentsOf: chunks)
+                for chunk in chunks {
+                    tracer.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
+                }
+            }
+            if index == 3 {
+                tracer.recordAcpSend(kind: "agent_message_chunk", text: answer, messageId: "msg-t1-187083df")
+            }
+        }
+        tracer.recordTurnEnd(
+            stopReason: "end_turn",
+            because: "db-complete",
+            sample: TurnObservation(
+                thoughtText: "\(stating)\n\(drafting)",
+                markdown: "I am Gemini.",
+                stopVisible: false,
+                byteSize: 5,
+                replyFromDB: true,
+                thoughts: [stating, drafting],
+                thoughtField21Count: 2
+            )
+        )
+
+        XCTAssertEqual(emittedChunks.count, 2)
+        XCTAssertEqual(emittedChunks[0], ThoughtChunk(messageId: "thought-t1-187083df", text: stating))
+        XCTAssertEqual(emittedChunks[1], ThoughtChunk(messageId: "thought-t1-187083df", text: "\n\n" + drafting))
+
+        let events = try readJSONL(root.appendingPathComponent("last-trace.jsonl").path)
+        let observations = events.filter { $0["type"] as? String == "observation_change" }
+        XCTAssertEqual(observations[0]["thoughts"] as? [String], [])
+        XCTAssertEqual(observations[1]["thoughts"] as? [String], [stating])
+        XCTAssertEqual(observations[2]["thoughts"] as? [String], [stating, drafting])
+        let sends = events.filter { ($0["type"] as? String) == "acp_send" }
+        let thoughtSends = sends.filter { ($0["kind"] as? String) == "agent_thought_chunk" }
+        XCTAssertEqual(thoughtSends.count, 2)
+        XCTAssertEqual(Set(thoughtSends.compactMap { $0["messageId"] as? String }), ["thought-t1-187083df"])
+        let answerIndex = sends.firstIndex { ($0["kind"] as? String) == "agent_message_chunk" } ?? -1
+        XCTAssertTrue(answerIndex >= 0)
+        let postAnswerThoughts = sends.suffix(from: answerIndex).filter { ($0["kind"] as? String) == "agent_thought_chunk" }
+        XCTAssertTrue(postAnswerThoughts.isEmpty, "late thoughts must not emit after the answer")
+        let end = events.last { $0["type"] as? String == "turn_end" }
+        let drift = end?["thoughtOrderDrift"] as? Bool ?? ((end?["thoughtOrderDrift"] as? NSNumber)?.boolValue ?? false)
+        XCTAssertFalse(drift, "f21-only thoughts must not report thoughtOrderDrift")
     }
 
     private func makeTempDir(_ name: String) throws -> URL {

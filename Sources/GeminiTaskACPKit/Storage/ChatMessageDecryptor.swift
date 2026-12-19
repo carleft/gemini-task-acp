@@ -415,6 +415,7 @@ final class ChatMessageDecryptor {
             keyVersion: opened.preamble.keyVersion,
             cipherBytes: row.encryptedBytes.count,
             plainBytes: opened.plaintext.count,
+            // ACP thoughts are f21 thinking only; f31 Remy status stays in remyStatusLines.
             thoughtLines: dbThoughtsEnabled ? decoded.thoughtLines : [],
             completionSignal: decoded.completionSignal,
             completenessLabel: decoded.completenessState.label,

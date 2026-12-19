@@ -163,6 +163,7 @@ extension AcpSessionServer {
         )
         let answerMessageID = "msg-\(turnTag)"
         var answer = StreamingDiffEngine(tailHoldback: answerTailHoldback)
+        var hasEmittedAnswerChunk = false
         var gate = TurnEndGate()
         var permissions = PermissionGate()
         var lastLog = Date.distantPast
@@ -205,7 +206,7 @@ extension AcpSessionServer {
             }
             errorSince = nil
             if let approval = sample.approval {
-                let approvalUpdate = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now, trace: trace)
+                let approvalUpdate = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now, hasEmittedAnswerChunk: &hasEmittedAnswerChunk, trace: trace)
                 turnLog.event(observationLine(sample, emittedLen: approvalUpdate.emitted.count, authLen: approvalUpdate.authoritative.count, held: approvalUpdate.heldChars), dedupe: false)
                 turnLog.event("approval kind=\(approval.kind)")
                 if permissions.claim(approval) {
@@ -230,7 +231,7 @@ extension AcpSessionServer {
                 continue
             }
             permissions.cardHidden()
-            let update = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now, trace: trace)
+            let update = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now, hasEmittedAnswerChunk: &hasEmittedAnswerChunk, trace: trace)
             turnLog.event(observationLine(sample, emittedLen: update.emitted.count, authLen: update.authoritative.count, held: update.heldChars), dedupe: false)
             if sample.blocksFinish {
                 driver.waitForNextPoll(timeout: pollTimeout(for: sample))
@@ -271,6 +272,7 @@ extension AcpSessionServer {
                     answer: &answer,
                     now: finalNow,
                     commitReflow: true,
+                    hasEmittedAnswerChunk: &hasEmittedAnswerChunk,
                     trace: trace
                 )
                 turnLog.event(observationLine(finalSample, emittedLen: finalUpdate.emitted.count, authLen: finalUpdate.authoritative.count, held: finalUpdate.heldChars), dedupe: false)
@@ -283,6 +285,7 @@ extension AcpSessionServer {
                         answer: &answer,
                         now: Date().timeIntervalSince1970,
                         commitReflow: true,
+                        hasEmittedAnswerChunk: &hasEmittedAnswerChunk,
                         trace: trace
                     )
                     turnLog.event(observationLine(finalSample, emittedLen: finalUpdate.emitted.count, authLen: finalUpdate.authoritative.count, held: finalUpdate.heldChars), dedupe: false)
@@ -474,17 +477,23 @@ extension AcpSessionServer {
         answer: inout StreamingDiffEngine,
         now: TimeInterval,
         commitReflow: Bool = false,
+        hasEmittedAnswerChunk: inout Bool,
         trace: TurnTrace
     ) -> StreamUpdate {
-        for chunk in thought.pushChunks(sample.thoughtText) {
-            emit(sessionId: sessionId, kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
-            trace.thoughtChunks += 1
-            trace.thoughtLen = max(trace.thoughtLen, thought.history.count)
-            trace.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
-            turnLog.event(
-                "emit_thought chunkLen=\(chunk.text.count) totalThought=\(thought.history.count) chunkIdx=\(trace.thoughtChunks)",
-                dedupe: false
-            )
+        // Once the answer has started, a late thought would split the reply and
+        // open a second reasoning block below it. Keep streaming the thought
+        // snapshot internally only while no answer chunk has gone out yet.
+        if !hasEmittedAnswerChunk && answer.emitted.isEmpty {
+            for chunk in thought.pushChunks(sample.thoughtText) {
+                emit(sessionId: sessionId, kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
+                trace.thoughtChunks += 1
+                trace.thoughtLen = max(trace.thoughtLen, thought.history.count)
+                trace.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
+                turnLog.event(
+                    "emit_thought chunkLen=\(chunk.text.count) totalThought=\(thought.history.count) chunkIdx=\(trace.thoughtChunks)",
+                    dedupe: false
+                )
+            }
         }
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let fastCopy = sample.hasCopyResponse
@@ -529,6 +538,7 @@ extension AcpSessionServer {
         }
         if !update.delta.isEmpty {
             emit(sessionId: sessionId, kind: "agent_message_chunk", text: update.delta, messageId: answerMessageID)
+            hasEmittedAnswerChunk = true
             trace.answerChunks += 1
             trace.recordAcpSend(
                 kind: "agent_message_chunk",
