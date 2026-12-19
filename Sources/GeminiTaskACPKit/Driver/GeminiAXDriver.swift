@@ -563,7 +563,8 @@ final class LiveGeminiAXDriver: AgentDriver {
             blocksFinish: false,
             error: nil,
             replyFromDB: false,
-            dbDiagnostic: nil
+            dbDiagnostic: nil,
+            lightweightAX: true
         )
         let observation = dbAwareObservation(
             chatUUID: chatUUID,
@@ -589,7 +590,8 @@ final class LiveGeminiAXDriver: AgentDriver {
                     error: observation.error,
                     replyFromDB: observation.replyFromDB,
                     dbDiagnostic: observation.dbDiagnostic,
-                    dbCompletion: observation.dbCompletion
+                    dbCompletion: observation.dbCompletion,
+                    lightweightAX: observation.lightweightAX
                 )
             }
         }

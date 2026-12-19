@@ -21,6 +21,16 @@ struct StreamUpdate: Equatable {
     var ignoredGlitch: Bool
     /// The visible body replaced the pushed text and the replacement was delivered.
     var reflowed: Bool = false
+    /// A non-prefix rewrite is being held for one poll.
+    var holding: Bool = false
+    /// Characters currently withheld by tail holdback (`authoritative` minus `emitted`).
+    var heldChars: Int = 0
+    /// Previously held tail characters released on this push.
+    var holdbackFlushed: Int = 0
+    /// Why the held tail flushed: `calm`, `stop_gone`, `flush_tail`, or `commit`.
+    var holdbackFlushReason: String = ""
+    /// Shared prefix length between the previously emitted body and the current sample.
+    var sharedPrefixCount: Int = 0
 }
 
 /// Prefix diffs for the last assistant row.
@@ -198,6 +208,8 @@ struct StreamingDiffEngine: Equatable {
         // replaces it. That status is not a prefix of the answer, so emitting it
         // would stick, and treating the replacement as an AX glitch would end the turn early.
         let text = Self.isPlaceholder(sample.text) ? "" : sample.text
+        let previousEmitted = emitted
+        let previousHeld = max(0, authoritative.count - emitted.count)
         if !text.isEmpty {
             if text != authoritative {
                 holdbackCalmSince = sample.now
@@ -235,6 +247,22 @@ struct StreamingDiffEngine: Equatable {
             authoritative = decision.authoritative
             changed = true
         }
+        let heldChars = max(0, authoritative.count - emitted.count)
+        var holdbackFlushed = 0
+        var holdbackFlushReason = ""
+        if previousHeld > 0 && heldChars == 0 && !decision.holding && !decision.glitch && !decision.reflowed {
+            holdbackFlushed = previousHeld
+            if commitReflow {
+                holdbackFlushReason = "commit"
+            } else if sample.flushTail {
+                holdbackFlushReason = "flush_tail"
+            } else if !streamingActive {
+                holdbackFlushReason = "stop_gone"
+            } else {
+                holdbackFlushReason = "calm"
+            }
+        }
+        let sharedPrefixCount = Self.sharedPrefixCount(previousEmitted, text)
         var byteChanged = false
         if sample.byteSize != byteSize {
             byteSize = sample.byteSize
@@ -265,8 +293,25 @@ struct StreamingDiffEngine: Equatable {
             authoritative: authoritative,
             finished: finished,
             ignoredGlitch: decision.glitch,
-            reflowed: decision.reflowed
+            reflowed: decision.reflowed,
+            holding: decision.holding,
+            heldChars: heldChars,
+            holdbackFlushed: holdbackFlushed,
+            holdbackFlushReason: holdbackFlushReason,
+            sharedPrefixCount: sharedPrefixCount
         )
+    }
+
+    private static func sharedPrefixCount(_ left: String, _ right: String) -> Int {
+        var count = 0
+        var leftIndex = left.startIndex
+        var rightIndex = right.startIndex
+        while leftIndex < left.endIndex, rightIndex < right.endIndex, left[leftIndex] == right[rightIndex] {
+            count += 1
+            leftIndex = left.index(after: leftIndex)
+            rightIndex = right.index(after: rightIndex)
+        }
+        return count
     }
 
     /// Withhold the live tail while the reply is still streaming so a later
