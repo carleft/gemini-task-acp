@@ -211,6 +211,88 @@ private final class ReflowStreamingGuardDriver: AgentDriver {
     func renameFailure() -> String { "" }
 }
 
+private final class TailRewriteGrowDBDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.05
+    let fastPollInterval: TimeInterval = 0.05
+    private let lock = NSLock()
+    private var polls = 0
+    let prefix = String(repeating: "前", count: 24)
+    var partial: String { prefix + String(repeating: "甲", count: 14) }
+    var rewrittenTail: String { String(repeating: "乙", count: 14) }
+    var full: String { grown(238) }
+
+    func grown(_ count: Int) -> String {
+        prefix + rewrittenTail + String(repeating: "丙", count: count - 38)
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        polls = 0
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_tail_rewrite" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        polls += 1
+        let current = polls
+        lock.unlock()
+        let markdown: String
+        let stopVisible: Bool
+        let completion: DBCompletionSignal
+        let byteSize: Int
+        switch current {
+        case 1:
+            markdown = partial
+            stopVisible = true
+            completion = .streaming
+            byteSize = 38
+        case 2:
+            markdown = grown(102)
+            stopVisible = true
+            completion = .streaming
+            byteSize = 102
+        case 3:
+            markdown = grown(154)
+            stopVisible = true
+            completion = .streaming
+            byteSize = 154
+        default:
+            markdown = full
+            stopVisible = false
+            completion = .complete
+            byteSize = 238
+        }
+        return TurnObservation(
+            markdown: markdown,
+            hasCopyResponse: true,
+            stopVisible: stopVisible,
+            byteSize: byteSize,
+            replyFromDB: true,
+            dbCompletion: completion
+        )
+    }
+    func resolveToolCard(allow: Bool) -> Bool {
+        _ = allow
+        return true
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+    func renameFailure() -> String { "" }
+}
+
 private final class LateTailDBDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.05
     let fastPollInterval: TimeInterval = 0.05
@@ -298,6 +380,7 @@ final class DBReplySourceTests {
         try testMultiRowCombineCompletionAggregation()
         try testDeliveryFailurePrivacyAndRetryableHandling()
         try testReflowConfirmationStreamingGuard()
+        try testTurnExecutorReconcilesTailRewriteGrowth()
     }
 
     func testPhase2RuntimeConfig() {
@@ -709,6 +792,30 @@ final class DBReplySourceTests {
             log: { _ in }
         )
         XCTAssertNil(retryObs.error)
+    }
+
+    func testTurnExecutorReconcilesTailRewriteGrowth() throws {
+        let driver = TailRewriteGrowDBDriver()
+        XCTAssertEqual(driver.partial.count, 38)
+        XCTAssertEqual(driver.full.count, 238)
+        XCTAssertFalse(driver.full.hasPrefix(driver.partial))
+        let elapsed = try runPhase2Turn(
+            name: "tail-rewrite-growth",
+            timeout: 5,
+            extraEnv: [
+                "GEMINI_TASK_ACP_DB_SETTLE": "0.2",
+                "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.15",
+            ],
+            driver: driver
+        )
+        XCTAssertTrue(elapsed.finished, "rewritten DB turn should finish")
+        XCTAssertEqual(elapsed.emitted, driver.full, "ACP chunks must concatenate to the final reply byte-for-byte")
+        XCTAssertFalse(elapsed.emitted.contains(String(repeating: "甲", count: 14) + String(repeating: "乙", count: 14)))
+        XCTAssertTrue(elapsed.log.contains("emittedLen="), elapsed.log)
+        XCTAssertTrue(elapsed.log.contains("because=db-complete") || elapsed.log.contains("because=reflow") || elapsed.log.contains("because=db-settled"), elapsed.log)
+        XCTAssertFalse(elapsed.log.contains(driver.full), "last-turn.log must stay metadata-only")
+        XCTAssertFalse(elapsed.log.contains(driver.partial), "last-turn.log must stay metadata-only")
+        XCTAssertFalse(elapsed.log.contains(driver.prefix), "last-turn.log must stay metadata-only")
     }
 
     func testReflowConfirmationStreamingGuard() throws {
