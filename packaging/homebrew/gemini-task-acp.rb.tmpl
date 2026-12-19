@@ -1,0 +1,27 @@
+class GeminiTaskAcp < Formula
+  desc "Agent Client Protocol server that drives the Gemini macOS app"
+  homepage "https://github.com/carleft/gemini-task-acp"
+  url "https://github.com/carleft/gemini-task-acp/releases/download/v{{VERSION}}/gemini-task-acp-v{{VERSION}}-darwin-universal.tar.gz"
+  version "{{VERSION}}"
+  sha256 "{{SHA256}}"
+
+  depends_on macos: :sonoma
+
+  def install
+    bin.install "gemini-task-acp"
+  end
+
+  def caveats
+    <<~EOS
+      gemini-task-acp drives the Gemini macOS app through Accessibility.
+      Grant access under System Settings > Privacy & Security > Accessibility,
+      then run:
+
+        gemini-task-acp doctor
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/gemini-task-acp --version")
+  end
+end
