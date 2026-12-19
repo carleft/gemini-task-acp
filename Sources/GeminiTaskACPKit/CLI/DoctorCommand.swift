@@ -9,7 +9,7 @@ enum DoctorCommand {
                 withJSONObject: report.jsonObject(),
                 options: [.prettyPrinted, .withoutEscapingSlashes]
             ) else {
-                FileHandle.standardError.write(Data("\(Product.name): doctor 无法编码\n".utf8))
+                StderrLog.write("doctor 无法编码")
                 return 1
             }
             FileHandle.standardOutput.write(data)

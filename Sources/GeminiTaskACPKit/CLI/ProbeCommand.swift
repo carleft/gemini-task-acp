@@ -13,33 +13,11 @@ struct ProbeOptions {
     var intervalMs = 250
 }
 
-public enum GeminiTaskACPCLI {
-    public static func run(arguments: [String]) -> Int32 {
-        if arguments.contains("--help") || arguments.contains("-h") {
-            FileHandle.standardOutput.write(Data(helpText.utf8))
-            return 0
-        }
-        let mock = arguments.contains("--mock")
-        let args = arguments.filter { $0 != "--mock" }
-        if args.isEmpty || args == ["acp"] {
-            return AcpServer.run(mock: mock)
-        }
-        if args[0] == "--version" || args[0] == "-v" {
-            FileHandle.standardOutput.write(Data((Product.cliVersionLine + "\n").utf8))
-            return 0
-        }
-        switch args[0] {
-        case "probe-ax":
-            break
-        case "doctor":
-            return DoctorCommand.run(Array(args.dropFirst()))
-        default:
-            log("未知命令 \(args[0])。\(usage)")
-            return 2
-        }
-        switch parse(Array(args.dropFirst())) {
+enum ProbeCommand {
+    static func run(_ arguments: [String]) -> Int32 {
+        switch parse(arguments) {
         case .failure(let error):
-            log(error.description)
+            StderrLog.write(error.description, prefixed: false)
             return 2
         case .success(let options):
             return probe(options)
@@ -53,7 +31,7 @@ public enum GeminiTaskACPCLI {
         var snapshots: [AXProbeSnapshot] = []
         let sampleCount = options.watch ? options.samples : 1
         if !options.json {
-            log("\(Product.name): 读取 Gemini 辅助功能树")
+            StderrLog.write("读取 Gemini 辅助功能树")
         }
         for index in 0..<sampleCount {
             do {
@@ -152,7 +130,7 @@ private func describeSession(_ snapshot: AXProbeSnapshot, store: StoreLocation) 
             hits.insert(hits.remove(at: index), at: 0)
         }
         for hit in hits {
-            let suffix = ProbeLogic.sidebarSuffix(hit.identifier)
+            let suffix = GeminiAX.sidebarSuffix(hit.identifier)
             if suffix.isEmpty {
                 continue
             }
@@ -168,7 +146,7 @@ private func describeSession(_ snapshot: AXProbeSnapshot, store: StoreLocation) 
             default:
                 unmatched += 1
                 if unmatchedSuffixes.count < 8 {
-                    unmatchedSuffixes.append(ProbeLogic.sidebarSuffix(hit.identifier))
+                    unmatchedSuffixes.append(GeminiAX.sidebarSuffix(hit.identifier))
                 }
             }
             if hit.identifier == selectedID {
@@ -180,7 +158,7 @@ private func describeSession(_ snapshot: AXProbeSnapshot, store: StoreLocation) 
             }
         }
     }
-    let blankIdentifiers = snapshot.sidebar.filter { ProbeLogic.sidebarSuffix($0.identifier).isEmpty }.count
+    let blankIdentifiers = snapshot.sidebar.filter { GeminiAX.sidebarSuffix($0.identifier).isEmpty }.count
     let realized = snapshot.sidebar.count - blankIdentifiers
     let tally = "侧栏按钮 \(snapshot.sidebar.count) 个，其中 \(blankIdentifiers) 个只有 sidebar.conversation. 前缀、没有会话 ID。有 ID 的 \(realized) 个里：两个 ID 都等于后缀 \(both)，只等于 ZCHATUUID \(chat)，只等于 ZROBINCONVERSATIONID \(robin)，都不是 \(unmatched)。"
     let note: String
@@ -555,7 +533,7 @@ private func makeReport(
         error: axError?.description,
         trusted: AXIsProcessTrusted(),
         geminiRunning: GeminiAX.runningApplication() != nil,
-        geminiInstalled: FileManager.default.fileExists(atPath: GeminiAX.appPath),
+        geminiInstalled: FileManager.default.fileExists(atPath: GeminiAX.resolvedAppURL().path),
         screenLocked: isScreenLocked(),
         displayAsleep: isDisplayAsleep(),
         pid: first.map { Int($0.pid) },
@@ -837,33 +815,3 @@ private func takeInt(_ arguments: [String], _ index: inout Int) -> Int? {
     index += 1
     return value
 }
-
-private func log(_ message: String) {
-    FileHandle.standardError.write(Data((message + "\n").utf8))
-}
-
-private let usage = "用法: \(Product.name) [acp|--mock|doctor|probe-ax|--version]"
-
-private let helpText = """
-\(usage)
-
-\(Product.name)
-\(Product.name) acp [--mock]
-  启动 ACP v1 stdio 服务。无参数时同样启动。--mock 不碰 Gemini，供协议测试使用。
-\(Product.name) --version
-  输出 \(Product.cliVersionLine)。
-\(Product.name) doctor [--json]
-  检查辅助功能、Gemini.app、账号、ChatInfo2.store、已授权目录和当前模型。
-\(Product.name) probe-ax [--json] [--full] [--outline] [--copy] [--copy-rich] [--watch] [--samples N] [--interval-ms 250]
-
-probe-ax 读取当前 Gemini 窗口里最新一条助手正文，并把它的侧栏 AXIdentifier
-和 ChatInfo2.store 的 ZCHATUUID、ZROBINCONVERSATIONID 对一下。
-
-默认只读，不新建会话，不点「文件夹」，也不抬升窗口。
---copy 会按最新一条的 Copy response，读完立刻把原来的剪贴板放回去。
---copy-rich 改按当前窗口里代码最多的那一条 Copy response，用来核对围栏和缩进。
---watch 按间隔重复采样，用来看流式前缀差分。没有 --samples 时采 8 次。
-
-退出码: 0 读到了窗口，2 参数错误，10 没有辅助功能权限，11 Gemini 没开或没有主窗口。
-
-"""

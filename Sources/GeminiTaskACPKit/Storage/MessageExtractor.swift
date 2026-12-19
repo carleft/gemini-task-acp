@@ -7,333 +7,6 @@ enum DraftSegment: Equatable {
     case code(description: String, language: String, body: String)
 }
 
-struct StreamSample: Equatable {
-    var text: String
-    var stopVisible: Bool
-    var byteSize: Int
-    var now: TimeInterval
-    var hasCopyResponse: Bool = false
-}
-
-struct StreamUpdate: Equatable {
-    var delta: String
-    var emitted: String
-    var authoritative: String
-    var finished: Bool
-    var ignoredGlitch: Bool
-    /// The visible body replaced the pushed text and the replacement was delivered.
-    var reflowed: Bool = false
-}
-
-/// Prefix diffs for the last assistant row.
-/// An empty read or a short truncation keeps the previous text.
-/// A mild tail reorder (long common prefix, at most 16 characters of drift)
-/// does not append a broken delta.
-/// A non-prefix body that is unchanged for two polls, or that appears on the
-/// final read, is delivered from the common prefix. A tiny overlap is separated
-/// with a blank line so the final markdown is not dropped. One differing frame
-/// holds finish until the next poll confirms or discards it.
-/// The turn is finished once `stop_button` is gone and both the text and `ZBYTESIZE`
-/// stay unchanged for `settle` (500ms).
-struct ThoughtChunk: Equatable {
-    var messageId: String
-    var text: String
-}
-
-/// Deduplicates Gemini thought snapshots line by line so fold-header changes
-/// never re-emit prior tool steps, while still preserving suffix streaming on
-/// the current line and filtering repeated transient placeholders.
-/// Each distinct thought step gets its own `messageId` so ACP clients such as
-/// T3 Code render steps as separate reasoning rows instead of collapsing them
-/// into one run-on preview block.
-struct ThoughtStream: Equatable {
-    private let idPrefix: String
-    private(set) var history = ""
-    private var previousLines: [String] = []
-    private var lastEmittedLine = ""
-    private var lastEmittedID = ""
-    private var nextSequence = 0
-    private var hasRealStep = false
-    private var emittedPlaceholder = false
-
-    init(idPrefix: String = "thought") {
-        self.idPrefix = idPrefix
-    }
-
-    mutating func push(_ current: String) -> String {
-        let before = history.count
-        _ = pushChunks(current)
-        return String(history.dropFirst(before))
-    }
-
-    mutating func pushChunks(_ current: String) -> [ThoughtChunk] {
-        let lines = current
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        if lines.isEmpty { return [] }
-
-        let hasRealInSnapshot = lines.contains { !StreamingDiffEngine.isPlaceholder($0) }
-        let priorLine = lastEmittedLine
-        let priorID = lastEmittedID
-        let lastStillPresent = lines.contains(priorLine)
-        var extendedPrior = false
-        var carried = previousLines
-        previousLines = lines
-        var chunks: [ThoughtChunk] = []
-
-        for line in lines {
-            if let index = carried.firstIndex(of: line) {
-                carried.remove(at: index)
-                continue
-            }
-            if StreamingDiffEngine.isPlaceholder(line) {
-                if hasRealStep || hasRealInSnapshot || emittedPlaceholder { continue }
-                emittedPlaceholder = true
-            }
-
-            // In-place growth: the old last line is gone from this snapshot and the
-            // new line extends it. Match against the frame-start `priorLine` so a
-            // simultaneous fold-header swap earlier in the same frame still reuses
-            // the tail line's `messageId` instead of duplicating it.
-            if !extendedPrior,
-               !priorLine.isEmpty,
-               !priorID.isEmpty,
-               !lastStillPresent,
-               !StreamingDiffEngine.isPlaceholder(priorLine),
-               line.hasPrefix(priorLine) {
-                let suffix = String(line.dropFirst(priorLine.count))
-                if !suffix.isEmpty {
-                    chunks.append(ThoughtChunk(messageId: priorID, text: suffix))
-                    if chunks.count == 1 {
-                        history += suffix
-                    } else {
-                        history += history.isEmpty ? line : "\n\n" + line
-                    }
-                }
-                lastEmittedLine = line
-                lastEmittedID = priorID
-                extendedPrior = true
-                hasRealStep = true
-                continue
-            }
-
-            nextSequence += 1
-            let messageId = "\(idPrefix)-\(nextSequence)"
-            chunks.append(ThoughtChunk(messageId: messageId, text: line))
-            history += history.isEmpty ? line : "\n\n" + line
-            lastEmittedLine = line
-            lastEmittedID = messageId
-            if !StreamingDiffEngine.isPlaceholder(line) { hasRealStep = true }
-        }
-        return chunks
-    }
-}
-
-/// After `stop_button` disappears, hold the turn while the answer row is still empty
-/// so a late-rendered reply is not closed out as thoughts only.
-struct TurnEndGate: Equatable {
-    var emptyWait: TimeInterval
-    private var emptySince: TimeInterval = -1
-
-    init(emptyWait: TimeInterval = 6) {
-        self.emptyWait = emptyWait
-    }
-
-    /// Waiting for a person, or an approval card, is never `end_turn`.
-    mutating func ready(
-        stopVisible: Bool,
-        answerEmpty: Bool,
-        waiting: Bool,
-        approving: Bool,
-        updateFinished: Bool,
-        now: TimeInterval
-    ) -> Bool {
-        if waiting || approving { return false }
-        if holdingForAnswer(stopVisible: stopVisible, answerEmpty: answerEmpty, now: now) {
-            return false
-        }
-        if answerEmpty { return !stopVisible }
-        return updateFinished && !stopVisible
-    }
-
-    mutating func holdingForAnswer(stopVisible: Bool, answerEmpty: Bool, now: TimeInterval) -> Bool {
-        if stopVisible || !answerEmpty {
-            emptySince = -1
-            return false
-        }
-        if emptySince < 0 { emptySince = now }
-        return now - emptySince < emptyWait
-    }
-}
-
-struct StreamingDiffEngine: Equatable {
-    private(set) var emitted = ""
-    private(set) var authoritative = ""
-    private var calmSince: TimeInterval = -1
-    private var byteSize = Int.min
-    private var reflowCandidate = ""
-    private var reflowStreak = 0
-
-    /// `commitReflow` is the confirmation read before `end_turn`. A non-prefix body
-    /// there is delivered immediately instead of waiting for a second identical poll.
-    /// When `sample.hasCopyResponse` is true and `stopVisible` is false, Gemini has already
-    /// rendered the finished toolbar, so `copySettle` (120ms) is used and late SQLite
-    /// `ZBYTESIZE` flushes do not reset the calm timer.
-    mutating func push(
-        _ sample: StreamSample,
-        settle: TimeInterval = 0.5,
-        copySettle: TimeInterval = 0.12,
-        commitReflow: Bool = false
-    ) -> StreamUpdate {
-        // Gemini paints "Thinking it through" in the assistant row before the answer
-        // replaces it. That status is not a prefix of the answer, so emitting it
-        // would stick, and treating the replacement as an AX glitch would end the turn early.
-        let text = Self.isPlaceholder(sample.text) ? "" : sample.text
-        let decision = Self.classify(
-            emitted: emitted,
-            current: text,
-            candidate: reflowCandidate,
-            streak: reflowStreak,
-            force: commitReflow
-        )
-        reflowCandidate = decision.candidate
-        reflowStreak = decision.streak
-        var changed = false
-        if decision.holding {
-            calmSince = -1
-        } else if decision.glitch {
-            // Transient AX miss. Leave the timer alone when we already have text.
-        } else if decision.emitted != emitted || decision.authoritative != authoritative {
-            emitted = decision.emitted
-            authoritative = decision.authoritative
-            changed = true
-        }
-        var byteChanged = false
-        if sample.byteSize != byteSize {
-            byteSize = sample.byteSize
-            byteChanged = true
-        }
-        let fastCopy = sample.hasCopyResponse && !sample.stopVisible
-        if !decision.holding {
-            if fastCopy {
-                if changed || calmSince < 0 {
-                    calmSince = sample.now
-                }
-            } else if sample.stopVisible || changed || byteChanged {
-                calmSince = -1
-            } else if calmSince < 0 {
-                calmSince = sample.now
-            }
-        }
-        let effectiveSettle = fastCopy ? copySettle : settle
-        let finished = !decision.holding
-            && !sample.stopVisible
-            && !authoritative.isEmpty
-            && calmSince >= 0
-            && sample.now - calmSince >= effectiveSettle
-        return StreamUpdate(
-            delta: decision.glitch ? "" : decision.delta,
-            emitted: emitted,
-            authoritative: authoritative,
-            finished: finished,
-            ignoredGlitch: decision.glitch,
-            reflowed: decision.reflowed
-        )
-    }
-
-    static func isPlaceholder(_ text: String) -> Bool {
-        let trimmed = text
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: ".。…"))
-            .lowercased()
-        let placeholders: Set<String> = [
-            "thinking it through",
-            "thinking",
-            "figuring this out",
-            "思考中",
-            "正在思考",
-            "正在深入思考",
-            "正在输入",
-        ]
-        return placeholders.contains(trimmed)
-    }
-
-    private struct DiffChoice {
-        var delta = ""
-        var emitted = ""
-        var authoritative = ""
-        var glitch = false
-        var reflowed = false
-        var holding = false
-        var candidate = ""
-        var streak = 0
-    }
-
-    /// Empty reads and short rollbacks stay glitches. A non-prefix body is held for
-    /// one poll, then appended. `force` is the last read before `end_turn`.
-    private static func classify(
-        emitted: String,
-        current: String,
-        candidate: String,
-        streak: Int,
-        force: Bool
-    ) -> DiffChoice {
-        if current.isEmpty && !emitted.isEmpty {
-            return DiffChoice(emitted: emitted, authoritative: emitted, glitch: true)
-        }
-        if current.hasPrefix(emitted) {
-            return DiffChoice(
-                delta: String(current.dropFirst(emitted.count)),
-                emitted: current,
-                authoritative: current
-            )
-        }
-        if emitted.hasPrefix(current) {
-            return DiffChoice(emitted: emitted, authoritative: emitted, glitch: true)
-        }
-        let shared = commonPrefixCount(emitted, current)
-        if shared >= 8 && emitted.count - shared <= 16 {
-            return DiffChoice(emitted: emitted, authoritative: current)
-        }
-        let nextStreak = current == candidate ? streak + 1 : 1
-        if nextStreak >= 2 || force {
-            return DiffChoice(
-                delta: reflowDelta(emitted: emitted, current: current, shared: shared),
-                emitted: current,
-                authoritative: current,
-                reflowed: true
-            )
-        }
-        return DiffChoice(
-            emitted: emitted,
-            authoritative: emitted,
-            glitch: true,
-            holding: true,
-            candidate: current,
-            streak: nextStreak
-        )
-    }
-
-    /// Shared head: send only the unsent tail. Almost no overlap: keep the previous
-    /// chunk and append the whole final body after a blank line.
-    private static func reflowDelta(emitted: String, current: String, shared: Int) -> String {
-        if shared < 8 {
-            return emitted.isEmpty ? current : "\n\n" + current
-        }
-        return String(current.dropFirst(shared))
-    }
-
-    private static func commonPrefixCount(_ lhs: String, _ rhs: String) -> Int {
-        var count = 0
-        for (left, right) in zip(lhs, rhs) {
-            if left != right { break }
-            count += 1
-        }
-        return count
-    }
-}
-
 struct ExtractedTurn: Equatable {
     var thoughtText: String
     var answerText: String
@@ -434,7 +107,8 @@ enum MessageExtractor {
         content: AXUIElement? = nil,
         tailLimit: Int = 4,
         checkStop: Bool = false,
-        ignoredPrompts: [String] = []
+        ignoredPrompts: [String] = [],
+        promptEnvelope: (String) -> Bool = MessageExtractor.defaultPromptEnvelope
     ) -> LiveMessageSnapshot {
         let root = content ?? GeminiAX.contentContainer(in: window) ?? window
         var rows: [AXUIElement] = []
@@ -467,7 +141,7 @@ enum MessageExtractor {
             parsed.append((y: y, part: part, row: row, approval: approval))
         }
 
-        let chosenEntry = latestAssistantEntry(parsed, ignoredPrompts: ignoredPrompts)
+        let chosenEntry = latestAssistantEntry(parsed, ignoredPrompts: ignoredPrompts, promptEnvelope: promptEnvelope)
         var chosen = chosenEntry?.part ?? ExtractedTurn(
             thoughtText: "",
             answerText: "",
@@ -522,43 +196,32 @@ enum MessageExtractor {
 
     static func latestAssistant(
         _ parsed: [(y: CGFloat, part: ExtractedTurn)],
-        ignoredPrompts: [String] = []
+        ignoredPrompts: [String] = [],
+        promptEnvelope: (String) -> Bool = MessageExtractor.defaultPromptEnvelope
     ) -> ExtractedTurn {
-        let candidates = parsed.filter { item in
-            let text = item.part.thoughtText + item.part.answerText
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isDisclaimer(text) else {
-                return false
-            }
-            return !isUserPrompt(item.part, ignoredPrompts: ignoredPrompts)
-        }
-        let copies = candidates.filter(\.part.hasCopyResponse)
-        if let newestCopy = copies.max(by: { $0.y < $1.y }) {
-            let newerThinking = candidates.filter {
-                !$0.part.hasCopyResponse && $0.y > newestCopy.y && !$0.part.thoughtText.isEmpty
-            }
-            if let active = newerThinking.max(by: { $0.y < $1.y }) {
-                return active.part
-            }
-            return newestCopy.part
-        }
-        return candidates.max { lhs, rhs in lhs.y < rhs.y }?.part ?? ExtractedTurn(
-            thoughtText: "",
-            answerText: "",
-            hasCopyResponse: false,
-            hasStopButton: false
-        )
+        let rows = parsed.map { AssistantCandidate(y: $0.y, part: $0.part, payload: ()) }
+        return selectLatestAssistant(rows, ignoredPrompts: ignoredPrompts, promptEnvelope: promptEnvelope)?.part
+            ?? ExtractedTurn(thoughtText: "", answerText: "", hasCopyResponse: false, hasStopButton: false)
     }
 
-    private static func latestAssistantEntry(
-        _ parsed: [(y: CGFloat, part: ExtractedTurn, row: AXUIElement, approval: ApprovalRequest?)],
-        ignoredPrompts: [String] = []
-    ) -> (y: CGFloat, part: ExtractedTurn, row: AXUIElement, approval: ApprovalRequest?)? {
-        let candidates = parsed.filter { item in
+    private struct AssistantCandidate<Payload> {
+        var y: CGFloat
+        var part: ExtractedTurn
+        var payload: Payload
+    }
+
+    /// Shared picker for the visible assistant row and the live AX entry that owns it.
+    private static func selectLatestAssistant<Payload>(
+        _ rows: [AssistantCandidate<Payload>],
+        ignoredPrompts: [String],
+        promptEnvelope: (String) -> Bool
+    ) -> AssistantCandidate<Payload>? {
+        let candidates = rows.filter { item in
             let text = item.part.thoughtText + item.part.answerText
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isDisclaimer(text) else {
                 return false
             }
-            return !isUserPrompt(item.part, ignoredPrompts: ignoredPrompts)
+            return !isUserPrompt(item.part, ignoredPrompts: ignoredPrompts, promptEnvelope: promptEnvelope)
         }
         let copies = candidates.filter(\.part.hasCopyResponse)
         if let newestCopy = copies.max(by: { $0.y < $1.y }) {
@@ -573,125 +236,43 @@ enum MessageExtractor {
         return candidates.max { lhs, rhs in lhs.y < rhs.y }
     }
 
+    private static func latestAssistantEntry(
+        _ parsed: [(y: CGFloat, part: ExtractedTurn, row: AXUIElement, approval: ApprovalRequest?)],
+        ignoredPrompts: [String] = [],
+        promptEnvelope: (String) -> Bool = MessageExtractor.defaultPromptEnvelope
+    ) -> (y: CGFloat, part: ExtractedTurn, row: AXUIElement, approval: ApprovalRequest?)? {
+        let rows = parsed.map {
+            AssistantCandidate(y: $0.y, part: $0.part, payload: (row: $0.row, approval: $0.approval))
+        }
+        guard let chosen = selectLatestAssistant(rows, ignoredPrompts: ignoredPrompts, promptEnvelope: promptEnvelope) else {
+            return nil
+        }
+        return (chosen.y, chosen.part, chosen.payload.row, chosen.payload.approval)
+    }
+
     /// User prompt rows never carry `Copy response` or thought steps. When a long
     /// prompt pushes the prior assistant row out of the virtualized tail, exclude
     /// the user row so it can never be emitted as the assistant reply.
-    static func isUserPrompt(_ part: ExtractedTurn, ignoredPrompts: [String]) -> Bool {
-        if part.hasCopyResponse || !part.thoughtText.isEmpty { return false }
-        let answer = part.answerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if answer.isEmpty { return false }
-        if isPromptEnvelope(answer) { return true }
-        return ignoredPrompts.contains { matchesSubmittedPrompt(answer, prompt: $0) }
+    static func isUserPrompt(
+        _ part: ExtractedTurn,
+        ignoredPrompts: [String],
+        promptEnvelope: (String) -> Bool = MessageExtractor.defaultPromptEnvelope
+    ) -> Bool {
+        PromptFilter.isUserPrompt(part, ignoredPrompts: ignoredPrompts, promptEnvelope: promptEnvelope)
     }
 
+    /// Generic ACP envelope: a working-directory header and nothing client-specific.
+    static func defaultPromptEnvelope(_ text: String) -> Bool {
+        PromptFilter.defaultPromptEnvelope(text)
+    }
+
+    /// Backward-compatible T3 envelope check used by existing unit tests.
     static func isPromptEnvelope(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("[Working Directory:")
-            || trimmed.hasPrefix("<t3_code_instructions>")
-            || trimmed.hasPrefix("<user_request>") {
-            return true
-        }
-        if trimmed.contains("<t3_code_instructions>") && trimmed.contains("</t3_code_instructions>") {
-            return true
-        }
-        if trimmed.contains("<pull_request_linking>") && trimmed.contains("</pull_request_linking>") {
-            return true
-        }
-        if trimmed.contains("<t3_context ") && trimmed.contains("</t3_context>") {
-            return true
-        }
-        return false
+        T3CodeClientAdapter().isPromptEnvelope(text)
     }
 
     static func matchesSubmittedPrompt(_ candidate: String, prompt: String) -> Bool {
-        let rawCandidate = normalizePromptText(candidate, stripAngleTags: false)
-        let rawPrompt = normalizePromptText(prompt, stripAngleTags: false)
-        guard !rawCandidate.isEmpty, !rawPrompt.isEmpty else { return false }
-        if rawCandidate == rawPrompt { return true }
-        let normCandidate = normalizePromptText(candidate, stripAngleTags: true)
-        let normPrompt = normalizePromptText(prompt, stripAngleTags: true)
-        guard !normCandidate.isEmpty, !normPrompt.isEmpty else { return false }
-        if normCandidate == normPrompt { return true }
-        if normCandidate.count >= 24 && (normPrompt.contains(normCandidate) || normCandidate.contains(normPrompt)) {
-            return true
-        }
-        if normCandidate.count >= 40 && normPrompt.count >= 40 {
-            var shared = 0
-            for (lhs, rhs) in zip(normCandidate, normPrompt) {
-                if lhs != rhs { break }
-                shared += 1
-                if shared >= 40 { return true }
-            }
-        }
-        return false
-    }
-
-    private static func normalizePromptText(_ text: String, stripAngleTags: Bool) -> String {
-        var working = text
-        if stripAngleTags {
-            working = stripShortAngleTags(working)
-        }
-        var scalars = String.UnicodeScalarView()
-        scalars.reserveCapacity(working.unicodeScalars.count)
-        var lastWasSpace = true
-        for scalar in working.lowercased().unicodeScalars {
-            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                if !lastWasSpace {
-                    scalars.append(" ")
-                    lastWasSpace = true
-                }
-                continue
-            }
-            switch scalar {
-            case "#", "*", "`", "_", "~", ">", "•", "-":
-                if !lastWasSpace {
-                    scalars.append(" ")
-                    lastWasSpace = true
-                }
-            default:
-                scalars.append(scalar)
-                lastWasSpace = false
-            }
-        }
-        var normalized = String(scalars)
-        if normalized.hasSuffix(" ") {
-            normalized.removeLast()
-        }
-        return normalized
-    }
-
-    private static func stripShortAngleTags(_ text: String) -> String {
-        guard text.contains("<") else { return text }
-        var output = ""
-        output.reserveCapacity(text.count)
-        var index = text.startIndex
-        while index < text.endIndex {
-            if text[index] == "<" {
-                var cursor = text.index(after: index)
-                var length = 0
-                var closed: String.Index?
-                while cursor < text.endIndex && length < 64 {
-                    let ch = text[cursor]
-                    if ch == ">" {
-                        closed = cursor
-                        break
-                    }
-                    if ch == "\n" || ch == "\r" || ch == "<" {
-                        break
-                    }
-                    cursor = text.index(after: cursor)
-                    length += 1
-                }
-                if let end = closed, length > 0 {
-                    output.append(" ")
-                    index = text.index(after: end)
-                    continue
-                }
-            }
-            output.append(text[index])
-            index = text.index(after: index)
-        }
-        return output
+        PromptFilter.matchesSubmittedPrompt(candidate, prompt: prompt)
     }
 
     static func extractApproval(from node: MessageNode) -> ApprovalRequest? {
@@ -795,10 +376,14 @@ enum MessageExtractor {
         if let header = thoughts.first {
             answer = stripParagraph(answer, equalTo: header)
         }
-        let split = splitFoldHeader(answer)
-        if !split.header.isEmpty {
-            thoughts.append(split.header)
-            answer = split.body
+        // Structural and appearance rules already separated a fold. The text
+        // heuristic is only for legacy captures that have neither.
+        if !draft.bodyFromAppearance && thoughts.isEmpty {
+            let split = splitFoldHeader(answer)
+            if !split.header.isEmpty {
+                thoughts.append(split.header)
+                answer = split.body
+            }
         }
         thoughts = thoughts.map { sanitizeText($0) }
         answer = sanitizeText(answer)
@@ -846,7 +431,7 @@ enum MessageExtractor {
         if english.contains(where: { folded.hasPrefix($0) }) { return true }
         let chinese = ["列出", "查找", "正在", "连接", "搜索", "读取", "打开", "尝试", "查看", "检查", "定位", "扫描"]
         if chinese.contains(where: { trimmed.hasPrefix($0) }) { return true }
-        if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") || trimmed.hasSuffix("character.") { return true }
+        if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") { return true }
         return false
     }
 
@@ -858,7 +443,9 @@ enum MessageExtractor {
         return ToolConfirmation.parseApproval(trimmed) != nil
     }
 
-    /// A one-line fold summary such as "Sent the requested pong character." sits above the reply.
+    /// A one-line fold summary sits above the reply, separated by a blank line.
+    /// Only progress lines and Gemini's past-participle fold phrasing qualify.
+    /// An ordinary opening sentence stays in the answer.
     static func splitFoldHeader(_ text: String) -> (header: String, body: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = trimmed.components(separatedBy: "\n\n").map {
@@ -870,10 +457,36 @@ enum MessageExtractor {
         if head.hasPrefix("#") || head.hasPrefix("*") || head.hasPrefix("-") || head.hasPrefix("|") {
             return ("", trimmed)
         }
-        let folded = head.lowercased()
-        let summary = isProgressLine(head) || folded.hasSuffix("character.") || folded.hasSuffix("as requested.")
-        guard summary else { return ("", trimmed) }
+        guard isFoldSummary(head) else { return ("", trimmed) }
         return (head, parts.dropFirst().joined(separator: "\n\n"))
+    }
+
+    static func isFoldSummary(_ head: String) -> Bool {
+        let trimmed = head.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.hasPrefix(">") { return false }
+        if trimmed.range(of: #"^\d+[\.)]\s"#, options: .regularExpression) != nil { return false }
+        if hasInteriorSentenceBreak(trimmed) { return false }
+        if isProgressLine(trimmed) { return true }
+        if trimmed.contains(":") || trimmed.contains("：") { return false }
+        if trimmed.contains("*") || trimmed.contains("`") || trimmed.contains("#") || trimmed.contains("|") { return false }
+        let folded = trimmed.lowercased()
+        let leadIns = ["i ", "we ", "you ", "here ", "the ", "this ", "both ", "all ", "it "]
+        if leadIns.contains(where: { folded.hasPrefix($0) }) { return false }
+        guard let last = trimmed.last, ".。!！?？".contains(last) else { return false }
+        let actions = [
+            "sent ", "checked ", "listed ", "read ", "found ", "updated ", "ran ",
+            "opened ", "searched ", "located ", "created ", "edited ", "deleted ",
+            "verified ", "inspected ", "wrote ", "completed ", "executed ", "fetched ",
+        ]
+        return actions.contains { folded.hasPrefix($0) }
+    }
+
+    /// `. `, `! `, `? `, or a CJK terminator before the final character means more than one sentence.
+    private static func hasInteriorSentenceBreak(_ text: String) -> Bool {
+        guard text.count >= 2 else { return false }
+        let interior = text.dropLast()
+        if interior.contains(". ") || interior.contains("! ") || interior.contains("? ") { return true }
+        return interior.contains("。") || interior.contains("！") || interior.contains("？")
     }
 
     static func isDisclaimer(_ text: String) -> Bool {
@@ -1139,14 +752,14 @@ enum MessageExtractor {
     private static func isThoughtFoldButton(_ node: MessageNode) -> Bool {
         guard node.role == "AXButton" else { return false }
         let value = foldValue(node)
-        return value == "collapsed" || value == "expanded" || value == "已折叠" || value == "已展开"
+        return GeminiUICatalog.isThoughtFold(value)
     }
 
     /// Thought steps are present only while the fold is open.
     private static func isExpandedThoughtFold(_ node: MessageNode) -> Bool {
         guard isThoughtFoldButton(node) else { return false }
         let value = foldValue(node)
-        return value == "expanded" || value == "已展开"
+        return GeminiUICatalog.isThoughtFold(value, expandedOnly: true)
     }
 
     private static func foldValue(_ node: MessageNode) -> String {
@@ -1204,8 +817,7 @@ enum MessageExtractor {
         }
         if isToolbarLabel(description) || isToolbarLabel(node.identifier) || isToolbarLabel(title) { return }
         if isActionLabel(description) || isActionLabel(title) { return }
-        let folded = value.lowercased()
-        let fold = folded == "collapsed" || folded == "expanded" || value == "已折叠" || value == "已展开"
+        let fold = GeminiUICatalog.isThoughtFold(value)
         if !description.isEmpty && (fold || isProgressLine(description) || (!description.contains("\n") && description.count <= 180)) {
             appendThought(description, into: &draft)
         }
@@ -1370,23 +982,15 @@ enum MessageExtractor {
     }
 
     private static func isCopyLabel(_ text: String) -> Bool {
-        let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return folded == "copy response" || folded == "复制回复"
+        GeminiUICatalog.isCopyResponseLabel(text)
     }
 
     private static func isAuxiliaryCopyLabel(_ text: String) -> Bool {
-        let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return folded == "copy" || folded == "复制" || folded == "copy table" || folded == "复制表格"
-            || folded == "copy code" || folded == "复制代码"
+        GeminiUICatalog.isAuxiliaryCopyLabel(text)
     }
 
     private static func isToolbarLabel(_ text: String) -> Bool {
-        let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let labels = [
-            "good response", "bad response", "regenerate", "more actions", "copy response",
-            "thumb-up-unselected", "thumb-down-unselected", "重新生成", "更多",
-        ]
-        return labels.contains(folded)
+        GeminiUICatalog.isToolbarChrome(text)
     }
 
     private static func stripParagraph(_ text: String, equalTo header: String) -> String {
@@ -1472,9 +1076,9 @@ enum MessageExtractor {
         }
         let text = node.value.isEmpty ? node.description : node.value
         if node.role == "AXStaticText" || node.role == "AXHeading" || node.role == "AXTextField" {
-            if language.isEmpty && isLanguageBadge(text) {
+            if language.isEmpty && GeminiUICatalog.isLanguageBadge(text) {
                 language = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if !text.isEmpty && !text.contains("```") && !isLanguageBadge(text) {
+            } else if !text.isEmpty && !text.contains("```") && !GeminiUICatalog.isLanguageBadge(text) {
                 body.append(text)
             }
             if node.role == "AXStaticText" { return }
@@ -1482,10 +1086,5 @@ enum MessageExtractor {
         for child in node.children {
             collectCode(child, description: &description, language: &language, body: &body)
         }
-    }
-
-    private static func isLanguageBadge(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && trimmed.count <= 24 && !trimmed.contains("\n") && !trimmed.contains(" ")
     }
 }

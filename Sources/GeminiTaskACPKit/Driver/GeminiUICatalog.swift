@@ -11,7 +11,7 @@ enum GeminiUICatalog {
             String($0).trimmingCharacters(in: .whitespacesAndNewlines)
         }.filter { !$0.isEmpty }
         for line in lines {
-            if let command = ToolConfirmation.commandName(line) {
+            if let command = commandName(line) {
                 return request(kind: "execute", title: "要运行 \"\(command)\" 吗？", target: command)
             }
             if let command = firstCapture(line, #"(?i)^run\s+(.+?)\s*[?？]$"#), command.lowercased() != "command" {
@@ -21,7 +21,7 @@ enum GeminiUICatalog {
                 return request(kind: "execute", title: "要运行 \"\(command)\" 吗？", target: command)
             }
         }
-        if ToolConfirmation.isFolderPrompt(trimmed), let target = ToolConfirmation.folderTarget(trimmed) {
+        if isFolderPrompt(trimmed), let target = folderTarget(trimmed) {
             return folder(trimmed, target: target)
         }
         if let target = firstCapture(trimmed, #"要授予对\s*[“「『"]([^”」』"]+)[”」』"]\s*的访问权限吗"#) {
@@ -181,6 +181,190 @@ enum GeminiUICatalog {
         let hasSignIn = buttonSet.contains("sign in") || buttonSet.contains("登录")
         let hasCreate = buttonSet.contains("create account") || buttonSet.contains("创建账号")
         return (hasWelcome && hasSignIn) || (hasSignIn && hasCreate)
+    }
+
+    static func commandName(_ text: String) -> String? {
+        let patterns = [
+            #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
+            #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
+        ]
+        let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                  let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
+                  let range = Range(match.range(at: 1), in: title) else { continue }
+            return String(title[range])
+        }
+        return nil
+    }
+
+    static func isFolderPrompt(_ text: String) -> Bool {
+        let folded = text.lowercased()
+        if folded.contains("connect folders") || text.contains("连接文件夹") { return true }
+        if folded.contains("allow access to") || text.contains("允许访问") { return true }
+        if folded.contains("following folder") || text.contains("以下文件夹") { return true }
+        if folded.contains("see and control") && (folded.contains("complete your task") || folded.contains("folder")) {
+            return true
+        }
+        return false
+    }
+
+    static func folderTarget(_ text: String) -> String? {
+        let paths = absolutePaths(text)
+        if !paths.isEmpty { return paths.joined(separator: ", ") }
+        if let name = firstCapture(text, #"(?i)allow access to\s+([^?\n]+?)\s*[?？]"#), !isGenericFolderName(name) {
+            return name
+        }
+        if let name = firstCapture(text, #"(?i)see and control\s+(.+?)\s+to complete"#), !isGenericFolderName(name) {
+            return name
+        }
+        if let name = firstCapture(text, #"允许访问\s*([^：:\n?？]+)"#), !isGenericFolderName(name) {
+            return name
+        }
+        if isFolderPrompt(text) { return "folders" }
+        return nil
+    }
+
+    static func absolutePaths(_ text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: #"(?<![\w/])(/(?!/)[^\s\n，,;；•]+)"#) else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        var paths: [String] = []
+        for match in regex.matches(in: text, range: range) {
+            guard let found = Range(match.range(at: 1), in: text) else { continue }
+            var path = String(text[found])
+            while let last = path.last, ".,;；。".contains(last) { path.removeLast() }
+            if path.count > 1 && !paths.contains(path) { paths.append(path) }
+        }
+        return paths
+    }
+
+    static func isNewChatLabel(_ text: String) -> Bool {
+        let exact: Set<String> = ["发起新对话", "New Chat", "New chat"]
+        return exact.contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    static func isNextModelTitle(_ text: String) -> Bool {
+        let exact: Set<String> = ["下一个模型", "Next Model"]
+        return exact.contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    static func isModelSelector(description: String, help: String) -> Bool {
+        let foldedDescription = description.lowercased()
+        let foldedHelp = help.lowercased()
+        return foldedDescription.contains("选择模型") || foldedDescription.contains("select model")
+            || foldedHelp.contains("下一个模型") || foldedHelp.contains("next model")
+    }
+
+    static func stripModelSuffix(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        let suffixes = [
+            "，选择模型", ", 选择模型", "，Select model", ", Select model",
+            "，Choose model", ", Choose model", "选择模型", "Select model", "Choose model",
+        ]
+        for suffix in suffixes {
+            if let range = trimmed.range(of: suffix, options: [.caseInsensitive]) {
+                let head = trimmed[..<range.lowerBound].trimmingCharacters(in: CharacterSet(charactersIn: " ,，\t\n"))
+                if !head.isEmpty { return head }
+            }
+        }
+        return trimmed
+    }
+
+    static func isTaskModeComposer(_ description: String) -> Bool {
+        let folded = description.lowercased()
+        return folded.contains("分配任务") || folded.contains("assign") || folded.contains("task")
+    }
+
+    static func isComposerField(description: String, help: String) -> Bool {
+        let folded = description.lowercased()
+        return description.contains("分配任务") || description.contains("接下来做什么") || description.contains("问问")
+            || folded.contains("assign") || folded.contains("ask") || folded.contains("what's next")
+            || help.contains("Gemini")
+    }
+
+    static func isFolderButton(identifier: String, description: String) -> Bool {
+        if identifier == "ConnectedFolderNSMenu" || identifier.contains("ConnectedFolder") { return true }
+        return description == "文件夹" || description == "Folders" || description == "Folder"
+    }
+
+    static func isRemoveFolder(help: String, description: String) -> Bool {
+        help == "移除此选择" || help == "Remove this selection" || (description == "移除" && help.contains("选择"))
+    }
+
+    static func isRenameMenuItem(title: String, description: String) -> Bool {
+        let blob = (title + " " + description).lowercased()
+        return title.contains("重命名") || description.contains("重命名") || blob.contains("rename")
+    }
+
+    static func isRenameCancel(title: String, description: String) -> Bool {
+        let exact: Set<String> = ["取消", "cancel"]
+        return exact.contains(title) || exact.contains(title.lowercased())
+            || exact.contains(description) || exact.contains(description.lowercased())
+    }
+
+    static func isRenameConfirm(identifier: String, title: String, description: String) -> Bool {
+        let foldedID = identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if foldedID == "tab_stop_确认" || foldedID == "tab_stop_confirm" || foldedID == "tab_stop_save" {
+            return true
+        }
+        let exact: Set<String> = ["确认", "重命名", "确定", "保存", "完成", "confirm", "rename", "ok", "save", "done"]
+        return exact.contains(title) || exact.contains(title.lowercased())
+            || exact.contains(description) || exact.contains(description.lowercased())
+    }
+
+    static func isCopyResponseLabel(_ text: String) -> Bool {
+        let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return folded == "copy response" || folded == "复制回复"
+    }
+
+    static func isAuxiliaryCopyLabel(_ text: String) -> Bool {
+        let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return folded == "copy" || folded == "复制" || folded == "copy table" || folded == "复制表格"
+            || folded == "copy code" || folded == "复制代码"
+    }
+
+    static func isToolbarChrome(_ text: String) -> Bool {
+        let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let labels = [
+            "good response", "bad response", "regenerate", "more actions", "copy response",
+            "thumb-up-unselected", "thumb-down-unselected", "重新生成", "更多",
+        ]
+        return labels.contains(folded)
+    }
+
+    static func isThoughtFold(_ value: String, expandedOnly: Bool = false) -> Bool {
+        let folded = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if expandedOnly { return folded == "expanded" || value == "已展开" }
+        return folded == "collapsed" || folded == "expanded" || value == "已折叠" || value == "已展开"
+    }
+
+    /// A short single token such as `swift` or `python` painted above a code block.
+    static func isLanguageBadge(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.count <= 24 && !trimmed.contains("\n") && !trimmed.contains(" ")
+    }
+
+    static func isThinkingPlaceholder(_ text: String) -> Bool {
+        let trimmed = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".。…"))
+            .lowercased()
+        let placeholders: Set<String> = [
+            "thinking it through",
+            "thinking",
+            "figuring this out",
+            "思考中",
+            "正在思考",
+            "正在深入思考",
+            "正在输入",
+        ]
+        return placeholders.contains(trimmed)
+    }
+
+    private static func isGenericFolderName(_ name: String) -> Bool {
+        let folded = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return folded.isEmpty || folded.contains("folder") || folded.contains("文件夹")
     }
 
     private static func folder(_ text: String, target: String) -> ApprovalRequest {

@@ -14,13 +14,26 @@ struct SessionRecord: Codable, Equatable {
     var renamed: Bool
     /// Last title written to the Gemini sidebar. Empty until the first successful rename.
     var lastSyncedTitle: String
-    /// T3 thread id captured from the process environment or `session/new`.
-    var t3ThreadID: String
+    /// Client-specific ids captured at `session/new`. `t3ThreadID` is one entry.
+    var clientMetadata: [String: String]
     /// Short fallback taken from the first prompt. Later prompts do not replace it.
     var titleSeed: String
     /// Prefix resolved for this session, such as `[T3] `. Later turns reuse it.
     /// A set `GEMINI_TASK_ACP_TITLE_PREFIX` still overrides this.
     var titlePrefix: String
+
+    /// T3 thread id captured from the process environment or `session/new`.
+    /// Stored in `clientMetadata` so older `sessions.json` files still decode.
+    var t3ThreadID: String {
+        get { clientMetadata["t3ThreadID"] ?? "" }
+        set {
+            if newValue.isEmpty {
+                clientMetadata.removeValue(forKey: "t3ThreadID")
+            } else {
+                clientMetadata["t3ThreadID"] = newValue
+            }
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case sessionId
@@ -35,6 +48,7 @@ struct SessionRecord: Codable, Equatable {
         case renamed
         case lastSyncedTitle
         case t3ThreadID
+        case clientMetadata
         case titleSeed
         case titlePrefix
     }
@@ -53,7 +67,8 @@ struct SessionRecord: Codable, Equatable {
         lastSyncedTitle: String = "",
         t3ThreadID: String = "",
         titleSeed: String = "",
-        titlePrefix: String = ""
+        titlePrefix: String = "",
+        clientMetadata: [String: String] = [:]
     ) {
         self.sessionId = sessionId
         self.chatUUID = chatUUID
@@ -66,9 +81,13 @@ struct SessionRecord: Codable, Equatable {
         self.turnCount = turnCount
         self.renamed = renamed
         self.lastSyncedTitle = lastSyncedTitle
-        self.t3ThreadID = t3ThreadID
         self.titleSeed = titleSeed
         self.titlePrefix = titlePrefix
+        var metadata = clientMetadata
+        if !t3ThreadID.isEmpty {
+            metadata["t3ThreadID"] = t3ThreadID
+        }
+        self.clientMetadata = metadata
     }
 
     init(from decoder: Decoder) throws {
@@ -84,9 +103,15 @@ struct SessionRecord: Codable, Equatable {
         turnCount = try container.decode(Int.self, forKey: .turnCount)
         renamed = try container.decodeIfPresent(Bool.self, forKey: .renamed) ?? false
         lastSyncedTitle = try container.decodeIfPresent(String.self, forKey: .lastSyncedTitle) ?? ""
-        t3ThreadID = try container.decodeIfPresent(String.self, forKey: .t3ThreadID) ?? ""
         titleSeed = try container.decodeIfPresent(String.self, forKey: .titleSeed) ?? ""
         titlePrefix = try container.decodeIfPresent(String.self, forKey: .titlePrefix) ?? ""
+        var metadata = try container.decodeIfPresent([String: String].self, forKey: .clientMetadata) ?? [:]
+        if let legacy = try container.decodeIfPresent(String.self, forKey: .t3ThreadID), !legacy.isEmpty {
+            if (metadata["t3ThreadID"] ?? "").isEmpty {
+                metadata["t3ThreadID"] = legacy
+            }
+        }
+        clientMetadata = metadata
     }
 
     func encode(to encoder: Encoder) throws {
@@ -103,6 +128,7 @@ struct SessionRecord: Codable, Equatable {
         try container.encode(renamed, forKey: .renamed)
         try container.encode(lastSyncedTitle, forKey: .lastSyncedTitle)
         try container.encode(t3ThreadID, forKey: .t3ThreadID)
+        try container.encode(clientMetadata, forKey: .clientMetadata)
         try container.encode(titleSeed, forKey: .titleSeed)
         try container.encode(titlePrefix, forKey: .titlePrefix)
     }
@@ -146,20 +172,33 @@ final class SessionStore {
         }
     }
 
+    /// Inserts a new session or updates an existing one from a caller-held snapshot.
+    ///
+    /// A rename/synced title is write-once here: `upsert` never overwrites a stored
+    /// `lastSyncedTitle`, and once the stored record has `renamed == true` (or a synced
+    /// title) the stored `title`/`renamed` pair is preserved so a stale snapshot cannot
+    /// undo a sidebar rename. Empty `t3ThreadID`, `titleSeed`, and `titlePrefix` are
+    /// filled from the stored record.
+    ///
+    /// Use `mutate(_:_:)` as the explicit path for title updates and other in-place edits.
     func upsert(_ record: SessionRecord) {
         lock.lock()
+        defer { lock.unlock() }
         var incoming = record
         if let existing = sessions[record.sessionId] {
-            if !existing.lastSyncedTitle.isEmpty {
+            let hasSyncedTitle = !existing.lastSyncedTitle.isEmpty
+            if hasSyncedTitle {
                 incoming.lastSyncedTitle = existing.lastSyncedTitle
-                incoming.title = existing.title
-                incoming.renamed = true
-            } else if existing.renamed {
+            }
+            if existing.renamed || hasSyncedTitle {
                 incoming.renamed = true
                 incoming.title = existing.title
             }
             if incoming.t3ThreadID.isEmpty {
                 incoming.t3ThreadID = existing.t3ThreadID
+            }
+            for (key, value) in existing.clientMetadata where incoming.clientMetadata[key] == nil {
+                incoming.clientMetadata[key] = value
             }
             if incoming.titleSeed.isEmpty {
                 incoming.titleSeed = existing.titleSeed
@@ -170,9 +209,9 @@ final class SessionStore {
         }
         sessions[incoming.sessionId] = incoming
         saveLocked()
-        lock.unlock()
     }
 
+    /// Explicit in-place update path, including title / `lastSyncedTitle` / `renamed` changes.
     func mutate(_ sessionId: String, _ body: (inout SessionRecord) -> Void) {
         lock.lock()
         defer { lock.unlock() }
@@ -214,8 +253,7 @@ final class SessionStore {
                 try FileManager.default.moveItem(at: temporary, to: destination)
             }
         } catch {
-            let line = Data("\(Product.name): 写入 sessions.json 失败 \(error)\n".utf8)
-            FileHandle.standardError.write(line)
+            StderrLog.write("写入 sessions.json 失败 \(error)")
         }
     }
 }

@@ -20,7 +20,8 @@ enum TitlePrefix {
         environment: [String: String],
         clientTitle: String,
         clientName: String,
-        prompt: String
+        prompt: String,
+        sniffT3Prompt: Bool = true
     ) -> Choice {
         if let override = environment[environmentKey] {
             if override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -34,9 +35,11 @@ enum TitlePrefix {
         if let custom = customClientPrefix(title: clientTitle, name: clientName) {
             return .text(custom)
         }
-        let folded = prompt.lowercased()
-        if folded.contains("<t3_code_instructions>") || folded.contains("running in t3 code") {
-            return .text("[T3] ")
+        if sniffT3Prompt {
+            let folded = prompt.lowercased()
+            if folded.contains("<t3_code_instructions>") || folded.contains("running in t3 code") {
+                return .text("[T3] ")
+            }
         }
         return .text("[ACP] ")
     }
@@ -198,7 +201,7 @@ enum TitlePrefix {
     private static func knownClientPrefix(title: String, name: String) -> String? {
         let blob = (title + "\n" + name).lowercased()
         if blob.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
-        if blob.contains("t3") { return "[T3] " }
+        if ClientAdapterRegistry.matchesT3(title: title, name: name) { return "[T3] " }
         if blob.contains("zed") { return "[Zed] " }
         if blob.contains("jetbrains") || blob.contains("intellij") { return "[JetBrains] " }
         if blob.contains("neovim") || blob.contains("nvim") { return "[Nvim] " }
@@ -231,6 +234,13 @@ enum TitlePrefix {
             text = String(text.prefix(24)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return text
+    }
+
+    /// Empty, or every supplied name is a placeholder such as `client` or `acp`.
+    static func isUnspecifiedClient(title: String, name: String) -> Bool {
+        let names = [title, name].map(shortName).filter { !$0.isEmpty }
+        if names.isEmpty { return true }
+        return names.allSatisfy(isGenericClient)
     }
 
     private static func isGenericClient(_ raw: String) -> Bool {

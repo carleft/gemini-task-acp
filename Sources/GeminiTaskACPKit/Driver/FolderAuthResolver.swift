@@ -119,17 +119,13 @@ enum FolderAuthResolver {
     /// T3 Code's "no project" (scratch) sessions get a temporary cwd under
     /// `<T3CODE_HOME>/scratch/<date>-<slug>`. Only that subtree is scratch:
     /// real workspaces elsewhere under `~/.t3` still need folder authorization.
+    /// The check itself lives on `T3CodeClientAdapter` so this type does not depend on title sync.
     static func isT3ScratchDirectory(
         _ cwd: String,
         home: String = NSHomeDirectory(),
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        guard !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        let t3Home = RuntimeConfig.cleaned(environment[TitleSync.homeEnvironmentKey])
-            ?? (home as NSString).appendingPathComponent(".t3")
-        let scratchRoot = canonical((t3Home as NSString).appendingPathComponent("scratch"))
-        let target = canonical(cwd)
-        return target == scratchRoot || target.hasPrefix(scratchRoot + "/")
+        T3CodeClientAdapter.isScratchDirectory(cwd, home: home, environment: environment)
     }
 
     static func canonical(_ raw: String) -> String {
@@ -179,7 +175,7 @@ enum FolderAuthResolver {
     }
 
     private static func bookmarkDicts(in dict: NSDictionary, alias: String?) -> [[String: Data]] {
-        if let alias = cleaned(alias) {
+        if let alias = RuntimeConfig.cleaned(alias) {
             let key = alias + bookmarkSuffix
             if let bookmarks = dict[key] as? [String: Data] {
                 return [bookmarks]
@@ -216,12 +212,5 @@ enum FolderAuthResolver {
             }
         }
         return nil
-    }
-
-    private static func cleaned(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
-        }
-        return trimmed
     }
 }

@@ -319,7 +319,7 @@ private struct TreeCollector {
             return
         }
         if inCode {
-            if isLanguageBadge(text) { return }
+            if GeminiUICatalog.isLanguageBadge(text) { return }
             rows[row].code.append(text)
         } else if role != "AXHeading" {
             rows[row].body.append(text)
@@ -364,11 +364,6 @@ private struct RowCapture {
     var messageCopyLabel = ""
     var codeWidgets = 0
     var tableCopies = 0
-}
-
-private func isLanguageBadge(_ text: String) -> Bool {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.count <= 24 && !trimmed.contains("\n") && !trimmed.contains(" ")
 }
 
 private func clip(_ text: String, _ limit: Int) -> String {

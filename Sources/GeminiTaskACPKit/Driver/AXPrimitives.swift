@@ -263,6 +263,19 @@ enum GeminiAX {
     static let appPath = "/Applications/Gemini.app"
     static let minimumWindowHeight: CGFloat = 200
 
+    static func resolvedAppURL() -> URL {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+            ?? URL(fileURLWithPath: appPath)
+    }
+
+    static func sidebarSuffix(_ identifier: String) -> String {
+        let prefix = "sidebar.conversation."
+        if identifier.hasPrefix(prefix) {
+            return String(identifier.dropFirst(prefix.count))
+        }
+        return identifier
+    }
+
     static func runningApplication() -> NSRunningApplication? {
         NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
     }
@@ -346,12 +359,10 @@ enum GeminiAX {
     }
 
     private static func isComposer(_ element: AXUIElement) -> Bool {
-        let description = axString(element, kAXDescriptionAttribute)
-        let help = axString(element, kAXHelpAttribute)
-        let folded = description.lowercased()
-        return description.contains("分配任务") || description.contains("接下来做什么") || description.contains("问问")
-            || folded.contains("assign") || folded.contains("ask") || folded.contains("what's next")
-            || help.contains("Gemini")
+        GeminiUICatalog.isComposerField(
+            description: axString(element, kAXDescriptionAttribute),
+            help: axString(element, kAXHelpAttribute)
+        )
     }
 }
 
@@ -401,7 +412,7 @@ func sidebarSelectedButton(
     var buttons: [(element: AXUIElement, identifier: String, description: String)] = []
     collectSidebarButtons(root, maxDepth: depth, depth: 0, into: &buttons)
     if let preferred = preferredChatUUID, !preferred.isEmpty,
-       let match = buttons.first(where: { ProbeLogic.sidebarSuffix($0.identifier) == preferred }) {
+       let match = buttons.first(where: { GeminiAX.sidebarSuffix($0.identifier) == preferred }) {
         let state = selectionState(match.element)
         if state.row || state.button || state.value {
             return (preferred, match.element)
@@ -409,7 +420,7 @@ func sidebarSelectedButton(
     }
     var fallback: (chatUUID: String, button: AXUIElement)?
     for entry in buttons {
-        let suffix = ProbeLogic.sidebarSuffix(entry.identifier)
+        let suffix = GeminiAX.sidebarSuffix(entry.identifier)
         guard !suffix.isEmpty else { continue }
         if suffix == preferredChatUUID { continue }
         let state = selectionState(entry.element)
@@ -430,14 +441,14 @@ func sidebarConversationIDs(in window: AXUIElement, sidebar: AXUIElement? = nil)
     var buttons: [(element: AXUIElement, identifier: String, description: String)] = []
     collectSidebarButtons(root, maxDepth: depth, depth: 0, into: &buttons)
     return buttons.compactMap { entry in
-        let suffix = ProbeLogic.sidebarSuffix(entry.identifier)
+        let suffix = GeminiAX.sidebarSuffix(entry.identifier)
         return suffix.isEmpty ? nil : suffix
     }
 }
 
 func isSidebarButtonSelected(_ button: AXUIElement, expectedChatUUID: String) -> Bool? {
     guard let state = selectionStateWithIdentifier(button) else { return nil }
-    guard ProbeLogic.sidebarSuffix(state.identifier) == expectedChatUUID else { return nil }
+    guard GeminiAX.sidebarSuffix(state.identifier) == expectedChatUUID else { return nil }
     return state.row || state.button || state.value
 }
 

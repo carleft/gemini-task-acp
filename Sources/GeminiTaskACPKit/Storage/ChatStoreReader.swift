@@ -32,27 +32,14 @@ enum StoreError: Error, Equatable, CustomStringConvertible {
 /// Selects plaintext IDs and sizes only. Never reads `ZENCRYPTEDPROTOBYTES`.
 final class ChatStoreReader {
     let path: String
-    private var db: OpaquePointer?
+    private let sqlite: ReadOnlySQLite
 
     init(path: String) throws {
         self.path = path
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
-        let rc = sqlite3_open_v2(Self.uri(for: path), &db, flags, nil)
-        guard rc == SQLITE_OK, db != nil else {
-            let message = self.db.map { String(cString: sqlite3_errmsg($0)) } ?? "sqlite open failed \(rc)"
-            if let db = self.db {
-                sqlite3_close(db)
-            }
-            self.db = nil
-            throw StoreError.open(message)
-        }
-        try exec("PRAGMA query_only = ON;")
-        try exec("PRAGMA busy_timeout = 1000;")
-    }
-
-    deinit {
-        if let db {
-            sqlite3_close(db)
+        do {
+            self.sqlite = try ReadOnlySQLite(path: path)
+        } catch let failure as SQLiteFailure {
+            throw StoreError.open(failure.message)
         }
     }
 
@@ -64,17 +51,17 @@ final class ChatStoreReader {
         """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
-        bind(suffix, to: statement)
+        sqlite.bind(suffix, to: statement, at: 1)
         var rows: [ChatIDRow] = []
         while true {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { break }
             guard step == SQLITE_ROW else {
-                throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+                throw StoreError.query(sqlite.errorMessage)
             }
             rows.append(ChatIDRow(
-                chatUUID: columnText(statement, 0),
-                robinConversationID: columnText(statement, 1)
+                chatUUID: sqlite.columnText(statement, 0),
+                robinConversationID: sqlite.columnText(statement, 1)
             ))
         }
         return rows
@@ -93,13 +80,13 @@ final class ChatStoreReader {
         defer { sqlite3_finalize(statement) }
         let step = sqlite3_step(statement)
         guard step == SQLITE_ROW else {
-            throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+            throw StoreError.query(sqlite.errorMessage)
         }
         return IDCorpus(
-            total: columnInt(statement, 0),
-            same: columnInt(statement, 1),
-            different: columnInt(statement, 2),
-            robinEmpty: columnInt(statement, 3)
+            total: sqlite.columnInt(statement, 0),
+            same: sqlite.columnInt(statement, 1),
+            different: sqlite.columnInt(statement, 2),
+            robinEmpty: sqlite.columnInt(statement, 3)
         )
     }
 
@@ -113,15 +100,18 @@ final class ChatStoreReader {
         """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
-        bindInt(capped, to: statement)
+        sqlite.bindInt(capped, to: statement, at: 1)
         var rows: [ChatIDRow] = []
         while true {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { break }
             guard step == SQLITE_ROW else {
-                throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+                throw StoreError.query(sqlite.errorMessage)
             }
-            rows.append(ChatIDRow(chatUUID: columnText(statement, 0), robinConversationID: columnText(statement, 1)))
+            rows.append(ChatIDRow(
+                chatUUID: sqlite.columnText(statement, 0),
+                robinConversationID: sqlite.columnText(statement, 1)
+            ))
         }
         return rows
     }
@@ -133,9 +123,9 @@ final class ChatStoreReader {
         let step = sqlite3_step(statement)
         if step == SQLITE_DONE { return nil }
         guard step == SQLITE_ROW else {
-            throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+            throw StoreError.query(sqlite.errorMessage)
         }
-        let value = columnText(statement, 0)
+        let value = sqlite.columnText(statement, 0)
         return value.isEmpty ? nil : value
     }
 
@@ -145,22 +135,22 @@ final class ChatStoreReader {
         defer { sqlite3_finalize(statement) }
         let step = sqlite3_step(statement)
         guard step == SQLITE_ROW else {
-            throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+            throw StoreError.query(sqlite.errorMessage)
         }
-        return sqlite3_column_int64(statement, 0)
+        return sqlite.columnInt64(statement, 0)
     }
 
     func latestChatUUID(afterRowID: Int64) throws -> String? {
         let sql = "SELECT ZCHATUUID FROM ZCHATINFOSTOREDMODEL WHERE rowid > ?1 ORDER BY rowid DESC LIMIT 1"
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
-        sqlite3_bind_int64(statement, 1, afterRowID)
+        sqlite.bindInt64(afterRowID, to: statement, at: 1)
         let step = sqlite3_step(statement)
         if step == SQLITE_DONE { return nil }
         guard step == SQLITE_ROW else {
-            throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+            throw StoreError.query(sqlite.errorMessage)
         }
-        let value = columnText(statement, 0)
+        let value = sqlite.columnText(statement, 0)
         return value.isEmpty ? nil : value
     }
 
@@ -168,12 +158,12 @@ final class ChatStoreReader {
         let sql = "SELECT COUNT(*) FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ?1"
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
-        bind(chatUUID, to: statement)
+        sqlite.bind(chatUUID, to: statement, at: 1)
         let step = sqlite3_step(statement)
         guard step == SQLITE_ROW else {
-            throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+            throw StoreError.query(sqlite.errorMessage)
         }
-        return columnInt(statement, 0)
+        return sqlite.columnInt(statement, 0)
     }
 
     func latestTurns(chatUUID: String) throws -> (assistant: TurnMeta?, user: TurnMeta?) {
@@ -186,17 +176,21 @@ final class ChatStoreReader {
         """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
-        bind(chatUUID, to: statement)
+        sqlite.bind(chatUUID, to: statement, at: 1)
         var assistant: TurnMeta?
         var user: TurnMeta?
         while assistant == nil || user == nil {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { break }
             guard step == SQLITE_ROW else {
-                throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+                throw StoreError.query(sqlite.errorMessage)
             }
-            let isUser = columnInt(statement, 0) != 0
-            let meta = TurnMeta(isUser: isUser, index: columnInt(statement, 1), byteSize: columnInt(statement, 2))
+            let isUser = sqlite.columnInt(statement, 0) != 0
+            let meta = TurnMeta(
+                isUser: isUser,
+                index: sqlite.columnInt(statement, 1),
+                byteSize: sqlite.columnInt(statement, 2)
+            )
             if isUser {
                 if user == nil { user = meta }
             } else if assistant == nil {
@@ -206,50 +200,12 @@ final class ChatStoreReader {
         return (assistant, user)
     }
 
-    private func exec(_ sql: String) throws {
-        var error: UnsafeMutablePointer<CChar>?
-        let rc = sqlite3_exec(db, sql, nil, nil, &error)
-        guard rc == SQLITE_OK else {
-            let message = error.map { String(cString: $0) } ?? "pragma failed \(rc)"
-            sqlite3_free(error)
-            throw StoreError.query(message)
-        }
-    }
-
+    /// Keeps `ChatStoreReader`'s public errors inside `StoreError`.
     private func prepare(_ sql: String) throws -> OpaquePointer? {
-        var statement: OpaquePointer?
-        let rc = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
-        guard rc == SQLITE_OK else {
-            throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+        do {
+            return try sqlite.prepare(sql)
+        } catch let failure as SQLiteFailure {
+            throw StoreError.query(failure.message)
         }
-        return statement
-    }
-
-    private func bindInt(_ value: Int, to statement: OpaquePointer?) {
-        sqlite3_bind_int64(statement, 1, sqlite3_int64(value))
-    }
-
-    private func bind(_ text: String, to statement: OpaquePointer?) {
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        _ = text.withCString { pointer in
-            sqlite3_bind_text(statement, 1, pointer, -1, transient)
-        }
-    }
-
-    private func columnText(_ statement: OpaquePointer?, _ index: Int32) -> String {
-        guard let pointer = sqlite3_column_text(statement, index) else { return "" }
-        return String(cString: pointer)
-    }
-
-    private func columnInt(_ statement: OpaquePointer?, _ index: Int32) -> Int {
-        if sqlite3_column_type(statement, index) == SQLITE_NULL { return 0 }
-        return Int(sqlite3_column_int64(statement, index))
-    }
-
-    private static func uri(for path: String) -> String {
-        var allowed = CharacterSet.urlPathAllowed
-        allowed.remove(charactersIn: "?#")
-        let encoded = path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
-        return "file://\(encoded)?mode=ro"
     }
 }
