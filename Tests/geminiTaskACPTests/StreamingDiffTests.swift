@@ -16,6 +16,21 @@ final class StreamingDiffTests {
         testLineBufferedCompletedPrefix()
         test2147LineBufferedTableAndBoldRewrite()
         testNormalizedStreamingZeroReflow()
+        testThoughtPushDeltasMatchChunks()
+    }
+
+    func testThoughtPushDeltasMatchChunks() {
+        var deltas = ThoughtStream(idPrefix: "thought-t1", dedupAcrossTurn: true)
+        var chunks = ThoughtStream(idPrefix: "thought-t1", dedupAcrossTurn: true)
+        let first = deltas.pushDeltas("Step one")
+        XCTAssertEqual(first, [ThoughtDelta(line: "Step one", isAppend: false)])
+        XCTAssertEqual(chunks.pushChunks("Step one"), [ThoughtChunk(messageId: "thought-t1", text: "Step one")])
+        let grown = deltas.pushDeltas("Step one more")
+        XCTAssertEqual(grown, [ThoughtDelta(line: " more", isAppend: true)])
+        XCTAssertEqual(chunks.pushChunks("Step one more"), [ThoughtChunk(messageId: "thought-t1", text: " more")])
+        let next = deltas.pushDeltas("Step one more\nStep two")
+        XCTAssertEqual(next, [ThoughtDelta(line: "Step two", isAppend: false)])
+        XCTAssertEqual(chunks.pushChunks("Step one more\nStep two"), [ThoughtChunk(messageId: "thought-t1", text: "\n\nStep two")])
     }
 
     func testDiffPrefixGlitchAndFinish() {

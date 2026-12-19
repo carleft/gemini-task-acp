@@ -44,6 +44,12 @@ struct ThoughtChunk: Equatable {
     var text: String
 }
 
+/// Logical f21 thought delta before client-specific formatting.
+struct ThoughtDelta: Equatable {
+    var line: String
+    var isAppend: Bool
+}
+
 /// Deduplicates Gemini thought snapshots line by line so fold-header changes
 /// never re-emit prior tool steps, while still preserving suffix streaming on
 /// the current line and filtering repeated transient placeholders.
@@ -72,7 +78,7 @@ struct ThoughtStream: Equatable {
         return String(history.dropFirst(before))
     }
 
-    mutating func pushChunks(_ current: String) -> [ThoughtChunk] {
+    mutating func pushDeltas(_ current: String) -> [ThoughtDelta] {
         let lines = current
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -86,7 +92,7 @@ struct ThoughtStream: Equatable {
         var extendedPrior = false
         var carried = previousLines
         previousLines = lines
-        var chunks: [ThoughtChunk] = []
+        var deltas: [ThoughtDelta] = []
 
         for line in lines {
             if let index = carried.firstIndex(of: line) {
@@ -114,8 +120,8 @@ struct ThoughtStream: Equatable {
                line.hasPrefix(priorLine) {
                 let suffix = String(line.dropFirst(priorLine.count))
                 if !suffix.isEmpty {
-                    chunks.append(ThoughtChunk(messageId: priorID, text: suffix))
-                    if chunks.count == 1 {
+                    deltas.append(ThoughtDelta(line: suffix, isAppend: true))
+                    if deltas.count == 1 {
                         history += suffix
                     } else {
                         history += history.isEmpty ? line : "\n\n" + line
@@ -130,15 +136,31 @@ struct ThoughtStream: Equatable {
                 continue
             }
 
-            let messageId = idPrefix
-            let text = hasEmittedAny ? "\n\n" + line : line
-            chunks.append(ThoughtChunk(messageId: messageId, text: text))
+            deltas.append(ThoughtDelta(line: line, isAppend: false))
             history += history.isEmpty ? line : "\n\n" + line
             lastEmittedLine = line
-            lastEmittedID = messageId
+            lastEmittedID = idPrefix
             hasEmittedAny = true
             if dedupAcrossTurn { emittedLineSet.insert(line) }
             if !Self.isPlaceholder(line) { hasRealStep = true }
+        }
+        return deltas
+    }
+
+    mutating func pushChunks(_ current: String) -> [ThoughtChunk] {
+        let hadHistory = !history.isEmpty
+        let deltas = pushDeltas(current)
+        var chunks: [ThoughtChunk] = []
+        var emittedAny = hadHistory
+        for delta in deltas {
+            if delta.isAppend {
+                chunks.append(ThoughtChunk(messageId: idPrefix, text: delta.line))
+                emittedAny = true
+                continue
+            }
+            let text = emittedAny ? "\n\n" + delta.line : delta.line
+            chunks.append(ThoughtChunk(messageId: idPrefix, text: text))
+            emittedAny = true
         }
         return chunks
     }

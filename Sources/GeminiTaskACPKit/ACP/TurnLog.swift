@@ -8,8 +8,9 @@ final class TurnLog {
     let logDir: String
     private(set) var archivePath = ""
     private var previous = ""
-    private var lineCount = 0
     private var turnStartedAt: Date?
+    private var currentTurnId = "-"
+    private var lastTurnLines: [String] = []
     private let limit = 200
     private let archiveKeep = 30
     private let gate = NSLock()
@@ -61,12 +62,20 @@ final class TurnLog {
         gate.lock()
         defer { gate.unlock() }
         previous = ""
+        lastTurnLines = []
         turnStartedAt = startedAt
         let shortId = Self.shortTurnId(turnId)
+        currentTurnId = shortId
         let stamp = Self.archiveStamp(turnStartedAt ?? Date())
         let turnsDir = (logDir as NSString).appendingPathComponent("turns")
         archivePath = (turnsDir as NSString).appendingPathComponent("\(stamp)-\(shortId).log")
-        let line = "begin session/prompt turnId=\(shortId) sessionId=\(sessionId) chatUUID=\(chatUUID) promptLen=\(prompt.count) replySource=\(replySource) buffering=line dbSettle=\(Self.seconds(dbSettle)) dbCompleteSettle=\(Self.seconds(dbCompleteSettle))"
+        let line = Self.layerLine(
+            layer: "engine",
+            turnId: shortId,
+            obsSeq: 0,
+            event: "begin",
+            fields: "session/prompt sessionId=\(sessionId) chatUUID=\(chatUUID) promptLen=\(prompt.count) replySource=\(replySource) buffering=line dbSettle=\(Self.seconds(dbSettle)) dbCompleteSettle=\(Self.seconds(dbCompleteSettle))"
+        )
         write(line, truncate: true)
         pruneArchives(in: turnsDir)
     }
@@ -86,6 +95,26 @@ final class TurnLog {
         write(flat, truncate: false)
     }
 
+    func layer(
+        _ layer: String,
+        turnId: String? = nil,
+        obsSeq: Int,
+        event: String,
+        fields: String = "",
+        dedupe: Bool = false
+    ) {
+        let id = turnId ?? currentTurnId
+        self.event(Self.layerLine(layer: layer, turnId: id, obsSeq: obsSeq, event: event, fields: fields), dedupe: dedupe)
+    }
+
+    static func layerLine(layer: String, turnId: String, obsSeq: Int, event: String, fields: String) -> String {
+        let id = turnId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "-" : turnId
+        if fields.isEmpty {
+            return "[\(layer)] turnId=\(id) obsSeq=\(obsSeq) \(event)"
+        }
+        return "[\(layer)] turnId=\(id) obsSeq=\(obsSeq) \(event) \(fields)"
+    }
+
     static func json(_ value: Any?) -> String {
         guard let value, JSONSerialization.isValidJSONObject(value),
               let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
@@ -97,19 +126,31 @@ final class TurnLog {
 
     private func write(_ line: String, truncate: Bool) {
         let stamped = stamp(line)
-        let payload = Data((stamped + "\n").utf8)
-        writeFile(path: path, payload: payload, truncate: truncate, capLastTurn: true)
+        lastTurnLines.append(stamped)
+        if truncate {
+            lastTurnLines = [stamped]
+        }
+        persistLastTurn()
         if !archivePath.isEmpty {
-            writeFile(path: archivePath, payload: payload, truncate: truncate, capLastTurn: false)
+            let payload = Data((stamped + "\n").utf8)
+            writeFile(path: archivePath, payload: payload, truncate: truncate)
         }
     }
 
-    private func writeFile(path: String, payload: Data, truncate: Bool, capLastTurn: Bool) {
+    private func persistLastTurn() {
+        let kept = Self.retain(lastTurnLines, limit: limit)
+        lastTurnLines = kept
+        let body = kept.joined(separator: "\n") + (kept.isEmpty ? "" : "\n")
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data(body.utf8).write(to: url, options: .atomic)
+    }
+
+    private func writeFile(path: String, payload: Data, truncate: Bool) {
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if truncate || !FileManager.default.fileExists(atPath: path) {
             try? payload.write(to: url, options: .atomic)
-            if capLastTurn { lineCount = 1 }
             return
         }
         if let handle = FileHandle(forWritingAtPath: path) {
@@ -117,34 +158,58 @@ final class TurnLog {
             handle.write(payload)
             try? handle.synchronize()
             try? handle.close()
-            if capLastTurn { lineCount += 1 }
         } else {
             try? payload.write(to: url, options: .atomic)
-            if capLastTurn { lineCount = 1 }
-            return
-        }
-        if capLastTurn && lineCount > limit {
-            trim()
         }
     }
 
-    private func trim() {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return }
-        var lines = text.components(separatedBy: "\n")
-        if lines.last == "" { lines.removeLast() }
-        guard lines.count > limit else {
-            lineCount = lines.count
-            return
+    /// Keep begin + end, reserve anomaly/milestone slots, then fill with newest remaining lines.
+    static func retain(_ lines: [String], limit: Int) -> [String] {
+        guard lines.count > limit else { return lines }
+        var reserved = Set<Int>()
+        if let begin = lines.firstIndex(where: { $0.contains(" begin ") || $0.hasSuffix(" begin") || $0.contains("] ") && $0.contains(" begin ") }) {
+            reserved.insert(begin)
+        } else if !lines.isEmpty {
+            reserved.insert(0)
         }
-        let keptLines: [String]
-        if let first = lines.first, lines.count > 1 {
-            keptLines = [first] + Array(lines.suffix(limit - 1))
+        if let end = lines.lastIndex(where: { $0.contains(" end ") }) {
+            reserved.insert(end)
+        }
+        var priority: [Int] = []
+        for (index, line) in lines.enumerated() where !reserved.contains(index) && isPriority(line) {
+            priority.append(index)
+        }
+        let priorityBudget = max(0, limit - reserved.count)
+        let keptPriority: [Int]
+        if priority.count > min(198, priorityBudget) {
+            keptPriority = Array(priority.suffix(min(198, priorityBudget)))
         } else {
-            keptLines = Array(lines.suffix(limit))
+            keptPriority = priority
         }
-        let kept = keptLines.joined(separator: "\n") + "\n"
-        try? Data(kept.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
-        lineCount = keptLines.count
+        reserved.formUnion(keptPriority)
+        if reserved.count < limit {
+            for index in stride(from: lines.count - 1, through: 0, by: -1) where !reserved.contains(index) {
+                reserved.insert(index)
+                if reserved.count >= limit { break }
+            }
+        }
+        let picked = reserved.sorted().prefix(limit)
+        return picked.map { lines[$0] }
+    }
+
+    static func isPriority(_ line: String) -> Bool {
+        if line.contains("stopReason=failure") { return true }
+        if line.contains("stopReason=cancelled") { return true }
+        if line.contains(" cancel ") { return true }
+        if line.contains("diff_decision kind=hold") { return true }
+        if line.contains("diff_decision kind=reflow") { return true }
+        if line.contains("presenter_drop") { return true }
+        if line.contains("permission_res") { return true }
+        if line.contains("confirm_read") { return true }
+        if line.contains("send_prompt") && line.contains("ok=0") { return true }
+        if line.contains("reconcile_pending") { return true }
+        if line.contains("phase_change") { return true }
+        return false
     }
 
     private func pruneArchives(in turnsDir: String) {
@@ -188,7 +253,7 @@ final class TurnLog {
         )
     }
 
-    private static func shortTurnId(_ turnId: String) -> String {
+    static func shortTurnId(_ turnId: String) -> String {
         let trimmed = turnId.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return String(UUID().uuidString.prefix(8)).lowercased() }
         return String(trimmed.prefix(8)).lowercased()
@@ -199,9 +264,15 @@ final class TurnLog {
         return String(format: "%g", value)
     }
 
-    private static func flat(_ text: String, _ limit: Int) -> String {
+    static func flat(_ text: String, _ limit: Int) -> String {
         let one = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard limit > 0 else { return "" }
         if one.count <= limit { return one }
-        return String(one.prefix(limit))
+        let ellipsis = " … "
+        let tailBudget = min(700, max(0, (limit - ellipsis.count) / 3))
+        let headBudget = max(0, limit - ellipsis.count - tailBudget)
+        let prefix = String(one.prefix(headBudget))
+        let suffix = String(one.suffix(tailBudget))
+        return prefix + ellipsis + suffix
     }
 }

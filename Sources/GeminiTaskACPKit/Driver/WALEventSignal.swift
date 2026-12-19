@@ -156,8 +156,6 @@ final class WALEventSignal {
         return woke
     }
 
-    func detach() {}
-
     func stop() {
         condition.lock()
         stopped = true
@@ -165,6 +163,3 @@ final class WALEventSignal {
         condition.unlock()
     }
 }
-
-/// Compatibility alias so existing call sites can keep a monitor-shaped wakeup API.
-typealias AXEventMonitor = WALEventSignal

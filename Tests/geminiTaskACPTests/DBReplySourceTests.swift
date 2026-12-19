@@ -61,7 +61,6 @@ private final class SlowLateTailDBDriver: AgentDriver {
         let late = elapsed >= 1.0
         return TurnObservation(
             markdown: late ? full : first,
-            hasCopyResponse: false,
             stopVisible: !late,
             byteSize: late ? 80 : 40,
             replyFromDB: true,
@@ -119,7 +118,9 @@ private final class SplitThought2045Driver: AgentDriver {
                 stopVisible: true,
                 byteSize: 1,
                 thoughts: [],
-                activityBlockCount: 1
+                activityBlockCount: 1,
+                remyStatusLines: ["Confirming identity as a Gemini model"],
+                goalStatus: .running
             )
         }
         // obs 2: f21 Stating
@@ -131,7 +132,9 @@ private final class SplitThought2045Driver: AgentDriver {
                 byteSize: 2,
                 thoughts: [stating],
                 activityBlockCount: 1,
-                thoughtField21Count: 1
+                thoughtField21Count: 1,
+                remyStatusLines: ["Confirming identity as a Gemini model"],
+                goalStatus: .running
             )
         }
         // obs 3: f21 Stating + Drafting
@@ -143,7 +146,9 @@ private final class SplitThought2045Driver: AgentDriver {
                 byteSize: 3,
                 thoughts: [stating, drafting],
                 activityBlockCount: 1,
-                thoughtField21Count: 2
+                thoughtField21Count: 2,
+                remyStatusLines: ["Confirming identity as a Gemini model"],
+                goalStatus: .running
             )
         }
         // obs 4+: answer is out; obs 5 adds a late thought that must not emit.
@@ -153,14 +158,18 @@ private final class SplitThought2045Driver: AgentDriver {
         return TurnObservation(
             thoughtText: thoughtText,
             markdown: answer,
-            hasCopyResponse: false,
             stopVisible: false,
             byteSize: 4,
             replyFromDB: true,
             dbCompletion: .complete,
             thoughts: thoughts,
             activityBlockCount: lateThought ? 2 : 1,
-            thoughtField21Count: 2
+            thoughtField21Count: 2,
+            remyStatusLines: lateThought
+                ? ["Confirming identity as a Gemini model", provided]
+                : ["Confirming identity as a Gemini model"],
+            goalStatus: lateThought ? .done : .running,
+            remyTaskComplete: lateThought
         )
     }
     func resolveToolCard(allow: Bool) -> Bool {
@@ -236,7 +245,6 @@ private final class Phase2TurnDriver: AgentDriver {
         }
         return TurnObservation(
             markdown: late ? full : first,
-            hasCopyResponse: false,
             stopVisible: signal == .streaming,
             byteSize: late ? 80 : 40,
             waitingForInput: waitingForInput,
@@ -367,7 +375,6 @@ private final class TailRewriteGrowDBDriver: AgentDriver {
         }
         return TurnObservation(
             markdown: markdown,
-            hasCopyResponse: true,
             stopVisible: stopVisible,
             byteSize: byteSize,
             replyFromDB: true,
@@ -417,7 +424,6 @@ private final class LateTailDBDriver: AgentDriver {
         let late = elapsed >= 0.30
         return TurnObservation(
             markdown: late ? full : first,
-            hasCopyResponse: false,
             stopVisible: !late,
             byteSize: late ? 80 : 40,
             replyFromDB: true,
@@ -882,7 +888,6 @@ final class DBReplySourceTests {
             "GEMINI_TASK_ACP_LOG_DIR": root.path,
             "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
             "GEMINI_TASK_ACP_TRACE_CONTENT": "1",
-            "GEMINI_TASK_ACP_REPLY_SOURCE": "ax",
         ]) {
             let driver = SplitThought2045Driver()
             let transport = RecordingTransport()
@@ -938,8 +943,9 @@ final class DBReplySourceTests {
             let joinedThoughts = thoughtChunks.map(\.text).joined()
             XCTAssertTrue(joinedThoughts.contains("Stating the required model identity"), joinedThoughts)
             XCTAssertTrue(joinedThoughts.contains("Drafting the identity reply"), joinedThoughts)
-            XCTAssertFalse(joinedThoughts.contains("Confirming identity as a Gemini model"), joinedThoughts)
+            XCTAssertTrue(joinedThoughts.contains("Status: Confirming identity as a Gemini model"), joinedThoughts)
             XCTAssertFalse(joinedThoughts.contains("Provided the required model identity information."), joinedThoughts)
+            XCTAssertFalse(joinedThoughts.contains("Status: Provided the required model identity information."), joinedThoughts)
             XCTAssertTrue(transport.recordedMessageText().contains("I am Gemini."))
 
             let tracePath = root.appendingPathComponent("last-trace.jsonl").path
@@ -1198,7 +1204,6 @@ final class DBReplySourceTests {
         XCTAssertEqual(observation.markdown, "OK")
         XCTAssertFalse(observation.blocksFinish)
         XCTAssertTrue(observation.replyFromDB)
-        XCTAssertFalse(observation.hasCopyResponse)
         XCTAssertFalse((observation.dbDiagnostic ?? "").contains("OK"))
     }
 
@@ -1437,6 +1442,11 @@ final class DBReplySourceTests {
         XCTAssertEqual(pending.dbCompletion, .streaming)
         XCTAssertEqual(pending.dbDiagnostic, "no-new-row")
         XCTAssertEqual(TurnTrace.observationSource(pending), "db-pending")
+        XCTAssertEqual(pending.remyStatusLines, [])
+        XCTAssertEqual(pending.goalStatus, .unspecified)
+        XCTAssertFalse(pending.hasElicitationsBlock)
+        XCTAssertFalse(pending.browserWaitingForUser)
+        XCTAssertFalse(pending.remyTaskComplete)
 
         let streamingSnap = DBReplySnapshot(
             markdown: "partial reply",

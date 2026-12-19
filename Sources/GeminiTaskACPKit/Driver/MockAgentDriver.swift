@@ -138,7 +138,6 @@ final class MockAgentDriver: AgentDriver {
                     ? "Locating your ai folder to list your local engineering projects\n查找电脑上名为 ai 的文件夹"
                     : "Thinking it through",
                 markdown: "",
-                hasCopyResponse: false,
                 stopVisible: true,
                 byteSize: bytes,
                 approval: pendingApproval,
@@ -151,7 +150,6 @@ final class MockAgentDriver: AgentDriver {
             return TurnObservation(
                 thoughtText: "Locating your ai folder to list your local engineering projects",
                 markdown: "",
-                hasCopyResponse: false,
                 stopVisible: true,
                 byteSize: bytes,
                 error: nil,
@@ -171,7 +169,6 @@ final class MockAgentDriver: AgentDriver {
             return TurnObservation(
                 thoughtText: step,
                 markdown: "",
-                hasCopyResponse: false,
                 stopVisible: true,
                 byteSize: bytes,
                 error: nil,
@@ -191,7 +188,6 @@ final class MockAgentDriver: AgentDriver {
         return TurnObservation(
             thoughtText: folder ? "Checking project folders in the AI directory" : "Listing your T3 files...",
             markdown: shown,
-            hasCopyResponse: false,
             stopVisible: stopVisible,
             byteSize: bytes,
             error: nil,
