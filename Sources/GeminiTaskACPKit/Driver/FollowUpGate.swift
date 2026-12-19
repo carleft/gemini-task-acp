@@ -9,6 +9,12 @@ struct TurnBaseline: Equatable {
     var assistantByteSize: Int
     /// Rows in the current tree that expose `Copy response`.
     var copyRowCount: Int = 0
+    /// Latest assistant `ZMESSAGEINDEX` already in the store before this prompt.
+    var dbAssistantIndex: Int? = nil
+    /// Latest assistant `Z_PK` already in the store before this prompt.
+    var dbAssistantPK: Int64? = nil
+    /// When false, DB follow-up must not query with a nil / unknown cursor.
+    var dbBaselineValid: Bool = true
 
     static let empty = TurnBaseline(
         answerText: "",

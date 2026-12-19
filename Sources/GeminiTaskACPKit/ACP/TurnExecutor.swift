@@ -231,9 +231,16 @@ extension AcpSessionServer {
                     _ = driver.stopConversation(chatUUID: chatUUID)
                     return .stop("cancelled")
                 }
-                let because = finalSample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "empty-settled"
-                    : (finalSample.hasCopyResponse ? "copy-settled" : "settled")
+                let because: String
+                if finalSample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    because = "empty-settled"
+                } else if finalSample.replyFromDB {
+                    because = "db-settled"
+                } else if finalSample.hasCopyResponse {
+                    because = "copy-settled"
+                } else {
+                    because = "settled"
+                }
                 return ended(&stored, prompt: text, because: because, sample: finalSample)
             }
             driver.waitForNextPoll(timeout: pollTimeout(for: sample))
@@ -337,18 +344,20 @@ extension AcpSessionServer {
         }
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let fastCopy = sample.hasCopyResponse
+            && !sample.replyFromDB
             && !sample.blocksFinish
             && !sample.stopVisible
             && !answerEmpty
             && sample.approval == nil
             && !sample.waitingForInput
+        let dbSettle = RuntimeConfig.dbSettleInterval(environment: ProcessInfo.processInfo.environment)
         let update = answer.push(StreamSample(
             text: sample.markdown,
             stopVisible: sample.stopVisible || answerEmpty || sample.approval != nil,
             byteSize: sample.byteSize,
             now: now,
             hasCopyResponse: fastCopy
-        ), commitReflow: commitReflow)
+        ), settle: sample.replyFromDB ? dbSettle : 0.5, commitReflow: commitReflow)
         if update.reflowed {
             turnLog.event("answer_reflow chars=\(update.authoritative.count)")
         }
@@ -376,7 +385,9 @@ extension AcpSessionServer {
     func observationLine(_ sample: TurnObservation) -> String {
         let tool = sample.approval.map { "\($0.kind):\($0.title)" } ?? "-"
         let error = sample.error.map { " error=\($0)" } ?? ""
-        return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) stale=\(sample.blocksFinish) card=\(tool)\(error)"
+        let source = sample.replyFromDB ? "db" : "ax"
+        let diagnostic = sample.dbDiagnostic.map { " db=\($0)" } ?? ""
+        return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) stale=\(sample.blocksFinish) src=\(source) card=\(tool)\(diagnostic)\(error)"
     }
     func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) {
         var update: [String: Any] = [

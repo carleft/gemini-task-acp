@@ -46,7 +46,8 @@ Usage: scripts/build-release.sh --version <semver> [--arch arm64|x86_64|universa
                                 [--keychain <path>] [--dry-run]
 
 Compiles Sources into a temp directory (never .build/) with
-swiftc -O -swift-version 5 -framework Cocoa -framework ApplicationServices -lsqlite3,
+swiftc -O -swift-version 5 -framework Cocoa -framework ApplicationServices
+  -framework Security -framework LocalAuthentication -lsqlite3,
 then writes gemini-task-acp-v<version>-darwin-<arch>.tar.gz and <tarball>.sha256.
 EOF
 }
@@ -242,7 +243,7 @@ print_swiftc() {
   local arch="$1"
   local out_bin="$2"
   local target="${arch}-apple-macosx${MACOS_TARGET}"
-  printf 'swiftc -O -swift-version 5 -target %s -sdk $(xcrun --show-sdk-path --sdk macosx) -D GEMINI_TASK_ACP_VERSION_OVERRIDE -framework Cocoa -framework ApplicationServices -lsqlite3 -o %s <temp>/kit/**/*.swift <temp>/app/main.swift\n' \
+  printf 'swiftc -O -swift-version 5 -target %s -sdk $(xcrun --show-sdk-path --sdk macosx) -D GEMINI_TASK_ACP_VERSION_OVERRIDE -framework Cocoa -framework ApplicationServices -framework Security -framework LocalAuthentication -lsqlite3 -o %s <temp>/kit/**/*.swift <temp>/app/main.swift\n' \
     "$target" "$out_bin"
 }
 
@@ -260,6 +261,8 @@ run_swiftc() {
     -D GEMINI_TASK_ACP_VERSION_OVERRIDE \
     -framework Cocoa \
     -framework ApplicationServices \
+    -framework Security \
+    -framework LocalAuthentication \
     -lsqlite3 \
     -o "$out_bin" \
     "${SWIFT_SOURCES[@]}"
