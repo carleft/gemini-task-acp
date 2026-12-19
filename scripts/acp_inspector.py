@@ -61,6 +61,60 @@ def parse_iso_epoch(value: str) -> float | None:
         return None
 
 
+def ensure_utc_iso(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception:
+        return raw
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (
+        parsed.astimezone(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def parse_archive_stamp_utc(stem: str) -> str:
+    match = re.match(
+        r"^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-(\d{3})", str(stem or "")
+    )
+    if not match:
+        return ""
+    try:
+        parsed = datetime(
+            int(match.group(1)),
+            int(match.group(2)),
+            int(match.group(3)),
+            int(match.group(4)),
+            int(match.group(5)),
+            int(match.group(6)),
+            int(match.group(7)) * 1000,
+            tzinfo=timezone.utc,
+        )
+    except ValueError:
+        return ""
+    return parsed.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def fmt_local_datetime(value: Any, with_date: bool = True) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return "-"
+    epoch = parse_iso_epoch(raw)
+    if epoch is None:
+        return raw
+    local = datetime.fromtimestamp(epoch, tz=timezone.utc).astimezone()
+    return local.strftime("%Y-%m-%d %H:%M:%S" if with_date else "%H:%M:%S")
+
+
+def fmt_local_time(value: Any) -> str:
+    return fmt_local_datetime(value, with_date=False)
+
+
 def fmt_duration(ms: int | float | None) -> str:
     if ms is None:
         return "-"
@@ -653,6 +707,7 @@ def build_timeline(
                     "elapsed_ms": start_ms,
                     "end_elapsed_ms": end_ms,
                     "duration_ms": duration_ms,
+                    "iso": group[0].get("iso", ""),
                     "summary": (
                         f"持续轮询等待 {fmt_duration(duration_ms)}"
                         f"（共 {len(group)} 次心跳，状态无变化）"
@@ -1004,7 +1059,7 @@ def _read_provider_records(
                     records.append(
                         {
                             "ts": epoch,
-                            "iso": str(timestamp),
+                            "iso": ensure_utc_iso(timestamp),
                             "method": str(request.get("method") or ""),
                             "status": str(request.get("status") or ""),
                             "thread_id": str(event.get("threadId") or ""),
@@ -1064,8 +1119,8 @@ def correlate_t3(
                 "method_cn": method_cn.get(start["method"], start["method"]),
                 "status": finish["status"] if finish else "pending",
                 "status_cn": status_cn.get(finish["status"] if finish else "pending", "等待中"),
-                "started_at": start["iso"],
-                "finished_at": finish["iso"] if finish else None,
+                "started_at": ensure_utc_iso(start["iso"]),
+                "finished_at": ensure_utc_iso(finish["iso"]) if finish else None,
                 "duration_ms": duration_ms,
                 "duration_cn": fmt_duration(duration_ms) if duration_ms is not None else "进行中",
             }
@@ -1126,20 +1181,20 @@ def analyze_turn(
     prompt_len = as_int(begin_fields.get("promptLen"))
     tail_holdback = as_int(begin_fields.get("tailHoldback"), 24)
 
-    started_at = (
-        events[0].get("iso", "") if events and events[0].get("iso") else ""
-    )
+    started_at = ensure_utc_iso(events[0].get("iso", "") if events else "")
+    if not started_at:
+        started_at = parse_archive_stamp_utc(path.stem)
     if not started_at:
         try:
-            started_at = datetime.fromtimestamp(
-                path.stat().st_mtime, timezone.utc
-            ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            started_at = ensure_utc_iso(
+                datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+            )
         except OSError:
             started_at = ""
-    ended_at = (
-        end_event.get("iso", "") if end_event and end_event.get("iso") else (
-            events[-1].get("iso", "") if events else ""
-        )
+    ended_at = ensure_utc_iso(
+        end_event.get("iso", "")
+        if end_event and end_event.get("iso")
+        else (events[-1].get("iso", "") if events else "")
     )
 
     last_event_ms = int(events[-1].get("elapsed_ms", 0)) if events else 0
@@ -1392,14 +1447,17 @@ def summarize_turn(turn: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": turn["id"],
         "file_name": turn["file_name"],
-        "started_at": turn["started_at"],
-        "ended_at": turn["ended_at"],
+        "started_at": ensure_utc_iso(turn["started_at"]),
+        "ended_at": ensure_utc_iso(turn["ended_at"]),
         "elapsed_ms": turn["elapsed_ms"],
         "duration_cn": turn["duration_cn"],
         "turn_id": turn["turn_id"],
         "session_id": turn["session_id"],
         "chat_uuid": turn["chat_uuid"],
         "prompt_len": turn["prompt_len"],
+        "db_answer_len": None,
+        "client_answer_len": None,
+        "trace_in_progress": False,
         "isTestTraffic": turn["isTestTraffic"],
         "testReasons": turn["testReasons"],
         "in_progress": turn["in_progress"],
@@ -1484,12 +1542,18 @@ def list_turn_summaries(
             summary["trace_id"] = entry["id"]
             summary["answer_exact_match"] = meta.get("answer_exact_match")
             summary["prompt_preview"] = meta.get("prompt_preview")
+            summary["db_answer_len"] = int(meta.get("db_answer_len") or 0)
+            summary["client_answer_len"] = int(meta.get("client_answer_len") or 0)
+            summary["trace_in_progress"] = not bool(meta.get("has_turn_end"))
             matched_trace_ids.add(entry["id"])
         else:
             summary["has_trace"] = False
             summary["trace_id"] = None
             summary["answer_exact_match"] = None
             summary["prompt_preview"] = None
+            summary["db_answer_len"] = None
+            summary["client_answer_len"] = None
+            summary["trace_in_progress"] = False
         summary["trace_only"] = False
         summaries.append(summary)
     for entry in trace_entries:
@@ -1500,6 +1564,12 @@ def list_turn_summaries(
         key=lambda item: (item.get("started_at") or "", item.get("elapsed_ms") or 0),
         reverse=True,
     )
+    chronological = sorted(
+        summaries,
+        key=lambda item: (item.get("started_at") or "", item.get("elapsed_ms") or 0),
+    )
+    for index, item in enumerate(chronological, 1):
+        item["round_no"] = index
     return summaries
 
 
@@ -1799,8 +1869,16 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
         val = as_int(ev.get("elapsedMs"))
         if val is not None:
             last_elapsed = val
-    meta["started_at"] = str((begin or events[0]).get("ts") or "") if events else ""
-    meta["ended_at"] = str(events[-1].get("ts") or "") if events else ""
+    meta["started_at"] = ensure_utc_iso(
+        (begin or events[0]).get("ts") if events else ""
+    )
+    if not meta["started_at"]:
+        meta["started_at"] = parse_archive_stamp_utc(path.stem)
+    if not meta["started_at"]:
+        meta["started_at"] = ensure_utc_iso(
+            datetime.fromtimestamp(st.st_mtime, timezone.utc)
+        )
+    meta["ended_at"] = ensure_utc_iso(events[-1].get("ts") if events else "")
     if begin:
         meta["turn_id"] = str(begin.get("turnId") or "")
         meta["session_id"] = str(begin.get("sessionId") or "")
@@ -2382,6 +2460,138 @@ def detect_trace_anomalies(
     return anomalies
 
 
+def build_paired_steps(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    prev_signal = ""
+    prev_activity: Any = None
+    prev_stop: Any = None
+    prev_elapsed = 0
+
+    def make_step(
+        kind: str,
+        frame: dict[str, Any],
+        label: str,
+        observation: dict[str, Any] | None = None,
+        signal_change: dict[str, Any] | None = None,
+        activity_change: dict[str, Any] | None = None,
+        stop_change: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        nonlocal prev_elapsed
+        elapsed = int(frame.get("elapsed_ms") or 0)
+        step = {
+            "index": len(steps),
+            "kind": kind,
+            "ts": ensure_utc_iso(frame.get("ts") or ""),
+            "elapsed_ms": elapsed,
+            "gap_ms": max(0, elapsed - prev_elapsed),
+            "seq": frame.get("seq") if observation is not None else None,
+            "label": label,
+            "observation": observation,
+            "sends": [],
+            "decisions": [],
+            "turn_end": frame if kind == "turn_end" else None,
+            "signal_change": signal_change,
+            "activity_change": activity_change,
+            "stop_change": stop_change,
+            "has_send": False,
+            "has_holdback": False,
+            "has_diff": bool(
+                (observation or {}).get("is_diff") or frame.get("is_diff")
+            ),
+            "is_anomaly": bool(
+                (observation or {}).get("is_diff") or frame.get("is_diff")
+            ),
+            "streams": list((observation or frame).get("streams") or []),
+        }
+        prev_elapsed = elapsed
+        return step
+
+    for frame in frames:
+        frame_type = str(frame.get("type") or "")
+        if frame_type == "observation_change":
+            data = frame.get("data") or {}
+            signal = str(data.get("completionSignal") or "")
+            activity = data.get("activityBlockCount")
+            stop = data.get("stopVisible")
+            seq = frame.get("seq")
+            step = make_step(
+                "db_change",
+                frame,
+                f"DB 读取 #{seq if seq is not None else '-'}",
+                observation=frame,
+                signal_change=(
+                    {"from": prev_signal, "to": signal}
+                    if signal != prev_signal
+                    else None
+                ),
+                activity_change=(
+                    {"from": prev_activity, "to": activity}
+                    if activity != prev_activity and activity is not None
+                    else None
+                ),
+                stop_change=(
+                    {"from": prev_stop, "to": stop} if stop != prev_stop else None
+                ),
+            )
+            prev_signal = signal
+            prev_activity = activity
+            prev_stop = stop
+            steps.append(step)
+            current = step
+            continue
+        if frame_type == "diff_decision":
+            kind = str(frame.get("kind") or "")
+            if current is None or current.get("kind") != "db_change":
+                current = make_step(
+                    "standalone",
+                    frame,
+                    "DB 无新变化（定时/结束刷新）",
+                )
+                steps.append(current)
+            current["decisions"].append(frame)
+            if frame.get("held_tail"):
+                current["has_holdback"] = True
+            if kind in ("holdback", "candidate_hold", "glitch_ignored", "reflow"):
+                current["is_anomaly"] = True
+            for stream in frame.get("streams") or []:
+                if stream not in current["streams"]:
+                    current["streams"].append(stream)
+            continue
+        if frame_type == "acp_send":
+            data = frame.get("data") or {}
+            obs_seq = data.get("obsSeq")
+            if (
+                current is not None
+                and current.get("kind") == "db_change"
+                and obs_seq is not None
+                and current.get("seq") is not None
+                and str(obs_seq) != str(current.get("seq"))
+            ):
+                current = None
+            if current is None or current.get("kind") == "turn_end":
+                current = make_step(
+                    "standalone",
+                    frame,
+                    "DB 无新变化（定时/结束刷新）",
+                )
+                steps.append(current)
+            current["sends"].append(frame)
+            current["has_send"] = True
+            if frame.get("is_diff"):
+                current["is_anomaly"] = True
+            for stream in frame.get("streams") or []:
+                if stream not in current["streams"]:
+                    current["streams"].append(stream)
+            continue
+        if frame_type == "turn_end":
+            step = make_step("turn_end", frame, "回合结束")
+            steps.append(step)
+            current = None
+            continue
+    return steps
+
+
 def analyze_trace(
     path: Path,
     trace_id: str | None = None,
@@ -2406,6 +2616,8 @@ def analyze_trace(
     last_elapsed = 0
     prev_frame_elapsed: int | None = None
     turn_end_info: dict[str, Any] | None = None
+    unreleased_held_tail = ""
+    unreleased_held_tail_stream = ""
 
     def event_elapsed(ev: dict[str, Any], fallback: int) -> int:
         value = as_int(ev.get("elapsedMs"))
@@ -2422,7 +2634,7 @@ def analyze_trace(
         prev_frame_elapsed = elapsed
         return {
             "index": len(frames),
-            "ts": str(ev.get("ts") or ""),
+            "ts": ensure_utc_iso(ev.get("ts") or ""),
             "elapsed_ms": elapsed,
             "gap_ms": gap,
         }
@@ -2512,7 +2724,7 @@ def analyze_trace(
                 {
                     "seq": seq,
                     "elapsed_ms": elapsed,
-                    "ts": str(ev.get("ts") or ""),
+                    "ts": ensure_utc_iso(ev.get("ts") or ""),
                     "data": ev,
                     "answer_len": len(answer),
                     "answer_change_kind": answer_kind,
@@ -2527,6 +2739,13 @@ def analyze_trace(
             kind = str(ev.get("kind") or "")
             label = DIFF_DECISION_CN.get(kind, kind or "未知")
             held_tail = str(ev.get("heldTail") or "")
+            if held_tail:
+                unreleased_held_tail = held_tail
+                unreleased_held_tail_stream = stream
+            elif kind in ("flush_tail", "reflow"):
+                if stream == unreleased_held_tail_stream:
+                    unreleased_held_tail = ""
+                    unreleased_held_tail_stream = ""
             emitted_len = as_int(ev.get("emittedLen"))
             auth_len = as_int(ev.get("authoritativeLen"))
             delta = ev.get("delta")
@@ -2647,6 +2866,7 @@ def analyze_trace(
             acp_sends.append(
                 {
                     "index": frame["index"],
+                    "ts": frame["ts"],
                     "seq": seq,
                     "elapsed_ms": elapsed,
                     "kind": kind,
@@ -2847,6 +3067,8 @@ def analyze_trace(
         "final_was_stopped": final_was_stopped,
         "final_activity_block_count": final_act,
         "final_operation_count": final_op,
+        "unreleased_held_tail": unreleased_held_tail,
+        "unreleased_held_tail_stream": unreleased_held_tail_stream,
     }
     anomalies = detect_trace_anomalies(
         frames,
@@ -2856,6 +3078,7 @@ def analyze_trace(
         acp_sends,
         turn_end_info,
     )
+    paired_steps = build_paired_steps(frames)
     turn_id = str(begin.get("turnId") or "")
     if not turn_id and trace_id and trace_id != "last-trace" and "-" in trace_id:
         turn_id = trace_id.rsplit("-", 1)[-1]
@@ -2893,21 +3116,33 @@ def analyze_trace(
         "diff_decision_count": len(diff_decisions),
         "acp_send_count": len(acp_sends),
         "frame_count": len(frames),
+        "paired_step_count": len(paired_steps),
         "anomaly_count": len(anomalies),
     }
+    started_at = ensure_utc_iso(
+        (begin.get("ts") or (events[0].get("ts") if events else "")) or ""
+    )
+    if not started_at:
+        started_at = parse_archive_stamp_utc(path.stem)
+    if not started_at:
+        try:
+            started_at = ensure_utc_iso(
+                datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+            )
+        except OSError:
+            started_at = ""
+    ended_at = ensure_utc_iso(
+        (end_event.get("ts") if end_event else (events[-1].get("ts") if events else ""))
+        or ""
+    )
     result: dict[str, Any] = {
         "id": trace_id or path.stem,
         "file_name": path.name,
         "turn_id": turn_id,
         "session_id": summary["session_id"],
         "chat_uuid": summary["chat_uuid"],
-        "started_at": str(
-            (begin.get("ts") or (events[0].get("ts") if events else "")) or ""
-        ),
-        "ended_at": str(
-            (end_event.get("ts") if end_event else (events[-1].get("ts") if events else ""))
-            or ""
-        ),
+        "started_at": started_at,
+        "ended_at": ended_at,
         "elapsed_ms": elapsed_ms,
         "event_count": len(events),
         "skipped_lines": skipped,
@@ -2917,6 +3152,7 @@ def analyze_trace(
         "observations": observations,
         "diff_decisions": diff_decisions,
         "acp_sends": acp_sends,
+        "paired_steps": paired_steps,
         "comparison": comparison,
         "anomalies": anomalies,
         "summary": summary,
@@ -2992,14 +3228,17 @@ def summarize_trace_only(entry: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": entry["id"],
         "file_name": entry["file_name"],
-        "started_at": meta.get("started_at") or "",
-        "ended_at": meta.get("ended_at") or "",
+        "started_at": ensure_utc_iso(meta.get("started_at") or ""),
+        "ended_at": ensure_utc_iso(meta.get("ended_at") or ""),
         "elapsed_ms": elapsed,
         "duration_cn": fmt_duration(elapsed),
         "turn_id": meta.get("turn_id") or entry["id"],
         "session_id": meta.get("session_id") or "",
         "chat_uuid": meta.get("chat_uuid") or "",
         "prompt_len": meta.get("prompt_len"),
+        "db_answer_len": int(meta.get("db_answer_len") or 0),
+        "client_answer_len": int(meta.get("client_answer_len") or 0),
+        "trace_in_progress": in_progress,
         "isTestTraffic": False,
         "testReasons": [],
         "in_progress": in_progress,
@@ -3247,7 +3486,7 @@ def print_turn_report(turn: dict[str, Any]) -> None:
     print("ACP 调试观测 · 回合摘要")
     print("=" * 56)
     print(f"文件       : {turn.get('file_name', '-')}")
-    print(f"时间       : {turn.get('started_at', '-')}")
+    print(f"时间       : {fmt_local_datetime(turn.get('started_at'))}")
     print(f"回合       : {turn.get('turn_id', '-')}  会话: {turn.get('session_id', '-') or '-'}")
     print(
         f"类型       : {'测试/合成流量' if turn.get('isTestTraffic') else '真实 T3 会话'}"
@@ -3426,7 +3665,7 @@ def print_trace_report(trace: dict[str, Any]) -> None:
         f"回合/会话  : {trace.get('turn_id', '-') or '-'} / "
         f"{trace.get('session_id', '-') or '-'}"
     )
-    print(f"开始时间   : {trace.get('started_at', '-')}")
+    print(f"开始时间   : {fmt_local_datetime(trace.get('started_at'))}")
     print(
         f"触发方式   : {summary.get('trace_trigger', '-') or '-'}    "
         f"回复源: {summary.get('reply_source_mode', '-') or '-'}"
@@ -3493,13 +3732,14 @@ def print_trace_report(trace: dict[str, Any]) -> None:
     for frame in trace.get("frames", []):
         elapsed = frame.get("elapsed_ms", 0)
         gap = frame.get("gap_ms", 0)
+        wall = fmt_local_time(frame.get("ts"))
         frame_type = frame.get("type")
         if frame_type == "observation_change":
             data = frame.get("data") or {}
             answer_diff = frame.get("answer_diff") or {}
             thoughts_diff = frame.get("thoughts_diff") or {}
             print(
-                f"+{elapsed}ms（间隔 +{gap}ms）🟦 DB 读取变化 #{frame.get('seq')}："
+                f"+{elapsed}ms（本机 {wall}，间隔 +{gap}ms）🟦 DB 读取变化 #{frame.get('seq')}："
                 f"来源 {src_cn(data.get('source'))}，answerLen={data.get('answerLen')}"
                 f"（{frame.get('answer_change_kind')}），"
                 f"thoughtChangeKind={frame.get('thought_change_kind')}，"
@@ -3547,7 +3787,7 @@ def print_trace_report(trace: dict[str, Any]) -> None:
                 print("    当前正文：（空）")
         elif frame_type == "diff_decision":
             print(
-                f"+{elapsed}ms（间隔 +{gap}ms）🟨 Diff 决策[{frame.get('stream')}] "
+                f"+{elapsed}ms（本机 {wall}，间隔 +{gap}ms）🟨 Diff 决策[{frame.get('stream')}] "
                 f"{frame.get('diff_label')}：{frame.get('summary')}"
             )
             if frame.get("held_tail"):
@@ -3558,7 +3798,7 @@ def print_trace_report(trace: dict[str, Any]) -> None:
         elif frame_type == "acp_send":
             data = frame.get("data") or {}
             print(
-                f"+{elapsed}ms（间隔 +{gap}ms）🟩 发给 T3 #{frame.get('seq')} "
+                f"+{elapsed}ms（本机 {wall}，间隔 +{gap}ms）🟩 发给 T3 #{frame.get('seq')} "
                 f"{frame.get('kind')}：deltaLen={data.get('deltaLen')}，"
                 f"cumulativeLen={data.get('cumulativeLen')}，"
                 f"reflowed={data.get('reflowed')}，obsSeq={data.get('obsSeq')}，"
@@ -3566,9 +3806,9 @@ def print_trace_report(trace: dict[str, Any]) -> None:
             )
             print_exact_text_block(str(data.get("text") or ""))
         elif frame_type == "turn_end":
-            print(f"+{elapsed}ms（间隔 +{gap}ms）🏁 {frame.get('summary')}")
+            print(f"+{elapsed}ms（本机 {wall}，间隔 +{gap}ms）🏁 {frame.get('summary')}")
         else:
-            print(f"+{elapsed}ms（间隔 +{gap}ms）{frame.get('summary')}")
+            print(f"+{elapsed}ms（本机 {wall}，间隔 +{gap}ms）{frame.get('summary')}")
     print()
     print("最终结果并排对比")
     print("-" * 64)
@@ -3631,6 +3871,7 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
             client_thoughts = ""
             print(
                 f"\n── 新回合 turnId={event.get('turnId', '-')} "
+                f"本机 {fmt_local_time(event.get('ts'))} "
                 f"提示词 {event.get('promptLen', '-')} 字 "
                 f"触发={event.get('traceTrigger', '-')} ──"
             )
@@ -3650,7 +3891,8 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
                 obs_ts[str(seq)] = ts_ms
             last_obs_ts = ts_ms
             print(
-                f"+{elapsed}ms 🟦 DB 读取变化 #{seq}：来源 {src_cn(event.get('source'))}，"
+                f"+{elapsed}ms（本机 {fmt_local_time(event.get('ts'))}）"
+                f"🟦 DB 读取变化 #{seq}：来源 {src_cn(event.get('source'))}，"
                 f"正文 {len(answer)} 字（{event.get('answerChangeKind') or answer_diff['kind']}），"
                 f"思考 {len(thoughts)} 行（{event.get('thoughtChangeKind') or '-'}），"
                 f"completionSignal={event.get('completionSignal')}，"
@@ -3685,7 +3927,8 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
                 str(event.get("kind") or ""), str(event.get("kind") or "未知")
             )
             print(
-                f"+{elapsed}ms 🟨 Diff 决策[{event.get('stream')}] {label}："
+                f"+{elapsed}ms（本机 {fmt_local_time(event.get('ts'))}）"
+                f"🟨 Diff 决策[{event.get('stream')}] {label}："
                 f"已发 {event.get('emittedLen')} / 权威 {event.get('authoritativeLen')}，"
                 f"delta={event.get('delta')!r}，note={event.get('note')}"
             )
@@ -3711,7 +3954,8 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
             elif kind == "agent_thought_chunk":
                 client_thoughts += text
             print(
-                f"+{elapsed}ms 🟩 发给 T3 #{event.get('seq')} {kind}："
+                f"+{elapsed}ms（本机 {fmt_local_time(event.get('ts'))}）"
+                f"🟩 发给 T3 #{event.get('seq')} {kind}："
                 f"deltaLen={event.get('deltaLen')}，"
                 f"cumulativeLen={event.get('cumulativeLen')}，"
                 f"reflowed={event.get('reflowed')}，obsSeq={obs_seq}，延迟={latency}ms"
@@ -3725,7 +3969,8 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
             if not isinstance(exact, bool):
                 exact = db_answer == client_answer_final
             print(
-                f"+{elapsed}ms 🏁 回合结束：stopReason={stop_reason_cn(event.get('stopReason'))}，"
+                f"+{elapsed}ms（本机 {fmt_local_time(event.get('ts'))}）"
+                f"🏁 回合结束：stopReason={stop_reason_cn(event.get('stopReason'))}，"
                 f"原因 {because_cn(event.get('because'))}，"
                 f"正文一致性={'✅ 一致' if exact else '❌ 不一致'}"
                 f"（DB {len(db_answer)} 字 vs T3 {len(client_answer_final)} 字）"
@@ -3898,7 +4143,7 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
         frame_type = frame.get("type")
         data = frame.get("data") or {}
         time_html = (
-            f'<span class="t">+{esc(frame.get("elapsed_ms", 0))}ms</span>'
+            f'<span class="t">{esc(fmt_local_time(frame.get("ts")))} · +{esc(frame.get("elapsed_ms", 0))}ms</span>'
             f'<span class="muted">间隔 +{esc(frame.get("gap_ms", 0))}ms</span>'
         )
         if frame_type == "observation_change":
@@ -3985,7 +4230,8 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
                 f'<span class="muted">{esc(frame.get("summary"))}</span></div></div>'
             )
     meta = (
-        f"抓包文件 {esc(trace.get('file_name'))} · 回合 {esc(trace.get('turn_id'))} · "
+        f"抓包文件 {esc(trace.get('file_name'))} · 开始 {esc(fmt_local_datetime(trace.get('started_at')))} · "
+        f"回合 {esc(trace.get('turn_id'))} · "
         f"触发 {esc(summary.get('trace_trigger') or '-')} · "
         f"事件 {esc(trace.get('event_count', 0))} · 跳过损坏行 {esc(trace.get('skipped_lines', 0))}"
     )
@@ -4056,7 +4302,7 @@ def render_report_html(turn: dict[str, Any]) -> str:
         rows = "".join(
             f"<tr><td>{esc(rpc.get('method'))}（{esc(rpc.get('method_cn'))}）</td>"
             f"<td>{esc(rpc.get('status_cn'))}</td><td>{esc(rpc.get('duration_cn'))}</td>"
-            f"<td>{esc(rpc.get('started_at'))}</td></tr>"
+            f"<td>{esc(fmt_local_datetime(rpc.get('started_at')))}</td></tr>"
             for rpc in turn.get("t3_rpcs", [])
         )
         rpc_html = (
@@ -4074,14 +4320,14 @@ def render_report_html(turn: dict[str, Any]) -> str:
         )
         timeline_html_parts.append(
             f'<details class="timeline-item"><summary><span class="t">'
-            f'{esc(fmt_elapsed(entry.get("elapsed_ms")))}</span>{badge}'
+            f'{esc(fmt_local_time(entry.get("iso")))} · {esc(fmt_elapsed(entry.get("elapsed_ms")))}</span>{badge}'
             f'<span>{esc(entry.get("summary"))}</span></summary>'
             f'<pre class="raw">{esc(chr(10).join(raw_lines))}</pre></details>'
         )
     timeline_html = "".join(timeline_html_parts)
     title_note = "标题已脱敏" if not turn.get("show_titles") else "标题已按请求显示"
     meta = (
-        f"文件 {esc(turn.get('file_name'))} · 开始 {esc(turn.get('started_at'))} · "
+        f"文件 {esc(turn.get('file_name'))} · 开始 {esc(fmt_local_datetime(turn.get('started_at')))} · "
         f"回合 {esc(turn.get('turn_id'))} · 会话 {esc(turn.get('session_id'))} · "
         f"{'测试/合成流量' if turn.get('isTestTraffic') else '真实 T3 会话'} · {title_note}"
     )
@@ -4123,30 +4369,50 @@ INDEX_HTML = r"""<!doctype html>
 <style>
 :root{--bg:#080d1b;--panel:#121a31;--panel2:#18213d;--line:#263252;--text:#e8eefc;--muted:#9fb0d0;--indigo:#6366f1;--cyan:#06b6d4;--purple:#a855f7;--green:#22c55e;--amber:#f59e0b;--red:#ef4444}
 *{box-sizing:border-box}body{margin:0;background:radial-gradient(1200px 700px at 10% -10%,#1b2550 0,transparent 55%),linear-gradient(135deg,#080d1b,#0d1428);color:var(--text);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;min-height:100vh}
-button{font:inherit;color:inherit;cursor:pointer}.top{display:flex;align-items:center;gap:14px;padding:14px 20px;border-bottom:1px solid var(--line);background:rgba(8,13,27,.86);backdrop-filter:blur(10px);position:sticky;top:0;z-index:10}
+button{font:inherit;color:inherit;cursor:pointer}.top{display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:14px 20px;border-bottom:1px solid var(--line);background:rgba(8,13,27,.86);backdrop-filter:blur(10px);position:sticky;top:0;z-index:10}
 .brand{font-size:18px;font-weight:800;letter-spacing:.2px}.brand small{font-size:11px;color:var(--muted);font-weight:500;margin-left:8px}.grow{flex:1}.pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:#10192f;border-radius:999px;padding:5px 10px;font-size:12px;color:var(--muted)}
 .live-dot{width:8px;height:8px;border-radius:50%;background:#64748b}.live-dot.on{background:var(--green);box-shadow:0 0 0 4px rgba(34,197,94,.16)}.live-dot.off{background:var(--red)}
-.btn{border:1px solid var(--line);background:#17223f;border-radius:9px;padding:7px 11px;color:#dce7ff}.btn:hover{background:#1e2c50}.btn.primary{background:linear-gradient(135deg,#4f46e5,#0891b2);border-color:#4f46e5}.btn.warn{background:#3a2a16;border-color:#6b4a1f;color:#ffd18a}
-.layout{display:grid;grid-template-columns:290px 1fr;min-height:calc(100vh - 57px)}.sidebar{border-right:1px solid var(--line);background:rgba(12,19,38,.7);padding:14px;overflow:auto;max-height:calc(100vh - 57px);position:sticky;top:57px}
-.filter-row{display:flex;gap:7px;margin-bottom:10px}.filter-btn{flex:1;border:1px solid var(--line);background:#111a31;border-radius:8px;padding:7px;font-size:12px;color:var(--muted)}.filter-btn.active{background:#23315a;color:#fff;border-color:#4c63a8}
+.btn{border:1px solid var(--line);background:#17223f;border-radius:9px;padding:7px 11px;color:#dce7ff}.btn:hover{background:#1e2c50}.btn.primary{background:linear-gradient(135deg,#4f46e5,#0891b2);border-color:#4f46e5}.btn.warn{background:#3a2a16;border-color:#6b4a1f;color:#ffd18a}.btn.small{padding:4px 9px;font-size:12px}.btn.big{padding:13px 22px;font-size:15px;font-weight:700;border-radius:12px}
+.trace-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;width:100%;padding-top:10px;margin-top:10px;border-top:1px solid var(--line);font-size:12px}.trace-pill{font-weight:700}.trace-pill.on{border-color:#1f6b45;background:#123324;color:#9df3c4}.trace-pill.off{border-color:var(--line);background:#10192f;color:var(--muted)}.trace-hint{color:var(--muted);font-size:12px}
+.layout{display:grid;grid-template-columns:300px 1fr;min-height:calc(100vh - 57px)}.sidebar{border-right:1px solid var(--line);background:rgba(12,19,38,.7);padding:14px;overflow:auto;max-height:calc(100vh - 57px);position:sticky;top:57px}
+.side-tabs{display:flex;gap:6px;background:#0d152a;border:1px solid var(--line);border-radius:11px;padding:4px;margin-bottom:10px}.side-tab{flex:1;border:0;background:transparent;border-radius:8px;padding:7px 6px;font-size:12.5px;font-weight:700;color:var(--muted)}.side-tab.active{background:#23315a;color:#fff;box-shadow:0 0 0 1px rgba(6,182,212,.35)}
+.history-controls{display:none}.filter-row{display:flex;gap:7px;margin-bottom:8px}.filter-btn{flex:1;border:1px solid var(--line);background:#111a31;border-radius:8px;padding:6px;font-size:12px;color:var(--muted)}.filter-btn.active{background:#23315a;color:#fff;border-color:#4c63a8}
+.clear-row{display:flex;justify-content:flex-end;margin-bottom:6px}
 .turn-card{border:1px solid var(--line);background:linear-gradient(180deg,#121a31,#0f172c);border-radius:11px;padding:10px 11px;margin:8px 0;cursor:pointer}.turn-card:hover{border-color:#3c4f82}.turn-card.active{border-color:var(--cyan);box-shadow:0 0 0 1px rgba(6,182,212,.35)}
-.turn-card .when{font-size:12px;color:var(--muted)}.turn-card .line{font-weight:650;margin:2px 0}.turn-card .sub{font-size:12px;color:var(--muted)}.tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:999px;background:#26345b;color:#c5d4f1;margin-right:4px}.tag.test{background:#3b2a16;color:#ffd18a}.tag.ok{background:#163a2a;color:#9df3c4}.tag.bad{background:#3d1d24;color:#ffb3bd}
-.main{padding:18px 22px 48px;min-width:0}.empty{color:var(--muted);padding:50px;text-align:center}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}.card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);border-radius:13px;padding:13px 15px;box-shadow:0 10px 28px rgba(0,0,0,.16)}.kpi .label{color:var(--muted);font-size:12px}.kpi .value{font-size:20px;font-weight:800;margin-top:2px;word-break:break-word}
+.turn-head{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap}.turn-title{font-weight:800;font-size:13px}.turn-time{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--cyan)}
+.turn-meta{display:flex;gap:6px;align-items:center;margin-top:3px;font-size:11px}.turn-prompt{font-size:12.5px;margin:5px 0;color:#cdd9f2;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}.turn-badges{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+.tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:999px;background:#26345b;color:#c5d4f1}.tag.test{background:#3b2a16;color:#ffd18a}.tag.ok{background:#163a2a;color:#9df3c4}.tag.bad{background:#3d1d24;color:#ffb3bd}.tag.blue{background:#1a2f55;color:#a9c9ff}.tag.trace{background:#1d2b4d;color:#a9c4ff}
+.main{padding:18px 22px 48px;min-width:0}
+.empty-state{max-width:640px;margin:70px auto;text-align:center;padding:36px 28px;border:1px solid var(--line);border-radius:18px;background:linear-gradient(180deg,rgba(18,26,49,.85),rgba(13,20,40,.85));box-shadow:0 18px 50px rgba(0,0,0,.25)}.empty-icon{font-size:42px;margin-bottom:6px}.empty-state h2{font-size:18px;margin:8px 0}.empty-desc{color:var(--muted);margin:6px 0 20px;font-size:14px}
+.wait-on{display:inline-flex;align-items:center;gap:10px;background:#0f2d21;border:1px solid #1f6b45;color:#9df3c4;border-radius:12px;padding:13px 18px;font-weight:700;font-size:14px}.pulse-dot{width:10px;height:10px;border-radius:50%;background:var(--green);box-shadow:0 0 0 0 rgba(34,197,94,.55);animation:pulse 1.6s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.55)}70%{box-shadow:0 0 0 10px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
+.empty-hint{color:var(--muted);font-size:13px;margin-top:10px}.link-btn{border:0;background:transparent;color:#8fb7ff;text-decoration:underline;font-size:13px;margin-top:18px;padding:4px 8px}
+.summary-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin:4px 0 10px}.turn-heading{font-size:15px;font-weight:800}.verdict{display:inline-flex;align-items:center;border-radius:999px;padding:5px 12px;font-weight:800;font-size:13px;border:1px solid var(--line)}.verdict.ok{background:#123324;border-color:#1f6b45;color:#9df3c4}.verdict.bad{background:#3d1d24;border-color:#7f2a35;color:#ffb3bd}.verdict.pending{background:#1a2f55;border-color:#2f4c85;color:#a9c9ff}
+.mode-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0 14px;border-bottom:1px solid var(--line);padding-bottom:10px}.mode-tab{border:1px solid var(--line);background:#111a31;border-radius:10px;padding:7px 12px;color:var(--muted);font-weight:650;font-size:12.5px}.mode-tab.active{background:#23315a;color:#fff;border-color:var(--cyan);box-shadow:0 0 0 1px rgba(6,182,212,.25)}.check-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);cursor:pointer;margin-left:4px}.small{font-size:12px}
+.split-pane{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:18px}.pane{border:1px solid var(--line);border-radius:14px;background:linear-gradient(180deg,var(--panel),var(--panel2));padding:13px 14px;min-width:0}.pane-db{border-top:3px solid var(--cyan)}.pane-t3{border-top:3px solid var(--green)}
+.pane-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px}.pane-title{font-weight:800;font-size:14px}.pane-pills{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.status-pill{display:inline-flex;align-items:center;border-radius:999px;padding:3px 9px;font-size:11.5px;font-weight:700;border:1px solid var(--line);background:#10192f;color:var(--muted)}.status-pill.ok{background:#123324;border-color:#1f6b45;color:#9df3c4}.status-pill.pending{background:#1a2f55;border-color:#2f4c85;color:#a9c9ff}.status-pill.stop{background:#3a2a16;border-color:#6b4a1f;color:#ffd18a}.status-pill.info{background:#1d2b4d;color:#a9c4ff}.raw-signal{font-size:10.5px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.pane-sub{margin-top:12px}.sub-title{font-size:12.5px;font-weight:700;color:#cfe0ff;margin-bottom:6px}.thought-list{margin:0;padding-left:22px}.thought-list li{margin:3px 0;white-space:pre-wrap;word-break:break-word;font-size:13px}
+.trace-text{margin:0;white-space:pre-wrap;word-break:break-word;color:#c9d6f0;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border:1px solid var(--line);border-radius:9px;padding:10px 12px;min-height:40px;max-height:420px;overflow:auto}.trace-text.mini{font-size:12px;padding:7px 9px;min-height:0;max-height:220px}
+.diff-add{background:rgba(34,197,94,.28);color:#c9f9da;border-radius:3px;padding:0 1px}.diff-miss,.diff-del{background:rgba(239,68,68,.28);color:#ffd0d5;border-radius:3px;padding:0 1px}.diff-eq{color:#c9d6f0}
+.held-callout{margin-top:9px;background:#3a2c10;border:1px solid #7a5a1f;color:#ffd98f;border-radius:10px;padding:9px 11px;font-size:12.5px;white-space:pre-wrap;word-break:break-word}
+.section-title{font-size:14.5px;margin:22px 0 8px;color:#dbe7ff}.filter-pills{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:10px 0}.filter-pill{border:1px solid var(--line);background:#111a31;border-radius:999px;padding:5px 11px;font-size:12px;color:var(--muted)}.filter-pill.active{background:#23315a;color:#fff;border-color:var(--cyan)}
+.steps-table{border:1px solid var(--line);border-radius:13px;overflow:hidden;background:rgba(10,17,34,.55)}.step-row{display:grid;grid-template-columns:96px minmax(0,1fr) minmax(0,1fr);border-top:1px solid var(--line)}.step-row.step-header{border-top:0;background:#101a33;font-size:12px;color:var(--muted);font-weight:700}.step-row.step-header>div{padding:8px 10px}
+.step-time{padding:10px;border-right:1px solid var(--line);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--cyan)}.step-time .muted{font-size:10.5px}.step-col{padding:10px 11px;min-width:0;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:6px}.step-col.right{border-right:0}
+.step-tag{display:inline-block;align-self:flex-start;font-size:11px;padding:2px 7px;border-radius:999px;background:#223052;color:#b9c9e8;font-weight:700}.step-tag.db{background:#14344a;color:#9fe3ff}.step-tag.end{background:#2a2350;color:#d6c6ff}.step-tag.standalone{background:#2b2a3f;color:#cfcbe8}.step-tag.warn{background:#3a2c10;color:#ffd98f}.step-tag.bad{background:#3d1d24;color:#ffb3bd}.step-tag.ok{background:#123324;color:#9df3c4}
+.change-block{margin-top:2px}.change-label{font-size:11.5px;font-weight:700;color:#cfe0ff;margin-bottom:3px}.thought-line{white-space:pre-wrap;word-break:break-word;font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;padding:1px 0}.thought-added{color:#9df3c4}.thought-removed{color:#ffb3bd;text-decoration:line-through}.thought-changed{color:#ffd18a}.ctx{color:#7f90b3}
+.snap{margin-top:4px}.snap summary{cursor:pointer;font-size:11.5px;color:#8fb7ff}.send-item{border:1px solid #1f4a3a;background:#0b1a16;border-radius:9px;padding:7px 9px}.send-head{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:5px;font-size:11.5px}.send-badge{font-weight:800;color:#9df3c4}.exact-text{margin:0;white-space:pre-wrap;word-break:break-word;color:#d7ffe9;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace}
+.hold-tag{align-self:flex-start;background:#3a2c10;border:1px solid #7a5a1f;color:#ffd98f;border-radius:9px;padding:6px 9px;font-size:12px;white-space:pre-wrap;word-break:break-word}.no-send{align-self:flex-start;background:#2a2f3d;border:1px dashed #4b566f;color:#b9c3d8;border-radius:9px;padding:5px 9px;font-size:12px}
+.anomaly-details{margin-top:16px;border:1px solid var(--line);border-radius:11px;background:rgba(18,26,49,.7);padding:9px 12px}.anomaly-details summary{cursor:pointer;font-weight:700;color:#ffd98f}.footer-meta{margin-top:14px;line-height:1.8;word-break:break-word}
+.empty{color:var(--muted);padding:50px;text-align:center}.side-empty{padding:18px 6px;text-align:center;font-size:12.5px}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}.card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);border-radius:13px;padding:13px 15px;box-shadow:0 10px 28px rgba(0,0,0,.16)}.kpi .label{color:var(--muted);font-size:12px}.kpi .value{font-size:20px;font-weight:800;margin-top:2px;word-break:break-word}
 h2{font-size:15px;margin:20px 0 9px;color:#dbe7ff}h3{font-size:13px;margin:0 0 8px;color:#dbe7ff}.muted{color:var(--muted)}
 .phases{display:flex;height:32px;border-radius:9px;overflow:hidden;border:1px solid var(--line);background:#0b1224}.phase{display:flex;align-items:center;justify-content:center;min-width:2px;font-size:11px;color:#07101d;font-weight:800;overflow:hidden;white-space:nowrap}.legend{display:flex;flex-wrap:wrap;gap:7px 14px;margin-top:9px;font-size:12px;color:var(--muted)}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}
 .cols{display:grid;grid-template-columns:repeat(3,1fr);gap:11px}.col ul{margin:0;padding-left:17px}.col li{margin:4px 0}.col.read{border-top:3px solid var(--cyan)}.col.sent{border-top:3px solid var(--green)}.col.drop{border-top:3px solid var(--amber)}
-.diag{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:9px}.diag-item{border-left:4px solid var(--muted);padding:9px 11px;border-radius:9px;background:var(--panel);border-top:1px solid var(--line);border-right:1px solid var(--line);border-bottom:1px solid var(--line)}.diag-item.warn{border-left-color:var(--amber)}.diag-item.error{border-left-color:var(--red)}.diag-item.ok{border-left-color:var(--green)}.diag-item.info{border-left-color:var(--cyan)}.diag-title{font-weight:700}.diag-detail{color:var(--muted);font-size:12.5px}
+.diag{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:9px;margin-top:8px}.diag-item{border-left:4px solid var(--muted);padding:9px 11px;border-radius:9px;background:var(--panel);border-top:1px solid var(--line);border-right:1px solid var(--line);border-bottom:1px solid var(--line)}.diag-item.warn{border-left-color:var(--amber)}.diag-item.error{border-left-color:var(--red)}.diag-item.ok{border-left-color:var(--green)}.diag-item.info{border-left-color:var(--cyan)}.diag-title{font-weight:700}.diag-detail{color:var(--muted);font-size:12.5px}
 .toolbar{display:flex;gap:8px;align-items:center;margin:9px 0}.timeline details{margin:5px 0;border:1px solid var(--line);border-radius:9px;background:rgba(18,26,49,.75)}.timeline summary{cursor:pointer;padding:8px 11px;display:flex;gap:9px;align-items:baseline}.timeline .t{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cyan);font-size:12px;flex:0 0 auto}.badge{font-size:10px;padding:1px 6px;border-radius:999px;background:#223052;color:#b9c9e8;flex:0 0 auto}
 pre.raw{margin:0;padding:9px 11px;border-top:1px solid var(--line);overflow:auto;white-space:pre-wrap;word-break:break-word;color:#b8c7e4;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border-radius:0 0 9px 9px}.timeline:not(.show-raw) details:not([open]) pre.raw{display:none}
 .rpc{width:100%;border-collapse:collapse}.rpc td,.rpc th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}.rpc th{color:var(--muted);font-weight:600}
-.top{flex-wrap:wrap}.trace-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;width:100%;padding-top:10px;margin-top:10px;border-top:1px solid var(--line);font-size:12px}.trace-pill{font-weight:700}.trace-pill.on{border-color:#1f6b45;background:#123324;color:#9df3c4}.trace-pill.off{border-color:var(--line);background:#10192f;color:var(--muted)}.trace-hint{color:var(--muted);font-size:12px}.tag.trace{background:#1d2b4d;color:#a9c4ff}
-.mode-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 12px;border-bottom:1px solid var(--line);padding-bottom:10px}.mode-tab{border:1px solid var(--line);background:#111a31;border-radius:10px;padding:8px 13px;color:var(--muted);font-weight:650}.mode-tab.active{background:#23315a;color:#fff;border-color:var(--cyan);box-shadow:0 0 0 1px rgba(6,182,212,.25)}
-.trace-overview{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px}.trace-overview .kpi .value{font-size:18px}.trace-empty{padding:24px;text-align:center}.trace-empty h3{font-size:16px;margin-bottom:10px}.inline-enable{margin:10px 0}
-.compare-details{margin:12px 0}.compare-details summary{cursor:pointer;padding:8px 0;font-size:14px}.compare-grid{display:grid;grid-template-columns:1fr 1fr;gap:11px;margin-top:8px}.compare-pane{min-width:0}.trace-text{margin:0;white-space:pre-wrap;word-break:break-word;color:#c9d6f0;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border:1px solid var(--line);border-radius:9px;padding:10px 12px;min-height:46px}.diff-add{background:rgba(34,197,94,.28);color:#c9f9da;border-radius:3px;padding:0 1px}.diff-del{background:rgba(239,68,68,.28);color:#ffd0d5;border-radius:3px;padding:0 1px;text-decoration:line-through;text-decoration-color:rgba(255,140,140,.55)}.diff-eq{color:#c9d6f0}
-.frame{border:1px solid var(--line);border-radius:11px;background:rgba(18,26,49,.78);padding:10px 12px;margin:8px 0}.frame-obs{border-left:4px solid var(--cyan)}.frame-diff{border-left:4px solid var(--amber)}.frame-send{border-left:4px solid var(--green)}.frame-end{border-left:4px solid var(--purple)}.frame-head{display:flex;flex-wrap:wrap;gap:7px 9px;align-items:baseline}.frame-body{margin-top:8px;color:#c9d6f0;font-size:12.5px}.frame-section{margin-top:6px}.frame .t{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cyan);font-size:12px;flex:0 0 auto}.frame .t.muted{color:var(--muted)}.exact-text{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;color:#d7ffe9;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0b1a16;border:1px solid #1f4a3a;border-radius:8px;padding:9px 10px}.held-tail{color:#ffd18a;margin-top:6px;white-space:pre-wrap;word-break:break-word}.thought-line{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;padding:1px 0}.thought-added{color:#9df3c4}.thought-removed{color:#ffb3bd;text-decoration:line-through}.thought-changed{color:#ffd18a}
-.filter-pills{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:10px 0}.filter-pill{border:1px solid var(--line);background:#111a31;border-radius:999px;padding:5px 11px;font-size:12px;color:var(--muted)}.filter-pill.active{background:#23315a;color:#fff;border-color:var(--cyan)}.hidden-toggle{margin-left:auto}
-.prompt-preview{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
-@media(max-width:980px){.layout{grid-template-columns:1fr}.sidebar{position:static;max-height:none;border-right:0;border-bottom:1px solid var(--line)}.cols{grid-template-columns:1fr}.compare-grid{grid-template-columns:1fr}}
+.trace-empty{padding:24px;text-align:center}.trace-empty h3{font-size:16px;margin-bottom:10px}.inline-enable{margin:10px 0}
+@media(max-width:980px){.layout{grid-template-columns:1fr}.sidebar{position:static;max-height:none;border-right:0;border-bottom:1px solid var(--line)}.cols{grid-template-columns:1fr}.split-pane{grid-template-columns:1fr}.step-row{grid-template-columns:1fr}.step-time{border-right:0;border-bottom:1px solid var(--line)}.step-col{border-right:0;border-bottom:1px solid var(--line)}}
 </style></head>
 <body>
 <header class="top">
@@ -4165,23 +4431,40 @@ pre.raw{margin:0;padding:9px 11px;border-top:1px solid var(--line);overflow:auto
 </header>
 <div class="layout">
   <aside class="sidebar">
-    <div class="filter-row">
-      <button id="filterReal" class="filter-btn active" type="button">仅看真实 T3 会话</button>
-      <button id="filterAll" class="filter-btn" type="button">全部</button>
+    <div class="side-tabs">
+      <button id="tabNew" class="side-tab active" type="button">本次新增 (0)</button>
+      <button id="tabHistory" class="side-tab" type="button">历史记录 (0)</button>
     </div>
+    <div id="historyControls" class="history-controls">
+      <div class="filter-row">
+        <button id="filterTrace" class="filter-btn active" type="button">仅看有抓包</button>
+        <button id="filterAll" class="filter-btn" type="button">全部</button>
+      </div>
+    </div>
+    <div id="clearNewRow" class="clear-row"><button id="clearNewBtn" class="btn small" type="button">清空本次视图</button></div>
     <div id="turnList" class="muted">加载中…</div>
   </aside>
-  <main id="main" class="main"><div class="empty">请选择一个回合</div></main>
+  <main id="main" class="main"></main>
 </div>
 <script>
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pageOpenedAt = Date.now();
 const state = {
-  turns: [], filter: 'real', selected: null, detail: null, trace: null,
-  showTitles: false, rawOpen: false, streamOk: false, view: 'trace',
-  frameFilter: 'all', showHidden: false, compareOpen: true,
+  pageOpenedAt: pageOpenedAt,
+  turns: [], baselineIds: null, baselineReady: false, lastNewTopId: null,
+  sideTab: 'new', historyFilter: 'trace',
+  selected: null, detail: null, trace: null,
+  showTitles: false, rawOpen: false, streamOk: false, view: 'compare',
+  stepFilter: 'all', showHidden: false,
   traceStatus: { enabled: false, env_enabled: false, file_enabled: false, trace_count: 0 }
 };
 const $ = (id) => document.getElementById(id);
+const dtfTime = new Intl.DateTimeFormat('zh-CN', { hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const dtfDateTime = new Intl.DateTimeFormat('zh-CN', { hourCycle: 'h23', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+function localDate(iso) { if (!iso) return null; const d = new Date(iso); return isNaN(d.getTime()) ? null : d; }
+function fmtLocalTime(iso) { const d = localDate(iso); if (!d) return '-'; try { return dtfTime.format(d); } catch (_) { return '-'; } }
+function fmtLocalDateTime(iso) { const d = localDate(iso); if (!d) return '-'; try { return dtfDateTime.format(d); } catch (_) { return '-'; } }
+function fmtLocalTimeMs(iso) { const d = localDate(iso); if (!d) return '-'; const t = fmtLocalTime(iso); return t === '-' ? '-' : t + '.' + Math.floor(d.getMilliseconds() / 100); }
 const fmtMs = (ms) => { const n = Math.max(0, Math.round(Number(ms) || 0)); return n < 1000 ? n + 'ms' : (n / 1000).toFixed(1) + ' 秒'; };
 const fmtElapsed = (ms) => '+' + (Math.max(0, Math.round(Number(ms) || 0)) / 1000).toFixed(1) + 's';
 const visText = (text) => {
@@ -4189,7 +4472,15 @@ const visText = (text) => {
   if (!state.showHidden) return s;
   return s.replace(/ /g, '·').replace(/\t/g, '→\t').replace(/\n/g, '↵\n');
 };
-function visibleTurns() { return state.turns.filter(t => state.filter === 'all' || !t.isTestTraffic); }
+function findTurn(id) { return state.turns.find(t => t.id === id) || null; }
+function newTurns() { if (!state.baselineReady) return []; return state.turns.filter(t => !state.baselineIds.has(t.id)); }
+function oldTurns() { if (!state.baselineReady) return []; return state.turns.filter(t => state.baselineIds.has(t.id)); }
+function historyTurns() {
+  let list = oldTurns();
+  if (state.historyFilter === 'trace') list = list.filter(t => t.has_trace);
+  return list;
+}
+function activeList() { return state.sideTab === 'new' ? newTurns() : historyTurns(); }
 function renderTraceControls() {
   const s = state.traceStatus || {};
   const pill = $('tracePill');
@@ -4203,28 +4494,56 @@ function renderTraceControls() {
   $('traceToggleBtn').textContent = s.enabled ? '关闭内容抓包' : '开启内容抓包';
   $('traceClearBtn').textContent = '清空抓包记录' + (s.trace_count ? '（' + s.trace_count + '）' : '');
 }
+function sessionShort(t) {
+  const raw = t.session_id || t.chat_uuid || '';
+  if (!raw) return '';
+  const cleaned = String(raw).replace(/[^A-Za-z0-9]/g, '');
+  return cleaned.length > 4 ? cleaned.slice(-4) : cleaned;
+}
+function renderTurnCard(t) {
+  const no = t.round_no ? ('第 ' + t.round_no + ' 轮问答') : '问答';
+  const time = fmtLocalTime(t.started_at);
+  const sess = sessionShort(t);
+  const sessionBadge = sess ? '<span class="tag">会话 #' + esc(sess) + '</span>' : '';
+  const prompt = t.prompt_preview ? ('“' + esc(t.prompt_preview) + '”') : '未开启内容抓包（仅时间与字数日志）';
+  let badges;
+  if (t.has_trace) {
+    const dbLen = (t.db_answer_len === null || t.db_answer_len === undefined) ? 0 : t.db_answer_len;
+    const t3Len = (t.client_answer_len === null || t.client_answer_len === undefined) ? 0 : t.client_answer_len;
+    let verdict;
+    if (t.answer_exact_match === true) verdict = '<span class="tag ok">✅ 一致</span>';
+    else if (t.answer_exact_match === false) verdict = '<span class="tag bad">❌ 不一致</span>';
+    else if (t.trace_in_progress) verdict = '<span class="tag blue">⏳ 生成中</span>';
+    else verdict = '<span class="tag">⏳ 待结束</span>';
+    badges = '<span class="tag trace">DB ' + esc(dbLen) + '字 → T3 ' + esc(t3Len) + '字</span>' + verdict;
+  } else {
+    badges = '<span class="tag">仅元数据日志</span>';
+  }
+  const testTag = t.isTestTraffic ? '<span class="tag test">测试</span>' : '';
+  return '<div class="turn-card ' + (t.id === state.selected ? 'active' : '') + '" data-id="' + esc(t.id) + '">'
+    + '<div class="turn-head"><span class="turn-title">' + esc(no) + '</span><span class="turn-time">' + esc(time) + '</span>' + testTag + '</div>'
+    + '<div class="turn-meta">' + sessionBadge + (t.duration_cn ? '<span class="muted">耗时 ' + esc(t.duration_cn) + '</span>' : '') + '</div>'
+    + '<div class="turn-prompt">' + prompt + '</div>'
+    + '<div class="turn-badges">' + badges + '</div>'
+    + '</div>';
+}
 function renderSidebar() {
-  $('filterReal').classList.toggle('active', state.filter === 'real');
-  $('filterAll').classList.toggle('active', state.filter === 'all');
-  const list = visibleTurns();
-  if (!list.length) { $('turnList').innerHTML = '<div class="muted">没有符合条件的回合</div>'; return; }
-  $('turnList').innerHTML = list.map(t => {
-    const testTag = t.isTestTraffic ? '<span class="tag test">测试</span>' : '<span class="tag">真实</span>';
-    const statusClass = t.stop_reason === 'failure' ? 'bad' : (t.in_progress ? '' : 'ok');
-    const traceTag = t.has_trace
-      ? '<span class="tag trace">📦 有内容抓包</span>'
-        + (t.answer_exact_match === true ? '<span class="tag ok">✅ 一致</span>' : (t.answer_exact_match === false ? '<span class="tag bad">❌ 不一致</span>' : ''))
-      : '';
-    const promptLine = t.prompt_preview ? '<div class="sub prompt-preview">提示词：' + esc(t.prompt_preview) + '</div>' : '';
-    return '<div class="turn-card ' + (t.id === state.selected ? 'active' : '') + '" data-id="' + esc(t.id) + '">'
-      + '<div class="when">' + esc((t.started_at || '').replace('T', ' ').replace('.000Z', 'Z')) + '</div>'
-      + '<div class="line">' + testTag + '<span class="tag ' + statusClass + '">' + esc(t.status) + '</span>' + esc(t.duration_cn) + '</div>'
-      + (traceTag ? '<div class="line">' + traceTag + '</div>' : '')
-      + '<div class="sub">' + esc(t.src_cn) + ' · ' + esc(t.stop_reason_cn) + '</div>'
-      + '<div class="sub">正文 ' + esc(t.answer_chars) + ' 字 / 思考 ' + esc(t.thought_chars) + ' 字 · ' + esc(t.maxSilentGapMs) + 'ms 静默</div>'
-      + promptLine
-      + '</div>';
-  }).join('');
+  const newList = newTurns();
+  const histList = historyTurns();
+  $('tabNew').textContent = '本次新增 (' + newList.length + ')';
+  $('tabHistory').textContent = '历史记录 (' + oldTurns().length + ')';
+  $('tabNew').classList.toggle('active', state.sideTab === 'new');
+  $('tabHistory').classList.toggle('active', state.sideTab === 'history');
+  $('historyControls').style.display = state.sideTab === 'history' ? 'block' : 'none';
+  $('clearNewRow').style.display = state.sideTab === 'new' ? 'flex' : 'none';
+  $('filterTrace').classList.toggle('active', state.historyFilter === 'trace');
+  $('filterAll').classList.toggle('active', state.historyFilter === 'all');
+  const list = activeList();
+  if (!list.length) {
+    $('turnList').innerHTML = '<div class="side-empty muted">' + (state.sideTab === 'new' ? '暂无新增回合' : '没有符合条件的记录') + '</div>';
+    return;
+  }
+  $('turnList').innerHTML = list.map(renderTurnCard).join('');
 }
 function renderKpis(d) {
   return '<div class="kpis">'
@@ -4280,34 +4599,17 @@ function renderDiagnostics(d) {
 }
 function renderRpc(d) {
   if (!d.t3_rpcs || !d.t3_rpcs.length) return '';
-  const rows = d.t3_rpcs.map(r => '<tr><td>' + esc(r.method) + '（' + esc(r.method_cn) + '）</td><td>' + esc(r.status_cn) + '</td><td>' + esc(r.duration_cn) + '</td><td>' + esc(r.started_at) + '</td></tr>').join('');
+  const rows = d.t3_rpcs.map(r => '<tr><td>' + esc(r.method) + '（' + esc(r.method_cn) + '）</td><td>' + esc(r.status_cn) + '</td><td>' + esc(r.duration_cn) + '</td><td>' + esc(fmtLocalDateTime(r.started_at)) + '</td></tr>').join('');
   return '<h2>T3 侧 ACP RPC 生命周期</h2><div class="card"><table class="rpc"><tr><th>方法</th><th>状态</th><th>耗时</th><th>开始时间</th></tr>' + rows + '</table></div>';
 }
 function renderTimeline(d) {
   const items = (d.timeline || []).map(e => {
     const raw = (e.raw_lines || [e.raw || '']).join('\n');
     const badge = e.type === 'heartbeat' ? '<span class="badge">' + esc(e.count) + ' 次心跳</span>' : '<span class="badge">' + esc(e.kind || 'event') + '</span>';
-    return '<details class="timeline-item" ' + (state.rawOpen ? 'open' : '') + '><summary><span class="t">' + esc(fmtElapsed(e.elapsed_ms)) + '</span>' + badge + '<span>' + esc(e.summary) + '</span></summary><pre class="raw">' + esc(raw) + '</pre></details>';
+    const wall = e.iso ? ('<span class="t">' + esc(fmtLocalTime(e.iso)) + '</span>') : '';
+    return '<details class="timeline-item" ' + (state.rawOpen ? 'open' : '') + '><summary>' + wall + '<span class="t">' + esc(fmtElapsed(e.elapsed_ms)) + '</span>' + badge + '<span>' + esc(e.summary) + '</span></summary><pre class="raw">' + esc(raw) + '</pre></details>';
   }).join('');
   return '<div class="toolbar"><button id="rawToggle" class="btn" type="button">' + (state.rawOpen ? '收起原始日志' : '展开原始日志') + '</button><span class="muted">共 ' + (d.timeline || []).length + ' 个折叠项</span></div><div class="timeline ' + (state.rawOpen ? 'show-raw' : '') + '">' + items + '</div>';
-}
-function renderDiffOps(ops, side) {
-  const html = (ops || []).map(op => {
-    const tag = op.op;
-    if (side === 'left') {
-      if (tag === 'insert') return '';
-      const txt = visText(op.left_text || '');
-      if (!txt) return '';
-      const cls = (tag === 'delete' || tag === 'replace') ? 'diff-del' : 'diff-eq';
-      return '<span class="' + cls + '">' + esc(txt) + '</span>';
-    }
-    if (tag === 'delete') return '';
-    const txt = visText(op.right_text || '');
-    if (!txt) return '';
-    const cls = (tag === 'insert' || tag === 'replace') ? 'diff-add' : 'diff-eq';
-    return '<span class="' + cls + '">' + esc(txt) + '</span>';
-  }).join('');
-  return html || '<span class="muted">（空）</span>';
 }
 function renderTraceAnomalies(t) {
   const list = t.anomalies || [];
@@ -4319,134 +4621,236 @@ function renderTraceAnomalies(t) {
     return '<div class="diag-item ' + sev + '"><div class="diag-title">' + esc(a.title) + '</div><div class="diag-detail">' + esc(a.detail) + '</div></div>';
   }).join('') + '</div>';
 }
-function renderTraceOverview(t) {
+function renderClientDiff(ops) {
+  const html = (ops || []).map(op => {
+    const tag = op.op;
+    if (tag === 'equal') {
+      const txt = visText(op.right_text || '');
+      return txt ? '<span class="diff-eq">' + esc(txt) + '</span>' : '';
+    }
+    if (tag === 'insert') {
+      const txt = visText(op.right_text || '');
+      return txt ? '<span class="diff-add">' + esc(txt) + '</span>' : '';
+    }
+    if (tag === 'delete') {
+      const txt = visText(op.left_text || '');
+      return txt ? '<span class="diff-miss">［缺少］' + esc(txt) + '</span>' : '';
+    }
+    if (tag === 'replace') {
+      let out = '';
+      if (op.left_text) out += '<span class="diff-miss">［缺少］' + esc(visText(op.left_text)) + '</span>';
+      if (op.right_text) out += '<span class="diff-add">' + esc(visText(op.right_text)) + '</span>';
+      return out;
+    }
+    return '';
+  }).join('');
+  return html || '<span class="muted">（空）</span>';
+}
+function signalChangeText(change) {
+  if (!change) return '';
+  const from = change.from || '';
+  const to = change.to || '';
+  if (from === to) return '';
+  if (!from && (to === 'streaming' || !to)) return '';
+  const label = (v) => v === 'complete' ? '✅ 已完成' : (v === 'streaming' ? '生成中' : (v === 'partial' ? '部分完成' : (v || '无')));
+  return '状态 ' + label(from) + ' → ' + label(to);
+}
+function dbStatusPill(c) {
+  let text;
+  if (c.final_was_stopped === true) text = '⏹ 已停止';
+  else if (!c.final) text = '⏳ 生成中';
+  else if (c.stop_reason === 'cancelled' || c.stop_reason === 'failure') text = '⏹ 已停止';
+  else text = '✅ 已完成';
+  const cls = text.indexOf('✅') >= 0 ? 'ok' : (text.indexOf('⏹') >= 0 ? 'stop' : 'pending');
+  const raw = c.final_completion_signal || '-';
+  return '<span class="status-pill ' + cls + '" title="completionSignal=' + esc(raw) + '">状态：' + text + '</span>'
+    + '<span class="raw-signal">completionSignal=' + esc(raw) + '</span>';
+}
+function renderSectionA(t) {
   const c = t.comparison || {};
-  const exact = c.answer_exact_match;
-  const exactBadge = exact === true ? '<span class="tag ok">✅ 一致</span>' : (exact === false ? '<span class="tag bad">❌ 不一致</span>' : '<span class="tag">⏳ 进行中 / 待结束</span>');
-  return '<div class="trace-overview">'
-    + '<div class="card kpi"><div class="label">正文一致性</div><div class="value">' + exactBadge + '</div></div>'
-    + '<div class="card kpi"><div class="label">DB 最终字数 / T3 收到字数</div><div class="value">' + esc(c.db_answer_len) + ' / ' + esc(c.client_answer_len) + ' 字</div></div>'
-    + '<div class="card kpi"><div class="label">发送正文包 / 思考包</div><div class="value">' + esc(c.answer_chunk_count) + ' / ' + esc(c.thought_chunk_count) + '</div></div>'
-    + '<div class="card kpi"><div class="label">重排次数</div><div class="value">' + esc(c.reflow_count) + '</div></div>'
-    + '<div class="card kpi"><div class="label">最终完成信号</div><div class="value">' + esc(c.final_completion_signal || '-') + '</div></div>'
-    + '<div class="card kpi"><div class="label">最终投递状态</div><div class="value">' + esc(c.final_delivery_status || '-') + '</div></div>'
+  const dbThoughts = c.final_db_thoughts || [];
+  const thoughtsHtml = dbThoughts.length
+    ? '<ol class="thought-list">' + dbThoughts.map(x => '<li>' + esc(visText(x)) + '</li>').join('') + '</ol>'
+    : '<div class="muted">（DB 未读到思考摘要）</div>';
+  const dbAnswer = String(c.db_answer || '');
+  const dbAnswerHtml = dbAnswer ? esc(visText(dbAnswer)) : '<span class="muted">（空）</span>';
+  const thoughtsExact = c.thoughts_exact_match !== false;
+  const rightThoughts = thoughtsExact
+    ? (esc(visText(c.client_thoughts_text || '')) || '<span class="muted">（空）</span>')
+    : renderClientDiff(c.thoughts_diff_ops || []);
+  const rightAnswer = renderClientDiff(c.answer_diff_ops || []);
+  const held = c.unreleased_held_tail || '';
+  const heldHtml = held ? '<div class="held-callout">🟡 当前被暂存扣留未发的尾部：『' + esc(visText(held)) + '』（' + esc(held.length) + ' 字）</div>' : '';
+  return '<div class="split-pane">'
+    + '<section class="pane pane-db"><div class="pane-head"><div class="pane-title">📥 从 Gemini 数据库 (DB) 抓取的数据</div><div class="pane-pills">' + dbStatusPill(c) + '</div></div>'
+    + '<div class="pane-sub"><div class="sub-title">思考摘要（DB 读到 ' + esc(dbThoughts.length) + ' 条）</div>' + thoughtsHtml + '</div>'
+    + '<div class="pane-sub"><div class="sub-title">回复正文（DB 读到 ' + esc(dbAnswer.length) + ' 字）</div><pre class="trace-text">' + dbAnswerHtml + '</pre></div>'
+    + '</section>'
+    + '<section class="pane pane-t3"><div class="pane-head"><div class="pane-title">📤 T3 Code 实际收到的数据</div><div class="pane-pills"><span class="status-pill info">共发出 ' + esc(c.thought_chunk_count || 0) + ' 个思考增量 / ' + esc(c.answer_chunk_count || 0) + ' 个正文增量</span></div></div>'
+    + '<div class="pane-sub"><div class="sub-title">T3 收到的思考内容（拼接结果）</div><pre class="trace-text">' + rightThoughts + '</pre></div>'
+    + '<div class="pane-sub"><div class="sub-title">T3 收到的回复正文（拼接结果）</div><pre class="trace-text">' + rightAnswer + '</pre>' + heldHtml + '</div>'
+    + '</section>'
     + '</div>';
 }
-function renderFinalCompare(t) {
-  const c = t.comparison || {};
-  const leftAnswer = renderDiffOps(c.answer_diff_ops, 'left');
-  const rightAnswer = renderDiffOps(c.answer_diff_ops, 'right');
-  const leftThoughts = renderDiffOps(c.thoughts_diff_ops, 'left');
-  const rightThoughts = renderDiffOps(c.thoughts_diff_ops, 'right');
-  const openAttr = state.compareOpen ? ' open' : '';
-  return '<details class="compare-details"' + openAttr + '><summary><b>最终结果并排对比</b> <span class="muted">（DB 最终读到 vs T3 Code 实际拼出）</span></summary>'
-    + '<div class="compare-grid">'
-    + '<div class="card compare-pane"><h3>DB 最终读到的正文 <span class="muted">(' + esc(c.db_answer_len) + ' 字)</span></h3><pre class="trace-text">' + leftAnswer + '</pre></div>'
-    + '<div class="card compare-pane"><h3>T3 Code 拼接出的最终正文 <span class="muted">(' + esc(c.client_answer_len) + ' 字)</span></h3><pre class="trace-text">' + rightAnswer + '</pre></div>'
-    + '</div>'
-    + '<div class="compare-grid" style="margin-top:10px">'
-    + '<div class="card compare-pane"><h3>DB 思考摘要 <span class="muted">(' + esc((c.db_thoughts_text || '').length) + ' 字)</span></h3><pre class="trace-text">' + leftThoughts + '</pre></div>'
-    + '<div class="card compare-pane"><h3>T3 收到思考全文 <span class="muted">(' + esc((c.client_thoughts_text || '').length) + ' 字)</span></h3><pre class="trace-text">' + rightThoughts + '</pre></div>'
-    + '</div></details>';
-}
-function frameMatchesFilter(frame, filter) {
+function stepMatchesFilter(step, filter) {
   if (filter === 'all') return true;
-  if (filter === 'diff') return !!frame.is_diff;
-  return (frame.streams || []).includes(filter);
+  if (filter === 'answer') return (step.streams || []).indexOf('answer') >= 0;
+  if (filter === 'thought') return (step.streams || []).indexOf('thought') >= 0;
+  if (filter === 'anomaly') return !!step.is_anomaly || !!step.has_holdback || !!step.has_diff
+    || (step.decisions || []).some(x => ['holdback','candidate_hold','glitch_ignored','reflow'].indexOf(x.kind) >= 0)
+    || (step.sends || []).some(x => (x.data && x.data.reflowed) || x.is_diff);
+  return true;
 }
-function renderFrame(frame) {
-  const d = frame.data || {};
-  const type = frame.type;
-  const time = '<span class="t">+' + esc(frame.elapsed_ms) + 'ms</span><span class="t muted">间隔 +' + esc(frame.gap_ms) + 'ms</span>';
-  if (type === 'observation_change') {
-    const ad = frame.answer_diff || {};
-    const td = frame.thoughts_diff || {};
-    const badges = [];
-    if (d.completionSignal) badges.push('<span class="badge">完成信号 ' + esc(d.completionSignal) + '</span>');
-    if (d.stopVisible !== undefined) badges.push('<span class="badge">stopVisible=' + esc(d.stopVisible ? 1 : 0) + '</span>');
-    if (d.activityBlockCount !== undefined) badges.push('<span class="badge">act=' + esc(d.activityBlockCount) + '</span>');
-    if (d.operationCount !== undefined) badges.push('<span class="badge">opt=' + esc(d.operationCount) + '</span>');
-    if (d.rowCount !== undefined) badges.push('<span class="badge">rows=' + esc(d.rowCount) + '</span>');
-    if (d.deliveryStatus) badges.push('<span class="badge">投递 ' + esc(d.deliveryStatus) + '</span>');
-    const thoughts = d.thoughts || [];
-    const addedIdx = new Set((td.added || []).map(x => x.index));
-    const changedIdx = new Set((td.changed || []).map(x => x.index));
-    const thoughtsHtml = thoughts.map((line, idx) => {
-      const cls = addedIdx.has(idx) ? 'thought-added' : (changedIdx.has(idx) ? 'thought-changed' : '');
-      const prefix = addedIdx.has(idx) ? '+ ' : (changedIdx.has(idx) ? '~ ' : '  ');
-      return '<div class="thought-line ' + cls + '">' + prefix + esc(visText(line)) + '</div>';
-    }).join('') + (td.removed || []).map(x => '<div class="thought-line thought-removed">- ' + esc(visText(x.text)) + '</div>').join('');
-    let answerHtml;
-    if (ad.kind && ad.kind !== 'unchanged' && (ad.removed || ad.added)) {
-      answerHtml = (ad.removed ? '<span class="diff-del">' + esc(visText(ad.removed)) + '</span>' : '')
-        + (ad.added ? '<span class="diff-add">' + esc(visText(ad.added)) + '</span>' : '');
-    } else {
-      answerHtml = esc(visText(d.answer || ''));
+function renderStepRow(step) {
+  const time = '<div class="step-time"><div class="wall">' + esc(fmtLocalTimeMs(step.ts)) + '</div><div class="muted">+' + esc((Number(step.elapsed_ms || 0) / 1000).toFixed(1)) + 's</div></div>';
+  const leftParts = [];
+  const obs = step.observation;
+  if (step.kind === 'turn_end') {
+    const frame = step.turn_end || {};
+    leftParts.push('<span class="step-tag end">🏁 回合结束</span>');
+    leftParts.push('<div class="muted">' + esc(frame.summary || '') + '</div>');
+  } else if (obs) {
+    leftParts.push('<span class="step-tag db">📥 DB 读取 #' + esc(step.seq === null || step.seq === undefined ? '-' : step.seq) + '</span>');
+    const sig = signalChangeText(step.signal_change);
+    if (sig) leftParts.push('<span class="step-tag">' + esc(sig) + '</span>');
+    if (step.activity_change && step.activity_change.from !== null && step.activity_change.from !== undefined) {
+      leftParts.push('<span class="step-tag">活动块 ' + esc(step.activity_change.from) + '→' + esc(step.activity_change.to) + '</span>');
     }
-    return '<div class="frame frame-obs"><div class="frame-head">' + time
-      + '<span class="badge">🟦 DB 读取变化 #' + esc(frame.seq) + '</span>'
-      + '<span class="badge">来源 ' + esc(d.source || '-') + '</span>' + badges.join('')
-      + '<span class="muted">' + esc(frame.summary) + '</span></div>'
-      + '<div class="frame-body"><div class="frame-section"><b>本次读到的思考摘要</b>（' + esc(thoughts.length) + ' 行）：'
-      + (thoughtsHtml || '<span class="muted">（无思考摘要）</span>') + '</div>'
-      + '<div class="frame-section"><b>本次读到的正文</b>（' + esc(frame.answer_len) + ' 字，' + esc(frame.answer_change_kind) + '）：<pre class="trace-text">'
-      + (answerHtml || '<span class="muted">（空）</span>') + '</pre></div></div></div>';
+    if (step.stop_change && step.stop_change.from !== null && step.stop_change.from !== undefined) {
+      leftParts.push('<span class="step-tag">stopVisible ' + esc(step.stop_change.from ? 1 : 0) + '→' + esc(step.stop_change.to ? 1 : 0) + '</span>');
+    }
+    const td = obs.thoughts_diff || {};
+    const added = td.added || [];
+    const changed = td.changed || [];
+    const removed = td.removed || [];
+    if (added.length || changed.length || removed.length) {
+      let lines = '';
+      added.forEach(x => { lines += '<div class="thought-line thought-added">+ [' + esc(x.index) + '] ' + esc(visText(x.text)) + '</div>'; });
+      changed.forEach(x => { lines += '<div class="thought-line thought-changed">~ [' + esc(x.index) + '] ' + esc(visText(x.before)) + ' → ' + esc(visText(x.after)) + '</div>'; });
+      removed.forEach(x => { lines += '<div class="thought-line thought-removed">- [' + esc(x.index) + '] ' + esc(visText(x.text)) + '</div>'; });
+      const label = changed.length ? '思考改写 ⚠️' : (added.length ? '思考新增' : '思考删除');
+      leftParts.push('<div class="change-block"><div class="change-label">' + label + '</div>' + lines + '</div>');
+    }
+    const thoughtsNow = (obs.data || {}).thoughts || [];
+    if (thoughtsNow.length) {
+      leftParts.push('<details class="snap"><summary>展开本帧思考全文（' + esc(thoughtsNow.length) + ' 条）</summary><pre class="trace-text mini">' + esc(visText(thoughtsNow.join('\n'))) + '</pre></details>');
+    }
+    const ad = obs.answer_diff || {};
+    const kind = ad.kind || 'unchanged';
+    const data = obs.data || {};
+    const answerText = String(data.answer || '');
+    if (kind !== 'unchanged' && (ad.added || ad.removed)) {
+      let html = '';
+      if (kind === 'append') {
+        const prefixLen = Number(ad.prefix_len || 0);
+        const ctxStart = Math.max(0, prefixLen - 24);
+        const ctx = answerText.slice(ctxStart, prefixLen);
+        html = (ctx ? '<span class="ctx">…' + esc(visText(ctx)) + '</span>' : '') + '<span class="diff-add">' + esc(visText(ad.added)) + '</span>';
+        leftParts.push('<div class="change-block"><div class="change-label">正文新增：</div><pre class="trace-text mini">' + html + '</pre></div>');
+      } else if (kind === 'shrink') {
+        html = '<span class="diff-del">' + esc(visText(ad.removed)) + '</span>';
+        leftParts.push('<div class="change-block"><div class="change-label">正文缩短/删除：</div><pre class="trace-text mini">' + html + '</pre></div>');
+      } else if (kind === 'cleared') {
+        html = '<span class="diff-del">' + esc(visText(ad.removed)) + '</span>';
+        leftParts.push('<div class="change-block"><div class="change-label">正文被清空：</div><pre class="trace-text mini">' + html + '</pre></div>');
+      } else {
+        html = (ad.removed ? '<span class="diff-del">' + esc(visText(ad.removed)) + '</span>' : '') + (ad.added ? '<span class="diff-add">' + esc(visText(ad.added)) + '</span>' : '');
+        leftParts.push('<div class="change-block"><div class="change-label">正文改写 ⚠️：</div><pre class="trace-text mini">' + html + '</pre></div>');
+      }
+    }
+    if (!leftParts.some(x => x.indexOf('change-block') >= 0) && !sig && !(step.activity_change && step.activity_change.from !== null && step.activity_change.from !== undefined)) {
+      leftParts.push('<div class="muted">（无正文/思考变化）</div>');
+    }
+    if (answerText) {
+      leftParts.push('<details class="snap"><summary>展开本帧 DB 全文（' + esc(answerText.length) + ' 字）</summary><pre class="trace-text mini">' + esc(visText(answerText)) + '</pre></details>');
+    }
+  } else {
+    leftParts.push('<span class="step-tag standalone">DB 无新变化（定时/结束刷新）</span>');
+    leftParts.push('<div class="muted">这一行没有新的 DB 读取</div>');
   }
-  if (type === 'diff_decision') {
-    const held = frame.held_tail || '';
-    return '<div class="frame frame-diff"><div class="frame-head">' + time
-      + '<span class="badge">🟨 Diff 引擎决策</span>'
-      + '<span class="badge">' + esc(frame.diff_label || frame.kind) + '</span>'
-      + '<span class="muted">' + esc(frame.summary) + '</span></div>'
-      + (held ? '<div class="frame-body"><div class="held-tail"><b>扣留了：</b><code>' + esc(visText(held)) + '</code>（' + esc(held.length) + ' 字）</div></div>' : '')
-      + '</div>';
+  const rightParts = [];
+  (step.decisions || []).forEach(dec => {
+    const kind = dec.kind || '';
+    const held = dec.held_tail || '';
+    if (kind === 'holdback' || kind === 'candidate_hold') {
+      rightParts.push('<div class="hold-tag">⏸️ 暂存尾部未发（扣留 ' + esc(held.length) + ' 字）' + (held ? '：『' + esc(visText(held)) + '』' : '') + '</div>');
+    } else if (kind === 'glitch_ignored') {
+      rightParts.push('<span class="step-tag warn">🚫 忽略抖动</span>');
+    } else if (kind === 'reflow') {
+      rightParts.push('<span class="step-tag bad">⚠️ 触发整段重发 (reflow)</span>');
+    } else if (kind === 'flush_tail') {
+      const delta = dec.data && dec.data.delta ? String(dec.data.delta) : '';
+      rightParts.push('<span class="step-tag ok">▶️ 释放尾部' + (delta ? '（' + esc(delta.length) + ' 字）' : '') + '</span>');
+    } else {
+      rightParts.push('<span class="step-tag">' + esc(dec.diff_label || kind || 'Diff 决策') + '</span>');
+    }
+  });
+  (step.sends || []).forEach((send, idx) => {
+    const data = send.data || {};
+    const kind = send.kind || data.kind || '';
+    const text = String(data.text || '');
+    const num = (data.seq === null || data.seq === undefined) ? (idx + 1) : data.seq;
+    const label = kind === 'agent_thought_chunk' ? '思考增量' : (kind === 'agent_message_chunk' ? '正文增量' : (kind || '增量'));
+    let head = '<span class="send-badge">【' + esc(label) + ' #' + esc(num) + '】</span>';
+    if (send.latency_ms !== null && send.latency_ms !== undefined) head += '<span class="muted">+' + esc(send.latency_ms) + 'ms</span>';
+    if (data.cumulativeLen !== null && data.cumulativeLen !== undefined) head += '<span class="muted">累计 ' + esc(data.cumulativeLen) + ' 字</span>';
+    if (data.reflowed) head += '<span class="step-tag bad">⚠️ 触发整段重发 (reflow)</span>';
+    if (send.cumulative_matches === false) head += '<span class="step-tag bad">⚠️ 累计长度不一致</span>';
+    rightParts.push('<div class="send-item"><div class="send-head">' + head + '</div><pre class="exact-text">' + esc(visText(text)) + '</pre></div>');
+  });
+  const changedDb = obs && (
+    (obs.answer_diff && obs.answer_diff.kind && obs.answer_diff.kind !== 'unchanged') ||
+    (obs.thoughts_diff && ((obs.thoughts_diff.added || []).length || (obs.thoughts_diff.removed || []).length || (obs.thoughts_diff.changed || []).length)) ||
+    !!(step.activity_change && step.activity_change.from !== null && step.activity_change.from !== undefined)
+  );
+  const hasHoldback = (step.decisions || []).some(d => d.kind === 'holdback' || d.kind === 'candidate_hold');
+  if (step.kind === 'db_change' && changedDb && !(step.sends || []).length && !hasHoldback) {
+    rightParts.push('<div class="no-send">（本次未向 T3 发送任何增量）</div>');
   }
-  if (type === 'acp_send') {
-    const text = d.text || '';
-    return '<div class="frame frame-send"><div class="frame-head">' + time
-      + '<span class="badge">🟩 发给 T3 的 ACP 增量 #' + esc(frame.seq) + '</span>'
-      + '<span class="badge">' + esc(frame.kind) + '</span>'
-      + '<span class="badge">增量 ' + esc(d.deltaLen ?? text.length) + ' 字</span>'
-      + '<span class="badge">累计 ' + esc(d.cumulativeLen ?? '-') + ' 字</span>'
-      + (frame.latency_ms !== null && frame.latency_ms !== undefined ? '<span class="badge">延迟 ' + esc(frame.latency_ms) + 'ms</span>' : '')
-      + (d.reflowed ? '<span class="badge">reflow</span>' : '')
-      + '<span class="muted">' + esc(frame.summary) + '</span></div>'
-      + '<div class="frame-body"><div class="frame-section"><b>本次发出去的确切增量原文：</b>'
-      + '<pre class="exact-text">' + esc(visText(text)) + '</pre></div></div></div>';
+  if (step.kind === 'turn_end') {
+    rightParts.push('<span class="step-tag end">🏁 回合结束</span>');
   }
-  if (type === 'turn_end') {
-    return '<div class="frame frame-end"><div class="frame-head">' + time
-      + '<span class="badge">🏁 回合结束</span><span class="muted">' + esc(frame.summary) + '</span></div></div>';
-  }
-  return '<div class="frame"><div class="frame-head">' + time + '<span class="badge">' + esc(type) + '</span><span class="muted">' + esc(frame.summary) + '</span></div></div>';
+  if (!rightParts.length) rightParts.push('<div class="muted">（无）</div>');
+  return '<div class="step-row">' + time
+    + '<div class="step-col left">' + leftParts.join('') + '</div>'
+    + '<div class="step-col right">' + rightParts.join('') + '</div>'
+    + '</div>';
 }
-function renderTraceFrames(t) {
-  const filters = [['all', '全部'], ['answer', '仅正文'], ['thought', '仅思考'], ['diff', '仅差异与扣留']];
-  const buttons = filters.map(([key, label]) => '<button class="filter-pill ' + (state.frameFilter === key ? 'active' : '') + '" data-filter="' + key + '" type="button">' + label + '</button>').join('');
-  const frames = (t.frames || []).filter(f => frameMatchesFilter(f, state.frameFilter));
-  const body = frames.length ? frames.map(renderFrame).join('') : '<div class="muted">当前筛选条件下没有事件</div>';
-  return '<div class="filter-pills">' + buttons
-    + '<span class="muted">共 ' + esc((t.frames || []).length) + ' 帧，当前显示 ' + esc(frames.length) + ' 帧</span>'
-    + '<button id="hiddenToggleBtn" class="btn hidden-toggle" type="button">' + (state.showHidden ? '隐藏隐藏字符' : '显示隐藏字符（↵ / ·）') + '</button></div>'
-    + '<div>' + body + '</div>';
+function renderSectionB(t) {
+  const steps = t.paired_steps || [];
+  const filters = [['all','全部步骤'],['answer','只看正文增量'],['thought','只看思考增量'],['anomaly','只看异常与暂存']];
+  const buttons = filters.map(([key, label]) => '<button class="filter-pill ' + (state.stepFilter === key ? 'active' : '') + '" data-step-filter="' + key + '" type="button">' + label + '</button>').join('');
+  const shown = steps.filter(s => stepMatchesFilter(s, state.stepFilter));
+  const rows = shown.length ? shown.map(renderStepRow).join('') : '<div class="muted" style="padding:14px">当前筛选条件下没有步骤</div>';
+  return '<h2 class="section-title">⏱️ 每次增量过程对照（从上到下，每行左边是 DB 新抓到的，右边是这一刻发给 T3 的增量）</h2>'
+    + '<div class="filter-pills">' + buttons + '<span class="muted">共 ' + esc(steps.length) + ' 步，当前显示 ' + esc(shown.length) + ' 步</span></div>'
+    + '<div class="steps-table">'
+    + '<div class="step-row step-header"><div class="step-time">时间</div><div class="step-col">📥 DB 抓取变化</div><div class="step-col">📤 发给 T3 的增量</div></div>'
+    + rows + '</div>';
 }
-function renderTraceView() {
-  const t = state.trace;
+function renderCompareView(d) {
+  const t = d.trace;
   if (!t) {
     const enabled = state.traceStatus.enabled;
-    return '<div class="card trace-empty"><h3>🔍 增量对照（DB 读取 vs T3 收到）</h3>'
-      + '<p class="muted">该回合没有内容抓包记录。开启内容抓包后，在 T3 Code 中重新发送消息即可逐帧看到 DB 读取、Diff 决策与 ACP 增量原文。</p>'
-      + '<button id="traceEnableBtn" class="btn primary inline-enable" type="button">' + (enabled ? '内容抓包已开启，等待新回合（刷新）' : '开启内容抓包') + '</button>'
+    return '<div class="card trace-empty"><h3>这个回合没有内容抓包记录</h3>'
+      + '<p class="muted">开启内容抓包后，在 T3 Code 中发一条新消息，这里会显示「左 DB / 右 T3」的实时对照。</p>'
+      + '<button id="traceEnableBtn" class="btn primary inline-enable" type="button">' + (enabled ? '内容抓包已开启（刷新）' : '开启内容抓包') + '</button>'
       + '<p class="muted">当前状态：' + (enabled ? '已开启' : '未开启（零明文模式）') + '</p></div>';
   }
-  return '<h2>一致性总览</h2>' + renderTraceOverview(t)
-    + '<h2>自动异常检测</h2>' + renderTraceAnomalies(t)
-    + renderFinalCompare(t)
-    + '<h2>逐帧时间轴（核心）</h2>' + renderTraceFrames(t);
+  const anomalies = t.anomalies || [];
+  const anomalyBlock = anomalies.length
+    ? '<details class="anomaly-details"><summary>⚠️ 自动检测到 ' + esc(anomalies.length) + ' 个同步异常（点击展开）</summary>' + renderTraceAnomalies(t) + '</details>'
+    : '';
+  const footer = '<div class="muted small footer-meta">抓包文件 ' + esc(t.file_name || '-')
+    + ' · 事件 ' + esc(t.event_count || 0)
+    + ' · 重排 ' + esc((t.comparison || {}).reflow_count || 0) + ' 次'
+    + ' · 完成信号 ' + esc((t.comparison || {}).final_completion_signal || '-')
+    + ' · 投递 ' + esc((t.comparison || {}).final_delivery_status || '-') + '</div>';
+  return renderSectionA(t) + renderSectionB(t) + anomalyBlock + footer;
 }
 function renderPerfView(d) {
   if (d.trace_only) {
-    return '<div class="card"><h3>该回合的 TurnLog 已被清理</h3><p class="muted">仅保留了内容抓包，请切换到「🔍 增量对照（DB 读取 vs T3 收到）」查看逐帧 DB 读取与 ACP 增量。</p></div>';
+    return '<div class="card"><h3>该回合的 TurnLog 已被清理</h3><p class="muted">仅保留了内容抓包，请切换到「⚖️ 左右对照（DB 抓取 vs T3 收到）」查看对照。</p></div>';
   }
   return renderKpis(d)
     + '<h2>阶段瀑布</h2>' + renderPhases(d)
@@ -4455,31 +4859,74 @@ function renderPerfView(d) {
     + renderRpc(d)
     + '<h2>中文时间线</h2>' + renderTimeline(d);
 }
-function bindDetailEvents() {
+function renderEmptyState() {
+  if (state.sideTab === 'history') {
+    return '<div class="empty-state"><div class="empty-icon">🗂️</div>'
+      + '<h2>历史记录里还没有符合条件的回合</h2>'
+      + '<p class="empty-desc">可以在左侧切换「全部」，或回到「本次新增」等待新消息。</p></div>';
+  }
+  const on = state.traceStatus.enabled;
+  const totalHist = oldTurns().length;
+  let action;
+  if (on) {
+    action = '<div class="wait-on"><span class="pulse-dot"></span>✅ 内容抓包已开启 · 正在实时等待 T3 Code 新消息...</div>'
+      + '<div class="empty-hint">直接去 T3 Code 发一句消息，这里会自动弹出左右对照</div>';
+  } else {
+    action = '<button id="emptyEnableBtn" class="btn primary big" type="button">开启内容抓包（开启后直接去 T3 发消息）</button>';
+  }
+  return '<div class="empty-state">'
+    + '<div class="empty-icon">⚖️</div>'
+    + '<h2>这里会实时捕获你接下来在 T3 Code 里发的每一轮对话。</h2>'
+    + '<p class="empty-desc">左侧每一条卡片 = 1 次提问与回复（1 轮问答）。</p>'
+    + action
+    + '<button id="emptyHistoryBtn" class="link-btn" type="button">查看历史记录（' + esc(totalHist) + ' 条）</button>'
+    + '</div>';
+}
+function renderVerdict(d) {
+  const t = d.trace;
+  if (!t) return '<span class="verdict pending">无内容抓包</span>';
+  const c = t.comparison || {};
+  if (c.answer_exact_match === true && c.thoughts_exact_match !== false) return '<span class="verdict ok">✅ 内容完全一致</span>';
+  if (c.answer_exact_match === false) return '<span class="verdict bad">❌ 发现差异（DB ' + esc(c.db_answer_len) + '字 vs T3 ' + esc(c.client_answer_len) + '字）</span>';
+  if (c.answer_exact_match === true) return '<span class="verdict bad">❌ 发现差异（思考内容不一致）</span>';
+  return '<span class="verdict pending">⏳ 正在实时接收...</span>';
+}
+function bindMainEvents() {
   document.querySelectorAll('.mode-tab').forEach(btn => { btn.onclick = () => { state.view = btn.dataset.view; renderDetail(); }; });
+  const hiddenToggle = $('hiddenToggle');
+  if (hiddenToggle) hiddenToggle.onchange = () => { state.showHidden = hiddenToggle.checked; renderDetail(); };
+  document.querySelectorAll('[data-step-filter]').forEach(btn => { btn.onclick = () => { state.stepFilter = btn.dataset.stepFilter; renderDetail(); }; });
   const rawBtn = $('rawToggle');
   if (rawBtn) rawBtn.onclick = () => { state.rawOpen = !state.rawOpen; renderDetail(); };
-  const hiddenBtn = $('hiddenToggleBtn');
-  if (hiddenBtn) hiddenBtn.onclick = () => { state.showHidden = !state.showHidden; renderDetail(); };
   const enableBtn = $('traceEnableBtn');
   if (enableBtn) enableBtn.onclick = () => {
     if (state.traceStatus.enabled) { fetchTraceStatus(); refresh(); } else { toggleTrace(); }
   };
-  document.querySelectorAll('.filter-pill').forEach(btn => { btn.onclick = () => { state.frameFilter = btn.dataset.filter; renderDetail(); }; });
-  const compareDetails = document.querySelector('.compare-details');
-  if (compareDetails) compareDetails.addEventListener('toggle', () => { state.compareOpen = compareDetails.open; });
+  const emptyEnableBtn = $('emptyEnableBtn');
+  if (emptyEnableBtn) emptyEnableBtn.onclick = () => toggleTrace();
+  const emptyHistoryBtn = $('emptyHistoryBtn');
+  if (emptyHistoryBtn) emptyHistoryBtn.onclick = () => switchSideTab('history');
 }
 function renderDetail() {
   const d = state.detail;
-  if (!d) { $('main').innerHTML = '<div class="empty">请选择一个回合</div>'; return; }
-  const titleNote = d.show_titles ? '标题原文已显示' : '标题已脱敏';
-  const meta = '<div class="muted">文件 ' + esc(d.file_name) + ' · 开始 ' + esc(d.started_at) + ' · 回合 ' + esc(d.turn_id) + ' · 会话 ' + esc(d.session_id) + ' · ' + (d.isTestTraffic ? '测试/合成流量' : '真实 T3 会话') + ' · ' + titleNote + '</div>';
+  if (!d) { $('main').innerHTML = renderEmptyState(); bindMainEvents(); return; }
+  const info = findTurn(d.id) || {};
+  const roundNo = d.round_no || info.round_no;
+  const heading = (roundNo ? '第 ' + roundNo + ' 轮问答' : '问答')
+    + ' · 本机时间 ' + fmtLocalTime(d.started_at)
+    + ' · 耗时 ' + (d.duration_cn || '-');
   const tabs = '<div class="mode-tabs">'
-    + '<button class="mode-tab ' + (state.view === 'trace' ? 'active' : '') + '" data-view="trace" type="button">🔍 增量对照（DB 读取 vs T3 收到）</button>'
-    + '<button class="mode-tab ' + (state.view === 'perf' ? 'active' : '') + '" data-view="perf" type="button">📊 性能与时间轴（原有视图）</button>'
+    + '<button class="mode-tab ' + (state.view === 'compare' ? 'active' : '') + '" data-view="compare" type="button">⚖️ 左右对照（DB 抓取 vs T3 收到）</button>'
+    + '<button class="mode-tab ' + (state.view === 'perf' ? 'active' : '') + '" data-view="perf" type="button">🔧 底层性能日志</button>'
+    + '<label class="check-toggle"><input id="hiddenToggle" type="checkbox" ' + (state.showHidden ? 'checked' : '') + '> 显示换行/空格 (↵)</label>'
+    + '<span class="grow"></span>'
+    + '<span class="muted small">' + esc(d.file_name || '') + '</span>'
     + '</div>';
-  $('main').innerHTML = meta + tabs + (state.view === 'trace' ? renderTraceView() : renderPerfView(d));
-  bindDetailEvents();
+  const body = state.view === 'compare' ? renderCompareView(d) : renderPerfView(d);
+  $('main').innerHTML = '<div class="summary-bar"><div class="turn-heading">' + esc(heading) + '</div>'
+    + (state.view === 'compare' ? renderVerdict(d) : '')
+    + '</div>' + tabs + body;
+  bindMainEvents();
 }
 async function fetchDetail(id, opts) {
   opts = opts || {};
@@ -4491,7 +4938,7 @@ async function fetchDetail(id, opts) {
     state.detail = detail;
     state.trace = detail.trace || null;
     state.selected = id;
-    if (!opts.preserveView) state.view = 'trace';
+    if (!opts.preserveView) state.view = 'compare';
     renderSidebar();
     renderDetail();
   } catch (err) {
@@ -4500,13 +4947,50 @@ async function fetchDetail(id, opts) {
 }
 function applyTurns(payload, isUpdate) {
   state.turns = payload.turns || [];
-  if (!state.selected || !visibleTurns().some(t => t.id === state.selected)) {
-    const first = visibleTurns()[0];
-    state.selected = first ? first.id : null;
-    if (state.selected) fetchDetail(state.selected); else { state.detail = null; state.trace = null; renderDetail(); }
-  } else if (isUpdate) {
-    fetchDetail(state.selected, { preserveView: true });
+  if (!state.baselineReady) {
+    state.baselineIds = new Set(state.turns.map(t => t.id));
+    state.baselineReady = true;
   }
+  const newList = newTurns();
+  const topNewId = newList.length ? newList[0].id : null;
+  if (topNewId && topNewId !== state.lastNewTopId) {
+    state.lastNewTopId = topNewId;
+    state.sideTab = 'new';
+    state.selected = topNewId;
+    renderSidebar();
+    fetchDetail(topNewId);
+    return;
+  }
+  const list = activeList();
+  if (state.sideTab === 'new') {
+    const topId = list.length ? list[0].id : null;
+    if (!topId) {
+      state.selected = null; state.detail = null; state.trace = null;
+      renderSidebar(); renderDetail();
+      return;
+    }
+    if (!state.selected || !list.some(t => t.id === state.selected)) {
+      state.selected = topId;
+      renderSidebar();
+      fetchDetail(topId);
+      return;
+    }
+    if (isUpdate) fetchDetail(state.selected, { preserveView: true });
+    renderSidebar();
+    return;
+  }
+  if (state.selected && !list.some(t => t.id === state.selected)) {
+    if (list.length) { state.selected = list[0].id; renderSidebar(); fetchDetail(state.selected); return; }
+    state.selected = null; state.detail = null; state.trace = null;
+    renderSidebar(); renderDetail(); return;
+  }
+  if (!state.selected && list.length) {
+    state.selected = list[0].id;
+    renderSidebar();
+    fetchDetail(state.selected);
+    return;
+  }
+  if (isUpdate && state.selected) fetchDetail(state.selected, { preserveView: true });
   renderSidebar();
 }
 async function refresh() {
@@ -4522,6 +5006,7 @@ async function fetchTraceStatus() {
     state.traceStatus = await res.json();
   } catch (_) {}
   renderTraceControls();
+  if (!state.detail) renderDetail();
 }
 async function toggleTrace() {
   if (state.traceStatus.env_enabled && !state.traceStatus.file_enabled) {
@@ -4539,6 +5024,7 @@ async function toggleTrace() {
     state.traceStatus = data;
     renderTraceControls();
     await refresh();
+    if (!state.detail) renderDetail();
     if (state.selected) await fetchDetail(state.selected, { preserveView: true });
   } catch (err) { alert('切换内容抓包失败：' + err.message); }
 }
@@ -4556,8 +5042,38 @@ async function clearTraces() {
     if (state.selected) await fetchDetail(state.selected, { preserveView: true });
   } catch (err) { alert('清空抓包失败：' + err.message); }
 }
-$('filterReal').onclick = () => { state.filter = 'real'; renderSidebar(); if (state.selected && !visibleTurns().some(t => t.id === state.selected)) { state.selected = null; const first = visibleTurns()[0]; if (first) fetchDetail(first.id); else { state.detail = null; renderDetail(); } } };
-$('filterAll').onclick = () => { state.filter = 'all'; renderSidebar(); if (state.selected && !visibleTurns().some(t => t.id === state.selected)) { state.selected = null; const first = visibleTurns()[0]; if (first) fetchDetail(first.id); else { state.detail = null; renderDetail(); } } };
+function switchSideTab(tab) {
+  state.sideTab = tab;
+  const list = activeList();
+  if (tab === 'new') {
+    const topId = list.length ? list[0].id : null;
+    state.lastNewTopId = topId;
+    if (topId) { state.selected = topId; fetchDetail(topId); }
+    else { state.selected = null; state.detail = null; state.trace = null; renderSidebar(); renderDetail(); }
+  } else {
+    if (list.length) { state.selected = list[0].id; fetchDetail(state.selected); }
+    else { state.selected = null; state.detail = null; state.trace = null; renderSidebar(); renderDetail(); }
+  }
+  renderSidebar();
+}
+function ensureSelectionInHistory() {
+  const list = historyTurns();
+  if (state.sideTab !== 'history') { renderSidebar(); return; }
+  if (state.selected && list.some(t => t.id === state.selected)) { renderSidebar(); return; }
+  if (list.length) { state.selected = list[0].id; fetchDetail(state.selected); }
+  else { state.selected = null; state.detail = null; state.trace = null; renderDetail(); }
+  renderSidebar();
+}
+$('tabNew').onclick = () => switchSideTab('new');
+$('tabHistory').onclick = () => switchSideTab('history');
+$('filterTrace').onclick = () => { state.historyFilter = 'trace'; ensureSelectionInHistory(); };
+$('filterAll').onclick = () => { state.historyFilter = 'all'; ensureSelectionInHistory(); };
+$('clearNewBtn').onclick = () => {
+  state.baselineIds = new Set(state.turns.map(t => t.id));
+  state.lastNewTopId = null;
+  state.selected = null; state.detail = null; state.trace = null;
+  renderSidebar(); renderDetail();
+};
 $('turnList').addEventListener('click', (event) => { const card = event.target.closest('[data-id]'); if (card) fetchDetail(card.dataset.id); });
 $('refreshBtn').onclick = refresh;
 $('titleBtn').onclick = () => { state.showTitles = !state.showTitles; $('titleBtn').textContent = state.showTitles ? '隐藏标题' : '显示标题'; $('titleBtn').classList.toggle('warn', !state.showTitles); if (state.selected) fetchDetail(state.selected, { preserveView: true }); };
@@ -4572,6 +5088,8 @@ function connectStream() {
   source.addEventListener('snapshot', (event) => { try { applyTurns(JSON.parse(event.data), false); } catch (_) {} });
   source.addEventListener('update', (event) => { try { applyTurns(JSON.parse(event.data), true); fetchTraceStatus(); } catch (_) {} });
 }
+renderSidebar();
+renderDetail();
 refresh();
 fetchTraceStatus();
 connectStream();
@@ -4876,6 +5394,46 @@ def run_self_tests() -> int:
     check(
         follow_should_reset_offset(None, (1, 2), 0, 0) is False,
         "follow initial open does not reset offset",
+    )
+    archive_iso = parse_archive_stamp_utc("20261219-090908-492-a3f3a728")
+    check(archive_iso == "2026-12-19T09:09:08.492Z", "archive filename parsed as UTC ISO")
+    check(archive_iso.endswith("Z"), "archive filename ISO ends with Z")
+    parsed_archive = datetime.fromisoformat(archive_iso.replace("Z", "+00:00"))
+    check(
+        parsed_archive.tzinfo is not None
+        and parsed_archive.utcoffset() == timezone.utc.utcoffset(parsed_archive),
+        "archive filename timestamp is timezone-aware UTC",
+    )
+    check(
+        ensure_utc_iso("2026-12-19T09:09:08.492+00:00") == "2026-12-19T09:09:08.492Z",
+        "ensure_utc_iso normalizes offset timestamps to Z",
+    )
+    check(ensure_utc_iso("") == "", "ensure_utc_iso keeps empty string")
+    check(parse_archive_stamp_utc("last-trace") == "", "non-stamp filename yields empty UTC")
+    expected_local_dt = (
+        datetime.fromisoformat("2026-12-19T09:09:08.492+00:00")
+        .astimezone()
+        .strftime("%Y-%m-%d %H:%M:%S")
+    )
+    expected_local_time = (
+        datetime.fromisoformat("2026-12-19T09:09:08.492+00:00")
+        .astimezone()
+        .strftime("%H:%M:%S")
+    )
+    check(
+        fmt_local_datetime("2026-12-19T09:09:08.492Z") == expected_local_dt,
+        "fmt_local_datetime converts UTC to system local timezone",
+    )
+    check(
+        fmt_local_time("2026-12-19T09:09:08.492Z") == expected_local_time
+        and re.fullmatch(r"\d{2}:\d{2}:\d{2}", fmt_local_time("2026-12-19T09:09:08.492Z")) is not None,
+        "fmt_local_time converts UTC to local HH:MM:SS",
+    )
+    check(
+        fmt_local_datetime("") == "-"
+        and fmt_local_datetime("not-a-date") == "not-a-date"
+        and fmt_local_time(None) == "-",
+        "local timezone helpers handle empty/invalid input without crashing",
     )
     malformed_rename = parse_line(
         "2026-12-19T10:00:00.000Z +00001ms rename broken title=super-secret source=t3",
@@ -5398,6 +5956,119 @@ def run_self_tests() -> int:
             "trace correlates matching TurnLog by turnId",
         )
         check("file_path" not in json.dumps(real_trace, ensure_ascii=False), "trace JSON omits file_path")
+        check(
+            real_trace["started_at"] == "2026-12-19T09:09:08.493Z"
+            and real_trace["ended_at"].endswith("Z"),
+            "trace started_at/ended_at are UTC ISO ending with Z",
+        )
+        check(
+            all(frame["ts"].endswith("Z") for frame in real_trace["frames"])
+            and all(obs["ts"].endswith("Z") for obs in real_trace["observations"]),
+            "trace frame and observation ts end with Z",
+        )
+        real_steps = real_trace["paired_steps"]
+        check(
+            [step["kind"] for step in real_steps] == ["db_change", "db_change", "db_change", "turn_end"],
+            "paired_steps groups DB changes and turn_end",
+        )
+        check(
+            real_steps[0]["seq"] == 1
+            and len(real_steps[0]["sends"]) == 1
+            and real_steps[0]["sends"][0]["kind"] == "agent_thought_chunk",
+            "paired_steps attaches matching obsSeq thought send",
+        )
+        check(
+            real_steps[1]["seq"] == 2
+            and len(real_steps[1]["sends"]) == 2
+            and len(real_steps[1]["decisions"]) == 2
+            and {d["kind"] for d in real_steps[1]["decisions"]} == {"holdback", "flush_tail"}
+            and {s["kind"] for s in real_steps[1]["sends"]} == {"agent_thought_chunk", "agent_message_chunk"},
+            "paired_steps groups observation with matching sends and diff decisions",
+        )
+        check(
+            real_steps[2]["seq"] == 3
+            and real_steps[2]["sends"] == []
+            and real_steps[3]["turn_end"] is not None,
+            "paired_steps keeps control observation and turn_end separate",
+        )
+        check(
+            real_trace["comparison"]["unreleased_held_tail"] == "",
+            "released holdback tail is not flagged as unreleased",
+        )
+        synthetic_steps = build_paired_steps(
+            [
+                {
+                    "type": "observation_change", "seq": 1, "ts": "2026-12-19T09:00:00.000Z",
+                    "elapsed_ms": 100, "streams": ["answer"], "is_diff": False,
+                    "data": {"completionSignal": "streaming", "activityBlockCount": 1, "answer": "a"},
+                },
+                {
+                    "type": "diff_decision", "ts": "2026-12-19T09:00:00.050Z",
+                    "elapsed_ms": 150, "kind": "holdback", "held_tail": "a",
+                    "streams": ["answer"], "data": {},
+                },
+                {
+                    "type": "acp_send", "seq": 1, "ts": "2026-12-19T09:00:00.100Z",
+                    "elapsed_ms": 200, "kind": "agent_message_chunk", "streams": ["answer"],
+                    "data": {"obsSeq": 1, "seq": 1, "text": "a", "cumulativeLen": 1},
+                },
+                {
+                    "type": "turn_end", "ts": "2026-12-19T09:00:00.300Z",
+                    "elapsed_ms": 300, "streams": ["answer", "thought"], "is_diff": False,
+                    "data": {},
+                },
+                {
+                    "type": "diff_decision", "ts": "2026-12-19T09:00:01.000Z",
+                    "elapsed_ms": 1100, "kind": "flush_tail", "held_tail": "",
+                    "streams": ["answer"], "data": {},
+                },
+                {
+                    "type": "acp_send", "seq": 2, "ts": "2026-12-19T09:00:01.050Z",
+                    "elapsed_ms": 1150, "kind": "agent_message_chunk", "streams": ["answer"],
+                    "data": {"obsSeq": 1, "seq": 2, "text": "b", "cumulativeLen": 2},
+                },
+            ]
+        )
+        check(
+            len(synthetic_steps) == 3
+            and synthetic_steps[0]["kind"] == "db_change"
+            and len(synthetic_steps[0]["decisions"]) == 1
+            and len(synthetic_steps[0]["sends"]) == 1,
+            "build_paired_steps pairs observation with obsSeq send and decision",
+        )
+        check(
+            synthetic_steps[1]["kind"] == "turn_end"
+            and synthetic_steps[2]["kind"] == "standalone"
+            and synthetic_steps[2]["observation"] is None
+            and len(synthetic_steps[2]["decisions"]) == 1
+            and len(synthetic_steps[2]["sends"]) == 1
+            and synthetic_steps[2]["sends"][0]["data"]["text"] == "b",
+            "build_paired_steps gives standalone flush row without new DB change",
+        )
+        stamp_dir = Path(tmp) / "stamp-test"
+        stamp_dir.mkdir(parents=True)
+        stamp_trace_path = stamp_dir / "20261219-090908-492-stamp1.jsonl"
+        stamp_trace_path.write_text(
+            json.dumps(
+                {
+                    "v": 1, "type": "observation_change", "elapsedMs": 10,
+                    "turnId": "stamp1", "seq": 1, "source": "db",
+                    "answer": "x", "answerChangeKind": "initial",
+                    "thoughts": [], "thoughtChangeKind": "unchanged",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        stamp_trace = analyze_trace(stamp_trace_path, "20261219-090908-492-stamp1")
+        check(
+            stamp_trace["started_at"] == "2026-12-19T09:09:08.492Z",
+            "analyze_trace falls back to archive filename UTC timestamp",
+        )
+        check(
+            read_trace_meta(stamp_trace_path)["started_at"] == "2026-12-19T09:09:08.492Z",
+            "read_trace_meta falls back to archive filename UTC timestamp",
+        )
 
         progress_base = datetime(2026, 12, 19, 9, 30, 0, tzinfo=timezone.utc)
         progress_path = write_trace(
@@ -5446,6 +6117,10 @@ def run_self_tests() -> int:
             ),
             "in-progress holdback not flagged unreleased",
         )
+        check(
+            progress_trace["comparison"]["unreleased_held_tail"] == "流式",
+            "in-progress holdback exposes unreleased held tail",
+        )
 
         mismatch_trace = analyze_trace(
             mismatch_path, "20261219-100000-000-mismatch1", log_dir=log_dir, trace_dir=trace_dir
@@ -5485,6 +6160,10 @@ def run_self_tests() -> int:
             mismatch_trace["acp_sends"][0]["latency_ms"] == 200,
             "trace mismatch latency",
         )
+        check(
+            mismatch_trace["comparison"]["unreleased_held_tail"] == "世界",
+            "mismatch trace exposes unreleased held tail",
+        )
 
         delayed_trace = analyze_trace(
             delayed_path, "20261219-110000-000-delayed1", log_dir=log_dir, trace_dir=trace_dir
@@ -5500,6 +6179,29 @@ def run_self_tests() -> int:
             delayed_trace["comparison"]["answer_exact_match"] is True,
             "delayed trace still exact match",
         )
+        delayed_steps = delayed_trace["paired_steps"]
+        check(
+            any(
+                step["kind"] == "standalone"
+                and step["observation"] is None
+                and any(
+                    send["data"].get("text") == "cdef" for send in step["sends"]
+                )
+                for step in delayed_steps
+            ),
+            "delayed trace puts post-observation acp_send into standalone row",
+        )
+        check(
+            any(
+                step["kind"] == "db_change"
+                and step["seq"] == 1
+                and any(
+                    send["data"].get("text") == "ab" for send in step["sends"]
+                )
+                for step in delayed_steps
+            ),
+            "delayed trace keeps obsSeq-matching send inside DB step",
+        )
 
         xss_trace = analyze_trace(
             xss_path, "20261219-120000-000-xss1", log_dir=log_dir, trace_dir=trace_dir
@@ -5511,6 +6213,19 @@ def run_self_tests() -> int:
         check(
             xss_trace["comparison"]["thoughts_exact_match"] is True,
             "trace thoughts exact match",
+        )
+        xss_export = render_trace_report_html(xss_trace)
+        check(
+            "&lt;script&gt;alert(9)&lt;/script&gt;" in xss_export
+            and "<script>alert(9)</script>" not in xss_export
+            and "&lt;img src=x onerror=alert(8)&gt;" in xss_export
+            and "<img src=x" not in xss_export,
+            "rendered trace HTML escapes XSS in paired/export content",
+        )
+        check(
+            xss_trace["paired_steps"]
+            and xss_trace["paired_steps"][0]["observation"]["data"]["answer"] == xss_answer,
+            "paired_steps preserves raw payload in data model only",
         )
 
         sig_before = log_signature(log_dir, trace_dir)
@@ -5593,10 +6308,48 @@ def run_self_tests() -> int:
             check(status == 200 and "text/html" in content_type, "HTTP /")
             check(APP_TITLE in index_text and "EventSource" in index_text and "const esc" in index_text, "HTTP UI content")
             check("cdn." not in index_text.lower(), "no external CDN in UI")
+            check(
+                "本次新增" in index_text
+                and "清空本次视图" in index_text
+                and "查看历史记录" in index_text
+                and "pageOpenedAt" in index_text,
+                "HTTP UI has clean new-turns baseline and empty-state actions",
+            )
+            check(
+                "从 Gemini 数据库 (DB) 抓取的数据" in index_text
+                and "T3 Code 实际收到的数据" in index_text
+                and "每次增量过程对照" in index_text
+                and "data-step-filter" in index_text,
+                "HTTP UI has side-by-side compare and step table",
+            )
+            check(
+                "fmtLocalTime" in index_text
+                and "Intl.DateTimeFormat" in index_text
+                and ".replace('T', ' ')" not in index_text,
+                "HTTP UI formats timestamps in browser local timezone",
+            )
             status, _, body = get("/api/turns")
             turns_json = json.loads(body)
             check(status == 200 and turns_json["total"] >= 3, "HTTP /api/turns")
             check(turns_json["real_count"] >= 1, "HTTP /api/turns real count")
+            check(
+                all(str(item.get("started_at") or "").endswith("Z") for item in turns_json["turns"]),
+                "HTTP /api/turns started_at values are UTC Z strings",
+            )
+            check(
+                all(isinstance(item.get("round_no"), int) and item["round_no"] >= 1 for item in turns_json["turns"]),
+                "HTTP /api/turns assigns chronological round_no",
+            )
+            real_summary_early = next(
+                (item for item in turns_json["turns"] if item["id"] == "20261219-090908-492-a3f3a728"),
+                None,
+            )
+            check(
+                real_summary_early is not None
+                and real_summary_early["db_answer_len"] == 6
+                and real_summary_early["client_answer_len"] == 6,
+                "HTTP /api/turns exposes DB/T3 answer lengths for card badges",
+            )
             status, _, body = get("/api/turn/20261219-090908-492-a3f3a728")
             turn_json = json.loads(body)
             check(status == 200 and turn_json["id"] == "20261219-090908-492-a3f3a728", "HTTP /api/turn/<id>")
