@@ -14,11 +14,11 @@ all: $(OUT)
 
 $(OUT): $(KIT) $(APP)
 	mkdir -p .build
-	$(SWIFT) -O -swift-version 5 -framework Cocoa -framework ApplicationServices -lsqlite3 $(KIT) $(APP) -o $(OUT)
+	$(SWIFT) -O -swift-version 5 -framework Cocoa -framework ApplicationServices -framework Security -framework LocalAuthentication -lsqlite3 $(KIT) $(APP) -o $(OUT)
 
 $(TEST_BIN): $(KIT) $(TESTS)
 	mkdir -p .build
-	$(SWIFT) -swift-version 5 -framework Cocoa -framework ApplicationServices -lsqlite3 $(KIT) $(TESTS) -o $(TEST_BIN)
+	$(SWIFT) -swift-version 5 -framework Cocoa -framework ApplicationServices -framework Security -framework LocalAuthentication -lsqlite3 $(KIT) $(TESTS) -o $(TEST_BIN)
 
 test: $(OUT) $(TEST_BIN)
 	$(TEST_BIN)

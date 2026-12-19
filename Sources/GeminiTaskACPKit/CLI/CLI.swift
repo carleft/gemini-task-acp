@@ -20,6 +20,8 @@ public enum GeminiTaskACPCLI {
             return ProbeCommand.run(Array(args.dropFirst()))
         case "doctor":
             return DoctorCommand.run(Array(args.dropFirst()))
+        case "probe-db":
+            return ProbeDBCommand.run(Array(args.dropFirst()))
         default:
             StderrLog.write("未知命令 \(args[0])。\(usage)", prefixed: false)
             return 2
@@ -27,7 +29,7 @@ public enum GeminiTaskACPCLI {
     }
 }
 
-private let usage = "用法: \(Product.name) [acp|--mock|doctor|probe-ax|--version]"
+private let usage = "用法: \(Product.name) [acp|--mock|doctor|probe-ax|probe-db|--version]"
 
 private let helpText = """
 \(usage)
@@ -37,9 +39,15 @@ private let helpText = """
   启动 ACP v1 stdio 服务。无参数时同样启动。--mock 不碰 Gemini，供协议测试使用。
 \(Product.name) --version
   输出 \(Product.cliVersionLine)。
-\(Product.name) doctor [--json]
+\(Product.name) doctor [--json] [--check-decrypt]
   检查辅助功能、Gemini.app、账号、ChatInfo2.store、已授权目录和当前模型。
+  默认不访问 Keychain。--check-decrypt 会读取密钥并解密最新一条助手消息，只输出元数据。
+  退出码: 0 就绪（或未加 --check-decrypt），1 --check-decrypt 失败，2 参数错误。
 \(Product.name) probe-ax [--json] [--full] [--outline] [--copy] [--copy-rich] [--watch] [--samples N] [--interval-ms 250]
+\(Product.name) probe-db [--json] [--no-interaction] [--with-ax] [--watch] [--samples N] [--interval-ms 250] [--chat <uuid>]
+  只读采样 ChatInfo2.store 里最新助手行的解密元数据时间线，不输出正文。
+  默认不读辅助功能；--with-ax 会在采样时附带 stop/copy 可见性（较慢）。
+  退出码: 0 成功，1 解密或数据库失败，2 参数错误。
 
 probe-ax 读取当前 Gemini 窗口里最新一条助手正文，并把它的侧栏 AXIdentifier
 和 ChatInfo2.store 的 ZCHATUUID、ZROBINCONVERSATIONID 对一下。

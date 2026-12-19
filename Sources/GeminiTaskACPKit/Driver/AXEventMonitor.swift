@@ -10,7 +10,23 @@ final class PersistentChatStore {
     private var resolvedAt: TimeInterval = 0
     private var reader: ChatStoreReader?
     private var storeInode: UInt64 = 0
-    private let pathRefreshInterval: TimeInterval = 15
+    private var openGeneration: UInt64 = 0
+    private let pathRefreshInterval: TimeInterval
+    private let pathProvider: () -> String
+
+    var generation: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return openGeneration
+    }
+
+    init(
+        pathProvider: @escaping () -> String = { AccountResolver.resolveStore().path },
+        pathRefreshInterval: TimeInterval = 15
+    ) {
+        self.pathProvider = pathProvider
+        self.pathRefreshInterval = pathRefreshInterval
+    }
 
     func currentPath(forceRefresh: Bool = false) -> String {
         lock.lock()
@@ -20,13 +36,25 @@ final class PersistentChatStore {
 
     func withReader<T>(_ body: (ChatStoreReader) throws -> T) throws -> T? {
         lock.lock()
-        defer { lock.unlock() }
-        guard let active = try openReaderLocked(forceReopen: false) else { return nil }
         do {
-            return try body(active)
+            guard let active = try openReaderLocked(forceReopen: false) else {
+                lock.unlock()
+                return nil
+            }
+            let value = try body(active)
+            lock.unlock()
+            return value
         } catch {
-            // Retry once with a freshly opened connection in case Gemini recreated or checkpointed the store.
+            let transient = (error as? StoreError)?.isTransient == true
+                || (error as? SQLiteFailure)?.isTransient == true
             reader = nil
+            storeInode = 0
+            lock.unlock()
+            if transient {
+                usleep(20_000)
+            }
+            lock.lock()
+            defer { lock.unlock() }
             guard let reopened = try openReaderLocked(forceReopen: true) else { return nil }
             return try body(reopened)
         }
@@ -37,7 +65,7 @@ final class PersistentChatStore {
         if !forceRefresh && !resolvedPath.isEmpty && now - resolvedAt < pathRefreshInterval {
             return resolvedPath
         }
-        resolvedPath = AccountResolver.resolveStore().path
+        resolvedPath = pathProvider()
         resolvedAt = now
         return resolvedPath
     }
@@ -56,6 +84,7 @@ final class PersistentChatStore {
         let opened = try ChatStoreReader(path: path)
         reader = opened
         storeInode = inode
+        openGeneration &+= 1
         return opened
     }
 

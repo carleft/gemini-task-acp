@@ -16,15 +16,17 @@ struct EnvironmentReport: Equatable {
     var connectedFolders: [String] = []
     var model: String?
     var notes: [String] = []
+    var replySourceMode: String = RuntimeConfig.replySource().rawValue
+    var decryptCheck: DecryptCheckReport? = nil
 
     var ready: Bool {
         accessibilityTrusted && geminiInstalled && geminiRunning && mainWindow
             && !screenLocked && !displayAsleep && storeReadable && geminiSignedIn != false
     }
 
-    func jsonObject() -> [String: Any] {
+    func jsonObject(checkDecryptFailed: Bool = false) -> [String: Any] {
         [
-            "ok": ready,
+            "ok": ready && !checkDecryptFailed,
             "accessibilityTrusted": accessibilityTrusted,
             "geminiInstalled": geminiInstalled,
             "geminiRunning": geminiRunning,
@@ -41,6 +43,8 @@ struct EnvironmentReport: Equatable {
             "model": model ?? NSNull(),
             "ready": ready,
             "notes": notes,
+            "replySourceMode": replySourceMode,
+            "decryptCheck": decryptCheck?.jsonObject() ?? NSNull(),
         ]
     }
 
@@ -61,8 +65,12 @@ struct EnvironmentReport: Equatable {
             "数据库: \(storePath)  可读: \(storeReadable ? "是" : "否")",
             "已授权目录: \(connectedFolders.isEmpty ? "无" : connectedFolders.joined(separator: ", "))",
             "当前模型: \(model ?? "-")",
+            "回复源: \(replySourceMode)",
             "就绪: \(ready ? "是" : "否")",
         ]
+        if let decryptCheck {
+            lines.append(decryptCheck.text())
+        }
         if let storeError, !storeError.isEmpty {
             lines.append("数据库错误: \(storeError)")
         }
