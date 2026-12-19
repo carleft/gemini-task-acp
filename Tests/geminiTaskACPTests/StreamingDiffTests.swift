@@ -21,6 +21,7 @@ final class StreamingDiffTests {
         testChineseTailRewriteThenGrowth()
         testEmojiAndNewlineTailRewriteStayClean()
         testEmptyGlitchDoesNotWipeValidText()
+        testGoldenTraceThoughtChunksStayDelimited()
     }
 
     func testDiffPrefixGlitchAndFinish() {
@@ -157,21 +158,37 @@ final class StreamingDiffTests {
 
         // Distinct steps emit separate messageIds so ACP clients do not collapse them into one block.
         var chunked = ThoughtStream(idPrefix: "thought-t1")
+        var concatenated = ""
+        func take(_ chunks: [ThoughtChunk]) {
+            concatenated += chunks.map(\.text).joined()
+        }
+        let firstChunks = chunked.pushChunks("Browsing online to check current Mac mini M6 prices in China")
         XCTAssertEqual(
-            chunked.pushChunks("Browsing online to check current Mac mini M6 prices in China"),
+            firstChunks,
             [ThoughtChunk(messageId: "thought-t1-1", text: "Browsing online to check current Mac mini M6 prices in China")]
         )
-        XCTAssertEqual(
-            chunked.pushChunks(
-                "Browsing online to check current Mac mini M6 prices in China\nGoogle Search"
-            ),
-            [ThoughtChunk(messageId: "thought-t1-2", text: "Google Search")]
+        take(firstChunks)
+        let secondChunks = chunked.pushChunks(
+            "Browsing online to check current Mac mini M6 prices in China\nGoogle Search"
         )
         XCTAssertEqual(
-            chunked.pushChunks(
-                "Browsing online to find current Mac mini M6 pricing in China\nGoogle Search"
-            ),
-            [ThoughtChunk(messageId: "thought-t1-3", text: "Browsing online to find current Mac mini M6 pricing in China")]
+            secondChunks,
+            [ThoughtChunk(messageId: "thought-t1-2", text: "\n\nGoogle Search")]
+        )
+        take(secondChunks)
+        let thirdChunks = chunked.pushChunks(
+            "Browsing online to find current Mac mini M6 pricing in China\nGoogle Search"
+        )
+        XCTAssertEqual(
+            thirdChunks,
+            [ThoughtChunk(messageId: "thought-t1-3", text: "\n\nBrowsing online to find current Mac mini M6 pricing in China")]
+        )
+        take(thirdChunks)
+        XCTAssertEqual(
+            concatenated,
+            "Browsing online to check current Mac mini M6 prices in China"
+                + "\n\nGoogle Search"
+                + "\n\nBrowsing online to find current Mac mini M6 pricing in China"
         )
         // Multiple new lines in one snapshot split into separate chunks with clean text.
         XCTAssertEqual(
@@ -179,8 +196,8 @@ final class StreamingDiffTests {
                 "Searching online for December pricing details\nBrowsing JD online"
             ),
             [
-                ThoughtChunk(messageId: "thought-t1-4", text: "Searching online for December pricing details"),
-                ThoughtChunk(messageId: "thought-t1-5", text: "Browsing JD online"),
+                ThoughtChunk(messageId: "thought-t1-4", text: "\n\nSearching online for December pricing details"),
+                ThoughtChunk(messageId: "thought-t1-5", text: "\n\nBrowsing JD online"),
             ]
         )
         // In-place suffix growth reuses the previous step's messageId.
@@ -193,15 +210,26 @@ final class StreamingDiffTests {
         XCTAssertEqual(
             chunked.pushChunks("Checking official Apple stores\nBrowsing JD online to check December prices in China"),
             [
-                ThoughtChunk(messageId: "thought-t1-6", text: "Checking official Apple stores"),
+                ThoughtChunk(messageId: "thought-t1-6", text: "\n\nChecking official Apple stores"),
                 ThoughtChunk(messageId: "thought-t1-5", text: " in China"),
             ]
         )
         // Repeated step later gets a fresh messageId.
         XCTAssertEqual(
             chunked.pushChunks("Google Search"),
-            [ThoughtChunk(messageId: "thought-t1-7", text: "Google Search")]
+            [ThoughtChunk(messageId: "thought-t1-7", text: "\n\nGoogle Search")]
         )
+
+        // DB snapshots can drop a line and restore it; turn-wide dedup must not re-emit.
+        var dbDedup = ThoughtStream(idPrefix: "thought-db", dedupAcrossTurn: true)
+        XCTAssertEqual(
+            dbDedup.pushChunks("Generating one hundred random numbers"),
+            [ThoughtChunk(messageId: "thought-db-1", text: "Generating one hundred random numbers")]
+        )
+        XCTAssertEqual(dbDedup.pushChunks("Drafting 100 random numbers for your request"), [
+            ThoughtChunk(messageId: "thought-db-2", text: "\n\nDrafting 100 random numbers for your request"),
+        ])
+        XCTAssertEqual(dbDedup.pushChunks("Generating one hundred random numbers"), [])
     }
 
     func testFoldHeaderAndEndGate() {
@@ -1042,5 +1070,25 @@ final class StreamingDiffTests {
         let grown = engine.push(StreamSample(text: "完整回复正文还在继续写下去", stopVisible: false, byteSize: 28, now: 0.3))
         XCTAssertEqual(grown.delta, "下去")
         XCTAssertEqual(grown.emitted, "完整回复正文还在继续写下去")
+    }
+
+    func testGoldenTraceThoughtChunksStayDelimited() {
+        let line1 = "Generating one hundred random numbers"
+        let line2 = "Drafting 100 random numbers for your request"
+        let line3 = "Generated a sequence of one hundred unique random numbers."
+        var stream = ThoughtStream(idPrefix: "thought-0b38f3c2", dedupAcrossTurn: true)
+        let chunk1 = stream.pushChunks(line1)
+        XCTAssertEqual(chunk1, [ThoughtChunk(messageId: "thought-0b38f3c2-1", text: line1)])
+        let chunk2 = stream.pushChunks("\(line2)\n\(line1)")
+        XCTAssertEqual(chunk2, [ThoughtChunk(messageId: "thought-0b38f3c2-2", text: "\n\n" + line2)])
+        let chunk3 = stream.pushChunks("\(line2)\n\(line1)\n\(line3)")
+        XCTAssertEqual(chunk3, [ThoughtChunk(messageId: "thought-0b38f3c2-3", text: "\n\n" + line3)])
+        let concatenated = (chunk1 + chunk2 + chunk3).map(\.text).joined()
+        XCTAssertEqual(concatenated, line1 + "\n\n" + line2 + "\n\n" + line3)
+        XCTAssertFalse(concatenated.contains(line1 + line2), "adjacent thoughts must not glue together")
+        XCTAssertEqual(concatenated.components(separatedBy: line1).count - 1, 1)
+        XCTAssertEqual(concatenated.components(separatedBy: line2).count - 1, 1)
+        XCTAssertEqual(concatenated.components(separatedBy: line3).count - 1, 1)
+        XCTAssertEqual(stream.history, concatenated)
     }
 }

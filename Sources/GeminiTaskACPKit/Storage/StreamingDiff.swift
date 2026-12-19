@@ -65,6 +65,7 @@ struct ThoughtChunk: Equatable {
 /// into one run-on preview block.
 struct ThoughtStream: Equatable {
     private let idPrefix: String
+    private let dedupAcrossTurn: Bool
     private(set) var history = ""
     private var previousLines: [String] = []
     private var lastEmittedLine = ""
@@ -72,9 +73,12 @@ struct ThoughtStream: Equatable {
     private var nextSequence = 0
     private var hasRealStep = false
     private var emittedPlaceholder = false
+    private var hasEmittedAny = false
+    private var emittedLineSet: Set<String> = []
 
-    init(idPrefix: String = "thought") {
+    init(idPrefix: String = "thought", dedupAcrossTurn: Bool = false) {
         self.idPrefix = idPrefix
+        self.dedupAcrossTurn = dedupAcrossTurn
     }
 
     mutating func push(_ current: String) -> String {
@@ -104,6 +108,10 @@ struct ThoughtStream: Equatable {
                 carried.remove(at: index)
                 continue
             }
+            // DB snapshots can drop a line for one poll and then restore it.
+            if dedupAcrossTurn, emittedLineSet.contains(line) {
+                continue
+            }
             if StreamingDiffEngine.isPlaceholder(line) {
                 if hasRealStep || hasRealInSnapshot || emittedPlaceholder { continue }
                 emittedPlaceholder = true
@@ -127,6 +135,8 @@ struct ThoughtStream: Equatable {
                     } else {
                         history += history.isEmpty ? line : "\n\n" + line
                     }
+                    hasEmittedAny = true
+                    if dedupAcrossTurn { emittedLineSet.insert(line) }
                 }
                 lastEmittedLine = line
                 lastEmittedID = priorID
@@ -137,10 +147,13 @@ struct ThoughtStream: Equatable {
 
             nextSequence += 1
             let messageId = "\(idPrefix)-\(nextSequence)"
-            chunks.append(ThoughtChunk(messageId: messageId, text: line))
+            let text = hasEmittedAny ? "\n\n" + line : line
+            chunks.append(ThoughtChunk(messageId: messageId, text: text))
             history += history.isEmpty ? line : "\n\n" + line
             lastEmittedLine = line
             lastEmittedID = messageId
+            hasEmittedAny = true
+            if dedupAcrossTurn { emittedLineSet.insert(line) }
             if !StreamingDiffEngine.isPlaceholder(line) { hasRealStep = true }
         }
         return chunks

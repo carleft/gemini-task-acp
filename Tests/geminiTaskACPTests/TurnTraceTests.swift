@@ -9,6 +9,7 @@ final class TurnTraceTests {
         try testSymlinkRefusalOnLastTrace()
         try testObservationDedupAndChangeKinds()
         try testTurnExecutorWritesHoldbackReflowAndExactClientAnswer()
+        try testGoldenTraceThoughtOrderDriftAndMessageIds()
     }
 
     func testDefaultOffCreatesZeroFiles() throws {
@@ -275,6 +276,101 @@ final class TurnTraceTests {
         XCTAssertTrue(types.contains("acp_send"))
         let thoughtSends = sends.filter { ($0["kind"] as? String) == "agent_thought_chunk" }
         XCTAssertFalse(thoughtSends.isEmpty, "expected thought chunks in the trace")
+        XCTAssertTrue(
+            thoughtSends.allSatisfy { ($0["messageId"] as? String)?.isEmpty == false },
+            "thought acp_send events must include messageId"
+        )
+    }
+
+    func testGoldenTraceThoughtOrderDriftAndMessageIds() throws {
+        XCTAssertFalse(TurnTrace.detectThoughtOrderDrift(thoughts: ["B"], seen: []))
+        XCTAssertFalse(TurnTrace.detectThoughtOrderDrift(thoughts: ["A", "B"], seen: ["A"]))
+        XCTAssertTrue(TurnTrace.detectThoughtOrderDrift(thoughts: ["A", "B"], seen: ["B"]))
+
+        let line1 = "Generating one hundred random numbers"
+        let line2 = "Drafting 100 random numbers for your request"
+        let line3 = "Generated a sequence of one hundred unique random numbers."
+        let frames = [
+            [line1],
+            [line2, line1],
+            [line2, line1, line3],
+        ]
+        let root = try makeTempDir("trace-golden")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tracer = TurnTrace(
+            logDir: root.path,
+            env: ["GEMINI_TASK_ACP_TRACE_CONTENT": "1"]
+        )
+        tracer.begin(
+            sessionId: "sess-golden",
+            chatUUID: "c_golden",
+            prompt: "generate 100 random numbers",
+            turnId: "0b38f3c2",
+            replySourceMode: "db"
+        )
+        var stream = ThoughtStream(idPrefix: "thought-0b38f3c2", dedupAcrossTurn: true)
+        var emittedChunks: [ThoughtChunk] = []
+        for (index, thoughts) in frames.enumerated() {
+            tracer.recordObservation(TurnObservation(
+                thoughtText: thoughts.joined(separator: "\n"),
+                markdown: "",
+                stopVisible: true,
+                byteSize: index + 1,
+                replyFromDB: true,
+                thoughts: thoughts,
+                thoughtField21Count: thoughts.count
+            ))
+            let chunks = stream.pushChunks(thoughts.joined(separator: "\n"))
+            emittedChunks.append(contentsOf: chunks)
+            for chunk in chunks {
+                tracer.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
+            }
+        }
+        tracer.recordTurnEnd(
+            stopReason: "end_turn",
+            because: "settled",
+            sample: TurnObservation(
+                thoughtText: frames[2].joined(separator: "\n"),
+                markdown: "done",
+                stopVisible: false,
+                byteSize: 4,
+                replyFromDB: true,
+                thoughts: frames[2],
+                thoughtField21Count: 3
+            )
+        )
+
+        XCTAssertEqual(emittedChunks.count, 3)
+        XCTAssertEqual(emittedChunks[0].text, line1)
+        XCTAssertEqual(emittedChunks[1].text, "\n\n" + line2)
+        XCTAssertEqual(emittedChunks[2].text, "\n\n" + line3)
+
+        let events = try readJSONL(root.appendingPathComponent("last-trace.jsonl").path)
+        let observations = events.filter { $0["type"] as? String == "observation_change" }
+        XCTAssertEqual(observations.count, 3)
+        XCTAssertEqual(observations[0]["thoughtField21Count"] as? Int, 1)
+        XCTAssertEqual(observations[1]["thoughtField21Count"] as? Int, 2)
+        XCTAssertEqual(observations[2]["thoughtField21Count"] as? Int, 3)
+        XCTAssertEqual(observations[1]["thoughts"] as? [String], [line2, line1])
+
+        let sends = events.filter { ($0["type"] as? String) == "acp_send" }
+        XCTAssertEqual(sends.count, 3)
+        XCTAssertEqual(sends[0]["text"] as? String, line1)
+        XCTAssertEqual(sends[1]["text"] as? String, "\n\n" + line2)
+        XCTAssertEqual(sends[2]["text"] as? String, "\n\n" + line3)
+        XCTAssertEqual(sends[0]["messageId"] as? String, "thought-0b38f3c2-1")
+        XCTAssertEqual(sends[1]["messageId"] as? String, "thought-0b38f3c2-2")
+        XCTAssertEqual(sends[2]["messageId"] as? String, "thought-0b38f3c2-3")
+
+        let end = events.last { $0["type"] as? String == "turn_end" }
+        let clientThoughts = end?["finalClientThoughts"] as? String ?? ""
+        XCTAssertEqual(clientThoughts, line1 + "\n\n" + line2 + "\n\n" + line3)
+        XCTAssertFalse(clientThoughts.contains(line1 + line2), "adjacent thoughts must not glue together")
+        XCTAssertEqual(clientThoughts.components(separatedBy: line1).count - 1, 1)
+        XCTAssertEqual(clientThoughts.components(separatedBy: line2).count - 1, 1)
+        XCTAssertEqual(clientThoughts.components(separatedBy: line3).count - 1, 1)
+        let drift = end?["thoughtOrderDrift"] as? Bool ?? ((end?["thoughtOrderDrift"] as? NSNumber)?.boolValue ?? false)
+        XCTAssertTrue(drift, "prepended thought line must set thoughtOrderDrift")
     }
 
     private func makeTempDir(_ name: String) throws -> URL {

@@ -40,6 +40,8 @@ final class TurnTrace {
     private var thoughtChunkCount = 0
     private var answerChunkCount = 0
     private var reflowCount = 0
+    private var seenThoughtLines: Set<String> = []
+    private var thoughtOrderDrift = false
 
     init(
         logDir: String? = nil,
@@ -117,6 +119,14 @@ final class TurnTrace {
         lastAnswer = sample.markdown
         lastThoughtText = sample.thoughtText
         lastThoughts = Self.thoughtLines(sample)
+        if !lastThoughts.isEmpty {
+            if Self.detectThoughtOrderDrift(thoughts: lastThoughts, seen: seenThoughtLines) {
+                thoughtOrderDrift = true
+            }
+            for line in lastThoughts {
+                seenThoughtLines.insert(line)
+            }
+        }
         var payload: [String: Any] = commonFields(type: "observation_change")
         payload["seq"] = observationSeq
         payload["source"] = Self.observationSource(sample)
@@ -141,6 +151,7 @@ final class TurnTrace {
         payload["rowCount"] = sample.rowCount
         payload["latestRowPK"] = sample.latestRowPK.map { NSNumber(value: $0) } ?? NSNull()
         payload["unknownVarints"] = sample.unknownVarints ?? NSNull()
+        payload["thoughtField21Count"] = sample.thoughtField21Count
         writeLocked(payload)
     }
 
@@ -170,7 +181,7 @@ final class TurnTrace {
         writeLocked(payload)
     }
 
-    func recordAcpSend(kind: String, text: String, reflowed: Bool = false) {
+    func recordAcpSend(kind: String, text: String, reflowed: Bool = false, messageId: String? = nil) {
         gate.lock()
         defer { gate.unlock() }
         if kind == "agent_message_chunk" {
@@ -199,6 +210,7 @@ final class TurnTrace {
         payload["deltaLen"] = text.count
         payload["cumulativeLen"] = cumulative
         payload["reflowed"] = reflowed
+        payload["messageId"] = messageId.map { $0 as Any } ?? NSNull()
         payload["obsSeq"] = observationSeq > 0 ? observationSeq : NSNull()
         writeLocked(payload)
     }
@@ -228,6 +240,7 @@ final class TurnTrace {
         payload["finalWasStopped"] = observed?.wasStopped ?? false
         payload["finalActivityBlockCount"] = observed?.activityBlockCount ?? 0
         payload["finalOperationCount"] = observed?.operationCount ?? 0
+        payload["thoughtOrderDrift"] = thoughtOrderDrift
         writeLocked(payload)
         closeFiles()
         enabled = false
@@ -276,6 +289,8 @@ final class TurnTrace {
         thoughtChunkCount = 0
         answerChunkCount = 0
         reflowCount = 0
+        seenThoughtLines = []
+        thoughtOrderDrift = false
         archivePath = ""
         lastTracePath = ""
     }
@@ -418,6 +433,20 @@ final class TurnTrace {
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+    }
+
+    /// True when an already-seen thought line sits after a newly inserted line,
+    /// e.g. `[B] -> [A, B]`.
+    static func detectThoughtOrderDrift(thoughts: [String], seen: Set<String>) -> Bool {
+        var sawNew = false
+        for line in thoughts {
+            if seen.contains(line) {
+                if sawNew { return true }
+            } else {
+                sawNew = true
+            }
+        }
+        return false
     }
 
     static func diffKind(_ update: StreamUpdate) -> String? {
@@ -588,6 +617,7 @@ private struct ObservationFingerprint: Equatable {
     var rowCount: Int
     var latestRowPK: Int64?
     var unknownVarints: String?
+    var thoughtField21Count: Int
 
     init(_ sample: TurnObservation) {
         source = TurnTrace.observationSource(sample)
@@ -609,6 +639,7 @@ private struct ObservationFingerprint: Equatable {
         rowCount = sample.rowCount
         latestRowPK = sample.latestRowPK
         unknownVarints = sample.unknownVarints
+        thoughtField21Count = sample.thoughtField21Count
     }
 }
 
