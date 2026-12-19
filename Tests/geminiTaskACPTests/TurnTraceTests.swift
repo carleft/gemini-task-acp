@@ -204,8 +204,8 @@ final class TurnTraceTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let cwd = root.appendingPathComponent("home/scratch/trace")
         try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
-        let firstAnswer = "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
-        let rewritten = "ZZZZ rewritten body that is long enough"
+        let firstAnswer = "stable completed line\nunfinished tail"
+        let rewritten = "stable completed line\nrewritten unfinished tail"
         var finished = false
         var emitted = ""
         var lastTurnLog = ""
@@ -215,7 +215,6 @@ final class TurnTraceTests {
             "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
             "GEMINI_TASK_ACP_TURN_TIMEOUT": "6",
             "GEMINI_TASK_ACP_TRACE_CONTENT": "1",
-            "GEMINI_TASK_ACP_REPLY_SOURCE": "ax",
         ]) {
             let transport = RecordingTransport()
             let server = AcpSessionServer(
@@ -261,10 +260,6 @@ final class TurnTraceTests {
         let heldTail = holdbacks.first?["heldTail"] as? String ?? ""
         XCTAssertFalse(heldTail.isEmpty, "holdback must record the exact heldTail")
         XCTAssertTrue(firstAnswer.hasSuffix(heldTail) || rewritten.hasSuffix(heldTail), heldTail)
-        let reflows = events.filter {
-            ($0["type"] as? String) == "diff_decision" && ($0["kind"] as? String) == "reflow"
-        }
-        XCTAssertFalse(reflows.isEmpty, "expected a reflow decision")
         let sends = events.filter { ($0["type"] as? String) == "acp_send" }
         let answerChunks = sends.filter { ($0["kind"] as? String) == "agent_message_chunk" }
         let joined = answerChunks.compactMap { $0["text"] as? String }.joined()
@@ -519,7 +514,9 @@ private final class HoldbackReflowDriver: AgentDriver {
                 markdown: "",
                 hasCopyResponse: false,
                 stopVisible: true,
-                byteSize: 1
+                byteSize: 1,
+                replyFromDB: true,
+                dbCompletion: .streaming
             )
         }
         if elapsed < 0.28 {
@@ -528,7 +525,9 @@ private final class HoldbackReflowDriver: AgentDriver {
                 markdown: firstAnswer,
                 hasCopyResponse: false,
                 stopVisible: true,
-                byteSize: firstAnswer.count
+                byteSize: firstAnswer.count,
+                replyFromDB: true,
+                dbCompletion: .streaming
             )
         }
         if elapsed < 0.55 {
@@ -537,15 +536,19 @@ private final class HoldbackReflowDriver: AgentDriver {
                 markdown: rewritten,
                 hasCopyResponse: false,
                 stopVisible: true,
-                byteSize: rewritten.count
+                byteSize: rewritten.count,
+                replyFromDB: true,
+                dbCompletion: .streaming
             )
         }
         return TurnObservation(
             thoughtText: "planning the rewrite",
             markdown: rewritten,
-            hasCopyResponse: true,
+            hasCopyResponse: false,
             stopVisible: false,
-            byteSize: rewritten.count
+            byteSize: rewritten.count,
+            replyFromDB: true,
+            dbCompletion: .complete
         )
     }
     func resolveToolCard(allow: Bool) -> Bool {

@@ -16,7 +16,7 @@ struct EnvironmentReport: Equatable {
     var connectedFolders: [String] = []
     var model: String?
     var notes: [String] = []
-    var replySourceMode: String = RuntimeConfig.replySource().rawValue
+    var replySourceMode: String = "db"
     var decryptCheck: DecryptCheckReport? = nil
 
     var ready: Bool {

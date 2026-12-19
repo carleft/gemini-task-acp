@@ -1,11 +1,5 @@
 import Foundation
 
-enum ReplySourceMode: String, Equatable {
-    case auto
-    case db
-    case ax
-}
-
 enum RuntimeConfig {
     /// `GEMINI_TASK_ACP_*` wins. `GEMDEX_*` remains as a fallback for older shells.
     static func first(_ keys: [String], environment: [String: String]) -> (key: String, value: String)? {
@@ -47,18 +41,6 @@ enum RuntimeConfig {
         return seconds
     }
 
-    /// `GEMINI_TASK_ACP_REPLY_SOURCE` (`auto` / `db` / `ax`). Case-insensitive. Default `.auto`.
-    static func replySource(environment: [String: String] = ProcessInfo.processInfo.environment) -> ReplySourceMode {
-        guard let raw = first(
-            ["GEMINI_TASK_ACP_REPLY_SOURCE", "GEMDEX_REPLY_SOURCE"],
-            environment: environment
-        )?.value.lowercased(),
-        let mode = ReplySourceMode(rawValue: raw) else {
-            return .auto
-        }
-        return mode
-    }
-
     /// `GEMINI_TASK_ACP_DB_SETTLE` in seconds. DB flushes land every 0.7–2s, so the default is 2s.
     static func dbSettleInterval(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = first(
@@ -79,19 +61,6 @@ enum RuntimeConfig {
         let seconds = TimeInterval(raw),
         seconds > 0 else { return 0.15 }
         return seconds
-    }
-
-    /// `GEMINI_TASK_ACP_DB_THOUGHTS` — default `true`. `0` / `false` / `no` / `off` disables DB thoughts.
-    static func dbThoughtsEnabled(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        guard let raw = first(["GEMINI_TASK_ACP_DB_THOUGHTS"], environment: environment)?.value.lowercased() else {
-            return true
-        }
-        switch raw {
-        case "0", "false", "no", "off":
-            return false
-        default:
-            return true
-        }
     }
 
     /// `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` — `0` / `false` / `no` disables interactive Keychain prompts.

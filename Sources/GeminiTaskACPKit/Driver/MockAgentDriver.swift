@@ -138,21 +138,25 @@ final class MockAgentDriver: AgentDriver {
                     ? "Locating your ai folder to list your local engineering projects\n查找电脑上名为 ai 的文件夹"
                     : "Thinking it through",
                 markdown: "",
-                hasCopyResponse: folder,
-                stopVisible: !folder,
+                hasCopyResponse: false,
+                stopVisible: true,
                 byteSize: bytes,
                 approval: pendingApproval,
-                error: nil
+                error: nil,
+                replyFromDB: true,
+                dbCompletion: .streaming
             )
         }
         if let stallUntil, Date() < stallUntil {
             return TurnObservation(
                 thoughtText: "Locating your ai folder to list your local engineering projects",
                 markdown: "",
-                hasCopyResponse: true,
-                stopVisible: false,
+                hasCopyResponse: false,
+                stopVisible: true,
                 byteSize: bytes,
-                error: nil
+                error: nil,
+                replyFromDB: true,
+                dbCompletion: .streaming
             )
         }
         if stallUntil != nil {
@@ -164,7 +168,16 @@ final class MockAgentDriver: AgentDriver {
         if streaming, pendingApproval == nil, phase < 2, !folder {
             phase += 1
             let step = phase == 1 ? "Thinking it through" : "Listing your T3 files..."
-            return TurnObservation(thoughtText: step, markdown: "", hasCopyResponse: false, stopVisible: true, byteSize: bytes, error: nil)
+            return TurnObservation(
+                thoughtText: step,
+                markdown: "",
+                hasCopyResponse: false,
+                stopVisible: true,
+                byteSize: bytes,
+                error: nil,
+                replyFromDB: true,
+                dbCompletion: .streaming
+            )
         }
         if streaming, pendingApproval == nil, Date() >= nextChunk, !pending.isEmpty {
             shown += pending.removeFirst()
@@ -178,10 +191,12 @@ final class MockAgentDriver: AgentDriver {
         return TurnObservation(
             thoughtText: folder ? "Checking project folders in the AI directory" : "Listing your T3 files...",
             markdown: shown,
-            hasCopyResponse: !shown.isEmpty && !stopVisible,
+            hasCopyResponse: false,
             stopVisible: stopVisible,
             byteSize: bytes,
-            error: nil
+            error: nil,
+            replyFromDB: true,
+            dbCompletion: stopVisible ? .streaming : .complete
         )
     }
 

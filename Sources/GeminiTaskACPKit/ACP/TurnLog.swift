@@ -42,11 +42,9 @@ final class TurnLog {
             chatUUID: chatUUID,
             prompt: prompt,
             turnId: String(UUID().uuidString.prefix(8)).lowercased(),
-            replySource: RuntimeConfig.replySource().rawValue,
-            tailHoldback: 24,
+            replySource: "db",
             dbSettle: RuntimeConfig.dbSettleInterval(),
-            dbCompleteSettle: RuntimeConfig.dbCompleteSettleInterval(),
-            dbThoughts: RuntimeConfig.dbThoughtsEnabled()
+            dbCompleteSettle: RuntimeConfig.dbCompleteSettleInterval()
         )
     }
 
@@ -56,10 +54,8 @@ final class TurnLog {
         prompt: String,
         turnId: String,
         replySource: String,
-        tailHoldback: Int,
         dbSettle: TimeInterval,
         dbCompleteSettle: TimeInterval,
-        dbThoughts: Bool,
         startedAt: Date = Date()
     ) {
         gate.lock()
@@ -70,8 +66,7 @@ final class TurnLog {
         let stamp = Self.archiveStamp(turnStartedAt ?? Date())
         let turnsDir = (logDir as NSString).appendingPathComponent("turns")
         archivePath = (turnsDir as NSString).appendingPathComponent("\(stamp)-\(shortId).log")
-        let thoughts = dbThoughts ? 1 : 0
-        let line = "begin session/prompt turnId=\(shortId) sessionId=\(sessionId) chatUUID=\(chatUUID) promptLen=\(prompt.count) replySource=\(replySource) tailHoldback=\(tailHoldback) dbSettle=\(Self.seconds(dbSettle)) dbCompleteSettle=\(Self.seconds(dbCompleteSettle)) dbThoughts=\(thoughts)"
+        let line = "begin session/prompt turnId=\(shortId) sessionId=\(sessionId) chatUUID=\(chatUUID) promptLen=\(prompt.count) replySource=\(replySource) buffering=line dbSettle=\(Self.seconds(dbSettle)) dbCompleteSettle=\(Self.seconds(dbCompleteSettle))"
         write(line, truncate: true)
         pruneArchives(in: turnsDir)
     }

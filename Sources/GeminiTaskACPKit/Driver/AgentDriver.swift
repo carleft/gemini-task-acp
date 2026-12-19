@@ -58,7 +58,6 @@ protocol AgentDriver: AnyObject {
     /// Moves Gemini into working state (existing chat or New Chat + Task mode) and probes available models.
     func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult
     func resolveToolCard(allow: Bool) -> Bool
-    func setPromptEnvelopeMatcher(_ matcher: @escaping (String) -> Bool)
     func stopConversation(chatUUID: String) -> Bool
     func renameConversation(chatUUID: String, title: String) -> Bool
     func renameFailure() -> String
@@ -75,7 +74,6 @@ extension AgentDriver {
         }
     }
     func endObservation() {}
-    func setPromptEnvelopeMatcher(_ matcher: @escaping (String) -> Bool) {}
     func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
         _ = existingChatUUID
         _ = mountDir

@@ -372,7 +372,8 @@ enum ChatMessageProto {
     }
 
     private struct ParsedThinkingState {
-        var lines: [String] = []
+        var stepLines: [String] = []
+        var liveStatusLines: [String] = []
     }
 
     private struct ParsedRemyState {
@@ -501,7 +502,7 @@ enum ChatMessageProto {
                        let stateData = nestedSlice(data, base: base, range: range) {
                         decodedThinkingInstances += 1
                         if let parsed = decodeThinkingState(stateData, depth: 1) {
-                            mergeThoughtLines(parsed.lines, into: &thinkingLines, seen: &seenThinking)
+                            mergeThoughtLines(parsed.stepLines, into: &thinkingLines, seen: &seenThinking)
                         }
                     }
                 case 28:
@@ -684,8 +685,8 @@ enum ChatMessageProto {
             switch field {
             case 1, 2, 4:
                 if let line = bestEffortUTF8(data, range: range),
-                   result.lines.count < maxThoughtLines {
-                    result.lines.append(cappedThoughtLine(line))
+                   result.liveStatusLines.count < maxThoughtLines {
+                    result.liveStatusLines.append(cappedThoughtLine(line))
                 }
             case 7:
                 guard let thoughts = nestedSlice(data, range: range) else { return }
@@ -718,8 +719,8 @@ enum ChatMessageProto {
                     }
                 }
                 if parsedThoughts {
-                    for line in stepLines where result.lines.count < maxThoughtLines {
-                        result.lines.append(line)
+                    for line in stepLines where result.stepLines.count < maxThoughtLines {
+                        result.stepLines.append(line)
                     }
                 }
             default:

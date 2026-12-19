@@ -20,7 +20,7 @@ final class TurnTrace {
     var thoughtChunks = 0
     var reflows = 0
     var thoughtLen = 0
-    var source = "ax"
+    var source = "db"
 
     private var enabled = false
     private var archivePath = ""
@@ -399,7 +399,6 @@ final class TurnTrace {
     }
 
     static func observationSource(_ sample: TurnObservation) -> String {
-        if !sample.replyFromDB { return "ax" }
         let diagnostic = sample.dbDiagnostic ?? ""
         let pending = diagnostic == "no-new-row"
             || diagnostic == "transient-error"

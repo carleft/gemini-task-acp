@@ -68,7 +68,7 @@ extension AcpSessionServer {
         let prompt = firstTurn && !scratchFirstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(text)" : text
         let environment = ProcessInfo.processInfo.environment
         let turnId = String(UUID().uuidString.prefix(8)).lowercased()
-        let replySource = RuntimeConfig.replySource(environment: environment).rawValue
+        let replySource = "db"
         let trace = TurnTrace()
         let turnStart = Date()
         turnLog.begin(
@@ -77,10 +77,8 @@ extension AcpSessionServer {
             prompt: text,
             turnId: turnId,
             replySource: replySource,
-            tailHoldback: answerTailHoldback,
             dbSettle: RuntimeConfig.dbSettleInterval(environment: environment),
             dbCompleteSettle: RuntimeConfig.dbCompleteSettleInterval(environment: environment),
-            dbThoughts: RuntimeConfig.dbThoughtsEnabled(environment: environment),
             startedAt: turnStart
         )
         let chatUUID: String
@@ -159,10 +157,10 @@ extension AcpSessionServer {
         let turnTag = "t\(stored.turnCount)-\(turnId)"
         var thought = ThoughtStream(
             idPrefix: "thought-\(turnTag)",
-            dedupAcrossTurn: replySource != "ax"
+            dedupAcrossTurn: true
         )
         let answerMessageID = "msg-\(turnTag)"
-        var answer = StreamingDiffEngine(tailHoldback: answerTailHoldback)
+        var answer = StreamingDiffEngine()
         var hasEmittedAnswerChunk = false
         var gate = TurnEndGate()
         var permissions = PermissionGate()
@@ -180,7 +178,7 @@ extension AcpSessionServer {
             }
             let sample = driver.observation(chatUUID: chatUUID)
             trace.polls += 1
-            trace.source = sample.replyFromDB ? "db" : "ax"
+            trace.source = TurnTrace.observationSource(sample)
             trace.thoughtLen = max(trace.thoughtLen, sample.thoughtText.count)
             trace.recordObservation(sample)
             if trace.polls == 1 {
@@ -189,7 +187,7 @@ extension AcpSessionServer {
             let now = Date().timeIntervalSince1970
             if Date().timeIntervalSince(lastLog) > 2 {
                 lastLog = Date()
-                StderrLog.write("observe thought=\(sample.thoughtText.count) answer=\(sample.markdown.count) copy=\(sample.hasCopyResponse) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.approval?.target ?? "-") error=\(sample.error ?? "-")")
+                StderrLog.write("observe thought=\(sample.thoughtText.count) answer=\(sample.markdown.count) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.approval?.target ?? "-") error=\(sample.error ?? "-")")
             }
             if let error = sample.error {
                 turnLog.event(observationLine(sample, emittedLen: answer.emitted.count, authLen: answer.authoritative.count, held: max(0, answer.authoritative.count - answer.emitted.count)), dedupe: false)
@@ -250,7 +248,7 @@ extension AcpSessionServer {
             if readyToFinish(sample, update: update, gate: &gate, now: now) {
                 let finalSample = driver.observation(chatUUID: chatUUID)
                 trace.polls += 1
-                trace.source = finalSample.replyFromDB ? "db" : "ax"
+                trace.source = TurnTrace.observationSource(finalSample)
                 trace.thoughtLen = max(trace.thoughtLen, finalSample.thoughtText.count)
                 trace.recordObservation(finalSample)
                 let finalNow = Date().timeIntervalSince1970
@@ -271,7 +269,7 @@ extension AcpSessionServer {
                     thought: &thought,
                     answer: &answer,
                     now: finalNow,
-                    commitReflow: true,
+                    commitFinal: true,
                     hasEmittedAnswerChunk: &hasEmittedAnswerChunk,
                     trace: trace
                 )
@@ -284,7 +282,7 @@ extension AcpSessionServer {
                         thought: &thought,
                         answer: &answer,
                         now: Date().timeIntervalSince1970,
-                        commitReflow: true,
+                        commitFinal: true,
                         hasEmittedAnswerChunk: &hasEmittedAnswerChunk,
                         trace: trace
                     )
@@ -338,7 +336,7 @@ extension AcpSessionServer {
                     } else {
                         because = "empty-settled"
                     }
-                } else if finalSample.replyFromDB {
+                } else {
                     switch finalSample.dbCompletion {
                     case .complete:
                         because = "db-complete"
@@ -347,10 +345,6 @@ extension AcpSessionServer {
                     case .streaming, .unknown:
                         because = "db-settled"
                     }
-                } else if finalSample.hasCopyResponse {
-                    because = "copy-settled"
-                } else {
-                    because = "settled"
                 }
                 logConfirmRead(sample: finalSample, update: finalUpdate)
                 return ended(&stored, prompt: text, because: because, sample: finalSample, answer: answer, trace: trace)
@@ -381,7 +375,7 @@ extension AcpSessionServer {
         return .stop("end_turn", renamePrompt: prompt)
     }
     func pollTimeout(for sample: TurnObservation) -> TimeInterval {
-        if sample.stopVisible || sample.hasCopyResponse || !sample.markdown.isEmpty {
+        if sample.stopVisible || !sample.markdown.isEmpty {
             return driver.fastPollInterval
         }
         return driver.pollInterval
@@ -476,7 +470,7 @@ extension AcpSessionServer {
         thought: inout ThoughtStream,
         answer: inout StreamingDiffEngine,
         now: TimeInterval,
-        commitReflow: Bool = false,
+        commitFinal: Bool = false,
         hasEmittedAnswerChunk: inout Bool,
         trace: TurnTrace
     ) -> StreamUpdate {
@@ -496,27 +490,16 @@ extension AcpSessionServer {
             }
         }
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let fastCopy = sample.hasCopyResponse
-            && !sample.replyFromDB
-            && !sample.blocksFinish
-            && !sample.stopVisible
-            && !answerEmpty
-            && sample.approval == nil
-            && !sample.waitingForInput
         let environment = ProcessInfo.processInfo.environment
         let dbSettle = RuntimeConfig.dbSettleInterval(environment: environment)
         let dbCompleteSettle = RuntimeConfig.dbCompleteSettleInterval(environment: environment)
+        let protoFinished = sample.dbCompletion == .complete || sample.dbCompletion == .stopped
+        let reconciled = answer.emitted == answer.authoritative
         let settle: TimeInterval
-        if sample.replyFromDB {
-            let protoFinished = sample.dbCompletion == .complete || sample.dbCompletion == .stopped
-            let reconciled = answer.emitted == answer.authoritative
-            if protoFinished && reconciled && !sample.stopVisible && !sample.waitingForInput && sample.approval == nil {
-                settle = dbCompleteSettle
-            } else {
-                settle = dbSettle
-            }
+        if protoFinished && reconciled && !sample.stopVisible && !sample.waitingForInput && sample.approval == nil {
+            settle = dbCompleteSettle
         } else {
-            settle = 0.5
+            settle = dbSettle
         }
         let flushTail = sample.approval != nil || sample.waitingForInput
         let prevEmitted = answer.emitted.count
@@ -525,12 +508,11 @@ extension AcpSessionServer {
             stopVisible: sample.stopVisible || answerEmpty || sample.approval != nil,
             byteSize: sample.byteSize,
             now: now,
-            hasCopyResponse: fastCopy,
             isStreaming: (sample.stopVisible || sample.dbCompletion == .streaming)
                 && sample.approval == nil
                 && !sample.waitingForInput,
             flushTail: flushTail
-        ), settle: settle, commitReflow: commitReflow)
+        ), settle: settle, commitFinal: commitFinal)
         logDiffEvents(update: update, sample: sample, prevEmitted: prevEmitted)
         trace.recordDiffDecision(stream: "answer", update: update)
         if update.reflowed {
@@ -574,7 +556,7 @@ extension AcpSessionServer {
         )
     }
     func observationLine(_ sample: TurnObservation, emittedLen: Int? = nil, authLen: Int? = nil, held: Int? = nil) -> String {
-        let source = sample.replyFromDB ? "db" : "ax"
+        let source = TurnTrace.observationSource(sample)
         let diagnostic = sample.dbDiagnostic
         let opt = diagnosticValue(diagnostic, key: "opt")
         let rows = diagnosticValue(diagnostic, key: "rows")
@@ -588,7 +570,7 @@ extension AcpSessionServer {
         let heldChars = held ?? max(0, auth - emitted)
         let error = sample.error.map { " error=\($0)" } ?? ""
         let db = diagnostic.map { " db=\($0)" } ?? ""
-        return "obs opt=\(opt) src=\(source) stop=\(sample.stopVisible ? 1 : 0) comp=\(comp) signal=\(signal) deliv=\(deliv) goal=\(goal) rows=\(rows) answerLen=\(sample.markdown.count) emittedLen=\(emitted) authLen=\(auth) held=\(heldChars) thLen=\(sample.thoughtText.count) wait=\(sample.waitingForInput ? 1 : 0) card=\(card) lw=\(sample.lightweightAX ? 1 : 0)\(db)\(error)"
+        return "obs opt=\(opt) src=\(source) stop=\(sample.stopVisible ? 1 : 0) comp=\(comp) signal=\(signal) deliv=\(deliv) goal=\(goal) rows=\(rows) answerLen=\(sample.markdown.count) emittedLen=\(emitted) authLen=\(auth) held=\(heldChars) thLen=\(sample.thoughtText.count) wait=\(sample.waitingForInput ? 1 : 0) card=\(card)\(db)\(error)"
     }
     func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) {
         var update: [String: Any] = [
@@ -670,7 +652,7 @@ extension AcpSessionServer {
         let emittedLen = answer?.emitted.count ?? 0
         let authLen = answer?.authoritative.count ?? 0
         let thoughtLen = max(trace.thoughtLen, sample?.thoughtText.count ?? 0)
-        let src = sample.map { $0.replyFromDB ? "db" : "ax" } ?? trace.source
+        let src = sample.map { TurnTrace.observationSource($0) } ?? trace.source
         turnLog.event(
             "end stopReason=\(stopReason) because=\(because) elapsedMs=\(trace.elapsedMs()) polls=\(trace.polls) answerChunks=\(trace.answerChunks) thoughtChunks=\(trace.thoughtChunks) reflows=\(trace.reflows) emittedLen=\(emittedLen) authLen=\(authLen) thoughtLen=\(thoughtLen) src=\(src)",
             dedupe: false

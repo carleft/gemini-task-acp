@@ -203,7 +203,6 @@ final class ChatMessageDecryptor {
     private let chatStore: PersistentChatStore
     private let keystore: KeyProviding
     private let aliasProvider: () -> String?
-    private let dbThoughtsEnabled: Bool
     private let lock = NSLock()
     private var cache: [Int64: CachedDecryptEntry] = [:]
     private var cacheOrder: [Int64] = []
@@ -214,13 +213,11 @@ final class ChatMessageDecryptor {
     init(
         chatStore: PersistentChatStore,
         keystore: KeyProviding,
-        aliasProvider: @escaping () -> String? = { nil },
-        dbThoughtsEnabled: Bool = RuntimeConfig.dbThoughtsEnabled()
+        aliasProvider: @escaping () -> String? = { nil }
     ) {
         self.chatStore = chatStore
         self.keystore = keystore
         self.aliasProvider = aliasProvider
-        self.dbThoughtsEnabled = dbThoughtsEnabled
     }
 
     func release(chatUUID: String) {
@@ -321,13 +318,12 @@ final class ChatMessageDecryptor {
 
     func checkDecrypt(
         chatUUID: String? = nil,
-        mode: ReplySourceMode,
         allowInteraction: Bool = true
     ) -> DecryptCheckReport {
         let storePath = chatStore.currentPath()
         var report = DecryptCheckReport(
             ok: false,
-            mode: mode.rawValue,
+            mode: "db",
             alias: aliasProvider(),
             storePath: storePath,
             keystoreState: keystore.status().state,
@@ -416,7 +412,7 @@ final class ChatMessageDecryptor {
             cipherBytes: row.encryptedBytes.count,
             plainBytes: opened.plaintext.count,
             // ACP thoughts are f21 thinking only; f31 Remy status stays in remyStatusLines.
-            thoughtLines: dbThoughtsEnabled ? decoded.thoughtLines : [],
+            thoughtLines: decoded.thoughtLines,
             completionSignal: decoded.completionSignal,
             completenessLabel: decoded.completenessState.label,
             segmentLabel: decoded.segmentType.label,
@@ -441,7 +437,7 @@ final class ChatMessageDecryptor {
             .map(\.text)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n")
-        let thoughtText = dbThoughtsEnabled ? combinedThoughtText(rows) : ""
+        let thoughtText = combinedThoughtText(rows)
         let anyStreaming = rows.contains { $0.completionSignal == .streaming }
         let anyWaiting = rows.contains(where: \.waitingForUser)
         let anyConsent = rows.contains(where: \.hasToolConsentBlock)
@@ -587,58 +583,52 @@ final class ChatMessageDecryptor {
     }
 }
 
-struct TurnReplyState: Equatable {
-    var emittedFromDB = false
-    var lockedToAX = false
-    var lastDBSnapshot: DBReplySnapshot?
-    var lastTransientLogAt: TimeInterval = 0
-    var loggedFallback = false
-    var transientSince: TimeInterval?
-    var noNewRowStoppedSince: TimeInterval?
+/// What was already in `ChatInfo2.store` before this prompt was sent.
+struct TurnBaseline: Equatable {
+    /// Latest assistant `ZBYTESIZE` already in the store before this prompt.
+    var assistantByteSize: Int
+    /// Latest assistant `ZMESSAGEINDEX` already in the store before this prompt.
+    var dbAssistantIndex: Int? = nil
+    /// Latest assistant `Z_PK` already in the store before this prompt.
+    var dbAssistantPK: Int64? = nil
+    /// When false, DB follow-up must not query with a nil / unknown cursor.
+    var dbBaselineValid: Bool = true
+
+    static let empty = TurnBaseline(
+        assistantByteSize: 0
+    )
 }
 
-/// Mid-turn source lock for DB replies. AX remains the approval/stop source.
+struct TurnReplyState: Equatable {
+    var emittedFromDB = false
+    var lastDBSnapshot: DBReplySnapshot?
+    var lastTransientLogAt: TimeInterval = 0
+    var transientSince: TimeInterval?
+}
+
+/// Pure-DB turn observation. Streaming, thoughts, waiting, and completion all
+/// come from the decrypted chat-store row.
 enum DBTurnCoordinator {
-    static let defaultTransientGrace: TimeInterval = 15
-    static let defaultNoNewRowFallbackGrace: TimeInterval = 2.0
+    static let defaultTransientGrace: TimeInterval = 3.0
     static let deliveryFailureError = "Gemini 消息发送/返回失败"
 
     static func observation(
-        mode: ReplySourceMode,
         state: inout TurnReplyState,
         result: DBReplyReadResult,
-        thoughtText: String,
-        stopVisible: Bool,
-        approval: ApprovalRequest?,
-        waitingForInput: Bool,
-        metaByteSize: Int,
-        baselineByteSize: Int,
-        axFallback: TurnObservation,
+        approval: ApprovalRequest? = nil,
+        baselineByteSize: Int = 0,
         now: TimeInterval = CFAbsoluteTimeGetCurrent(),
         transientGrace: TimeInterval = defaultTransientGrace,
-        noNewRowFallbackGrace: TimeInterval = defaultNoNewRowFallbackGrace,
-        dbThoughtsEnabled: Bool = true,
         log: (String) -> Void = { StderrLog.write($0) }
     ) -> TurnObservation {
-        if mode == .ax || state.lockedToAX {
-            var ax = axFallback
-            ax.replyFromDB = false
-            ax.dbDiagnostic = nil
-            ax.dbCompletion = .unknown
-            return ax
-        }
-
-        let lightweightAX = axFallback.lightweightAX
-        let waitingByteSize = baselineByteSize > 0 ? baselineByteSize : metaByteSize
-
         switch result {
         case .decrypted(let snapshot):
             state.transientSince = nil
-            state.noNewRowStoppedSince = nil
             if !snapshot.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 state.emittedFromDB = true
             }
             state.lastDBSnapshot = snapshot
+            let stopVisible = snapshot.completionSignal == .streaming
             let markdownEmpty = snapshot.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let surfacedError: String?
             if snapshot.hasDeliveryFailure && snapshot.deliveryFailureRetryable {
@@ -652,78 +642,28 @@ enum DBTurnCoordinator {
             }
             return dbObservation(
                 snapshot: snapshot,
-                axThoughtText: thoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled,
-                stopVisible: stopVisible,
                 approval: approval,
-                axWaitingForInput: waitingForInput,
-                blocksFinish: false,
+                blocksFinish: snapshot.hasToolConsentBlock,
                 error: surfacedError,
-                diagnostic: snapshot.diagnosticSummary,
-                lightweightAX: lightweightAX
+                diagnostic: snapshot.diagnosticSummary
             )
 
         case .noNewRow:
             state.transientSince = nil
             if state.emittedFromDB, let held = state.lastDBSnapshot {
-                state.noNewRowStoppedSince = nil
                 return dbObservation(
                     snapshot: held,
-                    axThoughtText: thoughtText,
-                    dbThoughtsEnabled: dbThoughtsEnabled,
-                    stopVisible: stopVisible,
                     approval: approval,
-                    axWaitingForInput: waitingForInput,
+                    stopVisible: true,
                     blocksFinish: true,
                     error: nil,
-                    diagnostic: held.diagnosticSummary,
-                    lightweightAX: lightweightAX
+                    diagnostic: held.diagnosticSummary
                 )
-            }
-            if stopVisible {
-                state.noNewRowStoppedSince = nil
-                return pendingObservation(
-                    thoughtText: pendingThoughtText(thoughtText, dbThoughtsEnabled: dbThoughtsEnabled),
-                    stopVisible: stopVisible,
-                    approval: approval,
-                    waitingForInput: waitingForInput,
-                    byteSize: waitingByteSize,
-                    blocksFinish: true,
-                    diagnostic: "no-new-row",
-                    lightweightAX: lightweightAX
-                )
-            }
-            if mode == .auto,
-               !state.emittedFromDB,
-               !axFallback.blocksFinish,
-               !axFallback.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if state.noNewRowStoppedSince == nil {
-                    state.noNewRowStoppedSince = now
-                }
-                if let since = state.noNewRowStoppedSince, now - since >= noNewRowFallbackGrace {
-                    state.lockedToAX = true
-                    if !state.loggedFallback {
-                        state.loggedFallback = true
-                        log("reply source falling back to ax: db no-new-row timeout")
-                    }
-                    var ax = axFallback
-                    ax.replyFromDB = false
-                    ax.dbDiagnostic = nil
-                    ax.dbCompletion = .unknown
-                    return ax
-                }
-            } else {
-                state.noNewRowStoppedSince = nil
             }
             return pendingObservation(
-                thoughtText: pendingThoughtText(thoughtText, dbThoughtsEnabled: dbThoughtsEnabled),
-                stopVisible: stopVisible,
                 approval: approval,
-                waitingForInput: waitingForInput,
-                byteSize: waitingByteSize,
-                blocksFinish: stopVisible,
-                diagnostic: "no-new-row",
-                lightweightAX: lightweightAX
+                byteSize: baselineByteSize,
+                diagnostic: "no-new-row"
             )
 
         case .transientError(let reason):
@@ -731,29 +671,12 @@ enum DBTurnCoordinator {
                 state.transientSince = now
             }
             if let since = state.transientSince, now - since >= transientGrace {
-                if mode == .auto && !state.emittedFromDB {
-                    state.lockedToAX = true
-                    if !state.loggedFallback {
-                        state.loggedFallback = true
-                        log("reply source falling back to ax: \(reason)")
-                    }
-                    var ax = axFallback
-                    ax.replyFromDB = false
-                    ax.dbDiagnostic = nil
-                    ax.dbCompletion = .unknown
-                    return ax
-                }
                 return heldOrPending(
                     snapshot: state.lastDBSnapshot,
-                    axThoughtText: thoughtText,
-                    dbThoughtsEnabled: dbThoughtsEnabled,
-                    stopVisible: stopVisible,
                     approval: approval,
-                    axWaitingForInput: waitingForInput,
-                    fallbackByteSize: waitingByteSize,
+                    fallbackByteSize: baselineByteSize,
                     error: "DB 回复暂不可用: \(reason)",
-                    diagnostic: "transient-timeout",
-                    lightweightAX: lightweightAX
+                    diagnostic: "transient-timeout"
                 )
             }
             if now - state.lastTransientLogAt >= 2 {
@@ -762,103 +685,54 @@ enum DBTurnCoordinator {
             }
             return heldOrPending(
                 snapshot: state.lastDBSnapshot,
-                axThoughtText: thoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled,
-                stopVisible: stopVisible,
                 approval: approval,
-                axWaitingForInput: waitingForInput,
-                fallbackByteSize: waitingByteSize,
+                fallbackByteSize: baselineByteSize,
                 error: nil,
-                diagnostic: "transient-error",
-                lightweightAX: lightweightAX
+                diagnostic: "transient-error"
             )
 
         case .hardFailure(let reason):
-            if mode == .auto && !state.emittedFromDB {
-                state.lockedToAX = true
-                if !state.loggedFallback {
-                    state.loggedFallback = true
-                    log("reply source falling back to ax: \(reason)")
-                }
-                var ax = axFallback
-                ax.replyFromDB = false
-                ax.dbDiagnostic = nil
-                ax.dbCompletion = .unknown
-                return ax
-            }
-            let error = (mode == .auto && state.emittedFromDB)
-                ? "DB 解密中断: \(reason)"
-                : "DB 回复读取失败: \(reason)"
             return heldOrPending(
                 snapshot: state.lastDBSnapshot,
-                axThoughtText: thoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled,
-                stopVisible: stopVisible,
                 approval: approval,
-                axWaitingForInput: waitingForInput,
-                fallbackByteSize: state.lastDBSnapshot?.byteSize ?? metaByteSize,
-                error: error,
-                diagnostic: "hard-failure",
-                lightweightAX: lightweightAX
+                fallbackByteSize: state.lastDBSnapshot?.byteSize ?? baselineByteSize,
+                error: "DB 回复读取失败: \(reason)",
+                diagnostic: "hard-failure"
             )
         }
     }
 
-    /// While DB thoughts are enabled and the new row has not arrived, AX still
-    /// shows the previous turn. Those leftover lines must not enter this turn.
-    private static func pendingThoughtText(_ thoughtText: String, dbThoughtsEnabled: Bool) -> String {
-        dbThoughtsEnabled ? "" : thoughtText
-    }
-
-    private static func resolvedThoughtText(
-        snapshot: DBReplySnapshot?,
-        axThoughtText: String,
-        dbThoughtsEnabled: Bool
-    ) -> String {
-        if dbThoughtsEnabled, let snapshot, !snapshot.thoughtText.isEmpty {
-            return snapshot.thoughtText
-        }
-        return axThoughtText
+    private static func thoughtLines(_ text: String) -> [String] {
+        text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
     }
 
     private static func dbObservation(
         snapshot: DBReplySnapshot,
-        axThoughtText: String,
-        dbThoughtsEnabled: Bool,
-        stopVisible: Bool,
         approval: ApprovalRequest?,
-        axWaitingForInput: Bool,
+        stopVisible: Bool? = nil,
         blocksFinish: Bool,
         error: String?,
-        diagnostic: String,
-        lightweightAX: Bool = false
+        diagnostic: String
     ) -> TurnObservation {
-        TurnObservation(
-            thoughtText: resolvedThoughtText(
-                snapshot: snapshot,
-                axThoughtText: axThoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled
-            ),
+        let streaming = stopVisible ?? (snapshot.completionSignal == .streaming)
+        return TurnObservation(
+            thoughtText: snapshot.thoughtText,
             markdown: snapshot.markdown,
             hasCopyResponse: false,
-            stopVisible: stopVisible,
+            stopVisible: streaming,
             byteSize: snapshot.byteSize,
             approval: approval,
-            waitingForInput: axWaitingForInput || snapshot.waitingForUser,
+            waitingForInput: snapshot.waitingForUser,
             blocksFinish: blocksFinish,
             error: error,
             replyFromDB: true,
             dbDiagnostic: diagnostic,
             dbCompletion: snapshot.completionSignal,
-            lightweightAX: lightweightAX,
-            thoughts: resolvedThoughtText(
-                snapshot: snapshot,
-                axThoughtText: axThoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled
-            )
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty },
+            lightweightAX: false,
+            thoughts: thoughtLines(snapshot.thoughtText),
             deliveryStatus: snapshot.deliveryStatusCode,
             wasStopped: snapshot.wasStopped,
             abortReason: snapshot.abortReasonLabel == "unspecified" ? nil : snapshot.abortReasonLabel,
@@ -874,67 +748,48 @@ enum DBTurnCoordinator {
     }
 
     private static func pendingObservation(
-        thoughtText: String,
-        stopVisible: Bool,
         approval: ApprovalRequest?,
-        waitingForInput: Bool,
         byteSize: Int,
-        blocksFinish: Bool,
-        diagnostic: String,
-        lightweightAX: Bool = false
+        diagnostic: String
     ) -> TurnObservation {
         TurnObservation(
-            thoughtText: thoughtText,
+            thoughtText: "",
             markdown: "",
             hasCopyResponse: false,
-            stopVisible: stopVisible,
+            stopVisible: true,
             byteSize: byteSize,
             approval: approval,
-            waitingForInput: waitingForInput,
-            blocksFinish: blocksFinish,
+            waitingForInput: false,
+            blocksFinish: true,
             error: nil,
             replyFromDB: true,
             dbDiagnostic: diagnostic,
-            dbCompletion: .unknown,
-            lightweightAX: lightweightAX
+            dbCompletion: .streaming,
+            lightweightAX: false
         )
     }
 
     private static func heldOrPending(
         snapshot: DBReplySnapshot?,
-        axThoughtText: String,
-        dbThoughtsEnabled: Bool,
-        stopVisible: Bool,
         approval: ApprovalRequest?,
-        axWaitingForInput: Bool,
         fallbackByteSize: Int,
         error: String?,
-        diagnostic: String,
-        lightweightAX: Bool = false
+        diagnostic: String
     ) -> TurnObservation {
         if let snapshot {
             return dbObservation(
                 snapshot: snapshot,
-                axThoughtText: axThoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled,
-                stopVisible: stopVisible,
                 approval: approval,
-                axWaitingForInput: axWaitingForInput,
+                stopVisible: true,
                 blocksFinish: true,
                 error: error,
-                diagnostic: diagnostic,
-                lightweightAX: lightweightAX
+                diagnostic: diagnostic
             )
         }
         var pending = pendingObservation(
-            thoughtText: pendingThoughtText(axThoughtText, dbThoughtsEnabled: dbThoughtsEnabled),
-            stopVisible: stopVisible,
             approval: approval,
-            waitingForInput: axWaitingForInput,
             byteSize: fallbackByteSize,
-            blocksFinish: true,
-            diagnostic: diagnostic,
-            lightweightAX: lightweightAX
+            diagnostic: diagnostic
         )
         pending.error = error
         return pending
