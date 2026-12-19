@@ -170,6 +170,9 @@ class TurnLogMeta:
     path: str = ""
     raw: str = ""
     src: Optional[str] = None
+    reply_source: Optional[str] = None
+    buffering: Optional[str] = None
+    lw: Optional[int] = None
     because: Optional[str] = None
     emitted_len: Optional[int] = None
     answer_len: Optional[int] = None
@@ -194,7 +197,8 @@ class TurnLogMeta:
         if not self.present:
             return "present=false"
         return (
-            f"present=true path={self.path} src={self.src} because={self.because} "
+            f"present=true path={self.path} src={self.src} replySource={self.reply_source} "
+            f"buffering={self.buffering} lw={self.lw} because={self.because} "
             f"emittedLen={self.emitted_len} answerLen={self.answer_len} authLen={self.auth_len} "
             f"reflows={self.reflows} thoughtLen={self.effective_thought_len} "
             f"stopReason={self.stop_reason} promptLen={self.prompt_len}"
@@ -205,6 +209,9 @@ class TurnLogMeta:
             "present": self.present,
             "path": self.path,
             "src": self.src,
+            "replySource": self.reply_source,
+            "buffering": self.buffering,
+            "lw": self.lw,
             "because": self.because,
             "emittedLen": self.emitted_len,
             "answerLen": self.answer_len,
@@ -253,6 +260,9 @@ def parse_turn_log(text: str, path: Path, run_dir: Path) -> TurnLogMeta:
     meta.answer_len = _last_match(r"answerLen=(\d+)", text, int)
     meta.reflows = _last_match(r"reflows=(\d+)", text, int)
     meta.src = _last_match(r"src=(db|ax)", text)
+    meta.reply_source = _last_match(r"replySource=([A-Za-z0-9_-]+)", text)
+    meta.buffering = _last_match(r"\bbuffering=([A-Za-z0-9_-]+)", text)
+    meta.lw = _last_match(r"\blw=(\d+)", text, int)
     meta.thought_len = _last_match(r"thoughtLen=(\d+)", text, int)
     meta.th_len = _last_match(r"thLen=(\d+)", text, int)
 
@@ -348,6 +358,10 @@ class TraceVerification:
     answer_diff: Optional[str] = None
     thoughts_glued: bool = False
     thought_order_drift: Optional[bool] = None
+    reflow_count: Optional[int] = None
+    final_source: Optional[str] = None
+    ephemeral_search_thought: bool = False
+    ephemeral_search_count: int = 0
     thought_chunk_count: int = 0
     post_answer_thought: bool = False
     post_answer_thought_count: int = 0
@@ -375,6 +389,9 @@ class TraceVerification:
             "traceAnswerExactMatch": self.answer_exact_match,
             "traceThoughtOrderDrift": self.thought_order_drift,
             "traceThoughtsGlued": self.thoughts_glued,
+            "traceReflowCount": self.reflow_count,
+            "traceFinalSource": self.final_source,
+            "traceEphemeralSearchThought": self.ephemeral_search_thought,
             "tracePostAnswerThought": self.post_answer_thought,
             "tracePostAnswerThoughtCount": self.post_answer_thought_count,
             "traceSingleThoughtMessageId": self.single_thought_message_id,
@@ -494,6 +511,57 @@ def verify_turn_trace(
         return result
 
     result.stop_reason = str(end.get("stopReason") or "") or None
+    non_cancelled = result.stop_reason != "cancelled"
+    explicit_reflow = end.get("reflowCount")
+    computed_reflows = sum(1 for send in acp_sends if bool(send.get("reflowed")))
+    if computed_reflows == 0:
+        computed_reflows = sum(
+            1
+            for ev in events
+            if ev.get("type") == "diff_decision" and ev.get("kind") == "reflow"
+        )
+    if isinstance(explicit_reflow, int) and not isinstance(explicit_reflow, bool):
+        result.reflow_count = explicit_reflow
+    else:
+        result.reflow_count = computed_reflows
+    if non_cancelled:
+        if not isinstance(explicit_reflow, int) or isinstance(explicit_reflow, bool):
+            result.errors.append(
+                "zero_answer_reflow: turn_end missing integer reflowCount"
+            )
+        elif result.reflow_count != 0:
+            result.errors.append(
+                f"zero_answer_reflow: reflowCount={result.reflow_count} "
+                "(expected 0 on non-cancelled turn)"
+            )
+        elif computed_reflows > 0:
+            result.errors.append(
+                f"zero_answer_reflow: observed {computed_reflows} reflow event(s) "
+                "despite turn_end reflowCount=0"
+            )
+    final_source: Optional[str] = None
+    for key in ("finalSource", "source"):
+        raw_source = end.get(key)
+        if isinstance(raw_source, str) and raw_source.strip():
+            final_source = raw_source.strip()
+            break
+    if final_source is None:
+        for ev in reversed(events):
+            if ev.get("type") == "observation_change":
+                raw_source = ev.get("source")
+                if isinstance(raw_source, str) and raw_source.strip():
+                    final_source = raw_source.strip()
+                    break
+    result.final_source = final_source
+    if non_cancelled:
+        if final_source != "db":
+            result.errors.append(
+                f"pure_db_source: final turn source is {final_source!r} (expected 'db')"
+            )
+    elif final_source is not None and final_source != "db":
+        result.errors.append(
+            f"pure_db_source: final turn source is {final_source!r} (expected 'db')"
+        )
     final_db_answer = str(end.get("finalDbAnswer") or "")
     final_client_answer = (
         str(end.get("finalClientAnswer") or "")
@@ -524,6 +592,32 @@ def verify_turn_trace(
     explicit_drift_bool = explicit_drift if isinstance(explicit_drift, bool) else None
 
     db_thoughts = [t.strip() for t in final_db_thoughts if t.strip()]
+    db_thoughts_text = "\n".join(db_thoughts)
+    ephemeral_re = re.compile(
+        r"\*{0,2}\s*searching the web\s*\.{0,3}\s*\*{0,2}", re.IGNORECASE
+    )
+    exact_banner_re = re.compile(
+        r"\*\*\s*searching the web\s*\*\*", re.IGNORECASE
+    )
+    bold_search_re = re.compile(r"\*\*\s*searching\s*\*\*", re.IGNORECASE)
+    client_banner_hits = len(ephemeral_re.findall(final_client_thoughts))
+    db_banner_hits = len(ephemeral_re.findall(db_thoughts_text))
+    client_exact_hits = len(exact_banner_re.findall(final_client_thoughts))
+    db_exact_hits = len(exact_banner_re.findall(db_thoughts_text))
+    client_bold_hits = len(bold_search_re.findall(final_client_thoughts))
+    db_bold_hits = len(bold_search_re.findall(db_thoughts_text))
+    result.ephemeral_search_count = max(client_banner_hits, client_bold_hits)
+    if (
+        client_banner_hits > db_banner_hits
+        or client_exact_hits > db_exact_hits
+        or client_bold_hits > db_bold_hits
+    ):
+        result.ephemeral_search_thought = True
+        result.errors.append(
+            "no_ephemeral_search_thought: finalClientThoughts contains ephemeral "
+            f"live banner artifact(s) (client hits={client_banner_hits}, "
+            f"db hits={db_banner_hits})"
+        )
     unique_db_thoughts = list(dict.fromkeys(db_thoughts))
     client_lines = [
         line.strip() for line in final_client_thoughts.splitlines() if line.strip()
@@ -573,9 +667,12 @@ def verify_turn_trace(
         and sorted(client_lines) == sorted(db_thoughts)
     )
     auto_drift = clean_complete and client_lines != db_thoughts
-    result.thought_order_drift = (
-        explicit_drift_bool if explicit_drift_bool is not None else auto_drift
-    )
+    result.thought_order_drift = bool(explicit_drift_bool) or auto_drift
+    if non_cancelled and result.thought_order_drift is True:
+        result.errors.append(
+            "no_thought_order_drift: thoughtOrderDrift is true "
+            "(expected false on non-cancelled turn)"
+        )
 
     if expect_answer:
         exact = final_client_answer == final_db_answer
@@ -1395,6 +1492,9 @@ class CaseRecorder:
                             "traceAnswerExactMatch": None,
                             "traceThoughtOrderDrift": None,
                             "traceThoughtsGlued": None,
+                            "traceReflowCount": None,
+                            "traceFinalSource": None,
+                            "traceEphemeralSearchThought": False,
                             "tracePostAnswerThought": False,
                             "tracePostAnswerThoughtCount": 0,
                             "traceSingleThoughtMessageId": None,
@@ -1428,6 +1528,15 @@ class CaseRecorder:
                 else (False if drift_flags else None)
             )
             result["traceThoughtsGlued"] = any(v.thoughts_glued for v in verifications)
+            reflow_flags = [
+                v.reflow_count
+                for v in verifications
+                if v.reflow_count is not None
+            ]
+            result["traceReflowCount"] = max(reflow_flags) if reflow_flags else None
+            result["traceEphemeralSearchThought"] = any(
+                v.ephemeral_search_thought for v in verifications
+            )
             result["tracePostAnswerThought"] = any(
                 v.post_answer_thought for v in verifications
             )
@@ -1451,6 +1560,9 @@ class CaseRecorder:
             result["traceAnswerExactMatch"] = None
             result["traceThoughtOrderDrift"] = None
             result["traceThoughtsGlued"] = None
+            result["traceReflowCount"] = None
+            result["traceFinalSource"] = None
+            result["traceEphemeralSearchThought"] = False
             result["tracePostAnswerThought"] = False
             result["tracePostAnswerThoughtCount"] = 0
             result["traceSingleThoughtMessageId"] = None
@@ -1581,9 +1693,40 @@ def verify_turn_trace_for(
         f"thoughtChunks={verification.thought_chunk_count} "
         f"thoughtsPreview={verification.thoughts_preview!r}",
     )
-    rec.soft(
-        f"{label}.trace_thought_order_drift",
-        f"thoughtOrderDrift={verification.thought_order_drift}",
+    non_cancelled = verification.stop_reason != "cancelled"
+    if non_cancelled:
+        rec.check(
+            f"{label}.zero_answer_reflow",
+            verification.reflow_count == 0,
+            f"reflowCount={verification.reflow_count} (expected 0)",
+        )
+        rec.check(
+            f"{label}.no_thought_order_drift",
+            verification.thought_order_drift is False,
+            f"thoughtOrderDrift={verification.thought_order_drift} (expected false)",
+        )
+        rec.check(
+            f"{label}.pure_db_source",
+            verification.final_source == "db",
+            f"finalSource={verification.final_source} (expected db)",
+        )
+    else:
+        rec.soft(
+            f"{label}.zero_answer_reflow",
+            f"cancelled turn; reflowCount={verification.reflow_count}",
+        )
+        rec.soft(
+            f"{label}.no_thought_order_drift",
+            f"cancelled turn; thoughtOrderDrift={verification.thought_order_drift}",
+        )
+        rec.soft(
+            f"{label}.pure_db_source",
+            f"cancelled turn; finalSource={verification.final_source}",
+        )
+    rec.check(
+        f"{label}.no_ephemeral_search_thought",
+        not verification.ephemeral_search_thought,
+        f"ephemeralSearchHits={verification.ephemeral_search_count}",
     )
     return verification
 
@@ -1638,6 +1781,30 @@ def verify_common_turnlog(
         not leaks,
         f"leaked={leaks}" if leaks else f"checked {len(sentinels)} sentinel strings",
     )
+    if meta.src is not None:
+        if turn.outcome.stop_reason == "end_turn":
+            rec.check(
+                f"{label}.turnlog_pure_db_source",
+                meta.src == "db",
+                f"expected=db actual={meta.src}",
+            )
+        else:
+            rec.soft(
+                f"{label}.turnlog_pure_db_source",
+                f"non-end_turn stopReason={turn.outcome.stop_reason} src={meta.src}",
+            )
+    if meta.reflows is not None:
+        if turn.outcome.stop_reason == "end_turn":
+            rec.check(
+                f"{label}.turnlog_zero_reflow",
+                meta.reflows == 0,
+                f"expected=0 actual={meta.reflows}",
+            )
+        else:
+            rec.soft(
+                f"{label}.turnlog_zero_reflow",
+                f"non-end_turn stopReason={turn.outcome.stop_reason} reflows={meta.reflows}",
+            )
 
 
 def case_t1(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
@@ -2906,6 +3073,9 @@ def run_self_test(args: argparse.Namespace) -> int:
         check(
             "parser_current_format",
             current_meta.src == "db"
+            and current_meta.reply_source == "db"
+            and current_meta.buffering is None
+            and current_meta.lw == 0
             and current_meta.because == "db-complete"
             and current_meta.emitted_len == 20
             and current_meta.answer_len == 20
@@ -2914,6 +3084,47 @@ def run_self_test(args: argparse.Namespace) -> int:
             and current_meta.reflows == 0
             and current_meta.stop_reason == "end_turn",
             current_meta.one_line(),
+        )
+        pure_db_sample = (
+            "2026-12-19T08:00:00.000Z +00000ms begin session/prompt turnId=pure0001 "
+            "sessionId=sess_1 chatUUID=chat-1 promptLen=42 replySource=db buffering=line "
+            "dbSettle=2 dbCompleteSettle=0.15\n"
+            "2026-12-19T08:00:00.500Z +00500ms obs opt=1 src=db stop=0 comp=complete "
+            "signal=complete deliv=- goal=- rows=2 answerLen=20 emittedLen=20 authLen=20 "
+            "held=0 thLen=9 wait=0 card=-\n"
+            "2026-12-19T08:00:01.000Z +01000ms end stopReason=end_turn because=db-complete "
+            "elapsedMs=1000 polls=4 answerChunks=1 thoughtChunks=0 reflows=0 emittedLen=20 "
+            "authLen=20 thoughtLen=9 src=db\n"
+        )
+        pure_db_meta = parse_turn_log(
+            pure_db_sample, Path("pure-db.log"), Path("/tmp")
+        )
+        check(
+            "parser_pure_db_line_format",
+            pure_db_meta.src == "db"
+            and pure_db_meta.reply_source == "db"
+            and pure_db_meta.buffering == "line"
+            and pure_db_meta.lw is None
+            and pure_db_meta.because == "db-complete"
+            and pure_db_meta.emitted_len == 20
+            and pure_db_meta.answer_len == 20
+            and pure_db_meta.auth_len == 20
+            and pure_db_meta.thought_len == 9
+            and pure_db_meta.reflows == 0
+            and pure_db_meta.stop_reason == "end_turn",
+            pure_db_meta.one_line(),
+        )
+        legacy_lw_sample = current_sample.replace(" lw=0", " lw=1")
+        legacy_lw_meta = parse_turn_log(
+            legacy_lw_sample, Path("legacy-lw.log"), Path("/tmp")
+        )
+        check(
+            "parser_legacy_lw_format",
+            legacy_lw_meta.reply_source == "db"
+            and legacy_lw_meta.buffering is None
+            and legacy_lw_meta.lw == 1
+            and legacy_lw_meta.src == "db",
+            legacy_lw_meta.one_line(),
         )
         unit_trace_dir = ctx.run_dir / "unit-traces"
         unit_trace_dir.mkdir(parents=True, exist_ok=True)
@@ -2929,6 +3140,9 @@ def run_self_test(args: argparse.Namespace) -> int:
             held_tail: str = "",
             stop_reason: str = "end_turn",
             acp_sends: Optional[list[dict[str, Any]]] = None,
+            reflow_count: int = 0,
+            thought_order_drift: Optional[bool] = None,
+            source: str = "db",
         ) -> Path:
             events = [
                 {
@@ -2945,7 +3159,7 @@ def run_self_test(args: argparse.Namespace) -> int:
                     "elapsedMs": 1,
                     "turnId": name,
                     "seq": 1,
-                    "source": "db",
+                    "source": source,
                     "answer": db_answer,
                     "thoughts": db_thoughts,
                     "completionSignal": "complete",
@@ -2964,7 +3178,7 @@ def run_self_test(args: argparse.Namespace) -> int:
                         "text": send.get("text", ""),
                         "deltaLen": len(str(send.get("text", ""))),
                         "cumulativeLen": send.get("cumulativeLen"),
-                        "reflowed": False,
+                        "reflowed": bool(send.get("reflowed")),
                         "messageId": send.get("messageId"),
                         "obsSeq": 1,
                     }
@@ -2995,9 +3209,12 @@ def run_self_test(args: argparse.Namespace) -> int:
                         "finalDbThoughts": db_thoughts,
                         "finalClientThoughts": client_thoughts,
                         "thoughtChunkCount": thought_chunks,
+                        "reflowCount": reflow_count,
                     },
                 ]
             )
+            if thought_order_drift is not None:
+                events[-1]["thoughtOrderDrift"] = thought_order_drift
             path = unit_trace_dir / f"{name}.jsonl"
             path.write_text(
                 "\n".join(json.dumps(ev, ensure_ascii=False) for ev in events) + "\n",
@@ -3013,14 +3230,104 @@ def run_self_test(args: argparse.Namespace) -> int:
                 db_thoughts=["Line A", "Line B"],
                 client_thoughts="Line A\n\nLine B",
                 thought_chunks=2,
+                thought_order_drift=False,
             )
         )
         check(
             "trace_verify_clean",
             clean_trace.ok
             and clean_trace.answer_exact_match is True
-            and clean_trace.thought_order_drift is False,
+            and clean_trace.thought_order_drift is False
+            and clean_trace.reflow_count == 0
+            and clean_trace.final_source == "db"
+            and not clean_trace.ephemeral_search_thought,
             f"ok={clean_trace.ok} errors={clean_trace.errors}",
+        )
+        reflow_trace = verify_turn_trace(
+            write_unit_trace(
+                "reflow-storm",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A"],
+                client_thoughts="Line A",
+                thought_chunks=1,
+                reflow_count=21,
+                thought_order_drift=False,
+            )
+        )
+        check(
+            "trace_verify_reflow_fails",
+            not reflow_trace.ok
+            and reflow_trace.reflow_count == 21
+            and any(
+                "zero_answer_reflow" in error and "reflowCount=21" in error
+                for error in reflow_trace.errors
+            ),
+            f"ok={reflow_trace.ok} errors={reflow_trace.errors}",
+        )
+        explicit_drift_trace = verify_turn_trace(
+            write_unit_trace(
+                "explicit-drift",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A", "Line B"],
+                client_thoughts="Line A\n\nLine B",
+                thought_chunks=2,
+                thought_order_drift=True,
+            )
+        )
+        check(
+            "trace_verify_explicit_order_drift_fails",
+            not explicit_drift_trace.ok
+            and explicit_drift_trace.thought_order_drift is True
+            and any(
+                "no_thought_order_drift" in error
+                for error in explicit_drift_trace.errors
+            ),
+            f"ok={explicit_drift_trace.ok} errors={explicit_drift_trace.errors}",
+        )
+        ax_source_trace = verify_turn_trace(
+            write_unit_trace(
+                "ax-source",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A"],
+                client_thoughts="Line A",
+                thought_chunks=1,
+                source="ax",
+                thought_order_drift=False,
+            )
+        )
+        check(
+            "trace_verify_pure_db_source_fails",
+            not ax_source_trace.ok
+            and ax_source_trace.final_source == "ax"
+            and any(
+                "pure_db_source" in error for error in ax_source_trace.errors
+            ),
+            f"ok={ax_source_trace.ok} errors={ax_source_trace.errors}",
+        )
+        ephemeral_search_trace = verify_turn_trace(
+            write_unit_trace(
+                "ephemeral-search",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A"],
+                client_thoughts="**Searching the web**\n\nLine A",
+                thought_chunks=1,
+                thought_order_drift=False,
+            )
+        )
+        check(
+            "trace_verify_ephemeral_search_thought_fails",
+            not ephemeral_search_trace.ok
+            and ephemeral_search_trace.ephemeral_search_thought is True
+            and ephemeral_search_trace.ephemeral_search_count >= 1
+            and any(
+                "no_ephemeral_search_thought" in error
+                for error in ephemeral_search_trace.errors
+            ),
+            f"ok={ephemeral_search_trace.ok} errors={ephemeral_search_trace.errors}",
         )
         glued_trace = verify_turn_trace(
             write_unit_trace(
@@ -3054,9 +3361,13 @@ def run_self_test(args: argparse.Namespace) -> int:
         )
         check(
             "trace_verify_order_drift",
-            drifted_trace.ok
+            not drifted_trace.ok
             and drifted_trace.thought_order_drift is True
-            and not drifted_trace.thoughts_glued,
+            and not drifted_trace.thoughts_glued
+            and any(
+                "no_thought_order_drift" in error
+                for error in drifted_trace.errors
+            ),
             f"ok={drifted_trace.ok} drift={drifted_trace.thought_order_drift} "
             f"errors={drifted_trace.errors}",
         )
@@ -3293,8 +3604,8 @@ class MockTurnLog:
         self.append(
             [
                 f"begin session/prompt turnId=mock{seq:04d} sessionId={sid} chatUUID={chat} "
-                f"promptLen={prompt_len} replySource=db tailHoldback=24 dbSettle=2 "
-                "dbCompleteSettle=0.15 dbThoughts=1"
+                f"promptLen={prompt_len} replySource=db buffering=line dbSettle=2 "
+                "dbCompleteSettle=0.15"
             ]
         )
 
@@ -3880,7 +4191,7 @@ class MockAcpServer:
                     [
                         f"obs opt=1 src=db stop=0 comp=complete signal=complete deliv=- goal=- "
                         f"rows=2 answerLen={len(answer)} emittedLen={len(answer)} "
-                        f"authLen={len(answer)} held=0 thLen=0 wait=0 card=- lw=0",
+                        f"authLen={len(answer)} held=0 thLen=0 wait=0 card=-",
                         f"end stopReason=end_turn because=db-complete elapsedMs=0 polls=1 "
                         f"answerChunks=1 thoughtChunks=0 reflows=0 emittedLen={len(answer)} "
                         f"authLen={len(answer)} thoughtLen=0 src=db",
@@ -4021,7 +4332,7 @@ class MockAcpServer:
                 [
                     f"obs opt=1 src=db stop=0 comp=complete signal=complete deliv=- goal=- "
                     f"rows=2 answerLen={len(answer)} emittedLen=0 authLen={len(answer)} "
-                    f"held={len(answer)} thLen={thought_chars} wait=0 card=- lw=0"
+                    f"held={len(answer)} thLen={thought_chars} wait=0 card=-"
                 ]
             )
             completed, emitted = self.stream_answer(
@@ -4051,7 +4362,7 @@ class MockAcpServer:
                     f"stopReason=end_turn because=db-complete obs opt=1 src=db stop=0 "
                     f"comp=complete signal=complete deliv=- goal=- rows=2 "
                     f"answerLen={len(answer)} emittedLen={len(answer)} authLen={len(answer)} "
-                    f"held=0 thLen={thought_chars} wait=0 card=- lw=0",
+                    f"held=0 thLen={thought_chars} wait=0 card=-",
                     f"end stopReason=end_turn because=db-complete elapsedMs=0 polls=1 "
                     f"answerChunks={answer_chunks} thoughtChunks={thought_chunk_count} reflows=0 "
                     f"emittedLen={len(answer)} authLen={len(answer)} "
