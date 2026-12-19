@@ -109,7 +109,7 @@ extension AcpSessionServer {
         let turnTag = "t\(stored.turnCount)-\(String(UUID().uuidString.prefix(8)).lowercased())"
         var thought = ThoughtStream(idPrefix: "thought-\(turnTag)")
         let answerMessageID = "msg-\(turnTag)"
-        var answer = StreamingDiffEngine()
+        var answer = StreamingDiffEngine(tailHoldback: answerTailHoldback)
         var gate = TurnEndGate()
         var permissions = PermissionGate()
         var lastLog = Date.distantPast
@@ -126,12 +126,12 @@ extension AcpSessionServer {
             }
             let sample = driver.observation(chatUUID: chatUUID)
             let now = Date().timeIntervalSince1970
-            turnLog.event(observationLine(sample))
             if Date().timeIntervalSince(lastLog) > 2 {
                 lastLog = Date()
                 StderrLog.write("observe thought=\(sample.thoughtText.count) answer=\(sample.markdown.count) copy=\(sample.hasCopyResponse) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.approval?.target ?? "-") error=\(sample.error ?? "-")")
             }
             if let error = sample.error {
+                turnLog.event(observationLine(sample, emittedLen: answer.emitted.count, authLen: answer.authoritative.count))
                 let since = errorSince ?? Date()
                 if errorSince == nil { errorSince = since }
                 if Date().timeIntervalSince(since) >= errorGrace {
@@ -144,7 +144,8 @@ extension AcpSessionServer {
             }
             errorSince = nil
             if let approval = sample.approval {
-                _ = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now)
+                let approvalUpdate = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now)
+                turnLog.event(observationLine(sample, emittedLen: approvalUpdate.emitted.count, authLen: approvalUpdate.authoritative.count))
                 turnLog.event("approval kind=\(approval.kind) title=\(approval.title)")
                 if permissions.claim(approval) {
                     beginApproval()
@@ -168,6 +169,7 @@ extension AcpSessionServer {
             }
             permissions.cardHidden()
             let update = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now)
+            turnLog.event(observationLine(sample, emittedLen: update.emitted.count, authLen: update.authoritative.count))
             if sample.blocksFinish {
                 driver.waitForNextPoll(timeout: pollTimeout(for: sample))
                 continue
@@ -195,7 +197,7 @@ extension AcpSessionServer {
                     driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
                     continue
                 }
-                let finalUpdate = publish(
+                var finalUpdate = publish(
                     finalSample,
                     sessionId: stored.sessionId,
                     answerMessageID: answerMessageID,
@@ -204,7 +206,26 @@ extension AcpSessionServer {
                     now: finalNow,
                     commitReflow: true
                 )
+                turnLog.event(observationLine(finalSample, emittedLen: finalUpdate.emitted.count, authLen: finalUpdate.authoritative.count))
+                if needsReconcile(finalUpdate) {
+                    finalUpdate = publish(
+                        finalSample,
+                        sessionId: stored.sessionId,
+                        answerMessageID: answerMessageID,
+                        thought: &thought,
+                        answer: &answer,
+                        now: Date().timeIntervalSince1970,
+                        commitReflow: true
+                    )
+                    turnLog.event(observationLine(finalSample, emittedLen: finalUpdate.emitted.count, authLen: finalUpdate.authoritative.count))
+                }
+                if needsReconcile(finalUpdate) {
+                    turnLog.event("reconcile_pending emittedLen=\(finalUpdate.emitted.count) authLen=\(finalUpdate.authoritative.count)")
+                    driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
+                    continue
+                }
                 if finalUpdate.reflowed
+                    && finalSample.replyFromDB
                     && finalSample.dbCompletion != .streaming
                     && !finalSample.stopVisible
                     && !finalSample.blocksFinish
@@ -221,7 +242,7 @@ extension AcpSessionServer {
                         _ = driver.stopConversation(chatUUID: chatUUID)
                         return .stop("cancelled")
                     }
-                    return ended(&stored, prompt: text, because: "reflow", sample: finalSample)
+                    return ended(&stored, prompt: text, because: "reflow", sample: finalSample, answer: answer)
                 }
                 let changed = finalSample.markdown != sample.markdown
                     || finalSample.thoughtText != sample.thoughtText
@@ -255,7 +276,7 @@ extension AcpSessionServer {
                 } else {
                     because = "settled"
                 }
-                return ended(&stored, prompt: text, because: because, sample: finalSample)
+                return ended(&stored, prompt: text, because: because, sample: finalSample, answer: answer)
             }
             driver.waitForNextPoll(timeout: pollTimeout(for: sample))
         }
@@ -271,11 +292,12 @@ extension AcpSessionServer {
         _ stored: inout SessionRecord,
         prompt: String,
         because: String,
-        sample: TurnObservation
+        sample: TurnObservation,
+        answer: StreamingDiffEngine
     ) -> TurnOutcome {
         stored.updatedAt = Date().timeIntervalSince1970
         sessions.upsert(stored)
-        turnLog.event("stopReason=end_turn because=\(because) \(observationLine(sample))")
+        turnLog.event("stopReason=end_turn because=\(because) \(observationLine(sample, emittedLen: answer.emitted.count, authLen: answer.authoritative.count))")
         return .stop("end_turn", renamePrompt: prompt)
     }
     func pollTimeout(for sample: TurnObservation) -> TimeInterval {
@@ -370,7 +392,8 @@ extension AcpSessionServer {
         let settle: TimeInterval
         if sample.replyFromDB {
             let protoFinished = sample.dbCompletion == .complete || sample.dbCompletion == .stopped
-            if protoFinished && !sample.stopVisible && !sample.waitingForInput && sample.approval == nil {
+            let reconciled = answer.emitted == answer.authoritative
+            if protoFinished && reconciled && !sample.stopVisible && !sample.waitingForInput && sample.approval == nil {
                 settle = dbCompleteSettle
             } else {
                 settle = dbSettle
@@ -378,20 +401,30 @@ extension AcpSessionServer {
         } else {
             settle = 0.5
         }
+        let flushTail = sample.approval != nil || sample.waitingForInput
         let update = answer.push(StreamSample(
             text: sample.markdown,
             stopVisible: sample.stopVisible || answerEmpty || sample.approval != nil,
             byteSize: sample.byteSize,
             now: now,
-            hasCopyResponse: fastCopy
+            hasCopyResponse: fastCopy,
+            isStreaming: (sample.stopVisible || sample.dbCompletion == .streaming)
+                && sample.approval == nil
+                && !sample.waitingForInput,
+            flushTail: flushTail
         ), settle: settle, commitReflow: commitReflow)
         if update.reflowed {
-            turnLog.event("answer_reflow chars=\(update.authoritative.count)")
+            turnLog.event("answer_reflow chars=\(update.authoritative.count) emittedLen=\(update.emitted.count)")
+        } else if needsReconcile(update) {
+            turnLog.event("answer_pending emittedLen=\(update.emitted.count) authLen=\(update.authoritative.count)")
         }
         if !update.delta.isEmpty {
             emit(sessionId: sessionId, kind: "agent_message_chunk", text: update.delta, messageId: answerMessageID)
         }
         return update
+    }
+    func needsReconcile(_ update: StreamUpdate) -> Bool {
+        !update.authoritative.isEmpty && update.emitted != update.authoritative
     }
     func readyToFinish(
         _ sample: TurnObservation,
@@ -399,6 +432,7 @@ extension AcpSessionServer {
         gate: inout TurnEndGate,
         now: TimeInterval
     ) -> Bool {
+        if needsReconcile(update) { return false }
         let empty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return gate.ready(
             stopVisible: sample.stopVisible,
@@ -409,12 +443,19 @@ extension AcpSessionServer {
             now: now
         )
     }
-    func observationLine(_ sample: TurnObservation) -> String {
+    func observationLine(_ sample: TurnObservation, emittedLen: Int? = nil, authLen: Int? = nil) -> String {
         let tool = sample.approval.map { "\($0.kind):\($0.title)" } ?? "-"
         let error = sample.error.map { " error=\($0)" } ?? ""
         let source = sample.replyFromDB ? "db" : "ax"
         let diagnostic = sample.dbDiagnostic.map { " db=\($0)" } ?? ""
-        return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) stale=\(sample.blocksFinish) src=\(source) card=\(tool)\(diagnostic)\(error)"
+        var stream = ""
+        if let emittedLen {
+            stream += " emittedLen=\(emittedLen)"
+            if let authLen, authLen != emittedLen {
+                stream += " authLen=\(authLen)"
+            }
+        }
+        return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count)\(stream) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) stale=\(sample.blocksFinish) src=\(source) card=\(tool)\(diagnostic)\(error)"
     }
     func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) {
         var update: [String: Any] = [
