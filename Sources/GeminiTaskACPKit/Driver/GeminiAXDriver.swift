@@ -34,6 +34,9 @@ final class LiveGeminiAXDriver: AgentDriver {
     var lastObservedGeneration: UInt64 = 0
     var promptEnvelope: (String) -> Bool = MessageExtractor.defaultPromptEnvelope
     var cache = AXCache()
+    var sidebarFocusCooldownAt: TimeInterval = 0
+    var sidebarFocusRetriesLeft = 2
+    var sidebarFocusRetryChat = ""
 
     struct AXCache {
         var pid: pid_t = 0
@@ -206,12 +209,16 @@ final class LiveGeminiAXDriver: AgentDriver {
             if !chatUUID.isEmpty {
                 _ = try? focusImpl(chatUUID)
             }
-            return stopImpl()
+            return preservingFocus("stopConversation") { stopImpl() }
         }
     }
 
     func renameConversation(chatUUID: String, title: String) -> Bool {
-        sync { renameImpl(chatUUID: chatUUID, title: title) }
+        sync {
+            preservingFocus("renameConversation", settleMs: 60) {
+                renameImpl(chatUUID: chatUUID, title: title)
+            }
+        }
     }
 
     func renameFailure() -> String {
@@ -322,7 +329,9 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
 
         let tFocusStart = CFAbsoluteTimeGetCurrent()
-        try focusImpl(existingChatUUID)
+        if !isSelectedChat(existingChatUUID, in: context.window) {
+            try focusImpl(existingChatUUID)
+        }
         let focusMs = Int(((CFAbsoluteTimeGetCurrent() - tFocusStart) * 1000).rounded())
         let focused = try refreshedWindow(context.app, context.application)
         let tModelStart = CFAbsoluteTimeGetCurrent()
@@ -358,12 +367,25 @@ final class LiveGeminiAXDriver: AgentDriver {
             StderrLog.write("warning: Gemini window is hidden or minimized; AX updates may stall")
         }
         if !chatUUID.isEmpty && !isSelectedChat(chatUUID, in: visible) {
-            _ = try? focusImpl(chatUUID)
-            guard let refreshed = cachedWindow(for: app) else {
-                return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "没有主窗口")
+            let now = CFAbsoluteTimeGetCurrent()
+            if chatUUID != sidebarFocusRetryChat {
+                sidebarFocusRetryChat = chatUUID
+                sidebarFocusRetriesLeft = 2
+                sidebarFocusCooldownAt = 0
             }
-            application = refreshed.application
-            visible = refreshed.window
+            if sidebarFocusRetriesLeft > 0, now - sidebarFocusCooldownAt >= 3.0 {
+                sidebarFocusRetriesLeft -= 1
+                sidebarFocusCooldownAt = now
+                _ = try? focusImpl(chatUUID)
+            }
+            if let refreshed = cachedWindow(for: app) {
+                application = refreshed.application
+                visible = refreshed.window
+            }
+        } else if !chatUUID.isEmpty {
+            sidebarFocusRetryChat = chatUUID
+            sidebarFocusRetriesLeft = 2
+            sidebarFocusCooldownAt = 0
         }
         let content = cachedContentContainer(in: visible)
         if cache.backupChecksRemaining > 0 {
@@ -1095,6 +1117,12 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func writeAndSend(app: NSRunningApplication, application: AXUIElement, prompt: String) throws {
+        try preservingFocus("writeAndSend", settleMs: 40) {
+            try writeAndSendImpl(app: app, application: application, prompt: prompt)
+        }
+    }
+
+    func writeAndSendImpl(app: NSRunningApplication, application: AXUIElement, prompt: String) throws {
         guard let (_, window) = cachedWindow(for: app) else {
             throw DriverError(message: "没有找到任务输入框")
         }

@@ -86,14 +86,12 @@ extension LiveGeminiAXDriver {
             return cachedPreparation()
         }
         let t0 = CFAbsoluteTimeGetCurrent()
-        var switched = false
         var activeWindow = window
         let mode: String
         do {
             if !existingChatUUID.isEmpty {
                 mode = "existing:\(existingChatUUID)"
                 try focusImpl(existingChatUUID)
-                switched = true
                 _ = waitUntil(2.0, intervalUs: 25_000) {
                     guard let win = GeminiAX.mainWindow(in: application) else { return false }
                     self.updateCachedWindow(win)
@@ -106,7 +104,6 @@ extension LiveGeminiAXDriver {
                     try ensureTaskFolderMatch(window: window, mountDir: mountDir)
                 } else {
                     try startNewTask(application: application, window: window, mountDir: mountDir)
-                    switched = true
                 }
                 cache.prewarmedAt = CFAbsoluteTimeGetCurrent()
                 cache.prewarmedMountDir = mountDir
@@ -120,11 +117,12 @@ extension LiveGeminiAXDriver {
             StderrLog.write("prepare skipped mode=\(mode) error=\(error)")
             return cachedPreparation()
         }
+        let forceProbe = cache.cachedAvailableModels.isEmpty
         let result = probeModelsImpl(
             application: application,
             window: activeWindow,
             preferredModel: model,
-            forceProbe: switched
+            forceProbe: forceProbe
         )
         let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
         StderrLog.write("prepare ready (\(ms)ms mode=\(mode) mount=\(mountDir) models=\(result.availableModels) current=\(result.currentModel ?? "-"))")
@@ -138,11 +136,13 @@ extension LiveGeminiAXDriver {
         return inTaskMode(window)
     }
     func ensureTaskFolderMatch(window: AXUIElement, mountDir: String) throws {
-        if !mountDir.isEmpty && canReuseFolderChip(window, mountDir: mountDir) { return }
-        if let remove = removeFolderButton(window) {
-            _ = axPress(remove)
-            _ = waitUntil(1.5, intervalUs: 20_000) {
-                self.folderButton(window) != nil
+        preservingFocus("ensureTaskFolderMatch", settleMs: 60) {
+            if !mountDir.isEmpty && canReuseFolderChip(window, mountDir: mountDir) { return }
+            if let remove = removeFolderButton(window) {
+                _ = axPress(remove)
+                _ = waitUntil(1.5, intervalUs: 20_000) {
+                    self.folderButton(window) != nil
+                }
             }
         }
     }
@@ -190,22 +190,26 @@ extension LiveGeminiAXDriver {
         )
     }
     func startNewTask(application: AXUIElement, window: AXUIElement, mountDir: String) throws {
+        try preservingFocus("startNewTask", settleMs: 60) {
+            try startNewTaskImpl(application: application, window: window, mountDir: mountDir)
+        }
+    }
+
+    private func startNewTaskImpl(application: AXUIElement, window: AXUIElement, mountDir: String) throws {
         if signInScreenVisible(application: application, window: window) {
             throw DriverError(message: Self.signInMessage)
         }
         var triggered = false
-        if let menuBar = axAttr(application, kAXMenuBarAttribute) {
+        if let button = axFind(window, maxDepth: 12, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+            return GeminiUICatalog.isNewChatLabel(axString(element, kAXDescriptionAttribute))
+        }), axPress(button) == .success {
+            triggered = true
+        }
+        if !triggered, let menuBar = axAttr(application, kAXMenuBarAttribute) {
             let bar = menuBar as! AXUIElement
             if let item = axFind(bar, maxDepth: 4, where: { GeminiUICatalog.isNewChatLabel(axString($0, kAXTitleAttribute)) }),
                axPress(item) == .success {
-                triggered = true
-            }
-        }
-        if !triggered {
-            if let button = axFind(window, maxDepth: 12, where: { element in
-                guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
-                return GeminiUICatalog.isNewChatLabel(axString(element, kAXDescriptionAttribute))
-            }), axPress(button) == .success {
                 triggered = true
             }
         }
@@ -370,6 +374,12 @@ extension LiveGeminiAXDriver {
         return SessionPreparationResult(availableModels: discovered, currentModel: finalModel)
     }
     func selectModelIfNeeded(application: AXUIElement, window: AXUIElement, target: String) throws {
+        try preservingFocus("selectModelIfNeeded", settleMs: 60) {
+            try selectModelIfNeededImpl(application: application, window: window, target: target)
+        }
+    }
+
+    private func selectModelIfNeededImpl(application: AXUIElement, window: AXUIElement, target: String) throws {
         guard shouldDriveModelPicker(target) else { return }
         let current = readModelName(window: window) ?? ""
         if modelMatches(current, target) { return }

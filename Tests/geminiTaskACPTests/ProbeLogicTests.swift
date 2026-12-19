@@ -1,4 +1,6 @@
+import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import SQLite3
 
@@ -193,7 +195,96 @@ final class ProbeLogicTests {
             for token in forbidden {
                 XCTAssertFalse(source.contains(token), "\(relative) contains \(token)")
             }
+            if !relative.hasSuffix("FocusGuard.swift") {
+                XCTAssertFalse(source.contains(".activate("), "\(relative) contains raw .activate(")
+            }
         }
+    }
+
+    func testFocusGuardSkipsWhenUserAlreadyOnGemini() {
+        let geminiPID: pid_t = 42
+        let guardr = FocusGuard(enabled: true)
+        var activated: [pid_t] = []
+        guardr.activatePIDHandler = { activated.append($0) }
+        guardr.frontmostPIDProvider = { geminiPID }
+        let value = guardr.withPreservedFocus(geminiPID: geminiPID, label: "t") { 7 }
+        XCTAssertEqual(value, 7)
+        XCTAssertTrue(activated.isEmpty)
+    }
+
+    func testFocusGuardRestoresWhenGeminiStealsFocus() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let guardr = FocusGuard(enabled: true)
+        var activated: [pid_t] = []
+        var lookups = 0
+        guardr.activatePIDHandler = { activated.append($0) }
+        guardr.frontmostPIDProvider = {
+            lookups += 1
+            return lookups == 1 ? prev : gemini
+        }
+        let value = guardr.withPreservedFocus(geminiPID: gemini, label: "t", settleMs: 0) { () -> Int in
+            3
+        }
+        XCTAssertEqual(value, 3)
+        XCTAssertEqual(activated, [prev])
+    }
+
+    func testFocusGuardDoesNotRestoreWhenUserSwitchedToThirdApp() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let third: pid_t = 99
+        let guardr = FocusGuard(enabled: true)
+        var activated: [pid_t] = []
+        var lookups = 0
+        guardr.activatePIDHandler = { activated.append($0) }
+        guardr.frontmostPIDProvider = {
+            lookups += 1
+            return lookups == 1 ? prev : third
+        }
+        guardr.withPreservedFocus(geminiPID: gemini, label: "t", settleMs: 0) { }
+        XCTAssertTrue(activated.isEmpty)
+    }
+
+    func testFocusGuardDisabledDoesNothing() {
+        let gemini: pid_t = 42
+        let guardr = FocusGuard(enabled: false)
+        var activated = 0
+        guardr.activatePIDHandler = { _ in activated += 1 }
+        guardr.frontmostPIDProvider = { gemini }
+        guardr.withPreservedFocus(geminiPID: gemini, label: "t") { }
+        XCTAssertEqual(activated, 0)
+    }
+
+    func testBackgroundAutoRenameSkippedWhenGeminiNotFrontmost() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("bg-rename-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SessionStore(directory: root, environment: [:])
+        let driver = MockAgentDriver()
+        let coordinator = TitleCoordinator(sessions: store, driver: driver, mock: false)
+        coordinator.configureBackgroundRename(
+            allowBackgroundAutoRename: { false },
+            isGeminiFrontmost: { false },
+            geminiIsRunning: { true }
+        )
+        let now = Date().timeIntervalSince1970
+        let record = SessionRecord(
+            sessionId: "s1",
+            chatUUID: "c_bg",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0,
+            titleSeed: "hello"
+        )
+        store.upsert(record)
+        coordinator.schedulePostTurnSync(sessionId: "s1", prompt: "hello")
+        Thread.sleep(forTimeInterval: 0.4)
+        XCTAssertTrue(driver.renames.isEmpty)
     }
 
     func runAll() throws {
@@ -211,6 +302,11 @@ final class ProbeLogicTests {
         testStoreResolverUsesAliasAndOverride()
         try testReaderJoinsRobinToChatUUIDWithoutBlob()
         try testSourcesDoNotRaiseOrLaunchGemini()
+        testFocusGuardSkipsWhenUserAlreadyOnGemini()
+        testFocusGuardRestoresWhenGeminiStealsFocus()
+        testFocusGuardDoesNotRestoreWhenUserSwitchedToThirdApp()
+        testFocusGuardDisabledDoesNothing()
+        try testBackgroundAutoRenameSkippedWhenGeminiNotFrontmost()
     }
 
     private func field4(_ alias: String) -> Data {
