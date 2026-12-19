@@ -17,27 +17,6 @@ final class TurnControl {
     }
 }
 
-/// Per-turn counters for the archived diagnostic timeline. Metadata only.
-final class TurnTrace {
-    let started: Date
-    let turnId: String
-    var polls = 0
-    var answerChunks = 0
-    var thoughtChunks = 0
-    var reflows = 0
-    var thoughtLen = 0
-    var source = "ax"
-
-    init(turnId: String, started: Date = Date()) {
-        self.turnId = turnId
-        self.started = started
-    }
-
-    func elapsedMs() -> Int {
-        max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
-    }
-}
-
 extension AcpSessionServer {
     struct TurnOutcome {
         var stopReason: String?
@@ -89,17 +68,20 @@ extension AcpSessionServer {
         let prompt = firstTurn && !scratchFirstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(text)" : text
         let environment = ProcessInfo.processInfo.environment
         let turnId = String(UUID().uuidString.prefix(8)).lowercased()
-        let trace = TurnTrace(turnId: turnId)
+        let replySource = RuntimeConfig.replySource(environment: environment).rawValue
+        let trace = TurnTrace()
+        let turnStart = Date()
         turnLog.begin(
             sessionId: stored.sessionId,
             chatUUID: stored.chatUUID,
             prompt: text,
             turnId: turnId,
-            replySource: RuntimeConfig.replySource(environment: environment).rawValue,
+            replySource: replySource,
             tailHoldback: answerTailHoldback,
             dbSettle: RuntimeConfig.dbSettleInterval(environment: environment),
             dbCompleteSettle: RuntimeConfig.dbCompleteSettleInterval(environment: environment),
-            dbThoughts: RuntimeConfig.dbThoughtsEnabled(environment: environment)
+            dbThoughts: RuntimeConfig.dbThoughtsEnabled(environment: environment),
+            startedAt: turnStart
         )
         let chatUUID: String
         let sendStarted = Date()
@@ -120,6 +102,14 @@ extension AcpSessionServer {
         } catch {
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
             turnLog.event("send_prompt elapsedMs=\(sendMs) ok=0 err=\(String(describing: error))", dedupe: false)
+            trace.begin(
+                sessionId: stored.sessionId,
+                chatUUID: stored.chatUUID,
+                prompt: text,
+                turnId: turnId,
+                replySourceMode: replySource,
+                startedAt: turnStart
+            )
             logEnd(
                 trace: trace,
                 stopReason: "failure",
@@ -129,6 +119,14 @@ extension AcpSessionServer {
             )
             return .failure(String(describing: error))
         }
+        trace.begin(
+            sessionId: stored.sessionId,
+            chatUUID: chatUUID,
+            prompt: text,
+            turnId: turnId,
+            replySourceMode: replySource,
+            startedAt: turnStart
+        )
         turnLog.event(
             "baseline chatUUID=\(chatUUID) dbValid=- dbIdx=- dbPK=- axCount=-",
             dedupe: false
@@ -180,6 +178,7 @@ extension AcpSessionServer {
             trace.polls += 1
             trace.source = sample.replyFromDB ? "db" : "ax"
             trace.thoughtLen = max(trace.thoughtLen, sample.thoughtText.count)
+            trace.recordObservation(sample)
             if trace.polls == 1 {
                 logBaseline(chatUUID: chatUUID, sample: sample)
             }
@@ -209,7 +208,7 @@ extension AcpSessionServer {
                 if permissions.claim(approval) {
                     beginApproval()
                     defer { endApproval() }
-                    switch requestPermission(sessionId: stored.sessionId, approval: approval) {
+                    switch requestPermission(sessionId: stored.sessionId, approval: approval, trace: trace) {
                     case .allow:
                         let clicked = driver.resolveToolCard(allow: true)
                         turnLog.event("click decision=allow result=\(clicked)")
@@ -249,6 +248,7 @@ extension AcpSessionServer {
                 trace.polls += 1
                 trace.source = finalSample.replyFromDB ? "db" : "ax"
                 trace.thoughtLen = max(trace.thoughtLen, finalSample.thoughtText.count)
+                trace.recordObservation(finalSample)
                 let finalNow = Date().timeIntervalSince1970
                 if finalSample.blocksFinish || finalSample.approval != nil || finalSample.waitingForInput || permissions.blocksFinish(
                     cardVisible: finalSample.approval != nil,
@@ -408,7 +408,7 @@ extension AcpSessionServer {
             titles.renameMayProceed()
         }
     }
-    func requestPermission(sessionId: String, approval: ApprovalRequest) -> PermissionChoice {
+    func requestPermission(sessionId: String, approval: ApprovalRequest, trace: TurnTrace? = nil) -> PermissionChoice {
         let callID = "call-" + String(UUID().uuidString.prefix(8)).lowercased()
         let params: [String: Any] = [
             "sessionId": sessionId,
@@ -426,6 +426,7 @@ extension AcpSessionServer {
         ]
         let optionCount = (params["options"] as? [Any])?.count ?? 0
         turnLog.event("permission_req session/request_permission kind=\(approval.acpKind) optionCount=\(optionCount)", dedupe: false)
+        trace?.recordAcpSend(kind: "permission_request", text: "[\(approval.acpKind)] \(approval.title)")
         let started = Date()
         let response = transport.sendReverseRequest(
             method: "session/request_permission",
@@ -434,15 +435,25 @@ extension AcpSessionServer {
         )
         let elapsedMs = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
         let decision: String
-        switch AcpCodec.permissionDecision(response) {
-        case .some(true):
-            decision = "allow"
-        case .some(false):
-            decision = "reject"
-        case .none:
+        let responseSummary: String
+        if response == nil {
             decision = "cancelled"
+            responseSummary = "outcome=no_response_or_failed"
+        } else {
+            switch AcpCodec.permissionDecision(response) {
+            case .some(true):
+                decision = "allow"
+                responseSummary = "outcome=selected optionId=allow-once"
+            case .some(false):
+                decision = "reject"
+                responseSummary = "outcome=selected optionId=reject-once"
+            case .none:
+                decision = "cancelled"
+                responseSummary = "outcome=cancelled"
+            }
         }
         turnLog.event("permission_res outcome kind=\(approval.acpKind) optionCount=\(optionCount) decision=\(decision) elapsedMs=\(elapsedMs)", dedupe: false)
+        trace?.recordAcpSend(kind: "permission_response", text: responseSummary)
         switch AcpCodec.permissionDecision(response) {
         case .some(true):
             return .allow
@@ -466,6 +477,7 @@ extension AcpSessionServer {
             emit(sessionId: sessionId, kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
             trace.thoughtChunks += 1
             trace.thoughtLen = max(trace.thoughtLen, thought.history.count)
+            trace.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text)
             turnLog.event(
                 "emit_thought chunkLen=\(chunk.text.count) totalThought=\(thought.history.count) chunkIdx=\(trace.thoughtChunks)",
                 dedupe: false
@@ -508,12 +520,14 @@ extension AcpSessionServer {
             flushTail: flushTail
         ), settle: settle, commitReflow: commitReflow)
         logDiffEvents(update: update, sample: sample, prevEmitted: prevEmitted)
+        trace.recordDiffDecision(stream: "answer", update: update)
         if update.reflowed {
             trace.reflows += 1
         }
         if !update.delta.isEmpty {
             emit(sessionId: sessionId, kind: "agent_message_chunk", text: update.delta, messageId: answerMessageID)
             trace.answerChunks += 1
+            trace.recordAcpSend(kind: "agent_message_chunk", text: update.delta, reflowed: update.reflowed)
             turnLog.event(
                 "emit_answer chunkLen=\(update.delta.count) totalEmitted=\(update.emitted.count) authLen=\(update.authoritative.count) held=\(update.heldChars) reflow=\(update.reflowed ? 1 : 0) chunkIdx=\(trace.answerChunks)",
                 dedupe: false
@@ -643,6 +657,7 @@ extension AcpSessionServer {
             "end stopReason=\(stopReason) because=\(because) elapsedMs=\(trace.elapsedMs()) polls=\(trace.polls) answerChunks=\(trace.answerChunks) thoughtChunks=\(trace.thoughtChunks) reflows=\(trace.reflows) emittedLen=\(emittedLen) authLen=\(authLen) thoughtLen=\(thoughtLen) src=\(src)",
             dedupe: false
         )
+        trace.recordTurnEnd(stopReason: stopReason, because: because, sample: sample)
     }
 
     private func diagnosticValue(_ diagnostic: String?, key: String) -> String {

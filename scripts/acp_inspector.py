@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import html
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -40,6 +42,10 @@ class InspectorConfig:
     show_titles: bool = False
     t3_logs: bool = True
     provider_log_dir: Path = DEFAULT_PROVIDER_LOG_DIR
+    trace_dir: Path | None = None
+
+    def resolved_trace_dir(self) -> Path:
+        return resolve_trace_dir(self.log_dir, self.trace_dir)
 
 
 def now_iso() -> str:
@@ -218,6 +224,7 @@ def event_raw(event: dict[str, Any], show_titles: bool) -> str:
 
 SRC_CN = {
     "db": "DB（解密读取）",
+    "db-pending": "DB（等待新行）",
     "ax": "AX（界面读取）",
     "-": "未知",
     "": "未知",
@@ -1458,14 +1465,37 @@ def discover_turn_paths(log_dir: Path) -> list[tuple[str, Path]]:
     return entries
 
 
-def list_turn_summaries(log_dir: Path) -> list[dict[str, Any]]:
+def list_turn_summaries(
+    log_dir: Path, trace_dir: Path | None = None
+) -> list[dict[str, Any]]:
+    trace_entries = list_trace_entries(log_dir, trace_dir)
+    matched_trace_ids: set[str] = set()
     summaries: list[dict[str, Any]] = []
     for turn_id, path in discover_turn_paths(log_dir):
         try:
             turn = analyze_turn(path, turn_id=turn_id, show_titles=False, t3_logs=False)
-            summaries.append(summarize_turn(turn))
+            summary = summarize_turn(turn)
         except Exception:
             continue
+        entry = find_trace_for_turn(trace_entries, turn)
+        if entry is not None:
+            meta = entry.get("meta") or {}
+            summary["has_trace"] = True
+            summary["trace_id"] = entry["id"]
+            summary["answer_exact_match"] = meta.get("answer_exact_match")
+            summary["prompt_preview"] = meta.get("prompt_preview")
+            matched_trace_ids.add(entry["id"])
+        else:
+            summary["has_trace"] = False
+            summary["trace_id"] = None
+            summary["answer_exact_match"] = None
+            summary["prompt_preview"] = None
+        summary["trace_only"] = False
+        summaries.append(summary)
+    for entry in trace_entries:
+        if entry["id"] in matched_trace_ids:
+            continue
+        summaries.append(summarize_trace_only(entry))
     summaries.sort(
         key=lambda item: (item.get("started_at") or "", item.get("elapsed_ms") or 0),
         reverse=True,
@@ -1473,8 +1503,8 @@ def list_turn_summaries(log_dir: Path) -> list[dict[str, Any]]:
     return summaries
 
 
-def turns_payload(log_dir: Path) -> dict[str, Any]:
-    turns = list_turn_summaries(log_dir)
+def turns_payload(log_dir: Path, trace_dir: Path | None = None) -> dict[str, Any]:
+    turns = list_turn_summaries(log_dir, trace_dir)
     real_count = sum(1 for item in turns if not item["isTestTraffic"])
     test_count = sum(1 for item in turns if item["isTestTraffic"])
     return {
@@ -1499,7 +1529,1659 @@ def find_turn_path(log_dir: Path, turn_id: str) -> Path | None:
     return None
 
 
-def log_signature(log_dir: Path) -> tuple[Any, ...]:
+# ---------------------------------------------------------------------------
+# 内容抓包（TurnTrace JSONL v1）加载、对照与异常检测
+# ---------------------------------------------------------------------------
+
+TRACE_ENV_VARS = ("GEMINI_TASK_ACP_TRACE_CONTENT",)
+TRACE_TOGGLE_NAME = "trace-content.enabled"
+TRACE_LAST_NAME = "last-trace.jsonl"
+
+DIFF_DECISION_CN = {
+    "holdback": "暂存尾部 holdback",
+    "candidate_hold": "等待确认（候选扣留）",
+    "reflow": "触发重排 reflow",
+    "glitch_ignored": "忽略抖动",
+    "flush_tail": "释放尾部 flush_tail",
+}
+
+ACP_KIND_CN = {
+    "agent_thought_chunk": "思考增量",
+    "agent_message_chunk": "正文增量",
+    "permission_request": "权限请求",
+    "permission_response": "权限响应",
+}
+
+_TRACE_META_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+_TRACE_META_LOCK = threading.Lock()
+
+
+class TraceToggleError(Exception):
+    pass
+
+
+def resolve_trace_dir(log_dir: Path, trace_dir: Path | None = None) -> Path:
+    if trace_dir is not None:
+        return Path(trace_dir).expanduser()
+    env_value = os.environ.get("GEMINI_TASK_ACP_TRACE_DIR")
+    if env_value:
+        return Path(env_value).expanduser()
+    return log_dir / "traces"
+
+
+def resolve_last_trace_path(log_dir: Path, trace_dir: Path | None = None) -> Path:
+    explicit_trace_dir = trace_dir is not None or bool(
+        os.environ.get("GEMINI_TASK_ACP_TRACE_DIR")
+    )
+    target_dir = resolve_trace_dir(log_dir, trace_dir)
+    if explicit_trace_dir:
+        return target_dir / TRACE_LAST_NAME
+    return log_dir / TRACE_LAST_NAME
+
+
+def trace_toggle_path(log_dir: Path) -> Path:
+    return log_dir / TRACE_TOGGLE_NAME
+
+
+def trace_env_enabled() -> bool:
+    for name in TRACE_ENV_VARS:
+        value = os.environ.get(name)
+        if value is not None and value.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def trace_file_enabled(log_dir: Path) -> bool:
+    path = trace_toggle_path(log_dir)
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _regular_file_nofollow(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def trace_status(log_dir: Path, trace_dir: Path | None = None) -> dict[str, Any]:
+    env_enabled = trace_env_enabled()
+    file_enabled = trace_file_enabled(log_dir)
+    entries = list_trace_entries(log_dir, trace_dir)
+    return {
+        "enabled": bool(env_enabled or file_enabled),
+        "env_enabled": env_enabled,
+        "file_enabled": file_enabled,
+        "trace_count": len(entries),
+    }
+
+
+def set_trace_toggle(
+    log_dir: Path, enabled: bool, trace_dir: Path | None = None
+) -> dict[str, Any]:
+    path = trace_toggle_path(log_dir)
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        st = None
+    except OSError as error:
+        raise TraceToggleError(f"无法检查内容抓包开关：{error}") from error
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise TraceToggleError("拒绝操作符号链接：trace-content.enabled")
+    if enabled:
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(log_dir, 0o700)
+            except OSError:
+                pass
+        except OSError as error:
+            raise TraceToggleError(f"无法创建日志目录：{error}") from error
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags, 0o600)
+        except OSError as error:
+            raise TraceToggleError(f"无法创建内容抓包开关：{error}") from error
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, b"1\n")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        except OSError as error:
+            raise TraceToggleError(f"无法写入内容抓包开关：{error}") from error
+        finally:
+            os.close(fd)
+    else:
+        if st is not None:
+            if not stat.S_ISREG(st.st_mode):
+                raise TraceToggleError("拒绝删除非普通文件：trace-content.enabled")
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                raise TraceToggleError(f"无法删除内容抓包开关：{error}") from error
+    return trace_status(log_dir, trace_dir)
+
+
+def clear_traces(log_dir: Path, trace_dir: Path | None = None) -> int:
+    target_dir = resolve_trace_dir(log_dir, trace_dir)
+    removed = 0
+
+    def unlink_regular(path: Path) -> None:
+        nonlocal removed
+        try:
+            st = path.lstat()
+        except OSError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return
+        try:
+            os.unlink(path)
+        except OSError:
+            return
+        removed += 1
+
+    if target_dir.is_dir():
+        try:
+            with os.scandir(target_dir) as iterator:
+                for entry in iterator:
+                    if not entry.name.endswith(".jsonl"):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    try:
+                        os.unlink(entry.path)
+                        removed += 1
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+    unlink_regular(log_dir / TRACE_LAST_NAME)
+    if target_dir != log_dir:
+        unlink_regular(target_dir / TRACE_LAST_NAME)
+    return removed
+
+
+def parse_trace_events(path: Path) -> tuple[list[dict[str, Any]], int]:
+    events: list[dict[str, Any]] = []
+    skipped = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    skipped += 1
+                    continue
+                if isinstance(obj, dict):
+                    events.append(obj)
+                else:
+                    skipped += 1
+    except OSError:
+        pass
+    return events, skipped
+
+
+def read_trace_meta(path: Path) -> dict[str, Any]:
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    key = str(path)
+    sig = (st.st_mtime_ns, st.st_size)
+    with _TRACE_META_LOCK:
+        cached = _TRACE_META_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+    meta: dict[str, Any] = {
+        "file_name": path.name,
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "event_count": 0,
+        "skipped_lines": 0,
+        "turn_id": "",
+        "session_id": "",
+        "chat_uuid": "",
+        "prompt_len": None,
+        "prompt_preview": None,
+        "reply_source_mode": "",
+        "trace_trigger": "",
+        "started_at": "",
+        "ended_at": "",
+        "elapsed_ms": 0,
+        "has_turn_end": False,
+        "stop_reason": "",
+        "because": "",
+        "answer_exact_match": None,
+        "db_answer_len": 0,
+        "client_answer_len": 0,
+        "client_thoughts_len": 0,
+        "final_db_thoughts_count": 0,
+        "answer_chunk_count": 0,
+        "thought_chunk_count": 0,
+        "reflow_count": 0,
+        "final_completion_signal": "",
+        "final_delivery_status": "",
+    }
+    events, skipped = parse_trace_events(path)
+    meta["event_count"] = len(events)
+    meta["skipped_lines"] = skipped
+    begin = next((ev for ev in events if ev.get("type") == "turn_begin"), None)
+    end = next((ev for ev in reversed(events) if ev.get("type") == "turn_end"), None)
+    last_obs = None
+    assembled_answer = 0
+    assembled_thoughts = 0
+    last_elapsed = 0
+    for ev in events:
+        ev_type = ev.get("type")
+        if ev_type == "observation_change":
+            last_obs = ev
+        elif ev_type == "acp_send":
+            kind = str(ev.get("kind") or "")
+            text = str(ev.get("text") or "")
+            if kind == "agent_message_chunk":
+                assembled_answer += len(text)
+            elif kind == "agent_thought_chunk":
+                assembled_thoughts += len(text)
+        val = as_int(ev.get("elapsedMs"))
+        if val is not None:
+            last_elapsed = val
+    meta["started_at"] = str((begin or events[0]).get("ts") or "") if events else ""
+    meta["ended_at"] = str(events[-1].get("ts") or "") if events else ""
+    if begin:
+        meta["turn_id"] = str(begin.get("turnId") or "")
+        meta["session_id"] = str(begin.get("sessionId") or "")
+        meta["chat_uuid"] = str(begin.get("chatUUID") or "")
+        meta["prompt_len"] = as_int(begin.get("promptLen"))
+        preview = begin.get("promptPreview")
+        meta["prompt_preview"] = str(preview) if preview is not None else None
+        meta["reply_source_mode"] = str(begin.get("replySourceMode") or "")
+        meta["trace_trigger"] = str(begin.get("traceTrigger") or "")
+    if not meta["turn_id"] and path.name != TRACE_LAST_NAME and "-" in path.stem:
+        meta["turn_id"] = path.stem.rsplit("-", 1)[-1]
+    meta["elapsed_ms"] = last_elapsed
+    if end:
+        meta["has_turn_end"] = True
+        meta["stop_reason"] = str(end.get("stopReason") or "")
+        meta["because"] = str(end.get("because") or "")
+        end_elapsed = as_int(end.get("elapsedMs"))
+        if end_elapsed is not None:
+            meta["elapsed_ms"] = end_elapsed
+        db_answer = str(end.get("finalDbAnswer") or "")
+        client_answer = (
+            str(end.get("finalClientAnswer") or "")
+            if "finalClientAnswer" in end
+            else ""
+        )
+        if not db_answer and last_obs:
+            db_answer = str(last_obs.get("answer") or "")
+        meta["db_answer_len"] = len(db_answer)
+        meta["client_answer_len"] = (
+            len(client_answer)
+            if "finalClientAnswer" in end
+            else assembled_answer
+        )
+        client_thoughts = end.get("finalClientThoughts")
+        if isinstance(client_thoughts, list):
+            client_thoughts_text = "\n\n".join(str(x) for x in client_thoughts)
+        else:
+            client_thoughts_text = str(client_thoughts or "")
+        meta["client_thoughts_len"] = (
+            len(client_thoughts_text)
+            if "finalClientThoughts" in end
+            else assembled_thoughts
+        )
+        db_thoughts = end.get("finalDbThoughts")
+        meta["final_db_thoughts_count"] = len(db_thoughts) if isinstance(db_thoughts, list) else 0
+        exact = end.get("answerExactMatch")
+        if isinstance(exact, bool):
+            meta["answer_exact_match"] = exact
+        elif "finalDbAnswer" in end and "finalClientAnswer" in end:
+            meta["answer_exact_match"] = db_answer == client_answer
+        meta["answer_chunk_count"] = as_int(end.get("answerChunkCount"), 0) or 0
+        meta["thought_chunk_count"] = as_int(end.get("thoughtChunkCount"), 0) or 0
+        meta["reflow_count"] = as_int(end.get("reflowCount"), 0) or 0
+        meta["final_completion_signal"] = str(end.get("finalCompletionSignal") or "")
+        meta["final_delivery_status"] = str(end.get("finalDeliveryStatus") or "")
+    else:
+        if last_obs:
+            meta["db_answer_len"] = len(str(last_obs.get("answer") or ""))
+            thoughts = last_obs.get("thoughts")
+            meta["final_db_thoughts_count"] = len(thoughts) if isinstance(thoughts, list) else 0
+            meta["final_completion_signal"] = str(last_obs.get("completionSignal") or "")
+            meta["final_delivery_status"] = str(last_obs.get("deliveryStatus") or "")
+        meta["client_answer_len"] = assembled_answer
+        meta["client_thoughts_len"] = assembled_thoughts
+    with _TRACE_META_LOCK:
+        _TRACE_META_CACHE[key] = (sig, dict(meta))
+    return meta
+
+
+def list_trace_entries(
+    log_dir: Path, trace_dir: Path | None = None, dedupe: bool = True
+) -> list[dict[str, Any]]:
+    target_dir = resolve_trace_dir(log_dir, trace_dir)
+    entries: list[dict[str, Any]] = []
+    if target_dir.is_dir():
+        try:
+            candidates = sorted(target_dir.glob("*.jsonl"), key=lambda item: item.name)
+        except OSError:
+            candidates = []
+        for path in candidates:
+            if path.name == TRACE_LAST_NAME:
+                continue
+            if not _regular_file_nofollow(path):
+                continue
+            entries.append(
+                {
+                    "id": path.stem,
+                    "file_name": path.name,
+                    "path": path,
+                    "kind": "archive",
+                    "meta": read_trace_meta(path),
+                }
+            )
+    last_candidates = [resolve_last_trace_path(log_dir, trace_dir)]
+    for fallback_last in (log_dir / TRACE_LAST_NAME, target_dir / TRACE_LAST_NAME):
+        if fallback_last not in last_candidates:
+            last_candidates.append(fallback_last)
+    for last_path in last_candidates:
+        if _regular_file_nofollow(last_path):
+            entries.append(
+                {
+                    "id": "last-trace",
+                    "file_name": last_path.name,
+                    "path": last_path,
+                    "kind": "last",
+                    "meta": read_trace_meta(last_path),
+                }
+            )
+            break
+    entries.sort(
+        key=lambda item: (
+            str(item["meta"].get("started_at") or ""),
+            int(item["meta"].get("mtime_ns") or 0),
+            item["id"],
+        ),
+        reverse=True,
+    )
+    if dedupe:
+        archive_turn_ids = {
+            str(entry["meta"].get("turn_id") or "")
+            for entry in entries
+            if entry["kind"] == "archive"
+        }
+        archive_turn_ids.discard("")
+        entries = [
+            entry
+            for entry in entries
+            if not (
+                entry["kind"] == "last"
+                and str(entry["meta"].get("turn_id") or "") in archive_turn_ids
+            )
+        ]
+    return entries
+
+
+def valid_trace_id(trace_id: str) -> bool:
+    if not trace_id or len(trace_id) > 160 or ".." in trace_id:
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", trace_id))
+
+
+def find_trace_entry(
+    log_dir: Path, trace_dir: Path | None, trace_id: str
+) -> dict[str, Any] | None:
+    if not valid_trace_id(trace_id):
+        return None
+    for entry in list_trace_entries(log_dir, trace_dir, dedupe=False):
+        if entry["id"] == trace_id:
+            return entry
+    return None
+
+
+def choose_latest_trace(log_dir: Path, trace_dir: Path | None = None) -> tuple[str, Path] | None:
+    target_dir = resolve_trace_dir(log_dir, trace_dir)
+    last_candidates = [resolve_last_trace_path(log_dir, trace_dir)]
+    for fallback_last in (log_dir / TRACE_LAST_NAME, target_dir / TRACE_LAST_NAME):
+        if fallback_last not in last_candidates:
+            last_candidates.append(fallback_last)
+    for last_path in last_candidates:
+        if _regular_file_nofollow(last_path):
+            return "last-trace", last_path
+    entries = [
+        entry
+        for entry in list_trace_entries(log_dir, trace_dir, dedupe=False)
+        if entry["kind"] == "archive"
+    ]
+    if not entries:
+        return None
+    entries.sort(
+        key=lambda item: (
+            int(item["meta"].get("mtime_ns") or 0),
+            str(item["meta"].get("started_at") or ""),
+        ),
+        reverse=True,
+    )
+    return entries[0]["id"], entries[0]["path"]
+
+
+def trace_preview(text: str, limit: int = 60) -> str:
+    value = str(text or "")
+    compact = value.replace("\r", "").replace("\n", "↵").replace("\t", "→")
+    if len(compact) > limit:
+        return compact[:limit] + f"…（共 {len(value)} 字）"
+    return compact
+
+
+def build_diff_ops(left: str, right: str) -> list[dict[str, Any]]:
+    left = str(left or "")
+    right = str(right or "")
+    matcher = difflib.SequenceMatcher(None, left, right, autojunk=False)
+    ops: list[dict[str, Any]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        ops.append(
+            {
+                "op": tag,
+                "left_start": i1,
+                "left_end": i2,
+                "right_start": j1,
+                "right_end": j2,
+                "left_text": left[i1:i2],
+                "right_text": right[j1:j2],
+            }
+        )
+    return ops
+
+
+def compute_text_tail_diff(previous: str, current: str) -> dict[str, Any]:
+    previous = str(previous or "")
+    current = str(current or "")
+    if previous == current:
+        return {
+            "kind": "unchanged",
+            "prefix_len": len(current),
+            "removed": "",
+            "added": "",
+            "suffix_len": 0,
+        }
+    if not current:
+        return {
+            "kind": "cleared",
+            "prefix_len": 0,
+            "removed": previous,
+            "added": "",
+            "suffix_len": 0,
+        }
+    limit = min(len(previous), len(current))
+    prefix = 0
+    while prefix < limit and previous[prefix] == current[prefix]:
+        prefix += 1
+    suffix = 0
+    max_suffix = limit - prefix
+    while (
+        suffix < max_suffix
+        and previous[len(previous) - 1 - suffix] == current[len(current) - 1 - suffix]
+    ):
+        suffix += 1
+    removed_end = len(previous) - suffix if suffix else len(previous)
+    added_end = len(current) - suffix if suffix else len(current)
+    removed = previous[prefix:removed_end]
+    added = current[prefix:added_end]
+    if not removed and prefix == len(previous):
+        kind = "append"
+    elif len(current) < len(previous) and not added:
+        kind = "shrink"
+    else:
+        kind = "rewrite"
+    return {
+        "kind": kind,
+        "prefix_len": prefix,
+        "removed": removed,
+        "added": added,
+        "suffix_len": suffix,
+    }
+
+
+def compute_thoughts_diff(previous: list[str], current: list[str]) -> dict[str, Any]:
+    prev = [str(item) for item in (previous or [])]
+    curr = [str(item) for item in (current or [])]
+    added: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    changed: list[dict[str, Any]] = []
+    matcher = difflib.SequenceMatcher(None, prev, curr, autojunk=False)
+    ops: list[dict[str, Any]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        ops.append(
+            {
+                "op": tag,
+                "prev_index": i1,
+                "curr_index": j1,
+                "removed": prev[i1:i2],
+                "added": curr[j1:j2],
+            }
+        )
+        if tag == "equal":
+            continue
+        if tag == "insert":
+            for index in range(j1, j2):
+                added.append({"index": index, "text": curr[index]})
+        elif tag == "delete":
+            for index in range(i1, i2):
+                removed.append({"index": index, "text": prev[index]})
+        else:
+            for index in range(i1, i2):
+                removed.append({"index": index, "text": prev[index]})
+            for index in range(j1, j2):
+                added.append({"index": index, "text": curr[index]})
+            for old_index, new_index in zip(range(i1, i2), range(j1, j2)):
+                changed.append(
+                    {
+                        "index": new_index,
+                        "before": prev[old_index],
+                        "after": curr[new_index],
+                    }
+                )
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "ops": ops,
+        "added_count": len(added),
+        "removed_count": len(removed),
+        "changed_count": len(changed),
+    }
+
+
+def detect_trace_anomalies(
+    frames: list[dict[str, Any]],
+    comparison: dict[str, Any],
+    observations: list[dict[str, Any]],
+    diff_decisions: list[dict[str, Any]],
+    acp_sends: list[dict[str, Any]],
+    turn_end: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    anomalies: list[dict[str, str]] = []
+    final = bool(comparison.get("final"))
+    exact = comparison.get("answer_exact_match")
+    db_answer = str(comparison.get("db_answer") or "")
+    client_answer = str(comparison.get("client_answer") or "")
+    db_len = int(comparison.get("db_answer_len") or len(db_answer))
+    client_len = int(comparison.get("client_answer_len") or len(client_answer))
+
+    if final:
+        mismatch = exact is False or (exact is None and db_answer != client_answer)
+        if mismatch:
+            if db_answer.startswith(client_answer) and len(client_answer) < len(db_answer):
+                missing = db_answer[len(client_answer):]
+                detail = (
+                    f"正文不一致（DB 读到 {db_len} 字，但发给 T3 拼出 {client_len} 字）："
+                    f"T3 少了尾部 {len(missing)} 字「{trace_preview(missing, 80)}」。"
+                )
+            elif client_answer.startswith(db_answer) and len(client_answer) > len(db_answer):
+                extra = client_answer[len(db_answer):]
+                detail = (
+                    f"正文不一致（DB 读到 {db_len} 字，但发给 T3 拼出 {client_len} 字）："
+                    f"T3 多出 {len(extra)} 字「{trace_preview(extra, 80)}」。"
+                )
+            else:
+                detail = (
+                    f"正文不一致（DB 读到 {db_len} 字，但发给 T3 拼出 {client_len} 字）："
+                    "内容存在改写或重排，详见下方并排对比。"
+                )
+            anomalies.append(
+                {
+                    "severity": "error",
+                    "code": "answer_mismatch",
+                    "title": "正文不一致",
+                    "detail": detail,
+                }
+            )
+        if comparison.get("thoughts_exact_match") is False:
+            anomalies.append(
+                {
+                    "severity": "warn",
+                    "code": "thoughts_mismatch",
+                    "title": "思考摘要不一致",
+                    "detail": (
+                        f"DB 思考摘要 {len(str(comparison.get('db_thoughts_text') or ''))} 字，"
+                        f"T3 收到思考 {len(str(comparison.get('client_thoughts_text') or ''))} 字，内容不一致。"
+                    ),
+                }
+            )
+
+    pending: dict[str, dict[str, Any]] = {}
+    delayed: list[str] = []
+    for frame in frames:
+        if frame.get("type") == "diff_decision":
+            stream = str(frame.get("stream") or "answer")
+            kind = str(frame.get("kind") or "")
+            held = str(frame.get("held_tail") or "")
+            elapsed = int(frame.get("elapsed_ms") or 0)
+            if kind in ("holdback", "candidate_hold") and held:
+                if stream not in pending:
+                    pending[stream] = {"start": elapsed, "held": held, "kind": kind}
+                else:
+                    pending[stream]["held"] = held
+            elif kind in ("flush_tail", "reflow") or not held:
+                if stream in pending:
+                    delay = max(0, elapsed - int(pending[stream]["start"]))
+                    if delay > 3000:
+                        delayed.append(
+                            f"{stream} 流扣留 {len(str(pending[stream]['held']))} 字直到 +{elapsed}ms "
+                            f"才释放（延迟 {delay}ms）"
+                        )
+                    del pending[stream]
+        elif frame.get("type") == "acp_send" and frame.get("kind") == "agent_message_chunk":
+            if "answer" in pending:
+                text = str((frame.get("data") or {}).get("text") or "")
+                held = str(pending["answer"]["held"])
+                if held and held in text:
+                    elapsed = int(frame.get("elapsed_ms") or 0)
+                    delay = max(0, elapsed - int(pending["answer"]["start"]))
+                    if delay > 3000:
+                        delayed.append(
+                            f"answer 流扣留 {len(held)} 字直到 +{elapsed}ms 才释放（延迟 {delay}ms）"
+                        )
+                    del pending["answer"]
+    for stream, info in list(pending.items()):
+        held = str(info.get("held") or "")
+        final_text = client_answer if stream == "answer" else str(
+            comparison.get("client_thoughts_text") or ""
+        )
+        if held and held in final_text:
+            end_elapsed = int(
+                (turn_end or {}).get("elapsedMs")
+                or (frames[-1].get("elapsed_ms") if frames else 0)
+            )
+            delay = max(0, end_elapsed - int(info["start"]))
+            if delay > 3000:
+                delayed.append(
+                    f"{stream} 流扣留 {len(held)} 字直到回合结束（+{end_elapsed}ms）才释放"
+                    f"（延迟 {delay}ms）"
+                )
+        elif final:
+            anomalies.append(
+                {
+                    "severity": "warn",
+                    "code": "holdback_unreleased",
+                    "title": "存在尾部扣留（holdback）未释放",
+                    "detail": (
+                        f"{stream} 流扣留了 {len(held)} 字「{trace_preview(held, 80)}」，"
+                        "回合结束前未见释放。"
+                    ),
+                }
+            )
+    if delayed:
+        anomalies.append(
+            {
+                "severity": "warn",
+                "code": "holdback_delayed",
+                "title": "尾部扣留（holdback）延迟释放",
+                "detail": "；".join(delayed) + "。",
+            }
+        )
+
+    bad_thoughts = [
+        obs
+        for obs in observations
+        if str(obs.get("thought_change_kind") or "") in ("rewrite", "shrink")
+    ]
+    if bad_thoughts:
+        first = bad_thoughts[0]
+        anomalies.append(
+            {
+                "severity": "warn",
+                "code": "thought_rewrite",
+                "title": "思考摘要发生重写/回退",
+                "detail": (
+                    f"检测到 {len(bad_thoughts)} 次 thoughtChangeKind 为 rewrite/shrink"
+                    f"（首次 +{first.get('elapsed_ms', 0)}ms，seq={first.get('seq')}），"
+                    "可能导致流式重复或错乱。"
+                ),
+            }
+        )
+
+    growth_events: list[str] = []
+    send_elapsed = sorted(int(item.get("elapsed_ms") or 0) for item in acp_sends)
+    for prev, curr in zip(observations, observations[1:]):
+        pdata = prev.get("data") or {}
+        cdata = curr.get("data") or {}
+        act_prev = as_int(pdata.get("activityBlockCount"))
+        act_curr = as_int(cdata.get("activityBlockCount"))
+        op_prev = as_int(pdata.get("operationCount"))
+        op_curr = as_int(cdata.get("operationCount"))
+        grew_act = act_prev is not None and act_curr is not None and act_curr > act_prev
+        grew_op = op_prev is not None and op_curr is not None and op_curr > op_prev
+        if not (grew_act or grew_op):
+            continue
+        left = int(prev.get("elapsed_ms") or 0)
+        right = int(curr.get("elapsed_ms") or 0)
+        if any(left < stamp <= right for stamp in send_elapsed):
+            continue
+        bits: list[str] = []
+        if grew_act:
+            bits.append(f"活动块 {act_prev}→{act_curr}")
+        if grew_op:
+            bits.append(f"操作数 {op_prev}→{op_curr}")
+        growth_events.append(f"+{left}ms→+{right}ms（{'，'.join(bits)}）")
+    if growth_events:
+        anomalies.append(
+            {
+                "severity": "warn",
+                "code": "activity_growth_silent",
+                "title": "活动块/操作数增长但未发出增量",
+                "detail": (
+                    f"DB 出现活动块/操作数增长但期间未发出任何增量消息（{len(growth_events)} 次）："
+                    + "；".join(growth_events[:6])
+                    + ("…" if len(growth_events) > 6 else "")
+                ),
+            }
+        )
+
+    complete_obs = [
+        obs
+        for obs in observations
+        if str((obs.get("data") or {}).get("completionSignal") or "").lower()
+        in ("complete", "completed")
+    ]
+    end_elapsed = as_int((turn_end or {}).get("elapsedMs")) if turn_end else None
+    if end_elapsed is None and frames:
+        end_elapsed = int(frames[-1].get("elapsed_ms") or 0)
+    if complete_obs:
+        first_complete = complete_obs[0]
+        complete_elapsed = int(first_complete.get("elapsed_ms") or 0)
+        if turn_end and end_elapsed is not None and end_elapsed - complete_elapsed > 3000:
+            anomalies.append(
+                {
+                    "severity": "warn",
+                    "code": "completion_signal_slow_end",
+                    "title": "completionSignal 已完成但仍等待很久",
+                    "detail": (
+                        f"DB 在 +{complete_elapsed}ms 已报告 completionSignal=complete，"
+                        f"但回合直到 +{end_elapsed}ms 才结束（等待 {end_elapsed - complete_elapsed}ms）。"
+                    ),
+                }
+            )
+        elif not turn_end and end_elapsed is not None and end_elapsed - complete_elapsed > 3000:
+            anomalies.append(
+                {
+                    "severity": "warn",
+                    "code": "completion_signal_waiting",
+                    "title": "completionSignal 已完成但尚未结束",
+                    "detail": (
+                        f"DB 在 +{complete_elapsed}ms 已报告 completionSignal=complete，"
+                        f"但直到 +{end_elapsed}ms 回合仍未结束（已等待 {end_elapsed - complete_elapsed}ms）。"
+                    ),
+                }
+            )
+        if final and (exact is False or (exact is None and db_answer != client_answer)):
+            anomalies.append(
+                {
+                    "severity": "warn",
+                    "code": "completion_signal_early_end",
+                    "title": "completionSignal 已完成但过早结束",
+                    "detail": (
+                        f"completionSignal 在 +{complete_elapsed}ms 已为 complete，"
+                        "但最终 DB 正文与 T3 拼接正文不一致，疑似过早结束或尾部未送达。"
+                    ),
+                }
+            )
+        seen_complete = False
+        regressed = False
+        for obs in observations:
+            sig = str((obs.get("data") or {}).get("completionSignal") or "").lower()
+            if sig in ("complete", "completed"):
+                seen_complete = True
+            elif seen_complete and sig in ("none", "streaming", "partial"):
+                regressed = True
+                break
+        if regressed:
+            anomalies.append(
+                {
+                    "severity": "warn",
+                    "code": "completion_signal_regressed",
+                    "title": "完成信号发生回退",
+                    "detail": "completionSignal 曾为 complete，之后又回到 streaming/partial，可能导致结束时机错乱。",
+                }
+            )
+    elif turn_end:
+        db_observations = [
+            obs
+            for obs in observations
+            if str((obs.get("data") or {}).get("source") or "").startswith("db")
+        ]
+        if db_observations:
+            last_sig = str(
+                (observations[-1].get("data") or {}).get("completionSignal") or ""
+            ) if observations else ""
+            anomalies.append(
+                {
+                    "severity": "warn",
+                    "code": "completion_signal_missing",
+                    "title": "回合结束时未见 completionSignal=complete",
+                    "detail": (
+                        f"回合在 +{end_elapsed if end_elapsed is not None else '?'}ms 结束，"
+                        f"但从未观察到 completionSignal=complete（最后信号：{last_sig or '-'}），可能过早结束。"
+                    ),
+                }
+            )
+    return anomalies
+
+
+def analyze_trace(
+    path: Path,
+    trace_id: str | None = None,
+    log_dir: Path | None = None,
+    trace_dir: Path | None = None,
+) -> dict[str, Any]:
+    events, skipped = parse_trace_events(path)
+    begin = next((ev for ev in events if ev.get("type") == "turn_begin"), None) or {}
+    end_event = next((ev for ev in reversed(events) if ev.get("type") == "turn_end"), None)
+    base_epoch = parse_iso_epoch(str(begin.get("ts") or (events[0].get("ts") if events else "")))
+    frames: list[dict[str, Any]] = []
+    observations: list[dict[str, Any]] = []
+    diff_decisions: list[dict[str, Any]] = []
+    acp_sends: list[dict[str, Any]] = []
+    prev_answer = ""
+    prev_thoughts: list[str] = []
+    client_answer = ""
+    client_thoughts = ""
+    obs_ts_by_seq: dict[str, float | None] = {}
+    last_obs_ts: float | None = None
+    last_obs_event: dict[str, Any] = {}
+    last_elapsed = 0
+    prev_frame_elapsed: int | None = None
+    turn_end_info: dict[str, Any] | None = None
+
+    def event_elapsed(ev: dict[str, Any], fallback: int) -> int:
+        value = as_int(ev.get("elapsedMs"))
+        if value is not None:
+            return value
+        ts_ms = parse_iso_epoch(str(ev.get("ts") or ""))
+        if ts_ms is not None and base_epoch is not None:
+            return max(0, int(round((ts_ms - base_epoch) * 1000)))
+        return fallback
+
+    def frame_common(ev: dict[str, Any], elapsed: int) -> dict[str, Any]:
+        nonlocal prev_frame_elapsed
+        gap = 0 if prev_frame_elapsed is None else max(0, elapsed - prev_frame_elapsed)
+        prev_frame_elapsed = elapsed
+        return {
+            "index": len(frames),
+            "ts": str(ev.get("ts") or ""),
+            "elapsed_ms": elapsed,
+            "gap_ms": gap,
+        }
+
+    for ev in events:
+        ev_type = str(ev.get("type") or "")
+        elapsed = event_elapsed(ev, last_elapsed)
+        last_elapsed = max(last_elapsed, elapsed)
+        if ev_type == "observation_change":
+            answer = str(ev.get("answer") or "")
+            thoughts_raw = ev.get("thoughts")
+            if isinstance(thoughts_raw, list):
+                thoughts = [str(item) for item in thoughts_raw]
+            else:
+                thoughts = []
+            if not thoughts:
+                thought_text = str(ev.get("thoughtText") or "")
+                if thought_text:
+                    thoughts = [line.strip() for line in thought_text.splitlines() if line.strip()]
+            answer_diff = compute_text_tail_diff(prev_answer, answer)
+            thoughts_diff = compute_thoughts_diff(prev_thoughts, thoughts)
+            prev_answer = answer
+            prev_thoughts = thoughts
+            last_obs_event = ev
+            seq = ev.get("seq")
+            ts_ms = parse_iso_epoch(str(ev.get("ts") or ""))
+            if seq is not None:
+                obs_ts_by_seq[str(seq)] = ts_ms
+            last_obs_ts = ts_ms
+            answer_kind = str(ev.get("answerChangeKind") or answer_diff["kind"])
+            thought_kind = str(
+                ev.get("thoughtChangeKind")
+                or (
+                    "unchanged"
+                    if not (
+                        thoughts_diff["added"]
+                        or thoughts_diff["removed"]
+                        or thoughts_diff["changed"]
+                    )
+                    else "append"
+                )
+            )
+            streams: list[str] = []
+            if answer_kind != "unchanged" or answer_diff["kind"] != "unchanged":
+                streams.append("answer")
+            if (
+                thought_kind != "unchanged"
+                or thoughts_diff["added"]
+                or thoughts_diff["removed"]
+                or thoughts_diff["changed"]
+            ):
+                streams.append("thought")
+            if not streams:
+                streams.append("control")
+            is_diff = (
+                answer_kind in ("rewrite", "shrink", "cleared")
+                or thought_kind in ("rewrite", "shrink")
+                or answer_diff["kind"] in ("shrink", "cleared")
+            )
+            parts = [
+                f"DB 读取 #{seq if seq is not None else '-'}：来源 {src_cn(ev.get('source'))}",
+                f"正文 {len(answer)} 字（{answer_kind}）",
+                f"思考 {len(thoughts)} 行（{thought_kind}）",
+            ]
+            if ev.get("completionSignal") not in (None, ""):
+                parts.append(f"完成信号 {ev.get('completionSignal')}")
+            if ev.get("deliveryStatus") not in (None, ""):
+                parts.append(f"投递 {ev.get('deliveryStatus')}")
+            frame = frame_common(ev, elapsed)
+            frame.update(
+                {
+                    "type": "observation_change",
+                    "seq": seq,
+                    "data": ev,
+                    "summary": "；".join(parts),
+                    "answer_len": len(answer),
+                    "answer_change_kind": answer_kind,
+                    "thought_change_kind": thought_kind,
+                    "answer_diff": answer_diff,
+                    "thoughts_diff": thoughts_diff,
+                    "streams": streams,
+                    "is_diff": is_diff,
+                }
+            )
+            frames.append(frame)
+            observations.append(
+                {
+                    "seq": seq,
+                    "elapsed_ms": elapsed,
+                    "ts": str(ev.get("ts") or ""),
+                    "data": ev,
+                    "answer_len": len(answer),
+                    "answer_change_kind": answer_kind,
+                    "thought_change_kind": thought_kind,
+                    "answer_diff": answer_diff,
+                    "thoughts_diff": thoughts_diff,
+                }
+            )
+            continue
+        if ev_type == "diff_decision":
+            stream = str(ev.get("stream") or "answer")
+            kind = str(ev.get("kind") or "")
+            label = DIFF_DECISION_CN.get(kind, kind or "未知")
+            held_tail = str(ev.get("heldTail") or "")
+            emitted_len = as_int(ev.get("emittedLen"))
+            auth_len = as_int(ev.get("authoritativeLen"))
+            delta = ev.get("delta")
+            note = str(ev.get("note") or "")
+            summary_parts: list[str] = []
+            if held_tail:
+                summary_parts.append(
+                    f"扣留了「{trace_preview(held_tail, 80)}」（{len(held_tail)} 字）"
+                )
+            if emitted_len is not None or auth_len is not None:
+                summary_parts.append(
+                    f"已发 {emitted_len if emitted_len is not None else '-'} / "
+                    f"权威 {auth_len if auth_len is not None else '-'} 字"
+                )
+            if delta not in (None, "", 0):
+                summary_parts.append(f"delta={trace_preview(str(delta), 40)}")
+            if note:
+                summary_parts.append(f"说明：{note}")
+            if not summary_parts:
+                summary_parts.append(label)
+            frame = frame_common(ev, elapsed)
+            frame.update(
+                {
+                    "type": "diff_decision",
+                    "stream": stream,
+                    "kind": kind,
+                    "diff_label": label,
+                    "held_tail": held_tail,
+                    "data": ev,
+                    "summary": "；".join(summary_parts),
+                    "streams": [stream if stream in ("answer", "thought") else "answer"],
+                    "is_diff": True,
+                }
+            )
+            frames.append(frame)
+            diff_decisions.append(
+                {
+                    "index": frame["index"],
+                    "elapsed_ms": elapsed,
+                    "stream": stream,
+                    "kind": kind,
+                    "held_tail": held_tail,
+                    "emitted_len": emitted_len,
+                    "authoritative_len": auth_len,
+                    "delta": delta,
+                    "note": note,
+                }
+            )
+            continue
+        if ev_type == "acp_send":
+            seq = ev.get("seq")
+            kind = str(ev.get("kind") or "")
+            text = str(ev.get("text") or "")
+            delta_len = as_int(ev.get("deltaLen"), len(text))
+            if delta_len is None:
+                delta_len = len(text)
+            cumulative_len = as_int(ev.get("cumulativeLen"))
+            reflowed = bool(ev.get("reflowed"))
+            obs_seq = ev.get("obsSeq")
+            ts_ms = parse_iso_epoch(str(ev.get("ts") or ""))
+            obs_ts = obs_ts_by_seq.get(str(obs_seq)) if obs_seq is not None else None
+            if obs_ts is None:
+                obs_ts = last_obs_ts
+            latency_ms = None
+            if ts_ms is not None and obs_ts is not None:
+                latency_ms = max(0, int(round((ts_ms - obs_ts) * 1000)))
+            if kind == "agent_message_chunk":
+                client_answer += text
+            elif kind == "agent_thought_chunk":
+                client_thoughts += text
+            cumulative_matches = None
+            if cumulative_len is not None:
+                if kind == "agent_message_chunk":
+                    actual = len(client_answer)
+                elif kind == "agent_thought_chunk":
+                    actual = len(client_thoughts)
+                else:
+                    actual = cumulative_len
+                cumulative_matches = actual == cumulative_len
+            if kind == "agent_thought_chunk":
+                streams = ["thought"]
+            elif kind == "agent_message_chunk":
+                streams = ["answer"]
+            else:
+                streams = ["control"]
+            parts = [
+                f"发给 T3 #{seq if seq is not None else '-'} {kind or '未知'}：增量 {delta_len} 字"
+            ]
+            if cumulative_len is not None:
+                parts.append(f"累计 {cumulative_len} 字")
+            if kind == "agent_message_chunk":
+                parts.append(f"T3 拼接正文共 {len(client_answer)} 字")
+            elif kind == "agent_thought_chunk":
+                parts.append(f"T3 拼接思考共 {len(client_thoughts)} 字")
+            if latency_ms is not None:
+                parts.append(f"距 DB 读取延迟 {latency_ms}ms")
+            if reflowed:
+                parts.append("重排 reflow")
+            if cumulative_matches is False:
+                parts.append("⚠ 累计长度与 T3 拼接不一致")
+            frame = frame_common(ev, elapsed)
+            frame.update(
+                {
+                    "type": "acp_send",
+                    "seq": seq,
+                    "kind": kind,
+                    "data": ev,
+                    "summary": "；".join(parts),
+                    "latency_ms": latency_ms,
+                    "client_answer_len": len(client_answer),
+                    "client_thoughts_len": len(client_thoughts),
+                    "cumulative_matches": cumulative_matches,
+                    "streams": streams,
+                    "is_diff": bool(reflowed or cumulative_matches is False),
+                }
+            )
+            frames.append(frame)
+            acp_sends.append(
+                {
+                    "index": frame["index"],
+                    "seq": seq,
+                    "elapsed_ms": elapsed,
+                    "kind": kind,
+                    "text": text,
+                    "delta_len": delta_len,
+                    "cumulative_len": cumulative_len,
+                    "reflowed": reflowed,
+                    "obs_seq": obs_seq,
+                    "latency_ms": latency_ms,
+                    "client_answer_len": len(client_answer),
+                    "client_thoughts_len": len(client_thoughts),
+                    "client_answer_after": client_answer,
+                    "client_thoughts_after": client_thoughts,
+                    "cumulative_matches": cumulative_matches,
+                }
+            )
+            continue
+        if ev_type == "turn_end":
+            final_db_answer = str(ev.get("finalDbAnswer") or prev_answer)
+            final_client_answer = str(ev.get("finalClientAnswer") or client_answer)
+            db_thoughts_raw = ev.get("finalDbThoughts")
+            final_db_thoughts = (
+                [str(item) for item in db_thoughts_raw]
+                if isinstance(db_thoughts_raw, list)
+                else list(prev_thoughts)
+            )
+            client_thoughts_raw = ev.get("finalClientThoughts")
+            if isinstance(client_thoughts_raw, list):
+                final_client_thoughts_text = "\n\n".join(str(item) for item in client_thoughts_raw)
+            elif client_thoughts_raw is None:
+                final_client_thoughts_text = client_thoughts
+            else:
+                final_client_thoughts_text = str(client_thoughts_raw)
+            exact_flag = ev.get("answerExactMatch")
+            if isinstance(exact_flag, bool):
+                answer_exact_match = exact_flag
+            elif "finalDbAnswer" in ev and "finalClientAnswer" in ev:
+                answer_exact_match = final_db_answer == final_client_answer
+            else:
+                answer_exact_match = None
+            db_thoughts_text = "\n\n".join(final_db_thoughts)
+            thoughts_exact = db_thoughts_text == final_client_thoughts_text
+            stop_reason = str(ev.get("stopReason") or "")
+            because = str(ev.get("because") or "")
+            summary_text = (
+                f"回合结束：stopReason={stop_reason_cn(stop_reason)}（{stop_reason or '-'}），"
+                f"原因 {because_cn(because)}，"
+                f"正文{'一致' if answer_exact_match else '不一致'}"
+                f"（DB {len(final_db_answer)} 字 vs T3 {len(final_client_answer)} 字），"
+                f"思考{'一致' if thoughts_exact else '不一致'}"
+            )
+            frame = frame_common(ev, elapsed)
+            frame.update(
+                {
+                    "type": "turn_end",
+                    "data": ev,
+                    "summary": summary_text,
+                    "streams": ["answer", "thought"],
+                    "is_diff": answer_exact_match is False or not thoughts_exact,
+                }
+            )
+            frames.append(frame)
+            turn_end_info = {
+                "elapsedMs": elapsed,
+                "stopReason": stop_reason,
+                "because": because,
+                "finalDbAnswer": final_db_answer,
+                "finalClientAnswer": final_client_answer,
+                "finalDbThoughts": final_db_thoughts,
+                "finalClientThoughts": final_client_thoughts_text,
+                "answerExactMatch": answer_exact_match,
+                "answerChunkCount": as_int(ev.get("answerChunkCount")),
+                "thoughtChunkCount": as_int(ev.get("thoughtChunkCount")),
+                "reflowCount": as_int(ev.get("reflowCount")),
+                "finalCompletionSignal": str(ev.get("finalCompletionSignal") or ""),
+                "finalDeliveryStatus": str(ev.get("finalDeliveryStatus") or ""),
+                "finalWasStopped": ev.get("finalWasStopped"),
+                "finalActivityBlockCount": ev.get("finalActivityBlockCount"),
+                "finalOperationCount": ev.get("finalOperationCount"),
+                "data": ev,
+            }
+            continue
+
+    computed_answer_chunks = sum(
+        1 for item in acp_sends if item.get("kind") == "agent_message_chunk"
+    )
+    computed_thought_chunks = sum(
+        1 for item in acp_sends if item.get("kind") == "agent_thought_chunk"
+    )
+    computed_reflows = sum(1 for item in acp_sends if item.get("reflowed"))
+    if computed_reflows == 0:
+        computed_reflows = sum(1 for item in diff_decisions if item.get("kind") == "reflow")
+
+    if turn_end_info is not None:
+        db_answer = turn_end_info["finalDbAnswer"]
+        client_answer_final = turn_end_info["finalClientAnswer"]
+        db_thoughts = turn_end_info["finalDbThoughts"]
+        client_thoughts_final = turn_end_info["finalClientThoughts"]
+        answer_exact_match = turn_end_info["answerExactMatch"]
+        answer_chunks_count = (
+            turn_end_info["answerChunkCount"]
+            if turn_end_info["answerChunkCount"] is not None
+            else computed_answer_chunks
+        )
+        thought_chunks_count = (
+            turn_end_info["thoughtChunkCount"]
+            if turn_end_info["thoughtChunkCount"] is not None
+            else computed_thought_chunks
+        )
+        reflow_count = (
+            turn_end_info["reflowCount"]
+            if turn_end_info["reflowCount"] is not None
+            else computed_reflows
+        )
+        stop_reason = turn_end_info["stopReason"]
+        because = turn_end_info["because"]
+        final_completion_signal = turn_end_info["finalCompletionSignal"] or str(
+            last_obs_event.get("completionSignal") or ""
+        )
+        final_delivery_status = turn_end_info["finalDeliveryStatus"] or str(
+            last_obs_event.get("deliveryStatus") or ""
+        )
+        final_was_stopped = (
+            turn_end_info["finalWasStopped"]
+            if turn_end_info["finalWasStopped"] is not None
+            else last_obs_event.get("wasStopped")
+        )
+        final_act = (
+            turn_end_info["finalActivityBlockCount"]
+            if turn_end_info["finalActivityBlockCount"] is not None
+            else last_obs_event.get("activityBlockCount")
+        )
+        final_op = (
+            turn_end_info["finalOperationCount"]
+            if turn_end_info["finalOperationCount"] is not None
+            else last_obs_event.get("operationCount")
+        )
+        final = True
+    else:
+        db_answer = prev_answer
+        client_answer_final = client_answer
+        db_thoughts = list(prev_thoughts)
+        client_thoughts_final = client_thoughts
+        answer_exact_match = None
+        answer_chunks_count = computed_answer_chunks
+        thought_chunks_count = computed_thought_chunks
+        reflow_count = computed_reflows
+        stop_reason = ""
+        because = ""
+        final_completion_signal = str(last_obs_event.get("completionSignal") or "")
+        final_delivery_status = str(last_obs_event.get("deliveryStatus") or "")
+        final_was_stopped = last_obs_event.get("wasStopped")
+        final_act = last_obs_event.get("activityBlockCount")
+        final_op = last_obs_event.get("operationCount")
+        final = False
+
+    db_thoughts_text = "\n\n".join(str(item) for item in db_thoughts)
+    db_thoughts_concat = "".join(str(item) for item in db_thoughts)
+    thoughts_exact_match = (
+        db_thoughts_text == client_thoughts_final
+        or db_thoughts_concat == client_thoughts_final
+    )
+    thoughts_compare_client = (
+        db_thoughts_text if thoughts_exact_match else client_thoughts_final
+    )
+    answer_diff_ops = build_diff_ops(db_answer, client_answer_final)
+    thoughts_diff_ops = build_diff_ops(db_thoughts_text, thoughts_compare_client)
+    comparison = {
+        "final": final,
+        "answer_exact_match": answer_exact_match,
+        "computed_answer_exact_match": db_answer == client_answer_final,
+        "db_answer": db_answer,
+        "client_answer": client_answer_final,
+        "db_answer_len": len(db_answer),
+        "client_answer_len": len(client_answer_final),
+        "answer_diff_ops": answer_diff_ops,
+        "final_db_answer": db_answer,
+        "final_client_answer": client_answer_final,
+        "final_db_thoughts": db_thoughts,
+        "final_client_thoughts": client_thoughts_final,
+        "db_thoughts_text": db_thoughts_text,
+        "client_thoughts_text": client_thoughts_final,
+        "thoughts_exact_match": thoughts_exact_match,
+        "thoughts_diff_ops": thoughts_diff_ops,
+        "thoughts_comparison": {
+            "exact_match": thoughts_exact_match,
+            "db_text": db_thoughts_text,
+            "client_text": client_thoughts_final,
+            "diff_ops": thoughts_diff_ops,
+        },
+        "answer_chunk_count": answer_chunks_count,
+        "thought_chunk_count": thought_chunks_count,
+        "reflow_count": reflow_count,
+        "stop_reason": stop_reason,
+        "because": because,
+        "final_completion_signal": final_completion_signal,
+        "final_delivery_status": final_delivery_status,
+        "final_was_stopped": final_was_stopped,
+        "final_activity_block_count": final_act,
+        "final_operation_count": final_op,
+    }
+    anomalies = detect_trace_anomalies(
+        frames,
+        comparison,
+        observations,
+        diff_decisions,
+        acp_sends,
+        turn_end_info,
+    )
+    turn_id = str(begin.get("turnId") or "")
+    if not turn_id and trace_id and trace_id != "last-trace" and "-" in trace_id:
+        turn_id = trace_id.rsplit("-", 1)[-1]
+    elapsed_ms = as_int(end_event.get("elapsedMs")) if end_event else None
+    if elapsed_ms is None:
+        elapsed_ms = max([last_elapsed] + [int(f["elapsed_ms"]) for f in frames] or [0])
+    summary = {
+        "turn_id": turn_id,
+        "session_id": str(begin.get("sessionId") or ""),
+        "chat_uuid": str(begin.get("chatUUID") or ""),
+        "prompt_len": as_int(begin.get("promptLen")),
+        "prompt_preview": (
+            str(begin.get("promptPreview")) if begin.get("promptPreview") is not None else None
+        ),
+        "reply_source_mode": str(begin.get("replySourceMode") or ""),
+        "trace_trigger": str(begin.get("traceTrigger") or ""),
+        "stop_reason": stop_reason,
+        "stop_reason_cn": stop_reason_cn(stop_reason),
+        "because": because,
+        "because_cn": because_cn(because),
+        "answer_exact_match": answer_exact_match,
+        "answer_chunk_count": answer_chunks_count,
+        "thought_chunk_count": thought_chunks_count,
+        "reflow_count": reflow_count,
+        "db_answer_len": len(db_answer),
+        "client_answer_len": len(client_answer_final),
+        "db_thoughts_len": len(db_thoughts_text),
+        "client_thoughts_len": len(client_thoughts_final),
+        "final_completion_signal": final_completion_signal,
+        "final_delivery_status": final_delivery_status,
+        "final_was_stopped": final_was_stopped,
+        "final_activity_block_count": final_act,
+        "final_operation_count": final_op,
+        "observation_count": len(observations),
+        "diff_decision_count": len(diff_decisions),
+        "acp_send_count": len(acp_sends),
+        "frame_count": len(frames),
+        "anomaly_count": len(anomalies),
+    }
+    result: dict[str, Any] = {
+        "id": trace_id or path.stem,
+        "file_name": path.name,
+        "turn_id": turn_id,
+        "session_id": summary["session_id"],
+        "chat_uuid": summary["chat_uuid"],
+        "started_at": str(
+            (begin.get("ts") or (events[0].get("ts") if events else "")) or ""
+        ),
+        "ended_at": str(
+            (end_event.get("ts") if end_event else (events[-1].get("ts") if events else ""))
+            or ""
+        ),
+        "elapsed_ms": elapsed_ms,
+        "event_count": len(events),
+        "skipped_lines": skipped,
+        "turn_begin": begin or None,
+        "turn_end": turn_end_info,
+        "frames": frames,
+        "observations": observations,
+        "diff_decisions": diff_decisions,
+        "acp_sends": acp_sends,
+        "comparison": comparison,
+        "anomalies": anomalies,
+        "summary": summary,
+    }
+    if log_dir is not None:
+        result["turn_log"] = find_matching_turn_log(log_dir, turn_id, path.name)
+    return result
+
+
+def _trace_turn_suffix(stem: str) -> str:
+    return stem.rsplit("-", 1)[-1] if stem else ""
+
+
+def trace_filename_matches(trace_file_name: str, turn_stem: str) -> bool:
+    trace_stem = (
+        trace_file_name[:-6] if trace_file_name.endswith(".jsonl") else trace_file_name
+    )
+    if not trace_stem or not turn_stem:
+        return False
+    if trace_stem == turn_stem:
+        return True
+    trace_suffix = _trace_turn_suffix(trace_stem)
+    turn_suffix = _trace_turn_suffix(turn_stem)
+    if len(trace_suffix) >= 6 and len(turn_suffix) >= 6 and trace_suffix == turn_suffix:
+        return True
+    return False
+
+
+def find_trace_for_turn(
+    entries: list[dict[str, Any]], turn: dict[str, Any]
+) -> dict[str, Any] | None:
+    turn_id = str(turn.get("turn_id") or "")
+    turn_stem = str(turn.get("file_name") or "")
+    if turn_stem.endswith(".log"):
+        turn_stem = turn_stem[:-4]
+    if turn_id:
+        for entry in entries:
+            meta_turn_id = str((entry.get("meta") or {}).get("turn_id") or "")
+            if meta_turn_id and meta_turn_id == turn_id:
+                return entry
+    for entry in entries:
+        if trace_filename_matches(str(entry.get("file_name") or ""), turn_stem):
+            return entry
+    return None
+
+
+def find_matching_turn_log(
+    log_dir: Path, trace_turn_id: str, trace_file_name: str
+) -> dict[str, Any] | None:
+    for candidate_id, path in discover_turn_paths(log_dir):
+        quick = quick_turn_id(path)
+        if trace_turn_id and quick and quick == trace_turn_id:
+            return {"id": candidate_id, "file_name": path.name}
+        if trace_filename_matches(trace_file_name, path.stem):
+            return {"id": candidate_id, "file_name": path.name}
+    return None
+
+
+def summarize_trace_only(entry: dict[str, Any]) -> dict[str, Any]:
+    meta = entry.get("meta") or {}
+    stop_reason = str(meta.get("stop_reason") or "")
+    in_progress = not meta.get("has_turn_end")
+    status = (
+        "进行中"
+        if in_progress
+        else (
+            "失败"
+            if stop_reason == "failure"
+            else ("已取消" if stop_reason == "cancelled" else "已完成")
+        )
+    )
+    elapsed = int(meta.get("elapsed_ms") or 0)
+    return {
+        "id": entry["id"],
+        "file_name": entry["file_name"],
+        "started_at": meta.get("started_at") or "",
+        "ended_at": meta.get("ended_at") or "",
+        "elapsed_ms": elapsed,
+        "duration_cn": fmt_duration(elapsed),
+        "turn_id": meta.get("turn_id") or entry["id"],
+        "session_id": meta.get("session_id") or "",
+        "chat_uuid": meta.get("chat_uuid") or "",
+        "prompt_len": meta.get("prompt_len"),
+        "isTestTraffic": False,
+        "testReasons": [],
+        "in_progress": in_progress,
+        "src": "",
+        "src_cn": "仅内容抓包",
+        "stop_reason": stop_reason,
+        "stop_reason_cn": stop_reason_cn(stop_reason),
+        "status": status,
+        "answer_chunks": int(meta.get("answer_chunk_count") or 0),
+        "thought_chunks": int(meta.get("thought_chunk_count") or 0),
+        "answer_chars": int(meta.get("client_answer_len") or 0),
+        "thought_chars": int(meta.get("client_thoughts_len") or 0),
+        "send_ms": None,
+        "maxSilentGapMs": 0,
+        "maxSilentGapActIncreased": False,
+        "diagnostic_counts": {"error": 0, "warn": 0, "info": 1, "ok": 0},
+        "summary_line": (
+            f"{status} · {fmt_duration(elapsed)} · 仅内容抓包 · "
+            f"正文 {int(meta.get('client_answer_len') or 0)} 字 / "
+            f"思考 {int(meta.get('client_thoughts_len') or 0)} 字"
+        ),
+        "has_trace": True,
+        "trace_id": entry["id"],
+        "answer_exact_match": meta.get("answer_exact_match"),
+        "prompt_preview": meta.get("prompt_preview"),
+        "trace_only": True,
+    }
+
+
+def attach_trace_to_turn(
+    turn: dict[str, Any], log_dir: Path, trace_dir: Path | None = None
+) -> dict[str, Any]:
+    entries = list_trace_entries(log_dir, trace_dir)
+    entry = find_trace_for_turn(entries, turn)
+    if entry is None:
+        turn["has_trace"] = False
+        turn["trace_id"] = None
+        turn["answer_exact_match"] = None
+        turn["prompt_preview"] = None
+        return turn
+    trace = analyze_trace(
+        entry["path"],
+        trace_id=entry["id"],
+        log_dir=log_dir,
+        trace_dir=trace_dir,
+    )
+    turn["has_trace"] = True
+    turn["trace_id"] = entry["id"]
+    turn["answer_exact_match"] = trace["comparison"].get("answer_exact_match")
+    turn["prompt_preview"] = trace["summary"].get("prompt_preview")
+    turn["trace"] = trace
+    return turn
+
+
+def build_trace_only_turn(
+    trace_id: str,
+    entry: dict[str, Any],
+    log_dir: Path,
+    trace_dir: Path | None = None,
+    show_titles: bool = False,
+) -> dict[str, Any]:
+    trace = analyze_trace(
+        entry["path"], trace_id=entry["id"], log_dir=log_dir, trace_dir=trace_dir
+    )
+    summary = trace["summary"]
+    comparison = trace["comparison"]
+    meta = entry.get("meta") or {}
+    stop_reason = str(summary.get("stop_reason") or "")
+    in_progress = not comparison.get("final")
+    status = (
+        "进行中"
+        if in_progress
+        else (
+            "失败"
+            if stop_reason == "failure"
+            else ("已取消" if stop_reason == "cancelled" else "已完成")
+        )
+    )
+    elapsed = int(trace.get("elapsed_ms") or 0)
+    db_answer = str(comparison.get("db_answer") or "")
+    client_answer = str(comparison.get("client_answer") or "")
+    client_thoughts = str(comparison.get("client_thoughts_text") or "")
+    return {
+        "id": trace_id,
+        "file_name": trace["file_name"],
+        "started_at": trace.get("started_at") or "",
+        "ended_at": trace.get("ended_at") or "",
+        "elapsed_ms": elapsed,
+        "duration_cn": fmt_duration(elapsed),
+        "turn_id": trace.get("turn_id") or trace_id,
+        "session_id": trace.get("session_id") or "",
+        "chat_uuid": trace.get("chat_uuid") or "",
+        "prompt_len": summary.get("prompt_len"),
+        "reply_source": summary.get("reply_source_mode") or "",
+        "tail_holdback": 0,
+        "isTestTraffic": False,
+        "testReasons": [],
+        "in_progress": in_progress,
+        "src": "",
+        "src_cn": "仅内容抓包",
+        "stop_reason": stop_reason,
+        "stop_reason_cn": stop_reason_cn(stop_reason),
+        "because": summary.get("because") or "",
+        "because_cn": because_cn(summary.get("because") or ""),
+        "status": status,
+        "event_count": trace.get("event_count", 0),
+        "obs_count": summary.get("observation_count", 0),
+        "send_ms": None,
+        "send_end_ms": None,
+        "thought_chunks": int(summary.get("thought_chunk_count") or 0),
+        "thought_chars": len(client_thoughts),
+        "answer_chunks": int(summary.get("answer_chunk_count") or 0),
+        "answer_chars": len(client_answer),
+        "reflows": int(summary.get("reflow_count") or 0),
+        "final_emitted_len": len(client_answer),
+        "final_auth_len": len(db_answer),
+        "lw_last": None,
+        "phases": [],
+        "read": {
+            "mode": "仅内容抓包",
+            "session_id": trace.get("session_id") or "",
+            "chat_uuid": trace.get("chat_uuid") or "",
+            "pk": "-",
+            "opt_range": "-",
+            "rows": "-",
+            "observations": summary.get("observation_count", 0),
+            "act_progression": "-",
+            "comp": "-",
+            "goal": "-",
+            "deliv": summary.get("final_delivery_status") or "-",
+            "lw_transition": "-",
+            "wait": "否",
+            "card": "-",
+            "consent": "0",
+            "elicit": "0",
+            "proto_decoded": [],
+            "proto_text": "",
+            "undecoded_fields": [],
+            "summary": "仅保留内容抓包；对应 TurnLog 已被清理或尚未归档。",
+        },
+        "sent": {
+            "agent_thought_chunks": int(summary.get("thought_chunk_count") or 0),
+            "agent_thought_chars": len(client_thoughts),
+            "agent_message_chunks": int(summary.get("answer_chunk_count") or 0),
+            "agent_message_chars": len(client_answer),
+            "tail_holdback_flushed_count": 0,
+            "tail_holdback_flushed_chars": 0,
+            "session_request_permission_count": 0,
+            "stop_reason": stop_reason,
+            "stop_reason_cn": stop_reason_cn(stop_reason),
+            "summary": "来自内容抓包汇总。",
+        },
+        "dropped": [],
+        "timeline": [],
+        "raw_lines": [],
+        "show_titles": show_titles,
+        "maxSilentGapMs": 0,
+        "maxSilentGapStartMs": None,
+        "maxSilentGapEndMs": None,
+        "maxSilentGapActIncreased": False,
+        "maxSilentGapActFrom": None,
+        "maxSilentGapActTo": None,
+        "diagnostics": [
+            {
+                "severity": "info",
+                "title": "仅保留内容抓包",
+                "detail": "对应的 TurnLog 已被清理或尚未归档，仅展示内容抓包对照数据。",
+            }
+        ],
+        "t3_rpcs": [],
+        "trace_only": True,
+        "has_trace": True,
+        "trace_id": entry["id"],
+        "answer_exact_match": comparison.get("answer_exact_match"),
+        "prompt_preview": summary.get("prompt_preview"),
+        "trace": trace,
+    }
+
+
+def log_signature(
+    log_dir: Path, trace_dir: Path | None = None
+) -> tuple[Any, ...]:
     items: list[tuple[str, int, int]] = []
     candidates: list[Path] = []
     turns_dir = log_dir / "turns"
@@ -1511,10 +3193,29 @@ def log_signature(log_dir: Path) -> tuple[Any, ...]:
     last_path = log_dir / "last-turn.log"
     if last_path.is_file():
         candidates.append(last_path)
-    for path in sorted(candidates, key=lambda item: str(item)):
+    target_trace_dir = resolve_trace_dir(log_dir, trace_dir)
+    if target_trace_dir.is_dir():
         try:
-            stat = path.stat()
-            items.append((str(path), stat.st_mtime_ns, stat.st_size))
+            candidates.extend(target_trace_dir.glob("*.jsonl"))
+        except OSError:
+            pass
+    for extra in (
+        log_dir / TRACE_LAST_NAME,
+        target_trace_dir / TRACE_LAST_NAME,
+        trace_toggle_path(log_dir),
+    ):
+        try:
+            if extra.exists() or extra.is_symlink():
+                candidates.append(extra)
+        except OSError:
+            continue
+    for path in sorted(candidates, key=lambda item: str(item)):
+        key = str(path)
+        if any(item[0] == key for item in items):
+            continue
+        try:
+            st = path.stat()
+            items.append((key, st.st_mtime_ns, st.st_size))
         except OSError:
             continue
     return tuple(items)
@@ -1688,6 +3389,417 @@ def follow_log(path: Path, show_titles: bool = False) -> None:
         time.sleep(0.2)
 
 
+def print_exact_text_block(text: str) -> None:
+    lines = str(text or "").split("\n")
+    print("    原文 ┌" + "─" * 24)
+    for line in lines:
+        print(f"         │ {line}")
+    print("         └" + "─" * 24)
+
+
+def unified_text_diff(
+    left: str,
+    right: str,
+    left_label: str = "DB 最终读到",
+    right_label: str = "T3 实际拼出",
+) -> list[str]:
+    left = str(left or "")
+    right = str(right or "")
+    if left == right:
+        return [f"  （完全一致，{len(left)} 字）"]
+    left_lines = left.splitlines(keepends=True) or [left]
+    right_lines = right.splitlines(keepends=True) or [right]
+    return list(
+        difflib.unified_diff(
+            left_lines, right_lines, fromfile=left_label, tofile=right_label, n=3
+        )
+    )
+
+
+def print_trace_report(trace: dict[str, Any]) -> None:
+    summary = trace.get("summary", {})
+    comparison = trace.get("comparison", {})
+    print("ACP 内容抓包报告（DB 读取 vs T3 收到）")
+    print("=" * 64)
+    print(f"抓包文件   : {trace.get('file_name', '-')}  (id={trace.get('id', '-')})")
+    print(
+        f"回合/会话  : {trace.get('turn_id', '-') or '-'} / "
+        f"{trace.get('session_id', '-') or '-'}"
+    )
+    print(f"开始时间   : {trace.get('started_at', '-')}")
+    print(
+        f"触发方式   : {summary.get('trace_trigger', '-') or '-'}    "
+        f"回复源: {summary.get('reply_source_mode', '-') or '-'}"
+    )
+    print(
+        f"提示词     : {summary.get('prompt_len', '-')} 字    "
+        f"预览: {trace_preview(str(summary.get('prompt_preview') or ''), 80)}"
+    )
+    print(
+        f"事件数     : {trace.get('event_count', 0)}"
+        f"（跳过损坏行 {trace.get('skipped_lines', 0)}）"
+    )
+    print()
+    print("最终结果对照")
+    print("-" * 64)
+    exact = comparison.get("answer_exact_match")
+    if exact is True:
+        badge = "✅ 一致"
+    elif exact is False:
+        badge = "❌ 不一致"
+    else:
+        badge = "⏳ 进行中（尚无 turn_end）"
+    print(f"正文一致性 : {badge}")
+    print(
+        f"正文长度   : DB {comparison.get('db_answer_len', 0)} 字 vs "
+        f"T3 拼接 {comparison.get('client_answer_len', 0)} 字"
+    )
+    print(
+        f"思考长度   : DB {summary.get('db_thoughts_len', 0)} 字 vs "
+        f"T3 收到 {summary.get('client_thoughts_len', 0)} 字"
+        f"（{'一致' if comparison.get('thoughts_exact_match') else '不一致'}）"
+    )
+    print(
+        f"发送包数   : 正文 {comparison.get('answer_chunk_count', 0)} / "
+        f"思考 {comparison.get('thought_chunk_count', 0)}，"
+        f"重排 {comparison.get('reflow_count', 0)} 次"
+    )
+    print(
+        f"最终状态   : stopReason={summary.get('stop_reason_cn', '-')}"
+        f"（{summary.get('stop_reason', '-') or '-'}），原因 {summary.get('because_cn', '-')}"
+    )
+    print(
+        f"完成/投递  : completionSignal={comparison.get('final_completion_signal', '-') or '-'}，"
+        f"deliveryStatus={comparison.get('final_delivery_status', '-') or '-'}，"
+        f"wasStopped={comparison.get('final_was_stopped')}"
+    )
+    print(
+        f"活动/操作  : act={comparison.get('final_activity_block_count')}，"
+        f"opt={comparison.get('final_operation_count')}"
+    )
+    print()
+    print("自动异常检测")
+    if trace.get("anomalies"):
+        for item in trace["anomalies"]:
+            print(
+                f"  [{item.get('severity', 'warn')}] {item.get('title', '')}: "
+                f"{item.get('detail', '')}"
+            )
+    else:
+        print("  未发现同步异常")
+    print()
+    print("逐帧时间轴（DB 读取 / Diff 决策 / ACP 增量 / 回合结束）")
+    print("-" * 64)
+    for frame in trace.get("frames", []):
+        elapsed = frame.get("elapsed_ms", 0)
+        gap = frame.get("gap_ms", 0)
+        frame_type = frame.get("type")
+        if frame_type == "observation_change":
+            data = frame.get("data") or {}
+            answer_diff = frame.get("answer_diff") or {}
+            thoughts_diff = frame.get("thoughts_diff") or {}
+            print(
+                f"+{elapsed}ms（间隔 +{gap}ms）🟦 DB 读取变化 #{frame.get('seq')}："
+                f"来源 {src_cn(data.get('source'))}，answerLen={data.get('answerLen')}"
+                f"（{frame.get('answer_change_kind')}），"
+                f"thoughtChangeKind={frame.get('thought_change_kind')}，"
+                f"completionSignal={data.get('completionSignal')}，"
+                f"stopVisible={data.get('stopVisible')}，"
+                f"act={data.get('activityBlockCount')}，"
+                f"opt={data.get('operationCount')}，rows={data.get('rowCount')}"
+            )
+            if (
+                thoughts_diff.get("added")
+                or thoughts_diff.get("removed")
+                or thoughts_diff.get("changed")
+            ):
+                for item in thoughts_diff.get("added") or []:
+                    print(f"    思考 + [{item.get('index')}] {item.get('text')}")
+                for item in thoughts_diff.get("removed") or []:
+                    print(f"    思考 - [{item.get('index')}] {item.get('text')}")
+                for item in thoughts_diff.get("changed") or []:
+                    print(
+                        f"    思考 ~ [{item.get('index')}] {item.get('before')} → "
+                        f"{item.get('after')}"
+                    )
+            elif data.get("thoughts"):
+                print(
+                    f"    思考（{len(data.get('thoughts') or [])} 行）："
+                    + " / ".join(str(x) for x in data.get("thoughts") or [])
+                )
+            if answer_diff.get("kind") and answer_diff.get("kind") != "unchanged":
+                if answer_diff.get("removed"):
+                    print(
+                        "    正文删除："
+                        + json.dumps(answer_diff.get("removed"), ensure_ascii=False)
+                    )
+                if answer_diff.get("added"):
+                    print(
+                        "    正文新增："
+                        + json.dumps(answer_diff.get("added"), ensure_ascii=False)
+                    )
+            if data.get("answer"):
+                print(
+                    f"    当前正文（{len(str(data.get('answer')))} 字）："
+                    + json.dumps(str(data.get("answer")), ensure_ascii=False)
+                )
+            else:
+                print("    当前正文：（空）")
+        elif frame_type == "diff_decision":
+            print(
+                f"+{elapsed}ms（间隔 +{gap}ms）🟨 Diff 决策[{frame.get('stream')}] "
+                f"{frame.get('diff_label')}：{frame.get('summary')}"
+            )
+            if frame.get("held_tail"):
+                print(
+                    "    扣留尾部原文："
+                    + json.dumps(frame.get("held_tail"), ensure_ascii=False)
+                )
+        elif frame_type == "acp_send":
+            data = frame.get("data") or {}
+            print(
+                f"+{elapsed}ms（间隔 +{gap}ms）🟩 发给 T3 #{frame.get('seq')} "
+                f"{frame.get('kind')}：deltaLen={data.get('deltaLen')}，"
+                f"cumulativeLen={data.get('cumulativeLen')}，"
+                f"reflowed={data.get('reflowed')}，obsSeq={data.get('obsSeq')}，"
+                f"延迟={frame.get('latency_ms')}ms"
+            )
+            print_exact_text_block(str(data.get("text") or ""))
+        elif frame_type == "turn_end":
+            print(f"+{elapsed}ms（间隔 +{gap}ms）🏁 {frame.get('summary')}")
+        else:
+            print(f"+{elapsed}ms（间隔 +{gap}ms）{frame.get('summary')}")
+    print()
+    print("最终结果并排对比")
+    print("-" * 64)
+    print(f"【DB 最终读到的正文】（{len(str(comparison.get('db_answer') or ''))} 字）")
+    print(str(comparison.get("db_answer") or "（空）"))
+    print()
+    print(
+        f"【T3 Code 实际拼出的正文】（{len(str(comparison.get('client_answer') or ''))} 字）"
+    )
+    print(str(comparison.get("client_answer") or "（空）"))
+    print()
+    print("【正文统一 Diff】")
+    for line in unified_text_diff(
+        str(comparison.get("db_answer") or ""),
+        str(comparison.get("client_answer") or ""),
+    ):
+        print(line.rstrip("\n"))
+    print()
+    print("【思考摘要统一 Diff】")
+    for line in unified_text_diff(
+        str(comparison.get("db_thoughts_text") or ""),
+        str(comparison.get("client_thoughts_text") or ""),
+        left_label="DB 思考摘要",
+        right_label="T3 收到思考",
+    ):
+        print(line.rstrip("\n"))
+
+
+def follow_trace(path: Path, show_titles: bool = False) -> None:
+    print(f"实时跟踪内容抓包：{path}（Ctrl-C 退出）")
+    offset = 0
+    file_id: tuple[int, int] | None = None
+    partial = ""
+    prev_answer = ""
+    prev_thoughts: list[str] = []
+    obs_ts: dict[str, float | None] = {}
+    last_obs_ts: float | None = None
+    client_answer = ""
+    client_thoughts = ""
+
+    def handle_line(raw: str) -> None:
+        nonlocal prev_answer, prev_thoughts, last_obs_ts, client_answer, client_thoughts
+        raw = raw.strip()
+        if not raw:
+            return
+        try:
+            event = json.loads(raw)
+        except Exception:
+            return
+        if not isinstance(event, dict):
+            return
+        ev_type = str(event.get("type") or "")
+        elapsed = as_int(event.get("elapsedMs"), 0) or 0
+        if ev_type == "turn_begin":
+            prev_answer = ""
+            prev_thoughts = []
+            obs_ts.clear()
+            last_obs_ts = None
+            client_answer = ""
+            client_thoughts = ""
+            print(
+                f"\n── 新回合 turnId={event.get('turnId', '-')} "
+                f"提示词 {event.get('promptLen', '-')} 字 "
+                f"触发={event.get('traceTrigger', '-')} ──"
+            )
+            print(f"   预览：{trace_preview(str(event.get('promptPreview') or ''), 80)}")
+            return
+        if ev_type == "observation_change":
+            answer = str(event.get("answer") or "")
+            thoughts = event.get("thoughts") if isinstance(event.get("thoughts"), list) else []
+            thoughts = [str(item) for item in thoughts]
+            answer_diff = compute_text_tail_diff(prev_answer, answer)
+            thoughts_diff = compute_thoughts_diff(prev_thoughts, thoughts)
+            prev_answer = answer
+            prev_thoughts = thoughts
+            seq = event.get("seq")
+            ts_ms = parse_iso_epoch(str(event.get("ts") or ""))
+            if seq is not None:
+                obs_ts[str(seq)] = ts_ms
+            last_obs_ts = ts_ms
+            print(
+                f"+{elapsed}ms 🟦 DB 读取变化 #{seq}：来源 {src_cn(event.get('source'))}，"
+                f"正文 {len(answer)} 字（{event.get('answerChangeKind') or answer_diff['kind']}），"
+                f"思考 {len(thoughts)} 行（{event.get('thoughtChangeKind') or '-'}），"
+                f"completionSignal={event.get('completionSignal')}，"
+                f"stopVisible={event.get('stopVisible')}，"
+                f"act={event.get('activityBlockCount')}，"
+                f"opt={event.get('operationCount')}，rows={event.get('rowCount')}"
+            )
+            for item in thoughts_diff.get("added") or []:
+                print(f"    思考 + [{item.get('index')}] {item.get('text')}")
+            for item in thoughts_diff.get("removed") or []:
+                print(f"    思考 - [{item.get('index')}] {item.get('text')}")
+            for item in thoughts_diff.get("changed") or []:
+                print(
+                    f"    思考 ~ [{item.get('index')}] {item.get('before')} → "
+                    f"{item.get('after')}"
+                )
+            if answer_diff.get("removed"):
+                print(
+                    "    正文删除："
+                    + json.dumps(answer_diff.get("removed"), ensure_ascii=False)
+                )
+            if answer_diff.get("added"):
+                print(
+                    "    正文新增："
+                    + json.dumps(answer_diff.get("added"), ensure_ascii=False)
+                )
+            if answer:
+                print("    当前正文：" + json.dumps(answer, ensure_ascii=False))
+            return
+        if ev_type == "diff_decision":
+            label = DIFF_DECISION_CN.get(
+                str(event.get("kind") or ""), str(event.get("kind") or "未知")
+            )
+            print(
+                f"+{elapsed}ms 🟨 Diff 决策[{event.get('stream')}] {label}："
+                f"已发 {event.get('emittedLen')} / 权威 {event.get('authoritativeLen')}，"
+                f"delta={event.get('delta')!r}，note={event.get('note')}"
+            )
+            if event.get("heldTail"):
+                print(
+                    "    扣留尾部原文："
+                    + json.dumps(str(event.get("heldTail")), ensure_ascii=False)
+                )
+            return
+        if ev_type == "acp_send":
+            kind = str(event.get("kind") or "")
+            text = str(event.get("text") or "")
+            obs_seq = event.get("obsSeq")
+            ts_ms = parse_iso_epoch(str(event.get("ts") or ""))
+            base_ts = obs_ts.get(str(obs_seq)) if obs_seq is not None else None
+            if base_ts is None:
+                base_ts = last_obs_ts
+            latency = None
+            if ts_ms is not None and base_ts is not None:
+                latency = max(0, int(round((ts_ms - base_ts) * 1000)))
+            if kind == "agent_message_chunk":
+                client_answer += text
+            elif kind == "agent_thought_chunk":
+                client_thoughts += text
+            print(
+                f"+{elapsed}ms 🟩 发给 T3 #{event.get('seq')} {kind}："
+                f"deltaLen={event.get('deltaLen')}，"
+                f"cumulativeLen={event.get('cumulativeLen')}，"
+                f"reflowed={event.get('reflowed')}，obsSeq={obs_seq}，延迟={latency}ms"
+            )
+            print_exact_text_block(text)
+            return
+        if ev_type == "turn_end":
+            db_answer = str(event.get("finalDbAnswer") or prev_answer)
+            client_answer_final = str(event.get("finalClientAnswer") or client_answer)
+            exact = event.get("answerExactMatch")
+            if not isinstance(exact, bool):
+                exact = db_answer == client_answer_final
+            print(
+                f"+{elapsed}ms 🏁 回合结束：stopReason={stop_reason_cn(event.get('stopReason'))}，"
+                f"原因 {because_cn(event.get('because'))}，"
+                f"正文一致性={'✅ 一致' if exact else '❌ 不一致'}"
+                f"（DB {len(db_answer)} 字 vs T3 {len(client_answer_final)} 字）"
+            )
+            print(
+                f"    发送包数：正文 {event.get('answerChunkCount')} / "
+                f"思考 {event.get('thoughtChunkCount')}，"
+                f"重排 {event.get('reflowCount')} 次，"
+                f"completionSignal={event.get('finalCompletionSignal')}，"
+                f"deliveryStatus={event.get('finalDeliveryStatus')}"
+            )
+            print("    【正文统一 Diff】")
+            for line in unified_text_diff(db_answer, client_answer_final):
+                print("      " + line.rstrip("\n"))
+            db_thoughts = event.get("finalDbThoughts")
+            db_thoughts_text = (
+                "\n\n".join(str(item) for item in db_thoughts)
+                if isinstance(db_thoughts, list)
+                else ""
+            )
+            client_thoughts_raw = event.get("finalClientThoughts")
+            client_thoughts_text = (
+                "\n\n".join(str(item) for item in client_thoughts_raw)
+                if isinstance(client_thoughts_raw, list)
+                else str(client_thoughts_raw or "")
+            )
+            print("    【思考摘要统一 Diff】")
+            for line in unified_text_diff(
+                db_thoughts_text,
+                client_thoughts_text,
+                left_label="DB 思考摘要",
+                right_label="T3 收到思考",
+            ):
+                print("      " + line.rstrip("\n"))
+            return
+
+    while True:
+        if not path.is_file():
+            time.sleep(0.25)
+            continue
+        try:
+            st = path.stat()
+            size = st.st_size
+            current_id = (st.st_ino, st.st_dev)
+        except OSError:
+            time.sleep(0.25)
+            continue
+        if follow_should_reset_offset(file_id, current_id, offset, size):
+            if file_id is not None and file_id != current_id:
+                print("检测到内容抓包文件轮换，开始跟踪新文件…")
+                offset = 0
+                partial = ""
+            elif size < offset:
+                print("检测到内容抓包文件被截断，开始跟踪新回合…")
+                offset = 0
+                partial = ""
+        file_id = current_id
+        if size > offset:
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    handle.seek(offset)
+                    chunk = handle.read()
+                    offset = handle.tell()
+            except OSError:
+                time.sleep(0.25)
+                continue
+            partial += chunk
+            lines = partial.split("\n")
+            partial = lines.pop()
+            for line in lines:
+                handle_line(line)
+        time.sleep(0.2)
+
+
 REPORT_CSS = """
 :root{--bg:#0b1020;--panel:#121a31;--panel2:#18213d;--line:#263252;--text:#e8eefc;--muted:#9fb0d0;--indigo:#6366f1;--cyan:#06b6d4;--purple:#a855f7;--green:#22c55e;--amber:#f59e0b;--red:#ef4444}
 *{box-sizing:border-box}body{margin:0;background:linear-gradient(135deg,#080d1b,#111a33 55%,#0c1428);color:var(--text);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif}
@@ -1702,8 +3814,191 @@ REPORT_CSS = """
 .rpc{width:100%;border-collapse:collapse}.rpc td,.rpc th{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}.rpc th{color:var(--muted);font-weight:600}
 details.timeline-item{margin:6px 0;border:1px solid var(--line);border-radius:10px;background:rgba(18,26,49,.78)}details.timeline-item summary{cursor:pointer;padding:9px 12px;display:flex;gap:10px;align-items:baseline}.timeline-item .t{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cyan);font-size:12px;flex:0 0 auto}.badge{font-size:11px;padding:1px 7px;border-radius:999px;background:#223052;color:#b9c9e8;flex:0 0 auto}
 pre.raw{margin:0;padding:10px 12px;border-top:1px solid var(--line);overflow:auto;white-space:pre-wrap;word-break:break-word;color:#b8c7e4;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border-radius:0 0 10px 10px}
+.trace-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.trace-pane{min-width:0}.trace-text{margin:0;white-space:pre-wrap;word-break:break-word;color:#c9d6f0;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border:1px solid var(--line);border-radius:9px;padding:10px 12px;min-height:48px}.diff-add{background:rgba(34,197,94,.28);color:#c9f9da;border-radius:3px;padding:0 1px}.diff-del{background:rgba(239,68,68,.28);color:#ffd0d5;border-radius:3px;padding:0 1px;text-decoration:line-through;text-decoration-color:rgba(255,140,140,.55)}.diff-eq{color:#c9d6f0}
+.trace-frame{border:1px solid var(--line);border-radius:10px;background:rgba(18,26,49,.78);padding:9px 11px;margin:8px 0}.trace-frame-head{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;font-size:13px}.trace-frame-body{margin-top:7px;color:#c9d6f0;font-size:12.5px}.trace-frame pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;color:#c9d6f0;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border:1px solid var(--line);border-radius:8px;padding:8px 10px}.exact-text{background:#0b1a16!important;border-color:#1f4a3a!important}.held-tail{color:#ffd18a;white-space:pre-wrap;word-break:break-word}.trace-tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:999px;background:#26345b;color:#c5d4f1}.trace-tag.ok{background:#163a2a;color:#9df3c4}.trace-tag.bad{background:#3d1d24;color:#ffb3bd}.thought-line{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;padding:1px 0}.thought-added{color:#9df3c4}.thought-removed{color:#ffb3bd;text-decoration:line-through}.thought-changed{color:#ffd18a}
 @media(max-width:820px){.cols{grid-template-columns:1fr}}
 """
+
+
+def _esc_html(value: Any) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _render_diff_ops_html(ops: list[dict[str, Any]], side: str) -> str:
+    parts: list[str] = []
+    for op in ops or []:
+        tag = op.get("op")
+        if side == "left":
+            if tag == "insert":
+                continue
+            text = str(op.get("left_text") or "")
+            cls = "diff-del" if tag in ("delete", "replace") else "diff-eq"
+        else:
+            if tag == "delete":
+                continue
+            text = str(op.get("right_text") or "")
+            cls = "diff-add" if tag in ("insert", "replace") else "diff-eq"
+        if not text:
+            continue
+        parts.append(f'<span class="{cls}">{_esc_html(text)}</span>')
+    return "".join(parts) or '<span class="muted">（空）</span>'
+
+
+def render_trace_report_html(trace: dict[str, Any]) -> str:
+    esc = _esc_html
+    comparison = trace.get("comparison") or {}
+    summary = trace.get("summary") or {}
+    exact = comparison.get("answer_exact_match")
+    if exact is True:
+        exact_html = '<span class="trace-tag ok">✅ 一致</span>'
+    elif exact is False:
+        exact_html = '<span class="trace-tag bad">❌ 不一致</span>'
+    else:
+        exact_html = '<span class="trace-tag">⏳ 进行中</span>'
+    overview = (
+        '<div class="kpis">'
+        f'<div class="card kpi"><div class="label">正文一致性</div><div class="value">{exact_html}</div></div>'
+        f'<div class="card kpi"><div class="label">DB 最终字数 / T3 收到字数</div><div class="value">{esc(comparison.get("db_answer_len", 0))} / {esc(comparison.get("client_answer_len", 0))} 字</div></div>'
+        f'<div class="card kpi"><div class="label">发送正文包 / 思考包</div><div class="value">{esc(comparison.get("answer_chunk_count", 0))} / {esc(comparison.get("thought_chunk_count", 0))}</div></div>'
+        f'<div class="card kpi"><div class="label">重排次数</div><div class="value">{esc(comparison.get("reflow_count", 0))}</div></div>'
+        f'<div class="card kpi"><div class="label">最终完成信号</div><div class="value">{esc(comparison.get("final_completion_signal") or "-")}</div></div>'
+        f'<div class="card kpi"><div class="label">最终投递状态</div><div class="value">{esc(comparison.get("final_delivery_status") or "-")}</div></div>'
+        "</div>"
+    )
+    anomalies = trace.get("anomalies") or []
+    if anomalies:
+        anomaly_html = '<div class="diag">' + "".join(
+            f'<div class="diag-item {esc(item.get("severity", "warn"))}">'
+            f'<div class="diag-title">{esc(item.get("title"))}</div>'
+            f'<div class="diag-detail">{esc(item.get("detail"))}</div></div>'
+            for item in anomalies
+        ) + "</div>"
+    else:
+        anomaly_html = (
+            '<div class="diag"><div class="diag-item ok">'
+            '<div class="diag-title">未发现同步异常</div>'
+            '<div class="diag-detail">正文、思考与扣留释放均未检测到异常。</div></div></div>'
+        )
+    compare_html = (
+        '<div class="trace-grid">'
+        f'<div class="card trace-pane"><h3>DB 最终读到的正文（{esc(comparison.get("db_answer_len", 0))} 字）</h3>'
+        f'<pre class="trace-text">{_render_diff_ops_html(comparison.get("answer_diff_ops") or [], "left")}</pre></div>'
+        f'<div class="card trace-pane"><h3>T3 Code 拼接出的最终正文（{esc(comparison.get("client_answer_len", 0))} 字）</h3>'
+        f'<pre class="trace-text">{_render_diff_ops_html(comparison.get("answer_diff_ops") or [], "right")}</pre></div>'
+        "</div>"
+        '<div class="trace-grid" style="margin-top:12px">'
+        f'<div class="card trace-pane"><h3>DB 思考摘要（{esc(len(str(comparison.get("db_thoughts_text") or "")))} 字）</h3>'
+        f'<pre class="trace-text">{_render_diff_ops_html(comparison.get("thoughts_diff_ops") or [], "left")}</pre></div>'
+        f'<div class="card trace-pane"><h3>T3 收到思考全文（{esc(len(str(comparison.get("client_thoughts_text") or "")))} 字）</h3>'
+        f'<pre class="trace-text">{_render_diff_ops_html(comparison.get("thoughts_diff_ops") or [], "right")}</pre></div>'
+        "</div>"
+    )
+    frames_html_parts: list[str] = []
+    for frame in trace.get("frames") or []:
+        frame_type = frame.get("type")
+        data = frame.get("data") or {}
+        time_html = (
+            f'<span class="t">+{esc(frame.get("elapsed_ms", 0))}ms</span>'
+            f'<span class="muted">间隔 +{esc(frame.get("gap_ms", 0))}ms</span>'
+        )
+        if frame_type == "observation_change":
+            answer_diff = frame.get("answer_diff") or {}
+            thoughts_diff = frame.get("thoughts_diff") or {}
+            answer_body = ""
+            if (
+                answer_diff.get("kind")
+                and answer_diff.get("kind") != "unchanged"
+                and (answer_diff.get("removed") or answer_diff.get("added"))
+            ):
+                if answer_diff.get("removed"):
+                    answer_body += (
+                        f'<span class="diff-del">{esc(answer_diff.get("removed"))}</span>'
+                    )
+                if answer_diff.get("added"):
+                    answer_body += (
+                        f'<span class="diff-add">{esc(answer_diff.get("added"))}</span>'
+                    )
+            else:
+                answer_body = esc(data.get("answer") or "（空）")
+            thought_lines: list[str] = []
+            added_indices = {item.get("index") for item in thoughts_diff.get("added") or []}
+            changed_indices = {
+                item.get("index") for item in thoughts_diff.get("changed") or []
+            }
+            for index, line in enumerate(data.get("thoughts") or []):
+                cls = (
+                    "thought-added"
+                    if index in added_indices
+                    else ("thought-changed" if index in changed_indices else "")
+                )
+                prefix = "+ " if index in added_indices else ("~ " if index in changed_indices else "  ")
+                thought_lines.append(
+                    f'<div class="thought-line {cls}">{esc(prefix + str(line))}</div>'
+                )
+            for item in thoughts_diff.get("removed") or []:
+                thought_lines.append(
+                    f'<div class="thought-line thought-removed">- {esc(item.get("text"))}</div>'
+                )
+            thought_html = "".join(thought_lines) or '<span class="muted">（无思考摘要）</span>'
+            frames_html_parts.append(
+                f'<div class="trace-frame"><div class="trace-frame-head">{time_html}'
+                f'<span class="trace-tag">🟦 DB 读取变化 #{esc(frame.get("seq"))}</span>'
+                f'<span class="trace-tag">来源 {esc(data.get("source") or "-")}</span>'
+                f'<span class="trace-tag">completionSignal {esc(data.get("completionSignal") or "-")}</span>'
+                f'<span class="trace-tag">stopVisible={esc(data.get("stopVisible"))}</span>'
+                f'<span class="trace-tag">act={esc(data.get("activityBlockCount"))}</span>'
+                f'<span class="trace-tag">opt={esc(data.get("operationCount"))}</span>'
+                f'<span class="trace-tag">rows={esc(data.get("rowCount"))}</span>'
+                f'<span class="muted">{esc(frame.get("summary"))}</span></div>'
+                f'<div class="trace-frame-body"><b>思考摘要：</b>{thought_html}'
+                f'<pre class="trace-text">{answer_body or "（空）"}</pre></div></div>'
+            )
+        elif frame_type == "diff_decision":
+            held_html = (
+                f'<div class="held-tail"><b>扣留了：</b><code>{esc(frame.get("held_tail"))}</code></div>'
+                if frame.get("held_tail")
+                else ""
+            )
+            frames_html_parts.append(
+                f'<div class="trace-frame"><div class="trace-frame-head">{time_html}'
+                f'<span class="trace-tag">🟨 Diff 引擎决策</span>'
+                f'<span class="trace-tag">{esc(frame.get("diff_label") or frame.get("kind"))}</span>'
+                f'<span class="muted">{esc(frame.get("summary"))}</span></div>'
+                f'<div class="trace-frame-body">{held_html}</div></div>'
+            )
+        elif frame_type == "acp_send":
+            frames_html_parts.append(
+                f'<div class="trace-frame"><div class="trace-frame-head">{time_html}'
+                f'<span class="trace-tag">🟩 发给 T3 #{esc(frame.get("seq"))}</span>'
+                f'<span class="trace-tag">{esc(frame.get("kind"))}</span>'
+                f'<span class="trace-tag">增量 {esc(data.get("deltaLen"))} 字</span>'
+                f'<span class="trace-tag">累计 {esc(data.get("cumulativeLen"))} 字</span>'
+                f'<span class="trace-tag">延迟 {esc(frame.get("latency_ms"))}ms</span>'
+                f'<span class="muted">{esc(frame.get("summary"))}</span></div>'
+                f'<div class="trace-frame-body"><b>本次发出去的确切增量原文：</b>'
+                f'<pre class="trace-text exact-text">{esc(data.get("text") or "")}</pre></div></div>'
+            )
+        elif frame_type == "turn_end":
+            frames_html_parts.append(
+                f'<div class="trace-frame"><div class="trace-frame-head">{time_html}'
+                f'<span class="trace-tag">🏁 回合结束</span>'
+                f'<span class="muted">{esc(frame.get("summary"))}</span></div></div>'
+            )
+    meta = (
+        f"抓包文件 {esc(trace.get('file_name'))} · 回合 {esc(trace.get('turn_id'))} · "
+        f"触发 {esc(summary.get('trace_trigger') or '-')} · "
+        f"事件 {esc(trace.get('event_count', 0))} · 跳过损坏行 {esc(trace.get('skipped_lines', 0))}"
+    )
+    return (
+        f'<h2>内容抓包对照（DB 读取 vs T3 收到）</h2><div class="meta">{meta}</div>'
+        + overview
+        + '<h2>自动异常检测</h2>'
+        + anomaly_html
+        + '<h2>最终结果并排对比</h2>'
+        + compare_html
+        + '<h2>逐帧时间轴</h2>'
+        + "".join(frames_html_parts)
+    )
 
 
 def render_report_html(turn: dict[str, Any]) -> str:
@@ -1790,6 +4085,11 @@ def render_report_html(turn: dict[str, Any]) -> str:
         f"回合 {esc(turn.get('turn_id'))} · 会话 {esc(turn.get('session_id'))} · "
         f"{'测试/合成流量' if turn.get('isTestTraffic') else '真实 T3 会话'} · {title_note}"
     )
+    trace_html = (
+        render_trace_report_html(turn.get("trace"))
+        if turn.get("trace")
+        else ""
+    )
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ACP 调试报告 · {esc(turn.get('id'))}</title><style>{REPORT_CSS}</style></head>
@@ -1812,6 +4112,7 @@ def render_report_html(turn: dict[str, Any]) -> str:
 </div>
 <h2>体验体检</h2><div class="diag">{diag_html}</div>
 {rpc_html}
+{trace_html}
 <h2>中文时间线</h2>{timeline_html}
 </div></body></html>"""
 
@@ -1838,7 +4139,14 @@ h2{font-size:15px;margin:20px 0 9px;color:#dbe7ff}h3{font-size:13px;margin:0 0 8
 .toolbar{display:flex;gap:8px;align-items:center;margin:9px 0}.timeline details{margin:5px 0;border:1px solid var(--line);border-radius:9px;background:rgba(18,26,49,.75)}.timeline summary{cursor:pointer;padding:8px 11px;display:flex;gap:9px;align-items:baseline}.timeline .t{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cyan);font-size:12px;flex:0 0 auto}.badge{font-size:10px;padding:1px 6px;border-radius:999px;background:#223052;color:#b9c9e8;flex:0 0 auto}
 pre.raw{margin:0;padding:9px 11px;border-top:1px solid var(--line);overflow:auto;white-space:pre-wrap;word-break:break-word;color:#b8c7e4;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border-radius:0 0 9px 9px}.timeline:not(.show-raw) details:not([open]) pre.raw{display:none}
 .rpc{width:100%;border-collapse:collapse}.rpc td,.rpc th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}.rpc th{color:var(--muted);font-weight:600}
-@media(max-width:980px){.layout{grid-template-columns:1fr}.sidebar{position:static;max-height:none;border-right:0;border-bottom:1px solid var(--line)}.cols{grid-template-columns:1fr}}
+.top{flex-wrap:wrap}.trace-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;width:100%;padding-top:10px;margin-top:10px;border-top:1px solid var(--line);font-size:12px}.trace-pill{font-weight:700}.trace-pill.on{border-color:#1f6b45;background:#123324;color:#9df3c4}.trace-pill.off{border-color:var(--line);background:#10192f;color:var(--muted)}.trace-hint{color:var(--muted);font-size:12px}.tag.trace{background:#1d2b4d;color:#a9c4ff}
+.mode-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 12px;border-bottom:1px solid var(--line);padding-bottom:10px}.mode-tab{border:1px solid var(--line);background:#111a31;border-radius:10px;padding:8px 13px;color:var(--muted);font-weight:650}.mode-tab.active{background:#23315a;color:#fff;border-color:var(--cyan);box-shadow:0 0 0 1px rgba(6,182,212,.25)}
+.trace-overview{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px}.trace-overview .kpi .value{font-size:18px}.trace-empty{padding:24px;text-align:center}.trace-empty h3{font-size:16px;margin-bottom:10px}.inline-enable{margin:10px 0}
+.compare-details{margin:12px 0}.compare-details summary{cursor:pointer;padding:8px 0;font-size:14px}.compare-grid{display:grid;grid-template-columns:1fr 1fr;gap:11px;margin-top:8px}.compare-pane{min-width:0}.trace-text{margin:0;white-space:pre-wrap;word-break:break-word;color:#c9d6f0;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border:1px solid var(--line);border-radius:9px;padding:10px 12px;min-height:46px}.diff-add{background:rgba(34,197,94,.28);color:#c9f9da;border-radius:3px;padding:0 1px}.diff-del{background:rgba(239,68,68,.28);color:#ffd0d5;border-radius:3px;padding:0 1px;text-decoration:line-through;text-decoration-color:rgba(255,140,140,.55)}.diff-eq{color:#c9d6f0}
+.frame{border:1px solid var(--line);border-radius:11px;background:rgba(18,26,49,.78);padding:10px 12px;margin:8px 0}.frame-obs{border-left:4px solid var(--cyan)}.frame-diff{border-left:4px solid var(--amber)}.frame-send{border-left:4px solid var(--green)}.frame-end{border-left:4px solid var(--purple)}.frame-head{display:flex;flex-wrap:wrap;gap:7px 9px;align-items:baseline}.frame-body{margin-top:8px;color:#c9d6f0;font-size:12.5px}.frame-section{margin-top:6px}.frame .t{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cyan);font-size:12px;flex:0 0 auto}.frame .t.muted{color:var(--muted)}.exact-text{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;color:#d7ffe9;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0b1a16;border:1px solid #1f4a3a;border-radius:8px;padding:9px 10px}.held-tail{color:#ffd18a;margin-top:6px;white-space:pre-wrap;word-break:break-word}.thought-line{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;padding:1px 0}.thought-added{color:#9df3c4}.thought-removed{color:#ffb3bd;text-decoration:line-through}.thought-changed{color:#ffd18a}
+.filter-pills{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:10px 0}.filter-pill{border:1px solid var(--line);background:#111a31;border-radius:999px;padding:5px 11px;font-size:12px;color:var(--muted)}.filter-pill.active{background:#23315a;color:#fff;border-color:var(--cyan)}.hidden-toggle{margin-left:auto}
+.prompt-preview{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+@media(max-width:980px){.layout{grid-template-columns:1fr}.sidebar{position:static;max-height:none;border-right:0;border-bottom:1px solid var(--line)}.cols{grid-template-columns:1fr}.compare-grid{grid-template-columns:1fr}}
 </style></head>
 <body>
 <header class="top">
@@ -1848,6 +4156,12 @@ pre.raw{margin:0;padding:9px 11px;border-top:1px solid var(--line);overflow:auto
   <button id="titleBtn" class="btn warn" type="button">显示标题</button>
   <button id="refreshBtn" class="btn" type="button">刷新</button>
   <button id="exportBtn" class="btn primary" type="button">导出 HTML 报告</button>
+  <div class="trace-bar">
+    <span id="tracePill" class="pill trace-pill off">内容抓包：未开启（零明文模式）</span>
+    <button id="traceToggleBtn" class="btn" type="button">开启内容抓包</button>
+    <button id="traceClearBtn" class="btn" type="button">清空抓包记录</button>
+    <span class="trace-hint">无需重启 T3 Code；开启后直接在 T3 Code 发消息即可实时看到每次 DB 读取与 ACP 增量</span>
+  </div>
 </header>
 <div class="layout">
   <aside class="sidebar">
@@ -1861,11 +4175,34 @@ pre.raw{margin:0;padding:9px 11px;border-top:1px solid var(--line);overflow:auto
 </div>
 <script>
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const state = { turns: [], filter: 'real', selected: null, detail: null, showTitles: false, rawOpen: false, streamOk: false };
+const state = {
+  turns: [], filter: 'real', selected: null, detail: null, trace: null,
+  showTitles: false, rawOpen: false, streamOk: false, view: 'trace',
+  frameFilter: 'all', showHidden: false, compareOpen: true,
+  traceStatus: { enabled: false, env_enabled: false, file_enabled: false, trace_count: 0 }
+};
 const $ = (id) => document.getElementById(id);
 const fmtMs = (ms) => { const n = Math.max(0, Math.round(Number(ms) || 0)); return n < 1000 ? n + 'ms' : (n / 1000).toFixed(1) + ' 秒'; };
 const fmtElapsed = (ms) => '+' + (Math.max(0, Math.round(Number(ms) || 0)) / 1000).toFixed(1) + 's';
+const visText = (text) => {
+  const s = String(text ?? '');
+  if (!state.showHidden) return s;
+  return s.replace(/ /g, '·').replace(/\t/g, '→\t').replace(/\n/g, '↵\n');
+};
 function visibleTurns() { return state.turns.filter(t => state.filter === 'all' || !t.isTestTraffic); }
+function renderTraceControls() {
+  const s = state.traceStatus || {};
+  const pill = $('tracePill');
+  if (s.enabled) {
+    pill.className = 'pill trace-pill on';
+    pill.textContent = s.env_enabled && !s.file_enabled ? '内容抓包：已开启（环境变量）' : '内容抓包：已开启';
+  } else {
+    pill.className = 'pill trace-pill off';
+    pill.textContent = '内容抓包：未开启（零明文模式）';
+  }
+  $('traceToggleBtn').textContent = s.enabled ? '关闭内容抓包' : '开启内容抓包';
+  $('traceClearBtn').textContent = '清空抓包记录' + (s.trace_count ? '（' + s.trace_count + '）' : '');
+}
 function renderSidebar() {
   $('filterReal').classList.toggle('active', state.filter === 'real');
   $('filterAll').classList.toggle('active', state.filter === 'all');
@@ -1874,11 +4211,18 @@ function renderSidebar() {
   $('turnList').innerHTML = list.map(t => {
     const testTag = t.isTestTraffic ? '<span class="tag test">测试</span>' : '<span class="tag">真实</span>';
     const statusClass = t.stop_reason === 'failure' ? 'bad' : (t.in_progress ? '' : 'ok');
+    const traceTag = t.has_trace
+      ? '<span class="tag trace">📦 有内容抓包</span>'
+        + (t.answer_exact_match === true ? '<span class="tag ok">✅ 一致</span>' : (t.answer_exact_match === false ? '<span class="tag bad">❌ 不一致</span>' : ''))
+      : '';
+    const promptLine = t.prompt_preview ? '<div class="sub prompt-preview">提示词：' + esc(t.prompt_preview) + '</div>' : '';
     return '<div class="turn-card ' + (t.id === state.selected ? 'active' : '') + '" data-id="' + esc(t.id) + '">'
       + '<div class="when">' + esc((t.started_at || '').replace('T', ' ').replace('.000Z', 'Z')) + '</div>'
       + '<div class="line">' + testTag + '<span class="tag ' + statusClass + '">' + esc(t.status) + '</span>' + esc(t.duration_cn) + '</div>'
+      + (traceTag ? '<div class="line">' + traceTag + '</div>' : '')
       + '<div class="sub">' + esc(t.src_cn) + ' · ' + esc(t.stop_reason_cn) + '</div>'
       + '<div class="sub">正文 ' + esc(t.answer_chars) + ' 字 / 思考 ' + esc(t.thought_chars) + ' 字 · ' + esc(t.maxSilentGapMs) + 'ms 静默</div>'
+      + promptLine
       + '</div>';
   }).join('');
 }
@@ -1947,40 +4291,221 @@ function renderTimeline(d) {
   }).join('');
   return '<div class="toolbar"><button id="rawToggle" class="btn" type="button">' + (state.rawOpen ? '收起原始日志' : '展开原始日志') + '</button><span class="muted">共 ' + (d.timeline || []).length + ' 个折叠项</span></div><div class="timeline ' + (state.rawOpen ? 'show-raw' : '') + '">' + items + '</div>';
 }
-function renderDetail() {
-  const d = state.detail;
-  if (!d) { $('main').innerHTML = '<div class="empty">请选择一个回合</div>'; return; }
-  const titleNote = d.show_titles ? '标题原文已显示' : '标题已脱敏';
-  $('main').innerHTML =
-    '<div class="muted">文件 ' + esc(d.file_name) + ' · 开始 ' + esc(d.started_at) + ' · 回合 ' + esc(d.turn_id) + ' · 会话 ' + esc(d.session_id) + ' · ' + (d.isTestTraffic ? '测试/合成流量' : '真实 T3 会话') + ' · ' + titleNote + '</div>'
-    + renderKpis(d)
+function renderDiffOps(ops, side) {
+  const html = (ops || []).map(op => {
+    const tag = op.op;
+    if (side === 'left') {
+      if (tag === 'insert') return '';
+      const txt = visText(op.left_text || '');
+      if (!txt) return '';
+      const cls = (tag === 'delete' || tag === 'replace') ? 'diff-del' : 'diff-eq';
+      return '<span class="' + cls + '">' + esc(txt) + '</span>';
+    }
+    if (tag === 'delete') return '';
+    const txt = visText(op.right_text || '');
+    if (!txt) return '';
+    const cls = (tag === 'insert' || tag === 'replace') ? 'diff-add' : 'diff-eq';
+    return '<span class="' + cls + '">' + esc(txt) + '</span>';
+  }).join('');
+  return html || '<span class="muted">（空）</span>';
+}
+function renderTraceAnomalies(t) {
+  const list = t.anomalies || [];
+  if (!list.length) {
+    return '<div class="diag"><div class="diag-item ok"><div class="diag-title">未发现同步异常</div><div class="diag-detail">正文、思考与扣留释放均未检测到异常。</div></div></div>';
+  }
+  return '<div class="diag">' + list.map(a => {
+    const sev = ['warn','info','ok','error'].includes(a.severity) ? a.severity : 'warn';
+    return '<div class="diag-item ' + sev + '"><div class="diag-title">' + esc(a.title) + '</div><div class="diag-detail">' + esc(a.detail) + '</div></div>';
+  }).join('') + '</div>';
+}
+function renderTraceOverview(t) {
+  const c = t.comparison || {};
+  const exact = c.answer_exact_match;
+  const exactBadge = exact === true ? '<span class="tag ok">✅ 一致</span>' : (exact === false ? '<span class="tag bad">❌ 不一致</span>' : '<span class="tag">⏳ 进行中 / 待结束</span>');
+  return '<div class="trace-overview">'
+    + '<div class="card kpi"><div class="label">正文一致性</div><div class="value">' + exactBadge + '</div></div>'
+    + '<div class="card kpi"><div class="label">DB 最终字数 / T3 收到字数</div><div class="value">' + esc(c.db_answer_len) + ' / ' + esc(c.client_answer_len) + ' 字</div></div>'
+    + '<div class="card kpi"><div class="label">发送正文包 / 思考包</div><div class="value">' + esc(c.answer_chunk_count) + ' / ' + esc(c.thought_chunk_count) + '</div></div>'
+    + '<div class="card kpi"><div class="label">重排次数</div><div class="value">' + esc(c.reflow_count) + '</div></div>'
+    + '<div class="card kpi"><div class="label">最终完成信号</div><div class="value">' + esc(c.final_completion_signal || '-') + '</div></div>'
+    + '<div class="card kpi"><div class="label">最终投递状态</div><div class="value">' + esc(c.final_delivery_status || '-') + '</div></div>'
+    + '</div>';
+}
+function renderFinalCompare(t) {
+  const c = t.comparison || {};
+  const leftAnswer = renderDiffOps(c.answer_diff_ops, 'left');
+  const rightAnswer = renderDiffOps(c.answer_diff_ops, 'right');
+  const leftThoughts = renderDiffOps(c.thoughts_diff_ops, 'left');
+  const rightThoughts = renderDiffOps(c.thoughts_diff_ops, 'right');
+  const openAttr = state.compareOpen ? ' open' : '';
+  return '<details class="compare-details"' + openAttr + '><summary><b>最终结果并排对比</b> <span class="muted">（DB 最终读到 vs T3 Code 实际拼出）</span></summary>'
+    + '<div class="compare-grid">'
+    + '<div class="card compare-pane"><h3>DB 最终读到的正文 <span class="muted">(' + esc(c.db_answer_len) + ' 字)</span></h3><pre class="trace-text">' + leftAnswer + '</pre></div>'
+    + '<div class="card compare-pane"><h3>T3 Code 拼接出的最终正文 <span class="muted">(' + esc(c.client_answer_len) + ' 字)</span></h3><pre class="trace-text">' + rightAnswer + '</pre></div>'
+    + '</div>'
+    + '<div class="compare-grid" style="margin-top:10px">'
+    + '<div class="card compare-pane"><h3>DB 思考摘要 <span class="muted">(' + esc((c.db_thoughts_text || '').length) + ' 字)</span></h3><pre class="trace-text">' + leftThoughts + '</pre></div>'
+    + '<div class="card compare-pane"><h3>T3 收到思考全文 <span class="muted">(' + esc((c.client_thoughts_text || '').length) + ' 字)</span></h3><pre class="trace-text">' + rightThoughts + '</pre></div>'
+    + '</div></details>';
+}
+function frameMatchesFilter(frame, filter) {
+  if (filter === 'all') return true;
+  if (filter === 'diff') return !!frame.is_diff;
+  return (frame.streams || []).includes(filter);
+}
+function renderFrame(frame) {
+  const d = frame.data || {};
+  const type = frame.type;
+  const time = '<span class="t">+' + esc(frame.elapsed_ms) + 'ms</span><span class="t muted">间隔 +' + esc(frame.gap_ms) + 'ms</span>';
+  if (type === 'observation_change') {
+    const ad = frame.answer_diff || {};
+    const td = frame.thoughts_diff || {};
+    const badges = [];
+    if (d.completionSignal) badges.push('<span class="badge">完成信号 ' + esc(d.completionSignal) + '</span>');
+    if (d.stopVisible !== undefined) badges.push('<span class="badge">stopVisible=' + esc(d.stopVisible ? 1 : 0) + '</span>');
+    if (d.activityBlockCount !== undefined) badges.push('<span class="badge">act=' + esc(d.activityBlockCount) + '</span>');
+    if (d.operationCount !== undefined) badges.push('<span class="badge">opt=' + esc(d.operationCount) + '</span>');
+    if (d.rowCount !== undefined) badges.push('<span class="badge">rows=' + esc(d.rowCount) + '</span>');
+    if (d.deliveryStatus) badges.push('<span class="badge">投递 ' + esc(d.deliveryStatus) + '</span>');
+    const thoughts = d.thoughts || [];
+    const addedIdx = new Set((td.added || []).map(x => x.index));
+    const changedIdx = new Set((td.changed || []).map(x => x.index));
+    const thoughtsHtml = thoughts.map((line, idx) => {
+      const cls = addedIdx.has(idx) ? 'thought-added' : (changedIdx.has(idx) ? 'thought-changed' : '');
+      const prefix = addedIdx.has(idx) ? '+ ' : (changedIdx.has(idx) ? '~ ' : '  ');
+      return '<div class="thought-line ' + cls + '">' + prefix + esc(visText(line)) + '</div>';
+    }).join('') + (td.removed || []).map(x => '<div class="thought-line thought-removed">- ' + esc(visText(x.text)) + '</div>').join('');
+    let answerHtml;
+    if (ad.kind && ad.kind !== 'unchanged' && (ad.removed || ad.added)) {
+      answerHtml = (ad.removed ? '<span class="diff-del">' + esc(visText(ad.removed)) + '</span>' : '')
+        + (ad.added ? '<span class="diff-add">' + esc(visText(ad.added)) + '</span>' : '');
+    } else {
+      answerHtml = esc(visText(d.answer || ''));
+    }
+    return '<div class="frame frame-obs"><div class="frame-head">' + time
+      + '<span class="badge">🟦 DB 读取变化 #' + esc(frame.seq) + '</span>'
+      + '<span class="badge">来源 ' + esc(d.source || '-') + '</span>' + badges.join('')
+      + '<span class="muted">' + esc(frame.summary) + '</span></div>'
+      + '<div class="frame-body"><div class="frame-section"><b>本次读到的思考摘要</b>（' + esc(thoughts.length) + ' 行）：'
+      + (thoughtsHtml || '<span class="muted">（无思考摘要）</span>') + '</div>'
+      + '<div class="frame-section"><b>本次读到的正文</b>（' + esc(frame.answer_len) + ' 字，' + esc(frame.answer_change_kind) + '）：<pre class="trace-text">'
+      + (answerHtml || '<span class="muted">（空）</span>') + '</pre></div></div></div>';
+  }
+  if (type === 'diff_decision') {
+    const held = frame.held_tail || '';
+    return '<div class="frame frame-diff"><div class="frame-head">' + time
+      + '<span class="badge">🟨 Diff 引擎决策</span>'
+      + '<span class="badge">' + esc(frame.diff_label || frame.kind) + '</span>'
+      + '<span class="muted">' + esc(frame.summary) + '</span></div>'
+      + (held ? '<div class="frame-body"><div class="held-tail"><b>扣留了：</b><code>' + esc(visText(held)) + '</code>（' + esc(held.length) + ' 字）</div></div>' : '')
+      + '</div>';
+  }
+  if (type === 'acp_send') {
+    const text = d.text || '';
+    return '<div class="frame frame-send"><div class="frame-head">' + time
+      + '<span class="badge">🟩 发给 T3 的 ACP 增量 #' + esc(frame.seq) + '</span>'
+      + '<span class="badge">' + esc(frame.kind) + '</span>'
+      + '<span class="badge">增量 ' + esc(d.deltaLen ?? text.length) + ' 字</span>'
+      + '<span class="badge">累计 ' + esc(d.cumulativeLen ?? '-') + ' 字</span>'
+      + (frame.latency_ms !== null && frame.latency_ms !== undefined ? '<span class="badge">延迟 ' + esc(frame.latency_ms) + 'ms</span>' : '')
+      + (d.reflowed ? '<span class="badge">reflow</span>' : '')
+      + '<span class="muted">' + esc(frame.summary) + '</span></div>'
+      + '<div class="frame-body"><div class="frame-section"><b>本次发出去的确切增量原文：</b>'
+      + '<pre class="exact-text">' + esc(visText(text)) + '</pre></div></div></div>';
+  }
+  if (type === 'turn_end') {
+    return '<div class="frame frame-end"><div class="frame-head">' + time
+      + '<span class="badge">🏁 回合结束</span><span class="muted">' + esc(frame.summary) + '</span></div></div>';
+  }
+  return '<div class="frame"><div class="frame-head">' + time + '<span class="badge">' + esc(type) + '</span><span class="muted">' + esc(frame.summary) + '</span></div></div>';
+}
+function renderTraceFrames(t) {
+  const filters = [['all', '全部'], ['answer', '仅正文'], ['thought', '仅思考'], ['diff', '仅差异与扣留']];
+  const buttons = filters.map(([key, label]) => '<button class="filter-pill ' + (state.frameFilter === key ? 'active' : '') + '" data-filter="' + key + '" type="button">' + label + '</button>').join('');
+  const frames = (t.frames || []).filter(f => frameMatchesFilter(f, state.frameFilter));
+  const body = frames.length ? frames.map(renderFrame).join('') : '<div class="muted">当前筛选条件下没有事件</div>';
+  return '<div class="filter-pills">' + buttons
+    + '<span class="muted">共 ' + esc((t.frames || []).length) + ' 帧，当前显示 ' + esc(frames.length) + ' 帧</span>'
+    + '<button id="hiddenToggleBtn" class="btn hidden-toggle" type="button">' + (state.showHidden ? '隐藏隐藏字符' : '显示隐藏字符（↵ / ·）') + '</button></div>'
+    + '<div>' + body + '</div>';
+}
+function renderTraceView() {
+  const t = state.trace;
+  if (!t) {
+    const enabled = state.traceStatus.enabled;
+    return '<div class="card trace-empty"><h3>🔍 增量对照（DB 读取 vs T3 收到）</h3>'
+      + '<p class="muted">该回合没有内容抓包记录。开启内容抓包后，在 T3 Code 中重新发送消息即可逐帧看到 DB 读取、Diff 决策与 ACP 增量原文。</p>'
+      + '<button id="traceEnableBtn" class="btn primary inline-enable" type="button">' + (enabled ? '内容抓包已开启，等待新回合（刷新）' : '开启内容抓包') + '</button>'
+      + '<p class="muted">当前状态：' + (enabled ? '已开启' : '未开启（零明文模式）') + '</p></div>';
+  }
+  return '<h2>一致性总览</h2>' + renderTraceOverview(t)
+    + '<h2>自动异常检测</h2>' + renderTraceAnomalies(t)
+    + renderFinalCompare(t)
+    + '<h2>逐帧时间轴（核心）</h2>' + renderTraceFrames(t);
+}
+function renderPerfView(d) {
+  if (d.trace_only) {
+    return '<div class="card"><h3>该回合的 TurnLog 已被清理</h3><p class="muted">仅保留了内容抓包，请切换到「🔍 增量对照（DB 读取 vs T3 收到）」查看逐帧 DB 读取与 ACP 增量。</p></div>';
+  }
+  return renderKpis(d)
     + '<h2>阶段瀑布</h2>' + renderPhases(d)
     + '<h2>读到了什么 ↔ 发给了 T3 什么 ↔ 丢掉了什么 / 未转发</h2>' + renderColumns(d)
     + '<h2>体验体检</h2>' + renderDiagnostics(d)
     + renderRpc(d)
     + '<h2>中文时间线</h2>' + renderTimeline(d);
+}
+function bindDetailEvents() {
+  document.querySelectorAll('.mode-tab').forEach(btn => { btn.onclick = () => { state.view = btn.dataset.view; renderDetail(); }; });
   const rawBtn = $('rawToggle');
   if (rawBtn) rawBtn.onclick = () => { state.rawOpen = !state.rawOpen; renderDetail(); };
+  const hiddenBtn = $('hiddenToggleBtn');
+  if (hiddenBtn) hiddenBtn.onclick = () => { state.showHidden = !state.showHidden; renderDetail(); };
+  const enableBtn = $('traceEnableBtn');
+  if (enableBtn) enableBtn.onclick = () => {
+    if (state.traceStatus.enabled) { fetchTraceStatus(); refresh(); } else { toggleTrace(); }
+  };
+  document.querySelectorAll('.filter-pill').forEach(btn => { btn.onclick = () => { state.frameFilter = btn.dataset.filter; renderDetail(); }; });
+  const compareDetails = document.querySelector('.compare-details');
+  if (compareDetails) compareDetails.addEventListener('toggle', () => { state.compareOpen = compareDetails.open; });
 }
-async function fetchDetail(id) {
-  if (!id) { state.detail = null; renderDetail(); return; }
+function renderDetail() {
+  const d = state.detail;
+  if (!d) { $('main').innerHTML = '<div class="empty">请选择一个回合</div>'; return; }
+  const titleNote = d.show_titles ? '标题原文已显示' : '标题已脱敏';
+  const meta = '<div class="muted">文件 ' + esc(d.file_name) + ' · 开始 ' + esc(d.started_at) + ' · 回合 ' + esc(d.turn_id) + ' · 会话 ' + esc(d.session_id) + ' · ' + (d.isTestTraffic ? '测试/合成流量' : '真实 T3 会话') + ' · ' + titleNote + '</div>';
+  const tabs = '<div class="mode-tabs">'
+    + '<button class="mode-tab ' + (state.view === 'trace' ? 'active' : '') + '" data-view="trace" type="button">🔍 增量对照（DB 读取 vs T3 收到）</button>'
+    + '<button class="mode-tab ' + (state.view === 'perf' ? 'active' : '') + '" data-view="perf" type="button">📊 性能与时间轴（原有视图）</button>'
+    + '</div>';
+  $('main').innerHTML = meta + tabs + (state.view === 'trace' ? renderTraceView() : renderPerfView(d));
+  bindDetailEvents();
+}
+async function fetchDetail(id, opts) {
+  opts = opts || {};
+  if (!id) { state.detail = null; state.trace = null; renderDetail(); return; }
   try {
     const res = await fetch('/api/turn/' + encodeURIComponent(id) + '?show_titles=' + (state.showTitles ? '1' : '0'));
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    state.detail = await res.json();
+    const detail = await res.json();
+    state.detail = detail;
+    state.trace = detail.trace || null;
     state.selected = id;
+    if (!opts.preserveView) state.view = 'trace';
     renderSidebar();
     renderDetail();
   } catch (err) {
     $('main').innerHTML = '<div class="empty">读取回合失败：' + esc(err.message) + '</div>';
   }
 }
-function applyTurns(payload) {
+function applyTurns(payload, isUpdate) {
   state.turns = payload.turns || [];
   if (!state.selected || !visibleTurns().some(t => t.id === state.selected)) {
     const first = visibleTurns()[0];
     state.selected = first ? first.id : null;
-    if (state.selected) fetchDetail(state.selected); else { state.detail = null; renderDetail(); }
+    if (state.selected) fetchDetail(state.selected); else { state.detail = null; state.trace = null; renderDetail(); }
+  } else if (isUpdate) {
+    fetchDetail(state.selected, { preserveView: true });
   }
   renderSidebar();
 }
@@ -1990,22 +4515,65 @@ async function refresh() {
     applyTurns(await res.json());
   } catch (err) { $('turnList').innerHTML = '<div class="muted">加载失败：' + esc(err.message) + '</div>'; }
 }
+async function fetchTraceStatus() {
+  try {
+    const res = await fetch('/api/trace-status');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    state.traceStatus = await res.json();
+  } catch (_) {}
+  renderTraceControls();
+}
+async function toggleTrace() {
+  if (state.traceStatus.env_enabled && !state.traceStatus.file_enabled) {
+    alert('当前由环境变量 GEMINI_TASK_ACP_TRACE_CONTENT 开启内容抓包，请移除环境变量后重启服务。');
+    return;
+  }
+  const next = !state.traceStatus.enabled;
+  try {
+    const res = await fetch('/api/trace-toggle', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: next })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    state.traceStatus = data;
+    renderTraceControls();
+    await refresh();
+    if (state.selected) await fetchDetail(state.selected, { preserveView: true });
+  } catch (err) { alert('切换内容抓包失败：' + err.message); }
+}
+async function clearTraces() {
+  if (!confirm('确定清空所有内容抓包记录？此操作不可撤销。')) return;
+  try {
+    const res = await fetch('/api/trace-clear', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    state.traceStatus = data;
+    renderTraceControls();
+    await refresh();
+    if (state.selected) await fetchDetail(state.selected, { preserveView: true });
+  } catch (err) { alert('清空抓包失败：' + err.message); }
+}
 $('filterReal').onclick = () => { state.filter = 'real'; renderSidebar(); if (state.selected && !visibleTurns().some(t => t.id === state.selected)) { state.selected = null; const first = visibleTurns()[0]; if (first) fetchDetail(first.id); else { state.detail = null; renderDetail(); } } };
 $('filterAll').onclick = () => { state.filter = 'all'; renderSidebar(); if (state.selected && !visibleTurns().some(t => t.id === state.selected)) { state.selected = null; const first = visibleTurns()[0]; if (first) fetchDetail(first.id); else { state.detail = null; renderDetail(); } } };
 $('turnList').addEventListener('click', (event) => { const card = event.target.closest('[data-id]'); if (card) fetchDetail(card.dataset.id); });
 $('refreshBtn').onclick = refresh;
-$('titleBtn').onclick = () => { state.showTitles = !state.showTitles; $('titleBtn').textContent = state.showTitles ? '隐藏标题' : '显示标题'; $('titleBtn').classList.toggle('warn', !state.showTitles); if (state.selected) fetchDetail(state.selected); };
+$('titleBtn').onclick = () => { state.showTitles = !state.showTitles; $('titleBtn').textContent = state.showTitles ? '隐藏标题' : '显示标题'; $('titleBtn').classList.toggle('warn', !state.showTitles); if (state.selected) fetchDetail(state.selected, { preserveView: true }); };
 $('exportBtn').onclick = () => { if (!state.selected) return; window.location = '/api/export/' + encodeURIComponent(state.selected) + '?show_titles=' + (state.showTitles ? '1' : '0'); };
+$('traceToggleBtn').onclick = toggleTrace;
+$('traceClearBtn').onclick = clearTraces;
 function connectStream() {
   if (!window.EventSource) { $('liveText').textContent = 'SSE 不可用'; return; }
   const source = new EventSource('/api/stream');
   source.onopen = () => { state.streamOk = true; $('liveDot').className = 'live-dot on'; $('liveText').textContent = '实时监听中'; };
   source.onerror = () => { state.streamOk = false; $('liveDot').className = 'live-dot off'; $('liveText').textContent = '重连中…'; };
-  const onData = (event) => { try { applyTurns(JSON.parse(event.data)); } catch (_) {} };
-  source.addEventListener('snapshot', onData);
-  source.addEventListener('update', onData);
+  source.addEventListener('snapshot', (event) => { try { applyTurns(JSON.parse(event.data), false); } catch (_) {} });
+  source.addEventListener('update', (event) => { try { applyTurns(JSON.parse(event.data), true); fetchTraceStatus(); } catch (_) {} });
 }
 refresh();
+fetchTraceStatus();
 connectStream();
 </script></body></html>"""
 
@@ -2061,6 +4629,73 @@ class InspectorHandler(BaseHTTPRequestHandler):
         requested = query.get("show_titles", ["0"])[0].lower() in ("1", "true", "yes", "on")
         return bool(config.show_titles or requested)
 
+    def _csrf_ok(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not (host.startswith("127.0.0.1:") or host.startswith("localhost:")):
+            return False
+        port = self.server.server_address[1]  # type: ignore[attr-defined]
+        origin = self.headers.get("Origin")
+        if not origin:
+            return False
+        origin_value = origin.strip().lower().rstrip("/")
+        allowed = {
+            f"http://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+        }
+        if origin_value not in allowed:
+            return False
+        sec_fetch_site = self.headers.get("Sec-Fetch-Site")
+        if sec_fetch_site is not None and sec_fetch_site.strip().lower() != "same-origin":
+            return False
+        return True
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            return None
+        if length <= 0 or length > 8192:
+            return None
+        try:
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return payload
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        config: InspectorConfig = self.server.config  # type: ignore[attr-defined]
+        if path not in ("/api/trace-toggle", "/api/trace-clear"):
+            self._send_json(404, {"error": "未找到接口", "path": path})
+            return
+        if not self._csrf_ok():
+            self._send_json(403, {"error": "拒绝跨站请求（Host/Origin 校验失败）"})
+            return
+        if path == "/api/trace-toggle":
+            payload = self._read_json_body()
+            if payload is None or not isinstance(payload.get("enabled"), bool):
+                self._send_json(400, {"error": '请求体必须是 {"enabled": true|false}'})
+                return
+            try:
+                status = set_trace_toggle(
+                    config.log_dir, bool(payload["enabled"]), config.trace_dir
+                )
+            except TraceToggleError as error:
+                self._send_json(409, {"error": str(error)})
+                return
+            self._send_json(200, status)
+            return
+        if path == "/api/trace-clear":
+            removed = clear_traces(config.log_dir, config.trace_dir)
+            payload = trace_status(config.log_dir, config.trace_dir)
+            payload["removed"] = removed
+            self._send_json(200, payload)
+            return
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -2070,7 +4705,27 @@ class InspectorHandler(BaseHTTPRequestHandler):
             self._send(200, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/api/turns":
-            self._send_json(200, turns_payload(config.log_dir))
+            self._send_json(200, turns_payload(config.log_dir, config.trace_dir))
+            return
+        if path == "/api/trace-status":
+            self._send_json(200, trace_status(config.log_dir, config.trace_dir))
+            return
+        if path.startswith("/api/trace/"):
+            trace_id = unquote(path[len("/api/trace/"):])
+            if not valid_trace_id(trace_id):
+                self._send_json(400, {"error": "无效的抓包 ID"})
+                return
+            entry = find_trace_entry(config.log_dir, config.trace_dir, trace_id)
+            if entry is None:
+                self._send_json(404, {"error": "未找到抓包记录", "id": trace_id})
+                return
+            trace = analyze_trace(
+                entry["path"],
+                trace_id=entry["id"],
+                log_dir=config.log_dir,
+                trace_dir=config.trace_dir,
+            )
+            self._send_json(200, trace)
             return
         if path == "/api/stream":
             self._stream(config)
@@ -2081,10 +4736,21 @@ class InspectorHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "无效的回合 ID"})
                 return
             turn_path = find_turn_path(config.log_dir, turn_id)
+            show_titles = self._show_titles(query)
             if turn_path is None:
+                entry = find_trace_entry(config.log_dir, config.trace_dir, turn_id)
+                if entry is not None:
+                    turn = build_trace_only_turn(
+                        turn_id,
+                        entry,
+                        log_dir=config.log_dir,
+                        trace_dir=config.trace_dir,
+                        show_titles=show_titles,
+                    )
+                    self._send_json(200, turn)
+                    return
                 self._send_json(404, {"error": "未找到回合", "id": turn_id})
                 return
-            show_titles = self._show_titles(query)
             turn = analyze_turn(
                 turn_path,
                 turn_id=turn_id,
@@ -2092,6 +4758,7 @@ class InspectorHandler(BaseHTTPRequestHandler):
                 t3_logs=config.t3_logs,
                 provider_log_dir=config.provider_log_dir,
             )
+            attach_trace_to_turn(turn, config.log_dir, config.trace_dir)
             self._send_json(200, turn)
             return
         if path.startswith("/api/export/"):
@@ -2100,17 +4767,32 @@ class InspectorHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "无效的回合 ID"})
                 return
             turn_path = find_turn_path(config.log_dir, turn_id)
+            show_titles = self._show_titles(query)
             if turn_path is None:
+                entry = find_trace_entry(config.log_dir, config.trace_dir, turn_id)
+                if entry is not None:
+                    turn = build_trace_only_turn(
+                        turn_id,
+                        entry,
+                        log_dir=config.log_dir,
+                        trace_dir=config.trace_dir,
+                        show_titles=show_titles,
+                    )
+                else:
+                    self._send_json(404, {"error": "未找到回合", "id": turn_id})
+                    return
+            else:
+                turn = analyze_turn(
+                    turn_path,
+                    turn_id=turn_id,
+                    show_titles=show_titles,
+                    t3_logs=config.t3_logs,
+                    provider_log_dir=config.provider_log_dir,
+                )
+                attach_trace_to_turn(turn, config.log_dir, config.trace_dir)
+            if turn_path is None and not turn.get("trace"):
                 self._send_json(404, {"error": "未找到回合", "id": turn_id})
                 return
-            show_titles = self._show_titles(query)
-            turn = analyze_turn(
-                turn_path,
-                turn_id=turn_id,
-                show_titles=show_titles,
-                t3_logs=config.t3_logs,
-                provider_log_dir=config.provider_log_dir,
-            )
             body = render_report_html(turn).encode("utf-8")
             filename = f"acp-report-{re.sub(r'[^A-Za-z0-9._-]', '_', turn_id)}.html"
             self._send(
@@ -2134,9 +4816,9 @@ class InspectorHandler(BaseHTTPRequestHandler):
         last_ping = time.time()
         try:
             while True:
-                signature = log_signature(config.log_dir)
+                signature = log_signature(config.log_dir, config.trace_dir)
                 if signature != last_signature:
-                    payload = turns_payload(config.log_dir)
+                    payload = turns_payload(config.log_dir, config.trace_dir)
                     event_name = "snapshot" if last_signature is None else "update"
                     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                     self.wfile.write(f"event: {event_name}\n".encode("utf-8"))
@@ -2209,6 +4891,18 @@ def run_self_tests() -> int:
             "2026-12-19T10:00:00.000Z +00001ms rename skipped reason=stale title=hidden source=t3"
         ),
         "rename skipped line title redaction",
+    )
+
+    bucket = "20261219-120000-000"
+    turn_a = f"{bucket}-aaaaaa"
+    turn_b = f"{bucket}-bbbbbb"
+    check(
+        trace_filename_matches(f"{turn_a}.jsonl", turn_b) is False,
+        "trace filename match rejects different turn ids in same millisecond bucket",
+    )
+    check(
+        trace_filename_matches(f"{turn_a}.jsonl", turn_a) is True,
+        "trace filename match accepts exact stem",
     )
 
     with tempfile.TemporaryDirectory(prefix="acp-inspector-test-") as tmp:
@@ -2326,7 +5020,557 @@ def run_self_tests() -> int:
         check(parsed_json["id"] == "20261219-090908-492-a3f3a728", "CLI --json latest selection")
         check(parsed_json["maxSilentGapMs"] >= 20000, "CLI --json content")
 
-        config = InspectorConfig(log_dir=log_dir, t3_logs=False)
+        trace_dir = log_dir / "traces"
+        trace_dir.mkdir(parents=True)
+
+        def write_trace(name: str, events: list[dict[str, Any]], trailing: str = "") -> Path:
+            path = trace_dir / name
+            text = "\n".join(json.dumps(ev, ensure_ascii=False) for ev in events)
+            if trailing:
+                text += "\n" + trailing
+            path.write_text(text + "\n", encoding="utf-8")
+            return path
+
+        from datetime import timedelta
+
+        def make_stamp(base: datetime, elapsed_ms: int) -> str:
+            return (
+                (base + timedelta(milliseconds=elapsed_ms))
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z")
+            )
+
+        real_base = datetime(2026, 12, 19, 9, 9, 8, 493000, tzinfo=timezone.utc)
+        real_events = [
+            {
+                "v": 1, "type": "turn_begin", "ts": make_stamp(real_base, 0),
+                "elapsedMs": 0, "turnId": "a3f3a728",
+                "sessionId": "sess_b626e44c-98a", "chatUUID": "c_9a66bb71d5777834",
+                "promptLen": 12, "promptPreview": "测试提示词",
+                "replySourceMode": "auto", "traceTrigger": "file",
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(real_base, 12136),
+                "elapsedMs": 12136, "turnId": "a3f3a728", "seq": 1,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "", "answerLen": 0, "answerChangeKind": "initial",
+                "thoughts": ["步骤一"], "thoughtText": "步骤一",
+                "thoughtChangeKind": "initial", "completionSignal": "streaming",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 254, "unknownVarints": [],
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 13100),
+                "elapsedMs": 13100, "turnId": "a3f3a728", "seq": 1,
+                "kind": "agent_thought_chunk", "text": "步骤一",
+                "deltaLen": 3, "cumulativeLen": 3, "reflowed": False, "obsSeq": 1,
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(real_base, 17053),
+                "elapsedMs": 17053, "turnId": "a3f3a728", "seq": 2,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "你好，世界！", "answerLen": 6, "answerChangeKind": "append",
+                "thoughts": ["步骤一", "步骤二"], "thoughtText": "步骤一\n\n步骤二",
+                "thoughtChangeKind": "append", "completionSignal": "streaming",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 3, "operationCount": 3,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 255, "unknownVarints": [],
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 17200),
+                "elapsedMs": 17200, "turnId": "a3f3a728", "seq": 2,
+                "kind": "agent_thought_chunk", "text": "步骤二",
+                "deltaLen": 3, "cumulativeLen": 6, "reflowed": False, "obsSeq": 2,
+            },
+            {
+                "v": 1, "type": "diff_decision", "ts": make_stamp(real_base, 17500),
+                "elapsedMs": 17500, "turnId": "a3f3a728", "stream": "answer",
+                "kind": "holdback", "emittedLen": 0, "authoritativeLen": 6,
+                "heldTail": "世界！", "delta": "", "note": "",
+            },
+            {
+                "v": 1, "type": "diff_decision", "ts": make_stamp(real_base, 18000),
+                "elapsedMs": 18000, "turnId": "a3f3a728", "stream": "answer",
+                "kind": "flush_tail", "emittedLen": 6, "authoritativeLen": 6,
+                "heldTail": "", "delta": "你好，世界！", "note": "calm",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 18100),
+                "elapsedMs": 18100, "turnId": "a3f3a728", "seq": 3,
+                "kind": "agent_message_chunk", "text": "你好，世界！",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False, "obsSeq": 2,
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(real_base, 30000),
+                "elapsedMs": 30000, "turnId": "a3f3a728", "seq": 3,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "你好，世界！", "answerLen": 6, "answerChangeKind": "unchanged",
+                "thoughts": ["步骤一", "步骤二"], "thoughtText": "步骤一\n\n步骤二",
+                "thoughtChangeKind": "unchanged", "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 3, "operationCount": 3,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 255, "unknownVarints": [],
+            },
+            {
+                "v": 1, "type": "turn_end", "ts": make_stamp(real_base, 31000),
+                "elapsedMs": 31000, "turnId": "a3f3a728",
+                "stopReason": "end_turn", "because": "db-complete",
+                "finalDbAnswer": "你好，世界！", "finalClientAnswer": "你好，世界！",
+                "answerExactMatch": True, "finalDbThoughts": ["步骤一", "步骤二"],
+                "finalClientThoughts": "步骤一步骤二", "thoughtChunkCount": 2,
+                "answerChunkCount": 1, "reflowCount": 0,
+                "finalCompletionSignal": "complete",
+                "finalDeliveryStatus": "delivered(index:2)",
+                "finalWasStopped": False, "finalActivityBlockCount": 3,
+                "finalOperationCount": 3,
+            },
+        ]
+        real_trace_path = write_trace(
+            "20261219-090908-492-a3f3a728.jsonl",
+            real_events,
+            trailing='{"v":1,"type":"acp_send","seq":99',
+        )
+
+        mismatch_base = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc)
+        mismatch_events = [
+            {
+                "v": 1, "type": "turn_begin", "ts": make_stamp(mismatch_base, 0),
+                "elapsedMs": 0, "turnId": "mismatch1", "sessionId": "sess_mismatch",
+                "chatUUID": "c_mismatch", "promptLen": 4, "promptPreview": "对比测试",
+                "replySourceMode": "db", "traceTrigger": "file",
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(mismatch_base, 1000),
+                "elapsedMs": 1000, "turnId": "mismatch1", "seq": 1,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "你好世界", "answerLen": 4, "answerChangeKind": "initial",
+                "thoughts": ["思考一"], "thoughtText": "思考一",
+                "thoughtChangeKind": "initial", "completionSignal": "streaming",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 10, "unknownVarints": [],
+            },
+            {
+                "v": 1, "type": "diff_decision", "ts": make_stamp(mismatch_base, 1100),
+                "elapsedMs": 1100, "turnId": "mismatch1", "stream": "answer",
+                "kind": "holdback", "emittedLen": 0, "authoritativeLen": 4,
+                "heldTail": "世界", "delta": "", "note": "",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(mismatch_base, 1200),
+                "elapsedMs": 1200, "turnId": "mismatch1", "seq": 1,
+                "kind": "agent_message_chunk", "text": "你好",
+                "deltaLen": 2, "cumulativeLen": 2, "reflowed": False, "obsSeq": 1,
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(mismatch_base, 1500),
+                "elapsedMs": 1500, "turnId": "mismatch1", "seq": 2,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "你好世界", "answerLen": 4, "answerChangeKind": "append",
+                "thoughts": ["思考一"], "thoughtText": "思考一",
+                "thoughtChangeKind": "shrink", "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 2, "operationCount": 2,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 11, "unknownVarints": [],
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(mismatch_base, 2500),
+                "elapsedMs": 2500, "turnId": "mismatch1", "seq": 3,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "你好世界", "answerLen": 4, "answerChangeKind": "unchanged",
+                "thoughts": ["思考一"], "thoughtText": "思考一",
+                "thoughtChangeKind": "unchanged", "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 3, "operationCount": 3,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 11, "unknownVarints": [],
+            },
+            {
+                "v": 1, "type": "turn_end", "ts": make_stamp(mismatch_base, 6000),
+                "elapsedMs": 6000, "turnId": "mismatch1",
+                "stopReason": "end_turn", "because": "db-complete",
+                "finalDbAnswer": "你好世界", "finalClientAnswer": "你好",
+                "answerExactMatch": False, "finalDbThoughts": ["思考一"],
+                "finalClientThoughts": "思考一", "thoughtChunkCount": 0,
+                "answerChunkCount": 1, "reflowCount": 0,
+                "finalCompletionSignal": "complete",
+                "finalDeliveryStatus": "delivered(index:2)",
+                "finalWasStopped": False, "finalActivityBlockCount": 3,
+                "finalOperationCount": 3,
+            },
+        ]
+        mismatch_path = write_trace(
+            "20261219-100000-000-mismatch1.jsonl", mismatch_events
+        )
+
+        delayed_base = datetime(2026, 12, 19, 11, 0, 0, tzinfo=timezone.utc)
+        delayed_events = [
+            {
+                "v": 1, "type": "turn_begin", "ts": make_stamp(delayed_base, 0),
+                "elapsedMs": 0, "turnId": "delayed1", "sessionId": "sess_delayed",
+                "chatUUID": "c_delayed", "promptLen": 3, "promptPreview": "延迟",
+                "replySourceMode": "db", "traceTrigger": "file",
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(delayed_base, 1000),
+                "elapsedMs": 1000, "turnId": "delayed1", "seq": 1,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "abcdef", "answerLen": 6, "answerChangeKind": "initial",
+                "thoughts": ["x"], "thoughtText": "x",
+                "thoughtChangeKind": "initial", "completionSignal": "streaming",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 20, "unknownVarints": [],
+            },
+            {
+                "v": 1, "type": "diff_decision", "ts": make_stamp(delayed_base, 1100),
+                "elapsedMs": 1100, "turnId": "delayed1", "stream": "answer",
+                "kind": "holdback", "emittedLen": 2, "authoritativeLen": 6,
+                "heldTail": "cdef", "delta": "", "note": "",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(delayed_base, 1200),
+                "elapsedMs": 1200, "turnId": "delayed1", "seq": 1,
+                "kind": "agent_message_chunk", "text": "ab",
+                "deltaLen": 2, "cumulativeLen": 2, "reflowed": False, "obsSeq": 1,
+            },
+            {
+                "v": 1, "type": "diff_decision", "ts": make_stamp(delayed_base, 5200),
+                "elapsedMs": 5200, "turnId": "delayed1", "stream": "answer",
+                "kind": "flush_tail", "emittedLen": 6, "authoritativeLen": 6,
+                "heldTail": "", "delta": "cdef", "note": "calm",
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(delayed_base, 5250),
+                "elapsedMs": 5250, "turnId": "delayed1", "seq": 2,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "abcdef", "answerLen": 6, "answerChangeKind": "unchanged",
+                "thoughts": ["x"], "thoughtText": "x",
+                "thoughtChangeKind": "unchanged", "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 20, "unknownVarints": [],
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(delayed_base, 5300),
+                "elapsedMs": 5300, "turnId": "delayed1", "seq": 2,
+                "kind": "agent_message_chunk", "text": "cdef",
+                "deltaLen": 4, "cumulativeLen": 6, "reflowed": False, "obsSeq": 1,
+            },
+            {
+                "v": 1, "type": "turn_end", "ts": make_stamp(delayed_base, 5400),
+                "elapsedMs": 5400, "turnId": "delayed1",
+                "stopReason": "end_turn", "because": "db-complete",
+                "finalDbAnswer": "abcdef", "finalClientAnswer": "abcdef",
+                "answerExactMatch": True, "finalDbThoughts": ["x"],
+                "finalClientThoughts": "x", "thoughtChunkCount": 0,
+                "answerChunkCount": 2, "reflowCount": 0,
+                "finalCompletionSignal": "complete",
+                "finalDeliveryStatus": "delivered(index:2)",
+                "finalWasStopped": False, "finalActivityBlockCount": 1,
+                "finalOperationCount": 1,
+            },
+        ]
+        delayed_path = write_trace(
+            "20261219-110000-000-delayed1.jsonl", delayed_events
+        )
+        (log_dir / "last-trace.jsonl").write_text(
+            "\n".join(json.dumps(ev, ensure_ascii=False) for ev in delayed_events) + "\n",
+            encoding="utf-8",
+        )
+
+        xss_base = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        xss_answer = "<script>alert(9)</script>"
+        xss_thought = "<img src=x onerror=alert(8)>"
+        xss_events = [
+            {
+                "v": 1, "type": "turn_begin", "ts": make_stamp(xss_base, 0),
+                "elapsedMs": 0, "turnId": "xss1", "sessionId": "sess_xss",
+                "chatUUID": "c_xss", "promptLen": 10,
+                "promptPreview": "<script>alert(9)</script>",
+                "replySourceMode": "db", "traceTrigger": "file",
+            },
+            {
+                "v": 1, "type": "observation_change", "ts": make_stamp(xss_base, 1000),
+                "elapsedMs": 1000, "turnId": "xss1", "seq": 1,
+                "source": "db", "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": xss_answer, "answerLen": len(xss_answer),
+                "answerChangeKind": "initial", "thoughts": [xss_thought],
+                "thoughtText": xss_thought, "thoughtChangeKind": "initial",
+                "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 30, "unknownVarints": [],
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(xss_base, 1100),
+                "elapsedMs": 1100, "turnId": "xss1", "seq": 1,
+                "kind": "agent_message_chunk", "text": xss_answer,
+                "deltaLen": len(xss_answer), "cumulativeLen": len(xss_answer),
+                "reflowed": False, "obsSeq": 1,
+            },
+            {
+                "v": 1, "type": "turn_end", "ts": make_stamp(xss_base, 2000),
+                "elapsedMs": 2000, "turnId": "xss1",
+                "stopReason": "end_turn", "because": "db-complete",
+                "finalDbAnswer": xss_answer, "finalClientAnswer": xss_answer,
+                "answerExactMatch": True, "finalDbThoughts": [xss_thought],
+                "finalClientThoughts": xss_thought, "thoughtChunkCount": 0,
+                "answerChunkCount": 1, "reflowCount": 0,
+                "finalCompletionSignal": "complete",
+                "finalDeliveryStatus": "delivered(index:2)",
+                "finalWasStopped": False, "finalActivityBlockCount": 1,
+                "finalOperationCount": 1,
+            },
+        ]
+        xss_path = write_trace("20261219-120000-000-xss1.jsonl", xss_events)
+
+        real_trace = analyze_trace(
+            real_trace_path,
+            "20261219-090908-492-a3f3a728",
+            log_dir=log_dir,
+            trace_dir=trace_dir,
+        )
+        check(real_trace["skipped_lines"] == 1, "trace JSONL malformed trailing line skipped")
+        check(real_trace["event_count"] == 10, "trace JSONL event count")
+        check(real_trace["comparison"]["answer_exact_match"] is True, "trace exact match")
+        check(
+            all(op["op"] == "equal" for op in real_trace["comparison"]["answer_diff_ops"]),
+            "trace exact match diff ops all equal",
+        )
+        check(
+            real_trace["comparison"]["thoughts_comparison"]["exact_match"] is True,
+            "trace thoughts comparison structure",
+        )
+        check(
+            compute_text_tail_diff("abc", "abXc")["kind"] == "rewrite",
+            "trace tail diff detects rewrite",
+        )
+        check(
+            any(op["op"] == "replace" for op in build_diff_ops("abc", "aXc")),
+            "trace diff ops include replace for rewrite",
+        )
+        check(
+            [frame["type"] for frame in real_trace["frames"]][0] == "observation_change"
+            and real_trace["frames"][-1]["type"] == "turn_end",
+            "trace chronological frames",
+        )
+        check(
+            any(
+                frame["type"] == "diff_decision" and frame["gap_ms"] == 17500 - 17200
+                for frame in real_trace["frames"]
+            ),
+            "trace inter-event gap ms",
+        )
+        check(
+            real_trace["acp_sends"][0]["latency_ms"] == 964,
+            "trace acp send latency from obsSeq",
+        )
+        check(real_trace["summary"]["observation_count"] == 3, "trace observation count")
+        check(real_trace["summary"]["acp_send_count"] == 3, "trace acp send count")
+        check(real_trace["anomalies"] == [], "trace clean exact trace has no anomalies")
+        check(
+            real_trace["acp_sends"][2]["client_answer_after"] == "你好，世界！"
+            and real_trace["acp_sends"][1]["client_thoughts_after"] == "步骤一步骤二",
+            "trace running client-assembled text at each acp_send",
+        )
+        check(
+            real_trace["turn_log"]
+            and real_trace["turn_log"]["file_name"] == real_path.name,
+            "trace correlates matching TurnLog by turnId",
+        )
+        check("file_path" not in json.dumps(real_trace, ensure_ascii=False), "trace JSON omits file_path")
+
+        progress_base = datetime(2026, 12, 19, 9, 30, 0, tzinfo=timezone.utc)
+        progress_path = write_trace(
+            "20261219-093000-000-progress1.jsonl",
+            [
+                {
+                    "v": 1, "type": "turn_begin", "ts": make_stamp(progress_base, 0),
+                    "elapsedMs": 0, "turnId": "progress1", "sessionId": "sess_progress",
+                    "chatUUID": "c_progress", "promptLen": 2, "promptPreview": "进行中",
+                    "replySourceMode": "db", "traceTrigger": "file",
+                },
+                {
+                    "v": 1, "type": "observation_change",
+                    "ts": make_stamp(progress_base, 1000), "elapsedMs": 1000,
+                    "turnId": "progress1", "seq": 1, "source": "db",
+                    "lightweightAX": False, "stopVisible": True,
+                    "waitingForInput": False, "approvalTitle": None,
+                    "answer": "流式", "answerLen": 2, "answerChangeKind": "initial",
+                    "thoughts": ["思考"], "thoughtText": "思考",
+                    "thoughtChangeKind": "initial", "completionSignal": "streaming",
+                    "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                    "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                    "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                    "rowCount": 1, "latestRowPK": 40, "unknownVarints": [],
+                },
+                {
+                    "v": 1, "type": "diff_decision", "ts": make_stamp(progress_base, 1100),
+                    "elapsedMs": 1100, "turnId": "progress1", "stream": "answer",
+                    "kind": "holdback", "emittedLen": 0, "authoritativeLen": 2,
+                    "heldTail": "流式", "delta": "", "note": "",
+                },
+            ],
+        )
+        progress_trace = analyze_trace(
+            progress_path, "20261219-093000-000-progress1", log_dir=log_dir, trace_dir=trace_dir
+        )
+        check(
+            progress_trace["comparison"]["final"] is False
+            and progress_trace["comparison"]["answer_exact_match"] is None,
+            "in-progress trace comparison",
+        )
+        check(
+            not any(
+                item["code"] == "holdback_unreleased"
+                for item in progress_trace["anomalies"]
+            ),
+            "in-progress holdback not flagged unreleased",
+        )
+
+        mismatch_trace = analyze_trace(
+            mismatch_path, "20261219-100000-000-mismatch1", log_dir=log_dir, trace_dir=trace_dir
+        )
+        check(
+            mismatch_trace["comparison"]["answer_exact_match"] is False,
+            "trace mismatch exact flag false",
+        )
+        check(
+            any(op["op"] in ("delete", "replace") for op in mismatch_trace["comparison"]["answer_diff_ops"]),
+            "trace mismatch diff ops include deletion",
+        )
+        mismatch_titles = [item["title"] for item in mismatch_trace["anomalies"]]
+        check("正文不一致" in mismatch_titles, "anomaly answer mismatch")
+        check(
+            any("DB 读到 4 字，但发给 T3 拼出 2 字" in item["detail"] for item in mismatch_trace["anomalies"]),
+            "anomaly answer mismatch Chinese detail",
+        )
+        check(
+            any("尾部扣留" in title for title in mismatch_titles),
+            "anomaly holdback unreleased",
+        )
+        check("思考摘要发生重写/回退" in mismatch_titles, "anomaly thought rewrite/shrink")
+        check(
+            any("活动块/操作数增长" in title for title in mismatch_titles),
+            "anomaly activity growth without send",
+        )
+        check(
+            "completionSignal 已完成但仍等待很久" in mismatch_titles,
+            "anomaly completion signal slow end",
+        )
+        check(
+            "completionSignal 已完成但过早结束" in mismatch_titles,
+            "anomaly completion signal early end",
+        )
+        check(
+            mismatch_trace["acp_sends"][0]["latency_ms"] == 200,
+            "trace mismatch latency",
+        )
+
+        delayed_trace = analyze_trace(
+            delayed_path, "20261219-110000-000-delayed1", log_dir=log_dir, trace_dir=trace_dir
+        )
+        check(
+            any(
+                item["title"] == "尾部扣留（holdback）延迟释放"
+                for item in delayed_trace["anomalies"]
+            ),
+            "anomaly holdback delayed release",
+        )
+        check(
+            delayed_trace["comparison"]["answer_exact_match"] is True,
+            "delayed trace still exact match",
+        )
+
+        xss_trace = analyze_trace(
+            xss_path, "20261219-120000-000-xss1", log_dir=log_dir, trace_dir=trace_dir
+        )
+        check(
+            xss_trace["comparison"]["db_answer"] == xss_answer,
+            "trace preserves raw XSS payload in data model",
+        )
+        check(
+            xss_trace["comparison"]["thoughts_exact_match"] is True,
+            "trace thoughts exact match",
+        )
+
+        sig_before = log_signature(log_dir, trace_dir)
+        sig_test_path = trace_dir / "20261219-130000-000-sigtest.jsonl"
+        sig_test_path.write_text(
+            json.dumps(
+                {
+                    "v": 1, "type": "turn_begin", "ts": make_stamp(xss_base, 0),
+                    "elapsedMs": 0, "turnId": "sigtest",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        sig_after = log_signature(log_dir, trace_dir)
+        check(sig_after != sig_before, "log_signature includes trace mtime/size changes")
+        sig_test_path.unlink()
+
+        check(trace_file_enabled(log_dir) is False, "trace toggle initially off")
+        on_status = set_trace_toggle(log_dir, True, trace_dir)
+        check(trace_file_enabled(log_dir) is True, "trace toggle on creates file")
+        toggle_mode = stat.S_IMODE(trace_toggle_path(log_dir).stat().st_mode)
+        check(toggle_mode == 0o600, "trace toggle file mode 0600")
+        check(on_status["file_enabled"] is True and on_status["enabled"] is True, "trace status on")
+        check(
+            "file_path" not in json.dumps(on_status, ensure_ascii=False)
+            and str(log_dir) not in json.dumps(on_status, ensure_ascii=False),
+            "trace status omits absolute paths",
+        )
+        off_status = set_trace_toggle(log_dir, False, trace_dir)
+        check(
+            trace_file_enabled(log_dir) is False
+            and not trace_toggle_path(log_dir).exists(),
+            "trace toggle off removes file",
+        )
+        check(off_status["file_enabled"] is False, "trace status off")
+
+        symlink_target = log_dir / "symlink-target.txt"
+        symlink_target.write_text("keep", encoding="utf-8")
+        toggle_link = trace_toggle_path(log_dir)
+        os.symlink(symlink_target, toggle_link)
+        symlink_rejected = False
+        try:
+            set_trace_toggle(log_dir, True, trace_dir)
+        except TraceToggleError:
+            symlink_rejected = True
+        check(symlink_rejected, "trace toggle rejects symlink")
+        check(toggle_link.is_symlink() and symlink_target.exists(), "trace toggle symlink untouched")
+        toggle_link.unlink()
+
+        sym_log = Path(tmp) / "sym-clear"
+        sym_trace_dir = sym_log / "traces"
+        sym_trace_dir.mkdir(parents=True)
+        victim = sym_log / "victim.txt"
+        victim.write_text("do not delete", encoding="utf-8")
+        os.symlink(victim, sym_trace_dir / "evil.jsonl")
+        check(clear_traces(sym_log, sym_trace_dir) == 0, "trace clear ignores symlink")
+        check(victim.exists(), "trace clear does not follow symlink")
+
+        config = InspectorConfig(log_dir=log_dir, t3_logs=False, trace_dir=trace_dir)
         server = make_server(config, 0)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -2386,9 +5630,357 @@ def run_self_tests() -> int:
                     "/etc/passwd" not in body_text and "root:" not in body_text,
                     f"HTTP path traversal does not leak filesystem: {traversal_path}",
                 )
+
+            status, _, body = get("/api/trace-status")
+            trace_status_json = json.loads(body)
+            check(status == 200, "HTTP /api/trace-status")
+            check(
+                all(
+                    key in trace_status_json
+                    for key in ("enabled", "env_enabled", "file_enabled", "trace_count")
+                ),
+                "HTTP trace status fields",
+            )
+            check(
+                "file_path" not in body.decode("utf-8", errors="replace")
+                and str(log_dir) not in body.decode("utf-8", errors="replace"),
+                "HTTP trace status omits absolute paths",
+            )
+            check(trace_status_json["trace_count"] >= 4, "HTTP trace status trace_count")
+
+            status, _, body = get("/api/trace/20261219-090908-492-a3f3a728")
+            trace_json = json.loads(body)
+            trace_body_text = body.decode("utf-8", errors="replace")
+            check(status == 200 and trace_json["id"] == "20261219-090908-492-a3f3a728", "HTTP /api/trace/<id>")
+            check("file_path" not in trace_json and str(log_dir) not in trace_body_text, "HTTP trace JSON omits paths")
+            check("file_name" in trace_json, "HTTP trace JSON keeps file_name")
+            check(trace_json["comparison"]["answer_exact_match"] is True, "HTTP trace exact match")
+            check(trace_json["skipped_lines"] == 1, "HTTP trace malformed line resilience")
+            check(len(trace_json["frames"]) >= 8, "HTTP trace frames present")
+            check("alert(1)" not in trace_body_text, "HTTP trace does not leak unrelated alert")
+
+            status, _, body = get("/api/turns")
+            turns_with_trace = json.loads(body)
+            real_summary = next(
+                (
+                    item
+                    for item in turns_with_trace["turns"]
+                    if item["id"] == "20261219-090908-492-a3f3a728"
+                ),
+                None,
+            )
+            check(
+                real_summary is not None
+                and real_summary["has_trace"] is True
+                and real_summary["trace_id"] == "20261219-090908-492-a3f3a728",
+                "HTTP /api/turns attaches trace badge",
+            )
+            check(
+                real_summary is not None
+                and real_summary["answer_exact_match"] is True
+                and real_summary["prompt_preview"] == "测试提示词",
+                "HTTP /api/turns trace metadata",
+            )
+            trace_only_summary = next(
+                (
+                    item
+                    for item in turns_with_trace["turns"]
+                    if item["id"] == "20261219-100000-000-mismatch1"
+                ),
+                None,
+            )
+            check(
+                trace_only_summary is not None
+                and trace_only_summary.get("trace_only") is True
+                and trace_only_summary["has_trace"] is True
+                and trace_only_summary["answer_exact_match"] is False,
+                "HTTP /api/turns lists trace-only turn",
+            )
+
+            for bad_trace_path, expected_status in (
+                ("/api/trace/..%2Fetc%2Fpasswd", 400),
+                ("/api/trace/", 400),
+                ("/api/trace/does-not-exist", 404),
+            ):
+                bad_status, _, bad_body = get(bad_trace_path)
+                check(
+                    bad_status == expected_status,
+                    f"HTTP trace id validation: {bad_trace_path} -> {bad_status}",
+                )
+                bad_text = bad_body.decode("utf-8", errors="replace")
+                check(
+                    "/etc/passwd" not in bad_text and "root:" not in bad_text,
+                    f"HTTP trace id validation leaks nothing: {bad_trace_path}",
+                )
+
+            status, _, body = get("/api/turn/20261219-120000-000-xss1")
+            trace_only_turn = json.loads(body)
+            check(
+                status == 200
+                and trace_only_turn.get("trace_only") is True
+                and trace_only_turn["trace"]["id"] == "20261219-120000-000-xss1",
+                "HTTP /api/turn/<trace-only-id> fallback",
+            )
+            check(
+                "file_path" not in trace_only_turn
+                and str(log_dir) not in json.dumps(trace_only_turn, ensure_ascii=False),
+                "HTTP trace-only turn omits paths",
+            )
+
+            status, _, body = get("/api/export/20261219-120000-000-xss1")
+            trace_export_text = body.decode("utf-8")
+            check(status == 200 and "内容抓包对照" in trace_export_text, "HTTP trace export includes comparison")
+            check(
+                "&lt;script&gt;alert(9)&lt;/script&gt;" in trace_export_text
+                and "<script>alert(9)</script>" not in trace_export_text,
+                "HTTP trace export escapes script answer",
+            )
+            check(
+                "&lt;img src=x onerror=alert(8)&gt;" in trace_export_text
+                and "<img src=x" not in trace_export_text,
+                "HTTP trace export escapes thought XSS",
+            )
+
+            import http.client
+
+            def post(
+                path: str,
+                payload: Any,
+                host: str | None = None,
+                origin: str | None = None,
+                sec_fetch_site: str | None = None,
+                omit_origin: bool = False,
+            ) -> tuple[int, dict[str, Any]]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                headers = {"Content-Type": "application/json"}
+                if host is not None:
+                    headers["Host"] = host
+                if not omit_origin and origin is not None:
+                    headers["Origin"] = origin
+                if sec_fetch_site is not None:
+                    headers["Sec-Fetch-Site"] = sec_fetch_site
+                conn.request("POST", path, body=json.dumps(payload), headers=headers)
+                response = conn.getresponse()
+                raw = response.read()
+                conn.close()
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    parsed = {}
+                return response.status, parsed
+
+            good_host = f"127.0.0.1:{port}"
+            good_origin = f"http://127.0.0.1:{port}"
+            localhost_host = f"localhost:{port}"
+            localhost_origin = f"http://localhost:{port}"
+
+            csrf_origin_status, _ = post(
+                "/api/trace-toggle", {"enabled": True}, origin="http://evil.example"
+            )
+            check(csrf_origin_status == 403, "HTTP trace-toggle rejects bad Origin")
+            csrf_missing_origin_status, _ = post(
+                "/api/trace-toggle",
+                {"enabled": True},
+                host=good_host,
+                omit_origin=True,
+            )
+            check(
+                csrf_missing_origin_status == 403,
+                "HTTP trace-toggle rejects missing Origin",
+            )
+            clear_missing_origin_status, _ = post(
+                "/api/trace-clear",
+                {},
+                host=good_host,
+                omit_origin=True,
+            )
+            check(
+                clear_missing_origin_status == 403,
+                "HTTP trace-clear rejects missing Origin",
+            )
+            csrf_cross_site_status, _ = post(
+                "/api/trace-toggle",
+                {"enabled": True},
+                host=good_host,
+                origin=good_origin,
+                sec_fetch_site="cross-site",
+            )
+            check(
+                csrf_cross_site_status == 403,
+                "HTTP trace-toggle rejects Sec-Fetch-Site cross-site",
+            )
+            clear_cross_site_status, _ = post(
+                "/api/trace-clear",
+                {},
+                host=good_host,
+                origin=good_origin,
+                sec_fetch_site="cross-site",
+            )
+            check(
+                clear_cross_site_status == 403,
+                "HTTP trace-clear rejects Sec-Fetch-Site cross-site",
+            )
+            csrf_host_status, _ = post(
+                "/api/trace-toggle", {"enabled": True}, host="evil.example"
+            )
+            check(csrf_host_status == 403, "HTTP trace-toggle rejects bad Host")
+            toggle_on_status, toggle_on_body = post(
+                "/api/trace-toggle",
+                {"enabled": True},
+                host=good_host,
+                origin=good_origin,
+            )
+            check(
+                toggle_on_status == 200 and toggle_on_body.get("file_enabled") is True,
+                "HTTP trace-toggle on",
+            )
+            check(trace_file_enabled(log_dir) is True, "HTTP trace-toggle creates toggle file")
+            bad_body_status, _ = post(
+                "/api/trace-toggle",
+                {"enabled": "yes"},
+                host=good_host,
+                origin=good_origin,
+            )
+            check(bad_body_status == 400, "HTTP trace-toggle rejects non-bool body")
+            toggle_off_status, toggle_off_body = post(
+                "/api/trace-toggle",
+                {"enabled": False},
+                host=localhost_host,
+                origin=localhost_origin,
+            )
+            check(
+                toggle_off_status == 200 and toggle_off_body.get("file_enabled") is False,
+                "HTTP trace-toggle off",
+            )
+            check(trace_file_enabled(log_dir) is False, "HTTP trace-toggle removes toggle file")
+
+            clear_csrf_status, _ = post(
+                "/api/trace-clear", {}, origin="http://evil.example"
+            )
+            check(clear_csrf_status == 403, "HTTP trace-clear rejects bad Origin")
+            clear_status, clear_body = post(
+                "/api/trace-clear",
+                {},
+                host=good_host,
+                origin=good_origin,
+            )
+            check(
+                clear_status == 200 and clear_body.get("removed", 0) >= 5,
+                "HTTP trace-clear removes trace files",
+            )
+            check(
+                not real_trace_path.exists() and not (log_dir / "last-trace.jsonl").exists(),
+                "HTTP trace-clear deletes archives and last-trace",
+            )
+            after_clear_status, _, _ = get("/api/trace/20261219-090908-492-a3f3a728")
+            check(after_clear_status == 404, "HTTP trace missing after clear returns 404")
+            status, _, body = get("/api/trace-status")
+            after_clear_status_json = json.loads(body)
+            check(
+                after_clear_status_json["trace_count"] == 0,
+                "HTTP trace status count zero after clear",
+            )
         finally:
             server.shutdown()
             server.server_close()
+
+        cli_log = Path(tmp) / "cli-log"
+        cli_trace_dir = cli_log / "traces"
+        cli_trace_dir.mkdir(parents=True)
+        cli_events = [
+            {
+                "v": 1, "type": "turn_begin", "ts": "2026-12-19T14:00:00.000Z",
+                "elapsedMs": 0, "turnId": "cli1", "sessionId": "sess_cli",
+                "chatUUID": "c_cli", "promptLen": 2, "promptPreview": "你好",
+                "replySourceMode": "db", "traceTrigger": "file",
+            },
+            {
+                "v": 1, "type": "observation_change",
+                "ts": "2026-12-19T14:00:01.000Z", "elapsedMs": 1000,
+                "turnId": "cli1", "seq": 1, "source": "db",
+                "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "你好", "answerLen": 2, "answerChangeKind": "initial",
+                "thoughts": ["想"], "thoughtText": "想",
+                "thoughtChangeKind": "initial", "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 1, "unknownVarints": [],
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": "2026-12-19T14:00:01.100Z",
+                "elapsedMs": 1100, "turnId": "cli1", "seq": 1,
+                "kind": "agent_message_chunk", "text": "你好",
+                "deltaLen": 2, "cumulativeLen": 2, "reflowed": False, "obsSeq": 1,
+            },
+            {
+                "v": 1, "type": "turn_end", "ts": "2026-12-19T14:00:02.000Z",
+                "elapsedMs": 2000, "turnId": "cli1",
+                "stopReason": "end_turn", "because": "db-complete",
+                "finalDbAnswer": "你好", "finalClientAnswer": "你好",
+                "answerExactMatch": True, "finalDbThoughts": ["想"],
+                "finalClientThoughts": "想", "thoughtChunkCount": 0,
+                "answerChunkCount": 1, "reflowCount": 0,
+                "finalCompletionSignal": "complete",
+                "finalDeliveryStatus": "delivered(index:2)",
+                "finalWasStopped": False, "finalActivityBlockCount": 1,
+                "finalOperationCount": 1,
+            },
+        ]
+        cli_trace_path = cli_trace_dir / "20261219-140000-000-cli1.jsonl"
+        cli_trace_path.write_text(
+            "\n".join(json.dumps(ev, ensure_ascii=False) for ev in cli_events) + "\n",
+            encoding="utf-8",
+        )
+        cli_base = [
+            sys.executable,
+            script,
+            "--log-dir",
+            str(cli_log),
+            "--trace-dir",
+            str(cli_trace_dir),
+        ]
+        trace_on_proc = subprocess.run(
+            cli_base + ["--trace-on"], capture_output=True, text=True, timeout=30
+        )
+        check(
+            trace_on_proc.returncode == 0 and "已开启内容抓包" in trace_on_proc.stdout,
+            "CLI --trace-on",
+        )
+        check(trace_file_enabled(cli_log) is True, "CLI --trace-on creates toggle file")
+        trace_off_proc = subprocess.run(
+            cli_base + ["--trace-off"], capture_output=True, text=True, timeout=30
+        )
+        check(
+            trace_off_proc.returncode == 0 and "已关闭内容抓包" in trace_off_proc.stdout,
+            "CLI --trace-off",
+        )
+        check(trace_file_enabled(cli_log) is False, "CLI --trace-off removes toggle file")
+        trace_latest_proc = subprocess.run(
+            cli_base + ["--trace-latest"], capture_output=True, text=True, timeout=30
+        )
+        check(
+            trace_latest_proc.returncode == 0
+            and "ACP 内容抓包报告" in trace_latest_proc.stdout
+            and "正文一致性 : ✅ 一致" in trace_latest_proc.stdout,
+            "CLI --trace-latest report",
+        )
+        check(
+            "完全一致" in trace_latest_proc.stdout
+            and "agent_message_chunk" in trace_latest_proc.stdout,
+            "CLI --trace-latest exact text and diff",
+        )
+        trace_clear_proc = subprocess.run(
+            cli_base + ["--trace-clear"], capture_output=True, text=True, timeout=30
+        )
+        check(
+            trace_clear_proc.returncode == 0
+            and "已清空内容抓包记录" in trace_clear_proc.stdout
+            and "删除 1 个文件" in trace_clear_proc.stdout,
+            "CLI --trace-clear",
+        )
+        check(not cli_trace_path.exists(), "CLI --trace-clear removes trace files")
 
     print(f"自检通过（{passed} 项断言）")
     return 0
@@ -2403,6 +5995,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("GEMINI_TASK_ACP_LOG_DIR") or str(DEFAULT_LOG_DIR),
         help="TurnLog 目录（默认 ~/.config/gemini-task-acp 或 GEMINI_TASK_ACP_LOG_DIR）",
     )
+    parser.add_argument(
+        "--trace-dir",
+        default=None,
+        help="内容抓包目录（默认 GEMINI_TASK_ACP_TRACE_DIR 或 <log-dir>/traces）",
+    )
     parser.add_argument("--port", type=int, default=18923, help="HTTP 端口（默认 18923，仅绑定 127.0.0.1）")
     parser.add_argument("--open", action="store_true", help="启动 Web 面板后打开浏览器")
     parser.add_argument("--no-t3-logs", action="store_true", help="不读取 T3 provider 日志")
@@ -2413,6 +6010,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--follow", action="store_true", help="实时跟踪 last-turn.log")
     parser.add_argument("--export", metavar="OUT.html", help="导出独立 HTML 报告（配合 --file 或 --latest）")
     parser.add_argument("--json", action="store_true", help="输出解析后的 JSON（配合 --file 或 --latest）")
+    parser.add_argument("--trace-on", action="store_true", help="开启内容抓包（写入 <log-dir>/trace-content.enabled，无需重启 T3 Code）")
+    parser.add_argument("--trace-off", action="store_true", help="关闭内容抓包（移除 <log-dir>/trace-content.enabled）")
+    parser.add_argument("--trace-clear", action="store_true", help="清空内容抓包记录")
+    parser.add_argument("--trace-latest", action="store_true", help="查看最新内容抓包的逐帧中文报告")
+    parser.add_argument("--trace-follow", action="store_true", help="实时跟踪 last-trace.jsonl 的逐帧内容")
     parser.add_argument("--self-test", action="store_true", help="运行内置自检")
     return parser.parse_args(argv)
 
@@ -2430,13 +6032,87 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     log_dir = Path(args.log_dir).expanduser()
+    trace_dir = Path(args.trace_dir).expanduser() if args.trace_dir else None
     provider_dir = DEFAULT_PROVIDER_LOG_DIR
     config = InspectorConfig(
         log_dir=log_dir,
         show_titles=args.show_titles,
         t3_logs=not args.no_t3_logs,
         provider_log_dir=provider_dir,
+        trace_dir=trace_dir,
     )
+
+    trace_action_done = False
+    if args.trace_on:
+        try:
+            set_trace_toggle(log_dir, True, trace_dir)
+        except TraceToggleError as error:
+            print(f"开启内容抓包失败：{error}", file=sys.stderr)
+            return 1
+        print(f"已开启内容抓包：{trace_toggle_path(log_dir)}（无需重启 T3 Code）")
+        trace_action_done = True
+    if args.trace_off:
+        try:
+            set_trace_toggle(log_dir, False, trace_dir)
+        except TraceToggleError as error:
+            print(f"关闭内容抓包失败：{error}", file=sys.stderr)
+            return 1
+        note = "（注意：环境变量仍开启内容抓包）" if trace_env_enabled() else ""
+        print(f"已关闭内容抓包：已移除 {trace_toggle_path(log_dir)}（零明文模式）{note}")
+        trace_action_done = True
+    if args.trace_clear:
+        removed = clear_traces(log_dir, trace_dir)
+        print(f"已清空内容抓包记录：删除 {removed} 个文件")
+        trace_action_done = True
+    if trace_action_done and not (
+        args.trace_latest
+        or args.trace_follow
+        or args.follow
+        or args.latest
+        or args.file
+        or args.export
+        or args.json
+        or args.open
+    ):
+        return 0
+
+    if args.trace_follow:
+        target_trace_dir = resolve_trace_dir(log_dir, trace_dir)
+        follow_candidates = [
+            resolve_last_trace_path(log_dir, trace_dir),
+            log_dir / TRACE_LAST_NAME,
+            target_trace_dir / TRACE_LAST_NAME,
+        ]
+        follow_path = next(
+            (candidate for candidate in follow_candidates if _regular_file_nofollow(candidate)),
+            None,
+        )
+        if follow_path is None:
+            follow_path = (
+                resolve_last_trace_path(log_dir, trace_dir)
+                if os.environ.get("GEMINI_TASK_ACP_TRACE_DIR")
+                else (log_dir / TRACE_LAST_NAME)
+            )
+        try:
+            follow_trace(follow_path, show_titles=args.show_titles)
+        except KeyboardInterrupt:
+            print("\n已停止跟踪内容抓包。")
+        return 0
+
+    if args.trace_latest:
+        chosen_trace = choose_latest_trace(log_dir, trace_dir)
+        if chosen_trace is None:
+            print(f"未找到内容抓包文件：{resolve_trace_dir(log_dir, trace_dir)}", file=sys.stderr)
+            return 1
+        trace_id, trace_path = chosen_trace
+        trace = analyze_trace(
+            trace_path, trace_id=trace_id, log_dir=log_dir, trace_dir=trace_dir
+        )
+        if args.json:
+            print(json.dumps(trace, ensure_ascii=False, indent=2))
+            return 0
+        print_trace_report(trace)
+        return 0
 
     if args.follow:
         follow_path = log_dir / "last-turn.log"
@@ -2471,6 +6147,7 @@ def main(argv: list[str] | None = None) -> int:
             t3_logs=not args.no_t3_logs,
             provider_log_dir=provider_dir,
         )
+        attach_trace_to_turn(turn, log_dir, trace_dir)
         if args.json:
             print(json.dumps(turn, ensure_ascii=False, indent=2))
             return 0

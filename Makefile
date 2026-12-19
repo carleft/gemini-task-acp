@@ -9,7 +9,7 @@ OUT := .build/gemini-task-acp
 TEST_BIN := .build/gemini-task-acp-tests
 CODESIGN_IDENTITY ?= $(GEMINI_TASK_ACP_CODESIGN_IDENTITY)
 
-.PHONY: all test clean inspect inspect-cli inspect-follow
+.PHONY: all test clean inspect inspect-cli inspect-follow trace-on trace-off trace-clear inspect-trace inspect-trace-follow
 
 all: $(OUT)
 
@@ -39,3 +39,18 @@ inspect-cli:
 
 inspect-follow:
 	python3 scripts/acp_inspector.py --follow
+
+trace-on:
+	python3 scripts/acp_inspector.py --trace-on
+
+trace-off:
+	python3 scripts/acp_inspector.py --trace-off
+
+trace-clear:
+	python3 scripts/acp_inspector.py --trace-clear
+
+inspect-trace:
+	python3 scripts/acp_inspector.py --trace-latest
+
+inspect-trace-follow:
+	python3 scripts/acp_inspector.py --trace-follow

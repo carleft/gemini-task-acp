@@ -591,7 +591,18 @@ final class LiveGeminiAXDriver: AgentDriver {
                     replyFromDB: observation.replyFromDB,
                     dbDiagnostic: observation.dbDiagnostic,
                     dbCompletion: observation.dbCompletion,
-                    lightweightAX: observation.lightweightAX
+                    lightweightAX: observation.lightweightAX,
+                    thoughts: observation.thoughts,
+                    deliveryStatus: observation.deliveryStatus,
+                    wasStopped: observation.wasStopped,
+                    abortReason: observation.abortReason,
+                    activityBlockCount: observation.activityBlockCount,
+                    operationCount: observation.operationCount,
+                    hasToolConsentBlock: observation.hasToolConsentBlock,
+                    hasTaskArtifacts: observation.hasTaskArtifacts,
+                    rowCount: observation.rowCount,
+                    latestRowPK: observation.latestRowPK,
+                    unknownVarints: observation.unknownVarints
                 )
             }
         }
