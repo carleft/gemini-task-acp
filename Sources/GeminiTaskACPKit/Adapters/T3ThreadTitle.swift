@@ -25,24 +25,25 @@ enum TitleSync {
     }
 
     static func databasePath(environment: [String: String], homeDirectory: String) -> String {
-        if let override = trimmed(environment[databaseEnvironmentKey]) {
+        if let override = RuntimeConfig.cleaned(environment[databaseEnvironmentKey]) {
             return override
         }
-        let root = trimmed(environment[homeEnvironmentKey]) ?? (homeDirectory as NSString).appendingPathComponent(".t3")
+        let root = RuntimeConfig.cleaned(environment[homeEnvironmentKey])
+            ?? (homeDirectory as NSString).appendingPathComponent(".t3")
         return (root as NSString).appendingPathComponent("userdata/statev2.sqlite")
     }
 
     /// `params` is a `session/new` payload. The process environment is the channel T3 actually fills.
     static func threadID(environment: [String: String], params: [String: Any]?) -> String {
         if let params {
-            if let direct = trimmed(string(params["threadId"])) { return direct }
+            if let direct = RuntimeConfig.cleaned(string(params["threadId"])) { return direct }
             if let meta = dictionary(params["_meta"]) {
-                if let nested = trimmed(string(meta["threadId"])) { return nested }
-                if let nested = trimmed(string(meta[threadEnvironmentKey])) { return nested }
+                if let nested = RuntimeConfig.cleaned(string(meta["threadId"])) { return nested }
+                if let nested = RuntimeConfig.cleaned(string(meta[threadEnvironmentKey])) { return nested }
             }
             if let nested = mcpThreadID(params["mcpServers"]) { return nested }
         }
-        return trimmed(environment[threadEnvironmentKey]) ?? ""
+        return RuntimeConfig.cleaned(environment[threadEnvironmentKey]) ?? ""
     }
 
     static func isPlaceholder(_ raw: String) -> Bool {
@@ -135,11 +136,6 @@ enum TitleSync {
         return trimmed
     }
 
-    private static func trimmed(_ raw: String?) -> String? {
-        let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return text.isEmpty ? nil : text
-    }
-
     private static func taggedSection(_ prompt: String, tag: String) -> String? {
         let pattern = "<\(tag)\\b[^>]*>\\s*([\\s\\S]*?)\\s*</\(tag)>"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
@@ -157,16 +153,16 @@ enum TitleSync {
     private static func mcpThreadID(_ value: Any?) -> String? {
         for server in array(value) ?? [] {
             guard let fields = dictionary(server) else { continue }
-            if let direct = trimmed(string(fields["threadId"])) { return direct }
+            if let direct = RuntimeConfig.cleaned(string(fields["threadId"])) { return direct }
             if let env = dictionary(fields["env"]),
-               let direct = trimmed(string(env[threadEnvironmentKey])) {
+               let direct = RuntimeConfig.cleaned(string(env[threadEnvironmentKey])) {
                 return direct
             }
             for entry in array(fields["env"]) ?? [] {
                 guard let item = dictionary(entry) else { continue }
                 let name = string(item["name"]) ?? ""
                 guard name.caseInsensitiveCompare(threadEnvironmentKey) == .orderedSame else { continue }
-                if let direct = trimmed(string(item["value"])) { return direct }
+                if let direct = RuntimeConfig.cleaned(string(item["value"])) { return direct }
             }
         }
         return nil
@@ -228,31 +224,17 @@ enum T3ThreadTitleStore {
     }
 
     static func uri(for path: String) -> String {
-        Reader.uri(for: path)
+        ReadOnlySQLite.uri(for: path)
     }
 
     private final class Reader {
-        private var db: OpaquePointer?
+        private let sqlite: ReadOnlySQLite
 
         init(path: String) throws {
-            let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
-            let rc = sqlite3_open_v2(Self.uri(for: path), &db, flags, nil)
-            guard rc == SQLITE_OK, db != nil else {
-                let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "sqlite open failed \(rc)"
-                if let db {
-                    sqlite3_close(db)
-                }
-                self.db = nil
-                if Self.isTransient(rc) { throw ReadFailure.busy }
-                throw StoreError.open(message)
-            }
-            try exec("PRAGMA busy_timeout = 1000;")
-            try exec("PRAGMA query_only = ON;")
-        }
-
-        deinit {
-            if let db {
-                sqlite3_close(db)
+            do {
+                sqlite = try ReadOnlySQLite(path: path)
+            } catch let failure as SQLiteFailure where failure.isTransient {
+                throw ReadFailure.busy
             }
         }
 
@@ -260,71 +242,47 @@ enum T3ThreadTitleStore {
             let sql = """
             SELECT title FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 1
             """
-            let statement = try prepare(sql)
-            defer { sqlite3_finalize(statement) }
-            bind(threadID, to: statement)
-            let step = sqlite3_step(statement)
-            if step == SQLITE_DONE { return nil }
-            guard step == SQLITE_ROW else {
-                if Self.isTransient(step) { throw ReadFailure.busy }
-                throw StoreError.query(String(cString: sqlite3_errmsg(db)))
+            do {
+                let statement = try sqlite.prepare(sql)
+                defer { sqlite3_finalize(statement) }
+                sqlite.bind(threadID, to: statement, at: 1)
+                let step = sqlite3_step(statement)
+                if step == SQLITE_DONE { return nil }
+                guard step == SQLITE_ROW else {
+                    if ReadOnlySQLite.isTransient(step) { throw ReadFailure.busy }
+                    throw SQLiteFailure(code: step, message: sqlite.errorMessage)
+                }
+                return sqlite.columnText(statement, 0).trimmingCharacters(in: .whitespacesAndNewlines)
+            } catch let failure as SQLiteFailure where failure.isTransient {
+                throw ReadFailure.busy
             }
-            let title = columnText(statement, 0).trimmingCharacters(in: .whitespacesAndNewlines)
-            return title
         }
 
         func rejectsWrites() -> Bool {
             do {
-                try exec("CREATE TABLE t3_write_probe (id INTEGER);")
+                try sqlite.exec("CREATE TABLE t3_write_probe (id INTEGER);")
                 return false
             } catch {
                 return true
             }
         }
+    }
+}
 
-        private func exec(_ sql: String) throws {
-            var error: UnsafeMutablePointer<CChar>?
-            let rc = sqlite3_exec(db, sql, nil, nil, &error)
-            guard rc == SQLITE_OK else {
-                let message = error.map { String(cString: $0) } ?? "pragma failed \(rc)"
-                sqlite3_free(error)
-                if Self.isTransient(rc) { throw ReadFailure.busy }
-                throw StoreError.query(message)
-            }
-        }
+/// Read-only, debounced file-system watcher on T3's `statev2.sqlite` (and `-wal`).
+/// Never writes to `~/.t3`. Coalesces rapid SQLite commits into one callback.
+final class T3TitleFileWatcher {
+    private let watcher: SQLiteFileWatcher
 
-        private func prepare(_ sql: String) throws -> OpaquePointer? {
-            var statement: OpaquePointer?
-            let rc = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
-            guard rc == SQLITE_OK else {
-                if Self.isTransient(rc) { throw ReadFailure.busy }
-                throw StoreError.query(String(cString: sqlite3_errmsg(db)))
-            }
-            return statement
-        }
+    init(debounceDelay: TimeInterval = 0.15) {
+        watcher = SQLiteFileWatcher(label: "gemini-task-acp.t3-title-watcher", debounceDelay: debounceDelay)
+    }
 
-        private static func isTransient(_ code: Int32) -> Bool {
-            let primary = code & 0xFF
-            return primary == SQLITE_BUSY || primary == SQLITE_LOCKED
-        }
+    func watch(databasePath: String, onChange: @escaping () -> Void) {
+        watcher.watch(databasePath: databasePath, onChange: onChange)
+    }
 
-        private func bind(_ text: String, to statement: OpaquePointer?) {
-            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-            _ = text.withCString { pointer in
-                sqlite3_bind_text(statement, 1, pointer, -1, transient)
-            }
-        }
-
-        private func columnText(_ statement: OpaquePointer?, _ index: Int32) -> String {
-            guard let pointer = sqlite3_column_text(statement, index) else { return "" }
-            return String(cString: pointer)
-        }
-
-        fileprivate static func uri(for path: String) -> String {
-            var allowed = CharacterSet.urlPathAllowed
-            allowed.remove(charactersIn: "?#")
-            let encoded = path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
-            return "file://\(encoded)?mode=ro"
-        }
+    func stop() {
+        watcher.stop()
     }
 }

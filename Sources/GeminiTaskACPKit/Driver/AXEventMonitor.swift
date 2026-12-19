@@ -69,111 +69,22 @@ final class PersistentChatStore {
 /// Zero-UI-cost file-system watcher on `ChatInfo2.store-wal` (and `ChatInfo2.store`).
 /// Wakes listeners immediately when Gemini commits a new chat or message bytes.
 final class WALWatcher {
-    private enum SourceKind {
-        case wal
-        case db
-        case dir
-    }
-
-    private let queue = DispatchQueue(label: "gemini-task-acp.wal")
-    private let queueMarker = DispatchSpecificKey<Bool>()
+    private let watcher: SQLiteFileWatcher
     private let onChange: () -> Void
-    private var storePath = ""
-    private var walSource: DispatchSourceFileSystemObject?
-    private var dbSource: DispatchSourceFileSystemObject?
-    private var dirSource: DispatchSourceFileSystemObject?
-    private var stopped = false
 
     init(onChange: @escaping () -> Void) {
         self.onChange = onChange
-        queue.setSpecific(key: queueMarker, value: true)
-    }
-
-    deinit {
-        stop()
+        watcher = SQLiteFileWatcher(label: "gemini-task-acp.wal", debounceDelay: 0)
     }
 
     func watch(storePath: String) {
-        queue.async { [weak self] in
-            guard let self, !self.stopped else { return }
-            if self.storePath == storePath && (self.walSource != nil || self.dbSource != nil) {
-                return
-            }
-            self.cancelSourcesLocked()
-            self.storePath = storePath
-            guard !storePath.isEmpty else { return }
-            self.armLocked()
+        watcher.watch(databasePath: storePath) { [weak self] in
+            self?.onChange()
         }
     }
 
     func stop() {
-        syncOnQueue {
-            stopped = true
-            cancelSourcesLocked()
-        }
-    }
-
-    private func syncOnQueue(_ body: () -> Void) {
-        if DispatchQueue.getSpecific(key: queueMarker) == true {
-            body()
-        } else {
-            queue.sync(execute: body)
-        }
-    }
-
-    private func armLocked() {
-        let walPath = storePath + "-wal"
-        walSource = makeSource(path: walPath, kind: .wal, rearmOnDelete: true)
-        dbSource = makeSource(path: storePath, kind: .db, rearmOnDelete: true)
-        if walSource == nil {
-            let dir = (storePath as NSString).deletingLastPathComponent
-            dirSource = makeSource(path: dir, kind: .dir, rearmOnDelete: false)
-        }
-    }
-
-    private func activeSource(for kind: SourceKind) -> DispatchSourceFileSystemObject? {
-        switch kind {
-        case .wal:
-            return walSource
-        case .db:
-            return dbSource
-        case .dir:
-            return dirSource
-        }
-    }
-
-    private func makeSource(path: String, kind: SourceKind, rearmOnDelete: Bool) -> DispatchSourceFileSystemObject? {
-        let fd = open(path, O_EVTONLY)
-        guard fd >= 0 else { return nil }
-        let mask: DispatchSource.FileSystemEvent = [.write, .extend, .attrib, .rename, .delete]
-        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: queue)
-        // Do not capture `source` strongly inside its own handler to avoid a retain cycle.
-        source.setEventHandler { [weak self] in
-            guard let self, !self.stopped else { return }
-            let flags = self.activeSource(for: kind)?.data ?? []
-            self.onChange()
-            if rearmOnDelete && (flags.contains(.delete) || flags.contains(.rename)) {
-                self.cancelSourcesLocked()
-                self.armLocked()
-            } else if self.walSource == nil && FileManager.default.fileExists(atPath: self.storePath + "-wal") {
-                self.cancelSourcesLocked()
-                self.armLocked()
-            }
-        }
-        source.setCancelHandler {
-            close(fd)
-        }
-        source.resume()
-        return source
-    }
-
-    private func cancelSourcesLocked() {
-        walSource?.cancel()
-        walSource = nil
-        dbSource?.cancel()
-        dbSource = nil
-        dirSource?.cancel()
-        dirSource = nil
+        watcher.stop()
     }
 }
 

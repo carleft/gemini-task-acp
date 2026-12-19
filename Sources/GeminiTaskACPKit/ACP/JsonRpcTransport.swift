@@ -28,7 +28,7 @@ final class JsonRpcTransport: AcpTransport {
                 buffer.removeSubrange(buffer.startIndex...newline)
                 if line.isEmpty { continue }
                 guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
-                    log("忽略无法解析的 JSON-RPC 行")
+                    StderrLog.write("忽略无法解析的 JSON-RPC 行")
                     continue
                 }
                 return object
@@ -95,7 +95,7 @@ final class JsonRpcTransport: AcpTransport {
         }
         guard JSONSerialization.isValidJSONObject(payload),
               var data = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes]) else {
-            log("丢弃无法编码的 JSON-RPC 消息")
+            StderrLog.write("丢弃无法编码的 JSON-RPC 消息")
             return
         }
         data.append(0x0A)
@@ -116,12 +116,5 @@ final class JsonRpcTransport: AcpTransport {
         if let text = id as? String { return text }
         if let number = id as? NSNumber { return number.stringValue }
         return String(describing: id)
-    }
-
-    private func log(_ message: String) {
-        let line = Data(("\(Product.name): " + message + "\n").utf8)
-        line.withUnsafeBytes { raw in
-            _ = Darwin.write(STDERR_FILENO, raw.baseAddress, raw.count)
-        }
     }
 }

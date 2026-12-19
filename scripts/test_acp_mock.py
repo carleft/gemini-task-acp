@@ -26,13 +26,16 @@ def check(condition, detail):
 
 
 class Server:
-    def __init__(self, extra_env=None):
+    def __init__(self, extra_env=None, args=None):
         self.state = tempfile.TemporaryDirectory(prefix="gemini-task-acp-")
         env = os.environ.copy()
         env["GEMINI_TASK_ACP_STATE_DIR"] = self.state.name
         env["GEMINI_TASK_ACP_LOG"] = os.path.join(self.state.name, "last-turn.log")
         self.log_path = env["GEMINI_TASK_ACP_LOG"]
-        for key in ("T3CODE_THREAD_ID", "T3CODE_HOME", "GEMINI_TASK_ACP_T3_STATE_DB"):
+        for key in list(env):
+            if key.startswith("T3CODE_"):
+                env.pop(key, None)
+        for key in ("GEMINI_TASK_ACP_T3_STATE_DB",):
             env.pop(key, None)
         if extra_env:
             for key, value in extra_env.items():
@@ -40,8 +43,9 @@ class Server:
                     env.pop(key, None)
                 else:
                     env[key] = value
+        self.env = env
         self.proc = subprocess.Popen(
-            [BIN, "acp", "--mock"],
+            [BIN] + (args if args is not None else ["acp", "--mock"]),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -183,8 +187,8 @@ def decide_folder(server, message, kind, counter):
     check(counter["n"] == 1, message)
     call = message["params"]["toolCall"]
     check(call["kind"] == "read", message)
-    check(call["rawInput"]["path"] == "/Users/carlzuo/Projects/AI", message)
-    check("/Users/carlzuo/Projects/AI" in call["title"], message)
+    check(call["rawInput"]["path"] == "/tmp/mock-workspace/project", message)
+    check("/tmp/mock-workspace/project" in call["title"], message)
     options = message["params"]["options"]
     option_id = next(option["optionId"] for option in options if option["kind"] == kind)
     server.send({
@@ -247,6 +251,30 @@ def main():
                 t3_server.close()
         finally:
             db_dir.cleanup()
+        generic_dir = tempfile.TemporaryDirectory(prefix="gemini-task-acp-generic-")
+        try:
+            empty_plist = os.path.join(generic_dir.name, "empty.plist")
+            with open(empty_plist, "wb") as handle:
+                plistlib.dump({}, handle)
+            cwd = os.path.join(generic_dir.name, "project")
+            os.makedirs(cwd, exist_ok=True)
+            generic_server = Server(
+                extra_env={
+                    "GEMINI_TASK_ACP_PLIST": empty_plist,
+                    "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+                    "GEMINI_TASK_ACP_ALLOW_FOLDERLESS": "1",
+                    "GEMINI_TASK_ACP_TITLE_PREFIX": None,
+                    "GEMINI_TASK_ACP_CLIENT_ADAPTER": None,
+                    "GEMINI_TASK_ACP_SCRATCH_DIRS": None,
+                },
+                args=["--mock"],
+            )
+            try:
+                run_generic_client(generic_server, cwd)
+            finally:
+                generic_server.close()
+        finally:
+            generic_dir.cleanup()
     finally:
         auth.cleanup()
         plist_dir.cleanup()
@@ -543,12 +571,55 @@ def run_t3_title_sync(server, authorized, database, thread_id):
     check(second["turnCount"] == 2, second)
 
     write_t3_title(database, thread_id, "用户改了线程名")
-    prompt_turn(server, session_id, 5, "<user_request>第三轮跟着改名</user_request>")
-    third = wait_for_exact_title(server, session_id, "[T3] 用户改了线程名")
+    # Renames immediately on T3 statev2.sqlite update without waiting for another prompt.
+    immediate = wait_for_exact_title(server, session_id, "[T3] 用户改了线程名")
     renamed = wait_for_renames(server, 2)
     check(len(renamed) == 2, renamed)
     check("source=t3" in renamed[-1], renamed)
+    check(immediate["turnCount"] == 2, immediate)
+
+    prompt_turn(server, session_id, 5, "<user_request>第三轮标题保持不变</user_request>")
+    time.sleep(0.4)
+    check(rename_applied_lines(server) == renamed, rename_applied_lines(server))
+    third = load_session(server, session_id)
+    check(third["lastSyncedTitle"] == "[T3] 用户改了线程名", third)
     check(third["turnCount"] == 3, third)
+
+
+def run_generic_client(server, cwd):
+    check(not any(key.startswith("T3CODE_") for key in server.env), server.env)
+    initialize(server, 1, 1, {"name": "zed", "title": "Zed"})
+
+    created = server.request("session/new", {"cwd": cwd, "mcpServers": []}, 2)
+    check("error" not in created, created)
+    session_id = created["result"]["sessionId"]
+    check(isinstance(session_id, str) and session_id, created)
+
+    server.send({
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "ping-pong"}],
+        },
+    })
+    finished, updates = collect_turn(server, 3)
+    check("error" not in finished, finished)
+    check(finished["result"]["stopReason"] == "end_turn", finished)
+    assert_chunks(updates, require_thought=True)
+    check("pong" in chunk_text(updates, "agent_message_chunk"), updates)
+
+    titled = server.request(
+        "session/set_title",
+        {"sessionId": session_id, "title": "通用客户端标题"},
+        4,
+    )
+    check("error" not in titled, titled)
+    check(titled["result"]["title"] == "[Zed] 通用客户端标题", titled)
+
+    closed = server.request("session/close", {"sessionId": session_id}, 5)
+    check("error" not in closed, closed)
+    check(closed["result"] == {}, closed)
 
 
 if __name__ == "__main__":
