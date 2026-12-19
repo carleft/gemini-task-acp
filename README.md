@@ -4,7 +4,7 @@
 
 **把本机已登录的 Gemini.app（Task 模式）接到任意 ACP 客户端。**
 
-Zero-dependency macOS ACP v1 stdio server: hybrid read-only `ChatInfo2.store` decryption plus Accessibility control for the signed-in Gemini.app.
+Zero-dependency macOS ACP v1 stdio server: read-only `ChatInfo2.store` decryption for assistant replies, with Accessibility (AX) for prompts, stop, and approvals on the signed-in Gemini.app.
 
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black?style=flat-square)](https://github.com/carleft/gemini-task-acp)
 [![Swift 5](https://img.shields.io/badge/Swift-5-F05138?style=flat-square)](https://github.com/carleft/gemini-task-acp)
@@ -24,7 +24,7 @@ cd gemini-task-acp && make
 `gemini-task-acp` 是一个零第三方依赖的 macOS 原生 **ACP v1 (Agent Client Protocol)** stdio server。Zed、T3 Code、Neovim、JetBrains，或自己写的 CLI，都可以把它当作 ACP agent 拉起。
 
 - **单个 Swift 二进制。** `swiftc` 直接链接系统框架 `Cocoa`、`ApplicationServices`、`Security`、`LocalAuthentication` 和 `libsqlite3`。
-- **混合回复读取。** 默认优先只读 `ChatInfo2.store` + 内存 AES-256-GCM 解密（`key_id == 2` / USER_DATA only）拿 Markdown 与 thought；Accessibility (AX) 负责发 prompt、审批/停止控制面，并在 DB 不可用时回退读正文。T3 状态库同样只读打开。
+- **纯 DB 回复路径。** 助手正文与 thought 一律来自只读 `ChatInfo2.store` + 内存 AES-256-GCM 解密（`key_id == 2` / USER_DATA only）。Accessibility (AX) 只负责发 prompt、扫描停止/审批控制面并点击允许或停止，不读窗口正文。T3 状态库同样只读打开。
 - **隐私边界。** 只读 SQLite（`mode=ro`，`PRAGMA query_only = ON`）；不读 OAuth/refresh token（`key_id == 1`）；不解密内容写入日志、`doctor --check-decrypt` 或 `probe-db`；无网络、MITM 或注入。
 - **权限原样转发。** Gemini 弹出审批卡片时，`AcpSessionServer`（`TurnExecutor.swift`）向客户端发送 `session/request_permission`（`allow_once` / `reject_once`），由客户端决定允许或拒绝。
 - **可替换的 `ClientAdapter`。** 默认 `GenericClientAdapter`。识别到 T3 Code 时改用 `T3CodeClientAdapter`，也可用环境变量显式指定。
@@ -121,34 +121,48 @@ scripts/build-release.sh --version <semver> [--arch arm64|x86_64|universal] \
 
 ```mermaid
 flowchart LR
-    client["ACP client"] -->|"session/prompt"| server["ACP stdio server"]
-    server --> dbpath["DB decrypt path"]
-    server --> ax["AX control plane"]
-    dbpath -->|"mode=ro"| store["ChatInfo2.store"]
-    dbpath -->|"USER_DATA key_id=2"| kc["Keychain Gemini Keys"]
-    ax -->|"prompt / click"| app["Gemini.app"]
-    dbpath -->|"Markdown + thoughts"| server
-    ax -->|"fallback text"| server
-    ax -->|"stop / approval"| app
+    client["ACP client"] -->|"session/prompt"| exec["TurnExecutor"]
+    exec --> eng["TurnEngine"]
+    exec --> pres["TurnPresenter"]
+    storeLayer["Store / Decode"] -->|"WAL wake + decrypt"| eng
+    storeLayer -->|"mode=ro"| chatStore["ChatInfo2.store"]
+    storeLayer -->|"key_id=2"| kc["Keychain Gemini Keys"]
+    ax["AX control plane"] -->|"prompt / stop / approval"| app["Gemini.app"]
+    exec --> ax
+    eng -->|"thought / answer deltas"| pres
+    pres -->|"session/update"| client
     ax -->|"tool card"| perm["request_permission"]
     perm --> client
 ```
 
-### 回复怎么读
+### 四轮管线
 
-`GEMINI_TASK_ACP_REPLY_SOURCE` 控制主路径（默认 `auto`：能解密就走 DB，否则 AX）：
+每一轮 `session/prompt` 走四层 Swift 管线（`TurnExecutor` 编排）：
 
-| 模式 | 行为 |
+| 层 | 组件 | 职责 |
+| --- | --- | --- |
+| Store / Decode | `PersistentChatStore`、`ChatMessageDecryptor`、`WALEventSignal` | 只读打开 `ChatInfo2.store`，WAL 提交即唤醒轮询；解密最新助手行 protobuf（Markdown、thought、`comp=` 等），产出 `TurnObservation` |
+| TurnEngine | `TurnEngine` | 客户端无关状态机：thought 去重、DB settle、`StreamingDiffEngine` **按行缓冲、零 reflow** 流式正文、结束闸门 |
+| TurnPresenter | `BaseTurnPresenter` / `T3CodeTurnPresenter` | 把引擎事件映射为 ACP `session/update`（T3 与 generic 的分叉：thought / status / answer message id 与 f31 格式化） |
+| TurnExecutor | `AcpSessionServer.runTurn` | AX 发 prompt、驱动 poll 循环、写 `TurnLog` / `TurnTrace`、权限与取消 |
+
+**解密边界：** `SQLITE_OPEN_READONLY` + `?mode=ro`，`PRAGMA query_only = ON`；Keychain `Gemini Safe Storage` / `Gemini Keys` 只加载 **`key_id == 2`（USER_DATA）**，从不碰 `key_id == 1`（credentials）。内容稳定窗口由 `GEMINI_TASK_ACP_DB_SETTLE`（默认 2s）与 `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE`（默认 0.15s）控制。
+
+**流式：** `StreamingDiffEngine` 以完整行为单位向客户端增量输出，避免 Gemini 流式改写尾部列表/围栏时整段 reflow；完成、审批、停止等信号会立即 flush 尾部缓冲。
+
+### 五层日志与 TurnTrace
+
+元数据 turn 日志（`last-turn.log` / `turns/`）按固定前缀分层，**不含解密正文**：
+
+| 前缀 | 典型事件 |
 | --- | --- |
-| `auto` | 优先只读 DB 解密；Keychain/解密失败时回退 AX 读窗口正文 |
-| `db` | 强制 DB；失败则 turn 报错 |
-| `ax` | 纯 AX，与早期版本相同 |
+| `[db]` | `baseline`、`db_change` |
+| `[engine]` | `begin`、`phase_change`、`diff_decision`、`confirm_read`、`reconcile_pending`、`end` |
+| `[presenter]` | `presenter_emit`、`presenter_drop` |
+| `[acp]` | `send_prompt`、`acp_send`、`permission_req`、`permission_res` |
+| `[ax]` | `observe`、`click`、`rename` |
 
-**DB 路径：** 以 `SQLITE_OPEN_READONLY` + `?mode=ro` 打开 `ChatInfo2.store`，并执行 `PRAGMA query_only = ON`。从 Keychain 服务 `Gemini Safe Storage` / 账户 `Gemini Keys` 读取 keystore blob，解析后**只加载 `key_id == 2`（USER_DATA）** 的 AES-256-GCM 密钥；**从不使用 `key_id == 1`（credentials）**。在内存中解密最新助手行的 protobuf 载荷，得到原始 Markdown、thought 字符统计，以及 proto 完成信号（例如 `comp=complete`）。DB 侧周期性 flush（约 0.7–2s），由 `GEMINI_TASK_ACP_DB_SETTLE`（默认 2s）控制；检测到 complete/stopped 时用 `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE`（默认 0.15s）快速收尾。
-
-**AX 路径：** 发送用户 prompt、扫描停止按钮 / Copy response / 审批与等待状态、点击允许或停止，并在 DB 不可用时承担正文读取。权限卡片仍经 `session/request_permission` 转给客户端。
-
-**流式稳定：** `AcpSessionServer` 对合并后的助手正文使用 **24 字符 streaming tail holdback**（`turn` log 里记为 `tailHoldback=24`），暂缓末尾输出以避免 Gemini 流式改写 Markdown 尾部（列表、未闭合围栏等）造成 reflow；遇到暂停、审批、完成或 stop 消失等信号时立即 flush holdback。
+可选内容追踪（`GEMINI_TASK_ACP_TRACE_CONTENT=1` 或 `<logDir>/trace-content.enabled`）写入 `last-trace.jsonl` / `traces/*.jsonl`。除 `turn_begin`、`observation_change`、`diff_decision`、`acp_send` 外，新版 schema 增加 **`engine_event`**（阶段/失败/权限）与 **`presenter_decision`**（emit/drop 及 reason）。
 
 `AcpSessionServer` 在 `initialize` 之后处理 `session/new`、`session/prompt`、`session/resume`、`session/list`、`session/set_title`、`session/set_config_option`、`session/close`、模型切换和 `session/cancel`；`session/set_mode` 忽略并原样回显。`session/load` 关闭（`loadSession: false`），已有会话用 `session/resume`。会话表写在 `SessionStore` 的 `sessions.json`。同一时刻只有一个 turn 占用 Gemini 的前台窗口。
 
@@ -225,15 +239,12 @@ T3 adapter 在 generic 行为之外自动加上：
 | `gemini-task-acp` | 启动 ACP v1 stdio 服务 |
 | `gemini-task-acp acp` | 同上 |
 | `--mock` | 与上面两种启动方式组合。不碰 Gemini，供协议测试 |
-| `gemini-task-acp doctor [--json] [--check-decrypt]` | 检查辅助功能、Gemini.app、登录、锁屏、显示器休眠、账号、`ChatInfo2.store`、已授权目录、当前模型与 `replySourceMode`。默认不访问 Keychain。`--check-decrypt` 会读取密钥并试解密最新助手行，**只输出元数据**（字符数、`comp=` 等，无正文）。`--json` 同字段；`--check-decrypt` 失败时退出码 `1` |
-| `gemini-task-acp probe-db [flags]` | 只读采样 `ChatInfo2.store` 最新助手行的解密元数据时间线（`pk`、`chars`、`comp=`、`thChars=` 等），**不输出正文**。默认不读 AX |
-| `gemini-task-acp probe-ax [flags]` | 读取当前窗口里最新一条助手正文，并把侧栏 `AXIdentifier` 与 `ChatInfo2.store` 的 `ZCHATUUID`、`ZROBINCONVERSATIONID` 对照。默认只读：不新建会话、不点「文件夹」、不抬升窗口 |
+| `gemini-task-acp doctor [--json] [--check-decrypt]` | 检查辅助功能、Gemini.app、登录、锁屏、显示器休眠、账号、`ChatInfo2.store`、已授权目录与当前模型。默认不访问 Keychain。`--check-decrypt` 会读取密钥并试解密最新助手行，**只输出元数据**（字符数、`comp=` 等，无正文）。`--json` 同字段；`--check-decrypt` 失败时退出码 `1` |
+| `gemini-task-acp probe-db [flags]` | 只读采样 `ChatInfo2.store` 最新助手行的解密元数据时间线（`pk`、`chars`、`comp=`、`thChars=` 等），**不输出正文** |
 | `gemini-task-acp --version` / `-v` | 打印 `gemini-task-acp <version>` |
 | `gemini-task-acp --help` / `-h` | 打印用法 |
 
-`probe-db` 退出码：`0` 采样成功，`1` Keychain/解密/数据库失败，`2` 参数错误。
-
-`probe-ax` 退出码：`0` 读到了窗口，`2` 参数错误，`10` 没有辅助功能权限，`11` Gemini 没开或没有主窗口。未知子命令同样退出 `2`。
+`probe-db` 退出码：`0` 采样成功，`1` Keychain/解密/数据库失败，`2` 参数错误。未知子命令退出 `2`。
 
 <details>
 <summary><strong>probe-db flags</strong></summary>
@@ -245,31 +256,14 @@ T3 adapter 在 generic 行为之外自动加上：
 | `--samples N` | 采样次数，1–60。非 watch 时默认 1 |
 | `--interval-ms N` | 采样间隔，默认 250，允许 50–5000 |
 | `--chat <uuid>` | 指定 `ZCHATUUID`；省略时用当前活跃会话 |
-| `--with-ax` | 采样时附带 AX 的 stop / Copy response 可见性（较慢） |
 | `--no-interaction` | 禁止交互式 Keychain 弹窗（等同运行时 `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0`） |
-
-</details>
-
-<details>
-<summary><strong>probe-ax flags</strong></summary>
-
-| Flag | 作用 |
-| --- | --- |
-| `--json` | 机器可读报告 |
-| `--full` | 输出更完整的正文 |
-| `--outline` | 附带 AX 树大纲（只对第一帧） |
-| `--copy` | 对最新一条执行 Copy response，读完后恢复原剪贴板 |
-| `--copy-rich` | 对当前窗口里代码最多的那一条 Copy response，用来核对围栏和缩进 |
-| `--watch` | 按间隔重复采样，观察流式前缀差分。未给 `--samples` 时采 8 次 |
-| `--samples N` | 采样次数，1–60。非 watch 时只采 1 次 |
-| `--interval-ms N` | 采样间隔，默认 250，允许 50–5000 |
 
 </details>
 
 <a id="env"></a>
 ## 环境变量
 
-除 `GEMINI_TASK_ACP_TITLE_PREFIX` 外，空字符串视为未设置（`GEMINI_TASK_ACP_TITLE_PREFIX` 设为空或纯空白时显式关闭侧栏重命名）。下表里写了旧名的，`GEMINI_TASK_ACP_*` 优先，旧名仅作回退。
+除 `GEMINI_TASK_ACP_TITLE_PREFIX` 外，空字符串视为未设置（`GEMINI_TASK_ACP_TITLE_PREFIX` 设为空或纯空白时显式关闭侧栏重命名）。
 
 <details>
 <summary><strong>完整环境变量表</strong></summary>
@@ -282,22 +276,22 @@ T3 adapter 在 generic 行为之外自动加上：
 | `GEMINI_TASK_ACP_TITLE_PREFIX` | 按客户端自动加前缀 | 非空则原样用作前缀（包括没有尾部空格）。设为空或纯空白则关闭侧栏重命名 |
 | `GEMINI_TASK_ACP_PREWARM` | 开 | 空闲时预热空白任务。`0` / `false` / `off` / `no` 关闭 |
 | `GEMINI_TASK_ACP_MODELS` | 探针结果，否则 `Neon,Hydrogen` | 逗号分隔的模型列表，同时替换探针结果和内置列表。当前模型仍排在第一位 |
-| `GEMINI_TASK_ACP_REPLY_SOURCE` | `auto` | 助手正文来源：`auto` / `db` / `ax`（大小写不敏感）。旧名 `GEMDEX_REPLY_SOURCE` |
-| `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | DB 内容稳定多久后 flush（秒）。非法或非正数回到 2。旧名 `GEMDEX_DB_SETTLE` |
+| `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | DB 内容稳定多久后 flush（秒）。非法或非正数回到 2 |
 | `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE` | `0.15` | proto 报告 complete/stopped 后的 settle（秒）。非法或非正数回到 0.15 |
-| `GEMINI_TASK_ACP_DB_THOUGHTS` | 开 | `0` / `false` / `no` / `off` 关闭 DB thought 流；其他值保持开启 |
 | `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` | 开 | `0` / `false` / `no` 禁止交互式 Keychain 授权（headless / CI 探针用） |
-| `GEMINI_TASK_ACP_TURN_TIMEOUT` | 不限 | 整轮超时秒数。未设置、非数字或 ≤ 0 表示不封顶。旧名 `GEMDEX_TURN_TIMEOUT` |
-| `GEMINI_TASK_ACP_ERROR_GRACE` | `15` | 观察错误持续这么多秒后结束本轮。`0` 表示第一次错误采样就失败。负数或非法值回到 15 秒。旧名 `GEMDEX_ERROR_GRACE` |
-| `GEMINI_TASK_ACP_STATE_DIR` | `~/.config/gemini-task-acp` | `sessions.json` 所在目录。旧名 `GEMDEX_STATE_DIR` |
+| `GEMINI_TASK_ACP_TURN_TIMEOUT` | 不限 | 整轮超时秒数。未设置、非数字或 ≤ 0 表示不封顶 |
+| `GEMINI_TASK_ACP_ERROR_GRACE` | `15` | 观察错误持续这么多秒后结束本轮。`0` 表示第一次错误采样就失败。负数或非法值回到 15 秒 |
+| `GEMINI_TASK_ACP_STATE_DIR` | `~/.config/gemini-task-acp` | `sessions.json` 所在目录 |
 | `GEMINI_TASK_ACP_LOG_DIR` | `~/.config/gemini-task-acp` | turn 日志目录：写入 `last-turn.log` 与 `turns/` 下按时间戳归档的每轮日志，保留最近 30 份。仅元数据，不写 prompt 正文 |
 | `GEMINI_TASK_ACP_LOG` | `（见 LOG_DIR）/last-turn.log` | 覆盖 `last-turn.log` 路径；未设 `LOG_DIR` 时从其父目录推导日志目录。每轮开始时截断 `last-turn.log`，单文件最多 200 行。不写 stdout |
+| `GEMINI_TASK_ACP_TRACE_CONTENT` | 关 | `1` / `true` / `on` 开启 `TurnTrace` 内容 JSONL；也可放置 `<LOG_DIR>/trace-content.enabled` |
+| `GEMINI_TASK_ACP_TRACE_DIR` | `<LOG_DIR>/traces` | 覆盖 trace 归档目录 |
 | `GEMINI_TASK_ACP_CODESIGN_IDENTITY` | 空 | 本地 `make` 完成后用于 `scripts/codesign-local.sh` 的签名身份名。与 `CODESIGN_IDENTITY` 等价，`GEMINI_TASK_ACP_*` 优先 |
 | `CODESIGN_IDENTITY` | 空 | `Makefile` 接受的同上变量（未设置 `GEMINI_TASK_ACP_CODESIGN_IDENTITY` 时的回退） |
-| `GEMINI_TASK_ACP_CHAT_STORE` | `~/Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/ChatInfo2.store` | 直接指定只读的 `ChatInfo2.store`。旧名 `GEMDEX_CHAT_STORE` |
-| `GEMINI_TASK_ACP_USER_ALIAS` | 优先读 `account_config`，否则缓存目录里含 `ChatInfo2.store` 的 `user1`（其次排序最前的目录），都没有时回退 `user1` | Gemini 账号别名。旧名 `GEMDEX_USER_ALIAS`、`GEMINI_APP_RUN_USER_ALIAS` |
-| `GEMINI_TASK_ACP_ACCOUNT_CONFIG` | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | 账号配置路径。活跃别名是其中的 protobuf field 4。旧名 `GEMDEX_ACCOUNT_CONFIG` |
-| `GEMINI_TASK_ACP_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | 已关联文件夹 bookmark 所在 plist。旧名 `GEMDEX_PLIST`、`GEMINI_APP_RUN_PLIST` |
+| `GEMINI_TASK_ACP_CHAT_STORE` | `~/Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/ChatInfo2.store` | 直接指定只读的 `ChatInfo2.store` |
+| `GEMINI_TASK_ACP_USER_ALIAS` | 优先读 `account_config`，否则缓存目录里含 `ChatInfo2.store` 的 `user1`（其次排序最前的目录），都没有时回退 `user1` | Gemini 账号别名 |
+| `GEMINI_TASK_ACP_ACCOUNT_CONFIG` | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | 账号配置路径。活跃别名是其中的 protobuf field 4 |
+| `GEMINI_TASK_ACP_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | 已关联文件夹 bookmark 所在 plist |
 | `GEMINI_TASK_ACP_T3_STATE_DB` | `$T3CODE_HOME/userdata/statev2.sqlite`，否则 `~/.t3/userdata/statev2.sqlite` | T3 adapter 只读的线程标题库 |
 
 T3 客户端还会读这两个变量（使用 `T3CODE_` 前缀）：
@@ -340,14 +334,14 @@ python3 scripts/test_acp_live.py --self-test
 ## 排查
 
 > [!TIP]
-> 先看上一轮日志 `~/.config/gemini-task-acp/last-turn.log`（或 `GEMINI_TASK_ACP_LOG` / `GEMINI_TASK_ACP_LOG_DIR` 下的 `turns/` 归档），再跑 `gemini-task-acp doctor --json`。日志只记元数据（`promptLen`、`replySource`、`dbSettle`、`diff_event` 等，**无解密正文**）。`stderr` 会输出启动信息、`session/set_mode`、节流的 `observe` 采样和重命名诊断；ACP 客户端的 `stdout` 始终保持纯 JSON-RPC。
+> 先看上一轮日志 `~/.config/gemini-task-acp/last-turn.log`（或 `GEMINI_TASK_ACP_LOG` / `GEMINI_TASK_ACP_LOG_DIR` 下的 `turns/` 归档），再跑 `gemini-task-acp doctor --json`。日志只记元数据（`promptLen`、`replySource`、`dbSettle`、`diff_decision`、`titleLen` 等，**无解密正文**）。`stderr` 会输出启动信息、`session/set_mode` 与重命名诊断；ACP 客户端的 `stdout` 始终保持纯 JSON-RPC。
 
 ```sh
 gemini-task-acp doctor --json
 gemini-task-acp doctor --check-decrypt
 ```
 
-JSON 字段包括 `ok`、`ready`、`accessibilityTrusted`、`geminiInstalled`、`geminiRunning`、`mainWindow`、`geminiSignedIn`、`screenLocked`、`displayAsleep`、`alias`、`aliasSource`、`storePath`、`storeReadable`、`storeError`、`connectedFolders`、`model`、`replySourceMode`、`notes`，以及可选的 `decryptCheck`。`ready` 要求辅助功能、Gemini、主窗口、锁屏、显示器、`ChatInfo2.store` 都通过，且 `geminiSignedIn != false`。
+JSON 字段包括 `ok`、`ready`、`accessibilityTrusted`、`geminiInstalled`、`geminiRunning`、`mainWindow`、`geminiSignedIn`、`screenLocked`、`displayAsleep`、`alias`、`aliasSource`、`storePath`、`storeReadable`、`storeError`、`connectedFolders`、`model`、`replySourceMode`（恒为 `db`）、`notes`，以及可选的 `decryptCheck`。`ready` 要求辅助功能、Gemini、主窗口、锁屏、显示器、`ChatInfo2.store` 都通过，且 `geminiSignedIn != false`。
 
 ### Keychain 与本地重编译
 

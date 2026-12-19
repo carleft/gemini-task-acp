@@ -170,38 +170,31 @@ class TurnLogMeta:
     path: str = ""
     raw: str = ""
     src: Optional[str] = None
-    reply_source: Optional[str] = None
-    buffering: Optional[str] = None
-    lw: Optional[int] = None
     because: Optional[str] = None
     emitted_len: Optional[int] = None
     answer_len: Optional[int] = None
     auth_len: Optional[int] = None
     reflows: Optional[int] = None
+    status_chunks: Optional[int] = None
+    presenter_drops: int = 0
+    remy_lines: Optional[int] = None
+    client_adapter: Optional[str] = None
+    has_layers: bool = False
     thought_len: Optional[int] = None
-    th_len: Optional[int] = None
     stop_reason: Optional[str] = None
     prompt_len: Optional[int] = None
-    has_stop: Optional[bool] = None
-    has_copy: Optional[bool] = None
-    byte_size: Optional[int] = None
-    waiting: Optional[bool] = None
-    stale: Optional[bool] = None
     line_count: int = 0
-
-    @property
-    def effective_thought_len(self) -> Optional[int]:
-        return self.thought_len if self.thought_len is not None else self.th_len
 
     def one_line(self) -> str:
         if not self.present:
             return "present=false"
         return (
-            f"present=true path={self.path} src={self.src} replySource={self.reply_source} "
-            f"buffering={self.buffering} lw={self.lw} because={self.because} "
+            f"present=true path={self.path} src={self.src} because={self.because} "
             f"emittedLen={self.emitted_len} answerLen={self.answer_len} authLen={self.auth_len} "
-            f"reflows={self.reflows} thoughtLen={self.effective_thought_len} "
-            f"stopReason={self.stop_reason} promptLen={self.prompt_len}"
+            f"reflows={self.reflows} thoughtLen={self.thought_len} "
+            f"statusChunks={self.status_chunks} presenterDrops={self.presenter_drops} "
+            f"remyLines={self.remy_lines} clientAdapter={self.client_adapter} "
+            f"layers={self.has_layers} stopReason={self.stop_reason} promptLen={self.prompt_len}"
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -209,22 +202,19 @@ class TurnLogMeta:
             "present": self.present,
             "path": self.path,
             "src": self.src,
-            "replySource": self.reply_source,
-            "buffering": self.buffering,
-            "lw": self.lw,
             "because": self.because,
             "emittedLen": self.emitted_len,
             "answerLen": self.answer_len,
             "authLen": self.auth_len,
             "reflows": self.reflows,
-            "thoughtLen": self.effective_thought_len,
+            "statusChunks": self.status_chunks,
+            "presenterDrops": self.presenter_drops,
+            "remyLines": self.remy_lines,
+            "clientAdapter": self.client_adapter,
+            "hasLayers": self.has_layers,
+            "thoughtLen": self.thought_len,
             "stopReason": self.stop_reason,
             "promptLen": self.prompt_len,
-            "hasStop": self.has_stop,
-            "hasCopy": self.has_copy,
-            "byteSize": self.byte_size,
-            "waiting": self.waiting,
-            "stale": self.stale,
         }
 
 
@@ -238,72 +228,40 @@ def _last_match(pattern: str, text: str, cast: Any = str) -> Any:
         return None
 
 
-def _last_bool(pattern: str, text: str) -> Optional[bool]:
-    raw = _last_match(pattern, text, str)
-    if raw is None:
-        return None
-    return raw.lower() == "true"
-
-
 def parse_turn_log(text: str, path: Path, run_dir: Path) -> TurnLogMeta:
     try:
         rel = str(path.resolve().relative_to(run_dir.resolve()))
     except Exception:
         rel = str(path)
     meta = TurnLogMeta(present=True, path=rel, raw=text)
-    lines = text.splitlines()
+    lines = [line for line in text.splitlines() if line.strip()]
     meta.line_count = len(lines)
+
+    layered_prefix_re = re.compile(
+        r"^\d{4}-\d{2}-\d{2}T\S+\s+\+\d+ms\s+"
+        r"\[[A-Za-z_][A-Za-z0-9_-]*\]\s+turnId=\S+\s+obsSeq=\d+\s+"
+    )
+    meta.has_layers = bool(lines) and all(
+        layered_prefix_re.match(line) for line in lines
+    )
 
     meta.because = _last_match(r"because=([A-Za-z0-9_-]+)", text)
     meta.stop_reason = _last_match(r"stopReason=([A-Za-z0-9_-]+)", text)
     meta.prompt_len = _last_match(r"promptLen=(\d+)", text, int)
     meta.answer_len = _last_match(r"answerLen=(\d+)", text, int)
     meta.reflows = _last_match(r"reflows=(\d+)", text, int)
-    meta.src = _last_match(r"src=(db|ax)", text)
-    meta.reply_source = _last_match(r"replySource=([A-Za-z0-9_-]+)", text)
-    meta.buffering = _last_match(r"\bbuffering=([A-Za-z0-9_-]+)", text)
-    meta.lw = _last_match(r"\blw=(\d+)", text, int)
+    meta.src = _last_match(r"src=(db|db-pending)\b", text)
     meta.thought_len = _last_match(r"thoughtLen=(\d+)", text, int)
-    meta.th_len = _last_match(r"thLen=(\d+)", text, int)
-
-    # Current TurnLog ends each turn with:
-    #   end stopReason=... because=... ... reflows=N emittedLen=N authLen=N thoughtLen=N src=db
-    end_line: Optional[str] = None
-    for line in reversed(lines):
-        if re.search(r"(?:^|\s)end\s+stopReason=", line):
-            end_line = line
-            break
-    if end_line is not None:
-        meta.stop_reason = _last_match(r"stopReason=([A-Za-z0-9_-]+)", end_line) or meta.stop_reason
-        meta.because = _last_match(r"because=([A-Za-z0-9_-]+)", end_line) or meta.because
-        meta.emitted_len = _last_match(r"emittedLen=(\d+)", end_line, int)
-        meta.auth_len = _last_match(r"authLen=(\d+)", end_line, int)
-        meta.reflows = _last_match(r"reflows=(\d+)", end_line, int)
-        meta.thought_len = _last_match(r"thoughtLen=(\d+)", end_line, int)
-        if meta.thought_len is None:
-            meta.thought_len = meta.th_len
-        meta.src = _last_match(r"src=(db|ax)", end_line) or meta.src
-        return meta
-
-    # Legacy format: final observation line carries the final counts. A bare
-    # stopReason line (e.g. cancelled/failure) has no final observation.
-    final_line: Optional[str] = None
-    for line in reversed(lines):
-        if "stopReason=" in line or "answerLen=" in line:
-            final_line = line
-            break
-    if final_line is not None and "answerLen=" in final_line:
-        meta.src = _last_match(r"src=(db|ax)", final_line) or meta.src
-        meta.emitted_len = _last_match(r"emittedLen=(\d+)", final_line, int)
-        meta.auth_len = _last_match(r"authLen=(\d+)", final_line, int)
-        meta.thought_len = _last_match(r"thoughtLen=(\d+)", final_line, int) or _last_match(
-            r"thLen=(\d+)", final_line, int
-        )
-        meta.has_stop = _last_bool(r"hasStop=(true|false)", final_line)
-        meta.has_copy = _last_bool(r"hasCopy=(true|false)", final_line)
-        meta.byte_size = _last_match(r"byteSize=(\d+)", final_line, int)
-        meta.waiting = _last_bool(r"waiting=(true|false)", final_line)
-        meta.stale = _last_bool(r"stale=(true|false)", final_line)
+    meta.emitted_len = _last_match(r"emittedLen=(\d+)", text, int)
+    meta.auth_len = _last_match(r"authLen=(\d+)", text, int)
+    meta.status_chunks = _last_match(r"statusChunks=(\d+)", text, int)
+    meta.remy_lines = _last_match(r"\bremyLines=(\d+)", text, int)
+    meta.presenter_drops = sum(
+        1 for line in lines if re.search(r"(?:^|\s)presenter_drop(?:\s|$)", line)
+    )
+    meta.client_adapter = _last_match(
+        r"\bpresenter_emit\b[^\n]*?\bclient=([A-Za-z0-9_-]+)", text
+    )
     return meta
 
 
@@ -617,6 +575,12 @@ class TraceVerification:
     ephemeral_search_thought: bool = False
     ephemeral_search_count: int = 0
     thought_chunk_count: int = 0
+    status_chunk_count: int = 0
+    presenter_drop_count: int = 0
+    engine_event_count: int = 0
+    presenter_decision_count: int = 0
+    final_client_status: str = ""
+    final_remy_status_lines: int = 0
     post_answer_thought: bool = False
     post_answer_thought_count: int = 0
     single_thought_message_id: Optional[bool] = None
@@ -627,6 +591,8 @@ class TraceVerification:
     final_db_thoughts: list[str] = field(default_factory=list)
     thoughts_preview: str = ""
     held_tail_at_end: str = ""
+    client_adapter: Optional[str] = None
+    t3_dropped_thoughts: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -646,12 +612,38 @@ class TraceVerification:
             "traceReflowCount": self.reflow_count,
             "traceFinalSource": self.final_source,
             "traceEphemeralSearchThought": self.ephemeral_search_thought,
+            "traceStatusChunkCount": self.status_chunk_count,
+            "tracePresenterDropCount": self.presenter_drop_count,
+            "traceEngineEventCount": self.engine_event_count,
+            "tracePresenterDecisionCount": self.presenter_decision_count,
+            "traceFinalClientStatus": self.final_client_status,
+            "traceFinalRemyStatusLines": self.final_remy_status_lines,
             "tracePostAnswerThought": self.post_answer_thought,
             "tracePostAnswerThoughtCount": self.post_answer_thought_count,
             "traceSingleThoughtMessageId": self.single_thought_message_id,
             "traceThoughtsPreview": self.thoughts_preview,
             "traceErrors": list(self.errors),
         }
+
+
+def t3_dropped_late_f21_thoughts(events: list[dict[str, Any]]) -> set[str]:
+    dropped: set[str] = set()
+    for ev in events:
+        if ev.get("type") != "presenter_decision":
+            continue
+        if ev.get("action") != "drop":
+            continue
+        if ev.get("stream") != "thought":
+            continue
+        if ev.get("reason") != "late_thought_after_answer":
+            continue
+        source = str(ev.get("source") or "f21")
+        if source not in ("f21", "-", ""):
+            continue
+        text = str(ev.get("text") or "").strip()
+        if text:
+            dropped.add(text)
+    return dropped
 
 
 def verify_turn_trace(
@@ -701,10 +693,24 @@ def verify_turn_trace(
     result.turn_end_present = end is not None
     if begin is not None:
         result.turn_id = str(begin.get("turnId") or "") or None
+        adapter = str(begin.get("clientAdapter") or "").strip()
+        result.client_adapter = adapter or None
+    is_t3_adapter = result.client_adapter == "t3"
+    dropped_thoughts = t3_dropped_late_f21_thoughts(events)
+    result.t3_dropped_thoughts = sorted(dropped_thoughts)
     if not result.turn_begin_present:
         result.errors.append("trace integrity: missing turn_begin")
     if expect_answer and not result.turn_end_present:
         result.errors.append("trace integrity: missing turn_end for completed turn")
+    engine_events = [ev for ev in events if ev.get("type") == "engine_event"]
+    presenter_decisions = [
+        ev for ev in events if ev.get("type") == "presenter_decision"
+    ]
+    result.engine_event_count = len(engine_events)
+    result.presenter_decision_count = len(presenter_decisions)
+    result.presenter_drop_count = sum(
+        1 for ev in presenter_decisions if ev.get("action") == "drop"
+    )
 
     unreleased_answer_tail = ""
     for ev in events:
@@ -726,6 +732,8 @@ def verify_turn_trace(
     seen_answer_chunk = False
     post_answer_thought_texts: list[str] = []
     thought_message_ids: list[str] = []
+    status_chunks = 0
+    has_thought_source_meta = False
     for send in acp_sends:
         kind = str(send.get("kind") or "")
         if kind == "agent_message_chunk":
@@ -733,14 +741,21 @@ def verify_turn_trace(
             continue
         if kind != "agent_thought_chunk":
             continue
+        source = send.get("source")
+        if isinstance(source, str) and source:
+            has_thought_source_meta = True
+        if source == "f31":
+            status_chunks += 1
+            continue
         message_id = send.get("messageId")
         if isinstance(message_id, str) and message_id.strip():
             thought_message_ids.append(message_id.strip())
         if seen_answer_chunk:
             post_answer_thought_texts.append(str(send.get("text") or ""))
+    result.status_chunk_count = status_chunks
     result.post_answer_thought_count = len(post_answer_thought_texts)
     result.post_answer_thought = bool(post_answer_thought_texts)
-    if post_answer_thought_texts:
+    if post_answer_thought_texts and is_t3_adapter:
         offending = post_answer_thought_texts[0]
         preview = offending.replace("\r", "").replace("\n", "↵")[:160]
         suffix = "" if len(offending) <= 160 else f"…（共 {len(offending)} 字）"
@@ -753,7 +768,7 @@ def verify_turn_trace(
     if len(thought_message_ids) >= 2:
         unique_ids = list(dict.fromkeys(thought_message_ids))
         result.single_thought_message_id = len(unique_ids) == 1
-        if len(unique_ids) > 1:
+        if len(unique_ids) > 1 and is_t3_adapter:
             result.errors.append(
                 "single_thought_message_id: agent_thought_chunk events use "
                 f"{len(unique_ids)} distinct messageId values "
@@ -766,6 +781,43 @@ def verify_turn_trace(
 
     result.stop_reason = str(end.get("stopReason") or "") or None
     non_cancelled = result.stop_reason != "cancelled"
+    explicit_status = end.get("statusChunkCount")
+    if (
+        result.status_chunk_count == 0
+        and isinstance(explicit_status, int)
+        and not isinstance(explicit_status, bool)
+    ):
+        result.status_chunk_count = explicit_status
+    explicit_drops = end.get("presenterDropCount")
+    if (
+        result.presenter_drop_count == 0
+        and isinstance(explicit_drops, int)
+        and not isinstance(explicit_drops, bool)
+    ):
+        result.presenter_drop_count = explicit_drops
+    result.final_client_status = str(end.get("finalClientStatus") or "")
+    remy_raw = end.get("finalRemyStatusLines")
+    if isinstance(remy_raw, list):
+        result.final_remy_status_lines = len(
+            [line for line in remy_raw if str(line).strip()]
+        )
+    else:
+        last_obs = next(
+            (ev for ev in reversed(events) if ev.get("type") == "observation_change"),
+            None,
+        )
+        if last_obs is not None:
+            obs_remy = last_obs.get("remyStatusLines")
+            if isinstance(obs_remy, list):
+                result.final_remy_status_lines = len(
+                    [line for line in obs_remy if str(line).strip()]
+                )
+            else:
+                obs_remy_count = last_obs.get("remyStatusCount")
+                if isinstance(obs_remy_count, int) and not isinstance(
+                    obs_remy_count, bool
+                ):
+                    result.final_remy_status_lines = obs_remy_count
     explicit_reflow = end.get("reflowCount")
     computed_reflows = sum(1 for send in acp_sends if bool(send.get("reflowed")))
     if computed_reflows == 0:
@@ -839,7 +891,15 @@ def verify_turn_trace(
         final_client_thoughts = str(client_thoughts_raw or "")
     result.final_client_thoughts = final_client_thoughts
     result.thoughts_preview = final_client_thoughts.replace("\n", "↵")[:200]
-    thought_chunk_count = int(end.get("thoughtChunkCount") or 0)
+    if has_thought_source_meta:
+        thought_chunk_count = sum(
+            1
+            for send in acp_sends
+            if send.get("kind") == "agent_thought_chunk"
+            and str(send.get("source") or "") != "f31"
+        )
+    else:
+        thought_chunk_count = int(end.get("thoughtChunkCount") or 0)
     result.thought_chunk_count = thought_chunk_count
 
     explicit_drift = end.get("thoughtOrderDrift")
@@ -905,7 +965,9 @@ def verify_turn_trace(
                 + pairs_text
             )
         missing_lines = [
-            line for line in unique_db_thoughts if line not in final_client_thoughts
+            line
+            for line in unique_db_thoughts
+            if line not in final_client_thoughts and line not in dropped_thoughts
         ]
         if missing_lines:
             result.errors.append(
@@ -1927,20 +1989,32 @@ def verify_turn_trace_for(
             f"non-answer turn; answerExactMatch={verification.answer_exact_match} "
             f"stopReason={verification.stop_reason}",
         )
-    rec.check(
-        f"{label}.trace_no_post_answer_thought",
-        not verification.post_answer_thought,
-        "no agent_thought_chunk after agent_message_chunk"
-        if not verification.post_answer_thought
-        else f"postAnswerThoughtChunks={verification.post_answer_thought_count}",
-    )
-    rec.check(
-        f"{label}.trace_single_thought_message_id",
-        verification.single_thought_message_id is not False,
-        "unified thought messageId"
-        if verification.single_thought_message_id is not False
-        else f"thoughtMessageIds={verification.thought_message_ids}",
-    )
+    if verification.client_adapter == "t3":
+        rec.check(
+            f"{label}.trace_no_post_answer_thought",
+            not verification.post_answer_thought,
+            "no agent_thought_chunk after agent_message_chunk"
+            if not verification.post_answer_thought
+            else f"postAnswerThoughtChunks={verification.post_answer_thought_count}",
+        )
+        rec.check(
+            f"{label}.trace_single_thought_message_id",
+            verification.single_thought_message_id is not False,
+            "unified thought messageId"
+            if verification.single_thought_message_id is not False
+            else f"thoughtMessageIds={verification.thought_message_ids}",
+        )
+    else:
+        rec.soft(
+            f"{label}.trace_no_post_answer_thought",
+            f"non-t3 adapter={verification.client_adapter!r}; "
+            f"postAnswer={verification.post_answer_thought_count}",
+        )
+        rec.soft(
+            f"{label}.trace_single_thought_message_id",
+            f"non-t3 adapter={verification.client_adapter!r}; "
+            f"thoughtMessageIds={verification.thought_message_ids}",
+        )
     rec.check(
         f"{label}.trace_thoughts_not_glued",
         not verification.thoughts_glued,
@@ -1996,6 +2070,11 @@ def verify_common_turnlog(
         rec.soft(f"{label}.turnlog_present", "TurnLog not found; skipped TurnLog content assertions")
         return
     rec.check(f"{label}.turnlog_present", True, f"path={meta.path} lines={meta.line_count}")
+    rec.check(
+        f"{label}.turnlog_has_layers",
+        meta.has_layers is True,
+        f"hasLayers={meta.has_layers} path={meta.path}",
+    )
     if meta.emitted_len is not None and meta.answer_len is not None:
         if turn.outcome.stop_reason == "end_turn":
             rec.check(
@@ -2375,7 +2454,7 @@ def case_t4(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
             rec.soft("t4.thoughts_not_duplicated_in_answer", "no thought text emitted")
 
         meta = turn.turn_log
-        tl_thought = meta.effective_thought_len if meta.present else None
+        tl_thought = meta.thought_len if meta.present else None
         if tl_thought is not None and tl_thought > 0:
             rec.check(
                 "t4.thought_chunks_when_turnlog_thought_nonzero",
@@ -2628,12 +2707,14 @@ def execute_case(case_id: str, ctx: RunContext, client: AcpClient) -> CaseRecord
 
 
 def initialize(ctx: RunContext, client: AcpClient) -> None:
+    client_name = os.environ.get("GEMINI_TASK_ACP_E2E_CLIENT_NAME", "T3 Code")
+    client_title = os.environ.get("GEMINI_TASK_ACP_E2E_CLIENT_TITLE", client_name)
     params = {
         "protocolVersion": 1,
         "clientCapabilities": {},
         "clientInfo": {
-            "name": "gemini-task-acp-e2e",
-            "title": "Gemini Task ACP E2E",
+            "name": client_name,
+            "title": client_title,
             "version": "1.0",
         },
     }
@@ -2699,7 +2780,6 @@ def build_env(ctx: RunContext) -> dict[str, str]:
         "GEMINI_TASK_ACP_STATE_DIR",
         "GEMINI_TASK_ACP_ALLOW_FOLDERLESS",
         "GEMINI_TASK_ACP_TURN_TIMEOUT",
-        "GEMDEX_TURN_TIMEOUT",
         "GEMINI_TASK_ACP_TRACE_CONTENT",
         "GEMINI_TASK_ACP_TRACE_DIR",
     ):
@@ -3340,110 +3420,143 @@ def run_self_test(args: argparse.Namespace) -> int:
             f"bytes={len(stderr_text)}",
         )
 
-        sample = (
-            "session/prompt session=sess_1 chat=chat-1 promptLen=42\n"
-            "thoughtLen=9 answerLen=20 emittedLen=20 authLen=20 hasStop=false hasCopy=false "
-            "byteSize=20 waiting=false stale=false src=db card=-\n"
-            "stopReason=end_turn because=db-complete thoughtLen=9 answerLen=20 emittedLen=20 authLen=20 "
-            "hasStop=false hasCopy=false byteSize=20 waiting=false stale=false src=db card=-\n"
+        layered_log_sample = (
+            "2026-12-20T08:00:00.000Z +00000ms [engine] turnId=abcd1234 obsSeq=0 begin "
+            "session/prompt sessionId=sess_1 chatUUID=chat-1 promptLen=42 replySource=db "
+            "buffering=line dbSettle=2 dbCompleteSettle=0.15\n"
+            "2026-12-20T08:00:00.010Z +00010ms [acp] turnId=abcd1234 obsSeq=0 send_prompt "
+            "elapsedMs=12 ok=1\n"
+            "2026-12-20T08:00:00.020Z +00020ms [db] turnId=abcd1234 obsSeq=0 baseline "
+            "chatUUID=chat-1 dbValid=1 dbIdx=3 dbPK=42 axCount=1\n"
+            "2026-12-20T08:00:00.100Z +00100ms [db] turnId=abcd1234 obsSeq=1 db_change "
+            "changed=1 src=db pk=43 opt=1 idx=4 rows=2 act=1 stop=0 comp=complete "
+            "signal=complete deliv=delivered goal=unspecified answerLen=20 thLen=9 "
+            "remyLines=2 remyChars=18 consent=0 elicit=0 wait=0 err=0\n"
+            "2026-12-20T08:00:00.110Z +00110ms [engine] turnId=abcd1234 obsSeq=1 "
+            "phase_change from=streaming to=settling reason=db-complete\n"
+            "2026-12-20T08:00:00.120Z +00120ms [engine] turnId=abcd1234 obsSeq=1 "
+            "diff_decision kind=flush stream=answer shared=0 prevEmitted=0 curLen=20 "
+            "emittedLen=20 authLen=20 held=0 flushedChars=20 reason=complete reflow=0\n"
+            "2026-12-20T08:00:00.130Z +00130ms [presenter] turnId=abcd1234 obsSeq=1 "
+            "presenter_emit stream=thought client=t3 messageId=thought-abcd1234 textLen=9 "
+            "totalLen=9 chunkIdx=1 reflowed=0 source=f21\n"
+            "2026-12-20T08:00:00.140Z +00140ms [presenter] turnId=abcd1234 obsSeq=1 "
+            "presenter_drop stream=thought client=t3 reason=late_thought_after_answer "
+            "textLen=5 source=f21 messageId=thought-abcd1234\n"
+            "2026-12-20T08:00:00.150Z +00150ms [acp] turnId=abcd1234 obsSeq=1 acp_send "
+            "kind=agent_thought_chunk messageId=thought-abcd1234 textLen=9 cumulativeLen=9 "
+            "reflowed=0 source=f21\n"
+            "2026-12-20T08:00:00.160Z +00160ms [acp] turnId=abcd1234 obsSeq=1 "
+            "permission_req method=session/request_permission kind=execute optionCount=2\n"
+            "2026-12-20T08:00:00.170Z +00170ms [acp] turnId=abcd1234 obsSeq=1 "
+            "permission_res outcome=selected decision=allow kind=execute optionCount=2 "
+            "elapsedMs=5\n"
+            "2026-12-20T08:00:00.180Z +00180ms [ax] turnId=abcd1234 obsSeq=1 click "
+            "decision=allow result=true\n"
+            "2026-12-20T08:00:00.190Z +00190ms [ax] turnId=abcd1234 obsSeq=1 observe "
+            "ms=12 stop=0 consent=0 src=db\n"
+            "2026-12-20T08:00:00.200Z +00200ms [engine] turnId=abcd1234 obsSeq=1 "
+            "confirm_read fromDB=1 comp=complete answerLen=20 emittedLen=20 authLen=20 "
+            "reflowed=0\n"
+            "2026-12-20T08:00:00.210Z +00210ms [ax] turnId=- obsSeq=0 rename applied "
+            "chat=chat-1 source=t3 titleLen=10\n"
+            "2026-12-20T08:00:00.220Z +00220ms [engine] turnId=abcd1234 obsSeq=1 end "
+            "stopReason=end_turn because=db-complete elapsedMs=220 polls=3 answerChunks=1 "
+            "thoughtChunks=1 statusChunks=1 reflows=0 emittedLen=20 authLen=20 "
+            "thoughtLen=9 src=db\n"
         )
-        meta = parse_turn_log(sample, Path("synthetic.log"), Path("/tmp"))
+        layered_log_meta = parse_turn_log(
+            layered_log_sample, Path("layered.log"), Path("/tmp")
+        )
         check(
-            "parser_fields",
-            meta.src == "db"
-            and meta.because == "db-complete"
-            and meta.emitted_len == 20
-            and meta.answer_len == 20
-            and meta.auth_len == 20
-            and meta.thought_len == 9
-            and meta.stop_reason == "end_turn",
-            meta.one_line(),
+            "parser_layered_turnlog_format",
+            layered_log_meta.has_layers is True
+            and layered_log_meta.prompt_len == 42
+            and layered_log_meta.stop_reason == "end_turn"
+            and layered_log_meta.because == "db-complete"
+            and layered_log_meta.emitted_len == 20
+            and layered_log_meta.answer_len == 20
+            and layered_log_meta.auth_len == 20
+            and layered_log_meta.thought_len == 9
+            and layered_log_meta.reflows == 0
+            and layered_log_meta.status_chunks == 1
+            and layered_log_meta.presenter_drops == 1
+            and layered_log_meta.remy_lines == 2
+            and layered_log_meta.client_adapter == "t3"
+            and layered_log_meta.src == "db",
+            layered_log_meta.one_line(),
         )
-        cancelled_sample = (
-            "session/prompt session=sess_1 chat=chat-1 promptLen=42\n"
-            "thoughtLen=0 answerLen=20 emittedLen=8 hasStop=false hasCopy=false "
-            "byteSize=20 waiting=false stale=false src=db card=-\n"
-            "stopReason=cancelled because=client\n"
+        layered_cancel_sample = (
+            "2026-12-20T08:00:00.000Z +00000ms [engine] turnId=cancel01 obsSeq=0 begin "
+            "session/prompt sessionId=sess_1 chatUUID=chat-1 promptLen=8 replySource=db "
+            "buffering=line dbSettle=2 dbCompleteSettle=0.15\n"
+            "2026-12-20T08:00:00.050Z +00050ms [db] turnId=cancel01 obsSeq=1 db_change "
+            "changed=1 src=db pk=1 opt=1 idx=1 rows=2 act=1 stop=0 comp=streaming "
+            "signal=streaming deliv=delivered goal=running answerLen=20 thLen=0 "
+            "remyLines=0 remyChars=0 consent=0 elicit=0 wait=0 err=0\n"
+            "2026-12-20T08:00:00.100Z +00100ms [engine] turnId=cancel01 obsSeq=1 cancel "
+            "because=permission\n"
+            "2026-12-20T08:00:00.110Z +00110ms [engine] turnId=cancel01 obsSeq=1 end "
+            "stopReason=cancelled because=permission elapsedMs=110 polls=1 answerChunks=0 "
+            "thoughtChunks=0 statusChunks=0 reflows=0 emittedLen=8 authLen=20 "
+            "thoughtLen=0 src=db\n"
         )
-        cancelled_meta = parse_turn_log(cancelled_sample, Path("cancelled.log"), Path("/tmp"))
+        layered_cancel_meta = parse_turn_log(
+            layered_cancel_sample, Path("layered-cancel.log"), Path("/tmp")
+        )
         check(
-            "parser_cancelled_final_state",
-            cancelled_meta.stop_reason == "cancelled"
-            and cancelled_meta.because == "client"
-            and cancelled_meta.emitted_len is None
-            and cancelled_meta.answer_len == 20,
-            cancelled_meta.one_line(),
+            "parser_layered_turnlog_cancel",
+            layered_cancel_meta.has_layers is True
+            and layered_cancel_meta.stop_reason == "cancelled"
+            and layered_cancel_meta.because == "permission"
+            and layered_cancel_meta.answer_len == 20
+            and layered_cancel_meta.emitted_len == 8
+            and layered_cancel_meta.auth_len == 20,
+            layered_cancel_meta.one_line(),
         )
-        current_sample = (
-            "2026-12-19T08:00:00.000Z +00000ms begin session/prompt turnId=abcd1234 "
+        layered_in_progress_sample = (
+            "2026-12-20T08:00:00.000Z +00000ms [engine] turnId=live0001 obsSeq=0 begin "
+            "session/prompt sessionId=sess_1 chatUUID=chat-1 promptLen=12 replySource=db "
+            "buffering=line dbSettle=2 dbCompleteSettle=0.15\n"
+            "2026-12-20T08:00:00.100Z +00100ms [db] turnId=live0001 obsSeq=1 db_change "
+            "changed=1 src=db pk=7 opt=1 idx=2 rows=1 act=1 stop=1 comp=streaming "
+            "signal=streaming deliv=delivered goal=running answerLen=6 thLen=3 "
+            "remyLines=1 remyChars=7 consent=0 elicit=0 wait=0 err=0\n"
+            "2026-12-20T08:00:00.150Z +00150ms [presenter] turnId=live0001 obsSeq=1 "
+            "presenter_emit stream=answer client=t3 messageId=msg-live textLen=6 "
+            "totalLen=6 chunkIdx=1 reflowed=0 source=-\n"
+        )
+        layered_live_meta = parse_turn_log(
+            layered_in_progress_sample, Path("layered-live.log"), Path("/tmp")
+        )
+        check(
+            "parser_layered_turnlog_in_progress",
+            layered_live_meta.has_layers is True
+            and layered_live_meta.stop_reason is None
+            and layered_live_meta.answer_len == 6
+            and layered_live_meta.remy_lines == 1
+            and layered_live_meta.client_adapter == "t3"
+            and layered_live_meta.src == "db",
+            layered_live_meta.one_line(),
+        )
+        legacy_unlayered_sample = (
+            "2026-12-19T08:00:00.000Z +00000ms begin session/prompt turnId=legacy01 "
             "sessionId=sess_1 chatUUID=chat-1 promptLen=42 replySource=db tailHoldback=24 "
             "dbSettle=2 dbCompleteSettle=0.15 dbThoughts=1\n"
             "2026-12-19T08:00:00.500Z +00500ms obs opt=1 src=db stop=0 comp=complete "
             "signal=complete deliv=- goal=- rows=2 answerLen=20 emittedLen=12 authLen=20 "
             "held=8 thLen=9 wait=0 card=- lw=0\n"
-            "2026-12-19T08:00:01.000Z +01000ms stopReason=end_turn because=db-complete "
-            "obs opt=1 src=db stop=0 comp=complete signal=complete deliv=- goal=- rows=2 "
-            "answerLen=20 emittedLen=20 authLen=20 held=0 thLen=9 wait=0 card=- lw=0\n"
             "2026-12-19T08:00:01.000Z +01000ms end stopReason=end_turn because=db-complete "
             "elapsedMs=1000 polls=4 answerChunks=3 thoughtChunks=2 reflows=0 emittedLen=20 "
             "authLen=20 thoughtLen=9 src=db\n"
         )
-        current_meta = parse_turn_log(current_sample, Path("current.log"), Path("/tmp"))
-        check(
-            "parser_current_format",
-            current_meta.src == "db"
-            and current_meta.reply_source == "db"
-            and current_meta.buffering is None
-            and current_meta.lw == 0
-            and current_meta.because == "db-complete"
-            and current_meta.emitted_len == 20
-            and current_meta.answer_len == 20
-            and current_meta.auth_len == 20
-            and current_meta.thought_len == 9
-            and current_meta.reflows == 0
-            and current_meta.stop_reason == "end_turn",
-            current_meta.one_line(),
-        )
-        pure_db_sample = (
-            "2026-12-19T08:00:00.000Z +00000ms begin session/prompt turnId=pure0001 "
-            "sessionId=sess_1 chatUUID=chat-1 promptLen=42 replySource=db buffering=line "
-            "dbSettle=2 dbCompleteSettle=0.15\n"
-            "2026-12-19T08:00:00.500Z +00500ms obs opt=1 src=db stop=0 comp=complete "
-            "signal=complete deliv=- goal=- rows=2 answerLen=20 emittedLen=20 authLen=20 "
-            "held=0 thLen=9 wait=0 card=-\n"
-            "2026-12-19T08:00:01.000Z +01000ms end stopReason=end_turn because=db-complete "
-            "elapsedMs=1000 polls=4 answerChunks=1 thoughtChunks=0 reflows=0 emittedLen=20 "
-            "authLen=20 thoughtLen=9 src=db\n"
-        )
-        pure_db_meta = parse_turn_log(
-            pure_db_sample, Path("pure-db.log"), Path("/tmp")
+        legacy_unlayered_meta = parse_turn_log(
+            legacy_unlayered_sample, Path("legacy-unlayered.log"), Path("/tmp")
         )
         check(
-            "parser_pure_db_line_format",
-            pure_db_meta.src == "db"
-            and pure_db_meta.reply_source == "db"
-            and pure_db_meta.buffering == "line"
-            and pure_db_meta.lw is None
-            and pure_db_meta.because == "db-complete"
-            and pure_db_meta.emitted_len == 20
-            and pure_db_meta.answer_len == 20
-            and pure_db_meta.auth_len == 20
-            and pure_db_meta.thought_len == 9
-            and pure_db_meta.reflows == 0
-            and pure_db_meta.stop_reason == "end_turn",
-            pure_db_meta.one_line(),
-        )
-        legacy_lw_sample = current_sample.replace(" lw=0", " lw=1")
-        legacy_lw_meta = parse_turn_log(
-            legacy_lw_sample, Path("legacy-lw.log"), Path("/tmp")
-        )
-        check(
-            "parser_legacy_lw_format",
-            legacy_lw_meta.reply_source == "db"
-            and legacy_lw_meta.buffering is None
-            and legacy_lw_meta.lw == 1
-            and legacy_lw_meta.src == "db",
-            legacy_lw_meta.one_line(),
+            "parser_rejects_legacy_unlayered",
+            legacy_unlayered_meta.has_layers is False,
+            legacy_unlayered_meta.one_line(),
         )
         unit_trace_dir = ctx.run_dir / "unit-traces"
         unit_trace_dir.mkdir(parents=True, exist_ok=True)
@@ -3462,63 +3575,165 @@ def run_self_test(args: argparse.Namespace) -> int:
             reflow_count: int = 0,
             thought_order_drift: Optional[bool] = None,
             source: str = "db",
+            client_adapter: Optional[str] = None,
+            obs_extra: Optional[dict[str, Any]] = None,
+            extra_events: Optional[list[dict[str, Any]]] = None,
+            end_extra: Optional[dict[str, Any]] = None,
         ) -> Path:
+            begin_event: dict[str, Any] = {
+                "v": 1,
+                "type": "turn_begin",
+                "ts": now_iso(),
+                "elapsedMs": 0,
+                "turnId": name,
+                "sessionId": f"sess_{name}",
+                "chatUUID": f"c_{name}",
+                "promptLen": 12,
+                "promptPreview": "self-test",
+                "traceTrigger": "file",
+                "obsSeq": 0,
+                "clientAdapter": client_adapter or "t3",
+            }
+            thought_text = "\n\n".join(db_thoughts)
+            observation_event: dict[str, Any] = {
+                "v": 1,
+                "type": "observation_change",
+                "ts": now_iso(),
+                "elapsedMs": 1,
+                "turnId": name,
+                "seq": 1,
+                "obsSeq": 1,
+                "source": source,
+                "stopVisible": True,
+                "waitingForInput": False,
+                "approvalTitle": None,
+                "answer": db_answer,
+                "answerLen": len(db_answer),
+                "answerChangeKind": "initial",
+                "thoughts": db_thoughts,
+                "thoughtText": thought_text,
+                "thoughtChangeKind": "initial",
+                "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)",
+                "wasStopped": False,
+                "abortReason": "",
+                "activityBlockCount": 1,
+                "operationCount": 1,
+                "hasToolConsentBlock": False,
+                "hasTaskArtifacts": False,
+                "rowCount": 1,
+                "latestRowPK": 1,
+                "unknownVarints": [],
+                "thoughtField21Count": len(db_thoughts),
+                "remyStatusLines": [],
+                "remyStatusCount": 0,
+                "goalStatus": "running",
+                "hasElicitationsBlock": False,
+                "browserWaitingForUser": False,
+                "remyTaskComplete": False,
+            }
+            if obs_extra:
+                observation_event.update(obs_extra)
             events = [
+                begin_event,
+                observation_event,
                 {
                     "v": 1,
-                    "type": "turn_begin",
+                    "type": "engine_event",
                     "ts": now_iso(),
-                    "elapsedMs": 0,
+                    "elapsedMs": 2,
                     "turnId": name,
-                },
-                {
-                    "v": 1,
-                    "type": "observation_change",
-                    "ts": now_iso(),
-                    "elapsedMs": 1,
-                    "turnId": name,
-                    "seq": 1,
-                    "source": source,
-                    "answer": db_answer,
-                    "thoughts": db_thoughts,
-                    "completionSignal": "complete",
+                    "obsSeq": 1,
+                    "event": "confirm_read",
+                    "phase": "settling",
+                    "reason": "db-complete",
                 },
             ]
             for seq, send in enumerate(acp_sends or [], start=1):
+                send_kind = send.get("kind")
+                send_source = send.get("source")
+                if "source" not in send:
+                    send_source = "f21" if send_kind == "agent_thought_chunk" else None
+                send_event: dict[str, Any] = {
+                    "v": 1,
+                    "type": "acp_send",
+                    "ts": now_iso(),
+                    "elapsedMs": seq + 2,
+                    "turnId": name,
+                    "seq": seq,
+                    "kind": send_kind,
+                    "text": send.get("text", ""),
+                    "deltaLen": len(str(send.get("text", ""))),
+                    "cumulativeLen": send.get("cumulativeLen"),
+                    "reflowed": bool(send.get("reflowed")),
+                    "messageId": send.get("messageId"),
+                    "obsSeq": 1,
+                    "source": send_source,
+                }
+                events.append(send_event)
                 events.append(
                     {
                         "v": 1,
-                        "type": "acp_send",
+                        "type": "presenter_decision",
                         "ts": now_iso(),
-                        "elapsedMs": seq,
+                        "elapsedMs": seq + 2,
                         "turnId": name,
                         "seq": seq,
-                        "kind": send.get("kind"),
-                        "text": send.get("text", ""),
-                        "deltaLen": len(str(send.get("text", ""))),
-                        "cumulativeLen": send.get("cumulativeLen"),
-                        "reflowed": bool(send.get("reflowed")),
-                        "messageId": send.get("messageId"),
                         "obsSeq": 1,
+                        "client": client_adapter or "t3",
+                        "stream": (
+                            "thought"
+                            if send_kind == "agent_thought_chunk"
+                            and send_source != "f31"
+                            else (
+                                "status"
+                                if send_kind == "agent_thought_chunk"
+                                else "answer"
+                            )
+                        ),
+                        "action": "emit",
+                        "reason": "emit",
+                        "source": send_source,
+                        "messageId": send.get("messageId"),
+                        "text": send.get("text", ""),
+                        "textLen": len(str(send.get("text", ""))),
+                        "cumulativeLen": send.get("cumulativeLen"),
+                        "reflowed": False,
                     }
                 )
+            for extra in extra_events or []:
+                extra_event: dict[str, Any] = {
+                    "v": 1,
+                    "ts": now_iso(),
+                    "elapsedMs": len(acp_sends or []) + 4,
+                    "turnId": name,
+                }
+                extra_event.update(extra)
+                events.append(extra_event)
             events.extend(
                 [
                     {
                         "v": 1,
                         "type": "diff_decision",
                         "ts": now_iso(),
-                        "elapsedMs": len(acp_sends or []) + 2,
+                        "elapsedMs": len(acp_sends or []) + 4,
                         "turnId": name,
                         "stream": "answer",
                         "kind": "holdback" if held_tail else "flush_tail",
                         "heldTail": held_tail,
+                        "emittedLen": (
+                            0 if held_tail else len(db_answer)
+                        ),
+                        "authoritativeLen": len(db_answer),
+                        "delta": "",
+                        "note": "",
+                        "obsSeq": 1,
                     },
                     {
                         "v": 1,
                         "type": "turn_end",
                         "ts": now_iso(),
-                        "elapsedMs": len(acp_sends or []) + 3,
+                        "elapsedMs": len(acp_sends or []) + 5,
                         "turnId": name,
                         "stopReason": stop_reason,
                         "because": "db-complete",
@@ -3528,10 +3743,30 @@ def run_self_test(args: argparse.Namespace) -> int:
                         "finalDbThoughts": db_thoughts,
                         "finalClientThoughts": client_thoughts,
                         "thoughtChunkCount": thought_chunks,
+                        "answerChunkCount": sum(
+                            1
+                            for send in (acp_sends or [])
+                            if send.get("kind") == "agent_message_chunk"
+                        ),
                         "reflowCount": reflow_count,
+                        "finalCompletionSignal": "complete",
+                        "finalDeliveryStatus": "delivered(index:2)",
+                        "finalWasStopped": False,
+                        "finalActivityBlockCount": 1,
+                        "finalOperationCount": 1,
+                        "statusChunkCount": 0,
+                        "presenterDropCount": 0,
+                        "finalClientStatus": "",
+                        "finalRemyStatusLines": [],
+                        "finalGoalStatus": "done",
+                        "finalHasElicitationsBlock": False,
+                        "finalBrowserWaitingForUser": False,
+                        "finalRemyTaskComplete": False,
                     },
                 ]
             )
+            if end_extra:
+                events[-1].update(end_extra)
             if thought_order_drift is not None:
                 events[-1]["thoughtOrderDrift"] = thought_order_drift
             path = unit_trace_dir / f"{name}.jsonl"
@@ -3604,27 +3839,6 @@ def run_self_test(args: argparse.Namespace) -> int:
                 for error in explicit_drift_trace.errors
             ),
             f"ok={explicit_drift_trace.ok} errors={explicit_drift_trace.errors}",
-        )
-        ax_source_trace = verify_turn_trace(
-            write_unit_trace(
-                "ax-source",
-                db_answer="Answer",
-                client_answer="Answer",
-                db_thoughts=["Line A"],
-                client_thoughts="Line A",
-                thought_chunks=1,
-                source="ax",
-                thought_order_drift=False,
-            )
-        )
-        check(
-            "trace_verify_pure_db_source_fails",
-            not ax_source_trace.ok
-            and ax_source_trace.final_source == "ax"
-            and any(
-                "pure_db_source" in error for error in ax_source_trace.errors
-            ),
-            f"ok={ax_source_trace.ok} errors={ax_source_trace.errors}",
         )
         ephemeral_search_trace = verify_turn_trace(
             write_unit_trace(
@@ -3835,6 +4049,229 @@ def run_self_test(args: argparse.Namespace) -> int:
             and unified_trace.final_client_thoughts == "Line A\n\nLine B",
             f"ok={unified_trace.ok} errors={unified_trace.errors}",
         )
+        generic_post_answer_trace = verify_turn_trace(
+            write_unit_trace(
+                "generic-post-answer",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A"],
+                client_thoughts="Line A",
+                thought_chunks=2,
+                client_adapter="generic",
+                acp_sends=[
+                    {
+                        "kind": "agent_message_chunk",
+                        "text": "Answer",
+                        "messageId": "msg-1",
+                    },
+                    {
+                        "kind": "agent_thought_chunk",
+                        "text": "Late thought block",
+                        "messageId": "thought-generic-1",
+                    },
+                ],
+            )
+        )
+        check(
+            "trace_verify_generic_post_answer_allowed",
+            generic_post_answer_trace.ok
+            and generic_post_answer_trace.client_adapter == "generic"
+            and generic_post_answer_trace.post_answer_thought,
+            f"ok={generic_post_answer_trace.ok} errors={generic_post_answer_trace.errors}",
+        )
+        layered_trace = verify_turn_trace(
+            write_unit_trace(
+                "layered-trace",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A", "Line B", "late"],
+                client_thoughts="Line A\n\nLine B",
+                thought_chunks=2,
+                client_adapter="t3",
+                obs_extra={
+                    "obsSeq": 1,
+                    "remyStatusLines": ["Working", "Done"],
+                    "remyStatusCount": 2,
+                    "goalStatus": "unspecified",
+                    "hasElicitationsBlock": False,
+                    "browserWaitingForUser": False,
+                    "remyTaskComplete": True,
+                },
+                acp_sends=[
+                    {
+                        "kind": "agent_thought_chunk",
+                        "text": "Line A",
+                        "messageId": "thought-1",
+                        "source": "f21",
+                    },
+                    {
+                        "kind": "agent_thought_chunk",
+                        "text": "\n\nLine B",
+                        "messageId": "thought-1",
+                        "source": "f21",
+                    },
+                    {
+                        "kind": "agent_thought_chunk",
+                        "text": "\n\nStatus: Working",
+                        "messageId": "thought-1",
+                        "source": "f31",
+                    },
+                    {
+                        "kind": "agent_message_chunk",
+                        "text": "Answer",
+                        "messageId": "msg-1",
+                    },
+                    {
+                        "kind": "agent_thought_chunk",
+                        "text": "\n\nStatus: Done",
+                        "messageId": "status-2",
+                        "source": "f31",
+                    },
+                ],
+                extra_events=[
+                    {
+                        "type": "engine_event",
+                        "obsSeq": 0,
+                        "event": "phase_change",
+                        "fromPhase": "idle",
+                        "toPhase": "streaming",
+                        "phase": "streaming",
+                        "reason": "db-change",
+                    },
+                    {
+                        "type": "engine_event",
+                        "obsSeq": 1,
+                        "event": "finish",
+                        "emittedLen": 6,
+                        "authoritativeLen": 6,
+                    },
+                    {
+                        "type": "presenter_decision",
+                        "seq": 1,
+                        "obsSeq": 1,
+                        "client": "t3",
+                        "stream": "thought",
+                        "action": "emit",
+                        "reason": "emit",
+                        "source": "f21",
+                        "messageId": "thought-1",
+                        "text": "Line A",
+                        "textLen": 6,
+                        "cumulativeLen": 6,
+                        "reflowed": False,
+                    },
+                    {
+                        "type": "presenter_decision",
+                        "seq": 2,
+                        "obsSeq": 1,
+                        "client": "t3",
+                        "stream": "answer",
+                        "action": "emit",
+                        "reason": "emit",
+                        "source": None,
+                        "messageId": "msg-1",
+                        "text": "Answer",
+                        "textLen": 6,
+                        "cumulativeLen": 6,
+                        "reflowed": False,
+                    },
+                    {
+                        "type": "presenter_decision",
+                        "seq": 3,
+                        "obsSeq": 1,
+                        "client": "t3",
+                        "stream": "thought",
+                        "action": "drop",
+                        "reason": "late_thought_after_answer",
+                        "source": "f21",
+                        "messageId": "thought-1",
+                        "text": "late",
+                        "textLen": 4,
+                        "cumulativeLen": 10,
+                        "reflowed": False,
+                    },
+                ],
+                end_extra={
+                    "statusChunkCount": 2,
+                    "presenterDropCount": 1,
+                    "finalClientStatus": "\n\nStatus: Working\n\nStatus: Done",
+                    "finalRemyStatusLines": ["Working", "Done"],
+                    "finalGoalStatus": "unspecified",
+                    "finalHasElicitationsBlock": False,
+                    "finalBrowserWaitingForUser": False,
+                    "finalRemyTaskComplete": True,
+                },
+                thought_order_drift=False,
+            )
+        )
+        check(
+            "trace_verify_layered_new_schema",
+            layered_trace.ok
+            and layered_trace.answer_exact_match is True
+            and not layered_trace.post_answer_thought
+            and layered_trace.single_thought_message_id is True
+            and layered_trace.thought_order_drift is False
+            and layered_trace.thought_chunk_count == 2
+            and layered_trace.status_chunk_count == 2
+            and layered_trace.presenter_drop_count == 1
+            and layered_trace.t3_dropped_thoughts == ["late"]
+            and layered_trace.engine_event_count == 3
+            and layered_trace.presenter_decision_count == 8
+            and layered_trace.final_client_status
+            == "\n\nStatus: Working\n\nStatus: Done"
+            and layered_trace.final_remy_status_lines == 2,
+            f"ok={layered_trace.ok} statusChunks={layered_trace.status_chunk_count} "
+            f"drops={layered_trace.presenter_drop_count} "
+            f"errors={layered_trace.errors}",
+        )
+        f31_glued_trace = verify_turn_trace(
+            write_unit_trace(
+                "f31-glued",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A", "Line B"],
+                client_thoughts="Line ALine B",
+                thought_chunks=2,
+                acp_sends=[
+                    {
+                        "kind": "agent_thought_chunk",
+                        "text": "Line A",
+                        "messageId": "thought-1",
+                        "source": "f21",
+                    },
+                    {
+                        "kind": "agent_thought_chunk",
+                        "text": "Line B",
+                        "messageId": "thought-1",
+                        "source": "f21",
+                    },
+                    {
+                        "kind": "agent_thought_chunk",
+                        "text": "\n\nStatus: Working",
+                        "messageId": "thought-1",
+                        "source": "f31",
+                    },
+                    {
+                        "kind": "agent_message_chunk",
+                        "text": "Answer",
+                        "messageId": "msg-1",
+                    },
+                ],
+                end_extra={"statusChunkCount": 1, "presenterDropCount": 0},
+            )
+        )
+        check(
+            "trace_verify_f31_status_still_checks_newlines",
+            not f31_glued_trace.ok
+            and f31_glued_trace.thoughts_glued
+            and f31_glued_trace.thought_chunk_count == 2
+            and f31_glued_trace.status_chunk_count == 1
+            and any(
+                "glued" in error and "newline" in error
+                for error in f31_glued_trace.errors
+            ),
+            f"ok={f31_glued_trace.ok} errors={f31_glued_trace.errors}",
+        )
         check(
             "leak_detector",
             find_sentinel_leaks("x BEGIN-Sabc123 y", ["BEGIN-Sabc123", "END-Sabc123"])
@@ -4026,11 +4463,30 @@ class MockTurnLog:
             self.last = Path(server.log_dir) / "last-turn.log"
         self.append(
             [
-                f"begin session/prompt turnId=mock{seq:04d} sessionId={sid} chatUUID={chat} "
-                f"promptLen={prompt_len} replySource=db buffering=line dbSettle=2 "
+                f"[engine] turnId={self.turn_id} obsSeq=0 begin session/prompt "
+                f"sessionId={sid} chatUUID={chat} promptLen={prompt_len} replySource=db "
+                "buffering=line dbSettle=2 "
                 "dbCompleteSettle=0.15"
+                ,
+                f"[acp] turnId={self.turn_id} obsSeq=0 send_prompt elapsedMs=1 ok=1",
+                f"[db] turnId={self.turn_id} obsSeq=0 baseline chatUUID={chat} "
+                "dbValid=1 dbIdx=1 dbPK=1 axCount=0",
             ]
         )
+
+    def layer(
+        self,
+        layer: str,
+        obs_seq: int,
+        event: str,
+        fields: str = "",
+        turn_id: Optional[str] = None,
+    ) -> None:
+        tid = turn_id if turn_id is not None else self.turn_id
+        line = f"[{layer}] turnId={tid} obsSeq={obs_seq} {event}"
+        if fields:
+            line += f" {fields}"
+        self.append([line])
 
     def append(self, lines: list[str]) -> None:
         for line in lines:
@@ -4044,8 +4500,6 @@ class MockTurnLog:
             atomic_write_text(self.path, text)
         if self.last is not None:
             atomic_write_text(self.last, text)
-        if self.server.legacy_log:
-            atomic_write_text(Path(self.server.legacy_log), text)
 
 
 class MockTurnTrace:
@@ -4057,6 +4511,7 @@ class MockTurnTrace:
         chat: str,
         prompt_len: int,
         prompt_preview: str,
+        turn_log: Optional[MockTurnLog] = None,
     ) -> None:
         self.server = server
         self.turn_id = turn_id
@@ -4067,7 +4522,12 @@ class MockTurnTrace:
         self.answer_chunks = 0
         self.thought_chunks = 0
         self.send_seq = 0
+        self.presenter_seq = 0
+        self.thought_idx = 0
+        self.answer_idx = 0
+        self.obs_seq = 1
         self.thought_order_drift = False
+        self.turn_log = turn_log
         self.enabled = bool(server.trace_dir and server.trace_content)
         if self.enabled:
             self.events.append(
@@ -4078,8 +4538,9 @@ class MockTurnTrace:
                         "chatUUID": chat,
                         "promptLen": prompt_len,
                         "promptPreview": prompt_preview,
-                        "replySourceMode": "db",
                         "traceTrigger": "env",
+                        "obsSeq": 0,
+                        "clientAdapter": "t3",
                     },
                 )
             )
@@ -4110,40 +4571,62 @@ class MockTurnTrace:
         thought_field21_count: int = 0,
         seq: int = 1,
     ) -> None:
-        if not self.enabled:
-            return
+        self.obs_seq = seq
         thought_text = "\n\n".join(thoughts)
-        self.events.append(
-            self._event(
-                "observation_change",
-                {
-                    "seq": seq,
-                    "source": "db",
-                    "lightweightAX": False,
-                    "stopVisible": True,
-                    "waitingForInput": False,
-                    "approvalTitle": None,
-                    "answer": answer,
-                    "answerLen": len(answer),
-                    "answerChangeKind": "initial" if seq == 1 else "append",
-                    "thoughts": list(thoughts),
-                    "thoughtText": thought_text,
-                    "thoughtChangeKind": "initial" if seq == 1 else "append",
-                    "completionSignal": completion,
-                    "deliveryStatus": "delivered(index:2)",
-                    "wasStopped": False,
-                    "abortReason": "",
-                    "activityBlockCount": seq,
-                    "operationCount": seq,
-                    "hasToolConsentBlock": False,
-                    "hasTaskArtifacts": False,
-                    "rowCount": 1,
-                    "latestRowPK": seq,
-                    "unknownVarints": [],
-                    "thoughtField21Count": thought_field21_count,
-                },
+        if self.enabled:
+            self.events.append(
+                self._event(
+                    "observation_change",
+                    {
+                        "seq": seq,
+                        "obsSeq": seq,
+                        "source": "db",
+                        "stopVisible": True,
+                        "waitingForInput": False,
+                        "approvalTitle": None,
+                        "answer": answer,
+                        "answerLen": len(answer),
+                        "answerChangeKind": "initial" if seq == 1 else "append",
+                        "thoughts": list(thoughts),
+                        "thoughtText": thought_text,
+                        "thoughtChangeKind": "initial" if seq == 1 else "append",
+                        "completionSignal": completion,
+                        "deliveryStatus": "delivered(index:2)",
+                        "wasStopped": False,
+                        "abortReason": "",
+                        "activityBlockCount": seq,
+                        "operationCount": seq,
+                        "hasToolConsentBlock": False,
+                        "hasTaskArtifacts": False,
+                        "rowCount": 1,
+                        "latestRowPK": seq,
+                        "unknownVarints": [],
+                        "thoughtField21Count": thought_field21_count,
+                        "remyStatusLines": [],
+                        "remyStatusCount": 0,
+                        "goalStatus": "running",
+                        "hasElicitationsBlock": False,
+                        "browserWaitingForUser": False,
+                        "remyTaskComplete": False,
+                    },
+                )
             )
-        )
+        if self.turn_log is not None:
+            self.turn_log.layer(
+                "db",
+                seq,
+                "db_change",
+                f"changed=1 src=db pk={seq} opt=1 idx=1 rows=1 act={seq} stop=1 "
+                f"comp=streaming signal=streaming deliv=delivered(index:2) "
+                f"goal=running answerLen={len(answer)} thLen={len(thought_text)} "
+                "remyLines=0 remyChars=0 consent=0 elicit=0 wait=0 err=0",
+            )
+            self.turn_log.layer(
+                "ax",
+                seq,
+                "observe",
+                "ms=2 stop=1 consent=0 src=db",
+            )
 
     def diff_holdback(self, answer: str, held_tail: str) -> None:
         if not self.enabled or not held_tail:
@@ -4159,6 +4642,7 @@ class MockTurnTrace:
                     "heldTail": held_tail,
                     "delta": "",
                     "note": f"held={len(held_tail)}",
+                    "obsSeq": self.obs_seq,
                 },
             )
         )
@@ -4177,6 +4661,7 @@ class MockTurnTrace:
                     "heldTail": "",
                     "delta": delta,
                     "note": "calm",
+                    "obsSeq": self.obs_seq,
                 },
             )
         )
@@ -4184,9 +4669,30 @@ class MockTurnTrace:
     def thought_send(self, text: str, message_id: str) -> None:
         self.client_thoughts += text
         self.thought_chunks += 1
+        self.thought_idx += 1
         if not self.enabled:
             return
         self.send_seq += 1
+        self.presenter_seq += 1
+        self.events.append(
+            self._event(
+                "presenter_decision",
+                {
+                    "seq": self.presenter_seq,
+                    "obsSeq": self.obs_seq,
+                    "client": "t3",
+                    "stream": "thought",
+                    "action": "emit",
+                    "reason": "emit",
+                    "source": "f21",
+                    "messageId": message_id,
+                    "text": text,
+                    "textLen": len(text),
+                    "cumulativeLen": len(self.client_thoughts),
+                    "reflowed": False,
+                },
+            )
+        )
         self.events.append(
             self._event(
                 "acp_send",
@@ -4198,17 +4704,55 @@ class MockTurnTrace:
                     "cumulativeLen": len(self.client_thoughts),
                     "reflowed": False,
                     "messageId": message_id,
-                    "obsSeq": 1,
+                    "obsSeq": self.obs_seq,
+                    "source": "f21",
                 },
             )
         )
+        if self.turn_log is not None:
+            self.turn_log.layer(
+                "presenter",
+                self.obs_seq,
+                "presenter_emit",
+                f"stream=thought client=t3 messageId={message_id} textLen={len(text)} "
+                f"totalLen={len(self.client_thoughts)} chunkIdx={self.thought_idx} "
+                "reflowed=0 source=f21",
+            )
+            self.turn_log.layer(
+                "acp",
+                self.obs_seq,
+                "acp_send",
+                f"kind=agent_thought_chunk messageId={message_id} textLen={len(text)} "
+                f"cumulativeLen={len(self.client_thoughts)} reflowed=0 source=f21",
+            )
 
     def answer_send(self, text: str, message_id: str) -> None:
         self.client_answer += text
         self.answer_chunks += 1
+        self.answer_idx += 1
         if not self.enabled:
             return
         self.send_seq += 1
+        self.presenter_seq += 1
+        self.events.append(
+            self._event(
+                "presenter_decision",
+                {
+                    "seq": self.presenter_seq,
+                    "obsSeq": self.obs_seq,
+                    "client": "t3",
+                    "stream": "answer",
+                    "action": "emit",
+                    "reason": "emit",
+                    "source": None,
+                    "messageId": message_id,
+                    "text": text,
+                    "textLen": len(text),
+                    "cumulativeLen": len(self.client_answer),
+                    "reflowed": False,
+                },
+            )
+        )
         self.events.append(
             self._event(
                 "acp_send",
@@ -4220,10 +4764,27 @@ class MockTurnTrace:
                     "cumulativeLen": len(self.client_answer),
                     "reflowed": False,
                     "messageId": message_id,
-                    "obsSeq": 1,
+                    "obsSeq": self.obs_seq,
+                    "source": None,
                 },
             )
         )
+        if self.turn_log is not None:
+            self.turn_log.layer(
+                "presenter",
+                self.obs_seq,
+                "presenter_emit",
+                f"stream=answer client=t3 messageId={message_id} textLen={len(text)} "
+                f"totalLen={len(self.client_answer)} chunkIdx={self.answer_idx} "
+                "reflowed=0 source=-",
+            )
+            self.turn_log.layer(
+                "acp",
+                self.obs_seq,
+                "acp_send",
+                f"kind=agent_message_chunk messageId={message_id} textLen={len(text)} "
+                f"cumulativeLen={len(self.client_answer)} reflowed=0 source=-",
+            )
 
     def permission_send(self, kind: str, text: str) -> None:
         if not self.enabled:
@@ -4241,6 +4802,7 @@ class MockTurnTrace:
                     "reflowed": False,
                     "messageId": None,
                     "obsSeq": None,
+                    "source": None,
                 },
             )
         )
@@ -4252,6 +4814,26 @@ class MockTurnTrace:
         final_db_answer: str,
         final_db_thoughts: list[str],
     ) -> None:
+        thought_text = "\n\n".join(final_db_thoughts)
+        if self.turn_log is not None:
+            phase = "stopped" if stop_reason == "cancelled" else "complete"
+            phase_reason = "clientCancel" if stop_reason == "cancelled" else because
+            self.turn_log.layer(
+                "engine",
+                self.obs_seq,
+                "phase_change",
+                f"from=streaming to={phase} reason={phase_reason}",
+            )
+            self.turn_log.layer(
+                "engine",
+                self.obs_seq,
+                "end",
+                f"stopReason={stop_reason} because={because} elapsedMs=0 polls=1 "
+                f"answerChunks={self.answer_chunks} thoughtChunks={self.thought_chunks} "
+                f"statusChunks=0 reflows=0 emittedLen={len(self.client_answer)} "
+                f"authLen={len(final_db_answer)} "
+                f"thoughtLen={len(thought_text)} src=db",
+            )
         if not self.enabled:
             return
         self.events.append(
@@ -4276,6 +4858,14 @@ class MockTurnTrace:
                     "finalActivityBlockCount": 1,
                     "finalOperationCount": 1,
                     "thoughtOrderDrift": self.thought_order_drift,
+                    "statusChunkCount": 0,
+                    "presenterDropCount": 0,
+                    "finalClientStatus": "",
+                    "finalRemyStatusLines": [],
+                    "finalGoalStatus": "done",
+                    "finalHasElicitationsBlock": False,
+                    "finalBrowserWaitingForUser": False,
+                    "finalRemyTaskComplete": False,
                 },
             )
         )
@@ -4306,7 +4896,6 @@ class MockAcpServer:
         self.pending_cv = threading.Condition()
         self.sessions: dict[str, dict[str, Any]] = {}
         self.log_dir = os.environ.get("GEMINI_TASK_ACP_LOG_DIR", "")
-        self.legacy_log = os.environ.get("GEMINI_TASK_ACP_LOG", "")
         self.trace_dir = os.environ.get("GEMINI_TASK_ACP_TRACE_DIR", "")
         self.trace_content = os.environ.get(
             "GEMINI_TASK_ACP_TRACE_CONTENT", ""
@@ -4401,8 +4990,11 @@ class MockAcpServer:
         with self.reverse_lock:
             self.reverse_id += 1
             rid = f"srv-{self.reverse_id}"
-        turn_log.append(
-            [f"permission_req session/request_permission kind={kind} optionCount=2"]
+        turn_log.layer(
+            "acp",
+            1,
+            "permission_req",
+            f"method=session/request_permission kind={kind} optionCount=2",
         )
         if trace is not None:
             trace.permission_send("permission_request", f"[{kind}] {title}")
@@ -4432,12 +5024,13 @@ class MockAcpServer:
             outcome = (resp.get("result") or {}).get("outcome") or {}
             if isinstance(outcome, dict):
                 option_id = outcome.get("optionId")
-        turn_log.append(
-            [
-                f"permission_res outcome kind={kind} optionCount=2 "
-                f"decision={'allow' if option_id and 'allow' in option_id.lower() else 'reject'} "
-                "elapsedMs=0"
-            ]
+        turn_log.layer(
+            "acp",
+            1,
+            "permission_res",
+            f"outcome=selected kind={kind} optionCount=2 "
+            f"decision={'allow' if option_id and 'allow' in option_id.lower() else 'reject'} "
+            "elapsedMs=0",
         )
         if trace is not None:
             trace.permission_send("permission_response", f"outcome={option_id or 'none'}")
@@ -4579,6 +5172,7 @@ class MockAcpServer:
                 chat,
                 prompt_len,
                 text[:120].replace("\n", " "),
+                turn_log=turn_log,
             )
 
             if scenario == "cancel_essay":
@@ -4599,27 +5193,10 @@ class MockAcpServer:
                     chunk_size=8,
                 )
                 if not completed:
-                    turn_log.append(
-                        [
-                            "cancel because=client",
-                            f"end stopReason=cancelled because=client elapsedMs=0 polls=1 "
-                            f"answerChunks=0 thoughtChunks=0 reflows=0 emittedLen={emitted} "
-                            f"authLen={emitted} thoughtLen=0 src=db",
-                        ]
-                    )
+                    turn_log.layer("engine", 1, "cancel", "because=client")
                     trace.finish("cancelled", "client", answer, [])
                     self.send({"id": rid, "result": {"stopReason": "cancelled"}})
                     return
-                turn_log.append(
-                    [
-                        f"obs opt=1 src=db stop=0 comp=complete signal=complete deliv=- goal=- "
-                        f"rows=2 answerLen={len(answer)} emittedLen={len(answer)} "
-                        f"authLen={len(answer)} held=0 thLen=0 wait=0 card=-",
-                        f"end stopReason=end_turn because=db-complete elapsedMs=0 polls=1 "
-                        f"answerChunks=1 thoughtChunks=0 reflows=0 emittedLen={len(answer)} "
-                        f"authLen={len(answer)} thoughtLen=0 src=db",
-                    ]
-                )
                 trace.finish("end_turn", "db-complete", answer, [])
                 self.send({"id": rid, "result": {"stopReason": "end_turn"}})
                 return
@@ -4754,13 +5331,6 @@ class MockAcpServer:
             trace.diff_holdback(answer, held_tail)
             trace.diff_flush(answer, held_tail or answer)
 
-            turn_log.append(
-                [
-                    f"obs opt=1 src=db stop=0 comp=complete signal=complete deliv=- goal=- "
-                    f"rows=2 answerLen={len(answer)} emittedLen=0 authLen={len(answer)} "
-                    f"held={len(answer)} thLen={thought_chars} wait=0 card=-"
-                ]
-            )
             completed, emitted = self.stream_answer(
                 sid,
                 answer,
@@ -4771,30 +5341,10 @@ class MockAcpServer:
                 chunk_size=7,
             )
             if not completed:
-                turn_log.append(
-                    [
-                        "cancel because=client",
-                        f"end stopReason=cancelled because=client elapsedMs=0 polls=1 "
-                        f"answerChunks=0 thoughtChunks=0 reflows=0 emittedLen={emitted} "
-                        f"authLen={emitted} thoughtLen=0 src=db",
-                    ]
-                )
+                turn_log.layer("engine", 1, "cancel", "because=client")
                 trace.finish("cancelled", "client", answer, thought_lines)
                 self.send({"id": rid, "result": {"stopReason": "cancelled"}})
                 return
-            answer_chunks = max(1, (len(answer) + 6) // 7)
-            turn_log.append(
-                [
-                    f"stopReason=end_turn because=db-complete obs opt=1 src=db stop=0 "
-                    f"comp=complete signal=complete deliv=- goal=- rows=2 "
-                    f"answerLen={len(answer)} emittedLen={len(answer)} authLen={len(answer)} "
-                    f"held=0 thLen={thought_chars} wait=0 card=-",
-                    f"end stopReason=end_turn because=db-complete elapsedMs=0 polls=1 "
-                    f"answerChunks={answer_chunks} thoughtChunks={thought_chunk_count} reflows=0 "
-                    f"emittedLen={len(answer)} authLen={len(answer)} "
-                    f"thoughtLen={thought_chars} src=db",
-                ]
-            )
             trace.finish("end_turn", "db-complete", answer, thought_lines)
             self.send({"id": rid, "result": {"stopReason": "end_turn"}})
 
