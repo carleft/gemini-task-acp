@@ -11,6 +11,7 @@ final class TurnTraceTests {
         try testTurnExecutorWritesHoldbackReflowAndExactClientAnswer()
         try testGoldenTraceThoughtOrderDriftAndMessageIds()
         try test2045ThoughtOrderDriftStaysFalseWhenF31StaysOutOfThoughts()
+        try testNormalizedDBParagraphsKeepExactClientAnswer()
     }
 
     func testDefaultOffCreatesZeroFiles() throws {
@@ -452,6 +453,60 @@ final class TurnTraceTests {
         XCTAssertFalse(drift, "f21-only thoughts must not report thoughtOrderDrift")
     }
 
+    func testNormalizedDBParagraphsKeepExactClientAnswer() throws {
+        let raw = "第一段**加粗**。\n第二段继续说明。\n第三段收束全文。\n"
+        let normalized = MarkdownParagraphNormalizer.normalize(raw)
+        XCTAssertEqual(normalized, "第一段**加粗**。\n\n第二段继续说明。\n\n第三段收束全文。\n")
+
+        let root = try makeTempDir("trace-paragraphs")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("home/scratch/paragraphs")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        var finished = false
+        var emitted = ""
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("home").path,
+            "GEMINI_TASK_ACP_LOG_DIR": root.path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "6",
+            "GEMINI_TASK_ACP_TRACE_CONTENT": "1",
+        ]) {
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: NormalizedParagraphDriver(markdown: normalized),
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "paragraphs"]]],
+            ])
+            let response = transport.waitForResponse(id: 3, timeout: 6)
+            finished = response != nil && response?["error"] == nil
+            emitted = transport.recordedMessageText()
+        }
+        XCTAssertTrue(finished, "normalized paragraph turn should finish")
+        XCTAssertEqual(emitted, normalized)
+        let events = try readJSONL(root.appendingPathComponent("last-trace.jsonl").path)
+        let end = events.last { $0["type"] as? String == "turn_end" }
+        XCTAssertEqual(end?["finalDbAnswer"] as? String, normalized)
+        XCTAssertEqual(end?["finalClientAnswer"] as? String, normalized)
+        let exact = end?["answerExactMatch"] as? Bool ?? ((end?["answerExactMatch"] as? NSNumber)?.boolValue ?? false)
+        XCTAssertTrue(exact, "normalized DB paragraphs must keep answerExactMatch")
+        XCTAssertEqual(end?["reflowCount"] as? Int ?? (end?["reflowCount"] as? NSNumber)?.intValue ?? -1, 0)
+    }
+
     private func makeTempDir(_ name: String) throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -476,6 +531,76 @@ final class TurnTraceTests {
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
         return (attrs?[.posixPermissions] as? NSNumber)?.intValue ?? -1
     }
+}
+
+/// Serves already-normalized DB markdown, matching `DBReplySnapshot.markdown`.
+private final class NormalizedParagraphDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.04
+    let fastPollInterval: TimeInterval = 0.04
+    private let lock = NSLock()
+    private var startedAt = Date()
+    private let markdown: String
+
+    init(markdown: String) {
+        self.markdown = markdown
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        startedAt = Date()
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_paragraphs" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        let elapsed = Date().timeIntervalSince(startedAt)
+        lock.unlock()
+        if elapsed < 0.08 {
+            return TurnObservation(
+                markdown: "",
+                stopVisible: true,
+                byteSize: 1,
+                replyFromDB: true,
+                dbCompletion: .streaming
+            )
+        }
+        let streaming = elapsed < 0.28
+        let partial: String
+        if streaming {
+            let firstBreak = markdown.range(of: "\n\n")?.lowerBound ?? markdown.endIndex
+            partial = String(markdown[..<firstBreak])
+        } else {
+            partial = markdown
+        }
+        return TurnObservation(
+            markdown: partial,
+            hasCopyResponse: false,
+            stopVisible: streaming,
+            byteSize: partial.count,
+            replyFromDB: true,
+            dbCompletion: streaming ? .streaming : .complete
+        )
+    }
+    func resolveToolCard(allow: Bool) -> Bool {
+        _ = allow
+        return true
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+    func renameFailure() -> String { "" }
 }
 
 /// Streams a long answer (tail holdback), rewrites it (candidate hold + reflow), then settles.

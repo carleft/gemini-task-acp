@@ -166,6 +166,8 @@ private struct CachedDecodedRow {
     var byteSize: Int
     var hasTaskArtifacts: Bool
     var text: String
+    /// Paragraph-normalized field-3 markdown; computed once per decode / cache entry.
+    var normalizedText: String
     var activityBlockCount: Int
     var thoughtField19Count: Int
     var thoughtField21Count: Int
@@ -404,6 +406,7 @@ final class ChatMessageDecryptor {
             byteSize: row.byteSize,
             hasTaskArtifacts: row.hasTaskArtifacts,
             text: decoded.text,
+            normalizedText: MarkdownParagraphNormalizer.normalize(decoded.text),
             activityBlockCount: decoded.activityBlockCount,
             thoughtField19Count: decoded.thoughtField19Count,
             thoughtField21Count: decoded.thoughtField21Count,
@@ -433,8 +436,10 @@ final class ChatMessageDecryptor {
 
     private func combine(_ rows: [CachedDecodedRow]) -> DBReplySnapshot {
         let latest = rows[rows.count - 1]
+        // Per-row normalization (cached on decode) prevents an unclosed fence in one row
+        // from suppressing breaks in subsequent rows when rows are joined.
         let markdown = rows
-            .map(\.text)
+            .map(\.normalizedText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n")
         let thoughtText = combinedThoughtText(rows)
