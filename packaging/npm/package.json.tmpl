@@ -1,0 +1,43 @@
+{
+  "name": "gemini-task-acp",
+  "version": "{{VERSION}}",
+  "geminiTaskAcp": {
+    "sha256": "{{SHA256}}"
+  },
+  "description": "Agent Client Protocol server that drives the Gemini macOS app",
+  "license": "UNLICENSED",
+  "keywords": [
+    "acp",
+    "agent-client-protocol",
+    "gemini",
+    "cli",
+    "macos"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/carleft/gemini-task-acp.git"
+  },
+  "homepage": "https://github.com/carleft/gemini-task-acp",
+  "bugs": {
+    "url": "https://github.com/carleft/gemini-task-acp/issues"
+  },
+  "os": [
+    "darwin"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "gemini-task-acp": "bin/gemini-task-acp.js"
+  },
+  "scripts": {
+    "postinstall": "node scripts/postinstall.js"
+  },
+  "files": [
+    "bin",
+    "scripts"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

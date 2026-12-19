@@ -1,0 +1,81 @@
+import Foundation
+
+func withEnvironment(
+    _ values: [String: String],
+    clearing extra: [String] = [],
+    _ body: () throws -> Void
+) rethrows {
+    var saved: [String: String] = [:]
+    let keys = Set(values.keys).union(extra)
+    for key in keys {
+        if let existing = getenv(key) {
+            saved[key] = String(cString: existing)
+        }
+    }
+    for key in extra where values[key] == nil {
+        unsetenv(key)
+    }
+    for (key, value) in values {
+        setenv(key, value, 1)
+    }
+    defer {
+        for key in keys {
+            if let previous = saved[key] {
+                setenv(key, previous, 1)
+            } else {
+                unsetenv(key)
+            }
+        }
+    }
+    try body()
+}
+
+final class RecordingTransport: AcpTransport {
+    private let lock = NSLock()
+    private var responses: [String: [String: Any]] = [:]
+    private var updates: [[String: Any]] = []
+    private let signal = DispatchSemaphore(value: 0)
+
+    func readMessage() -> [String: Any]? { nil }
+
+    func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+
+    func respond(id: Any, result: Any) {
+        lock.lock()
+        responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
+        lock.unlock()
+        signal.signal()
+    }
+
+    func respondError(id: Any, code: Int, message: String) {
+        lock.lock()
+        responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
+        lock.unlock()
+        signal.signal()
+    }
+
+    func notify(method: String, params: [String: Any]) {
+        lock.lock()
+        updates.append(["method": method, "params": params])
+        lock.unlock()
+    }
+
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
+        nil
+    }
+
+    func response(id: Any) -> [String: Any]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return responses[JsonRpcTransport.idKey(id)]
+    }
+
+    func waitForResponse(id: Any, timeout: TimeInterval) -> [String: Any]? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let found = response(id: id) { return found }
+            _ = signal.wait(timeout: .now() + 0.05)
+        }
+        return response(id: id)
+    }
+}
