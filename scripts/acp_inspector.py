@@ -348,6 +348,7 @@ PRESENTER_STREAM_CN = {
 PRESENTER_DROP_REASON_CN = {
     "late_thought_after_answer": "正文已发后才到达的思考",
     "late_status_after_answer": "正文已发后才到达的状态",
+    "duplicate_cross_source": "与另一来源（f21/f31）步骤文案重复",
     "duplicate_status": "重复状态",
     "empty_status": "空状态",
 }
@@ -356,6 +357,7 @@ ENGINE_EVENT_CN = {
     "phase_change": "阶段切换",
     "flush": "刷新尾部",
     "finish": "完成收尾",
+    "turn_ended": "回合结束",
     "confirm_read": "确认读取",
     "cancel": "取消回合",
     "fail": "失败",
@@ -2153,6 +2155,7 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
     presenter_decisions = 0
     engine_events = 0
     acp_send_events: list[dict[str, Any]] = []
+    dropped_thought_decisions: list[dict[str, Any]] = []
     last_elapsed = 0
     for ev in events:
         ev_type = ev.get("type")
@@ -2180,6 +2183,16 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
             presenter_decisions += 1
             if str(ev.get("action") or "") == "drop":
                 presenter_drops += 1
+                if str(ev.get("stream") or "") == "thought":
+                    dropped_thought_decisions.append(
+                        {
+                            "action": "drop",
+                            "stream": "thought",
+                            "reason": str(ev.get("reason") or ""),
+                            "source": ev.get("source"),
+                            "text": str(ev.get("text") or ""),
+                        }
+                    )
         val = as_int(ev.get("elapsedMs"))
         if val is not None:
             last_elapsed = val
@@ -2255,6 +2268,7 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
             client_thoughts_text,
             thought_chunks_for_consistency,
             explicit_drift if isinstance(explicit_drift, bool) else None,
+            excluded_lines=collect_t3_dropped_f21_thoughts(dropped_thought_decisions),
         )
         meta["thoughts_exact_match"] = thought_consistency["exact_match"]
         meta["thoughts_glued"] = thought_consistency["glued"]
@@ -2545,16 +2559,20 @@ def compute_thoughts_diff(previous: list[str], current: list[str]) -> dict[str, 
     }
 
 
-def collect_t3_dropped_late_f21_thoughts(
+T3_EXPECTED_DROP_REASONS = ("late_thought_after_answer", "duplicate_cross_source")
+
+
+def collect_t3_dropped_f21_thoughts(
     presenter_decisions: list[dict[str, Any]],
 ) -> list[str]:
+    """f21 thoughts T3 drops by design: late after answer or cross-source duplicate."""
     dropped: list[str] = []
     for item in presenter_decisions:
         if item.get("action") != "drop":
             continue
         if item.get("stream") != "thought":
             continue
-        if item.get("reason") != "late_thought_after_answer":
+        if item.get("reason") not in T3_EXPECTED_DROP_REASONS:
             continue
         source = str(item.get("source") or "f21")
         if source not in ("f21", "-", ""):
@@ -2563,6 +2581,24 @@ def collect_t3_dropped_late_f21_thoughts(
         if text:
             dropped.append(text)
     return dropped
+
+
+def append_client_chunk(
+    existing: str,
+    text: str,
+    message_id: str | None,
+    previous_message_id: str | None,
+) -> str:
+    """Mirror TurnTrace.appendClientChunk: same messageId appends, distinct joins with blank line."""
+    if not existing:
+        return text
+    if previous_message_id is not None and message_id is not None:
+        if previous_message_id == message_id:
+            return existing + text
+        return existing + "\n\n" + text
+    if previous_message_id is None and message_id is None:
+        return existing + text
+    return existing + "\n\n" + text
 
 
 def analyze_thought_consistency(
@@ -2817,10 +2853,10 @@ def detect_trace_anomalies(
                     {
                         "severity": "info",
                         "code": "thoughts_t3_expected_drop",
-                        "title": "T3 预期丢弃的正文后思考",
+                        "title": "T3 预期丢弃的思考（正文后到达 / 跨来源重复）",
                         "detail": (
                             "T3 呈现器按设计丢弃了 "
-                            f"{len(dropped_set)} 条正文后才到达的 f21 思考，"
+                            f"{len(dropped_set)} 条 f21 思考（正文后才到达或与 f31 状态步骤文案重复），"
                             "DB 最终摘要仍包含这些行。"
                         ),
                     }
@@ -3258,6 +3294,10 @@ def analyze_trace(
     client_answer = ""
     client_thoughts = ""
     client_status = ""
+    last_thought_message_id: str | None = None
+    last_status_message_id: str | None = None
+    client_thoughts_raw_len = 0
+    client_status_raw_len = 0
     obs_ts_by_seq: dict[str, float | None] = {}
     last_obs_ts: float | None = None
     last_obs_event: dict[str, Any] = {}
@@ -3652,15 +3692,33 @@ def analyze_trace(
                 client_answer += text
             elif kind == "agent_thought_chunk":
                 if is_status:
-                    client_status += text
+                    client_status = append_client_chunk(
+                        client_status,
+                        text,
+                        message_id,
+                        last_status_message_id,
+                    )
+                    last_status_message_id = message_id
+                    client_status_raw_len += len(text)
                 else:
-                    client_thoughts += text
+                    client_thoughts = append_client_chunk(
+                        client_thoughts,
+                        text,
+                        message_id,
+                        last_thought_message_id,
+                    )
+                    last_thought_message_id = message_id
+                    client_thoughts_raw_len += len(text)
             cumulative_matches = None
             if cumulative_len is not None:
                 if kind == "agent_message_chunk":
                     actual = len(client_answer)
                 elif kind == "agent_thought_chunk":
-                    actual = len(client_status) if is_status else len(client_thoughts)
+                    actual = (
+                        client_status_raw_len
+                        if is_status
+                        else client_thoughts_raw_len
+                    )
                 else:
                     actual = cumulative_len
                 cumulative_matches = actual == cumulative_len
@@ -3794,6 +3852,7 @@ def analyze_trace(
                 final_client_thoughts_text,
                 thought_chunks_for_end,
                 explicit_drift_bool,
+                excluded_lines=collect_t3_dropped_f21_thoughts(presenter_decisions),
             )
             thoughts_exact = thought_consistency["exact_match"]
             if thought_consistency["glued"]:
@@ -4032,7 +4091,7 @@ def analyze_trace(
         if turn_end_info is not None
         else None
     )
-    dropped_thought_lines = collect_t3_dropped_late_f21_thoughts(presenter_decisions)
+    dropped_thought_lines = collect_t3_dropped_f21_thoughts(presenter_decisions)
     client_adapter = str(begin.get("clientAdapter") or "")
     thought_consistency = analyze_thought_consistency(
         db_thoughts,
@@ -4066,11 +4125,16 @@ def analyze_trace(
         if not chunk_text:
             continue
         chunk_source = item.get("source")
-        chunk_message_id = item.get("messageId")
+        chunk_message_id = item.get("message_id")
+        # T3 now uses a distinct messageId per independent step (joined with
+        # "\n\n" by TurnTrace), and reuses one messageId only for incremental
+        # streaming appends. Both are legitimate, so only legacy chunks without
+        # any messageId keep the separator heuristic.
         if (
             chunk_source != "f31"
             and prev_thought_chunk_text
-            and prev_thought_chunk_message_id == chunk_message_id
+            and chunk_message_id is None
+            and prev_thought_chunk_message_id is None
             and not prev_thought_chunk_text.endswith("\n")
             and not chunk_text.startswith("\n")
         ):
@@ -5122,9 +5186,11 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
     client_answer = ""
     client_thoughts = ""
     client_status = ""
+    last_thought_message_id: str | None = None
+    last_status_message_id: str | None = None
 
     def handle_line(raw: str) -> None:
-        nonlocal prev_answer, prev_thoughts, last_obs_ts, client_answer, client_thoughts, client_status
+        nonlocal prev_answer, prev_thoughts, last_obs_ts, client_answer, client_thoughts, client_status, last_thought_message_id, last_status_message_id
         raw = raw.strip()
         if not raw:
             return
@@ -5144,6 +5210,8 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
             client_answer = ""
             client_thoughts = ""
             client_status = ""
+            last_thought_message_id = None
+            last_status_message_id = None
             print(
                 f"\n── 新回合 turnId={event.get('turnId', '-')} "
                 f"本机 {fmt_local_time(event.get('ts'))} "
@@ -5303,9 +5371,21 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
                 client_answer += text
             elif kind == "agent_thought_chunk":
                 if is_status:
-                    client_status += text
+                    client_status = append_client_chunk(
+                        client_status,
+                        text,
+                        event.get("messageId"),
+                        last_status_message_id,
+                    )
+                    last_status_message_id = event.get("messageId")
                 else:
-                    client_thoughts += text
+                    client_thoughts = append_client_chunk(
+                        client_thoughts,
+                        text,
+                        event.get("messageId"),
+                        last_thought_message_id,
+                    )
+                    last_thought_message_id = event.get("messageId")
             message_id = event.get("messageId")
             id_suffix = (
                 f"，id={message_id}"
@@ -5673,10 +5753,12 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
                 if is_drop
                 else ""
             )
+            reason_raw = str(frame.get("reason") or "-")
+            reason_cn = PRESENTER_DROP_REASON_CN.get(reason_raw, reason_raw)
             decision_tags = (
                 f'<span class="trace-tag">stream {esc(frame.get("stream") or "-")}</span>'
                 f'<span class="trace-tag">client {esc(frame.get("client") or "-")}</span>'
-                f'<span class="trace-tag">reason {esc(frame.get("reason") or "-")}</span>'
+                f'<span class="trace-tag">reason {esc(reason_raw)}（{esc(reason_cn)}）</span>'
                 f'<span class="trace-tag">source {esc(frame.get("source") or "-")}</span>'
                 f'<span class="trace-tag">id:{esc(frame.get("message_id") or "-")}</span>'
                 f'<span class="trace-tag">增量 {esc(frame.get("text_len"))} 字</span>'
@@ -6377,7 +6459,7 @@ function renderStepRow(step) {
   (step.presenter_decisions || []).forEach(pd => {
     const isDrop = pd.action === 'drop';
     const streamLabel = {thought:'思考', status:'状态', answer:'正文'}[pd.stream] || pd.stream || '-';
-    const reasonLabel = {late_thought_after_answer:'正文已发后才到达的思考', late_status_after_answer:'正文已发后才到达的状态', duplicate_status:'重复状态', empty_status:'空状态'}[pd.reason] || pd.reason || '-';
+    const reasonLabel = {late_thought_after_answer:'正文已发后才到达的思考', late_status_after_answer:'正文已发后才到达的状态', duplicate_cross_source:'与另一来源（f21/f31）步骤文案重复', duplicate_status:'重复状态', empty_status:'空状态'}[pd.reason] || pd.reason || '-';
     let head = '<span class="' + (isDrop ? 'step-tag bad' : 'step-tag ok') + '">'
       + (isDrop ? '⛔ 呈现器丢弃 ' : '🎯 呈现器发送 ') + esc(streamLabel) + '块</span>'
       + '<span class="muted">client=' + esc(pd.client || '-') + ' source=' + esc(pd.source || '-') + '</span>'
@@ -6996,11 +7078,11 @@ def run_self_tests() -> int:
         "2026-12-20T01:00:00.200Z +00200ms [db] turnId=layered1 obsSeq=2 db_change changed=1 src=db pk=300 opt=1 idx=2 rows=1 act=1 stop=1 comp=streaming signal=streaming deliv=delivered(index:2) goal=running answerLen=0 emittedLen=0 authLen=0 held=0 thLen=0 remyLines=2 remyChars=30 consent=0 elicit=0 wait=0 err=0 v=2:2,10:2,16:2,32:1,37:0",
         "2026-12-20T01:00:00.300Z +00300ms [engine] turnId=layered1 obsSeq=2 phase_change from=waiting to=streaming reason=first_chunk",
         "2026-12-20T01:00:00.400Z +00400ms [engine] turnId=layered1 obsSeq=2 diff_decision kind=hold stream=answer shared=0 prevEmitted=0 curLen=6 emittedLen=0 authLen=6 held=6 flushedChars=0 reason=holdback reflow=0",
-        "2026-12-20T01:00:00.500Z +00500ms [presenter] turnId=layered1 obsSeq=2 presenter_emit stream=thought client=t3 messageId=thought-1 textLen=9 totalLen=9 chunkIdx=1 reflowed=0 source=f21",
-        "2026-12-20T01:00:00.600Z +00600ms [presenter] turnId=layered1 obsSeq=2 presenter_emit stream=status client=t3 messageId=thought-1 textLen=20 totalLen=20 chunkIdx=1 reflowed=0 source=f31",
-        "2026-12-20T01:00:00.700Z +00700ms [presenter] turnId=layered1 obsSeq=2 presenter_drop stream=thought client=t3 reason=late_thought_after_answer textLen=4 source=f21 messageId=thought-1",
-        "2026-12-20T01:00:00.800Z +00800ms [acp] turnId=layered1 obsSeq=2 acp_send kind=agent_thought_chunk messageId=thought-1 textLen=9 cumulativeLen=9 reflowed=0 source=f21",
-        "2026-12-20T01:00:00.850Z +00850ms [acp] turnId=layered1 obsSeq=2 acp_send kind=agent_thought_chunk messageId=thought-1 textLen=20 cumulativeLen=20 reflowed=0 source=f31",
+        "2026-12-20T01:00:00.500Z +00500ms [presenter] turnId=layered1 obsSeq=2 presenter_emit stream=thought client=t3 messageId=thought-t1-layered1-1 textLen=9 totalLen=9 chunkIdx=1 reflowed=0 source=f21",
+        "2026-12-20T01:00:00.600Z +00600ms [presenter] turnId=layered1 obsSeq=2 presenter_emit stream=status client=t3 messageId=thought-t1-layered1-2 textLen=20 totalLen=20 chunkIdx=1 reflowed=0 source=f31",
+        "2026-12-20T01:00:00.700Z +00700ms [presenter] turnId=layered1 obsSeq=2 presenter_drop stream=thought client=t3 reason=late_thought_after_answer textLen=4 source=f21 messageId=thought-t1-layered1-1",
+        "2026-12-20T01:00:00.800Z +00800ms [acp] turnId=layered1 obsSeq=2 acp_send kind=agent_thought_chunk messageId=thought-t1-layered1-1 textLen=9 cumulativeLen=9 reflowed=0 source=f21",
+        "2026-12-20T01:00:00.850Z +00850ms [acp] turnId=layered1 obsSeq=2 acp_send kind=agent_thought_chunk messageId=thought-t1-layered1-2 textLen=20 cumulativeLen=20 reflowed=0 source=f31",
         "2026-12-20T01:00:00.900Z +00900ms [acp] turnId=layered1 obsSeq=2 acp_send kind=agent_message_chunk messageId=msg-1 textLen=6 cumulativeLen=6 reflowed=0 source=-",
         "2026-12-20T01:00:01.000Z +01000ms [acp] turnId=layered1 obsSeq=2 permission_req method=session/request_permission kind=execute optionCount=2",
         "2026-12-20T01:00:01.100Z +01100ms [acp] turnId=layered1 obsSeq=2 permission_res outcome=selected decision=allow kind=execute optionCount=2 elapsedMs=100",
@@ -7103,6 +7185,23 @@ def run_self_tests() -> int:
         "正文已发后才到达的思考"
         in translate_event(parse_line(layered_lines[9], 10), False),
         "layered presenter_drop reason translated",
+    )
+    cross_source_drop = parse_line(
+        "2026-12-20T01:00:00.710Z +00710ms [presenter] turnId=layered1 obsSeq=2 "
+        "presenter_drop stream=thought client=t3 reason=duplicate_cross_source "
+        "textLen=9 source=f21 messageId=thought-t1-layered1-1",
+        1,
+    )
+    check(
+        cross_source_drop is not None
+        and "与另一来源（f21/f31）步骤文案重复"
+        in translate_event(cross_source_drop, False),
+        "duplicate_cross_source presenter_drop reason translated",
+    )
+    check(
+        ENGINE_EVENT_CN.get("turn_ended") == "回合结束"
+        and ENGINE_EVENT_CN.get("finish") == "完成收尾",
+        "turn_ended and finish engine events translated",
     )
     check(
         "状态块 1" in translate_event(parse_line(layered_lines[20], 21), False),
@@ -7242,17 +7341,17 @@ def run_self_tests() -> int:
             "2026-12-20T09:09:20.593Z +12100ms [db] turnId=layered1 obsSeq=3 db_change changed=1 src=db pk=300 opt=2 idx=2 rows=1 act=3 stop=1 comp=streaming signal=streaming deliv=delivered(index:2) goal=running answerLen=0 emittedLen=0 authLen=0 held=0 thLen=35 remyLines=2 remyChars=30 consent=0 elicit=0 wait=0 err=0 v=2:2,10:2,16:2,32:1,37:0",
             "2026-12-20T09:09:20.693Z +12200ms [engine] turnId=layered1 obsSeq=3 phase_change from=waiting to=streaming reason=first_chunk",
             "2026-12-20T09:09:20.793Z +12300ms [engine] turnId=layered1 obsSeq=3 diff_decision kind=hold stream=answer shared=0 prevEmitted=0 curLen=6 emittedLen=0 authLen=6 held=6 flushedChars=0 reason=holdback reflow=0",
-            "2026-12-20T09:09:20.843Z +12350ms [presenter] turnId=layered1 obsSeq=3 presenter_emit stream=thought client=t3 messageId=thought-1 textLen=35 totalLen=35 chunkIdx=1 reflowed=0 source=f21",
-            "2026-12-20T09:09:20.893Z +12400ms [acp] turnId=layered1 obsSeq=3 acp_send kind=agent_thought_chunk messageId=thought-1 textLen=35 cumulativeLen=35 reflowed=0 source=f21",
+            "2026-12-20T09:09:20.843Z +12350ms [presenter] turnId=layered1 obsSeq=3 presenter_emit stream=thought client=t3 messageId=thought-t1-layered1-1 textLen=35 totalLen=35 chunkIdx=1 reflowed=0 source=f21",
+            "2026-12-20T09:09:20.893Z +12400ms [acp] turnId=layered1 obsSeq=3 acp_send kind=agent_thought_chunk messageId=thought-t1-layered1-1 textLen=35 cumulativeLen=35 reflowed=0 source=f21",
             "2026-12-20T09:09:33.493Z +25000ms [db] turnId=layered1 obsSeq=4 db_change changed=1 src=db pk=300 opt=3 idx=2 rows=1 act=4 stop=1 comp=streaming signal=streaming deliv=delivered(index:2) goal=running answerLen=0 emittedLen=0 authLen=0 held=0 thLen=80 remyLines=2 remyChars=30 consent=0 elicit=0 wait=0 err=0 v=2:2,10:2,16:2,32:1,37:0",
             "2026-12-20T09:09:45.593Z +37100ms [db] turnId=layered1 obsSeq=5 db_change changed=1 src=db pk=300 opt=4 idx=2 rows=1 act=5 stop=1 comp=streaming signal=streaming deliv=delivered(index:2) goal=running answerLen=0 emittedLen=0 authLen=0 held=0 thLen=80 remyLines=2 remyChars=30 consent=0 elicit=0 wait=0 err=0 v=2:2,10:2,16:2,32:1,37:0",
-            "2026-12-20T09:09:45.643Z +37150ms [presenter] turnId=layered1 obsSeq=5 presenter_emit stream=status client=t3 messageId=thought-1 textLen=20 totalLen=20 chunkIdx=1 reflowed=0 source=f31",
-            "2026-12-20T09:09:45.693Z +37200ms [acp] turnId=layered1 obsSeq=5 acp_send kind=agent_thought_chunk messageId=thought-1 textLen=20 cumulativeLen=20 reflowed=0 source=f31",
+            "2026-12-20T09:09:45.643Z +37150ms [presenter] turnId=layered1 obsSeq=5 presenter_emit stream=status client=t3 messageId=thought-t1-layered1-2 textLen=20 totalLen=20 chunkIdx=1 reflowed=0 source=f31",
+            "2026-12-20T09:09:45.693Z +37200ms [acp] turnId=layered1 obsSeq=5 acp_send kind=agent_thought_chunk messageId=thought-t1-layered1-2 textLen=20 cumulativeLen=20 reflowed=0 source=f31",
             "2026-12-20T09:09:47.493Z +39000ms [db] turnId=layered1 obsSeq=6 db_change changed=1 src=db pk=300 opt=5 idx=2 rows=1 act=5 stop=1 comp=streaming signal=streaming deliv=delivered(index:2) goal=running answerLen=6 emittedLen=0 authLen=6 held=6 thLen=80 remyLines=2 remyChars=30 consent=0 elicit=0 wait=0 err=0 v=2:2,10:2,16:2,32:1,37:0",
             "2026-12-20T09:09:47.543Z +39050ms [engine] turnId=layered1 obsSeq=6 diff_decision kind=holdback_flush stream=answer shared=0 prevEmitted=0 curLen=6 emittedLen=6 authLen=6 held=0 flushedChars=6 reason=calm reflow=0",
             "2026-12-20T09:09:47.593Z +39100ms [presenter] turnId=layered1 obsSeq=6 presenter_emit stream=answer client=t3 messageId=msg-1 textLen=6 totalLen=6 chunkIdx=1 reflowed=0 source=-",
             "2026-12-20T09:09:47.643Z +39150ms [acp] turnId=layered1 obsSeq=6 acp_send kind=agent_message_chunk messageId=msg-1 textLen=6 cumulativeLen=6 reflowed=0 source=-",
-            "2026-12-20T09:09:47.693Z +39200ms [presenter] turnId=layered1 obsSeq=6 presenter_drop stream=thought client=t3 reason=late_thought_after_answer textLen=4 source=f21 messageId=thought-1",
+            "2026-12-20T09:09:47.693Z +39200ms [presenter] turnId=layered1 obsSeq=6 presenter_drop stream=thought client=t3 reason=late_thought_after_answer textLen=4 source=f21 messageId=thought-t1-layered1-1",
             "2026-12-20T09:09:47.793Z +39300ms [engine] turnId=layered1 obsSeq=6 diff_decision kind=reflow stream=answer shared=2 prevEmitted=6 curLen=6 emittedLen=6 authLen=6 held=0 flushedChars=0 reason=reflow reflow=1",
             "2026-12-20T09:09:47.893Z +39400ms [acp] turnId=layered1 obsSeq=6 permission_req method=session/request_permission kind=execute optionCount=2",
             "2026-12-20T09:09:47.993Z +39500ms [acp] turnId=layered1 obsSeq=6 permission_res outcome=selected decision=allow kind=execute optionCount=2 elapsedMs=100",
@@ -7695,53 +7794,53 @@ def run_self_tests() -> int:
                 "v": 1, "type": "presenter_decision", "ts": make_stamp(real_base, 160),
                 "elapsedMs": 160, "turnId": "layered1", "seq": 1, "obsSeq": 1,
                 "client": "t3", "stream": "thought", "action": "emit", "reason": "emit",
-                "source": "f21", "messageId": "thought-1", "text": "Thought A",
+                "source": "f21", "messageId": "thought-t1-layered1-1", "text": "Thought A",
                 "textLen": 9, "cumulativeLen": 9, "reflowed": False,
             },
             {
                 "v": 1, "type": "presenter_decision", "ts": make_stamp(real_base, 170),
                 "elapsedMs": 170, "turnId": "layered1", "seq": 2, "obsSeq": 1,
                 "client": "t3", "stream": "status", "action": "emit", "reason": "emit",
-                "source": "f31", "messageId": "thought-1",
-                "text": "\n\nStatus: Searching\n", "textLen": 20,
-                "cumulativeLen": 20, "reflowed": False,
+                "source": "f31", "messageId": "thought-t1-layered1-3",
+                "text": "Status: Searching", "textLen": 17,
+                "cumulativeLen": 17, "reflowed": False,
             },
             {
                 "v": 1, "type": "presenter_decision", "ts": make_stamp(real_base, 180),
                 "elapsedMs": 180, "turnId": "layered1", "seq": 3, "obsSeq": 1,
                 "client": "t3", "stream": "thought", "action": "drop",
                 "reason": "late_thought_after_answer", "source": "f21",
-                "messageId": "thought-1", "text": "late", "textLen": 4,
-                "cumulativeLen": 20, "reflowed": False,
+                "messageId": "thought-t1-layered1-1", "text": "late", "textLen": 4,
+                "cumulativeLen": 17, "reflowed": False,
             },
             {
                 "v": 1, "type": "presenter_decision", "ts": make_stamp(real_base, 190),
                 "elapsedMs": 190, "turnId": "layered1", "seq": 4, "obsSeq": 1,
                 "client": "t3", "stream": "status", "action": "drop",
                 "reason": "duplicate_status", "source": "f31",
-                "messageId": "thought-1", "text": "Status: Searching",
-                "textLen": 18, "cumulativeLen": 20, "reflowed": False,
+                "messageId": "thought-t1-layered1-3", "text": "Status: Searching",
+                "textLen": 17, "cumulativeLen": 17, "reflowed": False,
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 1100),
                 "elapsedMs": 1100, "turnId": "layered1", "seq": 1,
                 "kind": "agent_thought_chunk", "text": "Thought A",
                 "deltaLen": 9, "cumulativeLen": 9, "reflowed": False,
-                "obsSeq": 1, "messageId": "thought-1", "source": "f21",
+                "obsSeq": 1, "messageId": "thought-t1-layered1-1", "source": "f21",
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 1110),
                 "elapsedMs": 1110, "turnId": "layered1", "seq": 2,
-                "kind": "agent_thought_chunk", "text": "\n\nThought B",
-                "deltaLen": 11, "cumulativeLen": 20, "reflowed": False,
-                "obsSeq": 1, "messageId": "thought-1", "source": "f21",
+                "kind": "agent_thought_chunk", "text": "Thought B",
+                "deltaLen": 9, "cumulativeLen": 18, "reflowed": False,
+                "obsSeq": 1, "messageId": "thought-t1-layered1-2", "source": "f21",
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 1120),
                 "elapsedMs": 1120, "turnId": "layered1", "seq": 3,
-                "kind": "agent_thought_chunk", "text": "\n\nStatus: Searching\n",
-                "deltaLen": 20, "cumulativeLen": 20, "reflowed": False,
-                "obsSeq": 1, "messageId": "thought-1", "source": "f31",
+                "kind": "agent_thought_chunk", "text": "Status: Searching",
+                "deltaLen": 17, "cumulativeLen": 17, "reflowed": False,
+                "obsSeq": 1, "messageId": "thought-t1-layered1-3", "source": "f31",
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 1130),
@@ -7762,6 +7861,19 @@ def run_self_tests() -> int:
                 "event": "finish", "phase": "finish", "emittedLen": 6,
                 "authoritativeLen": 6,
             },
+            {
+                "v": 1, "type": "engine_event", "ts": make_stamp(real_base, 1270),
+                "elapsedMs": 1270, "turnId": "layered1", "obsSeq": 1,
+                "event": "phase_change", "fromPhase": "finish",
+                "toPhase": "complete", "phase": "complete",
+                "reason": "db-complete",
+            },
+            {
+                "v": 1, "type": "engine_event", "ts": make_stamp(real_base, 1280),
+                "elapsedMs": 1280, "turnId": "layered1", "obsSeq": 1,
+                "event": "turn_ended", "phase": "complete",
+                "reason": "db-complete",
+            },
             trace_end(
                 real_base, "layered1", 1300,
                 db_answer="Answer",
@@ -7777,7 +7889,7 @@ def run_self_tests() -> int:
                 drift=False,
                 status_chunks=1,
                 drops=2,
-                final_status="\n\nStatus: Searching\n",
+                final_status="Status: Searching",
                 remy=["正在检索", "整理结果"],
                 goal="done",
                 remy_complete=True,
@@ -7839,11 +7951,11 @@ def run_self_tests() -> int:
         check(
             real_trace["acp_sends"][3]["client_answer_after"] == "Answer"
             and real_trace["acp_sends"][1]["client_thoughts_after"] == "Thought A\n\nThought B"
-            and real_trace["acp_sends"][2]["client_status_after"] == "\n\nStatus: Searching\n",
+            and real_trace["acp_sends"][2]["client_status_after"] == "Status: Searching",
             "trace running client-assembled text separates f21 thoughts and f31 status",
         )
         check(
-            real_trace["acp_sends"][0]["message_id"] == "thought-1"
+            real_trace["acp_sends"][0]["message_id"] == "thought-t1-layered1-1"
             and real_trace["acp_sends"][0]["source"] == "f21"
             and real_trace["acp_sends"][2]["source"] == "f31"
             and real_trace["acp_sends"][3]["source"] is None,
@@ -7864,7 +7976,8 @@ def run_self_tests() -> int:
         real_export = render_trace_report_html(real_trace)
         check(
             "f21=2" in real_export
-            and "id:thought-1" in real_export
+            and "id:thought-t1-layered1-1" in real_export
+            and "id:thought-t1-layered1-3" in real_export
             and "f31 状态进度" in real_export
             and "因果链" in real_export
             and "⚙️ 引擎事件" in real_export
@@ -7872,6 +7985,7 @@ def run_self_tests() -> int:
             and "⛔ 丢弃" in real_export
             and "late_thought_after_answer" in real_export
             and "duplicate_status" in real_export
+            and "回合结束" in real_export
             and "Remy 状态 2 行" in real_export,
             "trace HTML export shows f21/f31, messageId, causal chain, engine events, presenter drops and Remy",
         )
@@ -7906,13 +8020,13 @@ def run_self_tests() -> int:
             and lt_summary["statusChunkCount"] == 1
             and lt_summary["presenter_drop_count"] == 2
             and lt_summary["presenterDrops"] == 2
-            and lt_summary["final_client_status"] == "\n\nStatus: Searching\n"
-            and lt_summary["finalClientStatus"] == "\n\nStatus: Searching\n"
+            and lt_summary["final_client_status"] == "Status: Searching"
+            and lt_summary["finalClientStatus"] == "Status: Searching"
             and lt_summary["final_remy_status_lines"] == 2
             and lt_summary["finalRemyStatusLines"] == 2
             and lt_summary["final_goal_status"] == "done"
-            and lt_summary["engine_event_count"] == 3
-            and len(lt_summary["engineEvents"]) == 3
+            and lt_summary["engine_event_count"] == 5
+            and len(lt_summary["engineEvents"]) == 5
             and lt_summary["presenter_decision_count"] == 4
             and len(lt_summary["presenterDecisions"]) == 4,
             "layered trace summary exposes new schema fields",
@@ -7929,7 +8043,7 @@ def run_self_tests() -> int:
             and lt_comparison["presenter_drop_count"] == 2
             and lt_comparison["final_remy_status_lines"] == 2
             and lt_comparison["final_remy_task_complete"] is True
-            and lt_comparison["engine_event_count"] == 3
+            and lt_comparison["engine_event_count"] == 5
             and lt_comparison["presenter_decision_count"] == 4,
             "layered trace comparison exposes f21/f31 separation and status/drop counts",
         )
@@ -7954,7 +8068,15 @@ def run_self_tests() -> int:
         real_steps = real_trace["paired_steps"]
         check(
             [step["kind"] for step in real_steps]
-            == ["db_change", "engine_event", "engine_event", "engine_event", "turn_end"],
+            == [
+                "db_change",
+                "engine_event",
+                "engine_event",
+                "engine_event",
+                "engine_event",
+                "engine_event",
+                "turn_end",
+            ],
             f"paired_steps groups db_change, engine events and turn_end: {[s['kind'] for s in real_steps]}",
         )
         check(
@@ -7986,6 +8108,15 @@ def run_self_tests() -> int:
                 for item in real_trace["engine_events"]
             )
             and any(
+                item["event"] == "phase_change"
+                and item["to_phase"] == "complete"
+                for item in real_trace["engine_events"]
+            )
+            and any(
+                item["event"] == "turn_ended"
+                for item in real_trace["engine_events"]
+            )
+            and any(
                 item["action"] == "drop" and item["reason"] == "duplicate_status"
                 for item in real_trace["presenter_decisions"]
             ),
@@ -8005,10 +8136,10 @@ def run_self_tests() -> int:
             lt_meta["client_adapter"] == "t3"
             and lt_meta["status_chunk_count"] == 1
             and lt_meta["presenter_drop_count"] == 2
-            and lt_meta["final_client_status"] == "\n\nStatus: Searching\n"
+            and lt_meta["final_client_status"] == "Status: Searching"
             and lt_meta["final_remy_status_lines"] == 2
             and lt_meta["final_goal_status"] == "done"
-            and lt_meta["engine_event_count"] == 3
+            and lt_meta["engine_event_count"] == 5
             and lt_meta["presenter_decision_count"] == 4,
             "read_trace_meta exposes layered trace metadata",
         )
@@ -8539,6 +8670,247 @@ def run_self_tests() -> int:
                 for item in drift_explicit_trace["anomalies"]
             ),
             "explicit turn_end thoughtOrderDrift is honored",
+        )
+
+        # --- T3 per-step messageIds + duplicate_cross_source + streaming append ---
+        step_base = datetime(2026, 12, 20, 13, 30, 0, tzinfo=timezone.utc)
+        step_events = [
+            trace_begin(step_base, "steps1", preview="分步思考"),
+            obs_event(
+                step_base, "steps1", 1, 1000,
+                answer="Answer",
+                thoughts=["Planning the work more", "Checking files"],
+                completion_signal="complete", activity=1, operations=1, f21=2,
+            ),
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(step_base, 1100),
+                "elapsedMs": 1100, "turnId": "steps1", "seq": 1,
+                "kind": "agent_thought_chunk", "text": "Planning the work",
+                "deltaLen": 17, "cumulativeLen": 17, "reflowed": False,
+                "obsSeq": 1, "messageId": "thought-t1-steps1-1", "source": "f21",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(step_base, 1150),
+                "elapsedMs": 1150, "turnId": "steps1", "seq": 2,
+                "kind": "agent_thought_chunk", "text": " more",
+                "deltaLen": 5, "cumulativeLen": 22, "reflowed": False,
+                "obsSeq": 1, "messageId": "thought-t1-steps1-1", "source": "f21",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(step_base, 1200),
+                "elapsedMs": 1200, "turnId": "steps1", "seq": 3,
+                "kind": "agent_thought_chunk", "text": "Checking files",
+                "deltaLen": 14, "cumulativeLen": 36, "reflowed": False,
+                "obsSeq": 1, "messageId": "thought-t1-steps1-2", "source": "f21",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(step_base, 1250),
+                "elapsedMs": 1250, "turnId": "steps1", "seq": 4,
+                "kind": "agent_thought_chunk", "text": "Status: Reading sources",
+                "deltaLen": 23, "cumulativeLen": 23, "reflowed": False,
+                "obsSeq": 1, "messageId": "thought-t1-steps1-3", "source": "f31",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(step_base, 1300),
+                "elapsedMs": 1300, "turnId": "steps1", "seq": 5,
+                "kind": "agent_message_chunk", "text": "Answer",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False,
+                "obsSeq": 1, "messageId": "msg-t1-steps1", "source": None,
+            },
+            trace_end(
+                step_base, "steps1", 2000,
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=[
+                    "Planning the work more",
+                    "Checking files",
+                ],
+                client_thoughts="Planning the work more\n\nChecking files",
+                thought_chunks=3,
+                answer_chunks=1,
+                reflow_count=0,
+                completion_signal="complete",
+                activity=1,
+                operations=1,
+                drift=False,
+                status_chunks=1,
+                final_status="Status: Reading sources",
+            ),
+        ]
+        step_path = write_trace("20261220-133000-000-steps1.jsonl", step_events)
+        step_trace = analyze_trace(
+            step_path, "20261220-133000-000-steps1", log_dir=log_dir, trace_dir=trace_dir
+        )
+        check(
+            step_trace["comparison"]["thoughts_glued"] is False
+            and step_trace["comparison"]["thought_chunks_glued"] is False
+            and step_trace["comparison"]["thoughts_exact_match"] is True
+            and step_trace["anomalies"] == [],
+            f"per-step distinct messageIds join with blank line and never glue: "
+            f"{step_trace['anomalies']}",
+        )
+        check(
+            [item["message_id"] for item in step_trace["acp_sends"][:4]]
+            == [
+                "thought-t1-steps1-1",
+                "thought-t1-steps1-1",
+                "thought-t1-steps1-2",
+                "thought-t1-steps1-3",
+            ]
+            and step_trace["acp_sends"][2]["client_thoughts_after"]
+            == "Planning the work more\n\nChecking files"
+            and step_trace["acp_sends"][3]["client_status_after"]
+            == "Status: Reading sources"
+            and step_trace["acp_sends"][2]["cumulative_matches"] is True
+            and step_trace["acp_sends"][3]["cumulative_matches"] is True,
+            "per-step assembly appends same messageId and separates distinct steps",
+        )
+
+        # f31 before f21: status cumulative must not inflate f21 cumulativeLen
+        cum_base = datetime(2026, 12, 20, 13, 35, 0, tzinfo=timezone.utc)
+        cum_events = [
+            trace_begin(cum_base, "cum1", preview="f31 先于 f21 的累计"),
+            obs_event(
+                cum_base, "cum1", 1, 1000,
+                answer="Answer",
+                thoughts=["Planning"],
+                completion_signal="complete", activity=1, operations=1, f21=1,
+            ),
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(cum_base, 1100),
+                "elapsedMs": 1100, "turnId": "cum1", "seq": 1,
+                "kind": "agent_thought_chunk", "text": "Status: Working",
+                "deltaLen": 15, "cumulativeLen": 15, "reflowed": False,
+                "obsSeq": 1, "messageId": "thought-t1-cum1-1", "source": "f31",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(cum_base, 1150),
+                "elapsedMs": 1150, "turnId": "cum1", "seq": 2,
+                "kind": "agent_thought_chunk", "text": "Planning",
+                "deltaLen": 8, "cumulativeLen": 8, "reflowed": False,
+                "obsSeq": 1, "messageId": "thought-t1-cum1-2", "source": "f21",
+            },
+            trace_end(
+                cum_base, "cum1", 2000,
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Planning"],
+                client_thoughts="Planning",
+                thought_chunks=1,
+                answer_chunks=1,
+                reflow_count=0,
+                completion_signal="complete",
+                activity=1,
+                operations=1,
+                drift=False,
+                status_chunks=1,
+                final_status="Status: Working",
+            ),
+        ]
+        cum_path = write_trace("20261220-133500-000-cum1.jsonl", cum_events)
+        cum_trace = analyze_trace(
+            cum_path, "20261220-133500-000-cum1", log_dir=log_dir, trace_dir=trace_dir
+        )
+        check(
+            len(cum_trace["acp_sends"]) >= 2
+            and cum_trace["acp_sends"][0]["cumulative_matches"] is True
+            and cum_trace["acp_sends"][1]["cumulative_matches"] is True,
+            "f31 status before f21 thought keeps separate cumulative lengths",
+        )
+
+        # duplicate_cross_source f21 drop is expected T3 behavior, not a sync error
+        cross_base = datetime(2026, 12, 20, 13, 40, 0, tzinfo=timezone.utc)
+        cross_events = [
+            trace_begin(cross_base, "cross1", preview="跨来源去重"),
+            obs_event(
+                cross_base, "cross1", 1, 1000,
+                answer="Answer",
+                thoughts=["Checking files", "Planning the work"],
+                completion_signal="complete", activity=1, operations=1, f21=2,
+            ),
+            {
+                "v": 1, "type": "presenter_decision", "ts": make_stamp(cross_base, 1010),
+                "elapsedMs": 1010, "turnId": "cross1", "seq": 1, "obsSeq": 1,
+                "client": "t3", "stream": "status", "action": "emit", "reason": "emit",
+                "source": "f31", "messageId": "thought-t1-cross1-1",
+                "text": "Status: Checking files", "textLen": 21,
+                "cumulativeLen": 21, "reflowed": False,
+            },
+            {
+                "v": 1, "type": "presenter_decision", "ts": make_stamp(cross_base, 1020),
+                "elapsedMs": 1020, "turnId": "cross1", "seq": 2, "obsSeq": 1,
+                "client": "t3", "stream": "thought", "action": "drop",
+                "reason": "duplicate_cross_source", "source": "f21",
+                "messageId": "thought-t1-cross1-1", "text": "Checking files",
+                "textLen": 14, "cumulativeLen": 21, "reflowed": False,
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(cross_base, 1100),
+                "elapsedMs": 1100, "turnId": "cross1", "seq": 1,
+                "kind": "agent_thought_chunk", "text": "Status: Checking files",
+                "deltaLen": 21, "cumulativeLen": 21, "reflowed": False,
+                "obsSeq": 1, "messageId": "thought-t1-cross1-1", "source": "f31",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(cross_base, 1110),
+                "elapsedMs": 1110, "turnId": "cross1", "seq": 2,
+                "kind": "agent_thought_chunk", "text": "Planning the work",
+                "deltaLen": 16, "cumulativeLen": 16, "reflowed": False,
+                "obsSeq": 1, "messageId": "thought-t1-cross1-2", "source": "f21",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(cross_base, 1120),
+                "elapsedMs": 1120, "turnId": "cross1", "seq": 3,
+                "kind": "agent_message_chunk", "text": "Answer",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False,
+                "obsSeq": 1, "messageId": "msg-t1-cross1", "source": None,
+            },
+            trace_end(
+                cross_base, "cross1", 2000,
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Checking files", "Planning the work"],
+                client_thoughts="Planning the work",
+                thought_chunks=2,
+                answer_chunks=1,
+                reflow_count=0,
+                completion_signal="complete",
+                activity=1,
+                operations=1,
+                drift=False,
+                drops=1,
+                final_status="Status: Checking files",
+            ),
+        ]
+        cross_path = write_trace("20261220-134000-000-cross1.jsonl", cross_events)
+        cross_trace = analyze_trace(
+            cross_path, "20261220-134000-000-cross1", log_dir=log_dir, trace_dir=trace_dir
+        )
+        cross_codes = [item["code"] for item in cross_trace["anomalies"]]
+        check(
+            "thoughts_mismatch" not in cross_codes
+            and "thoughts_glued" not in cross_codes
+            and any(
+                item["code"] == "thoughts_t3_expected_drop"
+                and item["severity"] == "info"
+                for item in cross_trace["anomalies"]
+            ),
+            f"duplicate_cross_source drop excluded from mismatch and surfaced as info: {cross_codes}",
+        )
+        check(
+            cross_trace["comparison"]["thoughts_complete"] is True
+            and cross_trace["comparison"]["thoughts_exact_match"] is False
+            and collect_t3_dropped_f21_thoughts(
+                cross_trace["presenter_decisions"]
+            )
+            == ["Checking files"],
+            "duplicate_cross_source collected as expected f21 drop",
+        )
+        cross_export = render_trace_report_html(cross_trace)
+        check(
+            "与另一来源（f21/f31）步骤文案重复" in cross_export
+            and "duplicate_cross_source" in cross_export,
+            "duplicate_cross_source translated in HTML export",
         )
 
         # --- Reflow storm ---

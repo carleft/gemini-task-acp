@@ -198,6 +198,56 @@ def thought_messages(updates):
     return grouped
 
 
+def is_per_step_thought_id(message_id):
+    return bool(re.fullmatch(r"thought-t\d+-[A-Za-z0-9]+-\d+", message_id))
+
+
+def assert_t3_per_step_thought_ids(updates, expected_steps=None):
+    chunks = [
+        message["params"]["update"]
+        for message in updates
+        if message["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+    ]
+    check(len(chunks) >= 1, chunks)
+    check(
+        all(is_per_step_thought_id(update["messageId"]) for update in chunks),
+        chunks,
+    )
+    check(
+        all(not update["content"]["text"].startswith("\n") for update in chunks),
+        chunks,
+    )
+    check(
+        all("\n\n" not in update["content"]["text"] for update in chunks),
+        chunks,
+    )
+    ids = [update["messageId"] for update in chunks]
+    f21_ids = [
+        update["messageId"]
+        for update in chunks
+        if not (update["content"]["text"].startswith("Status:"))
+    ]
+    contiguous_f21 = []
+    for mid in f21_ids:
+        if not contiguous_f21 or contiguous_f21[-1] != mid:
+            contiguous_f21.append(mid)
+    check(len(contiguous_f21) == len(set(contiguous_f21)), chunks)
+    status_ids = [
+        update["messageId"]
+        for update in chunks
+        if update["content"]["text"].startswith("Status:")
+    ]
+    check(len(status_ids) == len(set(status_ids)), chunks)
+    first_seen = []
+    for mid in ids:
+        if mid not in first_seen:
+            first_seen.append(mid)
+    steps = [int(message_id.rsplit("-", 1)[-1]) for message_id in first_seen]
+    check(steps == list(range(1, len(steps) + 1)), chunks)
+    if expected_steps is not None:
+        check(len(chunks) == expected_steps, chunks)
+
+
 def chunk_text(updates, kind):
     parts = []
     for message in updates:
@@ -355,11 +405,26 @@ def run_protocol(server, authorized):
         if message["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
     ]
     check(len(thought_chunks) >= 2, thought_chunks)
-    check(len({update["messageId"] for update in thought_chunks}) == 1, thought_chunks)
+    check(
+        all(update["messageId"].startswith("thought-t") for update in thought_chunks),
+        thought_chunks,
+    )
+    # run_protocol has no clientInfo, so the generic presenter keeps one
+    # unified messageId and separates steps with "\n\n" inside the chunk.
+    check(
+        len({update["messageId"] for update in thought_chunks}) == 1,
+        thought_chunks,
+    )
     check(len(thoughts) == 1, thoughts)
     thought_text = thoughts[0][1]
-    check("Thinking it through" in thought_text, thoughts)
-    check("Listing your T3 files..." in thought_text, thoughts)
+    check(
+        "Thinking it through" in thought_text,
+        thoughts,
+    )
+    check(
+        "Listing your T3 files..." in thought_text,
+        thoughts,
+    )
     check(not thought_text.startswith("\n"), thoughts)
     check("\n\nListing your T3 files..." in thought_text, thoughts)
 
@@ -430,9 +495,19 @@ def run_protocol(server, authorized):
         if message["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
     ]
     check(len(folder_thought_chunks) >= 2, folder_thought_chunks)
-    check(len({update["messageId"] for update in folder_thought_chunks}) == 1, folder_thought_chunks)
+    check(
+        all(update["messageId"].startswith("thought-t") for update in folder_thought_chunks),
+        folder_thought_chunks,
+    )
+    check(
+        len({update["messageId"] for update in folder_thought_chunks}) == 1,
+        folder_thought_chunks,
+    )
     check(len(folder_thoughts) == 1, folder_thoughts)
-    check("Locating your ai folder" in folder_thoughts[0][1], folder_thoughts)
+    check(
+        "Locating your ai folder" in folder_thoughts[0][1],
+        folder_thoughts,
+    )
     check("gemini-task-acp" in message_text, folder_updates)
     check("Locating" not in message_text, folder_updates)
     check("Allow access" not in message_text, folder_updates)
@@ -594,18 +669,20 @@ def prompt_turn(server, session_id, request_id, text):
     finished, updates = collect_turn(server, request_id)
     check(finished["result"]["stopReason"] == "end_turn", finished)
     assert_chunks(updates, require_thought=True)
+    return updates
 
 
 def run_title_prefix(server, authorized):
     initialize(server, 1, 1, {"name": "T3 Code"})
     created = server.request("session/new", {"cwd": authorized, "mcpServers": []}, 2)
     session_id = created["result"]["sessionId"]
-    prompt_turn(
+    first_updates = prompt_turn(
         server,
         session_id,
         3,
         "Gemini Model Identification\n<user_request>\n给会话加标题\n</user_request>\n",
     )
+    assert_t3_per_step_thought_ids(first_updates)
     row = wait_for_exact_title(server, session_id, "[T3] 给会话加标题")
     applied = wait_for_renames(server, 1)
     check(len(applied) == 1, applied or server.stderr)
@@ -614,7 +691,8 @@ def run_title_prefix(server, authorized):
     check("titleLen=" in applied[0], applied)
     check("Listing projects" not in row["title"], row)
 
-    prompt_turn(server, session_id, 4, "<user_request>第二轮不要改名</user_request>")
+    second_updates = prompt_turn(server, session_id, 4, "<user_request>第二轮不要改名</user_request>")
+    assert_t3_per_step_thought_ids(second_updates)
     time.sleep(0.4)
     check(rename_applied_lines(server) == applied, rename_applied_lines(server))
     later = load_session(server, session_id)
@@ -630,7 +708,8 @@ def run_title_prefix(server, authorized):
     check("[ax] turnId=- obsSeq=0 rename applied" in protocol_lines[-1], protocol_lines)
     check("source=protocol" in protocol_lines[-1], protocol_lines)
     check("titleLen=" in protocol_lines[-1], protocol_lines)
-    prompt_turn(server, session_id, 6, "<user_request>第三轮仍不改名</user_request>")
+    third_updates = prompt_turn(server, session_id, 6, "<user_request>第三轮仍不改名</user_request>")
+    assert_t3_per_step_thought_ids(third_updates)
     time.sleep(0.4)
     check(rename_applied_lines(server) == protocol_lines, rename_applied_lines(server))
     kept = load_session(server, session_id)
@@ -654,12 +733,13 @@ def run_t3_title_sync(server, authorized, database, thread_id):
         2,
     )
     session_id = created["result"]["sessionId"]
-    prompt_turn(
+    first_updates = prompt_turn(
         server,
         session_id,
         3,
         "<user_request>这是用户原话不应该被用</user_request>",
     )
+    assert_t3_per_step_thought_ids(first_updates)
     first = wait_for_exact_title(server, session_id, "[T3] 查询当前模型身份")
     applied = wait_for_renames(server, 1)
     check(len(applied) == 1, applied or server.stderr)
@@ -669,7 +749,8 @@ def run_t3_title_sync(server, authorized, database, thread_id):
     check(first["t3ThreadID"] == thread_id, first)
     check("不应该被用" not in first["title"], first)
 
-    prompt_turn(server, session_id, 4, "<user_request>第二轮标题没变</user_request>")
+    second_updates = prompt_turn(server, session_id, 4, "<user_request>第二轮标题没变</user_request>")
+    assert_t3_per_step_thought_ids(second_updates)
     time.sleep(0.4)
     check(rename_applied_lines(server) == applied, rename_applied_lines(server))
     second = load_session(server, session_id)
@@ -685,7 +766,8 @@ def run_t3_title_sync(server, authorized, database, thread_id):
     check("source=t3" in renamed[-1], renamed)
     check(immediate["turnCount"] == 2, immediate)
 
-    prompt_turn(server, session_id, 5, "<user_request>第三轮标题保持不变</user_request>")
+    third_updates = prompt_turn(server, session_id, 5, "<user_request>第三轮标题保持不变</user_request>")
+    assert_t3_per_step_thought_ids(third_updates)
     time.sleep(0.4)
     check(rename_applied_lines(server) == renamed, rename_applied_lines(server))
     third = load_session(server, session_id)

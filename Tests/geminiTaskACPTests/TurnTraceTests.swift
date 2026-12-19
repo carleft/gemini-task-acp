@@ -13,6 +13,7 @@ final class TurnTraceTests {
         try test2045ThoughtOrderDriftStaysFalseWhenF31StaysOutOfThoughts()
         try testNormalizedDBParagraphsKeepExactClientAnswer()
         try testF31StatusStaysOutOfThoughtTraceAndExactAnswer()
+        try testDistinctMessageIdsJoinClientThoughtsAndStatus()
     }
 
     func testDefaultOffCreatesZeroFiles() throws {
@@ -594,6 +595,41 @@ final class TurnTraceTests {
         let exact = end?["answerExactMatch"] as? Bool ?? ((end?["answerExactMatch"] as? NSNumber)?.boolValue ?? false)
         XCTAssertTrue(exact)
         XCTAssertEqual(end?["answerExactMatch"] as? Bool ?? exact, (end?["finalDbAnswer"] as? String) == (end?["finalClientAnswer"] as? String))
+    }
+
+    func testDistinctMessageIdsJoinClientThoughtsAndStatus() throws {
+        XCTAssertEqual(
+            TurnTrace.appendClientChunk(existing: "Step one", text: " more", messageId: "thought-t1-a-1", previousMessageId: "thought-t1-a-1"),
+            "Step one more"
+        )
+        XCTAssertEqual(
+            TurnTrace.appendClientChunk(existing: "Step one more", text: "Step two", messageId: "thought-t1-a-2", previousMessageId: "thought-t1-a-1"),
+            "Step one more\n\nStep two"
+        )
+
+        let root = try makeTempDir("trace-msgid")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tracer = TurnTrace(
+            logDir: root.path,
+            env: ["GEMINI_TASK_ACP_TRACE_CONTENT": "1"]
+        )
+        tracer.begin(
+            sessionId: "sess-msgid",
+            chatUUID: "c_msgid",
+            prompt: "steps",
+            turnId: "msgid001",
+            clientAdapter: "t3"
+        )
+        tracer.recordAcpSend(kind: "agent_thought_chunk", text: "Planning the work", messageId: "thought-t1-msgid001-1", source: "f21")
+        tracer.recordAcpSend(kind: "agent_thought_chunk", text: " more", messageId: "thought-t1-msgid001-1", source: "f21")
+        tracer.recordAcpSend(kind: "agent_thought_chunk", text: "Checking files", messageId: "thought-t1-msgid001-2", source: "f21")
+        tracer.recordAcpSend(kind: "agent_thought_chunk", text: "Status: Reading sources", messageId: "thought-t1-msgid001-3", source: "f31")
+        tracer.recordAcpSend(kind: "agent_thought_chunk", text: "Status: Writing notes", messageId: "thought-t1-msgid001-4", source: "f31")
+        tracer.recordTurnEnd(stopReason: "end_turn", because: "db-complete", sample: nil)
+        let events = try readJSONL(root.appendingPathComponent("last-trace.jsonl").path)
+        let end = events.last { $0["type"] as? String == "turn_end" }
+        XCTAssertEqual(end?["finalClientThoughts"] as? String, "Planning the work more\n\nChecking files")
+        XCTAssertEqual(end?["finalClientStatus"] as? String, "Status: Reading sources\n\nStatus: Writing notes")
     }
 
     private func makeTempDir(_ name: String) throws -> URL {

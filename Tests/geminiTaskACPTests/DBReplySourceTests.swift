@@ -939,7 +939,15 @@ final class DBReplySourceTests {
             }
             XCTAssertEqual(postAnswerThoughts, 0, "late thought after the answer must be suppressed")
             XCTAssertFalse(thoughtChunks.isEmpty, "pre-answer f21 thoughts should emit")
-            XCTAssertEqual(Set(thoughtChunks.map(\.id)).count, 1, "all thought chunks must share one messageId")
+            let f21Ids = thoughtChunks.filter { !$0.text.hasPrefix("Status:") }.map(\.id)
+            var contiguousF21: [String] = []
+            for mid in f21Ids {
+                if contiguousF21.last != mid { contiguousF21.append(mid) }
+            }
+            XCTAssertEqual(contiguousF21.count, Set(contiguousF21).count, "f21 step messageIds must not repeat after another step intervenes")
+            let statusIds = thoughtChunks.filter { $0.text.hasPrefix("Status:") }.map(\.id)
+            XCTAssertEqual(statusIds.count, Set(statusIds).count, "each f31 status step must use a distinct messageId")
+            XCTAssertTrue(thoughtChunks.allSatisfy { $0.id.contains("thought-") && $0.id.split(separator: "-").count >= 4 }, "\(thoughtChunks.map(\.id))")
             let joinedThoughts = thoughtChunks.map(\.text).joined()
             XCTAssertTrue(joinedThoughts.contains("Stating the required model identity"), joinedThoughts)
             XCTAssertTrue(joinedThoughts.contains("Drafting the identity reply"), joinedThoughts)

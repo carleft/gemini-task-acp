@@ -129,21 +129,59 @@ final class TurnLog {
         lastTurnLines.append(stamped)
         if truncate {
             lastTurnLines = [stamped]
+            rewriteLastTurn()
+        } else if lastTurnLines.count > limit {
+            lastTurnLines = Self.retain(lastTurnLines, limit: limit)
+            rewriteLastTurn()
+        } else {
+            appendLastTurn(stamped)
         }
-        persistLastTurn()
         if !archivePath.isEmpty {
             let payload = Data((stamped + "\n").utf8)
             writeFile(path: archivePath, payload: payload, truncate: truncate)
         }
     }
 
-    private func persistLastTurn() {
-        let kept = Self.retain(lastTurnLines, limit: limit)
-        lastTurnLines = kept
-        let body = kept.joined(separator: "\n") + (kept.isEmpty ? "" : "\n")
+    private func rewriteLastTurn() {
+        let body = lastTurnLines.joined(separator: "\n") + (lastTurnLines.isEmpty ? "" : "\n")
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? Data(body.utf8).write(to: url, options: .atomic)
+    }
+
+    private func appendLastTurn(_ stamped: String) {
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let payload = Data((stamped + "\n").utf8)
+        if !FileManager.default.fileExists(atPath: path) {
+            rewriteLastTurn()
+            return
+        }
+        if needsLastTurnNewlineRepair() {
+            rewriteLastTurn()
+            return
+        }
+        if let handle = FileHandle(forWritingAtPath: path) {
+            handle.seekToEndOfFile()
+            handle.write(payload)
+            try? handle.synchronize()
+            try? handle.close()
+        } else {
+            rewriteLastTurn()
+        }
+    }
+
+    private func needsLastTurnNewlineRepair() -> Bool {
+        guard FileManager.default.fileExists(atPath: path) else { return false }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attrs[.size] as? Int, size > 0 else {
+            return false
+        }
+        guard let handle = FileHandle(forReadingAtPath: path) else { return true }
+        defer { try? handle.close() }
+        handle.seek(toFileOffset: UInt64(max(0, size - 1)))
+        let tail = handle.readData(ofLength: 1)
+        return tail.first != 0x0A
     }
 
     private func writeFile(path: String, payload: Data, truncate: Bool) {

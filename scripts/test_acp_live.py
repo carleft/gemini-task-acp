@@ -583,8 +583,9 @@ class TraceVerification:
     final_remy_status_lines: int = 0
     post_answer_thought: bool = False
     post_answer_thought_count: int = 0
-    single_thought_message_id: Optional[bool] = None
+    per_step_thought_message_ids: Optional[bool] = None
     thought_message_ids: list[str] = field(default_factory=list)
+    status_message_ids: list[str] = field(default_factory=list)
     final_client_answer: str = ""
     final_db_answer: str = ""
     final_client_thoughts: str = ""
@@ -620,13 +621,20 @@ class TraceVerification:
             "traceFinalRemyStatusLines": self.final_remy_status_lines,
             "tracePostAnswerThought": self.post_answer_thought,
             "tracePostAnswerThoughtCount": self.post_answer_thought_count,
-            "traceSingleThoughtMessageId": self.single_thought_message_id,
+            "tracePerStepThoughtMessageIds": self.per_step_thought_message_ids,
+            "traceThoughtMessageIds": list(self.thought_message_ids),
+            "traceStatusMessageIds": list(self.status_message_ids),
+            "traceT3DroppedThoughts": list(self.t3_dropped_thoughts),
             "traceThoughtsPreview": self.thoughts_preview,
             "traceErrors": list(self.errors),
         }
 
 
-def t3_dropped_late_f21_thoughts(events: list[dict[str, Any]]) -> set[str]:
+PER_STEP_THOUGHT_ID_RE = re.compile(r"^thought-t\d+-[A-Za-z0-9]+-\d+$")
+
+
+def t3_dropped_f21_thoughts(events: list[dict[str, Any]]) -> set[str]:
+    """f21 thoughts T3 drops by design: late after answer or cross-source duplicate."""
     dropped: set[str] = set()
     for ev in events:
         if ev.get("type") != "presenter_decision":
@@ -635,7 +643,10 @@ def t3_dropped_late_f21_thoughts(events: list[dict[str, Any]]) -> set[str]:
             continue
         if ev.get("stream") != "thought":
             continue
-        if ev.get("reason") != "late_thought_after_answer":
+        if ev.get("reason") not in (
+            "late_thought_after_answer",
+            "duplicate_cross_source",
+        ):
             continue
         source = str(ev.get("source") or "f21")
         if source not in ("f21", "-", ""):
@@ -696,7 +707,7 @@ def verify_turn_trace(
         adapter = str(begin.get("clientAdapter") or "").strip()
         result.client_adapter = adapter or None
     is_t3_adapter = result.client_adapter == "t3"
-    dropped_thoughts = t3_dropped_late_f21_thoughts(events)
+    dropped_thoughts = t3_dropped_f21_thoughts(events)
     result.t3_dropped_thoughts = sorted(dropped_thoughts)
     if not result.turn_begin_present:
         result.errors.append("trace integrity: missing turn_begin")
@@ -732,6 +743,8 @@ def verify_turn_trace(
     seen_answer_chunk = False
     post_answer_thought_texts: list[str] = []
     thought_message_ids: list[str] = []
+    status_message_ids: list[str] = []
+    thought_sends: list[tuple[str, str, str]] = []
     status_chunks = 0
     has_thought_source_meta = False
     for send in acp_sends:
@@ -746,10 +759,15 @@ def verify_turn_trace(
             has_thought_source_meta = True
         if source == "f31":
             status_chunks += 1
+            message_id = send.get("messageId")
+            if isinstance(message_id, str) and message_id.strip():
+                status_message_ids.append(message_id.strip())
+                thought_sends.append(("f31", message_id.strip(), str(send.get("text") or "")))
             continue
         message_id = send.get("messageId")
         if isinstance(message_id, str) and message_id.strip():
             thought_message_ids.append(message_id.strip())
+            thought_sends.append(("f21", message_id.strip(), str(send.get("text") or "")))
         if seen_answer_chunk:
             post_answer_thought_texts.append(str(send.get("text") or ""))
     result.status_chunk_count = status_chunks
@@ -765,15 +783,52 @@ def verify_turn_trace(
             f"(count={len(post_answer_thought_texts)}): {preview!r}{suffix}"
         )
     result.thought_message_ids = thought_message_ids
-    if len(thought_message_ids) >= 2:
-        unique_ids = list(dict.fromkeys(thought_message_ids))
-        result.single_thought_message_id = len(unique_ids) == 1
-        if len(unique_ids) > 1 and is_t3_adapter:
+    result.status_message_ids = status_message_ids
+    if is_t3_adapter and thought_sends:
+        per_step_errors: list[str] = []
+        for source, message_id, text in thought_sends:
+            if not PER_STEP_THOUGHT_ID_RE.match(message_id):
+                per_step_errors.append(
+                    f"{source} chunk messageId={message_id!r} does not match "
+                    "per-step thought-t<turn>-<id>-<n>"
+                )
+            if "\n\n" in text:
+                per_step_errors.append(
+                    f"{source} chunk messageId={message_id!r} contains a blank-line "
+                    "separator; multi-step text must use distinct messageIds"
+                )
+        f21_ids = [mid for source, mid, _ in thought_sends if source == "f21"]
+        contiguous_f21: list[str] = []
+        for mid in f21_ids:
+            if not contiguous_f21 or contiguous_f21[-1] != mid:
+                contiguous_f21.append(mid)
+        if len(contiguous_f21) != len(set(contiguous_f21)):
+            per_step_errors.append(
+                "f21 reuses a step messageId after a different step intervened: "
+                f"{f21_ids}"
+            )
+        if len(status_message_ids) != len(set(status_message_ids)):
+            per_step_errors.append(
+                "f31 status chunks must each use a distinct per-step messageId: "
+                f"{status_message_ids}"
+            )
+        first_seen: list[str] = []
+        for _, mid, _ in thought_sends:
+            if mid not in first_seen:
+                first_seen.append(mid)
+        step_numbers: list[int] = []
+        for mid in first_seen:
+            match = PER_STEP_THOUGHT_ID_RE.match(mid)
+            if match:
+                step_numbers.append(int(mid.rsplit("-", 1)[-1]))
+        if step_numbers and step_numbers != list(range(1, len(step_numbers) + 1)):
+            per_step_errors.append(
+                f"per-step messageIds must start at 1 and increment by 1: {first_seen}"
+            )
+        result.per_step_thought_message_ids = not per_step_errors
+        if per_step_errors:
             result.errors.append(
-                "single_thought_message_id: agent_thought_chunk events use "
-                f"{len(unique_ids)} distinct messageId values "
-                f"({', '.join(unique_ids[:5])}); all thought chunks in one turn "
-                "must share one unified messageId"
+                "per_step_thought_message_ids: " + "; ".join(per_step_errors[:4])
             )
 
     if end is None:
@@ -1813,7 +1868,7 @@ class CaseRecorder:
                             "traceEphemeralSearchThought": False,
                             "tracePostAnswerThought": False,
                             "tracePostAnswerThoughtCount": 0,
-                            "traceSingleThoughtMessageId": None,
+                            "tracePerStepThoughtMessageIds": None,
                             "traceThoughtsPreview": "",
                         }
                     ),
@@ -1860,11 +1915,11 @@ class CaseRecorder:
                 v.post_answer_thought_count for v in verifications
             )
             id_flags = [
-                v.single_thought_message_id
+                v.per_step_thought_message_ids
                 for v in verifications
-                if v.single_thought_message_id is not None
+                if v.per_step_thought_message_ids is not None
             ]
-            result["traceSingleThoughtMessageId"] = (
+            result["tracePerStepThoughtMessageIds"] = (
                 all(flag is True for flag in id_flags) if id_flags else None
             )
             result["traceThoughtsPreview"] = last_trace.thoughts_preview
@@ -1881,7 +1936,7 @@ class CaseRecorder:
             result["traceEphemeralSearchThought"] = False
             result["tracePostAnswerThought"] = False
             result["tracePostAnswerThoughtCount"] = 0
-            result["traceSingleThoughtMessageId"] = None
+            result["tracePerStepThoughtMessageIds"] = None
             result["traceThoughtsPreview"] = ""
             result["traceErrors"] = ["no trace verification recorded"]
         cancel_turn = next((t for t in self.turns if t.outcome.cancel_sent), None)
@@ -1998,11 +2053,12 @@ def verify_turn_trace_for(
             else f"postAnswerThoughtChunks={verification.post_answer_thought_count}",
         )
         rec.check(
-            f"{label}.trace_single_thought_message_id",
-            verification.single_thought_message_id is not False,
-            "unified thought messageId"
-            if verification.single_thought_message_id is not False
-            else f"thoughtMessageIds={verification.thought_message_ids}",
+            f"{label}.trace_per_step_thought_message_ids",
+            verification.per_step_thought_message_ids is not False,
+            "per-step thought/status messageIds"
+            if verification.per_step_thought_message_ids is not False
+            else f"thoughtMessageIds={verification.thought_message_ids} "
+            f"statusMessageIds={verification.status_message_ids}",
         )
     else:
         rec.soft(
@@ -2011,7 +2067,7 @@ def verify_turn_trace_for(
             f"postAnswer={verification.post_answer_thought_count}",
         )
         rec.soft(
-            f"{label}.trace_single_thought_message_id",
+            f"{label}.trace_per_step_thought_message_ids",
             f"non-t3 adapter={verification.client_adapter!r}; "
             f"thoughtMessageIds={verification.thought_message_ids}",
         )
@@ -3248,11 +3304,25 @@ def run_self_test(args: argparse.Namespace) -> int:
             f"orderDrift={by_id['T4'].get('traceThoughtOrderDrift')}",
         )
         check(
-            "t4_trace_unified_thought_message_id",
-            by_id["T4"].get("traceSingleThoughtMessageId") is True
+            "t4_trace_per_step_thought_message_ids",
+            by_id["T4"].get("tracePerStepThoughtMessageIds") is True
             and by_id["T4"].get("tracePostAnswerThought") is False,
-            f"singleMessageId={by_id['T4'].get('traceSingleThoughtMessageId')} "
+            f"perStepMessageIds={by_id['T4'].get('tracePerStepThoughtMessageIds')} "
             f"postAnswerThought={by_id['T4'].get('tracePostAnswerThought')}",
+        )
+        t4_turns = by_id["T4"].get("turns") or []
+        t4_dropped = (
+            t4_turns[0].get("traceT3DroppedThoughts", []) if t4_turns else []
+        )
+        check(
+            "t4_duplicate_cross_source_drop_excluded",
+            "Let the ball cost x cents." in t4_dropped
+            and by_id["T4"].get("traceVerified") is True
+            and not any(
+                "thoughts dropped" in str(error)
+                for error in (by_id["T4"].get("traceErrors") or [])
+            ),
+            f"traceT3DroppedThoughts={t4_dropped} errors={by_id['T4'].get('traceErrors')}",
         )
         t6_cancel_turn = next(
             (t for t in by_id["T6"].get("turns", []) if t.get("cancelSent")), {}
@@ -3956,7 +4026,7 @@ def run_self_test(args: argparse.Namespace) -> int:
                     {
                         "kind": "agent_thought_chunk",
                         "text": "Late thought after answer",
-                        "messageId": "thought-1",
+                        "messageId": "thought-t1-pa000001-1",
                     },
                 ],
             )
@@ -3973,9 +4043,9 @@ def run_self_test(args: argparse.Namespace) -> int:
             ),
             f"ok={post_answer_trace.ok} errors={post_answer_trace.errors}",
         )
-        split_id_trace = verify_turn_trace(
+        per_step_trace = verify_turn_trace(
             write_unit_trace(
-                "split-thought-ids",
+                "per-step-thought-ids",
                 db_answer="Answer",
                 client_answer="Answer",
                 db_thoughts=["Line A", "Line B"],
@@ -3985,12 +4055,12 @@ def run_self_test(args: argparse.Namespace) -> int:
                     {
                         "kind": "agent_thought_chunk",
                         "text": "Line A",
-                        "messageId": "thought-1",
+                        "messageId": "thought-t1-abcd1234-1",
                     },
                     {
                         "kind": "agent_thought_chunk",
-                        "text": "\n\nLine B",
-                        "messageId": "thought-2",
+                        "text": "Line B",
+                        "messageId": "thought-t1-abcd1234-2",
                     },
                     {
                         "kind": "agent_message_chunk",
@@ -4001,36 +4071,71 @@ def run_self_test(args: argparse.Namespace) -> int:
             )
         )
         check(
-            "trace_verify_single_thought_message_id",
-            not split_id_trace.ok
-            and split_id_trace.single_thought_message_id is False
-            and not split_id_trace.post_answer_thought
+            "trace_verify_per_step_thought_message_ids",
+            per_step_trace.ok
+            and per_step_trace.per_step_thought_message_ids is True
+            and per_step_trace.thought_order_drift is False
+            and per_step_trace.thought_message_ids
+            == ["thought-t1-abcd1234-1", "thought-t1-abcd1234-2"]
+            and per_step_trace.final_client_thoughts == "Line A\n\nLine B",
+            f"ok={per_step_trace.ok} errors={per_step_trace.errors}",
+        )
+        collapsed_trace = verify_turn_trace(
+            write_unit_trace(
+                "collapsed-thought-id",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=["Line A", "Line B"],
+                client_thoughts="Line A\n\nLine B",
+                thought_chunks=2,
+                acp_sends=[
+                    {
+                        "kind": "agent_thought_chunk",
+                        "text": "Line A",
+                        "messageId": "thought-t1-abcd1235-1",
+                    },
+                    {
+                        "kind": "agent_thought_chunk",
+                        "text": "\n\nLine B",
+                        "messageId": "thought-t1-abcd1235-1",
+                    },
+                    {
+                        "kind": "agent_message_chunk",
+                        "text": "Answer",
+                        "messageId": "msg-1",
+                    },
+                ],
+            )
+        )
+        check(
+            "trace_verify_collapsed_thought_message_id_fails",
+            not collapsed_trace.ok
+            and collapsed_trace.per_step_thought_message_ids is False
             and any(
-                "single_thought_message_id" in error
-                and "thought-1" in error
-                and "thought-2" in error
-                for error in split_id_trace.errors
+                "per_step_thought_message_ids" in error
+                and "blank-line separator" in error
+                for error in collapsed_trace.errors
             ),
-            f"ok={split_id_trace.ok} errors={split_id_trace.errors}",
+            f"ok={collapsed_trace.ok} errors={collapsed_trace.errors}",
         )
-        unified_trace = verify_turn_trace(
+        streaming_trace = verify_turn_trace(
             write_unit_trace(
-                "unified-thought-id",
+                "streaming-thought-id",
                 db_answer="Answer",
                 client_answer="Answer",
-                db_thoughts=["Line A", "Line B"],
-                client_thoughts="Line A\n\nLine B",
+                db_thoughts=["Planning more"],
+                client_thoughts="Planning more",
                 thought_chunks=2,
                 acp_sends=[
                     {
                         "kind": "agent_thought_chunk",
-                        "text": "Line A",
-                        "messageId": "thought-1",
+                        "text": "Planning",
+                        "messageId": "thought-t1-abcd1236-1",
                     },
                     {
                         "kind": "agent_thought_chunk",
-                        "text": "\n\nLine B",
-                        "messageId": "thought-1",
+                        "text": " more",
+                        "messageId": "thought-t1-abcd1236-1",
                     },
                     {
                         "kind": "agent_message_chunk",
@@ -4041,13 +4146,11 @@ def run_self_test(args: argparse.Namespace) -> int:
             )
         )
         check(
-            "trace_verify_unified_message_id_clean",
-            unified_trace.ok
-            and not unified_trace.post_answer_thought
-            and unified_trace.single_thought_message_id is True
-            and unified_trace.thought_order_drift is False
-            and unified_trace.final_client_thoughts == "Line A\n\nLine B",
-            f"ok={unified_trace.ok} errors={unified_trace.errors}",
+            "trace_verify_same_id_streaming_append_allowed",
+            streaming_trace.ok
+            and streaming_trace.per_step_thought_message_ids is True
+            and streaming_trace.final_client_thoughts == "Planning more",
+            f"ok={streaming_trace.ok} errors={streaming_trace.errors}",
         )
         generic_post_answer_trace = verify_turn_trace(
             write_unit_trace(
@@ -4084,7 +4187,7 @@ def run_self_test(args: argparse.Namespace) -> int:
                 "layered-trace",
                 db_answer="Answer",
                 client_answer="Answer",
-                db_thoughts=["Line A", "Line B", "late"],
+                db_thoughts=["Line A", "Line B", "late", "Duplicate"],
                 client_thoughts="Line A\n\nLine B",
                 thought_chunks=2,
                 client_adapter="t3",
@@ -4101,31 +4204,25 @@ def run_self_test(args: argparse.Namespace) -> int:
                     {
                         "kind": "agent_thought_chunk",
                         "text": "Line A",
-                        "messageId": "thought-1",
+                        "messageId": "thought-t1-abcd1237-1",
                         "source": "f21",
                     },
                     {
                         "kind": "agent_thought_chunk",
-                        "text": "\n\nLine B",
-                        "messageId": "thought-1",
+                        "text": "Line B",
+                        "messageId": "thought-t1-abcd1237-2",
                         "source": "f21",
                     },
                     {
                         "kind": "agent_thought_chunk",
-                        "text": "\n\nStatus: Working",
-                        "messageId": "thought-1",
+                        "text": "Status: Working",
+                        "messageId": "thought-t1-abcd1237-3",
                         "source": "f31",
                     },
                     {
                         "kind": "agent_message_chunk",
                         "text": "Answer",
                         "messageId": "msg-1",
-                    },
-                    {
-                        "kind": "agent_thought_chunk",
-                        "text": "\n\nStatus: Done",
-                        "messageId": "status-2",
-                        "source": "f31",
                     },
                 ],
                 extra_events=[
@@ -4154,7 +4251,7 @@ def run_self_test(args: argparse.Namespace) -> int:
                         "action": "emit",
                         "reason": "emit",
                         "source": "f21",
-                        "messageId": "thought-1",
+                        "messageId": "thought-t1-abcd1237-1",
                         "text": "Line A",
                         "textLen": 6,
                         "cumulativeLen": 6,
@@ -4184,17 +4281,47 @@ def run_self_test(args: argparse.Namespace) -> int:
                         "action": "drop",
                         "reason": "late_thought_after_answer",
                         "source": "f21",
-                        "messageId": "thought-1",
+                        "messageId": "thought-t1-abcd1237-2",
                         "text": "late",
+                        "textLen": 4,
+                        "cumulativeLen": 10,
+                        "reflowed": False,
+                    },
+                    {
+                        "type": "presenter_decision",
+                        "seq": 4,
+                        "obsSeq": 1,
+                        "client": "t3",
+                        "stream": "thought",
+                        "action": "drop",
+                        "reason": "duplicate_cross_source",
+                        "source": "f21",
+                        "messageId": "thought-t1-abcd1237-3",
+                        "text": "Duplicate",
+                        "textLen": 9,
+                        "cumulativeLen": 10,
+                        "reflowed": False,
+                    },
+                    {
+                        "type": "presenter_decision",
+                        "seq": 5,
+                        "obsSeq": 1,
+                        "client": "t3",
+                        "stream": "status",
+                        "action": "drop",
+                        "reason": "late_status_after_answer",
+                        "source": "f31",
+                        "messageId": "thought-t1-abcd1237-3",
+                        "text": "Done",
                         "textLen": 4,
                         "cumulativeLen": 10,
                         "reflowed": False,
                     },
                 ],
                 end_extra={
-                    "statusChunkCount": 2,
-                    "presenterDropCount": 1,
-                    "finalClientStatus": "\n\nStatus: Working\n\nStatus: Done",
+                    "statusChunkCount": 1,
+                    "presenterDropCount": 3,
+                    "finalClientStatus": "Status: Working",
                     "finalRemyStatusLines": ["Working", "Done"],
                     "finalGoalStatus": "unspecified",
                     "finalHasElicitationsBlock": False,
@@ -4209,16 +4336,15 @@ def run_self_test(args: argparse.Namespace) -> int:
             layered_trace.ok
             and layered_trace.answer_exact_match is True
             and not layered_trace.post_answer_thought
-            and layered_trace.single_thought_message_id is True
+            and layered_trace.per_step_thought_message_ids is True
             and layered_trace.thought_order_drift is False
             and layered_trace.thought_chunk_count == 2
-            and layered_trace.status_chunk_count == 2
-            and layered_trace.presenter_drop_count == 1
-            and layered_trace.t3_dropped_thoughts == ["late"]
+            and layered_trace.status_chunk_count == 1
+            and layered_trace.presenter_drop_count == 3
+            and layered_trace.t3_dropped_thoughts == ["Duplicate", "late"]
             and layered_trace.engine_event_count == 3
-            and layered_trace.presenter_decision_count == 8
-            and layered_trace.final_client_status
-            == "\n\nStatus: Working\n\nStatus: Done"
+            and layered_trace.presenter_decision_count == 9
+            and layered_trace.final_client_status == "Status: Working"
             and layered_trace.final_remy_status_lines == 2,
             f"ok={layered_trace.ok} statusChunks={layered_trace.status_chunk_count} "
             f"drops={layered_trace.presenter_drop_count} "
@@ -4236,19 +4362,19 @@ def run_self_test(args: argparse.Namespace) -> int:
                     {
                         "kind": "agent_thought_chunk",
                         "text": "Line A",
-                        "messageId": "thought-1",
+                        "messageId": "thought-t1-abcd1238-1",
                         "source": "f21",
                     },
                     {
                         "kind": "agent_thought_chunk",
                         "text": "Line B",
-                        "messageId": "thought-1",
+                        "messageId": "thought-t1-abcd1238-2",
                         "source": "f21",
                     },
                     {
                         "kind": "agent_thought_chunk",
-                        "text": "\n\nStatus: Working",
-                        "messageId": "thought-1",
+                        "text": "Status: Working",
+                        "messageId": "thought-t1-abcd1238-3",
                         "source": "f31",
                     },
                     {
@@ -4519,8 +4645,10 @@ class MockTurnTrace:
         self.events: list[dict[str, Any]] = []
         self.client_answer = ""
         self.client_thoughts = ""
+        self.last_thought_message_id: Optional[str] = None
         self.answer_chunks = 0
         self.thought_chunks = 0
+        self.presenter_drops = 0
         self.send_seq = 0
         self.presenter_seq = 0
         self.thought_idx = 0
@@ -4667,7 +4795,13 @@ class MockTurnTrace:
         )
 
     def thought_send(self, text: str, message_id: str) -> None:
-        self.client_thoughts += text
+        if not self.client_thoughts:
+            self.client_thoughts = text
+        elif self.last_thought_message_id == message_id:
+            self.client_thoughts += text
+        else:
+            self.client_thoughts += "\n\n" + text
+        self.last_thought_message_id = message_id
         self.thought_chunks += 1
         self.thought_idx += 1
         if not self.enabled:
@@ -4724,6 +4858,47 @@ class MockTurnTrace:
                 "acp_send",
                 f"kind=agent_thought_chunk messageId={message_id} textLen={len(text)} "
                 f"cumulativeLen={len(self.client_thoughts)} reflowed=0 source=f21",
+            )
+
+    def thought_drop(
+        self,
+        text: str,
+        message_id: str,
+        reason: str,
+        source: str = "f21",
+    ) -> None:
+        """Record a presenter drop (e.g. duplicate_cross_source / late after answer)."""
+        self.presenter_drops += 1
+        if not self.enabled:
+            return
+        self.presenter_seq += 1
+        self.events.append(
+            self._event(
+                "presenter_decision",
+                {
+                    "seq": self.presenter_seq,
+                    "obsSeq": self.obs_seq,
+                    "client": "t3",
+                    "stream": "status" if source == "f31" else "thought",
+                    "action": "drop",
+                    "reason": reason,
+                    "source": source,
+                    "messageId": message_id,
+                    "text": text,
+                    "textLen": len(text),
+                    "cumulativeLen": len(self.client_thoughts),
+                    "reflowed": False,
+                },
+            )
+        )
+        if self.turn_log is not None:
+            self.turn_log.layer(
+                "presenter",
+                self.obs_seq,
+                "presenter_drop",
+                f"stream={'status' if source == 'f31' else 'thought'} client=t3 "
+                f"reason={reason} textLen={len(text)} source={source} "
+                f"messageId={message_id}",
             )
 
     def answer_send(self, text: str, message_id: str) -> None:
@@ -4859,7 +5034,7 @@ class MockTurnTrace:
                     "finalOperationCount": 1,
                     "thoughtOrderDrift": self.thought_order_drift,
                     "statusChunkCount": 0,
-                    "presenterDropCount": 0,
+                "presenterDropCount": self.presenter_drops,
                     "finalClientStatus": "",
                     "finalRemyStatusLines": [],
                     "finalGoalStatus": "done",
@@ -5160,7 +5335,7 @@ class MockAcpServer:
             )
             turn_log = MockTurnLog(self, sid, chat, prompt_len)
             message_id = f"msg-{sid}-{turn_no}"
-            thought_message_id = f"thought-{sid}-{turn_no}"
+            thought_prefix = f"thought-t{turn_no}-{turn_log.turn_id}"
             thought_chars = 0
             thought_chunk_count = 0
             thought_lines: list[str] = []
@@ -5221,7 +5396,7 @@ class MockAcpServer:
                 thought = "I need permission to run the requested shell command. "
                 thought_lines = [thought.strip()]
                 thought_chunks = [
-                    (thought[i : i + 12], thought_message_id)
+                    (thought[i : i + 12], f"{thought_prefix}-1")
                     for i in range(0, len(thought), 12)
                 ]
                 trace.observation("", thought_lines, completion="streaming")
@@ -5253,7 +5428,7 @@ class MockAcpServer:
                     "Identified and returned the requested keyword.",
                 ]
                 thought_chunks = [
-                    (line if index == 0 else "\n\n" + line, thought_message_id)
+                    (line, f"{thought_prefix}-{index + 1}")
                     for index, line in enumerate(thought_lines)
                 ]
                 thought_chars = sum(len(chunk) for chunk, _ in thought_chunks)
@@ -5268,7 +5443,7 @@ class MockAcpServer:
                     "Stored the requested keyword securely.",
                 ]
                 thought_chunks = [
-                    (line if index == 0 else "\n\n" + line, thought_message_id)
+                    (line, f"{thought_prefix}-{index + 1}")
                     for index, line in enumerate(thought_lines)
                 ]
                 thought_chars = sum(len(chunk) for chunk, _ in thought_chunks)
@@ -5280,9 +5455,14 @@ class MockAcpServer:
                     "Then 2x + 100 = 110, so x = 5 cents.",
                 ]
                 thought_chunks = [
-                    (line if index == 0 else "\n\n" + line, thought_message_id)
+                    (line, f"{thought_prefix}-{index + 1}")
                     for index, line in enumerate(thought_lines)
                 ]
+                trace.thought_drop(
+                    thought_lines[0],
+                    f"{thought_prefix}-1",
+                    "duplicate_cross_source",
+                )
                 thought_chars = sum(len(chunk) for chunk, _ in thought_chunks)
                 answer = f"BEGIN-{token} 5 cents END-{token}"
             elif scenario == "markdown":

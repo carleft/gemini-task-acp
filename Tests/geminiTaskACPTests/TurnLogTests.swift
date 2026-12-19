@@ -6,6 +6,7 @@ final class TurnLogTests {
         try testPruneKeepsMostRecentThirtyTurns()
         try testZeroPlaintextInvariant()
         try testSmartRetentionKeepsBeginEndAndAnomalies()
+        try testIncrementalAppendUnderLimitThenRetainRewrite()
         try testTurnExecutorEmitsStructuredEvents()
     }
 
@@ -120,6 +121,31 @@ final class TurnLogTests {
         let long = String(repeating: "a", count: 2100)
         XCTAssertEqual(TurnLog.flat(long, 2000).contains(" … "), true)
         XCTAssertTrue(TurnLog.flat(long, 2000).count <= 2000)
+    }
+
+    func testIncrementalAppendUnderLimitThenRetainRewrite() throws {
+        let root = try makeTempDir("turnlog-append")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = TurnLog(environment: [:], directory: root.path)
+        log.begin(sessionId: "sess-append", chatUUID: "c_append", prompt: "append")
+        log.layer("db", obsSeq: 1, event: "db_change", fields: "changed=1 src=db answerLen=1")
+        let afterTwo = try String(contentsOfFile: log.path, encoding: .utf8)
+        let twoLines = afterTwo.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(twoLines.count, 2)
+        log.layer("db", obsSeq: 2, event: "db_change", fields: "changed=1 src=db answerLen=2")
+        let afterThree = try String(contentsOfFile: log.path, encoding: .utf8)
+        XCTAssertTrue(afterThree.hasPrefix(afterTwo), "under-limit writes must append without rewriting earlier lines")
+        XCTAssertEqual(afterThree.components(separatedBy: "\n").filter { !$0.isEmpty }.count, 3)
+        for index in 0..<220 {
+            log.layer("db", obsSeq: index + 3, event: "db_change", fields: "changed=1 src=db answerLen=\(index + 10)")
+        }
+        log.layer("engine", obsSeq: 400, event: "end", fields: "stopReason=end_turn because=db-complete elapsedMs=1 polls=1 answerChunks=1 thoughtChunks=0 statusChunks=0 reflows=0 emittedLen=1 authLen=1 thoughtLen=0 src=db")
+        let retained = try String(contentsOfFile: log.path, encoding: .utf8)
+        let retainedLines = retained.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(retainedLines.count, 200, "exceeding the limit must retain+rewrite last-turn.log")
+        XCTAssertTrue(retainedLines.first?.contains(" begin ") == true, retainedLines.first ?? "")
+        XCTAssertTrue(retainedLines.last?.contains(" end ") == true, retainedLines.last ?? "")
+        XCTAssertTrue(retained.contains("answerLen=229"), retained)
     }
 
     func testTurnExecutorEmitsStructuredEvents() throws {
