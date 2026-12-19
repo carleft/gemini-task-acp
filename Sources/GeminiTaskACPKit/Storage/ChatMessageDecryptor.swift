@@ -682,7 +682,7 @@ enum DBTurnCoordinator {
             if stopVisible {
                 state.noNewRowStoppedSince = nil
                 return pendingObservation(
-                    thoughtText: thoughtText,
+                    thoughtText: pendingThoughtText(thoughtText, dbThoughtsEnabled: dbThoughtsEnabled),
                     stopVisible: stopVisible,
                     approval: approval,
                     waitingForInput: waitingForInput,
@@ -715,7 +715,7 @@ enum DBTurnCoordinator {
                 state.noNewRowStoppedSince = nil
             }
             return pendingObservation(
-                thoughtText: thoughtText,
+                thoughtText: pendingThoughtText(thoughtText, dbThoughtsEnabled: dbThoughtsEnabled),
                 stopVisible: stopVisible,
                 approval: approval,
                 waitingForInput: waitingForInput,
@@ -801,6 +801,12 @@ enum DBTurnCoordinator {
                 lightweightAX: lightweightAX
             )
         }
+    }
+
+    /// While DB thoughts are enabled and the new row has not arrived, AX still
+    /// shows the previous turn. Those leftover lines must not enter this turn.
+    private static func pendingThoughtText(_ thoughtText: String, dbThoughtsEnabled: Bool) -> String {
+        dbThoughtsEnabled ? "" : thoughtText
     }
 
     private static func resolvedThoughtText(
@@ -920,7 +926,7 @@ enum DBTurnCoordinator {
             )
         }
         var pending = pendingObservation(
-            thoughtText: axThoughtText,
+            thoughtText: pendingThoughtText(axThoughtText, dbThoughtsEnabled: dbThoughtsEnabled),
             stopVisible: stopVisible,
             approval: approval,
             waitingForInput: axWaitingForInput,

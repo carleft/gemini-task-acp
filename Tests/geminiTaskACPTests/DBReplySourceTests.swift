@@ -366,6 +366,7 @@ final class DBReplySourceTests {
         testTransientEscalationAfterGrace()
         testAutoNoNewRowFallsBackToAX()
         testDBModeFollowUpPreservesThoughtBaseline()
+        testFollowUpPendingDoesNotLeakPriorTurnThoughts()
         try testLateTailWithTwoSecondSettle()
         try testDoctorCLIExitCodes()
         testProbeDBCLIExitCodes()
@@ -1482,6 +1483,136 @@ final class DBReplySourceTests {
             )
         )
         XCTAssertEqual(view.thoughtText, "", "unchanged thought must not republish in db follow-up")
+    }
+
+    func testFollowUpPendingDoesNotLeakPriorTurnThoughts() {
+        let priorThoughts = [
+            "Drafting your requested keyword response",
+            "Storing your specific keyword for future retrieval",
+            "Stored the requested keyword securely.",
+        ]
+        let priorLast = priorThoughts[priorThoughts.count - 1]
+        let priorJoined = priorThoughts.joined(separator: "\n")
+        let nextThoughts = [
+            "Retrieving your requested keyword from previous communication",
+            "Identified and returned the requested keyword.",
+        ]
+
+        var gate = FollowUpGate()
+        let collapsed = gate.observe(
+            baseline: TurnBaseline(
+                answerText: "BEGIN-Sd0b817 ACK KEY-4e79d7 END-Sd0b817",
+                thoughtText: priorJoined,
+                rowCount: 4,
+                assistantIndex: 2,
+                assistantByteSize: 41,
+                copyRowCount: 1,
+                dbAssistantIndex: 2,
+                dbAssistantPK: 279
+            ),
+            sample: FollowUpSample(
+                answerText: "BEGIN-Sd0b817 ACK KEY-4e79d7 END-Sd0b817",
+                thoughtText: priorLast,
+                rowCount: 4,
+                assistantIndex: 2,
+                assistantByteSize: 41,
+                stopVisible: true,
+                hasCopyResponse: true,
+                copyRowCount: 1
+            )
+        )
+        XCTAssertEqual(collapsed.thoughtText, "", "collapsed prior-turn thought must stay out of the follow-up")
+
+        var state = TurnReplyState()
+        let pending = DBTurnCoordinator.observation(
+            mode: .auto,
+            state: &state,
+            result: .noNewRow,
+            thoughtText: priorLast,
+            stopVisible: true,
+            approval: nil,
+            waitingForInput: false,
+            metaByteSize: 41,
+            baselineByteSize: 41,
+            axFallback: TurnObservation(
+                thoughtText: priorLast,
+                markdown: "",
+                stopVisible: true,
+                byteSize: 41,
+                thoughts: [priorLast]
+            ),
+            dbThoughtsEnabled: true,
+            log: { _ in }
+        )
+        XCTAssertEqual(pending.thoughtText, "", "db-pending must not publish leftover AX thoughts")
+        XCTAssertEqual(TurnTrace.observationSource(pending), "db-pending")
+        XCTAssertNil(pending.latestRowPK)
+
+        var axThoughtsState = TurnReplyState()
+        let pendingAXThoughts = DBTurnCoordinator.observation(
+            mode: .auto,
+            state: &axThoughtsState,
+            result: .noNewRow,
+            thoughtText: "Checking project folders in the AI directory",
+            stopVisible: true,
+            approval: nil,
+            waitingForInput: false,
+            metaByteSize: 41,
+            baselineByteSize: 41,
+            axFallback: TurnObservation(markdown: "", stopVisible: true, byteSize: 41),
+            dbThoughtsEnabled: false,
+            log: { _ in }
+        )
+        XCTAssertEqual(
+            pendingAXThoughts.thoughtText,
+            "Checking project folders in the AI directory",
+            "AX thought fallback must still publish while DB thoughts are disabled"
+        )
+
+        let snapshot = DBReplySnapshot(
+            markdown: "",
+            pk: 281,
+            opt: 1,
+            messageIndex: 4,
+            byteSize: 40,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 1,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 40,
+            plainBytes: 24,
+            thoughtText: nextThoughts[0]
+        )
+        let live = DBTurnCoordinator.observation(
+            mode: .auto,
+            state: &state,
+            result: .decrypted(snapshot),
+            thoughtText: priorLast,
+            stopVisible: true,
+            approval: nil,
+            waitingForInput: false,
+            metaByteSize: 40,
+            baselineByteSize: 41,
+            axFallback: TurnObservation(thoughtText: priorLast, markdown: "", stopVisible: true, byteSize: 41),
+            dbThoughtsEnabled: true,
+            log: { _ in }
+        )
+        XCTAssertEqual(live.thoughtText, nextThoughts[0])
+        XCTAssertEqual(live.latestRowPK, 281)
+
+        var stream = ThoughtStream(idPrefix: "thought-t2")
+        _ = stream.pushChunks(pending.thoughtText)
+        _ = stream.pushChunks(live.thoughtText)
+        _ = stream.pushChunks(nextThoughts.joined(separator: "\n"))
+        for prior in priorThoughts {
+            XCTAssertFalse(stream.history.contains(prior), "turn3b emitted prior-turn thought: \(prior)")
+        }
+        XCTAssertTrue(stream.history.contains(nextThoughts[0]))
+        XCTAssertTrue(stream.history.contains(nextThoughts[1]))
+        XCTAssertFalse(stream.history.hasPrefix(priorLast))
     }
 
     func testLateTailWithTwoSecondSettle() throws {
