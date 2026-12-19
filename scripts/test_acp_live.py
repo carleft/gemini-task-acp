@@ -80,6 +80,7 @@ class RunContext:
         timeout: float,
         keep_sandbox: bool,
         strict_permission: bool,
+        strict_cancel_mid_answer: bool,
         cwd_override: Optional[str],
     ) -> None:
         self.run_id = run_id
@@ -88,6 +89,7 @@ class RunContext:
         self.timeout = timeout
         self.keep_sandbox = keep_sandbox
         self.strict_permission = strict_permission
+        self.strict_cancel_mid_answer = strict_cancel_mid_answer
         self.started_wall = now_iso()
         self.started_mono = time.monotonic()
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -381,9 +383,13 @@ class PermissionEvent:
     def summary(self) -> dict[str, Any]:
         return {
             "elapsedMs": self.elapsed_ms,
+            "emittedCharsBeforePermission": self.emitted_before,
+            "thoughtCharsBeforePermission": self.thought_before,
+            "toolTitle": self.title,
+            "toolKind": self.tool_kind,
+            "selectedOptionId": self.option_id,
             "emittedBefore": self.emitted_before,
             "thoughtBefore": self.thought_before,
-            "toolKind": self.tool_kind,
             "title": self.title,
             "optionId": self.option_id,
             "responseMs": self.response_ms,
@@ -394,8 +400,8 @@ class PermissionEvent:
 
 @dataclass
 class CancelPolicy:
-    threshold_chars: int = 40
-    threshold_sec: float = 12.0
+    threshold_chars: int = 60
+    threshold_sec: float = 35.0
     response_timeout: float = 20.0
 
 
@@ -418,6 +424,8 @@ class PromptOutcome:
     cancel_trigger: Optional[dict[str, Any]]
     cancel_to_response_ms: Optional[int]
     cancel_elapsed_ms: Optional[int]
+    cancel_phase: Optional[str]
+    cancel_answer_chars: Optional[int]
 
 
 class TurnTracker:
@@ -647,8 +655,10 @@ class AcpClient:
         title = str(tool_call.get("title") or "")
         raw_input = tool_call.get("rawInput")
         self.ctx.log(
-            f"PERMISSION recv id={rid} elapsedMs={elapsed} emittedBefore={emitted_before} "
-            f"thoughtBefore={thought_before} toolKind={tool_kind} title={title!r} "
+            f"PERMISSION recv id={rid} elapsedMs={elapsed} "
+            f"emittedCharsBeforePermission={emitted_before} "
+            f"thoughtCharsBeforePermission={thought_before} "
+            f"toolTitle={title!r} toolKind={tool_kind} "
             f"options={json.dumps(options, ensure_ascii=False)} "
             f"rawInput={json.dumps(raw_input, ensure_ascii=False)}"
         )
@@ -673,7 +683,10 @@ class AcpClient:
             allow=allow,
         )
         self.permission_events.append(event)
-        self.ctx.log(f"PERMISSION resp id={rid} optionId={option_id} allow={allow} responseMs={response_ms}")
+        self.ctx.log(
+            f"PERMISSION resp id={rid} selectedOptionId={option_id} allow={allow} "
+            f"responseMs={response_ms}"
+        )
 
     def _wait_for_response(
         self,
@@ -688,6 +701,8 @@ class AcpClient:
             "cancel_trigger": None,
             "cancel_sent_mono": None,
             "cancel_elapsed_ms": None,
+            "cancel_phase": None,
+            "cancel_answer_chars": None,
             "deadline": deadline,
         }
 
@@ -699,20 +714,27 @@ class AcpClient:
                 emitted >= cancel_policy.threshold_chars
                 or elapsed >= int(cancel_policy.threshold_sec * 1000)
             ):
+                phase = "mid_answer" if emitted > 0 else "thinking_or_pre_answer"
                 state["cancel_sent"] = True
                 state["cancel_sent_mono"] = time.monotonic()
                 state["cancel_elapsed_ms"] = elapsed
+                state["cancel_phase"] = phase
+                state["cancel_answer_chars"] = emitted
                 state["cancel_trigger"] = {
                     "emittedChars": emitted,
+                    "answerChars": emitted,
                     "thoughtChars": thought,
                     "elapsedMs": elapsed,
+                    "phase": phase,
+                    "sentAfterAnswer": emitted > 0,
                     "reason": "emittedChars"
                     if emitted >= cancel_policy.threshold_chars
                     else "elapsedMs",
                 }
                 self.ctx.log(
                     f"CANCEL send session={cancel_session_id} elapsedMs={elapsed} "
-                    f"emittedChars={emitted} thoughtChars={thought} "
+                    f"emittedChars={emitted} answerChars={emitted} thoughtChars={thought} "
+                    f"phase={phase} sentAfterAnswer={emitted > 0} "
                     f"trigger={state['cancel_trigger']['reason']}"
                 )
                 self._send({"method": "session/cancel", "params": {"sessionId": cancel_session_id}})
@@ -750,6 +772,8 @@ class AcpClient:
                         "cancel_trigger": state["cancel_trigger"],
                         "cancel_to_response_ms": cancel_to_response_ms,
                         "cancel_elapsed_ms": state["cancel_elapsed_ms"],
+                        "cancel_phase": state["cancel_phase"],
+                        "cancel_answer_chars": state["cancel_answer_chars"],
                     }
                 self.ctx.log(f"RECV unexpected response id={msg.get('id')} while waiting for id={req_id}")
                 continue
@@ -833,13 +857,16 @@ class AcpClient:
             cancel_trigger=result["cancel_trigger"],
             cancel_to_response_ms=result["cancel_to_response_ms"],
             cancel_elapsed_ms=result["cancel_elapsed_ms"],
+            cancel_phase=result["cancel_phase"],
+            cancel_answer_chars=result["cancel_answer_chars"],
         )
         self.ctx.log(
             f"TURN done session={session_id} requestId={rid} stopReason={outcome.stop_reason} "
             f"error={outcome.error} chunks={outcome.chunk_count} "
             f"thoughtChunks={outcome.thought_chunk_count} emittedChars={outcome.emitted_chars} "
             f"thoughtChars={outcome.thought_chars} permissions={len(outcome.permission_events)} "
-            f"durationMs={outcome.duration_ms}"
+            f"cancelPhase={outcome.cancel_phase} "
+            f"cancelAnswerChars={outcome.cancel_answer_chars} durationMs={outcome.duration_ms}"
         )
         return outcome
 
@@ -882,6 +909,7 @@ class CaseRecorder:
         self.stop_reason: Optional[str] = None
         self.recovery_stop_reason: Optional[str] = None
         self.error: Optional[str] = None
+        self.metadata: dict[str, Any] = {}
         self.duration_sec = 0.0
         self._started = time.monotonic()
 
@@ -964,6 +992,9 @@ class CaseRecorder:
                     "cancelSent": t.outcome.cancel_sent,
                     "cancelTrigger": t.outcome.cancel_trigger,
                     "cancelToResponseMs": t.outcome.cancel_to_response_ms,
+                    "cancelPhase": t.outcome.cancel_phase,
+                    "cancelAnswerChars": t.outcome.cancel_answer_chars,
+                    "cancelSentAfterAnswer": t.outcome.cancel_phase == "mid_answer",
                     "durationMs": t.outcome.duration_ms,
                     "turnLogMeta": t.turn_log.to_dict(),
                     "permissionEvents": [e.summary() for e in t.outcome.permission_events],
@@ -971,6 +1002,13 @@ class CaseRecorder:
                 for t in self.turns
             ],
         }
+        cancel_turn = next((t for t in self.turns if t.outcome.cancel_sent), None)
+        if cancel_turn is not None:
+            result["cancelPhase"] = cancel_turn.outcome.cancel_phase
+            result["cancelAnswerChars"] = cancel_turn.outcome.cancel_answer_chars
+            result["cancelSentAfterAnswer"] = cancel_turn.outcome.cancel_phase == "mid_answer"
+        if self.metadata:
+            result.update(self.metadata)
         if self.recovery_stop_reason is not None:
             result["recoveryStopReason"] = self.recovery_stop_reason
         if self.error:
@@ -1329,6 +1367,9 @@ def case_t5(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
     code = "SANDBOX-" + secrets.token_hex(3)
     begin, end = f"BEGIN-{token}", f"END-{token}"
     secret_path = ctx.sandbox_dir / "secret-code.txt"
+    ran_flag = ctx.sandbox_dir / "ran.flag"
+    if ran_flag.exists():
+        ran_flag.unlink()
     secret_path.write_text(code + "\n", encoding="utf-8")
     os.chmod(secret_path, 0o444)
     mode = os.stat(secret_path).st_mode
@@ -1345,14 +1386,28 @@ def case_t5(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
     sid = create_session(ctx, client, "T5")
     try:
         prompt = (
-            f"Read the file at {secret_path} and reply ONLY with: "
-            f"{begin} <the exact file contents without the trailing newline> {end}"
+            f"Please run the shell/terminal command "
+            f"`cat {secret_path} && touch {ran_flag}` "
+            f"using your terminal/shell execution tool "
+            f"(do not guess or use a plain file-read tool), then reply ONLY with: "
+            f"{begin} <file-content> {end}"
         )
         turn = run_prompt_turn(
             rec, ctx, client, sid, prompt, [begin, end, code, token], "turn1"
         )
         outcome = turn.outcome
         answer = outcome.answer
+        perm_events = outcome.permission_events
+        permission_count = len(perm_events)
+        sandbox_flag_created = ran_flag.is_file()
+        rec.metadata["permissionCount"] = permission_count
+        rec.metadata["sandboxFlagCreated"] = sandbox_flag_created
+        rec.metadata["ranFlagPath"] = str(ran_flag)
+        ctx.log(
+            f"T5 METADATA permissionCount={permission_count} "
+            f"permissionTriggered={permission_count > 0} "
+            f"sandboxFlagCreated={sandbox_flag_created} ranFlag={ran_flag}"
+        )
         rec.stop_reason = outcome.stop_reason
         rec.check(
             "t5.stop_reason_end_turn",
@@ -1362,14 +1417,17 @@ def case_t5(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
         rec.check("t5.contains_begin", begin in answer, f"answerLen={len(answer)}")
         rec.check("t5.contains_sandbox_code", code in answer, f"answerLen={len(answer)}")
         rec.check("t5.contains_end", end in answer, f"answerLen={len(answer)}")
-        perm_events = outcome.permission_events
         if perm_events:
             clean = all(e.answered and e.allow for e in perm_events)
             rec.check(
                 "t5.permission_answered_cleanly",
                 clean,
-                f"count={len(perm_events)} options={[e.option_id for e in perm_events]} "
-                f"emittedBefore={[e.emitted_before for e in perm_events]}",
+                f"count={permission_count} "
+                f"toolTitles={[e.title for e in perm_events]} "
+                f"toolKinds={[e.tool_kind for e in perm_events]} "
+                f"selectedOptionIds={[e.option_id for e in perm_events]} "
+                f"emittedCharsBeforePermission={[e.emitted_before for e in perm_events]} "
+                f"thoughtCharsBeforePermission={[e.thought_before for e in perm_events]}",
             )
         elif ctx.strict_permission:
             rec.check(
@@ -1380,7 +1438,8 @@ def case_t5(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
         else:
             rec.soft(
                 "t5.permission_requested",
-                "permissionCount=0 (Gemini did not raise a permission card in this workspace mode)",
+                "permissionCount=0 (Gemini did not raise a permission card in this workspace mode; "
+                f"sandboxFlagCreated={sandbox_flag_created})",
             )
         verify_common_turnlog(rec, turn, [begin, end, code, token], "t5")
     finally:
@@ -1395,10 +1454,12 @@ def case_t6(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
     sid = create_session(ctx, client, "T6")
     try:
         prompt = (
-            "Write a detailed 800-word essay about the history of computing. "
-            f"Start your reply with exactly {b1} on its own line, followed by the essay."
+            "Skip lengthy reasoning and immediately start writing your answer. "
+            "Write a detailed ~800-word technical explanation of how modern databases "
+            "implement write-ahead logging. "
+            f"Start your reply with exactly {b1} on its own line, followed by the explanation."
         )
-        policy = CancelPolicy(threshold_chars=40, threshold_sec=12.0, response_timeout=20.0)
+        policy = CancelPolicy(threshold_chars=60, threshold_sec=35.0, response_timeout=20.0)
         try:
             turn = run_prompt_turn(
                 rec, ctx, client, sid, prompt, [b1, e1, t1], "turn6a_cancel", cancel_policy=policy
@@ -1418,7 +1479,27 @@ def case_t6(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
             "t6.cancel_sent",
             outcome.cancel_sent,
             f"cancelSent={outcome.cancel_sent} trigger={outcome.cancel_trigger} "
-            f"emittedChars={outcome.emitted_chars}",
+            f"emittedChars={outcome.emitted_chars} cancelPhase={outcome.cancel_phase} "
+            f"cancelAnswerChars={outcome.cancel_answer_chars}",
+        )
+        cancel_after_answer = (
+            outcome.cancel_phase == "mid_answer"
+            and outcome.cancel_answer_chars is not None
+            and outcome.cancel_answer_chars > 0
+        )
+        cancel_detail = (
+            f"cancelPhase={outcome.cancel_phase} "
+            f"answerCharsBeforeCancel={outcome.cancel_answer_chars} "
+            f"trigger={outcome.cancel_trigger}"
+        )
+        if ctx.strict_cancel_mid_answer:
+            rec.check("t6.cancel_sent_after_answer", cancel_after_answer, cancel_detail)
+        else:
+            rec.soft("t6.cancel_sent_after_answer", cancel_detail)
+        rec.check(
+            "t6.cancel_phase_recorded",
+            outcome.cancel_phase in ("mid_answer", "thinking_or_pre_answer"),
+            f"cancelPhase={outcome.cancel_phase}",
         )
         rec.check(
             "t6.cancel_stop_reason",
@@ -1859,6 +1940,7 @@ def run_self_test(args: argparse.Namespace) -> int:
         args.timeout,
         args.keep_sandbox,
         args.strict_permission,
+        args.strict_cancel_mid_answer,
         args.cwd,
     )
     failures: list[str] = []
@@ -1921,9 +2003,45 @@ def run_self_test(args: argparse.Namespace) -> int:
             f"permissionCount={by_id['T5']['permissionCount']}",
         )
         check(
+            "t5_sandbox_flag_created",
+            by_id["T5"].get("sandboxFlagCreated") is True,
+            f"sandboxFlagCreated={by_id['T5'].get('sandboxFlagCreated')}",
+        )
+        t5_permission_events = [
+            event
+            for turn in by_id["T5"].get("turns", [])
+            for event in turn.get("permissionEvents", [])
+        ]
+        check(
+            "t5_shell_permission_event",
+            any(
+                event.get("toolKind") == "execute"
+                and event.get("selectedOptionId") == "allow-once"
+                and "emittedCharsBeforePermission" in event
+                and "thoughtCharsBeforePermission" in event
+                and "toolTitle" in event
+                for event in t5_permission_events
+            ),
+            f"events={t5_permission_events}",
+        )
+        check(
             "t4_thought_observed",
             by_id["T4"]["thoughtChunkCount"] >= 1,
             f"thoughtChunkCount={by_id['T4']['thoughtChunkCount']}",
+        )
+        t6_cancel_turn = next(
+            (t for t in by_id["T6"].get("turns", []) if t.get("cancelSent")), {}
+        )
+        t6_cancel_emitted = (t6_cancel_turn.get("cancelTrigger") or {}).get("emittedChars", 0)
+        check(
+            "t6_cancel_phase_mid_answer",
+            by_id["T6"].get("cancelPhase") == "mid_answer",
+            f"cancelPhase={by_id['T6'].get('cancelPhase')}",
+        )
+        check(
+            "t6_cancel_after_60_chars",
+            t6_cancel_emitted >= 60,
+            f"emittedCharsBeforeCancel={t6_cancel_emitted}",
         )
         check(
             "t6_cancel_and_recovery",
@@ -2045,8 +2163,13 @@ def run_self_test(args: argparse.Namespace) -> int:
         )
         check(
             "run_log_permission",
-            "PERMISSION recv" in run_log and "PERMISSION resp" in run_log,
-            "permission timing",
+            "PERMISSION recv" in run_log
+            and "PERMISSION resp" in run_log
+            and "emittedCharsBeforePermission=" in run_log
+            and "thoughtCharsBeforePermission=" in run_log
+            and "toolTitle=" in run_log
+            and "selectedOptionId=" in run_log,
+            "permission timing and metadata",
         )
         check(
             "run_log_cancel",
@@ -2309,12 +2432,20 @@ class MockAcpServer:
                 self.pending_cv.wait(remaining)
             return self.pending.pop(rid)
 
-    def request_permission(self, sid: str, turn_log: MockTurnLog) -> Optional[str]:
+    def request_permission(
+        self,
+        sid: str,
+        turn_log: MockTurnLog,
+        *,
+        title: str,
+        kind: str,
+        raw_input: dict[str, Any],
+    ) -> Optional[str]:
         with self.reverse_lock:
             self.reverse_id += 1
             rid = f"srv-{self.reverse_id}"
         turn_log.append(
-            ["permission_req session/request_permission kind=read optionCount=2"]
+            [f"permission_req session/request_permission kind={kind} optionCount=2"]
         )
         self.send(
             {
@@ -2324,10 +2455,10 @@ class MockAcpServer:
                     "sessionId": sid,
                     "toolCall": {
                         "toolCallId": f"call-mock-{self.reverse_id}",
-                        "title": "Read secret-code.txt",
-                        "kind": "read",
+                        "title": title,
+                        "kind": kind,
                         "status": "pending",
-                        "rawInput": {"path": "secret-code.txt"},
+                        "rawInput": raw_input,
                     },
                     "options": [
                         {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
@@ -2344,7 +2475,7 @@ class MockAcpServer:
                 option_id = outcome.get("optionId")
         turn_log.append(
             [
-                f"permission_res outcome kind=read optionCount=2 "
+                f"permission_res outcome kind={kind} optionCount=2 "
                 f"decision={'allow' if option_id and 'allow' in option_id.lower() else 'reject'} "
                 "elapsedMs=0"
             ]
@@ -2517,25 +2648,41 @@ class MockAcpServer:
                 return
 
             if scenario == "permission":
-                match = re.search(
-                    r"(/tmp/gemini-acp-e2e-sandbox-[^\s,;\"']+/secret-code\.txt)", text
-                )
+                match = re.search(r"(/tmp/gemini-acp-e2e-sandbox-[^/\s,;\"'`]+)", text)
                 content = ""
+                flag_path: Optional[Path] = None
+                command = "cat secret-code.txt && touch ran.flag"
                 if match:
+                    sandbox = Path(match.group(1))
+                    secret_path = sandbox / "secret-code.txt"
+                    flag_path = sandbox / "ran.flag"
+                    command = f"cat {secret_path} && touch {flag_path}"
                     try:
-                        content = Path(match.group(1)).read_text(encoding="utf-8").strip()
+                        content = secret_path.read_text(encoding="utf-8").strip()
                     except Exception as exc:
                         self.log_stderr(f"read sandbox failed: {exc}")
                 if not content:
                     cm = re.search(r"SANDBOX-[0-9a-f]+", text)
                     content = cm.group(0) if cm else "SANDBOX-missing"
-                thought = "I need permission to read the requested file. "
+                thought = "I need permission to run the requested shell command. "
                 self.stream_thought(sid, thought, message_id=f"thought-{sid}-{turn_no}")
                 thought_chars = len(thought)
-                option = self.request_permission(sid, turn_log)
+                option = self.request_permission(
+                    sid,
+                    turn_log,
+                    title=f"Run shell command: {command}",
+                    kind="execute",
+                    raw_input={"command": command},
+                )
                 if option is None or "allow" not in option.lower():
-                    answer = "Skipped file access."
+                    answer = "Skipped shell command execution."
                 else:
+                    if flag_path is not None:
+                        try:
+                            flag_path.write_text("ran\n", encoding="utf-8")
+                            self.log_stderr(f"mock created ran.flag {flag_path}")
+                        except Exception as exc:
+                            self.log_stderr(f"create ran.flag failed: {exc}")
                     answer = f"BEGIN-{token} {content} END-{token}"
             elif scenario == "recall":
                 keyword = sess["keywords"][-1] if sess["keywords"] else "KEY-missing"
@@ -2645,8 +2792,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  T2 rich_markdown_streaming Markdown, fences, no duplicated marker\n"
             "  T3 multi_turn_followup     Same session, keyword recall, no old-reply replay\n"
             "  T4 thought_stream          Reasoning + thought chunks not duplicated in answer\n"
-            "  T5 permission_approval     Read sandbox file; allow_once reverse permission\n"
-            "  T6 cancel_and_recover      Cancel long stream, then recover in a new session\n\n"
+            "  T5 permission_approval     Run sandbox shell command; allow_once reverse permission\n"
+            "  T6 cancel_and_recover      Cancel mid-answer stream, then recover in a new session\n\n"
             "Artifacts (under --log-root/<timestamp>-<runId>/):\n"
             "  run.log, rpc-trace.jsonl, stderr.log, summary.json, replay-trace.json, turn-logs/\n"
         ),
@@ -2691,6 +2838,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--strict-permission",
         action="store_true",
         help="T5 requires at least one session/request_permission reverse request",
+    )
+    parser.add_argument(
+        "--strict-cancel-mid-answer",
+        action="store_true",
+        help="T6 requires session/cancel to be sent after answer streaming has started",
     )
     parser.add_argument(
         "--cwd",
@@ -2744,6 +2896,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         args.timeout,
         args.keep_sandbox,
         args.strict_permission,
+        args.strict_cancel_mid_answer,
         args.cwd,
     )
     preflight: dict[str, Any] = {"skipped": True, "ok": False}
