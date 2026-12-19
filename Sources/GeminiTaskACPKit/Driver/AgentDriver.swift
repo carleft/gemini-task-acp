@@ -15,6 +15,8 @@ struct TurnObservation: Equatable {
     var replyFromDB: Bool = false
     /// Metadata-only DB sample summary. Never includes reply text.
     var dbDiagnostic: String? = nil
+    /// Completion signal decoded from the chat-store protobuf. `.unknown` for AX-only turns.
+    var dbCompletion: DBCompletionSignal = .unknown
 }
 
 struct SessionPreparationResult: Equatable {

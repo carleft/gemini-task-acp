@@ -15,8 +15,26 @@ struct DBReplySnapshot: Equatable {
     var keyVersion: UInt32
     var cipherBytes: Int
     var plainBytes: Int
+    var thoughtText: String = ""
+    var completionSignal: DBCompletionSignal = .unknown
+    var completenessLabel: String = "unspecified"
+    var segmentLabel: String = "unspecified"
+    var wasStopped: Bool = false
+    var abortReasonLabel: String = "unspecified"
+    var deliveryStatusLabel: String = "unspecified"
+    var hasDeliveryFailure: Bool = false
+    var deliveryFailureRetryable: Bool = false
+    var hasNonUserAbort: Bool = false
+    var waitingForUser: Bool = false
+    var hasToolConsentBlock: Bool = false
+    var hasElicitationsBlock: Bool = false
+    var goalStatusLabel: String = "unspecified"
+    var modelName: String = ""
 
-    /// Compact metadata-only summary. Never includes reply text.
+    /// Character count of combined thought text. Metadata only.
+    var thoughtChars: Int { thoughtText.count }
+
+    /// Compact metadata-only summary. Never includes reply text, thought text, or delivery error text.
     var diagnosticSummary: String {
         let varintsSummary: String
         if topLevelVarints.isEmpty {
@@ -26,7 +44,7 @@ struct DBReplySnapshot: Equatable {
                 "\(key):\(topLevelVarints[key] ?? 0)"
             }.joined(separator: ",")
         }
-        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) v=\(varintsSummary)"
+        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) v=\(varintsSummary)"
     }
 }
 
@@ -53,6 +71,18 @@ struct DecryptCheckReport: Equatable {
     var activityBlockCount: Int?
     var topLevelVarints: [UInt64: UInt64]
     var error: String?
+    var completionSignal: String? = nil
+    var completenessState: String? = nil
+    var segmentType: String? = nil
+    var wasStopped: Bool? = nil
+    var abortReason: String? = nil
+    var deliveryStatus: String? = nil
+    var thoughtChars: Int? = nil
+    var waitingForUser: Bool? = nil
+    var hasToolConsentBlock: Bool? = nil
+    var hasElicitationsBlock: Bool? = nil
+    var goalStatus: String? = nil
+    var modelName: String? = nil
 
     func jsonObject() -> [String: Any] {
         var varints: [String: Any] = [:]
@@ -74,6 +104,18 @@ struct DecryptCheckReport: Equatable {
             "textChars": textChars.map { NSNumber(value: $0) } ?? NSNull(),
             "activityBlockCount": activityBlockCount.map { NSNumber(value: $0) } ?? NSNull(),
             "topLevelVarints": varints,
+            "completionSignal": completionSignal ?? NSNull(),
+            "completenessState": completenessState ?? NSNull(),
+            "segmentType": segmentType ?? NSNull(),
+            "wasStopped": wasStopped.map { $0 as Any } ?? NSNull(),
+            "abortReason": abortReason ?? NSNull(),
+            "deliveryStatus": deliveryStatus ?? NSNull(),
+            "thoughtChars": thoughtChars.map { NSNumber(value: $0) } ?? NSNull(),
+            "waitingForUser": waitingForUser.map { $0 as Any } ?? NSNull(),
+            "hasToolConsentBlock": hasToolConsentBlock.map { $0 as Any } ?? NSNull(),
+            "hasElicitationsBlock": hasElicitationsBlock.map { $0 as Any } ?? NSNull(),
+            "goalStatus": goalStatus ?? NSNull(),
+            "modelName": modelName ?? NSNull(),
             "error": error ?? NSNull(),
         ]
     }
@@ -96,11 +138,20 @@ struct DecryptCheckReport: Equatable {
             "row: pk=\(pk.map(String.init) ?? "-") idx=\(messageIndex.map(String.init) ?? "-") keyVersion=\(keyVersion.map(String.init) ?? "-")",
             "bytes: cipher=\(cipherBytes.map(String.init) ?? "-") plain=\(plainBytes.map(String.init) ?? "-") chars=\(textChars.map(String.init) ?? "-") act=\(activityBlockCount.map(String.init) ?? "-")",
             "varints: \(varintsSummary)",
+            "phase2: comp=\(completenessState ?? "-") seg=\(segmentType ?? "-") signal=\(completionSignal ?? "-") stopped=\(flag(wasStopped)) abort=\(abortReason ?? "-") deliv=\(deliveryStatus ?? "-") wait=\(flag(waitingForUser)) consent=\(flag(hasToolConsentBlock)) elicit=\(flag(hasElicitationsBlock)) goal=\(goalStatus ?? "-") thChars=\(thoughtChars.map(String.init) ?? "-")",
         ]
+        if let modelName, !modelName.isEmpty {
+            lines.append("model: \(modelName)")
+        }
         if let error, !error.isEmpty {
             lines.append("error: \(error)")
         }
         return lines.joined(separator: "\n")
+    }
+
+    private func flag(_ value: Bool?) -> String {
+        guard let value else { return "-" }
+        return value ? "1" : "0"
     }
 }
 
@@ -120,6 +171,21 @@ private struct CachedDecodedRow {
     var keyVersion: UInt32
     var cipherBytes: Int
     var plainBytes: Int
+    var thoughtLines: [String]
+    var completionSignal: DBCompletionSignal
+    var completenessLabel: String
+    var segmentLabel: String
+    var wasStopped: Bool
+    var abortReasonLabel: String
+    var deliveryStatusLabel: String
+    var hasDeliveryFailure: Bool
+    var deliveryFailureRetryable: Bool
+    var hasNonUserAbort: Bool
+    var waitingForUser: Bool
+    var hasToolConsentBlock: Bool
+    var hasElicitationsBlock: Bool
+    var goalStatusLabel: String
+    var modelName: String
 }
 
 private struct CachedDecryptEntry {
@@ -134,19 +200,24 @@ final class ChatMessageDecryptor {
     private let chatStore: PersistentChatStore
     private let keystore: KeyProviding
     private let aliasProvider: () -> String?
+    private let dbThoughtsEnabled: Bool
     private let lock = NSLock()
     private var cache: [Int64: CachedDecryptEntry] = [:]
     private var cacheOrder: [Int64] = []
     private var cachedStoreGeneration: UInt64 = 0
+    private static let maxCombinedThoughtLines = 256
+    private static let maxThoughtLineChars = ChatMessageProto.maxThoughtLineChars
 
     init(
         chatStore: PersistentChatStore,
         keystore: KeyProviding,
-        aliasProvider: @escaping () -> String? = { nil }
+        aliasProvider: @escaping () -> String? = { nil },
+        dbThoughtsEnabled: Bool = RuntimeConfig.dbThoughtsEnabled()
     ) {
         self.chatStore = chatStore
         self.keystore = keystore
         self.aliasProvider = aliasProvider
+        self.dbThoughtsEnabled = dbThoughtsEnabled
     }
 
     func release(chatUUID: String) {
@@ -297,6 +368,18 @@ final class ChatMessageDecryptor {
             report.textChars = snapshot.markdown.count
             report.activityBlockCount = snapshot.activityBlockCount
             report.topLevelVarints = snapshot.topLevelVarints
+            report.completionSignal = snapshot.completionSignal.label
+            report.completenessState = snapshot.completenessLabel
+            report.segmentType = snapshot.segmentLabel
+            report.wasStopped = snapshot.wasStopped
+            report.abortReason = snapshot.abortReasonLabel
+            report.deliveryStatus = snapshot.deliveryStatusLabel
+            report.thoughtChars = snapshot.thoughtChars
+            report.waitingForUser = snapshot.waitingForUser
+            report.hasToolConsentBlock = snapshot.hasToolConsentBlock
+            report.hasElicitationsBlock = snapshot.hasElicitationsBlock
+            report.goalStatus = snapshot.goalStatusLabel
+            report.modelName = snapshot.modelName
             report.keystoreState = keystore.status().state
             report.loadedKeyVersions = keystore.status().loadedVersions
             return report
@@ -328,7 +411,22 @@ final class ChatMessageDecryptor {
             topLevelVarints: decoded.topLevelVarints,
             keyVersion: opened.preamble.keyVersion,
             cipherBytes: row.encryptedBytes.count,
-            plainBytes: opened.plaintext.count
+            plainBytes: opened.plaintext.count,
+            thoughtLines: dbThoughtsEnabled ? decoded.thoughtLines : [],
+            completionSignal: decoded.completionSignal,
+            completenessLabel: decoded.completenessState.label,
+            segmentLabel: decoded.segmentType.label,
+            wasStopped: decoded.wasStopped,
+            abortReasonLabel: decoded.abortReason.label,
+            deliveryStatusLabel: decoded.deliveryStatus.label,
+            hasDeliveryFailure: decoded.hasDeliveryFailure,
+            deliveryFailureRetryable: decoded.deliveryFailureRetryable,
+            hasNonUserAbort: decoded.hasNonUserAbort,
+            waitingForUser: decoded.waitingForUserFromDB,
+            hasToolConsentBlock: decoded.hasToolConsentBlock,
+            hasElicitationsBlock: decoded.hasElicitationsBlock,
+            goalStatusLabel: decoded.latestGoalStatus.label,
+            modelName: decoded.modelName
         )
     }
 
@@ -338,6 +436,20 @@ final class ChatMessageDecryptor {
             .map(\.text)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n")
+        let thoughtText = dbThoughtsEnabled ? combinedThoughtText(rows) : ""
+        let anyStreaming = rows.contains { $0.completionSignal == .streaming }
+        let anyWaiting = rows.contains(where: \.waitingForUser)
+        let anyConsent = rows.contains(where: \.hasToolConsentBlock)
+        let completionSignal: DBCompletionSignal
+        if anyStreaming || anyWaiting || anyConsent {
+            completionSignal = .streaming
+        } else if latest.completionSignal == .complete {
+            completionSignal = .complete
+        } else if latest.completionSignal == .stopped {
+            completionSignal = .stopped
+        } else {
+            completionSignal = latest.completionSignal
+        }
         return DBReplySnapshot(
             markdown: markdown,
             pk: latest.pk,
@@ -352,8 +464,43 @@ final class ChatMessageDecryptor {
             topLevelVarints: latest.topLevelVarints,
             keyVersion: latest.keyVersion,
             cipherBytes: latest.cipherBytes,
-            plainBytes: latest.plainBytes
+            plainBytes: latest.plainBytes,
+            thoughtText: thoughtText,
+            completionSignal: completionSignal,
+            completenessLabel: latest.completenessLabel,
+            segmentLabel: latest.segmentLabel,
+            wasStopped: latest.wasStopped,
+            abortReasonLabel: latest.abortReasonLabel,
+            deliveryStatusLabel: latest.deliveryStatusLabel,
+            hasDeliveryFailure: rows.contains(where: \.hasDeliveryFailure),
+            deliveryFailureRetryable: rows.last(where: \.hasDeliveryFailure)?.deliveryFailureRetryable ?? false,
+            hasNonUserAbort: rows.contains(where: \.hasNonUserAbort),
+            waitingForUser: rows.contains(where: \.waitingForUser),
+            hasToolConsentBlock: rows.contains(where: \.hasToolConsentBlock),
+            hasElicitationsBlock: rows.contains(where: \.hasElicitationsBlock),
+            goalStatusLabel: latest.goalStatusLabel,
+            modelName: latest.modelName
         )
+    }
+
+    private func combinedThoughtText(_ rows: [CachedDecodedRow]) -> String {
+        var lines: [String] = []
+        var seen: Set<String> = []
+        for row in rows {
+            for candidate in row.thoughtLines {
+                guard lines.count < Self.maxCombinedThoughtLines else {
+                    return lines.joined(separator: "\n")
+                }
+                var trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if trimmed.count > Self.maxThoughtLineChars {
+                    trimmed = String(trimmed.prefix(Self.maxThoughtLineChars))
+                }
+                guard seen.insert(trimmed).inserted else { continue }
+                lines.append(trimmed)
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func invalidateCacheIfStoreChanged() {
@@ -424,10 +571,11 @@ struct TurnReplyState: Equatable {
     var noNewRowStoppedSince: TimeInterval?
 }
 
-/// Mid-turn source lock for DB replies. AX remains the thought/approval/stop source.
+/// Mid-turn source lock for DB replies. AX remains the approval/stop source.
 enum DBTurnCoordinator {
     static let defaultTransientGrace: TimeInterval = 15
     static let defaultNoNewRowFallbackGrace: TimeInterval = 2.0
+    static let deliveryFailureError = "Gemini 消息发送/返回失败"
 
     static func observation(
         mode: ReplySourceMode,
@@ -443,12 +591,14 @@ enum DBTurnCoordinator {
         now: TimeInterval = CFAbsoluteTimeGetCurrent(),
         transientGrace: TimeInterval = defaultTransientGrace,
         noNewRowFallbackGrace: TimeInterval = defaultNoNewRowFallbackGrace,
+        dbThoughtsEnabled: Bool = true,
         log: (String) -> Void = { StderrLog.write($0) }
     ) -> TurnObservation {
         if mode == .ax || state.lockedToAX {
             var ax = axFallback
             ax.replyFromDB = false
             ax.dbDiagnostic = nil
+            ax.dbCompletion = .unknown
             return ax
         }
 
@@ -462,52 +612,55 @@ enum DBTurnCoordinator {
                 state.emittedFromDB = true
             }
             state.lastDBSnapshot = snapshot
-            return TurnObservation(
-                thoughtText: thoughtText,
-                markdown: snapshot.markdown,
-                hasCopyResponse: false,
+            let markdownEmpty = snapshot.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let surfacedError: String?
+            if snapshot.hasDeliveryFailure && snapshot.deliveryFailureRetryable {
+                surfacedError = nil
+            } else if ((snapshot.hasDeliveryFailure && !snapshot.deliveryFailureRetryable) || snapshot.hasNonUserAbort)
+                && markdownEmpty
+                && !stopVisible {
+                surfacedError = deliveryFailureError
+            } else {
+                surfacedError = nil
+            }
+            return dbObservation(
+                snapshot: snapshot,
+                axThoughtText: thoughtText,
+                dbThoughtsEnabled: dbThoughtsEnabled,
                 stopVisible: stopVisible,
-                byteSize: snapshot.byteSize,
                 approval: approval,
-                waitingForInput: waitingForInput,
+                axWaitingForInput: waitingForInput,
                 blocksFinish: false,
-                error: nil,
-                replyFromDB: true,
-                dbDiagnostic: snapshot.diagnosticSummary
+                error: surfacedError,
+                diagnostic: snapshot.diagnosticSummary
             )
 
         case .noNewRow:
             state.transientSince = nil
             if state.emittedFromDB, let held = state.lastDBSnapshot {
                 state.noNewRowStoppedSince = nil
-                return TurnObservation(
-                    thoughtText: thoughtText,
-                    markdown: held.markdown,
-                    hasCopyResponse: false,
+                return dbObservation(
+                    snapshot: held,
+                    axThoughtText: thoughtText,
+                    dbThoughtsEnabled: dbThoughtsEnabled,
                     stopVisible: stopVisible,
-                    byteSize: held.byteSize,
                     approval: approval,
-                    waitingForInput: waitingForInput,
+                    axWaitingForInput: waitingForInput,
                     blocksFinish: true,
                     error: nil,
-                    replyFromDB: true,
-                    dbDiagnostic: held.diagnosticSummary
+                    diagnostic: held.diagnosticSummary
                 )
             }
             if stopVisible {
                 state.noNewRowStoppedSince = nil
-                return TurnObservation(
+                return pendingObservation(
                     thoughtText: thoughtText,
-                    markdown: "",
-                    hasCopyResponse: false,
                     stopVisible: stopVisible,
-                    byteSize: waitingByteSize,
                     approval: approval,
                     waitingForInput: waitingForInput,
+                    byteSize: waitingByteSize,
                     blocksFinish: true,
-                    error: nil,
-                    replyFromDB: true,
-                    dbDiagnostic: "no-new-row"
+                    diagnostic: "no-new-row"
                 )
             }
             if mode == .auto,
@@ -526,23 +679,20 @@ enum DBTurnCoordinator {
                     var ax = axFallback
                     ax.replyFromDB = false
                     ax.dbDiagnostic = nil
+                    ax.dbCompletion = .unknown
                     return ax
                 }
             } else {
                 state.noNewRowStoppedSince = nil
             }
-            return TurnObservation(
+            return pendingObservation(
                 thoughtText: thoughtText,
-                markdown: "",
-                hasCopyResponse: false,
                 stopVisible: stopVisible,
-                byteSize: waitingByteSize,
                 approval: approval,
                 waitingForInput: waitingForInput,
+                byteSize: waitingByteSize,
                 blocksFinish: stopVisible,
-                error: nil,
-                replyFromDB: true,
-                dbDiagnostic: "no-new-row"
+                diagnostic: "no-new-row"
             )
 
         case .transientError(let reason):
@@ -559,39 +709,35 @@ enum DBTurnCoordinator {
                     var ax = axFallback
                     ax.replyFromDB = false
                     ax.dbDiagnostic = nil
+                    ax.dbCompletion = .unknown
                     return ax
                 }
-                return TurnObservation(
-                    thoughtText: thoughtText,
-                    markdown: state.lastDBSnapshot?.markdown ?? "",
-                    hasCopyResponse: false,
+                return heldOrPending(
+                    snapshot: state.lastDBSnapshot,
+                    axThoughtText: thoughtText,
+                    dbThoughtsEnabled: dbThoughtsEnabled,
                     stopVisible: stopVisible,
-                    byteSize: state.lastDBSnapshot?.byteSize ?? waitingByteSize,
                     approval: approval,
-                    waitingForInput: waitingForInput,
-                    blocksFinish: true,
+                    axWaitingForInput: waitingForInput,
+                    fallbackByteSize: waitingByteSize,
                     error: "DB 回复暂不可用: \(reason)",
-                    replyFromDB: true,
-                    dbDiagnostic: "transient-timeout"
+                    diagnostic: "transient-timeout"
                 )
             }
             if now - state.lastTransientLogAt >= 2 {
                 state.lastTransientLogAt = now
                 log("db reply transient error")
             }
-            let held = state.lastDBSnapshot
-            return TurnObservation(
-                thoughtText: thoughtText,
-                markdown: held?.markdown ?? "",
-                hasCopyResponse: false,
+            return heldOrPending(
+                snapshot: state.lastDBSnapshot,
+                axThoughtText: thoughtText,
+                dbThoughtsEnabled: dbThoughtsEnabled,
                 stopVisible: stopVisible,
-                byteSize: held?.byteSize ?? waitingByteSize,
                 approval: approval,
-                waitingForInput: waitingForInput,
-                blocksFinish: true,
+                axWaitingForInput: waitingForInput,
+                fallbackByteSize: waitingByteSize,
                 error: nil,
-                replyFromDB: true,
-                dbDiagnostic: "transient-error"
+                diagnostic: "transient-error"
             )
 
         case .hardFailure(let reason):
@@ -604,36 +750,127 @@ enum DBTurnCoordinator {
                 var ax = axFallback
                 ax.replyFromDB = false
                 ax.dbDiagnostic = nil
+                ax.dbCompletion = .unknown
                 return ax
             }
-            if mode == .auto && state.emittedFromDB {
-                return TurnObservation(
-                    thoughtText: thoughtText,
-                    markdown: state.lastDBSnapshot?.markdown ?? "",
-                    hasCopyResponse: false,
-                    stopVisible: stopVisible,
-                    byteSize: state.lastDBSnapshot?.byteSize ?? metaByteSize,
-                    approval: approval,
-                    waitingForInput: waitingForInput,
-                    blocksFinish: true,
-                    error: "DB 解密中断: \(reason)",
-                    replyFromDB: true,
-                    dbDiagnostic: "hard-failure"
-                )
-            }
-            return TurnObservation(
-                thoughtText: thoughtText,
-                markdown: state.lastDBSnapshot?.markdown ?? "",
-                hasCopyResponse: false,
+            let error = (mode == .auto && state.emittedFromDB)
+                ? "DB 解密中断: \(reason)"
+                : "DB 回复读取失败: \(reason)"
+            return heldOrPending(
+                snapshot: state.lastDBSnapshot,
+                axThoughtText: thoughtText,
+                dbThoughtsEnabled: dbThoughtsEnabled,
                 stopVisible: stopVisible,
-                byteSize: state.lastDBSnapshot?.byteSize ?? metaByteSize,
                 approval: approval,
-                waitingForInput: waitingForInput,
-                blocksFinish: true,
-                error: "DB 回复读取失败: \(reason)",
-                replyFromDB: true,
-                dbDiagnostic: "hard-failure"
+                axWaitingForInput: waitingForInput,
+                fallbackByteSize: state.lastDBSnapshot?.byteSize ?? metaByteSize,
+                error: error,
+                diagnostic: "hard-failure"
             )
         }
+    }
+
+    private static func resolvedThoughtText(
+        snapshot: DBReplySnapshot?,
+        axThoughtText: String,
+        dbThoughtsEnabled: Bool
+    ) -> String {
+        if dbThoughtsEnabled, let snapshot, !snapshot.thoughtText.isEmpty {
+            return snapshot.thoughtText
+        }
+        return axThoughtText
+    }
+
+    private static func dbObservation(
+        snapshot: DBReplySnapshot,
+        axThoughtText: String,
+        dbThoughtsEnabled: Bool,
+        stopVisible: Bool,
+        approval: ApprovalRequest?,
+        axWaitingForInput: Bool,
+        blocksFinish: Bool,
+        error: String?,
+        diagnostic: String
+    ) -> TurnObservation {
+        TurnObservation(
+            thoughtText: resolvedThoughtText(
+                snapshot: snapshot,
+                axThoughtText: axThoughtText,
+                dbThoughtsEnabled: dbThoughtsEnabled
+            ),
+            markdown: snapshot.markdown,
+            hasCopyResponse: false,
+            stopVisible: stopVisible,
+            byteSize: snapshot.byteSize,
+            approval: approval,
+            waitingForInput: axWaitingForInput || snapshot.waitingForUser,
+            blocksFinish: blocksFinish,
+            error: error,
+            replyFromDB: true,
+            dbDiagnostic: diagnostic,
+            dbCompletion: snapshot.completionSignal
+        )
+    }
+
+    private static func pendingObservation(
+        thoughtText: String,
+        stopVisible: Bool,
+        approval: ApprovalRequest?,
+        waitingForInput: Bool,
+        byteSize: Int,
+        blocksFinish: Bool,
+        diagnostic: String
+    ) -> TurnObservation {
+        TurnObservation(
+            thoughtText: thoughtText,
+            markdown: "",
+            hasCopyResponse: false,
+            stopVisible: stopVisible,
+            byteSize: byteSize,
+            approval: approval,
+            waitingForInput: waitingForInput,
+            blocksFinish: blocksFinish,
+            error: nil,
+            replyFromDB: true,
+            dbDiagnostic: diagnostic,
+            dbCompletion: .unknown
+        )
+    }
+
+    private static func heldOrPending(
+        snapshot: DBReplySnapshot?,
+        axThoughtText: String,
+        dbThoughtsEnabled: Bool,
+        stopVisible: Bool,
+        approval: ApprovalRequest?,
+        axWaitingForInput: Bool,
+        fallbackByteSize: Int,
+        error: String?,
+        diagnostic: String
+    ) -> TurnObservation {
+        if let snapshot {
+            return dbObservation(
+                snapshot: snapshot,
+                axThoughtText: axThoughtText,
+                dbThoughtsEnabled: dbThoughtsEnabled,
+                stopVisible: stopVisible,
+                approval: approval,
+                axWaitingForInput: axWaitingForInput,
+                blocksFinish: true,
+                error: error,
+                diagnostic: diagnostic
+            )
+        }
+        var pending = pendingObservation(
+            thoughtText: axThoughtText,
+            stopVisible: stopVisible,
+            approval: approval,
+            waitingForInput: axWaitingForInput,
+            byteSize: fallbackByteSize,
+            blocksFinish: true,
+            diagnostic: diagnostic
+        )
+        pending.error = error
+        return pending
     }
 }

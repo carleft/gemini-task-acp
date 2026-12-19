@@ -1,5 +1,240 @@
 import Foundation
 
+enum ChatMessageRole: Equatable {
+    case unspecified
+    case user
+    case agent
+    case system
+    case pcontext
+    case sianProfile
+    case error
+    case unknown(UInt64)
+
+    init(raw: UInt64) {
+        switch raw {
+        case 0: self = .unspecified
+        case 1: self = .user
+        case 2: self = .agent
+        case 3: self = .system
+        case 6: self = .pcontext
+        case 7: self = .sianProfile
+        case 9: self = .error
+        default: self = .unknown(raw)
+        }
+    }
+
+    var rawValue: UInt64 {
+        switch self {
+        case .unspecified: return 0
+        case .user: return 1
+        case .agent: return 2
+        case .system: return 3
+        case .pcontext: return 6
+        case .sianProfile: return 7
+        case .error: return 9
+        case .unknown(let raw): return raw
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .unspecified: return "unspecified"
+        case .user: return "user"
+        case .agent: return "agent"
+        case .system: return "system"
+        case .pcontext: return "pcontext"
+        case .sianProfile: return "sian_profile"
+        case .error: return "error"
+        case .unknown(let raw): return "unknown(\(raw))"
+        }
+    }
+}
+
+enum ChatMessageSegmentType: Equatable {
+    case unspecified
+    case partial
+    case final
+    case unknown(UInt64)
+
+    init(raw: UInt64) {
+        switch raw {
+        case 0: self = .unspecified
+        case 1: self = .partial
+        case 2: self = .final
+        default: self = .unknown(raw)
+        }
+    }
+
+    var rawValue: UInt64 {
+        switch self {
+        case .unspecified: return 0
+        case .partial: return 1
+        case .final: return 2
+        case .unknown(let raw): return raw
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .unspecified: return "unspecified"
+        case .partial: return "partial"
+        case .final: return "final"
+        case .unknown(let raw): return "unknown(\(raw))"
+        }
+    }
+}
+
+enum ChatMessageCompletenessState: Equatable {
+    case unspecified
+    case partial
+    case complete
+    case unknown(UInt64)
+
+    init(raw: UInt64) {
+        switch raw {
+        case 0: self = .unspecified
+        case 1: self = .partial
+        case 2: self = .complete
+        default: self = .unknown(raw)
+        }
+    }
+
+    var rawValue: UInt64 {
+        switch self {
+        case .unspecified: return 0
+        case .partial: return 1
+        case .complete: return 2
+        case .unknown(let raw): return raw
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .unspecified: return "unspecified"
+        case .partial: return "partial"
+        case .complete: return "complete"
+        case .unknown(let raw): return "unknown(\(raw))"
+        }
+    }
+}
+
+enum ChatMessageAbortReason: Equatable {
+    case unspecified
+    case userStopped
+    case remoteToolSessionFailed
+    case responseFailed
+    case cancelledOnTeardown
+    case serverResponseAborted
+    case unknown(UInt64)
+
+    init(raw: UInt64) {
+        switch raw {
+        case 0: self = .unspecified
+        case 1: self = .userStopped
+        case 2: self = .remoteToolSessionFailed
+        case 3: self = .responseFailed
+        case 4: self = .cancelledOnTeardown
+        case 5: self = .serverResponseAborted
+        default: self = .unknown(raw)
+        }
+    }
+
+    var rawValue: UInt64 {
+        switch self {
+        case .unspecified: return 0
+        case .userStopped: return 1
+        case .remoteToolSessionFailed: return 2
+        case .responseFailed: return 3
+        case .cancelledOnTeardown: return 4
+        case .serverResponseAborted: return 5
+        case .unknown(let raw): return raw
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .unspecified: return "unspecified"
+        case .userStopped: return "user_stopped"
+        case .remoteToolSessionFailed: return "remote_tool_session_failed"
+        case .responseFailed: return "response_failed"
+        case .cancelledOnTeardown: return "cancelled_on_teardown"
+        case .serverResponseAborted: return "server_response_aborted"
+        case .unknown(let raw): return "unknown(\(raw))"
+        }
+    }
+}
+
+enum ChatMessageDeliveryStatus: Equatable {
+    case unspecified
+    case pending(retryCount: Int)
+    case delivered(messageIndex: Int)
+    case failed(message: String, retryable: Bool, isAuthError: Bool)
+
+    var label: String {
+        switch self {
+        case .unspecified:
+            return "unspecified"
+        case .pending(let retryCount):
+            return "pending(retry:\(retryCount))"
+        case .delivered(let messageIndex):
+            return "delivered(index:\(messageIndex))"
+        case .failed(_, let retryable, let isAuthError):
+            return "failed(retryable:\(retryable),auth:\(isAuthError))"
+        }
+    }
+}
+
+enum RemyGoalStatus: Equatable {
+    case unspecified
+    case done
+    case blocked
+    case failed
+    case running
+    case unknown(UInt64)
+
+    init(raw: UInt64) {
+        switch raw {
+        case 0: self = .unspecified
+        case 1: self = .done
+        case 2: self = .blocked
+        case 3: self = .failed
+        case 4: self = .running
+        default: self = .unknown(raw)
+        }
+    }
+
+    var rawValue: UInt64 {
+        switch self {
+        case .unspecified: return 0
+        case .done: return 1
+        case .blocked: return 2
+        case .failed: return 3
+        case .running: return 4
+        case .unknown(let raw): return raw
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .unspecified: return "unspecified"
+        case .done: return "done"
+        case .blocked: return "blocked"
+        case .failed: return "failed"
+        case .running: return "running"
+        case .unknown(let raw): return "unknown(\(raw))"
+        }
+    }
+}
+
+enum DBCompletionSignal: String, Equatable {
+    case unknown
+    case streaming
+    case complete
+    case stopped
+
+    var label: String { rawValue }
+}
+
 struct DecodedChatMessage: Equatable {
     var messageUUID: String
     var sender: UInt64
@@ -11,6 +246,85 @@ struct DecodedChatMessage: Equatable {
     var activityBlockCount: Int
     var topLevelVarints: [UInt64: UInt64]
     var topLevelFieldNumbers: [UInt64]
+
+    var role: ChatMessageRole = .unspecified
+    var segmentType: ChatMessageSegmentType = .unspecified
+    var completenessState: ChatMessageCompletenessState = .unspecified
+    var abortReason: ChatMessageAbortReason = .unspecified
+    var deliveryStatus: ChatMessageDeliveryStatus = .unspecified
+    var wasStopped: Bool = false
+    var hasToolConsentBlock: Bool = false
+    var hasElicitationsBlock: Bool = false
+    var browserWaitingForUser: Bool = false
+    var latestBrowserActuationState: UInt64? = nil
+    var latestGoalStatus: RemyGoalStatus = .unspecified
+    var remyTaskComplete: Bool = false
+    var modelDisplayName: String = ""
+    var modelAttributionName: String = ""
+    var thoughtLines: [String] = []
+
+    var modelName: String {
+        !modelDisplayName.isEmpty ? modelDisplayName : modelAttributionName
+    }
+
+    var waitingForUserFromDB: Bool {
+        browserWaitingForUser || hasElicitationsBlock
+    }
+
+    var thoughtText: String {
+        thoughtLines.joined(separator: "\n")
+    }
+
+    var hasNonUserAbort: Bool {
+        abortReason != .unspecified && abortReason != .userStopped
+    }
+
+    var hasDeliveryFailure: Bool {
+        if case .failed = deliveryStatus { return true }
+        return false
+    }
+
+    var deliveryFailureRetryable: Bool {
+        if case .failed(_, let retryable, _) = deliveryStatus { return retryable }
+        return false
+    }
+
+    var isNonRetryableDeliveryFailure: Bool {
+        hasDeliveryFailure && !deliveryFailureRetryable
+    }
+
+    var isRetryableDeliveryFailure: Bool {
+        hasDeliveryFailure && deliveryFailureRetryable
+    }
+
+    var completionSignal: DBCompletionSignal {
+        if wasStopped || abortReason == .userStopped {
+            return .stopped
+        }
+        if completenessState == .partial || segmentType == .partial {
+            return .streaming
+        }
+        if waitingForUserFromDB || hasToolConsentBlock {
+            return .streaming
+        }
+        if latestGoalStatus == .running || latestGoalStatus == .blocked {
+            return .streaming
+        }
+        if case .pending = deliveryStatus {
+            return .streaming
+        }
+        if completenessState == .complete || segmentType == .final {
+            return .complete
+        }
+        return .unknown
+    }
+
+    var deliveryFailureMessage: String? {
+        if case .failed(let message, _, _) = deliveryStatus {
+            return message.isEmpty ? "delivery failed" : message
+        }
+        return nil
+    }
 }
 
 enum ChatMessageProtoError: Error, Equatable, CustomStringConvertible {
@@ -29,6 +343,40 @@ enum ChatMessageProtoError: Error, Equatable, CustomStringConvertible {
 
 enum ChatMessageProto {
     static let senderFrontendAgent: UInt64 = 2
+    static let maxThoughtLineChars = 4096
+
+    private static let maxNestedDepth = 8
+    private static let maxNestedFields = 16_384
+    private static let maxBlocksPerTree = 4096
+    private static let maxTopLevelFields = 16_384
+    private static let maxDecodedTreeInstances = 64
+    private static let maxDecodedThinkingInstances = 256
+    private static let maxDecodedRemyInstances = 1024
+    private static let maxThoughtSteps = 256
+    private static let maxToolCalls = 256
+    private static let maxMilestones = 256
+    private static let maxThoughtLines = 256
+    private static let browserWaitingStates: Set<UInt64> = [2, 7, 8, 9, 10]
+
+    private enum NestingLimit: Error {
+        case reached
+    }
+
+    private struct MessageTreeFlags {
+        var hasToolConsentBlock = false
+        var hasElicitationsBlock = false
+    }
+
+    private struct ParsedThinkingState {
+        var lines: [String] = []
+    }
+
+    private struct ParsedRemyState {
+        var lines: [String] = []
+        var goalStatus: RemyGoalStatus?
+        var browserActuationState: UInt64?
+        var taskComplete = false
+    }
 
     static func decode(_ data: Data) throws -> DecodedChatMessage {
         let base = data.startIndex
@@ -43,8 +391,33 @@ enum ChatMessageProto {
         var topLevelVarints: [UInt64: UInt64] = [:]
         var fieldNumbers: Set<UInt64> = []
 
+        var role: ChatMessageRole = .unspecified
+        var segmentType: ChatMessageSegmentType = .unspecified
+        var completenessState: ChatMessageCompletenessState = .unspecified
+        var abortReason: ChatMessageAbortReason = .unspecified
+        var deliveryStatus: ChatMessageDeliveryStatus = .unspecified
+        var wasStopped = false
+        var hasToolConsentBlock = false
+        var hasElicitationsBlock = false
+        var browserWaitingForUser = false
+        var latestBrowserActuationState: UInt64?
+        var latestGoalStatus: RemyGoalStatus = .unspecified
+        var remyTaskComplete = false
+        var modelDisplayName = ""
+        var modelAttributionName = ""
+        var thoughtLines: [String] = []
+        var seenThoughts: Set<String> = []
+        var topLevelFieldCount = 0
+        var decodedTreeInstances = 0
+        var decodedThinkingInstances = 0
+        var decodedRemyInstances = 0
+
         do {
             try ProtobufWireReader.parse(data) { fieldNumber, value in
+                topLevelFieldCount += 1
+                if topLevelFieldCount > maxTopLevelFields {
+                    return
+                }
                 fieldNumbers.insert(fieldNumber)
                 if case .varint(let raw) = value {
                     topLevelVarints[fieldNumber] = raw
@@ -66,16 +439,107 @@ enum ChatMessageProto {
                     if case .bytes(let range) = value {
                         chatUUID = try utf8String(data, base: base, range: range, field: 5)
                     }
-                case 13:
+                case 9:
+                    if case .bytes(let range) = value,
+                       let statusData = nestedSlice(data, base: base, range: range),
+                       let decodedStatus = decodeDeliveryStatus(statusData, depth: 1) {
+                        deliveryStatus = decodedStatus
+                    }
+                case 10:
                     if case .varint(let raw) = value {
+                        role = ChatMessageRole(raw: raw)
+                    }
+                case 13:
+                    switch value {
+                    case .varint(let raw):
                         timestamp = raw
+                    case .bytes(let range):
+                        guard let timestampData = nestedSlice(data, base: base, range: range) else {
+                            return
+                        }
+                        var seconds: UInt64?
+                        let parsed = parseNested(timestampData, depth: 1) { field, value in
+                            if field == 1, case .varint(let raw) = value {
+                                seconds = raw
+                            }
+                        }
+                        if parsed {
+                            timestamp = seconds
+                        }
+                    default:
+                        break
+                    }
+                case 16:
+                    if case .varint(let raw) = value {
+                        segmentType = ChatMessageSegmentType(raw: raw)
                     }
                 case 19:
                     thoughtField19Count += 1
+                    if decodedTreeInstances < maxDecodedTreeInstances,
+                       case .bytes(let range) = value,
+                       let treeData = nestedSlice(data, base: base, range: range) {
+                        decodedTreeInstances += 1
+                        if let flags = decodeMessageTree(treeData, depth: 1) {
+                            if flags.hasToolConsentBlock {
+                                hasToolConsentBlock = true
+                            }
+                            if flags.hasElicitationsBlock {
+                                hasElicitationsBlock = true
+                            }
+                        }
+                    }
                 case 21:
                     thoughtField21Count += 1
+                    if decodedThinkingInstances < maxDecodedThinkingInstances,
+                       case .bytes(let range) = value,
+                       let stateData = nestedSlice(data, base: base, range: range) {
+                        decodedThinkingInstances += 1
+                        if let parsed = decodeThinkingState(stateData, depth: 1) {
+                            mergeThoughtLines(parsed.lines, into: &thoughtLines, seen: &seenThoughts)
+                        }
+                    }
+                case 28:
+                    if case .bytes(let range) = value,
+                       let string = bestEffortUTF8(data, base: base, range: range) {
+                        modelAttributionName = sanitizeModelName(string)
+                    }
+                case 29:
+                    if case .varint(let raw) = value {
+                        wasStopped = raw != 0
+                    }
                 case 31:
                     activityBlockCount += 1
+                    if decodedRemyInstances < maxDecodedRemyInstances,
+                       case .bytes(let range) = value,
+                       let blockData = nestedSlice(data, base: base, range: range) {
+                        decodedRemyInstances += 1
+                        if let parsed = decodeRemyProcessingState(blockData, depth: 1) {
+                            mergeThoughtLines(parsed.lines, into: &thoughtLines, seen: &seenThoughts)
+                            if let goalStatus = parsed.goalStatus {
+                                latestGoalStatus = goalStatus
+                            }
+                            if let actuationState = parsed.browserActuationState {
+                                latestBrowserActuationState = actuationState
+                                browserWaitingForUser = browserWaitingStates.contains(actuationState)
+                            }
+                            if parsed.taskComplete {
+                                remyTaskComplete = true
+                            }
+                        }
+                    }
+                case 32:
+                    if case .varint(let raw) = value {
+                        completenessState = ChatMessageCompletenessState(raw: raw)
+                    }
+                case 41:
+                    if case .varint(let raw) = value {
+                        abortReason = ChatMessageAbortReason(raw: raw)
+                    }
+                case 47:
+                    if case .bytes(let range) = value,
+                       let string = bestEffortUTF8(data, base: base, range: range) {
+                        modelDisplayName = sanitizeModelName(string)
+                    }
                 default:
                     break
                 }
@@ -98,8 +562,394 @@ enum ChatMessageProto {
             thoughtField21Count: thoughtField21Count,
             activityBlockCount: activityBlockCount,
             topLevelVarints: topLevelVarints,
-            topLevelFieldNumbers: fieldNumbers.sorted()
+            topLevelFieldNumbers: fieldNumbers.sorted(),
+            role: role,
+            segmentType: segmentType,
+            completenessState: completenessState,
+            abortReason: abortReason,
+            deliveryStatus: deliveryStatus,
+            wasStopped: wasStopped,
+            hasToolConsentBlock: hasToolConsentBlock,
+            hasElicitationsBlock: hasElicitationsBlock,
+            browserWaitingForUser: browserWaitingForUser,
+            latestBrowserActuationState: latestBrowserActuationState,
+            latestGoalStatus: latestGoalStatus,
+            remyTaskComplete: remyTaskComplete,
+            modelDisplayName: modelDisplayName,
+            modelAttributionName: modelAttributionName,
+            thoughtLines: thoughtLines
         )
+    }
+
+    private static func decodeDeliveryStatus(
+        _ data: Data,
+        depth: Int
+    ) -> ChatMessageDeliveryStatus? {
+        var status: ChatMessageDeliveryStatus = .unspecified
+        let ok = parseNested(data, depth: depth) { field, value in
+            guard case .bytes(let range) = value,
+                  let payload = nestedSlice(data, range: range) else { return }
+            switch field {
+            case 1:
+                var retryCount: UInt64 = 0
+                let parsed = parseNested(payload, depth: depth + 1) { nestedField, nestedValue in
+                    if nestedField == 1, case .varint(let raw) = nestedValue {
+                        retryCount = raw
+                    }
+                }
+                if parsed {
+                    status = .pending(retryCount: Int(clamping: retryCount))
+                }
+            case 2:
+                var messageIndex: UInt64 = 0
+                let parsed = parseNested(payload, depth: depth + 1) { nestedField, nestedValue in
+                    if nestedField == 1, case .varint(let raw) = nestedValue {
+                        messageIndex = raw
+                    }
+                }
+                if parsed {
+                    status = .delivered(messageIndex: Int(clamping: messageIndex))
+                }
+            case 3:
+                var message = ""
+                var retryable = false
+                var isAuthError = false
+                let parsed = parseNested(payload, depth: depth + 1) { nestedField, nestedValue in
+                    switch nestedField {
+                    case 1:
+                        if case .bytes(let stringRange) = nestedValue,
+                           let string = bestEffortUTF8(payload, range: stringRange) {
+                            message = string
+                        }
+                    case 2:
+                        if case .varint(let raw) = nestedValue {
+                            retryable = raw != 0
+                        }
+                    case 4:
+                        if case .varint(let raw) = nestedValue {
+                            isAuthError = raw != 0
+                        }
+                    default:
+                        break
+                    }
+                }
+                if parsed {
+                    status = .failed(message: message, retryable: retryable, isAuthError: isAuthError)
+                }
+            default:
+                break
+            }
+        }
+        return ok ? status : nil
+    }
+
+    private static func decodeMessageTree(_ data: Data, depth: Int) -> MessageTreeFlags? {
+        var flags = MessageTreeFlags()
+        var blockCount = 0
+        let ok = parseNested(data, depth: depth) { field, value in
+            guard field == 1, case .bytes(let range) = value else { return }
+            guard blockCount < maxBlocksPerTree,
+                  let block = nestedSlice(data, range: range) else { return }
+            blockCount += 1
+            var blockFlags = MessageTreeFlags()
+            let parsed = parseNested(block, depth: depth + 1) { blockField, _ in
+                if blockField == 13 {
+                    blockFlags.hasToolConsentBlock = true
+                }
+                if blockField == 52 {
+                    blockFlags.hasElicitationsBlock = true
+                }
+            }
+            if parsed {
+                flags.hasToolConsentBlock = flags.hasToolConsentBlock || blockFlags.hasToolConsentBlock
+                flags.hasElicitationsBlock = flags.hasElicitationsBlock || blockFlags.hasElicitationsBlock
+            }
+        }
+        return ok ? flags : nil
+    }
+
+    private static func decodeThinkingState(_ data: Data, depth: Int) -> ParsedThinkingState? {
+        var result = ParsedThinkingState()
+        var stepCount = 0
+        let ok = parseNested(data, depth: depth) { field, value in
+            guard case .bytes(let range) = value else { return }
+            switch field {
+            case 1, 2, 4:
+                if let line = bestEffortUTF8(data, range: range),
+                   result.lines.count < maxThoughtLines {
+                    result.lines.append(cappedThoughtLine(line))
+                }
+            case 7:
+                guard let thoughts = nestedSlice(data, range: range) else { return }
+                var stepLines: [String] = []
+                let parsedThoughts = parseNested(thoughts, depth: depth + 1) { stepField, stepValue in
+                    guard stepField == 3, case .bytes(let stepRange) = stepValue else { return }
+                    guard stepCount < maxThoughtSteps,
+                          let step = nestedSlice(thoughts, range: stepRange) else { return }
+                    stepCount += 1
+                    var header = ""
+                    var body = ""
+                    var toolHeader = ""
+                    var toolName = ""
+                    let parsedStep = parseNested(step, depth: depth + 2) { field, value in
+                        guard case .bytes(let range) = value,
+                              let string = bestEffortUTF8(step, range: range) else { return }
+                        switch field {
+                        case 1: header = string
+                        case 2: body = string
+                        case 3: toolHeader = string
+                        case 4: toolName = string
+                        default: break
+                        }
+                    }
+                    if parsedStep {
+                        for candidate in [header, toolHeader, toolName, body]
+                            where !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            stepLines.append(cappedThoughtLine(candidate))
+                        }
+                    }
+                }
+                if parsedThoughts {
+                    for line in stepLines where result.lines.count < maxThoughtLines {
+                        result.lines.append(line)
+                    }
+                }
+            default:
+                break
+            }
+        }
+        return ok ? result : nil
+    }
+
+    private static func decodeRemyProcessingState(_ data: Data, depth: Int) -> ParsedRemyState? {
+        var result = ParsedRemyState()
+        var toolCallCount = 0
+        let ok = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                guard case .bytes(let range) = value,
+                      toolCallCount < maxToolCalls,
+                      let call = nestedSlice(data, range: range) else { return }
+                toolCallCount += 1
+                var explanation = ""
+                var summary = ""
+                var name = ""
+                let parsed = parseNested(call, depth: depth + 1) { field, value in
+                    guard case .bytes(let range) = value,
+                          let string = bestEffortUTF8(call, range: range) else { return }
+                    switch field {
+                    case 1: explanation = string
+                    case 2: summary = string
+                    case 5: name = string
+                    default: break
+                    }
+                }
+                if parsed,
+                   let line = firstNonEmpty([summary, name, explanation]),
+                   result.lines.count < maxThoughtLines {
+                    result.lines.append(cappedThoughtLine(line))
+                }
+            case 4:
+                guard case .bytes(let range) = value,
+                      let line = bestEffortUTF8(data, range: range) else { return }
+                if result.lines.count < maxThoughtLines {
+                    result.lines.append(cappedThoughtLine(line))
+                }
+            case 5:
+                guard case .bytes(let range) = value,
+                      let goal = nestedSlice(data, range: range) else { return }
+                var status: RemyGoalStatus?
+                let parsed = parseNested(goal, depth: depth + 1) { field, value in
+                    if field == 1, case .varint(let raw) = value {
+                        status = RemyGoalStatus(raw: raw)
+                    }
+                }
+                if parsed, let status {
+                    result.goalStatus = status
+                }
+            case 6:
+                guard case .bytes(let range) = value,
+                      let summary = nestedSlice(data, range: range) else { return }
+                var text = ""
+                var milestones: [String] = []
+                let parsed = parseNested(summary, depth: depth + 1) { field, value in
+                    guard case .bytes(let range) = value else { return }
+                    switch field {
+                    case 1:
+                        if let string = bestEffortUTF8(summary, range: range) {
+                            text = string
+                        }
+                    case 5:
+                        guard milestones.count < maxMilestones,
+                              let milestone = nestedSlice(summary, range: range) else { return }
+                        var milestoneSummary = ""
+                        let parsedMilestone = parseNested(milestone, depth: depth + 2) { field, value in
+                            if field == 3, case .bytes(let range) = value,
+                               let string = bestEffortUTF8(milestone, range: range) {
+                                milestoneSummary = string
+                            }
+                        }
+                        if parsedMilestone {
+                            milestones.append(milestoneSummary)
+                        }
+                    default:
+                        break
+                    }
+                }
+                if parsed {
+                    let nonEmptyMilestones = milestones.filter {
+                        !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                    if !nonEmptyMilestones.isEmpty {
+                        for line in nonEmptyMilestones where result.lines.count < maxThoughtLines {
+                            result.lines.append(cappedThoughtLine(line))
+                        }
+                    } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                              result.lines.count < maxThoughtLines {
+                        result.lines.append(cappedThoughtLine(text))
+                    }
+                }
+            case 10:
+                guard case .bytes(let range) = value,
+                      let line = bestEffortUTF8(data, range: range) else { return }
+                if result.lines.count < maxThoughtLines {
+                    result.lines.append(cappedThoughtLine(line))
+                }
+            case 12:
+                guard case .bytes(let range) = value,
+                      let update = nestedSlice(data, range: range) else { return }
+                var state: UInt64?
+                let parsedUpdate = parseNested(update, depth: depth + 1) { field, value in
+                    guard field == 2, case .bytes(let range) = value,
+                          let actuation = nestedSlice(update, range: range) else { return }
+                    var candidate: UInt64?
+                    let parsedActuation = parseNested(actuation, depth: depth + 2) { field, value in
+                        if field == 1, case .varint(let raw) = value {
+                            candidate = raw
+                        }
+                    }
+                    if parsedActuation, let candidate {
+                        state = candidate
+                    }
+                }
+                if parsedUpdate, let state {
+                    result.browserActuationState = state
+                }
+            case 14:
+                if case .varint(let raw) = value, raw != 0 {
+                    result.taskComplete = true
+                }
+            default:
+                break
+            }
+        }
+        return ok ? result : nil
+    }
+
+    @discardableResult
+    private static func parseNested(
+        _ slice: Data,
+        depth: Int,
+        maxFields: Int = maxNestedFields,
+        _ visitor: (_ fieldNumber: UInt64, _ value: ProtobufWireValue) -> Void
+    ) -> Bool {
+        guard depth <= maxNestedDepth else { return false }
+        var seen = 0
+        do {
+            try ProtobufWireReader.parse(slice) { fieldNumber, value in
+                seen += 1
+                if seen > maxFields {
+                    throw NestingLimit.reached
+                }
+                visitor(fieldNumber, value)
+            }
+            return true
+        } catch NestingLimit.reached {
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func mergeThoughtLines(
+        _ candidates: [String],
+        into lines: inout [String],
+        seen: inout Set<String>
+    ) {
+        for candidate in candidates {
+            guard lines.count < maxThoughtLines else { return }
+            let trimmed = cappedThoughtLine(candidate)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            lines.append(trimmed)
+        }
+    }
+
+    private static func cappedThoughtLine(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxThoughtLineChars else { return trimmed }
+        return String(trimmed.prefix(maxThoughtLineChars))
+    }
+
+    private static func sanitizeModelName(_ raw: String) -> String {
+        var cleaned = ""
+        cleaned.reserveCapacity(min(raw.count, 128))
+        for scalar in raw.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" || CharacterSet.controlCharacters.contains(scalar) {
+                continue
+            }
+            cleaned.unicodeScalars.append(scalar)
+            if cleaned.count >= 128 {
+                break
+            }
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func firstNonEmpty(_ candidates: [String]) -> String? {
+        for candidate in candidates
+            where !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return candidate
+        }
+        return nil
+    }
+
+    private static func nestedSlice(
+        _ data: Data,
+        base: Data.Index,
+        range: Range<Int>
+    ) -> Data? {
+        let lower = base + range.lowerBound
+        let upper = base + range.upperBound
+        guard lower >= data.startIndex, upper <= data.endIndex, lower <= upper else {
+            return nil
+        }
+        return data[lower..<upper]
+    }
+
+    private static func nestedSlice(_ slice: Data, range: Range<Int>) -> Data? {
+        let lower = slice.startIndex + range.lowerBound
+        let upper = slice.startIndex + range.upperBound
+        guard lower >= slice.startIndex, upper <= slice.endIndex, lower <= upper else {
+            return nil
+        }
+        return slice[lower..<upper]
+    }
+
+    private static func bestEffortUTF8(
+        _ data: Data,
+        base: Data.Index,
+        range: Range<Int>
+    ) -> String? {
+        let lower = base + range.lowerBound
+        let upper = base + range.upperBound
+        guard lower >= data.startIndex, upper <= data.endIndex, lower <= upper else {
+            return nil
+        }
+        return String(data: data[lower..<upper], encoding: .utf8)
+    }
+
+    private static func bestEffortUTF8(_ slice: Data, range: Range<Int>) -> String? {
+        bestEffortUTF8(slice, base: slice.startIndex, range: range)
     }
 
     static func encodeForTesting(
@@ -108,19 +958,235 @@ enum ChatMessageProto {
         text: String,
         chatUUID: String,
         extraVarints: [UInt64: UInt64] = [:],
-        activityBlocks: Int = 0
+        activityBlocks: Int = 0,
+        timestamp: UInt64? = nil,
+        role: ChatMessageRole? = nil,
+        segmentType: ChatMessageSegmentType? = nil,
+        completenessState: ChatMessageCompletenessState? = nil,
+        abortReason: ChatMessageAbortReason? = nil,
+        wasStopped: Bool? = nil,
+        deliveryStatus: ChatMessageDeliveryStatus? = nil,
+        messageTree: Data? = nil,
+        thinkingStates: [Data] = [],
+        remyProcessingStates: [Data] = [],
+        modelAttributionName: String? = nil,
+        modelDisplayName: String? = nil
     ) -> Data {
         var data = Data()
         ProtobufWireWriter.appendString(1, messageUUID, to: &data)
         ProtobufWireWriter.appendVarintField(2, sender, to: &data)
         ProtobufWireWriter.appendString(3, text, to: &data)
         ProtobufWireWriter.appendString(5, chatUUID, to: &data)
+        if let deliveryStatus {
+            ProtobufWireWriter.appendBytes(9, encodeDeliveryStatusForTesting(deliveryStatus), to: &data)
+        }
+        if let role {
+            ProtobufWireWriter.appendVarintField(10, role.rawValue, to: &data)
+        }
+        if let timestamp {
+            ProtobufWireWriter.appendVarintField(13, timestamp, to: &data)
+        }
+        if let segmentType {
+            ProtobufWireWriter.appendVarintField(16, segmentType.rawValue, to: &data)
+        }
+        if let messageTree {
+            ProtobufWireWriter.appendBytes(19, messageTree, to: &data)
+        }
+        for state in thinkingStates {
+            ProtobufWireWriter.appendBytes(21, state, to: &data)
+        }
+        if let modelAttributionName {
+            ProtobufWireWriter.appendString(28, modelAttributionName, to: &data)
+        }
+        if let wasStopped {
+            ProtobufWireWriter.appendVarintField(29, wasStopped ? 1 : 0, to: &data)
+        }
+        for state in remyProcessingStates {
+            ProtobufWireWriter.appendBytes(31, state, to: &data)
+        }
+        if let completenessState {
+            ProtobufWireWriter.appendVarintField(32, completenessState.rawValue, to: &data)
+        }
+        if let abortReason {
+            ProtobufWireWriter.appendVarintField(41, abortReason.rawValue, to: &data)
+        }
+        if let modelDisplayName {
+            ProtobufWireWriter.appendString(47, modelDisplayName, to: &data)
+        }
         for fieldNumber in extraVarints.keys.sorted() {
             ProtobufWireWriter.appendVarintField(fieldNumber, extraVarints[fieldNumber] ?? 0, to: &data)
         }
         for _ in 0..<max(0, activityBlocks) {
             ProtobufWireWriter.appendBytes(31, Data(), to: &data)
         }
+        return data
+    }
+
+    static func encodeDeliveryStatusForTesting(_ status: ChatMessageDeliveryStatus) -> Data {
+        var data = Data()
+        switch status {
+        case .unspecified:
+            break
+        case .pending(let retryCount):
+            var pending = Data()
+            ProtobufWireWriter.appendVarintField(1, UInt64(max(0, retryCount)), to: &pending)
+            ProtobufWireWriter.appendBytes(1, pending, to: &data)
+        case .delivered(let messageIndex):
+            var delivered = Data()
+            ProtobufWireWriter.appendVarintField(1, UInt64(max(0, messageIndex)), to: &delivered)
+            ProtobufWireWriter.appendBytes(2, delivered, to: &data)
+        case .failed(let message, let retryable, let isAuthError):
+            var failed = Data()
+            ProtobufWireWriter.appendString(1, message, to: &failed)
+            ProtobufWireWriter.appendVarintField(2, retryable ? 1 : 0, to: &failed)
+            ProtobufWireWriter.appendVarintField(4, isAuthError ? 1 : 0, to: &failed)
+            ProtobufWireWriter.appendBytes(3, failed, to: &data)
+        }
+        return data
+    }
+
+    static func encodeMessageTreeBlocksForTesting(blockCount: Int, consentAtIndex: Int? = nil) -> Data {
+        var tree = Data()
+        for index in 0..<max(0, blockCount) {
+            var block = Data()
+            if consentAtIndex == index {
+                ProtobufWireWriter.appendBytes(13, Data(), to: &block)
+            }
+            ProtobufWireWriter.appendBytes(1, block, to: &tree)
+        }
+        return tree
+    }
+
+    static func encodeMessageTreeForTesting(
+        hasToolConsentBlock: Bool = false,
+        hasElicitationsBlock: Bool = false
+    ) -> Data {
+        var tree = Data()
+        if hasToolConsentBlock {
+            var block = Data()
+            ProtobufWireWriter.appendBytes(13, Data(), to: &block)
+            ProtobufWireWriter.appendBytes(1, block, to: &tree)
+        }
+        if hasElicitationsBlock {
+            var block = Data()
+            ProtobufWireWriter.appendBytes(52, Data(), to: &block)
+            ProtobufWireWriter.appendBytes(1, block, to: &tree)
+        }
+        return tree
+    }
+
+    static func encodeThinkingStateForTesting(
+        header: String? = nil,
+        body: String? = nil,
+        snippet: String? = nil,
+        steps: [Data] = []
+    ) -> Data {
+        var data = Data()
+        if let header {
+            ProtobufWireWriter.appendString(1, header, to: &data)
+        }
+        if let body {
+            ProtobufWireWriter.appendString(2, body, to: &data)
+        }
+        if let snippet {
+            ProtobufWireWriter.appendString(4, snippet, to: &data)
+        }
+        if !steps.isEmpty {
+            var thoughts = Data()
+            for step in steps {
+                ProtobufWireWriter.appendBytes(3, step, to: &thoughts)
+            }
+            ProtobufWireWriter.appendBytes(7, thoughts, to: &data)
+        }
+        return data
+    }
+
+    static func encodeThoughtStepForTesting(
+        header: String? = nil,
+        toolHeader: String? = nil,
+        toolName: String? = nil,
+        body: String? = nil
+    ) -> Data {
+        var data = Data()
+        if let header {
+            ProtobufWireWriter.appendString(1, header, to: &data)
+        }
+        if let body {
+            ProtobufWireWriter.appendString(2, body, to: &data)
+        }
+        if let toolHeader {
+            ProtobufWireWriter.appendString(3, toolHeader, to: &data)
+        }
+        if let toolName {
+            ProtobufWireWriter.appendString(4, toolName, to: &data)
+        }
+        return data
+    }
+
+    static func encodeRemyProcessingStateForTesting(
+        toolCalls: [(summary: String?, explanation: String?, name: String?)] = [],
+        modelThoughtSummary: String? = nil,
+        goalStatus: RemyGoalStatus? = nil,
+        modelThoughtText: String? = nil,
+        milestoneSummaries: [String] = [],
+        summary: String? = nil,
+        browserActuationState: UInt64? = nil,
+        isTaskComplete: Bool = false
+    ) -> Data {
+        var data = Data()
+        for call in toolCalls {
+            var callData = Data()
+            if let explanation = call.explanation {
+                ProtobufWireWriter.appendString(1, explanation, to: &callData)
+            }
+            if let summary = call.summary {
+                ProtobufWireWriter.appendString(2, summary, to: &callData)
+            }
+            if let name = call.name {
+                ProtobufWireWriter.appendString(5, name, to: &callData)
+            }
+            ProtobufWireWriter.appendBytes(1, callData, to: &data)
+        }
+        if let modelThoughtSummary {
+            ProtobufWireWriter.appendString(4, modelThoughtSummary, to: &data)
+        }
+        if let goalStatus {
+            var goalData = Data()
+            ProtobufWireWriter.appendVarintField(1, goalStatus.rawValue, to: &goalData)
+            ProtobufWireWriter.appendBytes(5, goalData, to: &data)
+        }
+        if modelThoughtText != nil || !milestoneSummaries.isEmpty {
+            var summaryData = Data()
+            if let modelThoughtText {
+                ProtobufWireWriter.appendString(1, modelThoughtText, to: &summaryData)
+            }
+            for milestone in milestoneSummaries {
+                var milestoneData = Data()
+                ProtobufWireWriter.appendString(3, milestone, to: &milestoneData)
+                ProtobufWireWriter.appendBytes(5, milestoneData, to: &summaryData)
+            }
+            ProtobufWireWriter.appendBytes(6, summaryData, to: &data)
+        }
+        if let summary {
+            ProtobufWireWriter.appendString(10, summary, to: &data)
+        }
+        if let browserActuationState {
+            var actuationState = Data()
+            ProtobufWireWriter.appendVarintField(1, browserActuationState, to: &actuationState)
+            var update = Data()
+            ProtobufWireWriter.appendBytes(2, actuationState, to: &update)
+            ProtobufWireWriter.appendBytes(12, update, to: &data)
+        }
+        if isTaskComplete {
+            ProtobufWireWriter.appendVarintField(14, 1, to: &data)
+        }
+        return data
+    }
+
+    static func encodeTimestampForTesting(seconds: UInt64, nanos: UInt64 = 0) -> Data {
+        var data = Data()
+        ProtobufWireWriter.appendVarintField(1, seconds, to: &data)
+        ProtobufWireWriter.appendVarintField(2, nanos, to: &data)
         return data
     }
 

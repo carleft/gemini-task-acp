@@ -12,6 +12,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     let queue = DispatchQueue(label: "gemini-task-acp.ax")
     let marker = DispatchSpecificKey<Bool>()
     let replySourceMode: ReplySourceMode
+    let dbThoughtsEnabled: Bool
     let keystore: KeyProviding
     let chatStore: PersistentChatStore
     let decryptor: ChatMessageDecryptor
@@ -100,17 +101,38 @@ final class LiveGeminiAXDriver: AgentDriver {
     init(
         replySourceMode: ReplySourceMode = RuntimeConfig.replySource(),
         keystore: KeyProviding = ArgoKeystore(allowInteraction: RuntimeConfig.keychainInteractionAllowed()),
-        chatStore: PersistentChatStore = PersistentChatStore()
+        chatStore: PersistentChatStore = PersistentChatStore(),
+        dbThoughtsEnabled: Bool = RuntimeConfig.dbThoughtsEnabled()
     ) {
         self.replySourceMode = replySourceMode
+        self.dbThoughtsEnabled = dbThoughtsEnabled
         self.keystore = keystore
         self.chatStore = chatStore
         self.decryptor = ChatMessageDecryptor(
             chatStore: chatStore,
             keystore: keystore,
-            aliasProvider: { AccountResolver.resolveStore().alias }
+            aliasProvider: { AccountResolver.resolveStore().alias },
+            dbThoughtsEnabled: dbThoughtsEnabled
         )
         queue.setSpecific(key: marker, value: true)
+    }
+
+    /// Lightweight AX is only safe once DB thoughts can replace the AX thought scrape.
+    static func shouldUseLightweightAX(
+        mode: ReplySourceMode,
+        dbThoughtsEnabled: Bool,
+        baselineValid: Bool,
+        emittedFromDB: Bool
+    ) -> Bool {
+        guard dbThoughtsEnabled, baselineValid else { return false }
+        switch mode {
+        case .db:
+            return true
+        case .auto:
+            return emittedFromDB
+        case .ax:
+            return false
+        }
     }
 
     deinit {
@@ -348,6 +370,25 @@ final class LiveGeminiAXDriver: AgentDriver {
             cache.backupChecksRemaining -= 1
             _ = dismissBackupFast(in: content)
         }
+
+        let baseline = baselines[chatUUID] ?? .empty
+        let replyState = turnReplyStates[chatUUID] ?? TurnReplyState()
+        if Self.shouldUseLightweightAX(
+            mode: replySourceMode,
+            dbThoughtsEnabled: dbThoughtsEnabled,
+            baselineValid: baseline.dbBaselineValid,
+            emittedFromDB: replyState.emittedFromDB
+        ) {
+            return observationLightweight(
+                chatUUID: chatUUID,
+                app: app,
+                application: application,
+                visible: visible,
+                content: content,
+                obsStart: obsStart
+            )
+        }
+
         if !cache.didInitialScroll {
             if scrollContentToBottomFast(window: visible, content: content) {
                 usleep(40_000)
@@ -385,7 +426,6 @@ final class LiveGeminiAXDriver: AgentDriver {
         let stopElement = findStopFast(in: visible, content: content)
         let stopVisible = stopElement != nil
         let meta = assistantMeta(chatUUID)
-        let baseline = baselines[chatUUID] ?? .empty
         let baselineRow = baselineRows[chatUUID]
         let isNewRow: Bool = {
             guard let latest = live.latestRowElement, let prior = baselineRow else { return false }
@@ -447,6 +487,113 @@ final class LiveGeminiAXDriver: AgentDriver {
             waitingForInput: snap.turn.waitingForInput,
             metaByteSize: meta.byteSize
         )
+    }
+
+    /// DB-backed control plane: skip Markdown/fold AX parsing and feed only stop/approval/waiting.
+    private func observationLightweight(
+        chatUUID: String,
+        app: NSRunningApplication,
+        application: AXUIElement,
+        visible: AXUIElement,
+        content: AXUIElement,
+        obsStart: TimeInterval
+    ) -> TurnObservation {
+        let previousConsent = turnReplyStates[chatUUID]?.lastDBSnapshot?.hasToolConsentBlock == true
+        if !cache.didInitialScroll || previousConsent {
+            if scrollContentToBottomFast(window: visible, content: content) {
+                usleep(40_000)
+            }
+            cache.didInitialScroll = true
+        }
+
+        var control = lightweightControlSnapshot(
+            in: visible,
+            content: content,
+            tailLimit: tailRowLimit
+        )
+        if cache.lastRowCount >= 0 && control.rowCount != cache.lastRowCount {
+            if scrollContentToBottomFast(window: visible, content: content) {
+                usleep(40_000)
+            }
+            control = lightweightControlSnapshot(
+                in: visible,
+                content: content,
+                tailLimit: tailRowLimit
+            )
+        }
+        cache.lastRowCount = control.rowCount
+        cache.lastTailRows = control.tailRowElements
+
+        let stopElement = findStopFast(in: visible, content: content)
+        let stopVisible = stopElement != nil
+        let meta = assistantMeta(chatUUID)
+        if !chatUUID.isEmpty {
+            touchSession(chatUUID)
+        }
+
+        let scrollArea = cachedScrollBar(in: visible, content: content).area
+        eventMonitor.updateTargets(
+            pid: app.processIdentifier,
+            application: application,
+            window: visible,
+            scrollArea: scrollArea,
+            stopButton: stopElement
+        )
+
+        let obsMs = Int(((CFAbsoluteTimeGetCurrent() - obsStart) * 1000).rounded())
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - cache.lastObserveLogAt >= 2 {
+            cache.lastObserveLogAt = now
+            StderrLog.write("observe ms=\(obsMs) rows=\(control.rowCount) parsed=0 stop=\(stopVisible) copy=false lightweight=1")
+        }
+
+        var approval = control.approval
+        if approval == nil && previousConsent {
+            approval = findToolCard(in: visible)?.request
+        }
+
+        let axObservation = TurnObservation(
+            thoughtText: "",
+            markdown: "",
+            hasCopyResponse: false,
+            stopVisible: stopVisible,
+            byteSize: meta.byteSize,
+            approval: approval,
+            waitingForInput: control.waitingForInput,
+            blocksFinish: false,
+            error: nil,
+            replyFromDB: false,
+            dbDiagnostic: nil
+        )
+        let observation = dbAwareObservation(
+            chatUUID: chatUUID,
+            axObservation: axObservation,
+            thoughtText: "",
+            stopVisible: stopVisible,
+            approval: approval,
+            waitingForInput: control.waitingForInput,
+            metaByteSize: meta.byteSize
+        )
+        if observation.approval == nil {
+            let currentConsent = turnReplyStates[chatUUID]?.lastDBSnapshot?.hasToolConsentBlock == true
+            if previousConsent || currentConsent, let fallback = findToolCard(in: visible)?.request {
+                return TurnObservation(
+                    thoughtText: observation.thoughtText,
+                    markdown: observation.markdown,
+                    hasCopyResponse: observation.hasCopyResponse,
+                    stopVisible: observation.stopVisible,
+                    byteSize: observation.byteSize,
+                    approval: fallback,
+                    waitingForInput: observation.waitingForInput,
+                    blocksFinish: observation.blocksFinish,
+                    error: observation.error,
+                    replyFromDB: observation.replyFromDB,
+                    dbDiagnostic: observation.dbDiagnostic,
+                    dbCompletion: observation.dbCompletion
+                )
+            }
+        }
+        return observation
     }
 
     func checkDecrypt(
@@ -524,7 +671,8 @@ final class LiveGeminiAXDriver: AgentDriver {
             waitingForInput: waitingForInput,
             metaByteSize: metaByteSize,
             baselineByteSize: baseline.assistantByteSize,
-            axFallback: axObservation
+            axFallback: axObservation,
+            dbThoughtsEnabled: dbThoughtsEnabled
         )
         if !chatUUID.isEmpty {
             turnReplyStates[chatUUID] = state
@@ -543,15 +691,21 @@ final class LiveGeminiAXDriver: AgentDriver {
         if scrollContentToBottomFast(window: window, content: content) {
             usleep(40_000)
         }
-        let live = MessageExtractor.liveTailSnapshot(
-            in: window,
-            content: content,
-            tailLimit: tailRowLimit,
-            checkStop: false,
-            ignoredPrompts: submittedPrompts[chatUUID] ?? [],
-            promptEnvelope: promptEnvelope
-        )
-        let snap = live.snapshot
+        let skipAXSnapshot = replySourceMode == .db && dbThoughtsEnabled
+        let live: LiveMessageSnapshot?
+        if skipAXSnapshot {
+            live = nil
+        } else {
+            live = MessageExtractor.liveTailSnapshot(
+                in: window,
+                content: content,
+                tailLimit: tailRowLimit,
+                checkStop: false,
+                ignoredPrompts: submittedPrompts[chatUUID] ?? [],
+                promptEnvelope: promptEnvelope
+            )
+        }
+        let snap = live?.snapshot
         let meta = assistantMeta(chatUUID)
         let prior = baselines[chatUUID]
         var dbIndex: Int?
@@ -571,19 +725,19 @@ final class LiveGeminiAXDriver: AgentDriver {
             }
         }
         let baseline = TurnBaseline(
-            answerText: replySourceMode == .db ? "" : snap.turn.answerText,
-            thoughtText: snap.turn.thoughtText,
-            rowCount: snap.rowCount,
+            answerText: (replySourceMode == .db || skipAXSnapshot) ? "" : (snap?.turn.answerText ?? ""),
+            thoughtText: skipAXSnapshot ? "" : (snap?.turn.thoughtText ?? ""),
+            rowCount: snap?.rowCount ?? 0,
             assistantIndex: meta.index,
             assistantByteSize: meta.byteSize,
-            copyRowCount: snap.copyRowCount,
+            copyRowCount: snap?.copyRowCount ?? 0,
             dbAssistantIndex: dbIndex,
             dbAssistantPK: dbPK,
             dbBaselineValid: dbValid
         )
         armedBaseline = baseline
-        armedBaselineRow = live.latestRowElement
-        cache.lastRowCount = snap.rowCount
+        armedBaselineRow = live?.latestRowElement
+        cache.lastRowCount = snap?.rowCount ?? cache.lastRowCount
         StderrLog.write("baseline rows=\(baseline.rowCount) copy=\(baseline.copyRowCount) answer=\(baseline.answerText.count) index=\(baseline.assistantIndex) bytes=\(baseline.assistantByteSize) dbIndex=\(baseline.dbAssistantIndex.map(String.init) ?? "-") dbPK=\(baseline.dbAssistantPK.map(String.init) ?? "-")")
     }
 
