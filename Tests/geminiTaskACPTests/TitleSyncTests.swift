@@ -583,7 +583,7 @@ final class TitleSyncTests {
                 existingChatUUID.isEmpty ? "chat-close-1" : existingChatUUID
             }
             func observation(chatUUID: String) -> TurnObservation {
-                TurnObservation(markdown: "done", hasCopyResponse: false, stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
+                TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
             }
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
@@ -843,7 +843,7 @@ final class TitleSyncTests {
                 existingChatUUID.isEmpty ? "chat-aba" : existingChatUUID
             }
             func observation(chatUUID: String) -> TurnObservation {
-                TurnObservation(markdown: "done", hasCopyResponse: false, stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
+                TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
             }
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
@@ -1087,7 +1087,7 @@ final class TitleSyncTests {
                     _ = releaseObservation.wait(timeout: .now() + 5)
                     return TurnObservation(markdown: "partial", stopVisible: true, byteSize: 7, replyFromDB: true, dbCompletion: .streaming)
                 }
-                return TurnObservation(markdown: "done", hasCopyResponse: false, stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
+                return TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
             }
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")

@@ -18,9 +18,11 @@ final class TurnTrace {
     var polls = 0
     var answerChunks = 0
     var thoughtChunks = 0
+    var statusChunks = 0
     var reflows = 0
     var thoughtLen = 0
     var source = "db"
+    var presenterDropCount = 0
 
     private var enabled = false
     private var archivePath = ""
@@ -29,6 +31,8 @@ final class TurnTrace {
     private var lastTraceFD: Int32 = -1
     private var observationSeq = 0
     private var acpSeq = 0
+    private var presenterSeq = 0
+    private var clientAdapter = "generic"
     private var lastObservation: ObservationFingerprint?
     private var lastAnswer = ""
     private var lastThoughtText = ""
@@ -37,7 +41,9 @@ final class TurnTrace {
     private var lastDiff: DiffFingerprint?
     private var clientAnswer = ""
     private var clientThoughts = ""
+    private var clientStatus = ""
     private var thoughtChunkCount = 0
+    private var statusChunkCount = 0
     private var answerChunkCount = 0
     private var reflowCount = 0
     private var seenThoughtLines: Set<String> = []
@@ -67,14 +73,15 @@ final class TurnTrace {
         chatUUID: String,
         prompt: String,
         turnId: String,
-        replySourceMode: String,
-        startedAt: Date = Date()
+        startedAt: Date = Date(),
+        clientAdapter: String = "generic"
     ) {
         gate.lock()
         defer { gate.unlock() }
         closeFiles()
         resetTurnState()
         self.turnId = turnId
+        self.clientAdapter = clientAdapter
         started = startedAt
         let env = currentEnv()
         guard let trigger = Self.activationTrigger(logDir: resolvedLogDir(env), env: env) else {
@@ -98,12 +105,13 @@ final class TurnTrace {
         payload["chatUUID"] = chatUUID
         payload["promptLen"] = prompt.count
         payload["promptPreview"] = Self.promptPreview(prompt)
-        payload["replySourceMode"] = replySourceMode
         payload["traceTrigger"] = trigger
+        payload["obsSeq"] = 0
+        payload["clientAdapter"] = clientAdapter
         writeLocked(payload)
     }
 
-    func recordObservation(_ sample: TurnObservation) {
+    func recordObservation(_ sample: TurnObservation, obsSeq: Int) {
         gate.lock()
         defer { gate.unlock() }
         lastSample = sample
@@ -130,7 +138,6 @@ final class TurnTrace {
         var payload: [String: Any] = commonFields(type: "observation_change")
         payload["seq"] = observationSeq
         payload["source"] = Self.observationSource(sample)
-        payload["lightweightAX"] = sample.lightweightAX
         payload["stopVisible"] = sample.stopVisible
         payload["waitingForInput"] = sample.waitingForInput
         payload["approvalTitle"] = sample.approval?.title ?? NSNull()
@@ -152,10 +159,17 @@ final class TurnTrace {
         payload["latestRowPK"] = sample.latestRowPK.map { NSNumber(value: $0) } ?? NSNull()
         payload["unknownVarints"] = sample.unknownVarints ?? NSNull()
         payload["thoughtField21Count"] = sample.thoughtField21Count
+        payload["obsSeq"] = obsSeq
+        payload["remyStatusLines"] = sample.remyStatusLines
+        payload["remyStatusCount"] = sample.remyStatusLines.count
+        payload["goalStatus"] = sample.goalStatus.label
+        payload["hasElicitationsBlock"] = sample.hasElicitationsBlock
+        payload["browserWaitingForUser"] = sample.browserWaitingForUser
+        payload["remyTaskComplete"] = sample.remyTaskComplete
         writeLocked(payload)
     }
 
-    func recordDiffDecision(stream: String, update: StreamUpdate) {
+    func recordDiffDecision(stream: String, update: StreamUpdate, obsSeq: Int? = nil) {
         gate.lock()
         defer { gate.unlock() }
         guard enabled else { return }
@@ -178,30 +192,103 @@ final class TurnTrace {
         payload["heldTail"] = heldTail
         payload["delta"] = update.delta
         payload["note"] = Self.diffNote(kind: kind, update: update)
+        payload["obsSeq"] = obsSeq ?? (observationSeq > 0 ? observationSeq : 0)
         writeLocked(payload)
     }
 
-    func recordAcpSend(kind: String, text: String, reflowed: Bool = false, messageId: String? = nil) {
+    func recordEngineEvent(
+        event: String,
+        obsSeq: Int,
+        fromPhase: String? = nil,
+        toPhase: String? = nil,
+        phase: String? = nil,
+        reason: String? = nil,
+        emittedLen: Int? = nil,
+        authoritativeLen: Int? = nil,
+        heldChars: Int? = nil,
+        reflowed: Bool? = nil,
+        flushedChars: Int? = nil
+    ) {
+        gate.lock()
+        defer { gate.unlock() }
+        guard enabled else { return }
+        var payload: [String: Any] = commonFields(type: "engine_event")
+        payload["obsSeq"] = obsSeq
+        payload["event"] = event
+        payload["fromPhase"] = fromPhase.map { $0 as Any } ?? NSNull()
+        payload["toPhase"] = toPhase.map { $0 as Any } ?? NSNull()
+        payload["phase"] = phase.map { $0 as Any } ?? NSNull()
+        payload["reason"] = reason.map { $0 as Any } ?? NSNull()
+        payload["emittedLen"] = emittedLen.map { $0 as Any } ?? NSNull()
+        payload["authoritativeLen"] = authoritativeLen.map { $0 as Any } ?? NSNull()
+        payload["heldChars"] = heldChars.map { $0 as Any } ?? NSNull()
+        payload["reflowed"] = reflowed.map { $0 as Any } ?? NSNull()
+        payload["flushedChars"] = flushedChars.map { $0 as Any } ?? NSNull()
+        writeLocked(payload)
+    }
+
+    func recordPresenterDecision(_ decision: PresenterDecision, client: String) {
+        gate.lock()
+        defer { gate.unlock() }
+        if decision.action == .drop {
+            presenterDropCount += 1
+        }
+        guard enabled else { return }
+        presenterSeq += 1
+        var payload: [String: Any] = commonFields(type: "presenter_decision")
+        payload["seq"] = presenterSeq
+        payload["obsSeq"] = decision.obsSeq
+        payload["client"] = client
+        payload["stream"] = decision.stream.rawValue
+        payload["action"] = decision.action.rawValue
+        payload["reason"] = decision.reason
+        payload["source"] = decision.source.map { $0.rawValue as Any } ?? NSNull()
+        payload["messageId"] = decision.messageId
+        payload["text"] = decision.text
+        payload["textLen"] = decision.textLen
+        payload["cumulativeLen"] = decision.cumulativeLen
+        payload["reflowed"] = decision.reflowed
+        writeLocked(payload)
+    }
+
+    func recordAcpSend(
+        kind: String,
+        text: String,
+        reflowed: Bool = false,
+        messageId: String? = nil,
+        source: String? = nil,
+        obsSeq: Int? = nil,
+        cumulativeLen: Int? = nil
+    ) {
         gate.lock()
         defer { gate.unlock() }
         if kind == "agent_message_chunk" {
             clientAnswer += text
             answerChunkCount += 1
         } else if kind == "agent_thought_chunk" {
-            clientThoughts += text
-            thoughtChunkCount += 1
+            if source == "f31" {
+                clientStatus += text
+                statusChunkCount += 1
+            } else {
+                clientThoughts += text
+                thoughtChunkCount += 1
+            }
         }
         if reflowed { reflowCount += 1 }
         guard enabled else { return }
         acpSeq += 1
         let cumulative: Int
-        switch kind {
-        case "agent_message_chunk":
-            cumulative = clientAnswer.count
-        case "agent_thought_chunk":
-            cumulative = clientThoughts.count
-        default:
-            cumulative = 0
+        if let cumulativeLen {
+            cumulative = cumulativeLen
+        } else {
+            switch kind {
+            case "agent_message_chunk":
+                cumulative = clientAnswer.count
+            case "agent_thought_chunk":
+                cumulative = source == "f31" ? clientStatus.count : clientThoughts.count
+            default:
+                cumulative = 0
+            }
         }
         var payload: [String: Any] = commonFields(type: "acp_send")
         payload["seq"] = acpSeq
@@ -211,7 +298,8 @@ final class TurnTrace {
         payload["cumulativeLen"] = cumulative
         payload["reflowed"] = reflowed
         payload["messageId"] = messageId.map { $0 as Any } ?? NSNull()
-        payload["obsSeq"] = observationSeq > 0 ? observationSeq : NSNull()
+        payload["obsSeq"] = obsSeq.map { $0 as Any } ?? NSNull()
+        payload["source"] = source.map { $0 as Any } ?? NSNull()
         writeLocked(payload)
     }
 
@@ -241,6 +329,14 @@ final class TurnTrace {
         payload["finalActivityBlockCount"] = observed?.activityBlockCount ?? 0
         payload["finalOperationCount"] = observed?.operationCount ?? 0
         payload["thoughtOrderDrift"] = thoughtOrderDrift
+        payload["finalRemyStatusLines"] = observed?.remyStatusLines ?? []
+        payload["finalClientStatus"] = clientStatus
+        payload["statusChunkCount"] = statusChunkCount
+        payload["presenterDropCount"] = presenterDropCount
+        payload["finalGoalStatus"] = observed?.goalStatus.label ?? "unspecified"
+        payload["finalHasElicitationsBlock"] = observed?.hasElicitationsBlock ?? false
+        payload["finalBrowserWaitingForUser"] = observed?.browserWaitingForUser ?? false
+        payload["finalRemyTaskComplete"] = observed?.remyTaskComplete ?? false
         writeLocked(payload)
         closeFiles()
         enabled = false
@@ -254,7 +350,8 @@ final class TurnTrace {
             }
         }
         let toggle = (logDir as NSString).appendingPathComponent("trace-content.enabled")
-        if FileManager.default.fileExists(atPath: toggle) {
+        var statBuf = stat()
+        if lstat(toggle, &statBuf) == 0, (statBuf.st_mode & S_IFMT) == S_IFREG {
             return "file"
         }
         return nil
@@ -273,11 +370,14 @@ final class TurnTrace {
         polls = 0
         answerChunks = 0
         thoughtChunks = 0
+        statusChunks = 0
         reflows = 0
         thoughtLen = 0
-        source = "ax"
+        source = "db"
+        presenterDropCount = 0
         observationSeq = 0
         acpSeq = 0
+        presenterSeq = 0
         lastObservation = nil
         lastAnswer = ""
         lastThoughtText = ""
@@ -286,7 +386,9 @@ final class TurnTrace {
         lastDiff = nil
         clientAnswer = ""
         clientThoughts = ""
+        clientStatus = ""
         thoughtChunkCount = 0
+        statusChunkCount = 0
         answerChunkCount = 0
         reflowCount = 0
         seenThoughtLines = []
@@ -598,10 +700,15 @@ final class TurnTrace {
 
 private struct ObservationFingerprint: Equatable {
     var source: String
-    var lightweightAX: Bool
     var stopVisible: Bool
     var waitingForInput: Bool
     var approvalTitle: String?
+    var approvalIdentity: String?
+    var approvalKind: String?
+    var approvalTarget: String?
+    var byteSize: Int
+    var blocksFinish: Bool
+    var dbCompletion: String
     var answer: String
     var thoughts: [String]
     var thoughtText: String
@@ -617,13 +724,23 @@ private struct ObservationFingerprint: Equatable {
     var latestRowPK: Int64?
     var unknownVarints: String?
     var thoughtField21Count: Int
+    var remyStatusLines: [String]
+    var goalStatus: String
+    var hasElicitationsBlock: Bool
+    var browserWaitingForUser: Bool
+    var remyTaskComplete: Bool
 
     init(_ sample: TurnObservation) {
         source = TurnTrace.observationSource(sample)
-        lightweightAX = sample.lightweightAX
         stopVisible = sample.stopVisible
         waitingForInput = sample.waitingForInput
         approvalTitle = sample.approval?.title
+        approvalIdentity = sample.approval?.identity
+        approvalKind = sample.approval?.kind
+        approvalTarget = sample.approval?.target
+        byteSize = sample.byteSize
+        blocksFinish = sample.blocksFinish
+        dbCompletion = sample.dbCompletion.rawValue
         answer = sample.markdown
         thoughtText = sample.thoughtText
         thoughts = TurnTrace.thoughtLines(sample)
@@ -639,6 +756,11 @@ private struct ObservationFingerprint: Equatable {
         latestRowPK = sample.latestRowPK
         unknownVarints = sample.unknownVarints
         thoughtField21Count = sample.thoughtField21Count
+        remyStatusLines = sample.remyStatusLines
+        goalStatus = sample.goalStatus.label
+        hasElicitationsBlock = sample.hasElicitationsBlock
+        browserWaitingForUser = sample.browserWaitingForUser
+        remyTaskComplete = sample.remyTaskComplete
     }
 }
 

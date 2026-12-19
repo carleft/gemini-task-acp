@@ -31,6 +31,7 @@ final class AcpSessionServer {
     var releaseAfterTurn: Set<String> = []
     let titles: TitleCoordinator
     var turnLog = TurnLog()
+    var adapter: ClientAdapter = GenericClientAdapter()
 
     init(driver: AgentDriver, sessions: SessionStore, mock: Bool, transport: AcpTransport = JsonRpcTransport()) {
         self.driver = driver
@@ -334,7 +335,8 @@ final class AcpSessionServer {
             transport.respondError(id: id, code: -32602, message: "prompt 里没有可用的 text、resource 或 resource_link")
             return
         }
-        maybeUpgradeAdapter(params: [:], prompt: text)
+        maybeUpgradeAdapter(params: params, prompt: text)
+        let turnAdapter = adapter
         var ready = record
         if ready.chatUUID.isEmpty {
             if titles.isFolderlessSession(ready.cwd) {
@@ -360,7 +362,7 @@ final class AcpSessionServer {
         lock.unlock()
         turnQueue.async { [weak self] in
             guard let self else { return }
-            let outcome = self.runTurn(record: ready, text: text, control: control)
+            let outcome = self.runTurn(record: ready, text: text, control: control, adapter: turnAdapter)
             self.deliver(outcome, id: id, sessionId: sessionId)
         }
     }
@@ -472,12 +474,14 @@ final class AcpSessionServer {
     }
 
     private func applyAdapter(_ adapter: ClientAdapter) {
+        self.adapter = adapter
         titles.configure(adapter: adapter)
     }
 
     private func note(_ line: String) {
-        turnLog.event(line)
-        StderrLog.write(line)
+        let formatted = TurnLog.layerLine(layer: "ax", turnId: "-", obsSeq: 0, event: line, fields: "")
+        turnLog.event(formatted, dedupe: false)
+        StderrLog.write(formatted)
     }
 
     private func cancel(_ params: [String: Any]) {

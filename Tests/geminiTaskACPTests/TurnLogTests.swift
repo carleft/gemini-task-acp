@@ -5,7 +5,26 @@ final class TurnLogTests {
         try testTimestampedLinesAndMirroredArchive()
         try testPruneKeepsMostRecentThirtyTurns()
         try testZeroPlaintextInvariant()
+        try testSmartRetentionKeepsBeginEndAndAnomalies()
         try testTurnExecutorEmitsStructuredEvents()
+    }
+
+    private func assertNoDuplicateKeys(_ log: String) {
+        for line in log.components(separatedBy: "\n") where !line.isEmpty {
+            let payload: String
+            if let range = line.range(of: "ms ") {
+                payload = String(line[range.upperBound...])
+            } else {
+                payload = line
+            }
+            var seen: Set<String> = []
+            for part in payload.split(separator: " ") {
+                let pair = part.split(separator: "=", maxSplits: 1)
+                guard pair.count == 2 else { continue }
+                let key = String(pair[0])
+                XCTAssertTrue(seen.insert(key).inserted, "duplicate key \(key) in \(line)")
+            }
+        }
     }
 
     func testTimestampedLinesAndMirroredArchive() throws {
@@ -13,8 +32,8 @@ final class TurnLogTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let log = TurnLog(environment: [:], directory: root.path)
         log.begin(sessionId: "sess-stamp", chatUUID: "c_stamp", prompt: "PROMPT_BODY_SHOULD_NOT_APPEAR")
-        log.event("obs opt=- src=ax stop=1 answerLen=2 emittedLen=0 authLen=2 held=2")
-        log.event("emit_answer chunkLen=2 totalEmitted=2 authLen=2 held=0 reflow=0 chunkIdx=1")
+        log.layer("db", obsSeq: 1, event: "db_change", fields: "changed=1 src=db pk=- opt=- idx=- rows=- act=0 stop=1 comp=streaming signal=streaming deliv=- goal=unspecified answerLen=2 thLen=0 remyLines=0 remyChars=0 consent=0 elicit=0 wait=0 err=0")
+        log.layer("acp", obsSeq: 1, event: "acp_send", fields: "kind=agent_message_chunk messageId=msg-t1 textLen=2 cumulativeLen=2 reflowed=0 source=-")
         let lastTurn = try String(contentsOfFile: log.path, encoding: .utf8)
         let archive = try String(contentsOfFile: log.archivePath, encoding: .utf8)
         XCTAssertEqual(lastTurn, archive, "last-turn.log and the per-turn archive must match")
@@ -28,6 +47,9 @@ final class TurnLogTests {
             XCTAssertTrue(pattern.firstMatch(in: line, range: range) != nil, line)
         }
         XCTAssertTrue(lastTurn.contains("promptLen=29"), lastTurn)
+        XCTAssertTrue(lastTurn.contains("[engine]"), lastTurn)
+        XCTAssertTrue(lastTurn.contains("turnId="), lastTurn)
+        XCTAssertTrue(lastTurn.contains("obsSeq="), lastTurn)
         XCTAssertFalse(lastTurn.contains("PROMPT_BODY_SHOULD_NOT_APPEAR"), lastTurn)
         XCTAssertTrue(FileManager.default.fileExists(atPath: log.archivePath))
         XCTAssertTrue(log.archivePath.contains("/turns/"), log.archivePath)
@@ -39,7 +61,7 @@ final class TurnLogTests {
         let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG_DIR": root.path])
         for index in 0..<35 {
             log.begin(sessionId: "sess-\(index)", chatUUID: "c_\(index)", prompt: "p\(index)")
-            log.event("obs answerLen=\(index)")
+            log.layer("db", obsSeq: index, event: "db_change", fields: "changed=1 src=db answerLen=\(index)")
             Thread.sleep(forTimeInterval: 0.002)
         }
         let turnsDir = root.appendingPathComponent("turns")
@@ -72,6 +94,32 @@ final class TurnLogTests {
         XCTAssertTrue(combined.contains("promptLen=\(prompt.count)"), combined)
         XCTAssertTrue(combined.contains("answerLen=\(answer.count)"), combined)
         XCTAssertTrue(combined.contains("thLen=\(thought.count)"), combined)
+        XCTAssertFalse(combined.contains(" db="), combined)
+        assertNoDuplicateKeys(combined)
+    }
+
+    func testSmartRetentionKeepsBeginEndAndAnomalies() throws {
+        let root = try makeTempDir("turnlog-retain")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = TurnLog(environment: [:], directory: root.path)
+        log.begin(sessionId: "sess-retain", chatUUID: "c_retain", prompt: "retain")
+        log.layer("engine", obsSeq: 1, event: "phase_change", fields: "from=pending to=thinking reason=thoughts")
+        log.layer("engine", obsSeq: 2, event: "diff_decision", fields: "kind=hold stream=answer shared=1 prevEmitted=1 curLen=4 emittedLen=1 authLen=4 held=3 flushedChars=0 reason=hold reflow=0")
+        for index in 0..<220 {
+            log.layer("db", obsSeq: index + 3, event: "db_change", fields: "changed=1 src=db answerLen=\(index)")
+        }
+        log.layer("engine", obsSeq: 300, event: "end", fields: "stopReason=end_turn because=db-complete elapsedMs=1 polls=1 answerChunks=1 thoughtChunks=0 statusChunks=0 reflows=0 emittedLen=1 authLen=1 thoughtLen=0 src=db")
+        let text = try String(contentsOfFile: log.path, encoding: .utf8)
+        let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(lines.count, 200, "last-turn.log must keep at most 200 lines")
+        XCTAssertTrue(lines.first?.contains(" begin ") == true, lines.first ?? "")
+        XCTAssertTrue(lines.last?.contains(" end ") == true, lines.last ?? "")
+        XCTAssertTrue(text.contains("phase_change"), text)
+        XCTAssertTrue(text.contains("diff_decision kind=hold"), text)
+        XCTAssertTrue(text.contains("answerLen=219"), text)
+        let long = String(repeating: "a", count: 2100)
+        XCTAssertEqual(TurnLog.flat(long, 2000).contains(" … "), true)
+        XCTAssertTrue(TurnLog.flat(long, 2000).count <= 2000)
     }
 
     func testTurnExecutorEmitsStructuredEvents() throws {
@@ -87,11 +135,18 @@ final class TurnLogTests {
         XCTAssertTrue(result.finished, "structured turn should finish")
         let log = result.archive
         XCTAssertTrue(log.contains(" begin "), log)
-        XCTAssertTrue(log.contains(" obs "), log)
-        XCTAssertTrue(log.contains(" emit_answer "), log)
-        XCTAssertTrue(log.contains(" diff_event "), log)
+        XCTAssertTrue(log.contains(" db_change "), log)
+        XCTAssertTrue(log.contains(" presenter_emit "), log)
+        XCTAssertTrue(log.contains(" acp_send "), log)
+        XCTAssertTrue(log.contains(" diff_decision "), log)
         XCTAssertTrue(log.contains(" confirm_read "), log)
         XCTAssertTrue(log.contains(" end "), log)
+        XCTAssertTrue(log.contains("[engine]"), log)
+        XCTAssertTrue(log.contains("[db]"), log)
+        XCTAssertTrue(log.contains("[presenter]"), log)
+        XCTAssertTrue(log.contains("[acp]"), log)
+        XCTAssertTrue(log.contains("obsSeq="), log)
+        assertNoDuplicateKeys(log)
         XCTAssertTrue(log.contains("emittedLen=\(answer.count)"), log)
         XCTAssertTrue(log.contains("authLen=\(answer.count)"), log)
         XCTAssertTrue(result.lastTurn.contains(" end "), result.lastTurn)
@@ -196,7 +251,6 @@ private final class SentinelTurnDriver: AgentDriver {
             return TurnObservation(
                 thoughtText: thought,
                 markdown: "",
-                hasCopyResponse: false,
                 stopVisible: true,
                 byteSize: 1,
                 replyFromDB: true,
@@ -207,7 +261,6 @@ private final class SentinelTurnDriver: AgentDriver {
             return TurnObservation(
                 thoughtText: thought,
                 markdown: answer,
-                hasCopyResponse: false,
                 stopVisible: true,
                 byteSize: 8,
                 replyFromDB: true,
@@ -217,7 +270,6 @@ private final class SentinelTurnDriver: AgentDriver {
         return TurnObservation(
             thoughtText: thought,
             markdown: answer,
-            hasCopyResponse: false,
             stopVisible: false,
             byteSize: 8,
             replyFromDB: true,

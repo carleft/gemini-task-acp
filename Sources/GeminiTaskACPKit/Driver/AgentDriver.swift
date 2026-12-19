@@ -3,7 +3,6 @@ import Foundation
 struct TurnObservation: Equatable {
     var thoughtText: String = ""
     var markdown: String
-    var hasCopyResponse: Bool = false
     var stopVisible: Bool
     var byteSize: Int
     var approval: ApprovalRequest? = nil
@@ -11,17 +10,13 @@ struct TurnObservation: Equatable {
     /// The sample is still the assistant reply from before this prompt. Never `end_turn`.
     var blocksFinish: Bool = false
     var error: String?
-    /// True when `markdown` came from the decrypted chat store rather than AX.
     var replyFromDB: Bool = false
     /// Metadata-only DB sample summary. Never includes reply text.
     var dbDiagnostic: String? = nil
-    /// Completion signal decoded from the chat-store protobuf. `.unknown` for AX-only turns.
     var dbCompletion: DBCompletionSignal = .unknown
-    /// True when observation used the lightweight AX control-plane scan (reply may still come from DB).
-    var lightweightAX: Bool = false
-    /// Thought summary lines currently observed. Empty for AX-only samples that only carry `thoughtText`.
+    /// Thought summary lines currently observed.
     var thoughts: [String] = []
-    /// Numeric delivery-status oneof: `1` pending, `2` delivered, `3` failed. `nil` when unknown or AX.
+    /// Numeric delivery-status oneof: `1` pending, `2` delivered, `3` failed. `nil` when unknown.
     var deliveryStatus: Int? = nil
     var wasStopped: Bool = false
     var abortReason: String? = nil
@@ -34,8 +29,14 @@ struct TurnObservation: Equatable {
     var latestRowPK: Int64? = nil
     /// Compact `field:value` list of top-level protobuf varints. Never includes reply text.
     var unknownVarints: String? = nil
-    /// Count of thought `f21` blocks from the decrypted chat row. `0` for AX-only samples.
+    /// Count of thought `f21` blocks from the decrypted chat row.
     var thoughtField21Count: Int = 0
+    /// Concatenated `f31` Remy status strings. Never mixed into `thoughts` / `thoughtText`.
+    var remyStatusLines: [String] = []
+    var goalStatus: RemyGoalStatus = .unspecified
+    var hasElicitationsBlock: Bool = false
+    var browserWaitingForUser: Bool = false
+    var remyTaskComplete: Bool = false
 }
 
 struct SessionPreparationResult: Equatable {

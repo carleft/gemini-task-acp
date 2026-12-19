@@ -413,7 +413,6 @@ enum ChatMessageProto {
         var thinkingLines: [String] = []
         var remyStatusLines: [String] = []
         var seenThinking: Set<String> = []
-        var seenRemyStatus: Set<String> = []
         var topLevelFieldCount = 0
         var decodedTreeInstances = 0
         var decodedThinkingInstances = 0
@@ -521,7 +520,7 @@ enum ChatMessageProto {
                        let blockData = nestedSlice(data, base: base, range: range) {
                         decodedRemyInstances += 1
                         if let parsed = decodeRemyProcessingState(blockData, depth: 1) {
-                            mergeThoughtLines(parsed.lines, into: &remyStatusLines, seen: &seenRemyStatus)
+                            appendRemyStatusLines(parsed.lines, into: &remyStatusLines)
                             if let goalStatus = parsed.goalStatus {
                                 latestGoalStatus = goalStatus
                             }
@@ -756,13 +755,13 @@ enum ChatMessageProto {
                 if parsed,
                    let line = firstNonEmpty([summary, name, explanation]),
                    result.lines.count < maxThoughtLines {
-                    result.lines.append(cappedThoughtLine(line))
+                    result.lines.append(line)
                 }
             case 4:
                 guard case .bytes(let range) = value,
                       let line = bestEffortUTF8(data, range: range) else { return }
                 if result.lines.count < maxThoughtLines {
-                    result.lines.append(cappedThoughtLine(line))
+                    result.lines.append(line)
                 }
             case 5:
                 guard case .bytes(let range) = value,
@@ -811,18 +810,18 @@ enum ChatMessageProto {
                     }
                     if !nonEmptyMilestones.isEmpty {
                         for line in nonEmptyMilestones where result.lines.count < maxThoughtLines {
-                            result.lines.append(cappedThoughtLine(line))
+                            result.lines.append(line)
                         }
-                    } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    } else if !text.isEmpty,
                               result.lines.count < maxThoughtLines {
-                        result.lines.append(cappedThoughtLine(text))
+                        result.lines.append(text)
                     }
                 }
             case 10:
                 guard case .bytes(let range) = value,
                       let line = bestEffortUTF8(data, range: range) else { return }
                 if result.lines.count < maxThoughtLines {
-                    result.lines.append(cappedThoughtLine(line))
+                    result.lines.append(line)
                 }
             case 12:
                 guard case .bytes(let range) = value,
@@ -890,6 +889,14 @@ enum ChatMessageProto {
             let trimmed = cappedThoughtLine(candidate)
             guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
             lines.append(trimmed)
+        }
+    }
+
+    /// Preserve `f31` status strings verbatim and in order. Structural bounds only.
+    private static func appendRemyStatusLines(_ candidates: [String], into lines: inout [String]) {
+        for candidate in candidates {
+            guard lines.count < maxThoughtLines else { return }
+            lines.append(candidate)
         }
     }
 

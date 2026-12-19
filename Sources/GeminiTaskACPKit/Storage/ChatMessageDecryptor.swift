@@ -32,11 +32,18 @@ struct DBReplySnapshot: Equatable {
     var hasElicitationsBlock: Bool = false
     var goalStatusLabel: String = "unspecified"
     var modelName: String = ""
+    /// Concatenated `f31` status strings in row order. Verbatim; never UI-truncated.
+    var remyStatusLines: [String] = []
+    var goalStatus: RemyGoalStatus = .unspecified
+    var browserWaitingForUser: Bool = false
+    var remyTaskComplete: Bool = false
 
     /// Character count of combined thought text. Metadata only.
     var thoughtChars: Int { thoughtText.count }
+    /// Character count of concatenated `f31` status strings. Metadata only.
+    var remyChars: Int { remyStatusLines.reduce(0) { $0 + $1.count } }
 
-    /// Compact metadata-only summary. Never includes reply text, thought text, or delivery error text.
+    /// Compact metadata-only summary. Never includes reply text, thought text, status text, or delivery error text.
     var diagnosticSummary: String {
         let varintsSummary: String
         if topLevelVarints.isEmpty {
@@ -46,7 +53,7 @@ struct DBReplySnapshot: Equatable {
                 "\(key):\(topLevelVarints[key] ?? 0)"
             }.joined(separator: ",")
         }
-        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) v=\(varintsSummary)"
+        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) taskComplete=\(remyTaskComplete ? 1 : 0) v=\(varintsSummary)"
     }
 }
 
@@ -191,6 +198,10 @@ private struct CachedDecodedRow {
     var hasElicitationsBlock: Bool
     var goalStatusLabel: String
     var modelName: String
+    var remyStatusLines: [String] = []
+    var goalStatus: RemyGoalStatus = .unspecified
+    var browserWaitingForUser: Bool = false
+    var remyTaskComplete: Bool = false
 }
 
 private struct CachedDecryptEntry {
@@ -430,7 +441,11 @@ final class ChatMessageDecryptor {
             hasToolConsentBlock: decoded.hasToolConsentBlock,
             hasElicitationsBlock: decoded.hasElicitationsBlock,
             goalStatusLabel: decoded.latestGoalStatus.label,
-            modelName: decoded.modelName
+            modelName: decoded.modelName,
+            remyStatusLines: decoded.remyStatusLines,
+            goalStatus: decoded.latestGoalStatus,
+            browserWaitingForUser: decoded.browserWaitingForUser,
+            remyTaskComplete: decoded.remyTaskComplete
         )
     }
 
@@ -443,6 +458,14 @@ final class ChatMessageDecryptor {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n")
         let thoughtText = combinedThoughtText(rows)
+        var remyStatusLines: [String] = []
+        for row in rows {
+            remyStatusLines.append(contentsOf: row.remyStatusLines)
+        }
+        var goalStatus: RemyGoalStatus = .unspecified
+        for row in rows where row.goalStatus != .unspecified {
+            goalStatus = row.goalStatus
+        }
         let anyStreaming = rows.contains { $0.completionSignal == .streaming }
         let anyWaiting = rows.contains(where: \.waitingForUser)
         let anyConsent = rows.contains(where: \.hasToolConsentBlock)
@@ -485,8 +508,12 @@ final class ChatMessageDecryptor {
             waitingForUser: rows.contains(where: \.waitingForUser),
             hasToolConsentBlock: rows.contains(where: \.hasToolConsentBlock),
             hasElicitationsBlock: rows.contains(where: \.hasElicitationsBlock),
-            goalStatusLabel: latest.goalStatusLabel,
-            modelName: latest.modelName
+            goalStatusLabel: goalStatus.label,
+            modelName: latest.modelName,
+            remyStatusLines: remyStatusLines,
+            goalStatus: goalStatus,
+            browserWaitingForUser: rows.contains(where: \.browserWaitingForUser),
+            remyTaskComplete: rows.contains(where: \.remyTaskComplete)
         )
     }
 
@@ -726,7 +753,6 @@ enum DBTurnCoordinator {
         return TurnObservation(
             thoughtText: snapshot.thoughtText,
             markdown: snapshot.markdown,
-            hasCopyResponse: false,
             stopVisible: streaming,
             byteSize: snapshot.byteSize,
             approval: approval,
@@ -736,7 +762,6 @@ enum DBTurnCoordinator {
             replyFromDB: true,
             dbDiagnostic: diagnostic,
             dbCompletion: snapshot.completionSignal,
-            lightweightAX: false,
             thoughts: thoughtLines(snapshot.thoughtText),
             deliveryStatus: snapshot.deliveryStatusCode,
             wasStopped: snapshot.wasStopped,
@@ -748,7 +773,12 @@ enum DBTurnCoordinator {
             rowCount: snapshot.rowCount,
             latestRowPK: snapshot.pk,
             unknownVarints: ChatMessageDecryptor.unknownVarintsSummary(snapshot.topLevelVarints),
-            thoughtField21Count: snapshot.thoughtField21Count
+            thoughtField21Count: snapshot.thoughtField21Count,
+            remyStatusLines: snapshot.remyStatusLines,
+            goalStatus: snapshot.goalStatus,
+            hasElicitationsBlock: snapshot.hasElicitationsBlock,
+            browserWaitingForUser: snapshot.browserWaitingForUser,
+            remyTaskComplete: snapshot.remyTaskComplete
         )
     }
 
@@ -760,7 +790,6 @@ enum DBTurnCoordinator {
         TurnObservation(
             thoughtText: "",
             markdown: "",
-            hasCopyResponse: false,
             stopVisible: true,
             byteSize: byteSize,
             approval: approval,
@@ -769,8 +798,7 @@ enum DBTurnCoordinator {
             error: nil,
             replyFromDB: true,
             dbDiagnostic: diagnostic,
-            dbCompletion: .streaming,
-            lightweightAX: false
+            dbCompletion: .streaming
         )
     }
 

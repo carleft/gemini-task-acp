@@ -13,7 +13,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     let keystore: KeyProviding
     let chatStore: PersistentChatStore
     let decryptor: ChatMessageDecryptor
-    let eventMonitor = AXEventMonitor()
+    let eventMonitor = WALEventSignal()
     lazy var walWatcher = WALWatcher { [weak self] in
         self?.eventMonitor.signal()
     }
@@ -141,7 +141,6 @@ final class LiveGeminiAXDriver: AgentDriver {
         sync {
             cache.stopButton = nil
             cache.warnedHidden = false
-            eventMonitor.detach()
         }
     }
 
@@ -301,7 +300,6 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func observationImpl(chatUUID: String) -> TurnObservation {
-        let obsStart = CFAbsoluteTimeGetCurrent()
         lastObservedGeneration = eventMonitor.currentGeneration()
         ensureWALWatch()
         guard GeminiAX.runningApplication() != nil else {
@@ -315,12 +313,6 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
         if !chatUUID.isEmpty {
             touchSession(chatUUID)
-        }
-        let obsMs = Int(((CFAbsoluteTimeGetCurrent() - obsStart) * 1000).rounded())
-        let now = CFAbsoluteTimeGetCurrent()
-        if now - cache.lastObserveLogAt >= 2 {
-            cache.lastObserveLogAt = now
-            StderrLog.write("observe ms=\(obsMs) stop=\(observation.stopVisible) consent=\(observation.hasToolConsentBlock) src=db")
         }
         return observation
     }

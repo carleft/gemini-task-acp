@@ -4,6 +4,7 @@
 import json
 import os
 import plistlib
+import re
 import select
 import sqlite3
 import subprocess
@@ -23,6 +24,32 @@ class ProtocolError(AssertionError):
 def check(condition, detail):
     if not condition:
         raise ProtocolError(detail)
+
+
+LAYERED_TURN_LOG_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \+\d+ms "
+    r"\[(db|engine|presenter|acp|ax)\] "
+    r"turnId=(\S+) obsSeq=(\d+) ([a-z_]+)(?: (.*))?$"
+)
+
+
+def parse_layered_turn_log(turn_log):
+    entries = []
+    for line in turn_log.splitlines():
+        if not line.strip():
+            continue
+        match = LAYERED_TURN_LOG_RE.match(line)
+        check(match is not None, f"non-layered TurnLog line: {line!r}")
+        layer, turn_id, obs_seq, event, fields = match.groups()
+        entries.append({
+            "raw": line,
+            "layer": layer,
+            "turnId": turn_id,
+            "obsSeq": int(obs_seq),
+            "event": event,
+            "fields": fields or "",
+        })
+    return entries
 
 
 class Server:
@@ -429,11 +456,68 @@ def run_protocol(server, authorized):
     check(os.path.isfile(server.log_path), server.log_path)
     with open(server.log_path, encoding="utf-8") as handle:
         turn_log = handle.read()
-    check("session/prompt" in turn_log, turn_log)
-    check("session/request_permission" in turn_log, turn_log)
-    check("outcome" in turn_log, turn_log)
-    check("click decision=reject" in turn_log, turn_log)
-    check("stopReason=end_turn" in turn_log, turn_log)
+    entries = parse_layered_turn_log(turn_log)
+    layers = {entry["layer"] for entry in entries}
+    check(layers == {"db", "engine", "presenter", "acp", "ax"}, layers)
+    check(
+        any(
+            entry["layer"] == "engine"
+            and entry["event"] == "begin"
+            and entry["obsSeq"] == 0
+            and "session/prompt" in entry["fields"]
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        any(
+            entry["layer"] == "acp"
+            and entry["event"] == "permission_req"
+            and "session/request_permission" in entry["fields"]
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        any(
+            entry["layer"] == "acp"
+            and entry["event"] == "permission_res"
+            and "outcome=selected" in entry["fields"]
+            and "decision=reject" in entry["fields"]
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        any(
+            entry["layer"] == "ax"
+            and entry["event"] == "click"
+            and "decision=reject" in entry["fields"]
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        any(
+            entry["layer"] == "engine"
+            and entry["event"] == "end"
+            and "stopReason=end_turn" in entry["fields"]
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        any(
+            entry["layer"] == "presenter"
+            and entry["event"] in ("presenter_emit", "presenter_drop")
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        all(entry["turnId"] != "-" for entry in entries if entry["layer"] != "ax"),
+        entries,
+    )
     check("stdout" not in turn_log, turn_log)
 
 
@@ -445,7 +529,9 @@ def load_session(server, session_id):
 
 
 def rename_applied_lines(server):
-    return [line for line in list(server.stderr) if "rename applied" in line]
+    return [
+        line for line in list(server.stderr) if "rename applied" in line
+    ]
 
 
 def wait_for_renames(server, count):
@@ -523,7 +609,9 @@ def run_title_prefix(server, authorized):
     row = wait_for_exact_title(server, session_id, "[T3] 给会话加标题")
     applied = wait_for_renames(server, 1)
     check(len(applied) == 1, applied or server.stderr)
+    check("[ax] turnId=- obsSeq=0 rename applied" in applied[0], applied)
     check("source=prompt" in applied[0], applied)
+    check("titleLen=" in applied[0], applied)
     check("Listing projects" not in row["title"], row)
 
     prompt_turn(server, session_id, 4, "<user_request>第二轮不要改名</user_request>")
@@ -539,7 +627,9 @@ def run_title_prefix(server, authorized):
     wait_for_exact_title(server, session_id, "[T3] 协议标题")
     protocol_lines = wait_for_renames(server, 2)
     check(len(protocol_lines) == 2, protocol_lines)
+    check("[ax] turnId=- obsSeq=0 rename applied" in protocol_lines[-1], protocol_lines)
     check("source=protocol" in protocol_lines[-1], protocol_lines)
+    check("titleLen=" in protocol_lines[-1], protocol_lines)
     prompt_turn(server, session_id, 6, "<user_request>第三轮仍不改名</user_request>")
     time.sleep(0.4)
     check(rename_applied_lines(server) == protocol_lines, rename_applied_lines(server))
@@ -573,7 +663,9 @@ def run_t3_title_sync(server, authorized, database, thread_id):
     first = wait_for_exact_title(server, session_id, "[T3] 查询当前模型身份")
     applied = wait_for_renames(server, 1)
     check(len(applied) == 1, applied or server.stderr)
+    check("[ax] turnId=- obsSeq=0 rename applied" in applied[0], applied)
     check("source=t3" in applied[0], applied)
+    check("titleLen=" in applied[0], applied)
     check(first["t3ThreadID"] == thread_id, first)
     check("不应该被用" not in first["title"], first)
 
@@ -589,6 +681,7 @@ def run_t3_title_sync(server, authorized, database, thread_id):
     immediate = wait_for_exact_title(server, session_id, "[T3] 用户改了线程名")
     renamed = wait_for_renames(server, 2)
     check(len(renamed) == 2, renamed)
+    check("[ax] turnId=- obsSeq=0 rename applied" in renamed[-1], renamed)
     check("source=t3" in renamed[-1], renamed)
     check(immediate["turnCount"] == 2, immediate)
 

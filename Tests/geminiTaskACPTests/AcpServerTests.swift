@@ -461,7 +461,7 @@ final class AcpServerTests {
     }
 
     func testEventMonitorAndWALWatcherWakeup() throws {
-        let monitor = AXEventMonitor()
+        let monitor = WALEventSignal()
         defer { monitor.stop() }
         let gen = monitor.currentGeneration()
         let started = CFAbsoluteTimeGetCurrent()

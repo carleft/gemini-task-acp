@@ -522,7 +522,7 @@ final class TitleCoordinator {
                 stored.renamed = true
                 stored.updatedAt = Date().timeIntervalSince1970
             }
-            note("rename applied chat=\(chatUUID) title=\(title) source=\(source)")
+            note("rename applied chat=\(chatUUID) source=\(source) titleLen=\(title.count)")
         } else {
             if fromWatcher {
                 clearWatcherAttempt(sessionId)

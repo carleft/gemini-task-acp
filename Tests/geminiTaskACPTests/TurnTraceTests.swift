@@ -12,6 +12,7 @@ final class TurnTraceTests {
         try testGoldenTraceThoughtOrderDriftAndMessageIds()
         try test2045ThoughtOrderDriftStaysFalseWhenF31StaysOutOfThoughts()
         try testNormalizedDBParagraphsKeepExactClientAnswer()
+        try testF31StatusStaysOutOfThoughtTraceAndExactAnswer()
     }
 
     func testDefaultOffCreatesZeroFiles() throws {
@@ -24,9 +25,8 @@ final class TurnTraceTests {
             chatUUID: "c_off",
             prompt: "PROMPT_SHOULD_NOT_LAND",
             turnId: "abcd1234",
-            replySourceMode: "auto"
         )
-        tracer.recordObservation(TurnObservation(markdown: "secret-answer", stopVisible: true, byteSize: 4))
+        tracer.recordObservation(TurnObservation(markdown: "secret-answer", stopVisible: true, byteSize: 4), obsSeq: 1)
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
         XCTAssertTrue(leftovers.isEmpty, "default OFF must create zero files, got \(leftovers)")
@@ -45,7 +45,6 @@ final class TurnTraceTests {
             chatUUID: "c_file",
             prompt: "hello toggle",
             turnId: "fileturn1",
-            replySourceMode: "db"
         )
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let first = try readJSONL(root.appendingPathComponent("last-trace.jsonl").path)
@@ -60,9 +59,8 @@ final class TurnTraceTests {
             chatUUID: "c_file_2",
             prompt: "second turn",
             turnId: "fileturn2",
-            replySourceMode: "db"
         )
-        tracer.recordObservation(TurnObservation(markdown: "should-not-write", stopVisible: false, byteSize: 1))
+        tracer.recordObservation(TurnObservation(markdown: "should-not-write", stopVisible: false, byteSize: 1), obsSeq: 1)
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let after = try String(contentsOf: root.appendingPathComponent("last-trace.jsonl"), encoding: .utf8)
         XCTAssertEqual(after, before, "removing the toggle must deactivate tracing on the next begin")
@@ -81,7 +79,6 @@ final class TurnTraceTests {
             chatUUID: "c_env",
             prompt: "env prompt",
             turnId: "envturn01",
-            replySourceMode: "auto"
         )
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let events = try readJSONL(root.appendingPathComponent("last-trace.jsonl").path)
@@ -111,7 +108,6 @@ final class TurnTraceTests {
             chatUUID: "c_perm",
             prompt: "perm",
             turnId: "permturn",
-            replySourceMode: "ax"
         )
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let lastTrace = root.appendingPathComponent("last-trace.jsonl").path
@@ -143,7 +139,6 @@ final class TurnTraceTests {
             chatUUID: "c_link",
             prompt: "symlink",
             turnId: "linkturn",
-            replySourceMode: "auto"
         )
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let victimText = try String(contentsOf: victim, encoding: .utf8)
@@ -176,15 +171,14 @@ final class TurnTraceTests {
             chatUUID: "c_obs",
             prompt: "obs",
             turnId: "obsturn1",
-            replySourceMode: "auto"
         )
         let first = TurnObservation(thoughtText: "think", markdown: "hel", stopVisible: true, byteSize: 3)
-        tracer.recordObservation(first)
-        tracer.recordObservation(first)
-        tracer.recordObservation(TurnObservation(thoughtText: "think", markdown: "hello", stopVisible: true, byteSize: 5))
-        tracer.recordObservation(TurnObservation(thoughtText: "think", markdown: "help!", stopVisible: true, byteSize: 5))
-        tracer.recordObservation(TurnObservation(thoughtText: "think", markdown: "help", stopVisible: true, byteSize: 4))
-        tracer.recordObservation(TurnObservation(thoughtText: "think", markdown: "", stopVisible: false, byteSize: 4))
+        tracer.recordObservation(first, obsSeq: 1)
+        tracer.recordObservation(first, obsSeq: 2)
+        tracer.recordObservation(TurnObservation(thoughtText: "think", markdown: "hello", stopVisible: true, byteSize: 5), obsSeq: 3)
+        tracer.recordObservation(TurnObservation(thoughtText: "think", markdown: "help!", stopVisible: true, byteSize: 5), obsSeq: 4)
+        tracer.recordObservation(TurnObservation(thoughtText: "think", markdown: "help", stopVisible: true, byteSize: 4), obsSeq: 5)
+        tracer.recordObservation(TurnObservation(thoughtText: "think", markdown: "", stopVisible: false, byteSize: 4), obsSeq: 6)
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let events = try readJSONL(root.appendingPathComponent("last-trace.jsonl").path)
         let observations = events.filter { $0["type"] as? String == "observation_change" }
@@ -251,8 +245,12 @@ final class TurnTraceTests {
         XCTAssertTrue(types.contains("turn_begin"), "\(types)")
         XCTAssertTrue(types.contains("observation_change"), "\(types)")
         XCTAssertTrue(types.contains("diff_decision"), "\(types)")
+        XCTAssertTrue(types.contains("engine_event"), "\(types)")
+        XCTAssertTrue(types.contains("presenter_decision"), "\(types)")
         XCTAssertTrue(types.contains("acp_send"), "\(types)")
         XCTAssertTrue(types.contains("turn_end"), "\(types)")
+        XCTAssertEqual(events.first?["obsSeq"] as? Int, 0)
+        XCTAssertEqual(events.first?["clientAdapter"] as? String, "t3")
         XCTAssertEqual(events.first?["traceTrigger"] as? String, "env")
         let holdbacks = events.filter {
             ($0["type"] as? String) == "diff_decision" && ($0["kind"] as? String) == "holdback"
@@ -303,7 +301,6 @@ final class TurnTraceTests {
             chatUUID: "c_golden",
             prompt: "generate 100 random numbers",
             turnId: "0b38f3c2",
-            replySourceMode: "db"
         )
         var stream = ThoughtStream(idPrefix: "thought-0b38f3c2", dedupAcrossTurn: true)
         var emittedChunks: [ThoughtChunk] = []
@@ -316,11 +313,11 @@ final class TurnTraceTests {
                 replyFromDB: true,
                 thoughts: thoughts,
                 thoughtField21Count: thoughts.count
-            ))
+            ), obsSeq: index + 1)
             let chunks = stream.pushChunks(thoughts.joined(separator: "\n"))
             emittedChunks.append(contentsOf: chunks)
             for chunk in chunks {
-                tracer.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
+                tracer.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId, obsSeq: index + 1)
             }
         }
         tracer.recordTurnEnd(
@@ -391,7 +388,6 @@ final class TurnTraceTests {
             chatUUID: "c_2045",
             prompt: "who are you",
             turnId: "187083df",
-            replySourceMode: "db"
         )
         var stream = ThoughtStream(idPrefix: "thought-t1-187083df", dedupAcrossTurn: true)
         var emittedChunks: [ThoughtChunk] = []
@@ -405,16 +401,16 @@ final class TurnTraceTests {
                 replyFromDB: true,
                 thoughts: thoughts,
                 thoughtField21Count: thoughts.count
-            ))
+            ), obsSeq: index + 1)
             if index < 3 {
                 let chunks = stream.pushChunks(thoughts.joined(separator: "\n"))
                 emittedChunks.append(contentsOf: chunks)
                 for chunk in chunks {
-                    tracer.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
+                    tracer.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId, obsSeq: index + 1)
                 }
             }
             if index == 3 {
-                tracer.recordAcpSend(kind: "agent_message_chunk", text: answer, messageId: "msg-t1-187083df")
+                tracer.recordAcpSend(kind: "agent_message_chunk", text: answer, messageId: "msg-t1-187083df", obsSeq: index + 1)
             }
         }
         tracer.recordTurnEnd(
@@ -505,6 +501,99 @@ final class TurnTraceTests {
         let exact = end?["answerExactMatch"] as? Bool ?? ((end?["answerExactMatch"] as? NSNumber)?.boolValue ?? false)
         XCTAssertTrue(exact, "normalized DB paragraphs must keep answerExactMatch")
         XCTAssertEqual(end?["reflowCount"] as? Int ?? (end?["reflowCount"] as? NSNumber)?.intValue ?? -1, 0)
+        XCTAssertEqual(end?["statusChunkCount"] as? Int ?? (end?["statusChunkCount"] as? NSNumber)?.intValue ?? -1, 0)
+        XCTAssertTrue(end?["finalRemyStatusLines"] != nil)
+        XCTAssertTrue(end?["finalClientStatus"] != nil)
+        XCTAssertTrue(end?["presenterDropCount"] != nil)
+    }
+
+    func testF31StatusStaysOutOfThoughtTraceAndExactAnswer() throws {
+        let root = try makeTempDir("trace-f31")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tracer = TurnTrace(
+            logDir: root.path,
+            env: ["GEMINI_TASK_ACP_TRACE_CONTENT": "1"]
+        )
+        tracer.begin(
+            sessionId: "sess-f31",
+            chatUUID: "c_f31",
+            prompt: "status",
+            turnId: "f31turn1",
+            clientAdapter: "t3"
+        )
+        tracer.recordObservation(TurnObservation(
+            thoughtText: "Stating the required model identity",
+            markdown: "",
+            stopVisible: true,
+            byteSize: 1,
+            replyFromDB: true,
+            thoughts: ["Stating the required model identity"],
+            thoughtField21Count: 1,
+            remyStatusLines: ["Confirming identity as a Gemini model"],
+            goalStatus: .running
+        ), obsSeq: 1)
+        tracer.recordAcpSend(
+            kind: "agent_thought_chunk",
+            text: "Stating the required model identity",
+            messageId: "thought-t1-f31turn1",
+            source: "f21"
+        )
+        tracer.recordAcpSend(
+            kind: "agent_thought_chunk",
+            text: "Status: Confirming identity as a Gemini model",
+            messageId: "thought-t1-f31turn1",
+            source: "f31"
+        )
+        tracer.recordPresenterDecision(
+            PresenterDecision(
+                action: .emit,
+                stream: .status,
+                source: .f31,
+                reason: "emit",
+                messageId: "thought-t1-f31turn1",
+                text: "Status: Confirming identity as a Gemini model",
+                textLen: 45,
+                cumulativeLen: 45,
+                reflowed: false,
+                obsSeq: 1
+            ),
+            client: "t3"
+        )
+        tracer.recordEngineEvent(event: "phase_change", obsSeq: 1, fromPhase: "pending", toPhase: "thinking", reason: "thoughts")
+        tracer.recordAcpSend(kind: "agent_message_chunk", text: "I am Gemini.", messageId: "msg-t1-f31turn1")
+        tracer.recordTurnEnd(
+            stopReason: "end_turn",
+            because: "db-complete",
+            sample: TurnObservation(
+                thoughtText: "Stating the required model identity",
+                markdown: "I am Gemini.",
+                stopVisible: false,
+                byteSize: 2,
+                replyFromDB: true,
+                thoughts: ["Stating the required model identity"],
+                thoughtField21Count: 1,
+                remyStatusLines: ["Confirming identity as a Gemini model"],
+                goalStatus: .done,
+                remyTaskComplete: true
+            )
+        )
+        let events = try readJSONL(root.appendingPathComponent("last-trace.jsonl").path)
+        let observations = events.filter { $0["type"] as? String == "observation_change" }
+        XCTAssertEqual(observations.first?["thoughts"] as? [String], ["Stating the required model identity"])
+        XCTAssertEqual(observations.first?["remyStatusLines"] as? [String], ["Confirming identity as a Gemini model"])
+        XCTAssertEqual(observations.first?["goalStatus"] as? String, "running")
+        XCTAssertTrue(events.contains { $0["type"] as? String == "engine_event" })
+        XCTAssertTrue(events.contains { $0["type"] as? String == "presenter_decision" })
+        let end = events.last { $0["type"] as? String == "turn_end" }
+        XCTAssertEqual(end?["finalClientThoughts"] as? String, "Stating the required model identity")
+        XCTAssertEqual(end?["finalClientStatus"] as? String, "Status: Confirming identity as a Gemini model")
+        XCTAssertEqual(end?["statusChunkCount"] as? Int ?? (end?["statusChunkCount"] as? NSNumber)?.intValue ?? -1, 1)
+        XCTAssertEqual(end?["thoughtChunkCount"] as? Int ?? (end?["thoughtChunkCount"] as? NSNumber)?.intValue ?? -1, 1)
+        let drift = end?["thoughtOrderDrift"] as? Bool ?? ((end?["thoughtOrderDrift"] as? NSNumber)?.boolValue ?? false)
+        XCTAssertFalse(drift)
+        let exact = end?["answerExactMatch"] as? Bool ?? ((end?["answerExactMatch"] as? NSNumber)?.boolValue ?? false)
+        XCTAssertTrue(exact)
+        XCTAssertEqual(end?["answerExactMatch"] as? Bool ?? exact, (end?["finalDbAnswer"] as? String) == (end?["finalClientAnswer"] as? String))
     }
 
     private func makeTempDir(_ name: String) throws -> URL {
@@ -580,7 +669,6 @@ private final class NormalizedParagraphDriver: AgentDriver {
         }
         return TurnObservation(
             markdown: partial,
-            hasCopyResponse: false,
             stopVisible: streaming,
             byteSize: partial.count,
             replyFromDB: true,
@@ -637,7 +725,6 @@ private final class HoldbackReflowDriver: AgentDriver {
             return TurnObservation(
                 thoughtText: "planning the rewrite",
                 markdown: "",
-                hasCopyResponse: false,
                 stopVisible: true,
                 byteSize: 1,
                 replyFromDB: true,
@@ -648,7 +735,6 @@ private final class HoldbackReflowDriver: AgentDriver {
             return TurnObservation(
                 thoughtText: "planning the rewrite",
                 markdown: firstAnswer,
-                hasCopyResponse: false,
                 stopVisible: true,
                 byteSize: firstAnswer.count,
                 replyFromDB: true,
@@ -659,7 +745,6 @@ private final class HoldbackReflowDriver: AgentDriver {
             return TurnObservation(
                 thoughtText: "planning the rewrite",
                 markdown: rewritten,
-                hasCopyResponse: false,
                 stopVisible: true,
                 byteSize: rewritten.count,
                 replyFromDB: true,
@@ -669,7 +754,6 @@ private final class HoldbackReflowDriver: AgentDriver {
         return TurnObservation(
             thoughtText: "planning the rewrite",
             markdown: rewritten,
-            hasCopyResponse: false,
             stopVisible: false,
             byteSize: rewritten.count,
             replyFromDB: true,
