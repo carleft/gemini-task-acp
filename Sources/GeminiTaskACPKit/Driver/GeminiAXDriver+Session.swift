@@ -15,6 +15,7 @@ extension LiveGeminiAXDriver {
         report.alias = location.alias
         report.aliasSource = location.aliasSource
         report.storePath = location.path
+        report.replySourceMode = replySourceMode.rawValue
         report.connectedFolders = FolderAuthResolver.connectedFolders()
         if !report.accessibilityTrusted {
             report.notes.append("辅助功能未授权，AX 读写会失败。")

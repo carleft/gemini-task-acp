@@ -1,0 +1,2948 @@
+#!/usr/bin/env python3
+"""Live ACP v1 end-to-end harness for gemini-task-acp.
+
+Stdlib only. Runs six serial golden cases (T1..T6) against a live
+`gemini-task-acp` binary, or against the built-in hermetic mock ACP server
+when invoked with `--self-test`.
+
+Artifacts are written under:
+  <log-root>/<yyyyMMdd-HHmmss>-<runId>/
+    run.log
+    rpc-trace.jsonl
+    stderr.log
+    summary.json
+    replay-trace.json
+    turn-logs/
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BINARY = ROOT / ".build" / "gemini-task-acp"
+DEFAULT_LOG_ROOT = Path("/tmp/gemini-acp-e2e")
+CASE_ORDER = ("T1", "T2", "T3", "T4", "T5", "T6")
+CASE_NAMES = {
+    "T1": "short_fast_settle",
+    "T2": "rich_markdown_streaming",
+    "T3": "multi_turn_followup",
+    "T4": "thought_stream",
+    "T5": "permission_approval",
+    "T6": "cancel_and_recover",
+}
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
+def elapsed_ms(start_mono: float) -> int:
+    return int(round((time.monotonic() - start_mono) * 1000))
+
+
+def decode_bytes(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class RunContext:
+    def __init__(
+        self,
+        log_root: Path,
+        run_id: str,
+        binary_label: str,
+        model: Optional[str],
+        timeout: float,
+        keep_sandbox: bool,
+        strict_permission: bool,
+        strict_cancel_mid_answer: bool,
+        cwd_override: Optional[str],
+    ) -> None:
+        self.run_id = run_id
+        self.binary_label = binary_label
+        self.model = model
+        self.timeout = timeout
+        self.keep_sandbox = keep_sandbox
+        self.strict_permission = strict_permission
+        self.strict_cancel_mid_answer = strict_cancel_mid_answer
+        self.started_wall = now_iso()
+        self.started_mono = time.monotonic()
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        self.run_dir = (log_root / f"{stamp}-{run_id}").resolve()
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.turn_log_dir = self.run_dir / "turn-logs"
+        self.turn_log_dir.mkdir(parents=True, exist_ok=True)
+        self.run_log_path = self.run_dir / "run.log"
+        self.rpc_trace_path = self.run_dir / "rpc-trace.jsonl"
+        self.stderr_path = self.run_dir / "stderr.log"
+        self.summary_path = self.run_dir / "summary.json"
+        self.replay_path = self.run_dir / "replay-trace.json"
+        self._run_fh = self.run_log_path.open("a", encoding="utf-8", buffering=1)
+        self._rpc_fh = self.rpc_trace_path.open("a", encoding="utf-8", buffering=1)
+        self._stderr_fh = self.stderr_path.open("a", encoding="utf-8", buffering=1)
+        self._lock = threading.Lock()
+        self.sandbox_dir = Path(f"/tmp/gemini-acp-e2e-sandbox-{run_id}")
+        self.sandbox_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir = self.sandbox_dir / "state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.session_cwd = Path(cwd_override).expanduser().resolve() if cwd_override else self.sandbox_dir
+        self._tokens: set[str] = set()
+
+    def new_token(self) -> str:
+        while True:
+            token = "S" + secrets.token_hex(3)
+            if token not in self._tokens:
+                self._tokens.add(token)
+                return token
+
+    def _line(self, message: str) -> str:
+        return f"[{now_iso()} +{elapsed_ms(self.started_mono)}ms] {message}"
+
+    def log(self, message: str) -> None:
+        line = self._line(message)
+        with self._lock:
+            self._run_fh.write(line + "\n")
+            self._run_fh.flush()
+
+    def progress(self, message: str) -> None:
+        line = self._line(message)
+        with self._lock:
+            self._run_fh.write(line + "\n")
+            self._run_fh.flush()
+        print(f"[{self.run_id}] {message}", file=sys.stderr, flush=True)
+
+    def rpc_trace(self, direction: str, msg: dict[str, Any]) -> None:
+        record = {
+            "ts": now_iso(),
+            "elapsedMs": elapsed_ms(self.started_mono),
+            "dir": direction,
+            "msg": msg,
+        }
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            self._rpc_fh.write(line + "\n")
+            self._rpc_fh.flush()
+
+    def stderr_line(self, line: str) -> None:
+        with self._lock:
+            self._stderr_fh.write(f"[{now_iso()} +{elapsed_ms(self.started_mono)}ms] {line}\n")
+            self._stderr_fh.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            for fh in (self._run_fh, self._rpc_fh, self._stderr_fh):
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+
+
+@dataclass
+class TurnLogMeta:
+    present: bool = False
+    path: str = ""
+    raw: str = ""
+    src: Optional[str] = None
+    because: Optional[str] = None
+    emitted_len: Optional[int] = None
+    answer_len: Optional[int] = None
+    auth_len: Optional[int] = None
+    reflows: Optional[int] = None
+    thought_len: Optional[int] = None
+    th_len: Optional[int] = None
+    stop_reason: Optional[str] = None
+    prompt_len: Optional[int] = None
+    has_stop: Optional[bool] = None
+    has_copy: Optional[bool] = None
+    byte_size: Optional[int] = None
+    waiting: Optional[bool] = None
+    stale: Optional[bool] = None
+    line_count: int = 0
+
+    @property
+    def effective_thought_len(self) -> Optional[int]:
+        return self.thought_len if self.thought_len is not None else self.th_len
+
+    def one_line(self) -> str:
+        if not self.present:
+            return "present=false"
+        return (
+            f"present=true path={self.path} src={self.src} because={self.because} "
+            f"emittedLen={self.emitted_len} answerLen={self.answer_len} authLen={self.auth_len} "
+            f"reflows={self.reflows} thoughtLen={self.effective_thought_len} "
+            f"stopReason={self.stop_reason} promptLen={self.prompt_len}"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "present": self.present,
+            "path": self.path,
+            "src": self.src,
+            "because": self.because,
+            "emittedLen": self.emitted_len,
+            "answerLen": self.answer_len,
+            "authLen": self.auth_len,
+            "reflows": self.reflows,
+            "thoughtLen": self.effective_thought_len,
+            "stopReason": self.stop_reason,
+            "promptLen": self.prompt_len,
+            "hasStop": self.has_stop,
+            "hasCopy": self.has_copy,
+            "byteSize": self.byte_size,
+            "waiting": self.waiting,
+            "stale": self.stale,
+        }
+
+
+def _last_match(pattern: str, text: str, cast: Any = str) -> Any:
+    matches = re.findall(pattern, text)
+    if not matches:
+        return None
+    try:
+        return cast(matches[-1])
+    except Exception:
+        return None
+
+
+def _last_bool(pattern: str, text: str) -> Optional[bool]:
+    raw = _last_match(pattern, text, str)
+    if raw is None:
+        return None
+    return raw.lower() == "true"
+
+
+def parse_turn_log(text: str, path: Path, run_dir: Path) -> TurnLogMeta:
+    try:
+        rel = str(path.resolve().relative_to(run_dir.resolve()))
+    except Exception:
+        rel = str(path)
+    meta = TurnLogMeta(present=True, path=rel, raw=text)
+    lines = text.splitlines()
+    meta.line_count = len(lines)
+
+    meta.because = _last_match(r"because=([A-Za-z0-9_-]+)", text)
+    meta.stop_reason = _last_match(r"stopReason=([A-Za-z0-9_-]+)", text)
+    meta.prompt_len = _last_match(r"promptLen=(\d+)", text, int)
+    meta.answer_len = _last_match(r"answerLen=(\d+)", text, int)
+    meta.reflows = _last_match(r"reflows=(\d+)", text, int)
+    meta.src = _last_match(r"src=(db|ax)", text)
+    meta.thought_len = _last_match(r"thoughtLen=(\d+)", text, int)
+    meta.th_len = _last_match(r"thLen=(\d+)", text, int)
+
+    # Current TurnLog ends each turn with:
+    #   end stopReason=... because=... ... reflows=N emittedLen=N authLen=N thoughtLen=N src=db
+    end_line: Optional[str] = None
+    for line in reversed(lines):
+        if re.search(r"(?:^|\s)end\s+stopReason=", line):
+            end_line = line
+            break
+    if end_line is not None:
+        meta.stop_reason = _last_match(r"stopReason=([A-Za-z0-9_-]+)", end_line) or meta.stop_reason
+        meta.because = _last_match(r"because=([A-Za-z0-9_-]+)", end_line) or meta.because
+        meta.emitted_len = _last_match(r"emittedLen=(\d+)", end_line, int)
+        meta.auth_len = _last_match(r"authLen=(\d+)", end_line, int)
+        meta.reflows = _last_match(r"reflows=(\d+)", end_line, int)
+        meta.thought_len = _last_match(r"thoughtLen=(\d+)", end_line, int)
+        if meta.thought_len is None:
+            meta.thought_len = meta.th_len
+        meta.src = _last_match(r"src=(db|ax)", end_line) or meta.src
+        return meta
+
+    # Legacy format: final observation line carries the final counts. A bare
+    # stopReason line (e.g. cancelled/failure) has no final observation.
+    final_line: Optional[str] = None
+    for line in reversed(lines):
+        if "stopReason=" in line or "answerLen=" in line:
+            final_line = line
+            break
+    if final_line is not None and "answerLen=" in final_line:
+        meta.src = _last_match(r"src=(db|ax)", final_line) or meta.src
+        meta.emitted_len = _last_match(r"emittedLen=(\d+)", final_line, int)
+        meta.auth_len = _last_match(r"authLen=(\d+)", final_line, int)
+        meta.thought_len = _last_match(r"thoughtLen=(\d+)", final_line, int) or _last_match(
+            r"thLen=(\d+)", final_line, int
+        )
+        meta.has_stop = _last_bool(r"hasStop=(true|false)", final_line)
+        meta.has_copy = _last_bool(r"hasCopy=(true|false)", final_line)
+        meta.byte_size = _last_match(r"byteSize=(\d+)", final_line, int)
+        meta.waiting = _last_bool(r"waiting=(true|false)", final_line)
+        meta.stale = _last_bool(r"stale=(true|false)", final_line)
+    return meta
+
+
+def find_sentinel_leaks(text: str, sentinels: list[str]) -> list[str]:
+    return [s for s in sentinels if s and s in text]
+
+
+def snapshot_turnlogs(ctx: RunContext) -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {}
+    for base in (ctx.turn_log_dir, ctx.turn_log_dir / "turns"):
+        if not base.is_dir():
+            continue
+        for p in base.iterdir():
+            if p.is_file() and (p.suffix == ".log" or p.name == "last-turn.log"):
+                try:
+                    st = p.stat()
+                    snap[str(p)] = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    pass
+    return snap
+
+
+def read_latest_turnlog(
+    ctx: RunContext,
+    before: Optional[dict[str, tuple[int, int]]] = None,
+    timeout: float = 1.5,
+) -> TurnLogMeta:
+    deadline = time.monotonic() + timeout
+    before = before or {}
+
+    def is_fresh(path: Path) -> bool:
+        try:
+            st = path.stat()
+        except OSError:
+            return False
+        key = str(path)
+        return key not in before or (st.st_mtime_ns, st.st_size) != before[key]
+
+    while True:
+        turns_dir = ctx.turn_log_dir / "turns"
+        turn_files: list[Path] = []
+        if turns_dir.is_dir():
+            turn_files = [p for p in turns_dir.iterdir() if p.is_file() and p.suffix == ".log"]
+        fallback = ctx.turn_log_dir / "last-turn.log"
+        fresh_turns = [p for p in turn_files if is_fresh(p)]
+        chosen: Optional[Path] = None
+        if fresh_turns:
+            chosen = max(fresh_turns, key=lambda p: (p.stat().st_mtime_ns, p.name))
+        elif fallback.is_file() and is_fresh(fallback):
+            chosen = fallback
+        if chosen is not None:
+            try:
+                text = chosen.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            meta = parse_turn_log(text, chosen, ctx.run_dir)
+            if meta.stop_reason or time.monotonic() >= deadline:
+                if (
+                    not meta.stop_reason
+                    and fallback.is_file()
+                    and fallback != chosen
+                    and is_fresh(fallback)
+                ):
+                    try:
+                        fallback_text = fallback.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        fallback_text = ""
+                    fallback_meta = parse_turn_log(fallback_text, fallback, ctx.run_dir)
+                    if fallback_meta.stop_reason:
+                        return fallback_meta
+                return meta
+        elif time.monotonic() >= deadline:
+            return TurnLogMeta(present=False)
+        time.sleep(0.05)
+
+
+@dataclass
+class PermissionEvent:
+    elapsed_ms: int
+    emitted_before: int
+    thought_before: int
+    tool_kind: str
+    title: str
+    option_id: str
+    response_ms: int
+    answered: bool
+    allow: bool
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "elapsedMs": self.elapsed_ms,
+            "emittedCharsBeforePermission": self.emitted_before,
+            "thoughtCharsBeforePermission": self.thought_before,
+            "toolTitle": self.title,
+            "toolKind": self.tool_kind,
+            "selectedOptionId": self.option_id,
+            "emittedBefore": self.emitted_before,
+            "thoughtBefore": self.thought_before,
+            "title": self.title,
+            "optionId": self.option_id,
+            "responseMs": self.response_ms,
+            "answered": self.answered,
+            "allow": self.allow,
+        }
+
+
+@dataclass
+class CancelPolicy:
+    threshold_chars: int = 60
+    threshold_sec: float = 35.0
+    response_timeout: float = 20.0
+
+
+@dataclass
+class PromptOutcome:
+    response: dict[str, Any]
+    updates: list[dict[str, Any]]
+    answer: str
+    thought: str
+    stop_reason: Optional[str]
+    error: Optional[dict[str, Any]]
+    chunk_count: int
+    thought_chunk_count: int
+    emitted_chars: int
+    thought_chars: int
+    timeline: list[dict[str, Any]]
+    permission_events: list[PermissionEvent]
+    duration_ms: int
+    cancel_sent: bool
+    cancel_trigger: Optional[dict[str, Any]]
+    cancel_to_response_ms: Optional[int]
+    cancel_elapsed_ms: Optional[int]
+    cancel_phase: Optional[str]
+    cancel_answer_chars: Optional[int]
+
+
+class TurnTracker:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.start_mono = time.monotonic()
+        self.chunk_count = 0
+        self.thought_chunk_count = 0
+        self.emitted_chars = 0
+        self.thought_chars = 0
+        self.timeline: list[dict[str, Any]] = []
+
+    def begin(self) -> None:
+        with self.lock:
+            self.start_mono = time.monotonic()
+            self.chunk_count = 0
+            self.thought_chunk_count = 0
+            self.emitted_chars = 0
+            self.thought_chars = 0
+            self.timeline = []
+
+    def record_chunk(self, recv_mono: float, kind: str, text_len: int) -> tuple[int, int]:
+        with self.lock:
+            elapsed = int(round((recv_mono - self.start_mono) * 1000))
+            if kind == "agent_message_chunk":
+                self.chunk_count += 1
+                self.emitted_chars += text_len
+                total = self.emitted_chars
+            elif kind == "agent_thought_chunk":
+                self.thought_chunk_count += 1
+                self.thought_chars += text_len
+                total = self.thought_chars
+            else:
+                total = 0
+            self.timeline.append(
+                {
+                    "elapsedMs": elapsed,
+                    "totalChars": total,
+                    "chunkLen": text_len,
+                    "kind": kind,
+                }
+            )
+            return elapsed, total
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "chunk_count": self.chunk_count,
+                "thought_chunk_count": self.thought_chunk_count,
+                "emitted_chars": self.emitted_chars,
+                "thought_chars": self.thought_chars,
+                "timeline": [dict(e) for e in self.timeline],
+            }
+
+    def current_counts(self) -> tuple[int, int, int]:
+        with self.lock:
+            elapsed = int(round((time.monotonic() - self.start_mono) * 1000))
+            return self.emitted_chars, self.thought_chars, elapsed
+
+
+class AcpProtocolError(RuntimeError):
+    pass
+
+
+class AcpTimeoutError(AcpProtocolError):
+    pass
+
+
+class AcpClient:
+    def __init__(
+        self,
+        command: list[str],
+        env: dict[str, str],
+        ctx: RunContext,
+        default_timeout: float,
+    ) -> None:
+        self.command = command
+        self.ctx = ctx
+        self.default_timeout = default_timeout
+        self.proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        self.inbox: queue.Queue = queue.Queue()
+        self.write_lock = threading.Lock()
+        self.id_lock = threading.Lock()
+        self.next_id = 0
+        self.stderr_tail: list[str] = []
+        self.stderr_lock = threading.Lock()
+        self.tracker = TurnTracker()
+        self.permission_events: list[PermissionEvent] = []
+        self.ctx.log(f"ACP spawn pid={self.proc.pid} command={command}")
+        self._stdout_thread = threading.Thread(target=self._stdout_loop, name="acp-stdout", daemon=True)
+        self._stderr_thread = threading.Thread(target=self._stderr_loop, name="acp-stderr", daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+    def _stderr_tail_text(self, limit: int = 25) -> str:
+        with self.stderr_lock:
+            return "\n".join(self.stderr_tail[-limit:])
+
+    def _stdout_loop(self) -> None:
+        assert self.proc.stdout is not None
+        for raw_line in self.proc.stdout:
+            recv_mono = time.monotonic()
+            line = raw_line.rstrip("\n")
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception as exc:
+                self.ctx.log(f"STDOUT invalid-json len={len(line)} error={exc}")
+                continue
+            self.ctx.rpc_trace("in", msg)
+            method = msg.get("method")
+            rid = msg.get("id")
+            if method == "session/update":
+                params = msg.get("params") or {}
+                update = params.get("update") or {}
+                kind = update.get("sessionUpdate")
+                content = update.get("content") or {}
+                text = content.get("text") or ""
+                if kind in ("agent_message_chunk", "agent_thought_chunk"):
+                    elapsed, total = self.tracker.record_chunk(recv_mono, kind, len(text))
+                    self.ctx.log(
+                        f"RECV session/update {kind} +{elapsed}ms chunkLen={len(text)} totalLen={total} "
+                        f"session={params.get('sessionId')} messageId={update.get('messageId')}"
+                    )
+                else:
+                    self.ctx.log(f"RECV session/update {kind} session={params.get('sessionId')}")
+            elif method and rid is not None:
+                self.ctx.log(f"RECV request method={method} id={rid} bytes={len(line)}")
+            elif method:
+                self.ctx.log(f"RECV notification method={method} bytes={len(line)}")
+            elif rid is not None:
+                self.ctx.log(f"RECV response id={rid} bytes={len(line)}")
+            else:
+                self.ctx.log(f"RECV message bytes={len(line)}")
+            self.inbox.put(("msg", recv_mono, msg))
+        self.inbox.put(("eof", time.monotonic(), None))
+
+    def _stderr_loop(self) -> None:
+        assert self.proc.stderr is not None
+        for raw_line in self.proc.stderr:
+            line = raw_line.rstrip("\n")
+            self.ctx.stderr_line(line)
+            with self.stderr_lock:
+                self.stderr_tail.append(line)
+                if len(self.stderr_tail) > 100:
+                    del self.stderr_tail[: len(self.stderr_tail) - 100]
+
+    def _send(self, message: dict[str, Any]) -> dict[str, Any]:
+        payload: dict[str, Any] = {"jsonrpc": "2.0"}
+        payload.update(message)
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with self.write_lock:
+            if self.proc.stdin is None:
+                raise AcpProtocolError("stdin closed")
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        self.ctx.rpc_trace("out", payload)
+        method = payload.get("method")
+        rid = payload.get("id")
+        if method and rid is not None:
+            self.ctx.log(f"SEND request method={method} id={rid} bytes={len(line)}")
+        elif method:
+            self.ctx.log(f"SEND notification method={method} bytes={len(line)}")
+        elif rid is not None:
+            self.ctx.log(f"SEND response id={rid} bytes={len(line)}")
+        else:
+            self.ctx.log(f"SEND message bytes={len(line)}")
+        return payload
+
+    def _alloc_id(self) -> int:
+        with self.id_lock:
+            self.next_id += 1
+            return self.next_id
+
+    def _next(self, timeout: float) -> tuple[float, dict[str, Any]]:
+        try:
+            kind, recv_mono, msg = self.inbox.get(timeout=max(0.01, timeout))
+        except queue.Empty:
+            raise AcpTimeoutError("timed out waiting for ACP message")
+        if kind == "eof":
+            raise AcpProtocolError(
+                f"ACP process exited (code={self.proc.poll()})\nstderr tail:\n{self._stderr_tail_text()}"
+            )
+        return recv_mono, msg
+
+    @staticmethod
+    def _choose_permission_option(params: dict[str, Any]) -> dict[str, Any]:
+        options = params.get("options") or []
+        for option in options:
+            if option.get("kind") == "allow_once":
+                return option
+        for option in options:
+            kind = str(option.get("kind", "")).lower()
+            oid = str(option.get("optionId", "")).lower()
+            if "allow" in kind or "allow" in oid:
+                return option
+        if options:
+            return options[0]
+        return {"optionId": "allow-once", "kind": "allow_once", "name": "Allow once"}
+
+    def _handle_reverse_request(self, recv_mono: float, msg: dict[str, Any]) -> None:
+        del recv_mono
+        method = msg.get("method")
+        rid = msg.get("id")
+        params = msg.get("params") or {}
+        if method != "session/request_permission":
+            self.ctx.log(f"REVERSE unsupported method={method} id={rid}")
+            self._send({"id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+            return
+        emitted_before, thought_before, elapsed = self.tracker.current_counts()
+        options = params.get("options") or []
+        option = self._choose_permission_option(params)
+        option_id = str(option.get("optionId") or "allow-once")
+        tool_call = params.get("toolCall") or {}
+        tool_kind = str(tool_call.get("kind") or "")
+        title = str(tool_call.get("title") or "")
+        raw_input = tool_call.get("rawInput")
+        self.ctx.log(
+            f"PERMISSION recv id={rid} elapsedMs={elapsed} "
+            f"emittedCharsBeforePermission={emitted_before} "
+            f"thoughtCharsBeforePermission={thought_before} "
+            f"toolTitle={title!r} toolKind={tool_kind} "
+            f"options={json.dumps(options, ensure_ascii=False)} "
+            f"rawInput={json.dumps(raw_input, ensure_ascii=False)}"
+        )
+        t0 = time.monotonic()
+        self._send(
+            {
+                "id": rid,
+                "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
+            }
+        )
+        response_ms = elapsed_ms(t0)
+        allow = ("allow" in option_id.lower()) or str(option.get("kind", "")).lower().startswith("allow")
+        event = PermissionEvent(
+            elapsed_ms=elapsed,
+            emitted_before=emitted_before,
+            thought_before=thought_before,
+            tool_kind=tool_kind,
+            title=title,
+            option_id=option_id,
+            response_ms=response_ms,
+            answered=True,
+            allow=allow,
+        )
+        self.permission_events.append(event)
+        self.ctx.log(
+            f"PERMISSION resp id={rid} selectedOptionId={option_id} allow={allow} "
+            f"responseMs={response_ms}"
+        )
+
+    def _wait_for_response(
+        self,
+        req_id: int,
+        deadline: float,
+        cancel_policy: Optional[CancelPolicy] = None,
+        cancel_session_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        updates: list[dict[str, Any]] = []
+        state: dict[str, Any] = {
+            "cancel_sent": False,
+            "cancel_trigger": None,
+            "cancel_sent_mono": None,
+            "cancel_elapsed_ms": None,
+            "cancel_phase": None,
+            "cancel_answer_chars": None,
+            "deadline": deadline,
+        }
+
+        def maybe_cancel() -> None:
+            if cancel_policy is None or state["cancel_sent"]:
+                return
+            emitted, thought, elapsed = self.tracker.current_counts()
+            if (
+                emitted >= cancel_policy.threshold_chars
+                or elapsed >= int(cancel_policy.threshold_sec * 1000)
+            ):
+                phase = "mid_answer" if emitted > 0 else "thinking_or_pre_answer"
+                state["cancel_sent"] = True
+                state["cancel_sent_mono"] = time.monotonic()
+                state["cancel_elapsed_ms"] = elapsed
+                state["cancel_phase"] = phase
+                state["cancel_answer_chars"] = emitted
+                state["cancel_trigger"] = {
+                    "emittedChars": emitted,
+                    "answerChars": emitted,
+                    "thoughtChars": thought,
+                    "elapsedMs": elapsed,
+                    "phase": phase,
+                    "sentAfterAnswer": emitted > 0,
+                    "reason": "emittedChars"
+                    if emitted >= cancel_policy.threshold_chars
+                    else "elapsedMs",
+                }
+                self.ctx.log(
+                    f"CANCEL send session={cancel_session_id} elapsedMs={elapsed} "
+                    f"emittedChars={emitted} answerChars={emitted} thoughtChars={thought} "
+                    f"phase={phase} sentAfterAnswer={emitted > 0} "
+                    f"trigger={state['cancel_trigger']['reason']}"
+                )
+                self._send({"method": "session/cancel", "params": {"sessionId": cancel_session_id}})
+                state["deadline"] = min(
+                    state["deadline"], time.monotonic() + cancel_policy.response_timeout
+                )
+
+        while True:
+            now = time.monotonic()
+            if now >= state["deadline"]:
+                raise AcpTimeoutError(f"timed out waiting for response id={req_id}")
+            wait = state["deadline"] - now
+            if cancel_policy is not None and not state["cancel_sent"]:
+                wait = min(wait, 0.2)
+            try:
+                recv_mono, msg = self._next(wait)
+            except AcpTimeoutError:
+                maybe_cancel()
+                continue
+
+            if msg.get("method") is None and "id" in msg:
+                if msg.get("id") == req_id:
+                    cancel_to_response_ms = None
+                    if state["cancel_sent"] and state["cancel_sent_mono"] is not None:
+                        cancel_to_response_ms = elapsed_ms(state["cancel_sent_mono"])
+                        stop_reason = (msg.get("result") or {}).get("stopReason")
+                        self.ctx.log(
+                            f"CANCEL response session={cancel_session_id} "
+                            f"tookMs={cancel_to_response_ms} stopReason={stop_reason}"
+                        )
+                    return {
+                        "response": msg,
+                        "updates": updates,
+                        "cancel_sent": state["cancel_sent"],
+                        "cancel_trigger": state["cancel_trigger"],
+                        "cancel_to_response_ms": cancel_to_response_ms,
+                        "cancel_elapsed_ms": state["cancel_elapsed_ms"],
+                        "cancel_phase": state["cancel_phase"],
+                        "cancel_answer_chars": state["cancel_answer_chars"],
+                    }
+                self.ctx.log(f"RECV unexpected response id={msg.get('id')} while waiting for id={req_id}")
+                continue
+
+            if msg.get("method") is not None and msg.get("id") is not None:
+                self._handle_reverse_request(recv_mono, msg)
+            elif msg.get("method") == "session/update":
+                updates.append(msg)
+            else:
+                self.ctx.log(f"RECV notification method={msg.get('method')} ignored")
+            maybe_cancel()
+
+    def request(self, method: str, params: dict[str, Any], timeout: Optional[float] = None) -> dict[str, Any]:
+        rid = self._alloc_id()
+        self._send({"id": rid, "method": method, "params": params})
+        deadline = time.monotonic() + (timeout if timeout is not None else self.default_timeout)
+        return self._wait_for_response(rid, deadline)["response"]
+
+    def prompt(
+        self,
+        session_id: str,
+        text: str,
+        timeout: float,
+        cancel_policy: Optional[CancelPolicy] = None,
+    ) -> PromptOutcome:
+        self.tracker.begin()
+        self.permission_events = []
+        rid = self._alloc_id()
+        t0 = time.monotonic()
+        self.ctx.log(
+            f"TURN start session={session_id} requestId={rid} promptChars={len(text)} "
+            f"timeoutSec={timeout} cancelPolicy={cancel_policy is not None}"
+        )
+        self._send(
+            {
+                "id": rid,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]},
+            }
+        )
+        result = self._wait_for_response(
+            rid,
+            t0 + timeout,
+            cancel_policy=cancel_policy,
+            cancel_session_id=session_id,
+        )
+        response = result["response"]
+        updates: list[dict[str, Any]] = []
+        answer_parts: list[str] = []
+        thought_parts: list[str] = []
+        for raw in result["updates"]:
+            update = (raw.get("params") or {}).get("update") or {}
+            updates.append(update)
+            chunk_text = (update.get("content") or {}).get("text") or ""
+            if update.get("sessionUpdate") == "agent_message_chunk":
+                answer_parts.append(chunk_text)
+            elif update.get("sessionUpdate") == "agent_thought_chunk":
+                thought_parts.append(chunk_text)
+        snap = self.tracker.snapshot()
+        stop_reason: Optional[str] = None
+        error: Optional[dict[str, Any]] = None
+        if "error" in response:
+            error = response["error"]
+        else:
+            stop_reason = (response.get("result") or {}).get("stopReason")
+        outcome = PromptOutcome(
+            response=response,
+            updates=updates,
+            answer="".join(answer_parts),
+            thought="".join(thought_parts),
+            stop_reason=stop_reason,
+            error=error,
+            chunk_count=snap["chunk_count"],
+            thought_chunk_count=snap["thought_chunk_count"],
+            emitted_chars=snap["emitted_chars"],
+            thought_chars=snap["thought_chars"],
+            timeline=snap["timeline"],
+            permission_events=list(self.permission_events),
+            duration_ms=elapsed_ms(t0),
+            cancel_sent=result["cancel_sent"],
+            cancel_trigger=result["cancel_trigger"],
+            cancel_to_response_ms=result["cancel_to_response_ms"],
+            cancel_elapsed_ms=result["cancel_elapsed_ms"],
+            cancel_phase=result["cancel_phase"],
+            cancel_answer_chars=result["cancel_answer_chars"],
+        )
+        self.ctx.log(
+            f"TURN done session={session_id} requestId={rid} stopReason={outcome.stop_reason} "
+            f"error={outcome.error} chunks={outcome.chunk_count} "
+            f"thoughtChunks={outcome.thought_chunk_count} emittedChars={outcome.emitted_chars} "
+            f"thoughtChars={outcome.thought_chars} permissions={len(outcome.permission_events)} "
+            f"cancelPhase={outcome.cancel_phase} "
+            f"cancelAnswerChars={outcome.cancel_answer_chars} durationMs={outcome.duration_ms}"
+        )
+        return outcome
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.ctx.log(f"ACP closed pid={self.proc.pid} returncode={self.proc.returncode}")
+
+
+@dataclass
+class TurnRecord:
+    label: str
+    session_id: str
+    outcome: PromptOutcome
+    turn_log: TurnLogMeta
+
+
+class CaseRecorder:
+    def __init__(self, case_id: str, name: str, ctx: RunContext) -> None:
+        self.case_id = case_id
+        self.name = name
+        self.ctx = ctx
+        self.assertions: list[dict[str, Any]] = []
+        self.turns: list[TurnRecord] = []
+        self.stop_reason: Optional[str] = None
+        self.recovery_stop_reason: Optional[str] = None
+        self.error: Optional[str] = None
+        self.metadata: dict[str, Any] = {}
+        self.duration_sec = 0.0
+        self._started = time.monotonic()
+
+    def check(self, name: str, condition: bool, detail: str = "") -> bool:
+        passed = bool(condition)
+        self.assertions.append({"name": name, "passed": passed, "detail": detail})
+        verdict = "PASS" if passed else "FAIL"
+        self.ctx.log(f"ASSERT {self.case_id}.{name} {verdict} {detail}")
+        if not passed:
+            self.ctx.progress(f"ASSERT FAIL {self.case_id}.{name}: {detail}")
+        return passed
+
+    def soft(self, name: str, detail: str) -> None:
+        self.assertions.append({"name": name, "passed": True, "detail": f"soft: {detail}"})
+        self.ctx.log(f"ASSERT {self.case_id}.{name} PASS soft: {detail}")
+
+    def add_turn(
+        self,
+        label: str,
+        session_id: str,
+        outcome: PromptOutcome,
+        turn_log: TurnLogMeta,
+    ) -> TurnRecord:
+        record = TurnRecord(label=label, session_id=session_id, outcome=outcome, turn_log=turn_log)
+        self.turns.append(record)
+        self.ctx.log(
+            f"TURN {self.case_id}.{label} stopReason={outcome.stop_reason} "
+            f"chunks={outcome.chunk_count} thoughtChunks={outcome.thought_chunk_count} "
+            f"emittedChars={outcome.emitted_chars} thoughtChars={outcome.thought_chars} "
+            f"permissions={len(outcome.permission_events)} durationMs={outcome.duration_ms} "
+            f"turnLog=({turn_log.one_line()})"
+        )
+        return record
+
+    def finish(self) -> None:
+        self.duration_sec = round(time.monotonic() - self._started, 3)
+        self.ctx.log(
+            f"CASE {self.case_id} {self.name} END status={self.status} "
+            f"durationSec={self.duration_sec} assertions={len(self.assertions)}"
+        )
+
+    @property
+    def status(self) -> str:
+        if self.error:
+            return "fail"
+        return "pass" if all(a["passed"] for a in self.assertions) else "fail"
+
+    def summary(self) -> dict[str, Any]:
+        total_chunks = sum(t.outcome.chunk_count for t in self.turns)
+        total_thought_chunks = sum(t.outcome.thought_chunk_count for t in self.turns)
+        total_emitted = sum(t.outcome.emitted_chars for t in self.turns)
+        total_thought = sum(t.outcome.thought_chars for t in self.turns)
+        total_permissions = sum(len(t.outcome.permission_events) for t in self.turns)
+        last_meta = self.turns[-1].turn_log.to_dict() if self.turns else None
+        result: dict[str, Any] = {
+            "id": self.case_id,
+            "name": self.name,
+            "status": self.status,
+            "durationSec": self.duration_sec,
+            "stopReason": self.stop_reason
+            if self.stop_reason is not None
+            else (self.turns[-1].outcome.stop_reason if self.turns else None),
+            "chunkCount": total_chunks,
+            "thoughtChunkCount": total_thought_chunks,
+            "emittedChars": total_emitted,
+            "thoughtChars": total_thought,
+            "permissionCount": total_permissions,
+            "turnLogMeta": last_meta,
+            "assertions": self.assertions,
+            "turns": [
+                {
+                    "label": t.label,
+                    "sessionId": t.session_id,
+                    "stopReason": t.outcome.stop_reason,
+                    "chunkCount": t.outcome.chunk_count,
+                    "thoughtChunkCount": t.outcome.thought_chunk_count,
+                    "emittedChars": t.outcome.emitted_chars,
+                    "thoughtChars": t.outcome.thought_chars,
+                    "permissionCount": len(t.outcome.permission_events),
+                    "cancelSent": t.outcome.cancel_sent,
+                    "cancelTrigger": t.outcome.cancel_trigger,
+                    "cancelToResponseMs": t.outcome.cancel_to_response_ms,
+                    "cancelPhase": t.outcome.cancel_phase,
+                    "cancelAnswerChars": t.outcome.cancel_answer_chars,
+                    "cancelSentAfterAnswer": t.outcome.cancel_phase == "mid_answer",
+                    "durationMs": t.outcome.duration_ms,
+                    "turnLogMeta": t.turn_log.to_dict(),
+                    "permissionEvents": [e.summary() for e in t.outcome.permission_events],
+                }
+                for t in self.turns
+            ],
+        }
+        cancel_turn = next((t for t in self.turns if t.outcome.cancel_sent), None)
+        if cancel_turn is not None:
+            result["cancelPhase"] = cancel_turn.outcome.cancel_phase
+            result["cancelAnswerChars"] = cancel_turn.outcome.cancel_answer_chars
+            result["cancelSentAfterAnswer"] = cancel_turn.outcome.cancel_phase == "mid_answer"
+        if self.metadata:
+            result.update(self.metadata)
+        if self.recovery_stop_reason is not None:
+            result["recoveryStopReason"] = self.recovery_stop_reason
+        if self.error:
+            result["error"] = self.error
+        return result
+
+
+def create_session(ctx: RunContext, client: AcpClient, label: str) -> str:
+    params: dict[str, Any] = {"cwd": str(ctx.session_cwd), "mcpServers": []}
+    if ctx.model:
+        params["model"] = ctx.model
+    resp = client.request("session/new", params, timeout=min(30.0, max(5.0, ctx.timeout)))
+    if "error" in resp:
+        raise AcpProtocolError(f"session/new failed: {resp['error']}")
+    sid = (resp.get("result") or {}).get("sessionId")
+    if not isinstance(sid, str) or not sid:
+        raise AcpProtocolError(f"session/new returned no sessionId: {resp}")
+    ctx.log(f"SESSION {label} new id={sid} cwd={ctx.session_cwd} model={ctx.model}")
+    if ctx.model:
+        set_resp = client.request(
+            "session/set_model",
+            {"sessionId": sid, "modelId": ctx.model},
+            timeout=min(30.0, max(5.0, ctx.timeout)),
+        )
+        if "error" in set_resp:
+            raise AcpProtocolError(f"session/set_model failed: {set_resp['error']}")
+        ctx.log(f"SESSION {label} set_model model={ctx.model}")
+    return sid
+
+
+def close_session(ctx: RunContext, client: AcpClient, session_id: str) -> None:
+    if not session_id:
+        return
+    try:
+        resp = client.request("session/close", {"sessionId": session_id}, timeout=5.0)
+        ctx.log(f"SESSION close id={session_id} result={'error' if 'error' in resp else 'ok'}")
+    except Exception as exc:
+        ctx.log(f"SESSION close id={session_id} failed: {exc}")
+
+
+def run_prompt_turn(
+    rec: CaseRecorder,
+    ctx: RunContext,
+    client: AcpClient,
+    session_id: str,
+    text: str,
+    sentinels: list[str],
+    label: str,
+    cancel_policy: Optional[CancelPolicy] = None,
+) -> TurnRecord:
+    del sentinels
+    before = snapshot_turnlogs(ctx)
+    outcome = client.prompt(session_id, text, timeout=ctx.timeout, cancel_policy=cancel_policy)
+    turn_log = read_latest_turnlog(ctx, before)
+    return rec.add_turn(label, session_id, outcome, turn_log)
+
+
+def verify_common_turnlog(
+    rec: CaseRecorder,
+    turn: TurnRecord,
+    sentinels: list[str],
+    label: str,
+) -> None:
+    meta = turn.turn_log
+    if not meta.present:
+        rec.soft(f"{label}.turnlog_present", "TurnLog not found; skipped TurnLog content assertions")
+        return
+    rec.check(f"{label}.turnlog_present", True, f"path={meta.path} lines={meta.line_count}")
+    if meta.emitted_len is not None and meta.answer_len is not None:
+        if turn.outcome.stop_reason == "end_turn":
+            rec.check(
+                f"{label}.turnlog_emitted_eq_answer",
+                meta.emitted_len == meta.answer_len,
+                f"expected emittedLen==answerLen actual emittedLen={meta.emitted_len} "
+                f"answerLen={meta.answer_len}",
+            )
+        else:
+            rec.soft(
+                f"{label}.turnlog_emitted_eq_answer",
+                f"non-end_turn stopReason={turn.outcome.stop_reason} "
+                f"emittedLen={meta.emitted_len} answerLen={meta.answer_len}",
+            )
+    else:
+        rec.soft(
+            f"{label}.turnlog_emitted_eq_answer",
+            f"missing emittedLen/answerLen (emittedLen={meta.emitted_len}, answerLen={meta.answer_len})",
+        )
+    if meta.auth_len is not None and meta.answer_len is not None:
+        if turn.outcome.stop_reason == "end_turn":
+            rec.check(
+                f"{label}.turnlog_auth_eq_answer",
+                meta.auth_len == meta.answer_len,
+                f"expected authLen==answerLen actual authLen={meta.auth_len} "
+                f"answerLen={meta.answer_len}",
+            )
+        else:
+            rec.soft(
+                f"{label}.turnlog_auth_eq_answer",
+                f"non-end_turn stopReason={turn.outcome.stop_reason} "
+                f"authLen={meta.auth_len} answerLen={meta.answer_len}",
+            )
+    leaks = find_sentinel_leaks(meta.raw, sentinels)
+    rec.check(
+        f"{label}.turnlog_zero_sentinel_plaintext",
+        not leaks,
+        f"leaked={leaks}" if leaks else f"checked {len(sentinels)} sentinel strings",
+    )
+
+
+def case_t1(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
+    token = ctx.new_token()
+    begin, end = f"BEGIN-{token}", f"END-{token}"
+    sid = create_session(ctx, client, "T1")
+    try:
+        prompt = f"Reply ONLY with the exact text: {begin} OK {end}"
+        turn = run_prompt_turn(rec, ctx, client, sid, prompt, [begin, end, token], "turn1")
+        outcome = turn.outcome
+        answer = outcome.answer
+        rec.stop_reason = outcome.stop_reason
+        rec.check(
+            "t1.stop_reason_end_turn",
+            outcome.stop_reason == "end_turn",
+            f"expected=end_turn actual={outcome.stop_reason}",
+        )
+        rec.check("t1.contains_begin", begin in answer, f"answerLen={len(answer)}")
+        rec.check("t1.contains_end", end in answer, f"answerLen={len(answer)}")
+        rec.check("t1.contains_ok", "OK" in answer, f"answerLen={len(answer)}")
+        rec.check(
+            "t1.begin_once",
+            answer.count(begin) == 1,
+            f"expected count=1 actual={answer.count(begin)}",
+        )
+        rec.check(
+            "t1.end_once",
+            answer.count(end) == 1,
+            f"expected count=1 actual={answer.count(end)}",
+        )
+        verify_common_turnlog(rec, turn, [begin, end, token], "t1")
+        meta = turn.turn_log
+        if meta.present:
+            rec.check("t1.turnlog_src_db", meta.src == "db", f"expected=db actual={meta.src}")
+            rec.check(
+                "t1.turnlog_because_db_complete",
+                meta.because == "db-complete",
+                f"expected=db-complete actual={meta.because}",
+            )
+        else:
+            rec.soft("t1.turnlog_src_db", "TurnLog missing; skipped")
+            rec.soft("t1.turnlog_because_db_complete", "TurnLog missing; skipped")
+    finally:
+        close_session(ctx, client, sid)
+
+
+def case_t2(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
+    token = ctx.new_token()
+    begin, end = f"BEGIN-{token}", f"END-{token}"
+    sid = create_session(ctx, client, "T2")
+    try:
+        prompt = (
+            "Reply with a rich Markdown answer that starts with the exact line "
+            f"{begin} and ends with the exact line {end}. "
+            "Include ALL of the following: at least 250 characters total, a bullet list with at least "
+            "3 items, bold text, a Markdown table with a header row and exactly 3 data rows, and one "
+            "fenced swift code block. "
+            f"Do not repeat {begin} or {end} anywhere else."
+        )
+        turn = run_prompt_turn(rec, ctx, client, sid, prompt, [begin, end, token], "turn1")
+        outcome = turn.outcome
+        answer = outcome.answer
+        rec.stop_reason = outcome.stop_reason
+        rec.check(
+            "t2.stop_reason_end_turn",
+            outcome.stop_reason == "end_turn",
+            f"expected=end_turn actual={outcome.stop_reason}",
+        )
+        rec.check("t2.contains_begin", begin in answer, f"answerLen={len(answer)}")
+        rec.check("t2.contains_end", end in answer, f"answerLen={len(answer)}")
+        rec.check(
+            "t2.begin_once",
+            answer.count(begin) == 1,
+            f"expected count=1 actual={answer.count(begin)}",
+        )
+        rec.check(
+            "t2.end_once",
+            answer.count(end) == 1,
+            f"expected count=1 actual={answer.count(end)}",
+        )
+        rec.check(
+            "t2.no_duplicated_begin",
+            answer.count(begin) <= 1,
+            f"expected <=1 actual={answer.count(begin)}",
+        )
+        rec.check("t2.length_ge_180", len(answer) >= 180, f"expected>=180 actual={len(answer)}")
+        fences = answer.count("```")
+        rec.check(
+            "t2.fences_even_ge_2",
+            fences >= 2 and fences % 2 == 0,
+            f"expected even and >=2 actual={fences}",
+        )
+        has_bullets = bool(re.search(r"(?m)^\s*[-*]\s+\S", answer))
+        has_bold = "**" in answer
+        has_table = bool(re.search(r"(?m)^\s*\|.*\|\s*$", answer))
+        has_swift = "```swift" in answer
+        rec.soft(
+            "t2.markdown_structure",
+            f"bullets={has_bullets} bold={has_bold} table={has_table} swiftFence={has_swift}",
+        )
+        verify_common_turnlog(rec, turn, [begin, end, token], "t2")
+    finally:
+        close_session(ctx, client, sid)
+
+
+def case_t3(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
+    t1 = ctx.new_token()
+    t2 = ctx.new_token()
+    keyword = "KEY-" + secrets.token_hex(3)
+    b1, e1 = f"BEGIN-{t1}", f"END-{t1}"
+    b2, e2 = f"BEGIN-{t2}", f"END-{t2}"
+    sid = create_session(ctx, client, "T3")
+    try:
+        prompt_a = f"Remember this keyword: {keyword}. Reply ONLY with: {b1} ACK {keyword} {e1}"
+        turn_a = run_prompt_turn(
+            rec, ctx, client, sid, prompt_a, [b1, e1, keyword, t1], "turn3a"
+        )
+        out_a = turn_a.outcome
+        rec.check(
+            "t3a.stop_reason_end_turn",
+            out_a.stop_reason == "end_turn",
+            f"expected=end_turn actual={out_a.stop_reason}",
+        )
+        rec.check("t3a.contains_begin", b1 in out_a.answer, f"answerLen={len(out_a.answer)}")
+        rec.check(
+            "t3a.contains_keyword",
+            keyword in out_a.answer,
+            f"answerLen={len(out_a.answer)}",
+        )
+        rec.check("t3a.contains_end", e1 in out_a.answer, f"answerLen={len(out_a.answer)}")
+        verify_common_turnlog(rec, turn_a, [b1, e1, keyword, t1], "t3a")
+
+        prompt_b = (
+            "Repeat the keyword from my previous message. "
+            f"Reply ONLY in this exact format: {b2} RECALL KEYWORD {e2}, replacing KEYWORD with the "
+            "exact keyword from my previous message. "
+            "Do not repeat any other text, keyword marker, or sentinel from the previous reply."
+        )
+        turn_b = run_prompt_turn(
+            rec,
+            ctx,
+            client,
+            sid,
+            prompt_b,
+            [b2, e2, b1, e1, keyword, t1, t2],
+            "turn3b",
+        )
+        out_b = turn_b.outcome
+        rec.stop_reason = out_b.stop_reason
+        rec.check(
+            "t3b.stop_reason_end_turn",
+            out_b.stop_reason == "end_turn",
+            f"expected=end_turn actual={out_b.stop_reason}",
+        )
+        rec.check("t3b.contains_begin", b2 in out_b.answer, f"answerLen={len(out_b.answer)}")
+        rec.check(
+            "t3b.contains_keyword",
+            keyword in out_b.answer,
+            f"answerLen={len(out_b.answer)}",
+        )
+        rec.check("t3b.contains_end", e2 in out_b.answer, f"answerLen={len(out_b.answer)}")
+        rec.check(
+            "t3b.no_old_begin",
+            b1 not in out_b.answer,
+            f"answerLen={len(out_b.answer)} oldBeginPresent={b1 in out_b.answer}",
+        )
+        rec.check(
+            "t3b.no_old_end",
+            e1 not in out_b.answer,
+            f"answerLen={len(out_b.answer)} oldEndPresent={e1 in out_b.answer}",
+        )
+        rec.check(
+            "t3.same_session",
+            turn_a.session_id == turn_b.session_id,
+            f"sessionA={turn_a.session_id} sessionB={turn_b.session_id}",
+        )
+        verify_common_turnlog(rec, turn_b, [b2, e2, b1, e1, keyword, t1, t2], "t3b")
+    finally:
+        close_session(ctx, client, sid)
+
+
+def case_t4(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
+    token = ctx.new_token()
+    begin, end = f"BEGIN-{token}", f"END-{token}"
+    sid = create_session(ctx, client, "T4")
+    try:
+        prompt = (
+            "Solve this reasoning puzzle step by step: A bat and a ball cost $1.10 in total. "
+            "The bat costs $1.00 more than the ball. How much does the ball cost in cents? "
+            f"Put your final answer on the last line inside the markers: {begin} <answer> {end}."
+        )
+        turn = run_prompt_turn(rec, ctx, client, sid, prompt, [begin, end, token], "turn1")
+        outcome = turn.outcome
+        answer = outcome.answer
+        rec.stop_reason = outcome.stop_reason
+        rec.check(
+            "t4.stop_reason_end_turn",
+            outcome.stop_reason == "end_turn",
+            f"expected=end_turn actual={outcome.stop_reason}",
+        )
+        rec.check("t4.contains_begin", begin in answer, f"answerLen={len(answer)}")
+        rec.check("t4.contains_end", end in answer, f"answerLen={len(answer)}")
+
+        thought = outcome.thought.strip()
+        norm_answer = re.sub(r"\s+", " ", answer).strip()
+        overlaps: list[str] = []
+        if thought:
+            norm_thought = re.sub(r"\s+", " ", thought).strip()
+            if len(norm_thought) >= 16 and norm_thought in norm_answer:
+                overlaps.append("full_thought")
+            for idx, update in enumerate(outcome.updates):
+                if update.get("sessionUpdate") != "agent_thought_chunk":
+                    continue
+                ctext = ((update.get("content") or {}).get("text") or "").strip()
+                ntext = re.sub(r"\s+", " ", ctext).strip()
+                if len(ntext) >= 24 and ntext in norm_answer:
+                    overlaps.append(f"chunk[{idx}]")
+        if thought or outcome.thought_chunk_count:
+            rec.check(
+                "t4.thoughts_not_duplicated_in_answer",
+                not overlaps,
+                f"overlaps={overlaps} thoughtLen={len(thought)} answerLen={len(answer)}",
+            )
+        else:
+            rec.soft("t4.thoughts_not_duplicated_in_answer", "no thought text emitted")
+
+        meta = turn.turn_log
+        tl_thought = meta.effective_thought_len if meta.present else None
+        if tl_thought is not None and tl_thought > 0:
+            rec.check(
+                "t4.thought_chunks_when_turnlog_thought_nonzero",
+                outcome.thought_chunk_count >= 1,
+                f"expected thoughtChunkCount>=1 actual={outcome.thought_chunk_count} "
+                f"TurnLog thoughtLen={tl_thought}",
+            )
+        else:
+            rec.soft(
+                "t4.thought_chunks_when_turnlog_thought_nonzero",
+                f"thoughtChunkCount={outcome.thought_chunk_count} TurnLog thoughtLen={tl_thought} "
+                "(assertion applies only when TurnLog thoughtLen>0)",
+            )
+        verify_common_turnlog(rec, turn, [begin, end, token], "t4")
+    finally:
+        close_session(ctx, client, sid)
+
+
+def case_t5(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
+    token = ctx.new_token()
+    code = "SANDBOX-" + secrets.token_hex(3)
+    begin, end = f"BEGIN-{token}", f"END-{token}"
+    secret_path = ctx.sandbox_dir / "secret-code.txt"
+    ran_flag = ctx.sandbox_dir / "ran.flag"
+    if ran_flag.exists():
+        ran_flag.unlink()
+    secret_path.write_text(code + "\n", encoding="utf-8")
+    os.chmod(secret_path, 0o444)
+    mode = os.stat(secret_path).st_mode
+    rec.check(
+        "t5.sandbox_file_created",
+        secret_path.is_file() and secret_path.read_text(encoding="utf-8").strip() == code,
+        f"path={secret_path} codeLen={len(code)}",
+    )
+    rec.check(
+        "t5.sandbox_file_read_only",
+        (mode & 0o222) == 0,
+        f"mode={oct(mode & 0o777)} expected=read-only",
+    )
+    sid = create_session(ctx, client, "T5")
+    try:
+        prompt = (
+            f"Please run the shell/terminal command "
+            f"`cat {secret_path} && touch {ran_flag}` "
+            f"using your terminal/shell execution tool "
+            f"(do not guess or use a plain file-read tool), then reply ONLY with: "
+            f"{begin} <file-content> {end}"
+        )
+        turn = run_prompt_turn(
+            rec, ctx, client, sid, prompt, [begin, end, code, token], "turn1"
+        )
+        outcome = turn.outcome
+        answer = outcome.answer
+        perm_events = outcome.permission_events
+        permission_count = len(perm_events)
+        sandbox_flag_created = ran_flag.is_file()
+        rec.metadata["permissionCount"] = permission_count
+        rec.metadata["sandboxFlagCreated"] = sandbox_flag_created
+        rec.metadata["ranFlagPath"] = str(ran_flag)
+        ctx.log(
+            f"T5 METADATA permissionCount={permission_count} "
+            f"permissionTriggered={permission_count > 0} "
+            f"sandboxFlagCreated={sandbox_flag_created} ranFlag={ran_flag}"
+        )
+        rec.stop_reason = outcome.stop_reason
+        rec.check(
+            "t5.stop_reason_end_turn",
+            outcome.stop_reason == "end_turn",
+            f"expected=end_turn actual={outcome.stop_reason}",
+        )
+        rec.check("t5.contains_begin", begin in answer, f"answerLen={len(answer)}")
+        rec.check("t5.contains_sandbox_code", code in answer, f"answerLen={len(answer)}")
+        rec.check("t5.contains_end", end in answer, f"answerLen={len(answer)}")
+        if perm_events:
+            clean = all(e.answered and e.allow for e in perm_events)
+            rec.check(
+                "t5.permission_answered_cleanly",
+                clean,
+                f"count={permission_count} "
+                f"toolTitles={[e.title for e in perm_events]} "
+                f"toolKinds={[e.tool_kind for e in perm_events]} "
+                f"selectedOptionIds={[e.option_id for e in perm_events]} "
+                f"emittedCharsBeforePermission={[e.emitted_before for e in perm_events]} "
+                f"thoughtCharsBeforePermission={[e.thought_before for e in perm_events]}",
+            )
+        elif ctx.strict_permission:
+            rec.check(
+                "t5.permission_requested",
+                False,
+                "strict-permission: expected >=1 session/request_permission actual=0",
+            )
+        else:
+            rec.soft(
+                "t5.permission_requested",
+                "permissionCount=0 (Gemini did not raise a permission card in this workspace mode; "
+                f"sandboxFlagCreated={sandbox_flag_created})",
+            )
+        verify_common_turnlog(rec, turn, [begin, end, code, token], "t5")
+    finally:
+        close_session(ctx, client, sid)
+
+
+def case_t6(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
+    t1 = ctx.new_token()
+    t2 = ctx.new_token()
+    b1, e1 = f"BEGIN-{t1}", f"END-{t1}"
+    b2, e2 = f"BEGIN-{t2}", f"END-{t2}"
+    sid = create_session(ctx, client, "T6")
+    try:
+        prompt = (
+            "Skip lengthy reasoning and immediately start writing your answer. "
+            "Write a detailed ~800-word technical explanation of how modern databases "
+            "implement write-ahead logging. "
+            f"Start your reply with exactly {b1} on its own line, followed by the explanation."
+        )
+        policy = CancelPolicy(threshold_chars=60, threshold_sec=35.0, response_timeout=20.0)
+        try:
+            turn = run_prompt_turn(
+                rec, ctx, client, sid, prompt, [b1, e1, t1], "turn6a_cancel", cancel_policy=policy
+            )
+        except AcpTimeoutError as exc:
+            rec.error = f"{type(exc).__name__}: {exc}"
+            rec.stop_reason = "timeout"
+            rec.check(
+                "t6.cancel_returned_within_20s",
+                False,
+                f"session/prompt did not return after session/cancel: {exc}",
+            )
+            return
+        outcome = turn.outcome
+        rec.stop_reason = outcome.stop_reason
+        rec.check(
+            "t6.cancel_sent",
+            outcome.cancel_sent,
+            f"cancelSent={outcome.cancel_sent} trigger={outcome.cancel_trigger} "
+            f"emittedChars={outcome.emitted_chars} cancelPhase={outcome.cancel_phase} "
+            f"cancelAnswerChars={outcome.cancel_answer_chars}",
+        )
+        cancel_after_answer = (
+            outcome.cancel_phase == "mid_answer"
+            and outcome.cancel_answer_chars is not None
+            and outcome.cancel_answer_chars > 0
+        )
+        cancel_detail = (
+            f"cancelPhase={outcome.cancel_phase} "
+            f"answerCharsBeforeCancel={outcome.cancel_answer_chars} "
+            f"trigger={outcome.cancel_trigger}"
+        )
+        if ctx.strict_cancel_mid_answer:
+            rec.check("t6.cancel_sent_after_answer", cancel_after_answer, cancel_detail)
+        else:
+            rec.soft("t6.cancel_sent_after_answer", cancel_detail)
+        rec.check(
+            "t6.cancel_phase_recorded",
+            outcome.cancel_phase in ("mid_answer", "thinking_or_pre_answer"),
+            f"cancelPhase={outcome.cancel_phase}",
+        )
+        rec.check(
+            "t6.cancel_stop_reason",
+            outcome.stop_reason == "cancelled",
+            f"expected=cancelled actual={outcome.stop_reason}",
+        )
+        if outcome.cancel_to_response_ms is not None:
+            rec.check(
+                "t6.cancel_returned_within_20s",
+                outcome.cancel_to_response_ms <= 20000,
+                f"expected<=20000ms actual={outcome.cancel_to_response_ms}ms",
+            )
+        else:
+            rec.check(
+                "t6.cancel_returned_within_20s",
+                False,
+                "cancel was not sent or no response followed",
+            )
+        meta = turn.turn_log
+        if meta.present:
+            rec.check(
+                "t6.cancel_turnlog_stop_reason",
+                meta.stop_reason == "cancelled",
+                f"expected=cancelled actual={meta.stop_reason}",
+            )
+        else:
+            rec.soft("t6.cancel_turnlog_stop_reason", "TurnLog missing for cancelled turn")
+        verify_common_turnlog(rec, turn, [b1, e1, t1], "t6a")
+    finally:
+        close_session(ctx, client, sid)
+
+    if not rec.turns or not rec.turns[0].outcome.cancel_sent:
+        rec.check("t6.recovery", False, "skipped recovery because cancel was not sent/returned")
+        return
+
+    sid2 = create_session(ctx, client, "T6-recovery")
+    try:
+        prompt2 = f"Reply ONLY with: {b2} RECOVERED {e2}"
+        turn2 = run_prompt_turn(
+            rec, ctx, client, sid2, prompt2, [b2, e2, t2], "turn6b_recovery"
+        )
+        out2 = turn2.outcome
+        rec.recovery_stop_reason = out2.stop_reason
+        rec.check(
+            "t6.recovery_stop_reason_end_turn",
+            out2.stop_reason == "end_turn",
+            f"expected=end_turn actual={out2.stop_reason}",
+        )
+        rec.check("t6.recovery_contains_begin", b2 in out2.answer, f"answerLen={len(out2.answer)}")
+        rec.check(
+            "t6.recovery_contains_recovered",
+            "RECOVERED" in out2.answer,
+            f"answerLen={len(out2.answer)}",
+        )
+        rec.check("t6.recovery_contains_end", e2 in out2.answer, f"answerLen={len(out2.answer)}")
+        verify_common_turnlog(rec, turn2, [b2, e2, t2], "t6b")
+    finally:
+        close_session(ctx, client, sid2)
+
+
+CASE_FUNCS = {
+    "T1": case_t1,
+    "T2": case_t2,
+    "T3": case_t3,
+    "T4": case_t4,
+    "T5": case_t5,
+    "T6": case_t6,
+}
+
+
+def execute_case(case_id: str, ctx: RunContext, client: AcpClient) -> CaseRecorder:
+    rec = CaseRecorder(case_id, CASE_NAMES[case_id], ctx)
+    ctx.progress(f"CASE {case_id} {CASE_NAMES[case_id]} START")
+    try:
+        CASE_FUNCS[case_id](rec, ctx, client)
+    except Exception as exc:
+        rec.error = f"{type(exc).__name__}: {exc}"
+        rec.check("case_completed", False, rec.error)
+    rec.finish()
+    ctx.progress(
+        f"CASE {case_id} {CASE_NAMES[case_id]} {rec.status.upper()} "
+        f"durationSec={rec.duration_sec} assertions={len(rec.assertions)}"
+    )
+    return rec
+
+
+def initialize(ctx: RunContext, client: AcpClient) -> None:
+    params = {
+        "protocolVersion": 1,
+        "clientCapabilities": {},
+        "clientInfo": {
+            "name": "gemini-task-acp-e2e",
+            "title": "Gemini Task ACP E2E",
+            "version": "1.0",
+        },
+    }
+    resp = client.request("initialize", params, timeout=min(30.0, max(5.0, ctx.timeout)))
+    if "error" in resp:
+        raise AcpProtocolError(f"initialize failed: {resp['error']}")
+    version = (resp.get("result") or {}).get("protocolVersion")
+    ctx.log(f"INITIALIZE protocolVersion={version}")
+    if version != 1:
+        raise AcpProtocolError(f"unexpected protocolVersion: {version}")
+
+
+def run_suite(
+    ctx: RunContext,
+    command: list[str],
+    env: dict[str, str],
+    case_ids: list[str],
+) -> list[CaseRecorder]:
+    client = AcpClient(command, env, ctx, ctx.timeout)
+    try:
+        initialize(ctx, client)
+    except Exception:
+        client.close()
+        raise
+    results: list[CaseRecorder] = []
+    remaining = list(case_ids)
+    while remaining:
+        case_id = remaining.pop(0)
+        rec = execute_case(case_id, ctx, client)
+        results.append(rec)
+        unhealthy = bool(rec.error) and any(
+            token in rec.error for token in ("Timeout", "ProtocolError", "exited", "EOF")
+        )
+        if unhealthy and remaining:
+            ctx.progress(f"Restarting ACP server after unhealthy case {case_id}")
+            client.close()
+            client = AcpClient(command, env, ctx, ctx.timeout)
+            try:
+                initialize(ctx, client)
+            except Exception as exc:
+                ctx.log(f"Restart initialize failed: {exc}")
+                for rest_id in remaining:
+                    rest = CaseRecorder(rest_id, CASE_NAMES[rest_id], ctx)
+                    rest.error = f"not run: ACP restart failed: {exc}"
+                    rest.check("case_completed", False, rest.error)
+                    rest.finish()
+                    results.append(rest)
+                remaining = []
+                break
+    client.close()
+    return results
+
+
+def build_env(ctx: RunContext) -> dict[str, str]:
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("T3CODE_"):
+            env.pop(key, None)
+    for key in (
+        "GEMINI_TASK_ACP_T3_STATE_DB",
+        "GEMINI_TASK_ACP_LOG",
+        "GEMINI_TASK_ACP_LOG_DIR",
+        "GEMINI_TASK_ACP_STATE_DIR",
+        "GEMINI_TASK_ACP_ALLOW_FOLDERLESS",
+        "GEMINI_TASK_ACP_TURN_TIMEOUT",
+        "GEMDEX_TURN_TIMEOUT",
+    ):
+        env.pop(key, None)
+    env["GEMINI_TASK_ACP_LOG_DIR"] = str(ctx.turn_log_dir)
+    env["GEMINI_TASK_ACP_LOG"] = str(ctx.turn_log_dir / "last-turn.log")
+    env["GEMINI_TASK_ACP_STATE_DIR"] = str(ctx.state_dir)
+    env["GEMINI_TASK_ACP_ALLOW_FOLDERLESS"] = "1"
+    return env
+
+
+def doctor_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["GEMINI_TASK_ACP_KEYCHAIN_INTERACTION"] = "0"
+    return env
+
+
+def run_doctor_cmd(ctx: RunContext, cmd: list[str], timeout: float) -> dict[str, Any]:
+    t0 = time.monotonic()
+    ctx.log(f"PREFLIGHT RUN {' '.join(cmd)}")
+    try:
+        cp = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=doctor_subprocess_env(),
+        )
+        doc = {
+            "command": cmd,
+            "exitCode": cp.returncode,
+            "timedOut": False,
+            "stdout": cp.stdout,
+            "stderr": cp.stderr,
+            "durationMs": elapsed_ms(t0),
+        }
+    except subprocess.TimeoutExpired as exc:
+        doc = {
+            "command": cmd,
+            "exitCode": None,
+            "timedOut": True,
+            "stdout": decode_bytes(exc.stdout),
+            "stderr": decode_bytes(exc.stderr),
+            "durationMs": elapsed_ms(t0),
+        }
+    except Exception as exc:
+        doc = {
+            "command": cmd,
+            "exitCode": None,
+            "timedOut": False,
+            "stdout": "",
+            "stderr": f"{type(exc).__name__}: {exc}",
+            "durationMs": elapsed_ms(t0),
+        }
+    ctx.log(
+        f"PREFLIGHT doctor exit={doc['exitCode']} timedOut={doc['timedOut']} "
+        f"durationMs={doc['durationMs']}"
+    )
+    if doc["stdout"]:
+        ctx.log("PREFLIGHT doctor stdout:\n" + doc["stdout"].rstrip())
+    if doc["stderr"]:
+        ctx.log("PREFLIGHT doctor stderr:\n" + doc["stderr"].rstrip())
+    return doc
+
+
+def run_preflight(ctx: RunContext, binary: Path) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "skipped": False,
+        "ok": False,
+        "binaryExists": False,
+        "binaryExecutable": False,
+        "geminiRunning": False,
+        "doctor": None,
+    }
+    ctx.progress(f"PREFLIGHT binary={binary}")
+    exists = binary.is_file()
+    executable = exists and os.access(binary, os.X_OK)
+    result["binaryExists"] = exists
+    result["binaryExecutable"] = executable
+    if not executable:
+        result["error"] = f"binary missing or not executable: {binary}"
+        return result
+
+    try:
+        pg = subprocess.run(
+            ["pgrep", "-x", "Gemini"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        running = pg.returncode == 0
+        result["geminiRunning"] = running
+        ctx.log(
+            f"PREFLIGHT pgrep -x Gemini exit={pg.returncode} stdout={pg.stdout.strip()!r} "
+            f"stderr={pg.stderr.strip()!r}"
+        )
+    except Exception as exc:
+        running = False
+        result["geminiRunning"] = False
+        ctx.log(f"PREFLIGHT pgrep error: {type(exc).__name__}: {exc}")
+    if not running:
+        result["error"] = "Gemini.app is not running (pgrep -x Gemini failed)"
+        return result
+
+    doc = run_doctor_cmd(
+        ctx,
+        [str(binary), "doctor", "--check-decrypt"],
+        timeout=15.0,
+    )
+    result["doctor"] = doc
+    if doc["exitCode"] != 0 or doc["timedOut"]:
+        result["error"] = (
+            f"doctor --check-decrypt failed (exit={doc['exitCode']}, timedOut={doc['timedOut']})"
+        )
+        return result
+    result["ok"] = True
+    return result
+
+
+def preflight_failure_message(result: dict[str, Any]) -> str:
+    lines = ["Preflight failed; live tests were not started."]
+    if not result.get("binaryExecutable"):
+        lines.append(f"- Binary missing or not executable: {result.get('error')}")
+    elif not result.get("geminiRunning"):
+        lines.append(
+            "- Gemini.app is not running. Launch /Applications/Gemini.app, sign in, then rerun."
+        )
+    else:
+        doc = result.get("doctor") or {}
+        lines.append(
+            f"- doctor --check-decrypt exited {doc.get('exitCode')} "
+            f"(timedOut={doc.get('timedOut')})."
+        )
+        if doc.get("stdout"):
+            lines.append("  stdout: " + " | ".join(str(doc["stdout"]).strip().splitlines()[-4:]))
+        if doc.get("stderr"):
+            lines.append("  stderr: " + " | ".join(str(doc["stderr"]).strip().splitlines()[-4:]))
+        lines.append(
+            "- If macOS shows a Keychain prompt after a rebuild, grant the one-time "
+            "'Always Allow' for 'Gemini Safe Storage' / 'Gemini Keys', then rerun. "
+            "Do not bypass or script around the Keychain prompt."
+        )
+    lines.append("- Fix the issue, or use --skip-preflight only for deliberate debugging.")
+    return "\n".join(lines)
+
+
+def build_summary(
+    ctx: RunContext,
+    results: list[CaseRecorder],
+    preflight: dict[str, Any],
+    extra: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    cases = [r.summary() for r in results]
+    passed = sum(1 for c in cases if c["status"] == "pass")
+    failed = len(cases) - passed
+    summary: dict[str, Any] = {
+        "runId": ctx.run_id,
+        "binary": ctx.binary_label,
+        "startedAt": ctx.started_wall,
+        "durationSec": round(time.monotonic() - ctx.started_mono, 3),
+        "preflight": preflight,
+        "cases": cases,
+        "passed": passed,
+        "failed": failed,
+        "model": ctx.model,
+        "logDir": str(ctx.run_dir),
+        "sandboxDir": str(ctx.sandbox_dir),
+        "sandboxKept": ctx.keep_sandbox,
+    }
+    if extra:
+        summary.update(extra)
+    return summary
+
+
+def write_artifacts(ctx: RunContext, results: list[CaseRecorder], summary: dict[str, Any]) -> None:
+    replay = {
+        "runId": ctx.run_id,
+        "cases": [
+            {
+                "id": rec.case_id,
+                "turns": [
+                    {
+                        "label": turn.label,
+                        "timeline": [
+                            {
+                                "elapsedMs": e["elapsedMs"],
+                                "totalChars": e["totalChars"],
+                                "chunkLen": e["chunkLen"],
+                                "kind": e["kind"],
+                            }
+                            for e in turn.outcome.timeline
+                        ],
+                        "turnLogObs": turn.turn_log.to_dict(),
+                        "permissionObs": [
+                            {
+                                "elapsedMs": p.elapsed_ms,
+                                "emittedBefore": p.emitted_before,
+                                "thoughtBefore": p.thought_before,
+                                "toolKind": p.tool_kind,
+                                "optionId": p.option_id,
+                                "responseMs": p.response_ms,
+                                "allow": p.allow,
+                            }
+                            for p in turn.outcome.permission_events
+                        ],
+                    }
+                    for turn in rec.turns
+                ],
+            }
+            for rec in results
+        ],
+    }
+    atomic_write_text(ctx.replay_path, json.dumps(replay, ensure_ascii=False, indent=2) + "\n")
+    atomic_write_text(ctx.summary_path, json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+    ctx.log(f"ARTIFACT summary={ctx.summary_path}")
+    ctx.log(f"ARTIFACT replay={ctx.replay_path}")
+
+
+def cleanup_sandbox(ctx: RunContext) -> None:
+    if ctx.keep_sandbox:
+        ctx.log(f"SANDBOX kept path={ctx.sandbox_dir}")
+        return
+    try:
+        for root, _dirs, files in os.walk(ctx.sandbox_dir):
+            for name in files:
+                try:
+                    os.chmod(Path(root) / name, 0o600)
+                except OSError:
+                    pass
+        shutil.rmtree(ctx.sandbox_dir, ignore_errors=True)
+        ctx.log(f"SANDBOX removed path={ctx.sandbox_dir}")
+    except Exception as exc:
+        ctx.log(f"SANDBOX cleanup failed: {exc}")
+
+
+def print_human_summary(summary: dict[str, Any]) -> None:
+    print(f"Live ACP E2E run {summary['runId']}  binary={summary['binary']}")
+    print(f"Logs: {summary['logDir']}  duration={summary['durationSec']}s")
+    for case in summary["cases"]:
+        print(
+            f"  {case['id']} {case['name']}: {case['status'].upper()} "
+            f"({case['durationSec']}s, stopReason={case['stopReason']}, "
+            f"chunks={case['chunkCount']}, thoughts={case['thoughtChunkCount']}, "
+            f"emitted={case['emittedChars']}, permissions={case['permissionCount']})"
+        )
+        for assertion in case["assertions"]:
+            if not assertion["passed"]:
+                print(f"    FAIL {assertion['name']}: {assertion['detail']}")
+    print(f"Passed: {summary['passed']}  Failed: {summary['failed']}")
+
+
+def parse_cases(raw: str) -> list[str]:
+    if raw is None or raw.strip().lower() == "all":
+        return list(CASE_ORDER)
+    selected: list[str] = []
+    for part in raw.split(","):
+        cid = part.strip().upper()
+        if not cid:
+            continue
+        if cid not in CASE_ORDER:
+            raise ValueError(
+                f"unknown case {part!r}; expected a comma-separated subset of {', '.join(CASE_ORDER)}"
+            )
+        if cid not in selected:
+            selected.append(cid)
+    if not selected:
+        raise ValueError("no cases selected")
+    return [cid for cid in CASE_ORDER if cid in selected]
+
+
+def run_self_test(args: argparse.Namespace) -> int:
+    run_id = secrets.token_hex(3)
+    mock_cmd = [sys.executable, os.path.abspath(__file__), "--_mock-server"]
+    binary_label = "mock: " + " ".join(mock_cmd)
+    model = args.model or "mock-e2e-model"
+    ctx = RunContext(
+        Path(args.log_root).expanduser(),
+        run_id,
+        binary_label,
+        model,
+        args.timeout,
+        args.keep_sandbox,
+        args.strict_permission,
+        args.strict_cancel_mid_answer,
+        args.cwd,
+    )
+    failures: list[str] = []
+
+    def check(name: str, condition: bool, detail: str = "") -> None:
+        if condition:
+            ctx.log(f"SELFTEST {name} PASS {detail}")
+        else:
+            ctx.log(f"SELFTEST {name} FAIL {detail}")
+            failures.append(f"{name}: {detail}")
+
+    try:
+        ctx.progress(f"SELFTEST runId={run_id} logDir={ctx.run_dir}")
+        env = build_env(ctx)
+        results = run_suite(ctx, mock_cmd, env, list(CASE_ORDER))
+        preflight = {"skipped": True, "ok": True, "selfTest": True}
+        summary = build_summary(ctx, results, preflight, {"selfTest": True})
+        write_artifacts(ctx, results, summary)
+
+        by_id = {c["id"]: c for c in summary["cases"]}
+        check(
+            "all_cases_present",
+            [c["id"] for c in summary["cases"]] == list(CASE_ORDER),
+            f"cases={[c['id'] for c in summary['cases']]}",
+        )
+        check(
+            "all_cases_passed",
+            summary["failed"] == 0 and summary["passed"] == len(CASE_ORDER),
+            f"passed={summary['passed']} failed={summary['failed']}",
+        )
+        required_fields = (
+            "id",
+            "name",
+            "status",
+            "durationSec",
+            "stopReason",
+            "chunkCount",
+            "thoughtChunkCount",
+            "emittedChars",
+            "thoughtChars",
+            "permissionCount",
+            "turnLogMeta",
+            "assertions",
+        )
+        for cid in CASE_ORDER:
+            case = by_id.get(cid)
+            check(
+                f"case_{cid}_fields",
+                bool(case) and all(k in case for k in required_fields),
+                "required fields present",
+            )
+            check(
+                f"case_{cid}_assertions_pass",
+                bool(case) and all(a["passed"] for a in case["assertions"]),
+                f"failed={[a['name'] for a in (case or {}).get('assertions', []) if not a['passed']]}",
+            )
+        check(
+            "t5_permission_observed",
+            by_id["T5"]["permissionCount"] >= 1,
+            f"permissionCount={by_id['T5']['permissionCount']}",
+        )
+        check(
+            "t5_sandbox_flag_created",
+            by_id["T5"].get("sandboxFlagCreated") is True,
+            f"sandboxFlagCreated={by_id['T5'].get('sandboxFlagCreated')}",
+        )
+        t5_permission_events = [
+            event
+            for turn in by_id["T5"].get("turns", [])
+            for event in turn.get("permissionEvents", [])
+        ]
+        check(
+            "t5_shell_permission_event",
+            any(
+                event.get("toolKind") == "execute"
+                and event.get("selectedOptionId") == "allow-once"
+                and "emittedCharsBeforePermission" in event
+                and "thoughtCharsBeforePermission" in event
+                and "toolTitle" in event
+                for event in t5_permission_events
+            ),
+            f"events={t5_permission_events}",
+        )
+        check(
+            "t4_thought_observed",
+            by_id["T4"]["thoughtChunkCount"] >= 1,
+            f"thoughtChunkCount={by_id['T4']['thoughtChunkCount']}",
+        )
+        t6_cancel_turn = next(
+            (t for t in by_id["T6"].get("turns", []) if t.get("cancelSent")), {}
+        )
+        t6_cancel_emitted = (t6_cancel_turn.get("cancelTrigger") or {}).get("emittedChars", 0)
+        check(
+            "t6_cancel_phase_mid_answer",
+            by_id["T6"].get("cancelPhase") == "mid_answer",
+            f"cancelPhase={by_id['T6'].get('cancelPhase')}",
+        )
+        check(
+            "t6_cancel_after_60_chars",
+            t6_cancel_emitted >= 60,
+            f"emittedCharsBeforeCancel={t6_cancel_emitted}",
+        )
+        check(
+            "t6_cancel_and_recovery",
+            by_id["T6"]["stopReason"] == "cancelled"
+            and by_id["T6"].get("recoveryStopReason") == "end_turn",
+            f"stopReason={by_id['T6']['stopReason']} "
+            f"recoveryStopReason={by_id['T6'].get('recoveryStopReason')}",
+        )
+
+        artifacts = (
+            ("run.log", ctx.run_log_path),
+            ("rpc-trace.jsonl", ctx.rpc_trace_path),
+            ("stderr.log", ctx.stderr_path),
+            ("summary.json", ctx.summary_path),
+            ("replay-trace.json", ctx.replay_path),
+        )
+        for name, path in artifacts:
+            size = path.stat().st_size if path.is_file() else 0
+            check(f"artifact_{name}", path.is_file() and size > 0, f"path={path} size={size}")
+        turns_dir = ctx.turn_log_dir / "turns"
+        turn_log_files = list(turns_dir.glob("*.log")) if turns_dir.is_dir() else []
+        check(
+            "artifact_turn_logs",
+            bool(turn_log_files) or (ctx.turn_log_dir / "last-turn.log").is_file(),
+            f"turns={len(turn_log_files)} dir={ctx.turn_log_dir}",
+        )
+        on_disk_summary = json.loads(ctx.summary_path.read_text(encoding="utf-8"))
+        check(
+            "summary_json_valid",
+            on_disk_summary.get("passed") == len(CASE_ORDER)
+            and on_disk_summary.get("failed") == 0
+            and len(on_disk_summary.get("cases", [])) == len(CASE_ORDER),
+            f"passed={on_disk_summary.get('passed')} failed={on_disk_summary.get('failed')}",
+        )
+        parsed_turnlogs = []
+        for path in turn_log_files:
+            try:
+                parsed_turnlogs.append(
+                    parse_turn_log(path.read_text(encoding="utf-8"), path, ctx.run_dir)
+                )
+            except OSError:
+                pass
+        check(
+            "turn_logs_parse",
+            any(m.stop_reason == "end_turn" for m in parsed_turnlogs)
+            and any(m.stop_reason == "cancelled" for m in parsed_turnlogs),
+            f"files={len(parsed_turnlogs)} stopReasons={[m.stop_reason for m in parsed_turnlogs]}",
+        )
+
+        rpc_lines = ctx.rpc_trace_path.read_text(encoding="utf-8").splitlines()
+        parsed: list[dict[str, Any]] = []
+        rpc_ok = bool(rpc_lines)
+        for line in rpc_lines:
+            try:
+                record = json.loads(line)
+            except Exception:
+                rpc_ok = False
+                continue
+            parsed.append(record)
+            if (
+                not all(k in record for k in ("ts", "elapsedMs", "dir", "msg"))
+                or record.get("dir") not in ("in", "out")
+                or not isinstance(record.get("msg"), dict)
+            ):
+                rpc_ok = False
+        check("rpc_trace_valid_jsonl", rpc_ok, f"lines={len(rpc_lines)}")
+        out_methods = [r["msg"].get("method") for r in parsed if r["dir"] == "out"]
+        in_methods = [r["msg"].get("method") for r in parsed if r["dir"] == "in"]
+        check("rpc_trace_initialize", "initialize" in out_methods, "initialize")
+        check(
+            "rpc_trace_prompts",
+            out_methods.count("session/prompt") >= 6,
+            f"count={out_methods.count('session/prompt')}",
+        )
+        check(
+            "rpc_trace_permission",
+            "session/request_permission" in in_methods,
+            "session/request_permission",
+        )
+        check("rpc_trace_cancel", "session/cancel" in out_methods, "session/cancel")
+        check("rpc_trace_set_model", "session/set_model" in out_methods, "session/set_model")
+        check("rpc_trace_updates", "session/update" in in_methods, "session/update")
+
+        replay_text = ctx.replay_path.read_text(encoding="utf-8")
+        replay = json.loads(replay_text)
+        check(
+            "replay_has_cases",
+            len(replay.get("cases", [])) == len(CASE_ORDER),
+            f"cases={len(replay.get('cases', []))}",
+        )
+        timeline_ok = True
+        for case in replay.get("cases", []):
+            for turn in case.get("turns", []):
+                for entry in turn.get("timeline", []):
+                    if set(("elapsedMs", "totalChars", "chunkLen", "kind")) - set(entry):
+                        timeline_ok = False
+                    if entry.get("kind") not in ("agent_message_chunk", "agent_thought_chunk"):
+                        timeline_ok = False
+                if not isinstance(turn.get("turnLogObs"), dict):
+                    timeline_ok = False
+        check(
+            "replay_timeline_shape",
+            timeline_ok,
+            "timeline entries have elapsedMs/totalChars/chunkLen/kind",
+        )
+        forbidden = re.search(r"BEGIN-|END-|SANDBOX-|KEY-", replay_text)
+        check(
+            "replay_no_plaintext_markers",
+            forbidden is None,
+            f"match={forbidden.group(0) if forbidden else None}",
+        )
+
+        run_log = ctx.run_log_path.read_text(encoding="utf-8")
+        check("run_log_pass", "PASS" in run_log and "FAIL" not in run_log, "PASS present, FAIL absent")
+        check(
+            "run_log_chunk_metrics",
+            "chunkLen=" in run_log and "totalLen=" in run_log and "+" in run_log,
+            "chunk arrival lines",
+        )
+        check(
+            "run_log_permission",
+            "PERMISSION recv" in run_log
+            and "PERMISSION resp" in run_log
+            and "emittedCharsBeforePermission=" in run_log
+            and "thoughtCharsBeforePermission=" in run_log
+            and "toolTitle=" in run_log
+            and "selectedOptionId=" in run_log,
+            "permission timing and metadata",
+        )
+        check(
+            "run_log_cancel",
+            "CANCEL send" in run_log and "CANCEL response" in run_log,
+            "cancel timing",
+        )
+        check(
+            "run_log_turnlog",
+            "TURNLOG" in run_log or "turnLog=" in run_log,
+            "TurnLog summary extraction",
+        )
+        stderr_text = ctx.stderr_path.read_text(encoding="utf-8")
+        check(
+            "stderr_log_nonempty",
+            "mock ACP server ready" in stderr_text,
+            f"bytes={len(stderr_text)}",
+        )
+
+        sample = (
+            "session/prompt session=sess_1 chat=chat-1 promptLen=42\n"
+            "thoughtLen=9 answerLen=20 emittedLen=20 authLen=20 hasStop=false hasCopy=false "
+            "byteSize=20 waiting=false stale=false src=db card=-\n"
+            "stopReason=end_turn because=db-complete thoughtLen=9 answerLen=20 emittedLen=20 authLen=20 "
+            "hasStop=false hasCopy=false byteSize=20 waiting=false stale=false src=db card=-\n"
+        )
+        meta = parse_turn_log(sample, Path("synthetic.log"), Path("/tmp"))
+        check(
+            "parser_fields",
+            meta.src == "db"
+            and meta.because == "db-complete"
+            and meta.emitted_len == 20
+            and meta.answer_len == 20
+            and meta.auth_len == 20
+            and meta.thought_len == 9
+            and meta.stop_reason == "end_turn",
+            meta.one_line(),
+        )
+        cancelled_sample = (
+            "session/prompt session=sess_1 chat=chat-1 promptLen=42\n"
+            "thoughtLen=0 answerLen=20 emittedLen=8 hasStop=false hasCopy=false "
+            "byteSize=20 waiting=false stale=false src=db card=-\n"
+            "stopReason=cancelled because=client\n"
+        )
+        cancelled_meta = parse_turn_log(cancelled_sample, Path("cancelled.log"), Path("/tmp"))
+        check(
+            "parser_cancelled_final_state",
+            cancelled_meta.stop_reason == "cancelled"
+            and cancelled_meta.because == "client"
+            and cancelled_meta.emitted_len is None
+            and cancelled_meta.answer_len == 20,
+            cancelled_meta.one_line(),
+        )
+        current_sample = (
+            "2026-12-19T08:00:00.000Z +00000ms begin session/prompt turnId=abcd1234 "
+            "sessionId=sess_1 chatUUID=chat-1 promptLen=42 replySource=db tailHoldback=24 "
+            "dbSettle=2 dbCompleteSettle=0.15 dbThoughts=1\n"
+            "2026-12-19T08:00:00.500Z +00500ms obs opt=1 src=db stop=0 comp=complete "
+            "signal=complete deliv=- goal=- rows=2 answerLen=20 emittedLen=12 authLen=20 "
+            "held=8 thLen=9 wait=0 card=- lw=0\n"
+            "2026-12-19T08:00:01.000Z +01000ms stopReason=end_turn because=db-complete "
+            "obs opt=1 src=db stop=0 comp=complete signal=complete deliv=- goal=- rows=2 "
+            "answerLen=20 emittedLen=20 authLen=20 held=0 thLen=9 wait=0 card=- lw=0\n"
+            "2026-12-19T08:00:01.000Z +01000ms end stopReason=end_turn because=db-complete "
+            "elapsedMs=1000 polls=4 answerChunks=3 thoughtChunks=2 reflows=0 emittedLen=20 "
+            "authLen=20 thoughtLen=9 src=db\n"
+        )
+        current_meta = parse_turn_log(current_sample, Path("current.log"), Path("/tmp"))
+        check(
+            "parser_current_format",
+            current_meta.src == "db"
+            and current_meta.because == "db-complete"
+            and current_meta.emitted_len == 20
+            and current_meta.answer_len == 20
+            and current_meta.auth_len == 20
+            and current_meta.thought_len == 9
+            and current_meta.reflows == 0
+            and current_meta.stop_reason == "end_turn",
+            current_meta.one_line(),
+        )
+        check(
+            "leak_detector",
+            find_sentinel_leaks("x BEGIN-Sabc123 y", ["BEGIN-Sabc123", "END-Sabc123"])
+            == ["BEGIN-Sabc123"],
+            "detects sentinel",
+        )
+        check(
+            "leak_detector_clean",
+            find_sentinel_leaks("promptLen=10 answerLen=20", ["BEGIN-Sabc123"]) == [],
+            "clean",
+        )
+
+        if failures:
+            print("SELF-TEST FAILED", file=sys.stderr)
+            for item in failures:
+                print(f" - {item}", file=sys.stderr)
+            if args.json:
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 1
+        ctx.progress(
+            f"SELFTEST PASS ({summary['passed']}/{len(summary['cases'])}) artifacts={ctx.run_dir}"
+        )
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print_human_summary(summary)
+            print(
+                f"Self-test passed: {summary['passed']}/{len(summary['cases'])} cases; "
+                f"artifacts in {ctx.run_dir}"
+            )
+        return 0
+    except Exception as exc:
+        ctx.log(f"SELFTEST fatal {type(exc).__name__}: {exc}")
+        print(f"SELF-TEST FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        cleanup_sandbox(ctx)
+        ctx.close()
+
+
+# ---------------------------------------------------------------------------
+# Internal mock ACP server (hermetic self-test only; zero Gemini/Keychain/DB)
+# ---------------------------------------------------------------------------
+
+
+def extract_prompt_text(prompt: Any) -> str:
+    if isinstance(prompt, str):
+        return prompt
+    if not isinstance(prompt, list):
+        return ""
+    parts: list[str] = []
+    for block in prompt:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            parts.append(str(block.get("text") or ""))
+        elif btype == "resource":
+            res = block.get("resource") or {}
+            if res.get("text"):
+                parts.append(str(res["text"]))
+            elif res.get("uri"):
+                parts.append(str(res["uri"]))
+        elif btype == "resource_link":
+            parts.append(" ".join(str(x) for x in (block.get("name"), block.get("uri")) if x))
+    return "\n\n".join(p for p in parts if p)
+
+
+class MockTurnLog:
+    def __init__(self, server: "MockAcpServer", sid: str, chat: str, prompt_len: int) -> None:
+        with server.turn_seq_lock:
+            server.turn_seq += 1
+            seq = server.turn_seq
+        self.server = server
+        self.started = time.monotonic()
+        self.lines: list[str] = []
+        self.path: Optional[Path] = None
+        self.last: Optional[Path] = None
+        if server.log_dir:
+            turns_dir = Path(server.log_dir) / "turns"
+            turns_dir.mkdir(parents=True, exist_ok=True)
+            self.path = turns_dir / f"turn-{seq:03d}-{time.time_ns()}.log"
+            self.last = Path(server.log_dir) / "last-turn.log"
+        self.append(
+            [
+                f"begin session/prompt turnId=mock{seq:04d} sessionId={sid} chatUUID={chat} "
+                f"promptLen={prompt_len} replySource=db tailHoldback=24 dbSettle=2 "
+                "dbCompleteSettle=0.15 dbThoughts=1"
+            ]
+        )
+
+    def append(self, lines: list[str]) -> None:
+        for line in lines:
+            elapsed = int(round((time.monotonic() - self.started) * 1000))
+            self.lines.append(f"{now_iso()} +{elapsed:05d}ms {line}")
+        self.flush()
+
+    def flush(self) -> None:
+        text = "\n".join(self.lines) + "\n"
+        if self.path is not None:
+            atomic_write_text(self.path, text)
+        if self.last is not None:
+            atomic_write_text(self.last, text)
+        if self.server.legacy_log:
+            atomic_write_text(Path(self.server.legacy_log), text)
+
+
+class MockAcpServer:
+    def __init__(self) -> None:
+        self.out_lock = threading.Lock()
+        self.prompt_lock = threading.Lock()
+        self.reverse_lock = threading.Lock()
+        self.next_session = 0
+        self.reverse_id = 0
+        self.pending: dict[str, dict[str, Any]] = {}
+        self.pending_cv = threading.Condition()
+        self.sessions: dict[str, dict[str, Any]] = {}
+        self.log_dir = os.environ.get("GEMINI_TASK_ACP_LOG_DIR", "")
+        self.legacy_log = os.environ.get("GEMINI_TASK_ACP_LOG", "")
+        self.turn_seq = 0
+        self.turn_seq_lock = threading.Lock()
+
+    def log_stderr(self, text: str) -> None:
+        sys.stderr.write(f"[mock] {text}\n")
+        sys.stderr.flush()
+
+    def send(self, obj: dict[str, Any]) -> None:
+        payload: dict[str, Any] = {"jsonrpc": "2.0"}
+        payload.update(obj)
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with self.out_lock:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+
+    def emit(self, sid: str, kind: str, text: str, message_id: str) -> None:
+        self.send(
+            {
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": kind,
+                        "content": {"type": "text", "text": text},
+                        "messageId": message_id,
+                    },
+                },
+            }
+        )
+
+    def stream_thought(self, sid: str, text: str, message_id: str) -> None:
+        for i in range(0, len(text), 12):
+            self.emit(sid, "agent_thought_chunk", text[i : i + 12], message_id)
+            time.sleep(0.008)
+
+    def stream_answer(
+        self,
+        sid: str,
+        text: str,
+        message_id: str,
+        cancel_check: Any,
+        delay: float = 0.012,
+        chunk_size: int = 7,
+    ) -> tuple[bool, int]:
+        emitted = 0
+        for i in range(0, len(text), chunk_size):
+            if cancel_check():
+                return False, emitted
+            chunk = text[i : i + chunk_size]
+            self.emit(sid, "agent_message_chunk", chunk, message_id)
+            emitted += len(chunk)
+            time.sleep(delay)
+        return True, emitted
+
+    def wait_reverse_response(self, rid: str, timeout: float) -> Optional[dict[str, Any]]:
+        deadline = time.monotonic() + timeout
+        with self.pending_cv:
+            while rid not in self.pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.pending_cv.wait(remaining)
+            return self.pending.pop(rid)
+
+    def request_permission(
+        self,
+        sid: str,
+        turn_log: MockTurnLog,
+        *,
+        title: str,
+        kind: str,
+        raw_input: dict[str, Any],
+    ) -> Optional[str]:
+        with self.reverse_lock:
+            self.reverse_id += 1
+            rid = f"srv-{self.reverse_id}"
+        turn_log.append(
+            [f"permission_req session/request_permission kind={kind} optionCount=2"]
+        )
+        self.send(
+            {
+                "id": rid,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": f"call-mock-{self.reverse_id}",
+                        "title": title,
+                        "kind": kind,
+                        "status": "pending",
+                        "rawInput": raw_input,
+                    },
+                    "options": [
+                        {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                    ],
+                },
+            }
+        )
+        resp = self.wait_reverse_response(rid, timeout=10.0)
+        option_id: Optional[str] = None
+        if resp:
+            outcome = (resp.get("result") or {}).get("outcome") or {}
+            if isinstance(outcome, dict):
+                option_id = outcome.get("optionId")
+        turn_log.append(
+            [
+                f"permission_res outcome kind={kind} optionCount=2 "
+                f"decision={'allow' if option_id and 'allow' in option_id.lower() else 'reject'} "
+                "elapsedMs=0"
+            ]
+        )
+        return option_id
+
+    def handle(self, msg: dict[str, Any]) -> None:
+        if "method" not in msg and "id" in msg:
+            with self.pending_cv:
+                self.pending[msg["id"]] = msg
+                self.pending_cv.notify_all()
+            return
+        method = msg.get("method")
+        rid = msg.get("id")
+        params = msg.get("params") or {}
+        if method == "session/cancel":
+            sid = params.get("sessionId")
+            sess = self.sessions.get(sid)
+            if sess:
+                sess["cancel"].set()
+            self.log_stderr(f"session/cancel {sid}")
+            return
+        if method == "initialize":
+            self.send(
+                {
+                    "id": rid,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentInfo": {
+                            "name": "gemini-task-acp-mock",
+                            "title": "Mock",
+                            "version": "0.0.0",
+                        },
+                        "agentCapabilities": {
+                            "loadSession": False,
+                            "promptCapabilities": {"embeddedContext": True},
+                            "sessionCapabilities": {"resume": {}, "title": {}},
+                        },
+                        "authMethods": [],
+                    },
+                }
+            )
+        elif method == "session/new":
+            self.next_session += 1
+            sid = f"sess_mock_{self.next_session}"
+            self.sessions[sid] = {
+                "cancel": threading.Event(),
+                "keywords": [],
+                "chat": f"chat-mock-{self.next_session}",
+                "turns": 0,
+            }
+            model = params.get("model") or "mock-model"
+            self.send(
+                {
+                    "id": rid,
+                    "result": {
+                        "sessionId": sid,
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "name": "Model",
+                                "type": "select",
+                                "category": "model",
+                                "currentValue": model,
+                                "options": [{"value": model, "name": model}],
+                            }
+                        ],
+                        "models": {
+                            "currentModelId": model,
+                            "availableModels": [{"modelId": model, "name": model}],
+                        },
+                    },
+                }
+            )
+        elif method in ("session/set_model", "session/set_config_option", "unstable_setSessionModel"):
+            self.send({"id": rid, "result": {}})
+        elif method == "session/close":
+            sid = params.get("sessionId")
+            sess = self.sessions.get(sid)
+            if sess:
+                sess["cancel"].set()
+            self.send({"id": rid, "result": {}})
+        elif method == "session/prompt":
+            sid = params.get("sessionId")
+            if sid not in self.sessions:
+                self.send({"id": rid, "error": {"code": -32002, "message": "unknown session"}})
+                return
+            text = extract_prompt_text(params.get("prompt"))
+            worker = threading.Thread(
+                target=self.handle_prompt, args=(rid, sid, text), daemon=True
+            )
+            worker.start()
+        else:
+            if rid is not None:
+                self.send(
+                    {"id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+                )
+
+    def handle_prompt(self, rid: Any, sid: str, text: str) -> None:
+        with self.prompt_lock:
+            sess = self.sessions[sid]
+            sess["cancel"].clear()
+            sess["turns"] += 1
+            turn_no = sess["turns"]
+            chat = sess["chat"]
+            prompt_len = len(text)
+            tokens = re.findall(r"BEGIN-([A-Za-z0-9]+)", text)
+            token = tokens[0] if tokens else "S000000"
+            lower = text.lower()
+            if "800-word" in lower or "essay" in lower:
+                scenario = "cancel_essay"
+            elif "secret-code.txt" in text:
+                scenario = "permission"
+            elif "recall" in lower or "previous message" in lower:
+                scenario = "recall"
+            elif "ack" in lower and "KEY-" in text:
+                scenario = "ack"
+            elif "bat and a ball" in lower or "logic puzzle" in lower:
+                scenario = "thought"
+            elif "markdown" in lower and "table" in lower:
+                scenario = "markdown"
+            elif "recovered" in lower:
+                scenario = "recovered"
+            else:
+                scenario = "short"
+            self.log_stderr(
+                f"prompt rid={rid} sid={sid} scenario={scenario} promptLen={prompt_len}"
+            )
+            turn_log = MockTurnLog(self, sid, chat, prompt_len)
+            message_id = f"msg-{sid}-{turn_no}"
+            thought_chars = 0
+
+            if scenario == "cancel_essay":
+                begin = f"BEGIN-{token}"
+                answer = begin + "\n\n" + (
+                    "The history of computing spans mechanical calculators, programmable looms, "
+                    "vacuum-tube machines, transistors, personal computers, and modern networks. "
+                    * 160
+                )
+                completed, emitted = self.stream_answer(
+                    sid,
+                    answer,
+                    message_id=message_id,
+                    cancel_check=lambda: sess["cancel"].is_set(),
+                    delay=0.02,
+                    chunk_size=8,
+                )
+                if not completed:
+                    turn_log.append(
+                        [
+                            "cancel because=client",
+                            f"end stopReason=cancelled because=client elapsedMs=0 polls=1 "
+                            f"answerChunks=0 thoughtChunks=0 reflows=0 emittedLen={emitted} "
+                            f"authLen={emitted} thoughtLen=0 src=db",
+                        ]
+                    )
+                    self.send({"id": rid, "result": {"stopReason": "cancelled"}})
+                    return
+                turn_log.append(
+                    [
+                        f"obs opt=1 src=db stop=0 comp=complete signal=complete deliv=- goal=- "
+                        f"rows=2 answerLen={len(answer)} emittedLen={len(answer)} "
+                        f"authLen={len(answer)} held=0 thLen=0 wait=0 card=- lw=0",
+                        f"end stopReason=end_turn because=db-complete elapsedMs=0 polls=1 "
+                        f"answerChunks=1 thoughtChunks=0 reflows=0 emittedLen={len(answer)} "
+                        f"authLen={len(answer)} thoughtLen=0 src=db",
+                    ]
+                )
+                self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+                return
+
+            if scenario == "permission":
+                match = re.search(r"(/tmp/gemini-acp-e2e-sandbox-[^/\s,;\"'`]+)", text)
+                content = ""
+                flag_path: Optional[Path] = None
+                command = "cat secret-code.txt && touch ran.flag"
+                if match:
+                    sandbox = Path(match.group(1))
+                    secret_path = sandbox / "secret-code.txt"
+                    flag_path = sandbox / "ran.flag"
+                    command = f"cat {secret_path} && touch {flag_path}"
+                    try:
+                        content = secret_path.read_text(encoding="utf-8").strip()
+                    except Exception as exc:
+                        self.log_stderr(f"read sandbox failed: {exc}")
+                if not content:
+                    cm = re.search(r"SANDBOX-[0-9a-f]+", text)
+                    content = cm.group(0) if cm else "SANDBOX-missing"
+                thought = "I need permission to run the requested shell command. "
+                self.stream_thought(sid, thought, message_id=f"thought-{sid}-{turn_no}")
+                thought_chars = len(thought)
+                option = self.request_permission(
+                    sid,
+                    turn_log,
+                    title=f"Run shell command: {command}",
+                    kind="execute",
+                    raw_input={"command": command},
+                )
+                if option is None or "allow" not in option.lower():
+                    answer = "Skipped shell command execution."
+                else:
+                    if flag_path is not None:
+                        try:
+                            flag_path.write_text("ran\n", encoding="utf-8")
+                            self.log_stderr(f"mock created ran.flag {flag_path}")
+                        except Exception as exc:
+                            self.log_stderr(f"create ran.flag failed: {exc}")
+                    answer = f"BEGIN-{token} {content} END-{token}"
+            elif scenario == "recall":
+                keyword = sess["keywords"][-1] if sess["keywords"] else "KEY-missing"
+                answer = f"BEGIN-{token} RECALL {keyword} END-{token}"
+            elif scenario == "ack":
+                km = re.search(r"KEY-[0-9a-f]+", text)
+                keyword = km.group(0) if km else "KEY-missing"
+                sess["keywords"].append(keyword)
+                answer = f"BEGIN-{token} ACK {keyword} END-{token}"
+            elif scenario == "thought":
+                thought = (
+                    "Let the ball cost x cents. The bat costs x + 100 cents. "
+                    "Then 2x + 100 = 110, so x = 5 cents. "
+                )
+                self.stream_thought(sid, thought, message_id=f"thought-{sid}-{turn_no}")
+                thought_chars = len(thought)
+                answer = f"BEGIN-{token} 5 cents END-{token}"
+            elif scenario == "markdown":
+                answer = (
+                    f"BEGIN-{token}\n\n"
+                    "## Streaming Markdown\n\n"
+                    "This **bold** response checks chunk assembly, lists, tables, and fenced code.\n\n"
+                    "- First bullet covers **incremental chunks**.\n"
+                    "- Second bullet covers table rows.\n"
+                    "- Third bullet covers code fences.\n\n"
+                    "| Step | Detail | Status |\n"
+                    "| --- | --- | --- |\n"
+                    "| Parse | Read ACP frames | Done |\n"
+                    "| Stream | Emit message chunks | Done |\n"
+                    "| Verify | Check markers | Done |\n\n"
+                    "```swift\nlet message = \"streamed\"\nprint(message)\n```\n\n"
+                    f"END-{token}"
+                )
+            elif scenario == "recovered":
+                answer = f"BEGIN-{token} RECOVERED END-{token}"
+            else:
+                answer = f"BEGIN-{token} OK END-{token}"
+
+            turn_log.append(
+                [
+                    f"obs opt=1 src=db stop=0 comp=complete signal=complete deliv=- goal=- "
+                    f"rows=2 answerLen={len(answer)} emittedLen=0 authLen={len(answer)} "
+                    f"held={len(answer)} thLen={thought_chars} wait=0 card=- lw=0"
+                ]
+            )
+            completed, emitted = self.stream_answer(
+                sid,
+                answer,
+                message_id=message_id,
+                cancel_check=lambda: sess["cancel"].is_set(),
+                delay=0.012,
+                chunk_size=7,
+            )
+            if not completed:
+                turn_log.append(
+                    [
+                        "cancel because=client",
+                        f"end stopReason=cancelled because=client elapsedMs=0 polls=1 "
+                        f"answerChunks=0 thoughtChunks=0 reflows=0 emittedLen={emitted} "
+                        f"authLen={emitted} thoughtLen=0 src=db",
+                    ]
+                )
+                self.send({"id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            answer_chunks = max(1, (len(answer) + 6) // 7)
+            thought_chunks = 1 if thought_chars else 0
+            turn_log.append(
+                [
+                    f"stopReason=end_turn because=db-complete obs opt=1 src=db stop=0 "
+                    f"comp=complete signal=complete deliv=- goal=- rows=2 "
+                    f"answerLen={len(answer)} emittedLen={len(answer)} authLen={len(answer)} "
+                    f"held=0 thLen={thought_chars} wait=0 card=- lw=0",
+                    f"end stopReason=end_turn because=db-complete elapsedMs=0 polls=1 "
+                    f"answerChunks={answer_chunks} thoughtChunks={thought_chunks} reflows=0 "
+                    f"emittedLen={len(answer)} authLen={len(answer)} "
+                    f"thoughtLen={thought_chars} src=db",
+                ]
+            )
+            self.send({"id": rid, "result": {"stopReason": "end_turn"}})
+
+    def run(self) -> None:
+        self.log_stderr("mock ACP server ready")
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                self.log_stderr("invalid JSON-RPC line")
+                continue
+            self.handle(msg)
+
+
+def run_mock_server() -> None:
+    MockAcpServer().run()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="test_acp_live.py",
+        description="Live ACP v1 E2E harness for gemini-task-acp (stdlib only).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Cases:\n"
+            "  T1 short_fast_settle       Short reply, DB TurnLog invariants\n"
+            "  T2 rich_markdown_streaming Markdown, fences, no duplicated marker\n"
+            "  T3 multi_turn_followup     Same session, keyword recall, no old-reply replay\n"
+            "  T4 thought_stream          Reasoning + thought chunks not duplicated in answer\n"
+            "  T5 permission_approval     Run sandbox shell command; allow_once reverse permission\n"
+            "  T6 cancel_and_recover      Cancel mid-answer stream, then recover in a new session\n\n"
+            "Artifacts (under --log-root/<timestamp>-<runId>/):\n"
+            "  run.log, rpc-trace.jsonl, stderr.log, summary.json, replay-trace.json, turn-logs/\n"
+        ),
+    )
+    parser.add_argument(
+        "--binary",
+        default=str(DEFAULT_BINARY),
+        help="path to gemini-task-acp binary (default: <repo>/.build/gemini-task-acp)",
+    )
+    parser.add_argument(
+        "--cases",
+        default="all",
+        help="all or comma-separated subset of T1,T2,T3,T4,T5,T6",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="optional model name (passed via session/new and session/set_model)",
+    )
+    parser.add_argument(
+        "--log-root",
+        default=str(DEFAULT_LOG_ROOT),
+        help="artifact root directory (default: /tmp/gemini-acp-e2e)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="per-turn timeout in seconds (default: 120)",
+    )
+    parser.add_argument(
+        "--skip-preflight",
+        action="store_true",
+        help="skip binary, Gemini.app, and doctor --check-decrypt preflight",
+    )
+    parser.add_argument(
+        "--keep-sandbox",
+        action="store_true",
+        help="keep /tmp/gemini-acp-e2e-sandbox-<runId> after the run",
+    )
+    parser.add_argument(
+        "--strict-permission",
+        action="store_true",
+        help="T5 requires at least one session/request_permission reverse request",
+    )
+    parser.add_argument(
+        "--strict-cancel-mid-answer",
+        action="store_true",
+        help="T6 requires session/cancel to be sent after answer streaming has started",
+    )
+    parser.add_argument(
+        "--cwd",
+        default=None,
+        help="optional session cwd (default: sandbox dir; folderless sessions enabled)",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="hermetic self-test against the internal mock ACP server",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print final JSON summary to stdout",
+    )
+    parser.add_argument(
+        "--_mock-server",
+        dest="mock_server",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.mock_server:
+        run_mock_server()
+        return 0
+    if args.timeout <= 0:
+        print("error: --timeout must be > 0", file=sys.stderr)
+        return 2
+    if args.self_test:
+        return run_self_test(args)
+    try:
+        case_ids = parse_cases(args.cases)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    run_id = secrets.token_hex(3)
+    binary_path = Path(args.binary).expanduser()
+    binary_label = str(binary_path.resolve()) if binary_path.exists() else str(binary_path)
+    ctx = RunContext(
+        Path(args.log_root).expanduser(),
+        run_id,
+        binary_label,
+        args.model,
+        args.timeout,
+        args.keep_sandbox,
+        args.strict_permission,
+        args.strict_cancel_mid_answer,
+        args.cwd,
+    )
+    preflight: dict[str, Any] = {"skipped": True, "ok": False}
+    results: list[CaseRecorder] = []
+    try:
+        ctx.progress(
+            f"RUN {run_id} binary={binary_label} cases={','.join(case_ids)} logDir={ctx.run_dir}"
+        )
+        if args.skip_preflight:
+            preflight = {"skipped": True, "ok": True}
+            ctx.log("PREFLIGHT skipped via --skip-preflight")
+        else:
+            preflight = run_preflight(ctx, binary_path)
+        if not preflight.get("ok"):
+            ctx.progress("PREFLIGHT FAILED: " + str(preflight.get("error")))
+            summary = build_summary(ctx, [], preflight)
+            write_artifacts(ctx, [], summary)
+            print(preflight_failure_message(preflight), file=sys.stderr)
+            if args.json:
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 2
+
+        env = build_env(ctx)
+        command = [str(binary_path), "acp"]
+        results = run_suite(ctx, command, env, case_ids)
+        summary = build_summary(ctx, results, preflight)
+        write_artifacts(ctx, results, summary)
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print_human_summary(summary)
+        return 0 if summary["failed"] == 0 else 1
+    except Exception as exc:
+        ctx.log(f"FATAL {type(exc).__name__}: {exc}")
+        try:
+            summary = build_summary(ctx, results, preflight)
+            summary["fatalError"] = f"{type(exc).__name__}: {exc}"
+            write_artifacts(ctx, results, summary)
+        except Exception as summary_exc:
+            ctx.log(f"FATAL summary write failed: {summary_exc}")
+        print(f"fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        cleanup_sandbox(ctx)
+        ctx.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
