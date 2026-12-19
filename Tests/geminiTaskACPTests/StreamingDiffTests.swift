@@ -13,6 +13,7 @@ final class StreamingDiffTests {
         testReflowKeepsTheFinalMarkdown()
         testCopyResponseFastFinishAndByteLag()
         testFollowUpGateNewRowIdentity()
+        testFollowUpGateDropsCollapsedPriorThought()
         testLiveTailRewriteThenGrowthReconciles()
         testTailHoldbackAbsorbsLiveRewrite()
         testTailHoldbackFlushesAfterDelayAndOnSettle()
@@ -666,6 +667,54 @@ final class StreamingDiffTests {
         _ = fallback.push(StreamSample(text: "hello", stopVisible: false, byteSize: 5, now: 0, hasCopyResponse: false))
         let lag = fallback.push(StreamSample(text: "hello", stopVisible: false, byteSize: 12, now: 0.4, hasCopyResponse: false))
         XCTAssertFalse(lag.finished)
+    }
+
+    func testFollowUpGateDropsCollapsedPriorThought() {
+        let baseline = TurnBaseline(
+            answerText: "ACK",
+            thoughtText: "Drafting your requested keyword response\nStoring your specific keyword for future retrieval\nStored the requested keyword securely.",
+            rowCount: 4,
+            assistantIndex: 2,
+            assistantByteSize: 41,
+            copyRowCount: 1
+        )
+        var gate = FollowUpGate()
+        let collapsed = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "ACK",
+            thoughtText: "Stored the requested keyword securely.",
+            rowCount: 4,
+            assistantIndex: 2,
+            assistantByteSize: 41,
+            stopVisible: true,
+            hasCopyResponse: true,
+            copyRowCount: 1
+        ))
+        XCTAssertEqual(collapsed.thoughtText, "")
+        XCTAssertTrue(collapsed.blocksFinish)
+
+        let mixed = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "ACK",
+            thoughtText: "Stored the requested keyword securely.\nRetrieving your requested keyword from previous communication",
+            rowCount: 5,
+            assistantIndex: 2,
+            assistantByteSize: 41,
+            stopVisible: true,
+            hasCopyResponse: true,
+            copyRowCount: 1
+        ))
+        XCTAssertEqual(mixed.thoughtText, "Retrieving your requested keyword from previous communication")
+
+        let fresh = gate.observe(baseline: baseline, sample: FollowUpSample(
+            answerText: "",
+            thoughtText: "Retrieving your requested keyword from previous communication",
+            rowCount: 6,
+            assistantIndex: 4,
+            assistantByteSize: 80,
+            stopVisible: true,
+            hasCopyResponse: false,
+            copyRowCount: 1
+        ))
+        XCTAssertEqual(fresh.thoughtText, "Retrieving your requested keyword from previous communication")
     }
 
     func testFollowUpGateNewRowIdentity() {

@@ -301,6 +301,27 @@ def find_sentinel_leaks(text: str, sentinels: list[str]) -> list[str]:
     return [s for s in sentinels if s and s in text]
 
 
+def thought_lines(text: str) -> list[str]:
+    return [line.strip() for line in (text or "").splitlines() if line.strip()]
+
+
+def first_emitted_thought(text: str) -> str:
+    lines = thought_lines(text)
+    return lines[0] if lines else ""
+
+
+def last_emitted_thought(text: str) -> str:
+    lines = thought_lines(text)
+    return lines[-1] if lines else ""
+
+
+def followup_thoughts_leak_prior_turn(prior_thoughts: str, followup_thoughts: str) -> bool:
+    """True when a follow-up starts by replaying the previous turn's last thought."""
+    prior_last = last_emitted_thought(prior_thoughts)
+    followup_first = first_emitted_thought(followup_thoughts)
+    return bool(prior_last and followup_first and followup_first == prior_last)
+
+
 def _first_diff_snippet(left: str, right: str, limit: int = 40) -> str:
     common = min(len(left), len(right))
     index = 0
@@ -1716,6 +1737,26 @@ def case_t3(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
         )
         verify_common_turnlog(rec, turn_b, [b2, e2, b1, e1, keyword, t1, t2], "t3b")
         verify_turn_trace_for(rec, turn_b, "t3b")
+        prior_thoughts = turn_a.outcome.thought or (
+            turn_a.trace.final_client_thoughts if turn_a.trace else ""
+        )
+        followup_thoughts = turn_b.outcome.thought or (
+            turn_b.trace.final_client_thoughts if turn_b.trace else ""
+        )
+        if thought_lines(prior_thoughts) and thought_lines(followup_thoughts):
+            leaked = followup_thoughts_leak_prior_turn(prior_thoughts, followup_thoughts)
+            rec.check(
+                "t3b.no_prior_turn_thought_leak",
+                not leaked,
+                "turn3bFirst="
+                f"{first_emitted_thought(followup_thoughts)!r} "
+                f"turn3aLast={last_emitted_thought(prior_thoughts)!r}",
+            )
+        else:
+            rec.soft(
+                "t3b.no_prior_turn_thought_leak",
+                "skipped: turn3a or turn3b emitted no thoughts",
+            )
     finally:
         close_session(ctx, client, sid)
 
@@ -2486,6 +2527,53 @@ def run_self_test(args: argparse.Namespace) -> int:
             "t4_thought_observed",
             by_id["T4"]["thoughtChunkCount"] >= 1,
             f"thoughtChunkCount={by_id['T4']['thoughtChunkCount']}",
+        )
+        t3_turns = by_id["T3"].get("turns") or []
+        t3a_thoughts = ""
+        t3b_thoughts = ""
+        if len(t3_turns) >= 2:
+            t3a_thoughts = str(t3_turns[0].get("traceThoughtsPreview") or "").replace("↵", "\n")
+            t3b_thoughts = str(t3_turns[1].get("traceThoughtsPreview") or "").replace("↵", "\n")
+        t3_assertions = {
+            item.get("name"): item for item in by_id["T3"].get("assertions") or []
+        }
+        leak_assertion = t3_assertions.get("t3b.no_prior_turn_thought_leak") or {}
+        check(
+            "t3_cross_turn_thought_gate_present",
+            bool(leak_assertion),
+            f"assertion={leak_assertion}",
+        )
+        check(
+            "t3_cross_turn_thought_gate_passed",
+            leak_assertion.get("passed") is True
+            and not followup_thoughts_leak_prior_turn(t3a_thoughts, t3b_thoughts),
+            f"passed={leak_assertion.get('passed')} "
+            f"t3aLast={last_emitted_thought(t3a_thoughts)!r} "
+            f"t3bFirst={first_emitted_thought(t3b_thoughts)!r}",
+        )
+        leaked_prior = (
+            "Drafting your requested keyword response\n\n"
+            "Storing your specific keyword for future retrieval\n\n"
+            "Stored the requested keyword securely."
+        )
+        leaked_followup = (
+            "Stored the requested keyword securely.\n\n"
+            "Retrieving your requested keyword from previous communication\n\n"
+            "Identified and returned the requested keyword."
+        )
+        clean_followup = (
+            "Retrieving your requested keyword from previous communication\n\n"
+            "Identified and returned the requested keyword."
+        )
+        check(
+            "t3_cross_turn_thought_gate_detects_live_leak",
+            followup_thoughts_leak_prior_turn(leaked_prior, leaked_followup),
+            "live T3 leak fixture must fail the gate",
+        )
+        check(
+            "t3_cross_turn_thought_gate_accepts_clean_followup",
+            not followup_thoughts_leak_prior_turn(leaked_prior, clean_followup),
+            "clean follow-up thoughts must pass the gate",
         )
         check(
             "trace_env_isolated",
@@ -3626,11 +3714,30 @@ class MockAcpServer:
                     answer = f"BEGIN-{token} {content} END-{token}"
             elif scenario == "recall":
                 keyword = sess["keywords"][-1] if sess["keywords"] else "KEY-missing"
+                thought_lines = [
+                    "Retrieving your requested keyword from previous communication",
+                    "Identified and returned the requested keyword.",
+                ]
+                thought_chunks = [
+                    (line if index == 0 else "\n\n" + line, f"thought-{index + 1}")
+                    for index, line in enumerate(thought_lines)
+                ]
+                thought_chars = sum(len(chunk) for chunk, _ in thought_chunks)
                 answer = f"BEGIN-{token} RECALL {keyword} END-{token}"
             elif scenario == "ack":
                 km = re.search(r"KEY-[0-9a-f]+", text)
                 keyword = km.group(0) if km else "KEY-missing"
                 sess["keywords"].append(keyword)
+                thought_lines = [
+                    "Drafting your requested keyword response",
+                    "Storing your specific keyword for future retrieval",
+                    "Stored the requested keyword securely.",
+                ]
+                thought_chunks = [
+                    (line if index == 0 else "\n\n" + line, f"thought-{index + 1}")
+                    for index, line in enumerate(thought_lines)
+                ]
+                thought_chars = sum(len(chunk) for chunk, _ in thought_chunks)
                 answer = f"BEGIN-{token} ACK {keyword} END-{token}"
             elif scenario == "thought":
                 thought_lines = [

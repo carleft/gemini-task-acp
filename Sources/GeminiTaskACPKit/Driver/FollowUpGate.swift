@@ -82,12 +82,34 @@ struct FollowUpGate: Equatable {
         let showingPrior = hasPrior && answer == baseAnswer && (sample.stopVisible || !enteredNewReply)
         let freshAnswer = !answer.isEmpty && !showingPrior
         let sawNewMessage = enteredNewReply || freshAnswer || sawStop || sawThought || newRow || newIndex || newBytes
-        let publishThought = thought == baseThought ? "" : sample.thoughtText
+        let publishThought = Self.freshThoughtText(current: sample.thoughtText, baseline: baseline.thoughtText)
         return FollowUpView(
             thoughtText: publishThought,
             markdown: showingPrior ? "" : sample.answerText,
             blocksFinish: showingPrior,
             sawNewMessage: sawNewMessage
         )
+    }
+
+    /// Gemini often collapses a finished turn to its last thought line. That line
+    /// is still the previous reply, even when it no longer equals the full baseline.
+    static func freshThoughtText(current: String, baseline: String) -> String {
+        let currentLines = thoughtLines(current)
+        if currentLines.isEmpty { return "" }
+        let baselineLines = Set(thoughtLines(baseline))
+        if baselineLines.isEmpty {
+            return current
+        }
+        let fresh = currentLines.filter { !baselineLines.contains($0) }
+        if fresh.isEmpty { return "" }
+        if fresh.count == currentLines.count { return current }
+        return fresh.joined(separator: "\n")
+    }
+
+    private static func thoughtLines(_ text: String) -> [String] {
+        text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
     }
 }
