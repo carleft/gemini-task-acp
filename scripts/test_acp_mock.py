@@ -322,12 +322,19 @@ def run_protocol(server, authorized):
     assert_chunks(updates, require_thought=True)
     check(finished["result"]["stopReason"] == "end_turn", finished)
     thoughts = thought_messages(updates)
-    check(len(thoughts) >= 2, thoughts)
-    check(len({mid for mid, _ in thoughts}) == len(thoughts), thoughts)
-    check(any("Thinking it through" in text for _, text in thoughts), thoughts)
-    check(any("Listing your T3 files..." in text for _, text in thoughts), thoughts)
-    check(not thoughts[0][1].startswith("\n"), thoughts)
-    check(all(text.startswith("\n\n") for _, text in thoughts[1:]), thoughts)
+    thought_chunks = [
+        message["params"]["update"]
+        for message in updates
+        if message["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+    ]
+    check(len(thought_chunks) >= 2, thought_chunks)
+    check(len({update["messageId"] for update in thought_chunks}) == 1, thought_chunks)
+    check(len(thoughts) == 1, thoughts)
+    thought_text = thoughts[0][1]
+    check("Thinking it through" in thought_text, thoughts)
+    check("Listing your T3 files..." in thought_text, thoughts)
+    check(not thought_text.startswith("\n"), thoughts)
+    check("\n\nListing your T3 files..." in thought_text, thoughts)
 
     server.send({
         "id": 8,
@@ -390,9 +397,15 @@ def run_protocol(server, authorized):
     check(allow_count["n"] == 1, folder_updates)
     message_text = chunk_text(folder_updates, "agent_message_chunk")
     folder_thoughts = thought_messages(folder_updates)
-    check(len(folder_thoughts) >= 2, folder_thoughts)
-    check(len({mid for mid, _ in folder_thoughts}) == len(folder_thoughts), folder_thoughts)
-    check(any("Locating your ai folder" in text for _, text in folder_thoughts), folder_thoughts)
+    folder_thought_chunks = [
+        message["params"]["update"]
+        for message in folder_updates
+        if message["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+    ]
+    check(len(folder_thought_chunks) >= 2, folder_thought_chunks)
+    check(len({update["messageId"] for update in folder_thought_chunks}) == 1, folder_thought_chunks)
+    check(len(folder_thoughts) == 1, folder_thoughts)
+    check("Locating your ai folder" in folder_thoughts[0][1], folder_thoughts)
     check("gemini-task-acp" in message_text, folder_updates)
     check("Locating" not in message_text, folder_updates)
     check("Allow access" not in message_text, folder_updates)

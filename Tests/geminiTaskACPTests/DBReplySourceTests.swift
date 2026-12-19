@@ -83,6 +83,99 @@ private final class SlowLateTailDBDriver: AgentDriver {
     func renameFailure() -> String { "" }
 }
 
+private final class SplitThought2045Driver: AgentDriver {
+    let pollInterval: TimeInterval = 0.05
+    let fastPollInterval: TimeInterval = 0.05
+    private let lock = NSLock()
+    private var polls = 0
+    private let stating = "Stating the required model identity"
+    private let drafting = "Drafting the identity reply"
+    private let provided = "Provided the required model identity information."
+    private let answer = "I am Gemini."
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        polls = 0
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_2045" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        polls += 1
+        let poll = polls
+        lock.unlock()
+        // obs 1: f31 Confirming only → empty thoughtText
+        if poll == 1 {
+            return TurnObservation(
+                thoughtText: "",
+                markdown: "",
+                stopVisible: true,
+                byteSize: 1,
+                thoughts: [],
+                activityBlockCount: 1
+            )
+        }
+        // obs 2: f21 Stating
+        if poll == 2 {
+            return TurnObservation(
+                thoughtText: stating,
+                markdown: "",
+                stopVisible: true,
+                byteSize: 2,
+                thoughts: [stating],
+                activityBlockCount: 1,
+                thoughtField21Count: 1
+            )
+        }
+        // obs 3: f21 Stating + Drafting
+        if poll == 3 {
+            return TurnObservation(
+                thoughtText: "\(stating)\n\(drafting)",
+                markdown: "",
+                stopVisible: true,
+                byteSize: 3,
+                thoughts: [stating, drafting],
+                activityBlockCount: 1,
+                thoughtField21Count: 2
+            )
+        }
+        // obs 4+: answer is out; obs 5 adds a late thought that must not emit.
+        let lateThought = poll >= 5
+        let thoughtText = lateThought ? "\(stating)\n\(drafting)\n\(provided)" : "\(stating)\n\(drafting)"
+        let thoughts = lateThought ? [stating, drafting, provided] : [stating, drafting]
+        return TurnObservation(
+            thoughtText: thoughtText,
+            markdown: answer,
+            hasCopyResponse: true,
+            stopVisible: false,
+            byteSize: 4,
+            thoughts: thoughts,
+            activityBlockCount: lateThought ? 2 : 1,
+            thoughtField21Count: 2
+        )
+    }
+    func resolveToolCard(allow: Bool) -> Bool {
+        _ = allow
+        return true
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+    func renameFailure() -> String { "" }
+}
+
 private final class Phase2TurnDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.05
     let fastPollInterval: TimeInterval = 0.05
@@ -382,6 +475,7 @@ final class DBReplySourceTests {
         try testDeliveryFailurePrivacyAndRetryableHandling()
         try testReflowConfirmationStreamingGuard()
         try testTurnExecutorReconcilesTailRewriteGrowth()
+        try test2045LateRemyStatusDoesNotSplitThoughtsAfterAnswer()
     }
 
     func testPhase2RuntimeConfig() {
@@ -503,7 +597,8 @@ final class DBReplySourceTests {
         }
         XCTAssertTrue(snapshot.thoughtText.contains(thoughtSecret))
         XCTAssertTrue(snapshot.thoughtText.contains("Reading the repository"))
-        XCTAssertTrue(snapshot.thoughtText.contains("Listed project files"))
+        XCTAssertFalse(snapshot.thoughtText.contains("Listed project files"))
+        XCTAssertFalse(snapshot.thoughtText.contains("Block summary"))
         XCTAssertEqual(snapshot.thoughtText.components(separatedBy: "\n").filter { $0 == "Reading the repository" }.count, 1)
         XCTAssertEqual(snapshot.completionSignal, .complete)
         XCTAssertEqual(snapshot.modelName, "Gemini Test")
@@ -831,6 +926,84 @@ final class DBReplySourceTests {
         )
         XCTAssertTrue(elapsed.finished, "streaming reflow guard turn should finish")
         XCTAssertFalse(elapsed.log.contains("because=reflow"), elapsed.log)
+    }
+
+    func test2045LateRemyStatusDoesNotSplitThoughtsAfterAnswer() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-db-2045-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("t3home/scratch/2026-12-19-split-thought")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("t3home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_LOG_DIR": root.path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+            "GEMINI_TASK_ACP_TRACE_CONTENT": "1",
+            "GEMINI_TASK_ACP_REPLY_SOURCE": "ax",
+        ]) {
+            let driver = SplitThought2045Driver()
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "who are you"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            XCTAssertTrue(finished != nil, "20:45 turn should finish")
+            XCTAssertNil(finished?["error"])
+
+            let updates = transport.recordedUpdates()
+            var thoughtChunks: [(id: String, text: String)] = []
+            var answerStarted = false
+            var postAnswerThoughts = 0
+            for item in updates {
+                let params = item["params"] as? [String: Any]
+                let update = params?["update"] as? [String: Any]
+                let kind = update?["sessionUpdate"] as? String
+                let content = update?["content"] as? [String: Any]
+                let text = content?["text"] as? String ?? ""
+                let messageId = update?["messageId"] as? String ?? ""
+                if kind == "agent_message_chunk" {
+                    answerStarted = true
+                } else if kind == "agent_thought_chunk" {
+                    if answerStarted {
+                        postAnswerThoughts += 1
+                    } else {
+                        thoughtChunks.append((messageId, text))
+                    }
+                }
+            }
+            XCTAssertEqual(postAnswerThoughts, 0, "late thought after the answer must be suppressed")
+            XCTAssertFalse(thoughtChunks.isEmpty, "pre-answer f21 thoughts should emit")
+            XCTAssertEqual(Set(thoughtChunks.map(\.id)).count, 1, "all thought chunks must share one messageId")
+            let joinedThoughts = thoughtChunks.map(\.text).joined()
+            XCTAssertTrue(joinedThoughts.contains("Stating the required model identity"), joinedThoughts)
+            XCTAssertTrue(joinedThoughts.contains("Drafting the identity reply"), joinedThoughts)
+            XCTAssertFalse(joinedThoughts.contains("Confirming identity as a Gemini model"), joinedThoughts)
+            XCTAssertFalse(joinedThoughts.contains("Provided the required model identity information."), joinedThoughts)
+            XCTAssertTrue(transport.recordedMessageText().contains("I am Gemini."))
+
+            let tracePath = root.appendingPathComponent("last-trace.jsonl").path
+            let traceText = (try? String(contentsOfFile: tracePath, encoding: .utf8)) ?? ""
+            XCTAssertTrue(traceText.contains("\"thoughtOrderDrift\":false") || traceText.contains("\"thoughtOrderDrift\": false"), traceText)
+        }
     }
 
     func testShouldUseLightweightAXMatrix() {

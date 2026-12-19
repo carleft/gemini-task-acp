@@ -23,6 +23,7 @@ final class StreamingDiffTests {
         testEmojiAndNewlineTailRewriteStayClean()
         testEmptyGlitchDoesNotWipeValidText()
         testGoldenTraceThoughtChunksStayDelimited()
+        test2045SplitThoughtSequenceKeepsOneMessageId()
     }
 
     func testDiffPrefixGlitchAndFinish() {
@@ -157,7 +158,7 @@ final class StreamingDiffTests {
         }), stopVisible: true)
         XCTAssertEqual(row.thoughtText, steps.joined(separator: "\n"))
 
-        // Distinct steps emit separate messageIds so ACP clients do not collapse them into one block.
+        // Distinct steps share one messageId so ACP clients render a single thinking block.
         var chunked = ThoughtStream(idPrefix: "thought-t1")
         var concatenated = ""
         func take(_ chunks: [ThoughtChunk]) {
@@ -166,7 +167,7 @@ final class StreamingDiffTests {
         let firstChunks = chunked.pushChunks("Browsing online to check current Mac mini M6 prices in China")
         XCTAssertEqual(
             firstChunks,
-            [ThoughtChunk(messageId: "thought-t1-1", text: "Browsing online to check current Mac mini M6 prices in China")]
+            [ThoughtChunk(messageId: "thought-t1", text: "Browsing online to check current Mac mini M6 prices in China")]
         )
         take(firstChunks)
         let secondChunks = chunked.pushChunks(
@@ -174,7 +175,7 @@ final class StreamingDiffTests {
         )
         XCTAssertEqual(
             secondChunks,
-            [ThoughtChunk(messageId: "thought-t1-2", text: "\n\nGoogle Search")]
+            [ThoughtChunk(messageId: "thought-t1", text: "\n\nGoogle Search")]
         )
         take(secondChunks)
         let thirdChunks = chunked.pushChunks(
@@ -182,7 +183,7 @@ final class StreamingDiffTests {
         )
         XCTAssertEqual(
             thirdChunks,
-            [ThoughtChunk(messageId: "thought-t1-3", text: "\n\nBrowsing online to find current Mac mini M6 pricing in China")]
+            [ThoughtChunk(messageId: "thought-t1", text: "\n\nBrowsing online to find current Mac mini M6 pricing in China")]
         )
         take(thirdChunks)
         XCTAssertEqual(
@@ -197,38 +198,38 @@ final class StreamingDiffTests {
                 "Searching online for December pricing details\nBrowsing JD online"
             ),
             [
-                ThoughtChunk(messageId: "thought-t1-4", text: "\n\nSearching online for December pricing details"),
-                ThoughtChunk(messageId: "thought-t1-5", text: "\n\nBrowsing JD online"),
+                ThoughtChunk(messageId: "thought-t1", text: "\n\nSearching online for December pricing details"),
+                ThoughtChunk(messageId: "thought-t1", text: "\n\nBrowsing JD online"),
             ]
         )
-        // In-place suffix growth reuses the previous step's messageId.
+        // In-place suffix growth reuses the turn's stable messageId.
         XCTAssertEqual(
             chunked.pushChunks("Browsing JD online to check December prices"),
-            [ThoughtChunk(messageId: "thought-t1-5", text: " to check December prices")]
+            [ThoughtChunk(messageId: "thought-t1", text: " to check December prices")]
         )
         // Simultaneous fold-header swap and tail-line suffix growth in one frame
-        // must still reuse the tail line's messageId instead of duplicating it.
+        // must still reuse the same turn messageId.
         XCTAssertEqual(
             chunked.pushChunks("Checking official Apple stores\nBrowsing JD online to check December prices in China"),
             [
-                ThoughtChunk(messageId: "thought-t1-6", text: "\n\nChecking official Apple stores"),
-                ThoughtChunk(messageId: "thought-t1-5", text: " in China"),
+                ThoughtChunk(messageId: "thought-t1", text: "\n\nChecking official Apple stores"),
+                ThoughtChunk(messageId: "thought-t1", text: " in China"),
             ]
         )
-        // Repeated step later gets a fresh messageId.
+        // Repeated step later still uses the same turn messageId.
         XCTAssertEqual(
             chunked.pushChunks("Google Search"),
-            [ThoughtChunk(messageId: "thought-t1-7", text: "\n\nGoogle Search")]
+            [ThoughtChunk(messageId: "thought-t1", text: "\n\nGoogle Search")]
         )
 
         // DB snapshots can drop a line and restore it; turn-wide dedup must not re-emit.
         var dbDedup = ThoughtStream(idPrefix: "thought-db", dedupAcrossTurn: true)
         XCTAssertEqual(
             dbDedup.pushChunks("Generating one hundred random numbers"),
-            [ThoughtChunk(messageId: "thought-db-1", text: "Generating one hundred random numbers")]
+            [ThoughtChunk(messageId: "thought-db", text: "Generating one hundred random numbers")]
         )
         XCTAssertEqual(dbDedup.pushChunks("Drafting 100 random numbers for your request"), [
-            ThoughtChunk(messageId: "thought-db-2", text: "\n\nDrafting 100 random numbers for your request"),
+            ThoughtChunk(messageId: "thought-db", text: "\n\nDrafting 100 random numbers for your request"),
         ])
         XCTAssertEqual(dbDedup.pushChunks("Generating one hundred random numbers"), [])
     }
@@ -1127,11 +1128,11 @@ final class StreamingDiffTests {
         let line3 = "Generated a sequence of one hundred unique random numbers."
         var stream = ThoughtStream(idPrefix: "thought-0b38f3c2", dedupAcrossTurn: true)
         let chunk1 = stream.pushChunks(line1)
-        XCTAssertEqual(chunk1, [ThoughtChunk(messageId: "thought-0b38f3c2-1", text: line1)])
+        XCTAssertEqual(chunk1, [ThoughtChunk(messageId: "thought-0b38f3c2", text: line1)])
         let chunk2 = stream.pushChunks("\(line2)\n\(line1)")
-        XCTAssertEqual(chunk2, [ThoughtChunk(messageId: "thought-0b38f3c2-2", text: "\n\n" + line2)])
+        XCTAssertEqual(chunk2, [ThoughtChunk(messageId: "thought-0b38f3c2", text: "\n\n" + line2)])
         let chunk3 = stream.pushChunks("\(line2)\n\(line1)\n\(line3)")
-        XCTAssertEqual(chunk3, [ThoughtChunk(messageId: "thought-0b38f3c2-3", text: "\n\n" + line3)])
+        XCTAssertEqual(chunk3, [ThoughtChunk(messageId: "thought-0b38f3c2", text: "\n\n" + line3)])
         let concatenated = (chunk1 + chunk2 + chunk3).map(\.text).joined()
         XCTAssertEqual(concatenated, line1 + "\n\n" + line2 + "\n\n" + line3)
         XCTAssertFalse(concatenated.contains(line1 + line2), "adjacent thoughts must not glue together")
@@ -1139,5 +1140,32 @@ final class StreamingDiffTests {
         XCTAssertEqual(concatenated.components(separatedBy: line2).count - 1, 1)
         XCTAssertEqual(concatenated.components(separatedBy: line3).count - 1, 1)
         XCTAssertEqual(stream.history, concatenated)
+    }
+
+    func test2045SplitThoughtSequenceKeepsOneMessageId() {
+        let confirming = "Confirming identity as a Gemini model"
+        let stating = "Stating the required model identity"
+        let drafting = "Drafting the identity reply"
+        let provided = "Provided the required model identity information."
+        let idPrefix = "thought-t1-2045"
+
+        var stream = ThoughtStream(idPrefix: idPrefix, dedupAcrossTurn: true)
+        // obs 1: f31 only — thoughtLines stay empty, so nothing is emitted.
+        XCTAssertEqual(stream.pushChunks(""), [])
+        // obs 2: f21 Stating arrives; f31 Confirming is not a thought.
+        XCTAssertEqual(
+            stream.pushChunks(stating),
+            [ThoughtChunk(messageId: idPrefix, text: stating)]
+        )
+        // obs 3: f21 grows with Drafting on the same messageId.
+        XCTAssertEqual(
+            stream.pushChunks("\(stating)\n\(drafting)"),
+            [ThoughtChunk(messageId: idPrefix, text: "\n\n" + drafting)]
+        )
+        XCTAssertEqual(stream.history, stating + "\n\n" + drafting)
+        XCTAssertFalse(stream.history.contains(confirming))
+        XCTAssertFalse(stream.history.contains(provided))
+        XCTAssertFalse(TurnTrace.detectThoughtOrderDrift(thoughts: [stating], seen: []))
+        XCTAssertFalse(TurnTrace.detectThoughtOrderDrift(thoughts: [stating, drafting], seen: [stating]))
     }
 }
