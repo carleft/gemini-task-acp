@@ -11,6 +11,14 @@ struct TurnObservation: Equatable {
     /// The sample is still the assistant reply from before this prompt. Never `end_turn`.
     var blocksFinish: Bool = false
     var error: String?
+    /// True when `markdown` came from the decrypted chat store rather than AX.
+    var replyFromDB: Bool = false
+    /// Metadata-only DB sample summary. Never includes reply text.
+    var dbDiagnostic: String? = nil
+    /// Completion signal decoded from the chat-store protobuf. `.unknown` for AX-only turns.
+    var dbCompletion: DBCompletionSignal = .unknown
+    /// True when observation used the lightweight AX control-plane scan (reply may still come from DB).
+    var lightweightAX: Bool = false
 }
 
 struct SessionPreparationResult: Equatable {

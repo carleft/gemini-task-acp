@@ -7,6 +7,7 @@ APP := Sources/gemini-task-acp/main.swift
 TESTS := $(shell find Tests -name '*.swift' | sort)
 OUT := .build/gemini-task-acp
 TEST_BIN := .build/gemini-task-acp-tests
+CODESIGN_IDENTITY ?= $(GEMINI_TASK_ACP_CODESIGN_IDENTITY)
 
 .PHONY: all test clean
 
@@ -14,11 +15,14 @@ all: $(OUT)
 
 $(OUT): $(KIT) $(APP)
 	mkdir -p .build
-	$(SWIFT) -O -swift-version 5 -framework Cocoa -framework ApplicationServices -lsqlite3 $(KIT) $(APP) -o $(OUT)
+	$(SWIFT) -O -swift-version 5 -framework Cocoa -framework ApplicationServices -framework Security -framework LocalAuthentication -lsqlite3 $(KIT) $(APP) -o $(OUT)
+ifneq ($(strip $(CODESIGN_IDENTITY)),)
+	./scripts/codesign-local.sh --binary $(OUT) --identity "$(CODESIGN_IDENTITY)"
+endif
 
 $(TEST_BIN): $(KIT) $(TESTS)
 	mkdir -p .build
-	$(SWIFT) -swift-version 5 -framework Cocoa -framework ApplicationServices -lsqlite3 $(KIT) $(TESTS) -o $(TEST_BIN)
+	$(SWIFT) -swift-version 5 -framework Cocoa -framework ApplicationServices -framework Security -framework LocalAuthentication -lsqlite3 $(KIT) $(TESTS) -o $(TEST_BIN)
 
 test: $(OUT) $(TEST_BIN)
 	$(TEST_BIN)

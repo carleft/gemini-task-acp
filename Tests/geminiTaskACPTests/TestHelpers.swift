@@ -64,6 +64,22 @@ final class RecordingTransport: AcpTransport {
         nil
     }
 
+    func recordedUpdates() -> [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return updates
+    }
+
+    func recordedMessageText() -> String {
+        recordedUpdates().compactMap { item -> String? in
+            let params = item["params"] as? [String: Any]
+            let update = params?["update"] as? [String: Any]
+            guard update?["sessionUpdate"] as? String == "agent_message_chunk" else { return nil }
+            let content = update?["content"] as? [String: Any]
+            return content?["text"] as? String
+        }.joined()
+    }
+
     func response(id: Any) -> [String: Any]? {
         lock.lock()
         defer { lock.unlock() }

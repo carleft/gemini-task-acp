@@ -13,6 +13,14 @@ final class StreamingDiffTests {
         testReflowKeepsTheFinalMarkdown()
         testCopyResponseFastFinishAndByteLag()
         testFollowUpGateNewRowIdentity()
+        testLiveTailRewriteThenGrowthReconciles()
+        testTailHoldbackAbsorbsLiveRewrite()
+        testTailHoldbackFlushesAfterDelayAndOnSettle()
+        testTransientTailGlitchDoesNotReflow()
+        testPersistentMildTailRewriteSettlesEqual()
+        testChineseTailRewriteThenGrowth()
+        testEmojiAndNewlineTailRewriteStayClean()
+        testEmptyGlitchDoesNotWipeValidText()
     }
 
     func testDiffPrefixGlitchAndFinish() {
@@ -33,12 +41,22 @@ final class StreamingDiffTests {
         XCTAssertEqual(seeded.delta, " world!!")
         let mild = engine.push(StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 8, now: 1.0))
         XCTAssertEqual(mild.delta, "")
-        XCTAssertEqual(mild.authoritative, "hello worldXY")
+        XCTAssertTrue(mild.ignoredGlitch)
+        XCTAssertFalse(mild.reflowed)
+        XCTAssertEqual(mild.emitted, "hello world!!")
+        XCTAssertEqual(mild.authoritative, "hello world!!")
         XCTAssertFalse(mild.finished)
+        let confirmed = engine.push(StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 8, now: 1.2))
+        XCTAssertTrue(confirmed.reflowed)
+        XCTAssertEqual(confirmed.emitted, "hello worldXY")
+        XCTAssertEqual(confirmed.authoritative, "hello worldXY")
+        XCTAssertFalse(confirmed.finished)
         let calming = engine.push(StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 8, now: 1.6))
         XCTAssertFalse(calming.finished)
+        XCTAssertEqual(calming.emitted, calming.authoritative)
         let settled = engine.push(StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 8, now: 2.2))
         XCTAssertTrue(settled.finished)
+        XCTAssertEqual(settled.emitted, settled.authoritative)
         var held = StreamingDiffEngine()
         _ = held.push(StreamSample(text: "pong", stopVisible: true, byteSize: 4, now: 0))
         let still = held.push(StreamSample(text: "pong", stopVisible: true, byteSize: 4, now: 2))
@@ -556,9 +574,10 @@ final class StreamingDiffTests {
             commitReflow: true
         )
         XCTAssertTrue(patched.reflowed)
-        XCTAssertEqual(patched.delta, "| 工程 | 简介 |\n|---|---|\n| gemini-task-acp | bridge |")
+        XCTAssertEqual(patched.delta, "\n\n" + rewritten)
         XCTAssertEqual(patched.authoritative, rewritten)
-        XCTAssertFalse(patched.delta.hasPrefix("\n\n"))
+        XCTAssertTrue(patched.delta.hasPrefix("\n\n"))
+        XCTAssertFalse(patched.delta.contains(transitional + "| 工程 |"))
 
         var late = StreamingDiffEngine()
         _ = late.push(StreamSample(text: draft, stopVisible: false, byteSize: 10, now: 0))
@@ -660,5 +679,368 @@ final class StreamingDiffTests {
         ))
         XCTAssertEqual(freshSameText.markdown, "pong")
         XCTAssertFalse(freshSameText.blocksFinish)
+    }
+
+    func testLiveTailRewriteThenGrowthReconciles() {
+        let prefix = String(repeating: "前", count: 24)
+        let staleTail = String(repeating: "甲", count: 14)
+        let rewrittenTail = String(repeating: "乙", count: 14)
+        let first = prefix + staleTail
+        XCTAssertEqual(first.count, 38)
+        func grown(_ count: Int) -> String {
+            prefix + rewrittenTail + String(repeating: "丙", count: count - 38)
+        }
+        let full = grown(238)
+        XCTAssertEqual(full.count, 238)
+        XCTAssertFalse(grown(102).hasPrefix(first))
+
+        var engine = StreamingDiffEngine()
+        var delivered = ""
+        var reflowCount = 0
+        func take(_ update: StreamUpdate) {
+            delivered += update.delta
+            if update.reflowed { reflowCount += 1 }
+        }
+
+        take(engine.push(StreamSample(text: prefix, stopVisible: true, byteSize: 24, now: 0)))
+        take(engine.push(StreamSample(text: first, stopVisible: true, byteSize: 38, now: 0.1)))
+        XCTAssertEqual(delivered, first)
+
+        let lengths = [102, 154, 206, 238]
+        var now = 0.2
+        var sawCleanReflow = false
+        for (index, length) in lengths.enumerated() {
+            let current = grown(length)
+            let update = engine.push(StreamSample(
+                text: current,
+                stopVisible: length < 238,
+                byteSize: length,
+                now: now
+            ))
+            now += 0.1
+            if index == 0 {
+                XCTAssertEqual(update.delta, "")
+                XCTAssertTrue(update.ignoredGlitch)
+                XCTAssertFalse(update.reflowed)
+                XCTAssertEqual(update.emitted, first)
+                XCTAssertEqual(update.authoritative, first)
+                XCTAssertFalse(update.finished)
+            } else {
+                XCTAssertFalse(update.delta.isEmpty, "growth to \(length) must not be swallowed")
+                if update.reflowed {
+                    XCTAssertEqual(update.delta, "\n\n" + current)
+                    sawCleanReflow = true
+                }
+                take(update)
+                XCTAssertEqual(update.emitted, current)
+                XCTAssertEqual(update.authoritative, current)
+            }
+        }
+        XCTAssertTrue(sawCleanReflow)
+        XCTAssertGreaterThan(reflowCount, 0)
+        XCTAssertEqual(engine.emitted, full)
+        XCTAssertEqual(engine.authoritative, full)
+        XCTAssertEqual(delivered, first + "\n\n" + full)
+        XCTAssertFalse(delivered.contains(first + String(repeating: "乙", count: 14)), "spliced 甲/乙 tail must not appear")
+        XCTAssertFalse(delivered.contains("hello world!!XY"))
+
+        let confirm = engine.push(StreamSample(text: full, stopVisible: false, byteSize: 238, now: now + 0.6))
+        XCTAssertEqual(confirm.emitted, confirm.authoritative)
+        XCTAssertEqual(confirm.emitted, full)
+    }
+
+    func testTailHoldbackAbsorbsLiveRewrite() {
+        let prefix = String(repeating: "前", count: 24)
+        let staleTail = String(repeating: "甲", count: 14)
+        let rewrittenTail = String(repeating: "乙", count: 14)
+        let first = prefix + staleTail
+        func grown(_ count: Int) -> String {
+            prefix + rewrittenTail + String(repeating: "丙", count: count - 38)
+        }
+        let full = grown(238)
+
+        var engine = StreamingDiffEngine(tailHoldback: 24)
+        var delivered = ""
+        var reflowCount = 0
+        func take(_ update: StreamUpdate) {
+            delivered += update.delta
+            if update.reflowed { reflowCount += 1 }
+        }
+
+        let opened = engine.push(StreamSample(text: first, stopVisible: true, byteSize: 38, now: 0, isStreaming: true))
+        take(opened)
+        XCTAssertEqual(opened.delta, String(first.prefix(14)))
+        XCTAssertEqual(opened.emitted, String(first.prefix(14)))
+        XCTAssertEqual(opened.authoritative, first)
+        XCTAssertFalse(opened.emitted == opened.authoritative)
+        XCTAssertFalse(opened.finished)
+
+        let lengths = [102, 154, 206]
+        var now = 0.1
+        for length in lengths {
+            let current = grown(length)
+            XCTAssertTrue(current.hasPrefix(engine.emitted), "holdback must keep emitted inside the stable head")
+            let update = engine.push(StreamSample(
+                text: current,
+                stopVisible: true,
+                byteSize: length,
+                now: now,
+                isStreaming: true
+            ))
+            now += 0.1
+            take(update)
+            XCTAssertFalse(update.reflowed)
+            XCTAssertEqual(update.authoritative, current)
+            XCTAssertEqual(update.emitted, String(current.prefix(current.count - 24)))
+            XCTAssertFalse(update.finished)
+        }
+
+        let done = engine.push(StreamSample(
+            text: full,
+            stopVisible: false,
+            byteSize: 238,
+            now: now,
+            isStreaming: false
+        ))
+        take(done)
+        XCTAssertFalse(done.reflowed)
+        XCTAssertEqual(done.emitted, full)
+        XCTAssertEqual(done.authoritative, full)
+        XCTAssertEqual(delivered, full)
+        XCTAssertEqual(reflowCount, 0)
+        XCTAssertFalse(delivered.contains(String(repeating: "甲", count: 14) + String(repeating: "乙", count: 14)))
+
+        var deep = StreamingDiffEngine(tailHoldback: 24)
+        let head = String(repeating: "前", count: 24) + String(repeating: "甲", count: 14)
+        var deepDelivered = deep.push(StreamSample(text: head, stopVisible: true, byteSize: 38, now: 0, isStreaming: true)).delta
+        XCTAssertEqual(deep.emitted.count, 14)
+        let rewrittenHead = "改" + String(head.dropFirst())
+        XCTAssertFalse(rewrittenHead.hasPrefix(deep.emitted))
+        let deepHeld = deep.push(StreamSample(text: rewrittenHead, stopVisible: true, byteSize: 38, now: 0.1, isStreaming: true))
+        XCTAssertEqual(deepHeld.delta, "")
+        XCTAssertTrue(deepHeld.ignoredGlitch)
+        XCTAssertFalse(deepHeld.reflowed)
+        let deepReflow = deep.push(StreamSample(text: rewrittenHead, stopVisible: true, byteSize: 38, now: 0.2, isStreaming: true))
+        deepDelivered += deepReflow.delta
+        XCTAssertTrue(deepReflow.reflowed)
+        XCTAssertEqual(deepReflow.delta, "\n\n" + rewrittenHead)
+        XCTAssertEqual(deepDelivered, String(head.prefix(14)) + "\n\n" + rewrittenHead)
+        XCTAssertFalse(deepDelivered.contains(String(head.prefix(14)) + String(rewrittenHead.dropFirst(14))))
+    }
+
+    func testTailHoldbackFlushesAfterDelayAndOnSettle() {
+        let body = String(repeating: "前", count: 24) + String(repeating: "甲", count: 14)
+        XCTAssertEqual(body.count, 38)
+
+        var delayed = StreamingDiffEngine(tailHoldback: 24, holdbackFlushDelay: 0.8)
+        let held = delayed.push(StreamSample(text: body, stopVisible: true, byteSize: 38, now: 0, isStreaming: true))
+        XCTAssertEqual(held.emitted.count, 14)
+        XCTAssertEqual(held.authoritative, body)
+        XCTAssertFalse(held.finished)
+        let stillHeld = delayed.push(StreamSample(text: body, stopVisible: true, byteSize: 38, now: 0.4, isStreaming: true))
+        XCTAssertEqual(stillHeld.delta, "")
+        XCTAssertEqual(stillHeld.emitted.count, 14)
+        let flushed = delayed.push(StreamSample(text: body, stopVisible: true, byteSize: 38, now: 0.8, isStreaming: true))
+        XCTAssertEqual(flushed.delta, String(body.dropFirst(14)))
+        XCTAssertEqual(flushed.emitted, body)
+        XCTAssertEqual(flushed.authoritative, body)
+        XCTAssertFalse(flushed.finished)
+
+        var settled = StreamingDiffEngine(tailHoldback: 24)
+        _ = settled.push(StreamSample(text: body, stopVisible: true, byteSize: 38, now: 0, isStreaming: true))
+        let ended = settled.push(StreamSample(text: body, stopVisible: false, byteSize: 38, now: 0.1, isStreaming: false))
+        XCTAssertEqual(ended.delta, String(body.dropFirst(14)))
+        XCTAssertEqual(ended.emitted, body)
+
+        var forced = StreamingDiffEngine(tailHoldback: 24)
+        _ = forced.push(StreamSample(text: body, stopVisible: true, byteSize: 38, now: 0, isStreaming: true))
+        let commit = forced.push(
+            StreamSample(text: body, stopVisible: true, byteSize: 38, now: 0.1, isStreaming: true),
+            commitReflow: true
+        )
+        XCTAssertEqual(commit.delta, String(body.dropFirst(14)))
+        XCTAssertEqual(commit.emitted, body)
+    }
+
+    func testTransientTailGlitchDoesNotReflow() {
+        let stable = "当前会话无法启动 Codex 子 agent：\n\n• T3 Code 的编完整"
+        let glitch = "当前会话无法启动 Codex 子 agent：\n\n• T3 Code 的改写"
+        XCTAssertFalse(glitch.hasPrefix(stable))
+        var engine = StreamingDiffEngine()
+        _ = engine.push(StreamSample(text: stable, stopVisible: true, byteSize: 40, now: 0))
+        let flicker = engine.push(StreamSample(text: glitch, stopVisible: true, byteSize: 40, now: 0.1))
+        XCTAssertEqual(flicker.delta, "")
+        XCTAssertTrue(flicker.ignoredGlitch)
+        XCTAssertFalse(flicker.reflowed)
+        XCTAssertEqual(flicker.emitted, stable)
+        let reverted = engine.push(StreamSample(text: stable + "后缀", stopVisible: true, byteSize: 48, now: 0.2))
+        XCTAssertEqual(reverted.delta, "后缀")
+        XCTAssertFalse(reverted.reflowed)
+        XCTAssertEqual(reverted.emitted, stable + "后缀")
+        XCTAssertEqual(reverted.authoritative, stable + "后缀")
+    }
+
+    func testPersistentMildTailRewriteSettlesEqual() {
+        var engine = StreamingDiffEngine()
+        _ = engine.push(StreamSample(text: "hello world!!", stopVisible: false, byteSize: 13, now: 0))
+        let first = engine.push(StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 13, now: 0.2))
+        XCTAssertFalse(first.reflowed)
+        XCTAssertEqual(first.emitted, "hello world!!")
+        XCTAssertFalse(first.finished)
+        let forced = engine.push(
+            StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 13, now: 0.3),
+            commitReflow: true
+        )
+        XCTAssertTrue(forced.reflowed)
+        XCTAssertEqual(forced.emitted, "hello worldXY")
+        XCTAssertEqual(forced.authoritative, "hello worldXY")
+        XCTAssertEqual(forced.delta, "\n\nhello worldXY")
+        XCTAssertEqual("hello world!!" + forced.delta, "hello world!!\n\nhello worldXY")
+        XCTAssertFalse(("hello world!!" + forced.delta).contains("hello world!!XY"))
+        let arming = engine.push(StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 13, now: 0.5))
+        XCTAssertFalse(arming.finished)
+        XCTAssertEqual(arming.emitted, arming.authoritative)
+        let settled = engine.push(StreamSample(text: "hello worldXY", stopVisible: false, byteSize: 13, now: 1.1))
+        XCTAssertTrue(settled.finished)
+        XCTAssertEqual(settled.emitted, "hello worldXY")
+        XCTAssertEqual(settled.emitted, settled.authoritative)
+    }
+
+    func testChineseTailRewriteThenGrowth() {
+        let head = "当前会话无法启动 Codex 子 agent：\n\n"
+        let first = head + "• T3 Code 的编"
+        let rewritten = head + "- T3 Code 的编排已经完成，后续步骤如下。"
+        XCTAssertFalse(rewritten.hasPrefix(first))
+        var engine = StreamingDiffEngine()
+        _ = engine.push(StreamSample(text: first, stopVisible: true, byteSize: first.count, now: 0))
+        let held = engine.push(StreamSample(text: rewritten, stopVisible: true, byteSize: rewritten.count, now: 0.1))
+        XCTAssertEqual(held.delta, "")
+        XCTAssertFalse(held.reflowed)
+        XCTAssertEqual(held.emitted, first)
+        let grown = rewritten + "请先确认工作目录。"
+        let confirmed = engine.push(StreamSample(text: grown, stopVisible: true, byteSize: grown.count, now: 0.2))
+        XCTAssertTrue(confirmed.reflowed)
+        XCTAssertEqual(confirmed.emitted, grown)
+        XCTAssertEqual(confirmed.authoritative, grown)
+        XCTAssertEqual(confirmed.delta, "\n\n" + grown)
+        let delivered = first + confirmed.delta
+        XCTAssertTrue(delivered.contains("\n\n" + grown))
+        XCTAssertFalse(delivered.contains("• T3 Code 的编**T3 Code**"))
+        XCTAssertFalse(delivered.contains(first + "- T3 Code"))
+        let settled = engine.push(StreamSample(text: grown, stopVisible: false, byteSize: grown.count, now: 0.9))
+        XCTAssertEqual(settled.emitted, settled.authoritative)
+        XCTAssertEqual(settled.emitted, grown)
+    }
+
+    func testEmojiAndNewlineTailRewriteStayClean() {
+        let family = "👨‍👩‍👧‍👦"
+        let first = "状态更新 " + family + " 完成"
+        let rewritten = "状态更新 👨‍👩‍👧 完成\n下一行"
+        XCTAssertFalse(rewritten.hasPrefix(first))
+        var engine = StreamingDiffEngine()
+        var delivered = ""
+        delivered += engine.push(StreamSample(text: first, stopVisible: true, byteSize: first.count, now: 0)).delta
+        let held = engine.push(StreamSample(text: rewritten, stopVisible: true, byteSize: rewritten.count, now: 0.1))
+        XCTAssertEqual(held.delta, "")
+        XCTAssertFalse(held.reflowed)
+        let confirmed = engine.push(StreamSample(text: rewritten, stopVisible: true, byteSize: rewritten.count, now: 0.2))
+        delivered += confirmed.delta
+        XCTAssertTrue(confirmed.reflowed)
+        XCTAssertEqual(confirmed.delta, "\n\n" + rewritten)
+        XCTAssertEqual(delivered, first + "\n\n" + rewritten)
+        XCTAssertFalse(delivered.contains(first + "\n下一行"))
+
+        let newlineFirst = "hello world\n"
+        let newlineRewrite = "hello world!"
+        var newlineEngine = StreamingDiffEngine()
+        var newlineDelivered = newlineEngine.push(
+            StreamSample(text: newlineFirst, stopVisible: false, byteSize: newlineFirst.count, now: 0)
+        ).delta
+        _ = newlineEngine.push(StreamSample(text: newlineRewrite, stopVisible: false, byteSize: newlineRewrite.count, now: 0.2))
+        let newlineForced = newlineEngine.push(
+            StreamSample(text: newlineRewrite, stopVisible: false, byteSize: newlineRewrite.count, now: 0.3),
+            commitReflow: true
+        )
+        newlineDelivered += newlineForced.delta
+        XCTAssertTrue(newlineForced.reflowed)
+        XCTAssertEqual(newlineForced.delta, "\n\n" + newlineRewrite)
+        XCTAssertEqual(newlineDelivered, newlineFirst + "\n\n" + newlineRewrite)
+
+        var heldEngine = StreamingDiffEngine(tailHoldback: 24)
+        let live = "进度 " + family + " 还在写"
+        let opened = heldEngine.push(StreamSample(text: live, stopVisible: true, byteSize: live.count, now: 0, isStreaming: true))
+        XCTAssertEqual(opened.authoritative, live)
+        XCTAssertTrue(opened.emitted.count < live.count)
+        let grown = live + "\n下一行已经稳定下来了。"
+        XCTAssertTrue(grown.hasPrefix(opened.emitted))
+        let continued = heldEngine.push(StreamSample(text: grown, stopVisible: true, byteSize: grown.count, now: 0.1, isStreaming: true))
+        XCTAssertFalse(continued.reflowed)
+        let flushed = heldEngine.push(StreamSample(text: grown, stopVisible: false, byteSize: grown.count, now: 0.2, isStreaming: false))
+        let holdbackDelivered = opened.delta + continued.delta + flushed.delta
+        XCTAssertEqual(holdbackDelivered, grown)
+        XCTAssertEqual(heldEngine.emitted, grown)
+    }
+
+    func testShortHeldReplyEmptyReadDoesNotWipeAuthoritative() {
+        let short = String(repeating: "短", count: 20)
+        XCTAssertTrue(short.count <= 24)
+        var engine = StreamingDiffEngine(tailHoldback: 24)
+        var delivered = ""
+        let opened = engine.push(StreamSample(text: short, stopVisible: true, byteSize: short.count, now: 0, isStreaming: true))
+        XCTAssertEqual(opened.emitted, "")
+        XCTAssertEqual(opened.authoritative, short)
+        XCTAssertFalse(opened.emitted == opened.authoritative)
+        delivered += opened.delta
+
+        let blank = engine.push(StreamSample(text: "", stopVisible: true, byteSize: short.count, now: 0.1, isStreaming: true))
+        XCTAssertTrue(blank.ignoredGlitch)
+        XCTAssertEqual(blank.emitted, "")
+        XCTAssertEqual(blank.authoritative, short)
+        XCTAssertEqual(blank.delta, "")
+
+        let flushed = engine.push(StreamSample(text: short, stopVisible: false, byteSize: short.count, now: 0.2, isStreaming: false))
+        XCTAssertEqual(flushed.emitted, short)
+        XCTAssertEqual(flushed.authoritative, short)
+        XCTAssertEqual(delivered + flushed.delta, short)
+        XCTAssertTrue(flushed.finished || flushed.emitted == flushed.authoritative)
+    }
+
+    func testFlushTailFlushesHeldShortReplyWhileStopVisible() {
+        let body = String(repeating: "前", count: 24) + String(repeating: "尾", count: 10)
+        var engine = StreamingDiffEngine(tailHoldback: 24)
+        let held = engine.push(StreamSample(text: body, stopVisible: true, byteSize: body.count, now: 0, isStreaming: true))
+        XCTAssertEqual(held.emitted.count, body.count - 24)
+        XCTAssertEqual(held.authoritative, body)
+        XCTAssertFalse(held.finished)
+
+        let flushed = engine.push(StreamSample(
+            text: body,
+            stopVisible: true,
+            byteSize: body.count,
+            now: 0.1,
+            isStreaming: false,
+            flushTail: true
+        ))
+        XCTAssertFalse(flushed.reflowed)
+        XCTAssertEqual(flushed.emitted, body)
+        XCTAssertEqual(flushed.authoritative, body)
+        XCTAssertEqual(flushed.delta, String(body.dropFirst(held.emitted.count)))
+        XCTAssertFalse(flushed.finished)
+    }
+
+    func testEmptyGlitchDoesNotWipeValidText() {
+        var engine = StreamingDiffEngine()
+        _ = engine.push(StreamSample(text: "完整回复正文还在继续写", stopVisible: true, byteSize: 20, now: 0))
+        let blank = engine.push(StreamSample(text: "", stopVisible: true, byteSize: 20, now: 0.1))
+        XCTAssertTrue(blank.ignoredGlitch)
+        XCTAssertEqual(blank.delta, "")
+        XCTAssertEqual(blank.emitted, "完整回复正文还在继续写")
+        XCTAssertEqual(blank.authoritative, "完整回复正文还在继续写")
+        let truncated = engine.push(StreamSample(text: "完整回复", stopVisible: true, byteSize: 8, now: 0.2))
+        XCTAssertTrue(truncated.ignoredGlitch)
+        XCTAssertEqual(truncated.emitted, "完整回复正文还在继续写")
+        let grown = engine.push(StreamSample(text: "完整回复正文还在继续写下去", stopVisible: false, byteSize: 28, now: 0.3))
+        XCTAssertEqual(grown.delta, "下去")
+        XCTAssertEqual(grown.emitted, "完整回复正文还在继续写下去")
     }
 }

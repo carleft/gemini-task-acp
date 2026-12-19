@@ -17,6 +17,27 @@ final class TurnControl {
     }
 }
 
+/// Per-turn counters for the archived diagnostic timeline. Metadata only.
+final class TurnTrace {
+    let started: Date
+    let turnId: String
+    var polls = 0
+    var answerChunks = 0
+    var thoughtChunks = 0
+    var reflows = 0
+    var thoughtLen = 0
+    var source = "ax"
+
+    init(turnId: String, started: Date = Date()) {
+        self.turnId = turnId
+        self.started = started
+    }
+
+    func elapsedMs() -> Int {
+        max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
+    }
+}
+
 extension AcpSessionServer {
     struct TurnOutcome {
         var stopReason: String?
@@ -66,7 +87,22 @@ extension AcpSessionServer {
         let firstTurn = stored.chatUUID.isEmpty
         let scratchFirstTurn = firstTurn && titles.isFolderlessSession(stored.cwd)
         let prompt = firstTurn && !scratchFirstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(text)" : text
+        let environment = ProcessInfo.processInfo.environment
+        let turnId = String(UUID().uuidString.prefix(8)).lowercased()
+        let trace = TurnTrace(turnId: turnId)
+        turnLog.begin(
+            sessionId: stored.sessionId,
+            chatUUID: stored.chatUUID,
+            prompt: text,
+            turnId: turnId,
+            replySource: RuntimeConfig.replySource(environment: environment).rawValue,
+            tailHoldback: answerTailHoldback,
+            dbSettle: RuntimeConfig.dbSettleInterval(environment: environment),
+            dbCompleteSettle: RuntimeConfig.dbCompleteSettleInterval(environment: environment),
+            dbThoughts: RuntimeConfig.dbThoughtsEnabled(environment: environment)
+        )
         let chatUUID: String
+        let sendStarted = Date()
         do {
             beginSubmit()
             defer { endSubmit() }
@@ -76,14 +112,31 @@ extension AcpSessionServer {
                 model: stored.model,
                 prompt: prompt
             )
+            let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
+            turnLog.event("send_prompt elapsedMs=\(sendMs) ok=1", dedupe: false)
             lock.lock()
             turnChatUUIDs[stored.sessionId] = chatUUID
             lock.unlock()
         } catch {
+            let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
+            turnLog.event("send_prompt elapsedMs=\(sendMs) ok=0 err=\(String(describing: error))", dedupe: false)
+            logEnd(
+                trace: trace,
+                stopReason: "failure",
+                because: "send_prompt",
+                sample: nil,
+                answer: nil
+            )
             return .failure(String(describing: error))
         }
+        turnLog.event(
+            "baseline chatUUID=\(chatUUID) dbValid=- dbIdx=- dbPK=- axCount=-",
+            dedupe: false
+        )
         if control.isCancelled() {
             _ = driver.stopConversation(chatUUID: chatUUID)
+            turnLog.event("cancel because=client", dedupe: false)
+            logEnd(trace: trace, stopReason: "cancelled", because: "client", sample: nil, answer: nil)
             return .stop("cancelled")
         }
         let now = Date().timeIntervalSince1970
@@ -104,16 +157,14 @@ extension AcpSessionServer {
         }
         sessions.upsert(stored)
         titles.checkExternalTitleAsync(sessionId: stored.sessionId)
-        turnLog.begin(sessionId: stored.sessionId, chatUUID: chatUUID, prompt: text)
 
-        let turnTag = "t\(stored.turnCount)-\(String(UUID().uuidString.prefix(8)).lowercased())"
+        let turnTag = "t\(stored.turnCount)-\(turnId)"
         var thought = ThoughtStream(idPrefix: "thought-\(turnTag)")
         let answerMessageID = "msg-\(turnTag)"
-        var answer = StreamingDiffEngine()
+        var answer = StreamingDiffEngine(tailHoldback: answerTailHoldback)
         var gate = TurnEndGate()
         var permissions = PermissionGate()
         var lastLog = Date.distantPast
-        let environment = ProcessInfo.processInfo.environment
         let turnTimeout = RuntimeConfig.turnTimeout(environment: environment)
         let errorGrace = RuntimeConfig.errorGrace(environment: environment)
         let deadline = turnTimeout.map { Date().addingTimeInterval($0) }
@@ -121,22 +172,30 @@ extension AcpSessionServer {
         while deadline.map({ Date() < $0 }) ?? true {
             if control.isCancelled() {
                 _ = driver.stopConversation(chatUUID: chatUUID)
-                turnLog.event("stopReason=cancelled because=client")
+                turnLog.event("cancel because=client", dedupe: false)
+                logEnd(trace: trace, stopReason: "cancelled", because: "client", sample: nil, answer: answer)
                 return .stop("cancelled")
             }
             let sample = driver.observation(chatUUID: chatUUID)
+            trace.polls += 1
+            trace.source = sample.replyFromDB ? "db" : "ax"
+            trace.thoughtLen = max(trace.thoughtLen, sample.thoughtText.count)
+            if trace.polls == 1 {
+                logBaseline(chatUUID: chatUUID, sample: sample)
+            }
             let now = Date().timeIntervalSince1970
-            turnLog.event(observationLine(sample))
             if Date().timeIntervalSince(lastLog) > 2 {
                 lastLog = Date()
                 StderrLog.write("observe thought=\(sample.thoughtText.count) answer=\(sample.markdown.count) copy=\(sample.hasCopyResponse) stop=\(sample.stopVisible) bytes=\(sample.byteSize) tool=\(sample.approval?.target ?? "-") error=\(sample.error ?? "-")")
             }
             if let error = sample.error {
+                turnLog.event(observationLine(sample, emittedLen: answer.emitted.count, authLen: answer.authoritative.count, held: max(0, answer.authoritative.count - answer.emitted.count)), dedupe: false)
                 let since = errorSince ?? Date()
                 if errorSince == nil { errorSince = since }
                 if Date().timeIntervalSince(since) >= errorGrace {
                     _ = driver.stopConversation(chatUUID: chatUUID)
                     turnLog.event("stopReason=failure because=error error=\(error)")
+                    logEnd(trace: trace, stopReason: "failure", because: "error", sample: sample, answer: answer)
                     return .failure(error)
                 }
                 driver.waitForNextPoll(timeout: driver.pollInterval)
@@ -144,8 +203,9 @@ extension AcpSessionServer {
             }
             errorSince = nil
             if let approval = sample.approval {
-                _ = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now)
-                turnLog.event("approval kind=\(approval.kind) title=\(approval.title)")
+                let approvalUpdate = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now, trace: trace)
+                turnLog.event(observationLine(sample, emittedLen: approvalUpdate.emitted.count, authLen: approvalUpdate.authoritative.count, held: approvalUpdate.heldChars), dedupe: false)
+                turnLog.event("approval kind=\(approval.kind)")
                 if permissions.claim(approval) {
                     beginApproval()
                     defer { endApproval() }
@@ -158,7 +218,8 @@ extension AcpSessionServer {
                         turnLog.event("click decision=reject result=\(clicked)")
                     case .cancelled:
                         _ = driver.stopConversation(chatUUID: chatUUID)
-                        turnLog.event("stopReason=cancelled because=permission")
+                        turnLog.event("cancel because=permission", dedupe: false)
+                        logEnd(trace: trace, stopReason: "cancelled", because: "permission", sample: sample, answer: answer)
                         return .stop("cancelled")
                     }
                     permissions.resolved(now: Date().timeIntervalSince1970, byteSize: sample.byteSize, answer: sample.markdown)
@@ -167,7 +228,8 @@ extension AcpSessionServer {
                 continue
             }
             permissions.cardHidden()
-            let update = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now)
+            let update = publish(sample, sessionId: stored.sessionId, answerMessageID: answerMessageID, thought: &thought, answer: &answer, now: now, trace: trace)
+            turnLog.event(observationLine(sample, emittedLen: update.emitted.count, authLen: update.authoritative.count, held: update.heldChars), dedupe: false)
             if sample.blocksFinish {
                 driver.waitForNextPoll(timeout: pollTimeout(for: sample))
                 continue
@@ -184,6 +246,9 @@ extension AcpSessionServer {
             }
             if readyToFinish(sample, update: update, gate: &gate, now: now) {
                 let finalSample = driver.observation(chatUUID: chatUUID)
+                trace.polls += 1
+                trace.source = finalSample.replyFromDB ? "db" : "ax"
+                trace.thoughtLen = max(trace.thoughtLen, finalSample.thoughtText.count)
                 let finalNow = Date().timeIntervalSince1970
                 if finalSample.blocksFinish || finalSample.approval != nil || finalSample.waitingForInput || permissions.blocksFinish(
                     cardVisible: finalSample.approval != nil,
@@ -195,16 +260,38 @@ extension AcpSessionServer {
                     driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
                     continue
                 }
-                let finalUpdate = publish(
+                var finalUpdate = publish(
                     finalSample,
                     sessionId: stored.sessionId,
                     answerMessageID: answerMessageID,
                     thought: &thought,
                     answer: &answer,
                     now: finalNow,
-                    commitReflow: true
+                    commitReflow: true,
+                    trace: trace
                 )
+                turnLog.event(observationLine(finalSample, emittedLen: finalUpdate.emitted.count, authLen: finalUpdate.authoritative.count, held: finalUpdate.heldChars), dedupe: false)
+                if needsReconcile(finalUpdate) {
+                    finalUpdate = publish(
+                        finalSample,
+                        sessionId: stored.sessionId,
+                        answerMessageID: answerMessageID,
+                        thought: &thought,
+                        answer: &answer,
+                        now: Date().timeIntervalSince1970,
+                        commitReflow: true,
+                        trace: trace
+                    )
+                    turnLog.event(observationLine(finalSample, emittedLen: finalUpdate.emitted.count, authLen: finalUpdate.authoritative.count, held: finalUpdate.heldChars), dedupe: false)
+                }
+                if needsReconcile(finalUpdate) {
+                    turnLog.event("reconcile_pending emittedLen=\(finalUpdate.emitted.count) authLen=\(finalUpdate.authoritative.count)")
+                    driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
+                    continue
+                }
                 if finalUpdate.reflowed
+                    && finalSample.replyFromDB
+                    && finalSample.dbCompletion != .streaming
                     && !finalSample.stopVisible
                     && !finalSample.blocksFinish
                     && finalSample.approval == nil
@@ -218,28 +305,55 @@ extension AcpSessionServer {
                     ) {
                     if control.isCancelled() {
                         _ = driver.stopConversation(chatUUID: chatUUID)
+                        turnLog.event("cancel because=client", dedupe: false)
+                        logEnd(trace: trace, stopReason: "cancelled", because: "client", sample: finalSample, answer: answer)
                         return .stop("cancelled")
                     }
-                    return ended(&stored, prompt: text, because: "reflow", sample: finalSample)
+                    logConfirmRead(sample: finalSample, update: finalUpdate)
+                    return ended(&stored, prompt: text, because: "reflow", sample: finalSample, answer: answer, trace: trace)
                 }
-                let changed = finalSample.markdown != sample.markdown || finalSample.thoughtText != sample.thoughtText
+                let changed = finalSample.markdown != sample.markdown
+                    || finalSample.thoughtText != sample.thoughtText
+                    || finalSample.dbCompletion != sample.dbCompletion
                 if changed || !readyToFinish(finalSample, update: finalUpdate, gate: &gate, now: finalNow) {
                     driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
                     continue
                 }
                 if control.isCancelled() {
                     _ = driver.stopConversation(chatUUID: chatUUID)
+                    turnLog.event("cancel because=client", dedupe: false)
+                    logEnd(trace: trace, stopReason: "cancelled", because: "client", sample: finalSample, answer: answer)
                     return .stop("cancelled")
                 }
-                let because = finalSample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "empty-settled"
-                    : (finalSample.hasCopyResponse ? "copy-settled" : "settled")
-                return ended(&stored, prompt: text, because: because, sample: finalSample)
+                let because: String
+                if finalSample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if finalSample.dbCompletion == .stopped {
+                        because = "db-stopped-empty"
+                    } else {
+                        because = "empty-settled"
+                    }
+                } else if finalSample.replyFromDB {
+                    switch finalSample.dbCompletion {
+                    case .complete:
+                        because = "db-complete"
+                    case .stopped:
+                        because = "db-stopped"
+                    case .streaming, .unknown:
+                        because = "db-settled"
+                    }
+                } else if finalSample.hasCopyResponse {
+                    because = "copy-settled"
+                } else {
+                    because = "settled"
+                }
+                logConfirmRead(sample: finalSample, update: finalUpdate)
+                return ended(&stored, prompt: text, because: because, sample: finalSample, answer: answer, trace: trace)
             }
             driver.waitForNextPoll(timeout: pollTimeout(for: sample))
         }
         _ = driver.stopConversation(chatUUID: chatUUID)
         turnLog.event("stopReason=failure because=timeout")
+        logEnd(trace: trace, stopReason: "failure", because: "timeout", sample: nil, answer: answer)
         return .failure("回合在 \(Self.timeoutLabel(turnTimeout ?? 0)) 秒内没有结束")
     }
     static func timeoutLabel(_ seconds: TimeInterval) -> String {
@@ -250,11 +364,14 @@ extension AcpSessionServer {
         _ stored: inout SessionRecord,
         prompt: String,
         because: String,
-        sample: TurnObservation
+        sample: TurnObservation,
+        answer: StreamingDiffEngine,
+        trace: TurnTrace
     ) -> TurnOutcome {
         stored.updatedAt = Date().timeIntervalSince1970
         sessions.upsert(stored)
-        turnLog.event("stopReason=end_turn because=\(because) \(observationLine(sample))")
+        turnLog.event("stopReason=end_turn because=\(because) \(observationLine(sample, emittedLen: answer.emitted.count, authLen: answer.authoritative.count, held: max(0, answer.authoritative.count - answer.emitted.count)))")
+        logEnd(trace: trace, stopReason: "end_turn", because: because, sample: sample, answer: answer)
         return .stop("end_turn", renamePrompt: prompt)
     }
     func pollTimeout(for sample: TurnObservation) -> TimeInterval {
@@ -307,13 +424,25 @@ extension AcpSessionServer {
                 ["optionId": "reject-once", "name": "Reject once", "kind": "reject_once"],
             ],
         ]
-        turnLog.event("session/request_permission kind=\(approval.acpKind) title=\(approval.title)")
+        let optionCount = (params["options"] as? [Any])?.count ?? 0
+        turnLog.event("permission_req session/request_permission kind=\(approval.acpKind) optionCount=\(optionCount)", dedupe: false)
+        let started = Date()
         let response = transport.sendReverseRequest(
             method: "session/request_permission",
             params: params,
             timeout: 600
         )
-        turnLog.event("outcome \(TurnLog.json(response))")
+        let elapsedMs = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
+        let decision: String
+        switch AcpCodec.permissionDecision(response) {
+        case .some(true):
+            decision = "allow"
+        case .some(false):
+            decision = "reject"
+        case .none:
+            decision = "cancelled"
+        }
+        turnLog.event("permission_res outcome kind=\(approval.acpKind) optionCount=\(optionCount) decision=\(decision) elapsedMs=\(elapsedMs)", dedupe: false)
         switch AcpCodec.permissionDecision(response) {
         case .some(true):
             return .allow
@@ -330,32 +459,70 @@ extension AcpSessionServer {
         thought: inout ThoughtStream,
         answer: inout StreamingDiffEngine,
         now: TimeInterval,
-        commitReflow: Bool = false
+        commitReflow: Bool = false,
+        trace: TurnTrace
     ) -> StreamUpdate {
         for chunk in thought.pushChunks(sample.thoughtText) {
             emit(sessionId: sessionId, kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
+            trace.thoughtChunks += 1
+            trace.thoughtLen = max(trace.thoughtLen, thought.history.count)
+            turnLog.event(
+                "emit_thought chunkLen=\(chunk.text.count) totalThought=\(thought.history.count) chunkIdx=\(trace.thoughtChunks)",
+                dedupe: false
+            )
         }
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let fastCopy = sample.hasCopyResponse
+            && !sample.replyFromDB
             && !sample.blocksFinish
             && !sample.stopVisible
             && !answerEmpty
             && sample.approval == nil
             && !sample.waitingForInput
+        let environment = ProcessInfo.processInfo.environment
+        let dbSettle = RuntimeConfig.dbSettleInterval(environment: environment)
+        let dbCompleteSettle = RuntimeConfig.dbCompleteSettleInterval(environment: environment)
+        let settle: TimeInterval
+        if sample.replyFromDB {
+            let protoFinished = sample.dbCompletion == .complete || sample.dbCompletion == .stopped
+            let reconciled = answer.emitted == answer.authoritative
+            if protoFinished && reconciled && !sample.stopVisible && !sample.waitingForInput && sample.approval == nil {
+                settle = dbCompleteSettle
+            } else {
+                settle = dbSettle
+            }
+        } else {
+            settle = 0.5
+        }
+        let flushTail = sample.approval != nil || sample.waitingForInput
+        let prevEmitted = answer.emitted.count
         let update = answer.push(StreamSample(
             text: sample.markdown,
             stopVisible: sample.stopVisible || answerEmpty || sample.approval != nil,
             byteSize: sample.byteSize,
             now: now,
-            hasCopyResponse: fastCopy
-        ), commitReflow: commitReflow)
+            hasCopyResponse: fastCopy,
+            isStreaming: (sample.stopVisible || sample.dbCompletion == .streaming)
+                && sample.approval == nil
+                && !sample.waitingForInput,
+            flushTail: flushTail
+        ), settle: settle, commitReflow: commitReflow)
+        logDiffEvents(update: update, sample: sample, prevEmitted: prevEmitted)
         if update.reflowed {
-            turnLog.event("answer_reflow chars=\(update.authoritative.count)")
+            trace.reflows += 1
         }
         if !update.delta.isEmpty {
             emit(sessionId: sessionId, kind: "agent_message_chunk", text: update.delta, messageId: answerMessageID)
+            trace.answerChunks += 1
+            turnLog.event(
+                "emit_answer chunkLen=\(update.delta.count) totalEmitted=\(update.emitted.count) authLen=\(update.authoritative.count) held=\(update.heldChars) reflow=\(update.reflowed ? 1 : 0) chunkIdx=\(trace.answerChunks)",
+                dedupe: false
+            )
         }
         return update
+    }
+    func needsReconcile(_ update: StreamUpdate) -> Bool {
+        !update.authoritative.isEmpty && update.emitted != update.authoritative
     }
     func readyToFinish(
         _ sample: TurnObservation,
@@ -363,6 +530,7 @@ extension AcpSessionServer {
         gate: inout TurnEndGate,
         now: TimeInterval
     ) -> Bool {
+        if needsReconcile(update) { return false }
         let empty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return gate.ready(
             stopVisible: sample.stopVisible,
@@ -373,10 +541,22 @@ extension AcpSessionServer {
             now: now
         )
     }
-    func observationLine(_ sample: TurnObservation) -> String {
-        let tool = sample.approval.map { "\($0.kind):\($0.title)" } ?? "-"
+    func observationLine(_ sample: TurnObservation, emittedLen: Int? = nil, authLen: Int? = nil, held: Int? = nil) -> String {
+        let source = sample.replyFromDB ? "db" : "ax"
+        let diagnostic = sample.dbDiagnostic
+        let opt = diagnosticValue(diagnostic, key: "opt")
+        let rows = diagnosticValue(diagnostic, key: "rows")
+        let deliv = diagnosticValue(diagnostic, key: "deliv")
+        let goal = diagnosticValue(diagnostic, key: "goal")
+        let comp = sample.dbCompletion == .unknown ? diagnosticValue(diagnostic, key: "comp") : sample.dbCompletion.label
+        let signal = sample.dbCompletion.label
+        let card = sample.approval?.kind ?? "-"
+        let emitted = emittedLen ?? 0
+        let auth = authLen ?? emitted
+        let heldChars = held ?? max(0, auth - emitted)
         let error = sample.error.map { " error=\($0)" } ?? ""
-        return "thoughtLen=\(sample.thoughtText.count) answerLen=\(sample.markdown.count) hasStop=\(sample.stopVisible) hasCopy=\(sample.hasCopyResponse) byteSize=\(sample.byteSize) waiting=\(sample.waitingForInput) stale=\(sample.blocksFinish) card=\(tool)\(error)"
+        let db = diagnostic.map { " db=\($0)" } ?? ""
+        return "obs opt=\(opt) src=\(source) stop=\(sample.stopVisible ? 1 : 0) comp=\(comp) signal=\(signal) deliv=\(deliv) goal=\(goal) rows=\(rows) answerLen=\(sample.markdown.count) emittedLen=\(emitted) authLen=\(auth) held=\(heldChars) thLen=\(sample.thoughtText.count) wait=\(sample.waitingForInput ? 1 : 0) card=\(card) lw=\(sample.lightweightAX ? 1 : 0)\(db)\(error)"
     }
     func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) {
         var update: [String: Any] = [
@@ -393,5 +573,86 @@ extension AcpSessionServer {
             "sessionId": sessionId,
             "update": update,
         ])
+    }
+
+    private func logBaseline(chatUUID: String, sample: TurnObservation) {
+        let diagnostic = sample.dbDiagnostic
+        let dbValid: String
+        if diagnostic == "invalid-baseline" {
+            dbValid = "0"
+        } else if sample.replyFromDB || diagnostic != nil {
+            dbValid = "1"
+        } else {
+            dbValid = "-"
+        }
+        let dbIdx = diagnosticValue(diagnostic, key: "idx")
+        let dbPK = diagnosticValue(diagnostic, key: "pk")
+        let axCount = diagnosticValue(diagnostic, key: "rows")
+        turnLog.event(
+            "baseline chatUUID=\(chatUUID) dbValid=\(dbValid) dbIdx=\(dbIdx) dbPK=\(dbPK) axCount=\(axCount)",
+            dedupe: false
+        )
+    }
+
+    private func logDiffEvents(update: StreamUpdate, sample: TurnObservation, prevEmitted: Int) {
+        if update.holding {
+            turnLog.event(
+                "diff_event kind=hold shared=\(update.sharedPrefixCount) prevEmitted=\(prevEmitted) curLen=\(sample.markdown.count)",
+                dedupe: false
+            )
+        } else if update.ignoredGlitch {
+            turnLog.event(
+                "diff_event kind=glitch curLen=\(sample.markdown.count) emittedLen=\(update.emitted.count) authLen=\(update.authoritative.count)",
+                dedupe: false
+            )
+        }
+        if update.reflowed {
+            turnLog.event(
+                "diff_event kind=reflow shared=\(update.sharedPrefixCount) prevEmitted=\(prevEmitted) curLen=\(update.authoritative.count)",
+                dedupe: false
+            )
+        }
+        if update.holdbackFlushed > 0 {
+            let reason = update.holdbackFlushReason.isEmpty ? "calm" : update.holdbackFlushReason
+            turnLog.event(
+                "diff_event kind=holdback_flush flushedChars=\(update.holdbackFlushed) reason=\(reason)",
+                dedupe: false
+            )
+        }
+    }
+
+    private func logConfirmRead(sample: TurnObservation, update: StreamUpdate) {
+        turnLog.event(
+            "confirm_read fromDB=\(sample.replyFromDB ? 1 : 0) comp=\(sample.dbCompletion.label) answerLen=\(sample.markdown.count) emittedLen=\(update.emitted.count) authLen=\(update.authoritative.count) reflowed=\(update.reflowed ? 1 : 0)",
+            dedupe: false
+        )
+    }
+
+    private func logEnd(
+        trace: TurnTrace,
+        stopReason: String,
+        because: String,
+        sample: TurnObservation?,
+        answer: StreamingDiffEngine?
+    ) {
+        let emittedLen = answer?.emitted.count ?? 0
+        let authLen = answer?.authoritative.count ?? 0
+        let thoughtLen = max(trace.thoughtLen, sample?.thoughtText.count ?? 0)
+        let src = sample.map { $0.replyFromDB ? "db" : "ax" } ?? trace.source
+        turnLog.event(
+            "end stopReason=\(stopReason) because=\(because) elapsedMs=\(trace.elapsedMs()) polls=\(trace.polls) answerChunks=\(trace.answerChunks) thoughtChunks=\(trace.thoughtChunks) reflows=\(trace.reflows) emittedLen=\(emittedLen) authLen=\(authLen) thoughtLen=\(thoughtLen) src=\(src)",
+            dedupe: false
+        )
+    }
+
+    private func diagnosticValue(_ diagnostic: String?, key: String) -> String {
+        guard let diagnostic, !diagnostic.isEmpty else { return "-" }
+        for part in diagnostic.split(separator: " ") {
+            let pair = part.split(separator: "=", maxSplits: 1)
+            if pair.count == 2, pair[0] == key {
+                return String(pair[1])
+            }
+        }
+        return "-"
     }
 }

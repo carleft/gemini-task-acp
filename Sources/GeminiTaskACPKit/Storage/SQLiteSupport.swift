@@ -65,6 +65,10 @@ final class ReadOnlySQLite {
         return String(cString: sqlite3_errmsg(db))
     }
 
+    var lastErrorCode: Int32 {
+        db.map { sqlite3_errcode($0) } ?? SQLITE_MISUSE
+    }
+
     func exec(_ sql: String) throws {
         var error: UnsafeMutablePointer<CChar>?
         let rc = sqlite3_exec(db, sql, nil, nil, &error)
@@ -112,6 +116,20 @@ final class ReadOnlySQLite {
     func columnInt64(_ statement: OpaquePointer?, _ index: Int32) -> Int64 {
         if sqlite3_column_type(statement, index) == SQLITE_NULL { return 0 }
         return sqlite3_column_int64(statement, index)
+    }
+
+    func columnBlob(_ statement: OpaquePointer?, _ index: Int32) -> Data? {
+        if sqlite3_column_type(statement, index) == SQLITE_NULL {
+            return nil
+        }
+        let length = Int(sqlite3_column_bytes(statement, index))
+        if length <= 0 {
+            return Data()
+        }
+        guard let ptr = sqlite3_column_blob(statement, index) else {
+            return Data()
+        }
+        return Data(bytes: ptr, count: length)
     }
 }
 
