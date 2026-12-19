@@ -450,6 +450,7 @@ final class DBReplySourceTests {
         try testDecryptorNoNewRowAndFirstTurn()
         try testDecryptorCacheHitAndOptBump()
         try testDecryptorMultiRowJoin()
+        try testDecryptorNormalizesParagraphBreaks()
         try testCheckDecryptMetadataOnly()
         try testSameTextFollowUpBypassesGate()
         try testTurnExecutorKeepsLateDBTail()
@@ -1098,6 +1099,58 @@ final class DBReplySourceTests {
         XCTAssertEqual(grownSnap.markdown, "step one\n\nstep two")
         XCTAssertEqual(grownSnap.pk, 22)
         XCTAssertEqual(grownSnap.rowCount, 3)
+    }
+
+    func testDecryptorNormalizesParagraphBreaks() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let raw = "第一段**加粗**。\n第二段继续。\n第三段收束。\n"
+        try fixture.insertAssistant(
+            pk: 312,
+            opt: 1,
+            chatUUID: "c_paragraphs",
+            index: 1,
+            text: raw
+        )
+        let read = fixture.decryptor.readLatestReply(chatUUID: "c_paragraphs", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let snapshot) = read else {
+            TestLog.fail("expected decrypted paragraph row, got \(read)")
+            return
+        }
+        XCTAssertEqual(snapshot.markdown, "第一段**加粗**。\n\n第二段继续。\n\n第三段收束。\n")
+        XCTAssertEqual(snapshot.markdown, MarkdownParagraphNormalizer.normalize(raw))
+
+        try fixture.insertAssistant(
+            pk: 313,
+            opt: 1,
+            chatUUID: "c_paragraphs_join",
+            index: 1,
+            text: "row one line a\nrow one line b\n"
+        )
+        try fixture.insertAssistant(
+            pk: 314,
+            opt: 1,
+            chatUUID: "c_paragraphs_join",
+            index: 2,
+            text: "```\nunclosed fence in row two\n"
+        )
+        try fixture.insertAssistant(
+            pk: 315,
+            opt: 1,
+            chatUUID: "c_paragraphs_join",
+            index: 3,
+            text: "row three prose\n"
+        )
+        let joined = fixture.decryptor.readLatestReply(chatUUID: "c_paragraphs_join", afterIndex: 0, excludingPK: nil)
+        guard case .decrypted(let joinedSnap) = joined else {
+            TestLog.fail("expected joined paragraph decrypt, got \(joined)")
+            return
+        }
+        XCTAssertEqual(
+            joinedSnap.markdown,
+            "row one line a\n\nrow one line b\n\n\n```\nunclosed fence in row two\n\n\nrow three prose\n"
+        )
+        XCTAssertTrue(joinedSnap.markdown.contains("row three prose"))
     }
 
     func testCheckDecryptMetadataOnly() throws {

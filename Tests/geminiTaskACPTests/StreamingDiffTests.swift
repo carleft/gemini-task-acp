@@ -15,6 +15,7 @@ final class StreamingDiffTests {
         test2045SplitThoughtSequenceKeepsOneMessageId()
         testLineBufferedCompletedPrefix()
         test2147LineBufferedTableAndBoldRewrite()
+        testNormalizedStreamingZeroReflow()
     }
 
     func testDiffPrefixGlitchAndFinish() {
@@ -371,6 +372,10 @@ final class StreamingDiffTests {
         XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("done\nstill typing"), "done\n")
         XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("done\nstill typing\n"), "done\n")
         XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("a\nb\n"), "a\n")
+        XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("a\n\nb"), "a\n")
+        XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("a\n\n"), "a\n")
+        XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("\n\nfoo"), "\n")
+        XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("- item 1\n\nFoo"), "- item 1\n")
     }
 
     func test2147LineBufferedTableAndBoldRewrite() {
@@ -402,7 +407,9 @@ final class StreamingDiffTests {
             isStreaming: true
         )))
         XCTAssertFalse(delivered.contains("|  |  |  |"), delivered)
-        XCTAssertEqual(engine.emitted, header)
+        // The no-reflow cap holds the extra blank line after the delimiter until
+        // the next line is known to be complete.
+        XCTAssertEqual(engine.emitted, "| 模型 | 分数 | 备注 |\n| --- | --- | --- |\n")
 
         take(engine.push(StreamSample(
             text: header + rewrittenRow,
@@ -412,7 +419,7 @@ final class StreamingDiffTests {
             isStreaming: true
         )))
         XCTAssertFalse(delivered.contains("|  |  |  |"), delivered)
-        XCTAssertEqual(engine.emitted, header)
+        XCTAssertEqual(engine.emitted, "| 模型 | 分数 | 备注 |\n| --- | --- | --- |\n")
 
         take(engine.push(StreamSample(
             text: header + rewrittenRow + unfinishedBullet,
@@ -456,5 +463,166 @@ final class StreamingDiffTests {
         XCTAssertEqual(engine.authoritative, finalText)
         XCTAssertFalse(delivered.contains("|  |  |  |"))
         XCTAssertTrue(delivered.hasSuffix(closing))
+    }
+
+    func testNormalizedStreamingZeroReflow() {
+        let paragraphs = [
+            "第一段说明当前任务的背景，并给出**关键结论**。",
+            "第二段补充约束条件，避免把软换行粘成一段。",
+            "第三段继续展开实现细节，保持段落边界清晰。",
+            "第四段收束全文，确认尾部换行仍被保留。",
+        ]
+        var progressive: [String] = []
+        var built = ""
+        for (index, paragraph) in paragraphs.enumerated() {
+            if index > 0 { built += "\n" }
+            for character in paragraph {
+                built.append(character)
+                progressive.append(built)
+            }
+            progressive.append(built + "\n")
+        }
+        assertNormalizedStreaming(rawFrames: progressive, rawFinal: paragraphs.joined(separator: "\n") + "\n")
+
+        assertNormalizedStreaming(
+            rawFrames: [
+                "- item 1\n",
+                "- item 1\nF",
+                "- item 1\nFoo",
+                "- item 1\n- item 2\n",
+            ],
+            rawFinal: "- item 1\n- item 2\n"
+        )
+        assertNormalizedStreaming(
+            rawFrames: [
+                "- item 1\n",
+                "- item 1\n ",
+                "- item 1\n  cont\n",
+            ],
+            rawFinal: "- item 1\n  cont\n"
+        )
+        assertNormalizedStreaming(
+            rawFrames: [
+                "| a | b |\n| --- | --- |\n",
+                "| a | b |\n| --- | --- |\nP",
+                "| a | b |\n| --- | --- |\nProse",
+                "| a | b |\n| --- | --- |\n| c | d |\n",
+            ],
+            rawFinal: "| a | b |\n| --- | --- |\n| c | d |\n"
+        )
+        assertNormalizedStreaming(
+            rawFrames: [
+                "ColA | ColB\n",
+                "ColA | ColB\n-",
+                "ColA | ColB\n---",
+                "ColA | ColB\n--- | ---\n",
+            ],
+            rawFinal: "ColA | ColB\n--- | ---\n"
+        )
+        assertNormalizedStreaming(
+            rawFrames: [
+                "Intro\n",
+                "Intro\n`",
+                "Intro\n``",
+                "Intro\n```",
+                "Intro\n```\n",
+                "Intro\n```\ncode",
+                "Intro\n```\ncode\n",
+                "Intro\n```\ncode\n`",
+                "Intro\n```\ncode\n``",
+                "Intro\n```\ncode\n```",
+                "Intro\n```\ncode\n```\n",
+            ],
+            rawFinal: "Intro\n```\ncode\n```\n"
+        )
+        assertNormalizedStreaming(
+            rawFrames: [
+                "alpha\n",
+                "alpha\n\n",
+                "alpha\n\n\n",
+                "alpha\n\n\nbeta\n",
+            ],
+            rawFinal: "alpha\n\n\nbeta\n"
+        )
+        assertNormalizedStreaming(
+            rawFrames: [
+                "```\n",
+                "```\n    ",
+                "```\n    `",
+                "```\n    ``",
+                "```\n    ```",
+                "```\n    ```\n",
+                "```\n    ```\nc",
+                "```\n    ```\ncode",
+                "```\n    ```\ncode\n",
+                "```\n    ```\ncode\n```",
+                "```\n    ```\ncode\n```\n",
+            ],
+            rawFinal: "```\n    ```\ncode\n```\n"
+        )
+        assertNormalizedStreaming(
+            rawFrames: [
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n>",
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n> q",
+            ],
+            rawFinal: "| A | B |\n| --- | --- |\n| 1 | 2 |\n> q | pipe\n"
+        )
+        assertNormalizedStreaming(
+            rawFrames: [
+                "<details>\n",
+                "<details>\n<summary>",
+                "<details>\n<summary>Hi</summary>\n",
+            ],
+            rawFinal: "<details>\n<summary>Hi</summary>\nBody\n</details>\n"
+        )
+        assertNormalizedStreaming(
+            rawFrames: ["line1  \n", "line1  \nl", "line1  \nli", "line1  \nline2\n"],
+            rawFinal: "line1  \nline2\n"
+        )
+    }
+
+    private func assertNormalizedStreaming(rawFrames: [String], rawFinal: String) {
+        var engine = StreamingDiffEngine()
+        var delivered = ""
+        var reflowCount = 0
+        var previousPrefix = ""
+        for (index, raw) in rawFrames.enumerated() {
+            let normalized = MarkdownParagraphNormalizer.normalize(raw)
+            let prefix = StreamingDiffEngine.completedLinesPrefix(normalized)
+            XCTAssertTrue(
+                prefix.hasPrefix(previousPrefix),
+                "completed prefix shrank at frame \(index): \(previousPrefix.debugDescription) -> \(prefix.debugDescription)"
+            )
+            previousPrefix = prefix
+            let update = engine.push(StreamSample(
+                text: normalized,
+                stopVisible: true,
+                byteSize: index + 1,
+                now: Double(index) * 0.05,
+                isStreaming: true
+            ))
+            delivered += update.delta
+            if update.reflowed { reflowCount += 1 }
+            XCTAssertFalse(update.reflowed, "reflow during streaming frame \(index)")
+            XCTAssertTrue(
+                engine.emitted.isEmpty || normalized.hasPrefix(engine.emitted),
+                "emitted is not a prefix of normalized snapshot at frame \(index)"
+            )
+        }
+        let finalNormalized = MarkdownParagraphNormalizer.normalize(rawFinal)
+        let finished = engine.push(StreamSample(
+            text: finalNormalized,
+            stopVisible: false,
+            byteSize: rawFrames.count + 1,
+            now: Double(rawFrames.count) * 0.05,
+            isStreaming: false
+        ))
+        delivered += finished.delta
+        if finished.reflowed { reflowCount += 1 }
+        XCTAssertEqual(reflowCount, 0, "expected 0 reflows, delivered=\(delivered)")
+        XCTAssertEqual(delivered, finalNormalized)
+        XCTAssertEqual(engine.emitted, finalNormalized)
+        XCTAssertEqual(engine.authoritative, finalNormalized)
     }
 }

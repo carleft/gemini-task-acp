@@ -208,11 +208,21 @@ struct StreamingDiffEngine: Equatable {
     /// Returns all completed lines before the currently-typing last line.
     /// Gemini appends a trailing `\n` to the in-progress line, so strip one
     /// trailing `\n` first, then take everything up to and including the last `\n`.
+    ///
+    /// No-reflow cap: paragraph normalization may insert a blank line before an
+    /// unfinished line (`"- item 1\n\nFoo"`). That next line can still rewrite
+    /// into a list item, table row, or fence, which would collapse the blank
+    /// line and shrink the prefix. Hold the second trailing `\n` until the next
+    /// line is complete or streaming ends.
     static func completedLinesPrefix(_ text: String) -> String {
         guard !text.isEmpty else { return "" }
         let body = text.hasSuffix("\n") ? text.dropLast() : text[...]
         guard let lastNewline = body.lastIndex(of: "\n") else { return "" }
-        return String(body[...lastNewline])
+        var prefix = String(body[...lastNewline])
+        while prefix.hasSuffix("\n\n") {
+            prefix.removeLast()
+        }
+        return prefix
     }
 
     /// `commitFinal` is the confirmation read before `end_turn`. A non-prefix body
