@@ -602,6 +602,7 @@ enum DBTurnCoordinator {
             return ax
         }
 
+        let lightweightAX = axFallback.lightweightAX
         let waitingByteSize = baselineByteSize > 0 ? baselineByteSize : metaByteSize
 
         switch result {
@@ -632,7 +633,8 @@ enum DBTurnCoordinator {
                 axWaitingForInput: waitingForInput,
                 blocksFinish: false,
                 error: surfacedError,
-                diagnostic: snapshot.diagnosticSummary
+                diagnostic: snapshot.diagnosticSummary,
+                lightweightAX: lightweightAX
             )
 
         case .noNewRow:
@@ -648,7 +650,8 @@ enum DBTurnCoordinator {
                     axWaitingForInput: waitingForInput,
                     blocksFinish: true,
                     error: nil,
-                    diagnostic: held.diagnosticSummary
+                    diagnostic: held.diagnosticSummary,
+                    lightweightAX: lightweightAX
                 )
             }
             if stopVisible {
@@ -660,7 +663,8 @@ enum DBTurnCoordinator {
                     waitingForInput: waitingForInput,
                     byteSize: waitingByteSize,
                     blocksFinish: true,
-                    diagnostic: "no-new-row"
+                    diagnostic: "no-new-row",
+                    lightweightAX: lightweightAX
                 )
             }
             if mode == .auto,
@@ -692,7 +696,8 @@ enum DBTurnCoordinator {
                 waitingForInput: waitingForInput,
                 byteSize: waitingByteSize,
                 blocksFinish: stopVisible,
-                diagnostic: "no-new-row"
+                diagnostic: "no-new-row",
+                lightweightAX: lightweightAX
             )
 
         case .transientError(let reason):
@@ -721,7 +726,8 @@ enum DBTurnCoordinator {
                     axWaitingForInput: waitingForInput,
                     fallbackByteSize: waitingByteSize,
                     error: "DB 回复暂不可用: \(reason)",
-                    diagnostic: "transient-timeout"
+                    diagnostic: "transient-timeout",
+                    lightweightAX: lightweightAX
                 )
             }
             if now - state.lastTransientLogAt >= 2 {
@@ -737,7 +743,8 @@ enum DBTurnCoordinator {
                 axWaitingForInput: waitingForInput,
                 fallbackByteSize: waitingByteSize,
                 error: nil,
-                diagnostic: "transient-error"
+                diagnostic: "transient-error",
+                lightweightAX: lightweightAX
             )
 
         case .hardFailure(let reason):
@@ -765,7 +772,8 @@ enum DBTurnCoordinator {
                 axWaitingForInput: waitingForInput,
                 fallbackByteSize: state.lastDBSnapshot?.byteSize ?? metaByteSize,
                 error: error,
-                diagnostic: "hard-failure"
+                diagnostic: "hard-failure",
+                lightweightAX: lightweightAX
             )
         }
     }
@@ -790,7 +798,8 @@ enum DBTurnCoordinator {
         axWaitingForInput: Bool,
         blocksFinish: Bool,
         error: String?,
-        diagnostic: String
+        diagnostic: String,
+        lightweightAX: Bool = false
     ) -> TurnObservation {
         TurnObservation(
             thoughtText: resolvedThoughtText(
@@ -808,7 +817,8 @@ enum DBTurnCoordinator {
             error: error,
             replyFromDB: true,
             dbDiagnostic: diagnostic,
-            dbCompletion: snapshot.completionSignal
+            dbCompletion: snapshot.completionSignal,
+            lightweightAX: lightweightAX
         )
     }
 
@@ -819,7 +829,8 @@ enum DBTurnCoordinator {
         waitingForInput: Bool,
         byteSize: Int,
         blocksFinish: Bool,
-        diagnostic: String
+        diagnostic: String,
+        lightweightAX: Bool = false
     ) -> TurnObservation {
         TurnObservation(
             thoughtText: thoughtText,
@@ -833,7 +844,8 @@ enum DBTurnCoordinator {
             error: nil,
             replyFromDB: true,
             dbDiagnostic: diagnostic,
-            dbCompletion: .unknown
+            dbCompletion: .unknown,
+            lightweightAX: lightweightAX
         )
     }
 
@@ -846,7 +858,8 @@ enum DBTurnCoordinator {
         axWaitingForInput: Bool,
         fallbackByteSize: Int,
         error: String?,
-        diagnostic: String
+        diagnostic: String,
+        lightweightAX: Bool = false
     ) -> TurnObservation {
         if let snapshot {
             return dbObservation(
@@ -858,7 +871,8 @@ enum DBTurnCoordinator {
                 axWaitingForInput: axWaitingForInput,
                 blocksFinish: true,
                 error: error,
-                diagnostic: diagnostic
+                diagnostic: diagnostic,
+                lightweightAX: lightweightAX
             )
         }
         var pending = pendingObservation(
@@ -868,7 +882,8 @@ enum DBTurnCoordinator {
             waitingForInput: axWaitingForInput,
             byteSize: fallbackByteSize,
             blocksFinish: true,
-            diagnostic: diagnostic
+            diagnostic: diagnostic,
+            lightweightAX: lightweightAX
         )
         pending.error = error
         return pending

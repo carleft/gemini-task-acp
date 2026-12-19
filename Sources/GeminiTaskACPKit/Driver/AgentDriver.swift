@@ -17,6 +17,8 @@ struct TurnObservation: Equatable {
     var dbDiagnostic: String? = nil
     /// Completion signal decoded from the chat-store protobuf. `.unknown` for AX-only turns.
     var dbCompletion: DBCompletionSignal = .unknown
+    /// True when observation used the lightweight AX control-plane scan (reply may still come from DB).
+    var lightweightAX: Bool = false
 }
 
 struct SessionPreparationResult: Equatable {
