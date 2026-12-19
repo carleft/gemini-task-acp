@@ -22,6 +22,8 @@ struct DBReplySnapshot: Equatable {
     var wasStopped: Bool = false
     var abortReasonLabel: String = "unspecified"
     var deliveryStatusLabel: String = "unspecified"
+    /// Numeric delivery-status oneof: `1` pending, `2` delivered, `3` failed.
+    var deliveryStatusCode: Int? = nil
     var hasDeliveryFailure: Bool = false
     var deliveryFailureRetryable: Bool = false
     var hasNonUserAbort: Bool = false
@@ -178,6 +180,7 @@ private struct CachedDecodedRow {
     var wasStopped: Bool
     var abortReasonLabel: String
     var deliveryStatusLabel: String
+    var deliveryStatusCode: Int?
     var hasDeliveryFailure: Bool
     var deliveryFailureRetryable: Bool
     var hasNonUserAbort: Bool
@@ -419,6 +422,7 @@ final class ChatMessageDecryptor {
             wasStopped: decoded.wasStopped,
             abortReasonLabel: decoded.abortReason.label,
             deliveryStatusLabel: decoded.deliveryStatus.label,
+            deliveryStatusCode: Self.deliveryStatusCode(decoded.deliveryStatus),
             hasDeliveryFailure: decoded.hasDeliveryFailure,
             deliveryFailureRetryable: decoded.deliveryFailureRetryable,
             hasNonUserAbort: decoded.hasNonUserAbort,
@@ -472,6 +476,7 @@ final class ChatMessageDecryptor {
             wasStopped: latest.wasStopped,
             abortReasonLabel: latest.abortReasonLabel,
             deliveryStatusLabel: latest.deliveryStatusLabel,
+            deliveryStatusCode: latest.deliveryStatusCode,
             hasDeliveryFailure: rows.contains(where: \.hasDeliveryFailure),
             deliveryFailureRetryable: rows.last(where: \.hasDeliveryFailure)?.deliveryFailureRetryable ?? false,
             hasNonUserAbort: rows.contains(where: \.hasNonUserAbort),
@@ -481,6 +486,26 @@ final class ChatMessageDecryptor {
             goalStatusLabel: latest.goalStatusLabel,
             modelName: latest.modelName
         )
+    }
+
+    static func deliveryStatusCode(_ status: ChatMessageDeliveryStatus) -> Int? {
+        switch status {
+        case .unspecified:
+            return nil
+        case .pending:
+            return 1
+        case .delivered:
+            return 2
+        case .failed:
+            return 3
+        }
+    }
+
+    static func unknownVarintsSummary(_ varints: [UInt64: UInt64]) -> String? {
+        if varints.isEmpty { return nil }
+        return varints.keys.sorted().map { key in
+            "\(key):\(varints[key] ?? 0)"
+        }.joined(separator: ",")
     }
 
     private func combinedThoughtText(_ rows: [CachedDecodedRow]) -> String {
@@ -818,7 +843,25 @@ enum DBTurnCoordinator {
             replyFromDB: true,
             dbDiagnostic: diagnostic,
             dbCompletion: snapshot.completionSignal,
-            lightweightAX: lightweightAX
+            lightweightAX: lightweightAX,
+            thoughts: resolvedThoughtText(
+                snapshot: snapshot,
+                axThoughtText: axThoughtText,
+                dbThoughtsEnabled: dbThoughtsEnabled
+            )
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty },
+            deliveryStatus: snapshot.deliveryStatusCode,
+            wasStopped: snapshot.wasStopped,
+            abortReason: snapshot.abortReasonLabel == "unspecified" ? nil : snapshot.abortReasonLabel,
+            activityBlockCount: snapshot.activityBlockCount,
+            operationCount: snapshot.thoughtField19Count,
+            hasToolConsentBlock: snapshot.hasToolConsentBlock,
+            hasTaskArtifacts: snapshot.hasTaskArtifacts,
+            rowCount: snapshot.rowCount,
+            latestRowPK: snapshot.pk,
+            unknownVarints: ChatMessageDecryptor.unknownVarintsSummary(snapshot.topLevelVarints)
         )
     }
 

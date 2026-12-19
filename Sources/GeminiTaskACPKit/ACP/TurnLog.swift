@@ -59,12 +59,13 @@ final class TurnLog {
         tailHoldback: Int,
         dbSettle: TimeInterval,
         dbCompleteSettle: TimeInterval,
-        dbThoughts: Bool
+        dbThoughts: Bool,
+        startedAt: Date = Date()
     ) {
         gate.lock()
         defer { gate.unlock() }
         previous = ""
-        turnStartedAt = Date()
+        turnStartedAt = startedAt
         let shortId = Self.shortTurnId(turnId)
         let stamp = Self.archiveStamp(turnStartedAt ?? Date())
         let turnsDir = (logDir as NSString).appendingPathComponent("turns")

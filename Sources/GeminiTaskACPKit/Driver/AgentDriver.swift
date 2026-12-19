@@ -19,6 +19,21 @@ struct TurnObservation: Equatable {
     var dbCompletion: DBCompletionSignal = .unknown
     /// True when observation used the lightweight AX control-plane scan (reply may still come from DB).
     var lightweightAX: Bool = false
+    /// Thought summary lines currently observed. Empty for AX-only samples that only carry `thoughtText`.
+    var thoughts: [String] = []
+    /// Numeric delivery-status oneof: `1` pending, `2` delivered, `3` failed. `nil` when unknown or AX.
+    var deliveryStatus: Int? = nil
+    var wasStopped: Bool = false
+    var abortReason: String? = nil
+    var activityBlockCount: Int = 0
+    /// Message-tree (`f19`) instance count from the decrypted chat row.
+    var operationCount: Int = 0
+    var hasToolConsentBlock: Bool = false
+    var hasTaskArtifacts: Bool = false
+    var rowCount: Int = 0
+    var latestRowPK: Int64? = nil
+    /// Compact `field:value` list of top-level protobuf varints. Never includes reply text.
+    var unknownVarints: String? = nil
 }
 
 struct SessionPreparationResult: Equatable {

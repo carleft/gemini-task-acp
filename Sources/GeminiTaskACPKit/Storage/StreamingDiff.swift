@@ -31,6 +31,13 @@ struct StreamUpdate: Equatable {
     var holdbackFlushReason: String = ""
     /// Shared prefix length between the previously emitted body and the current sample.
     var sharedPrefixCount: Int = 0
+    /// Exact withheld suffix when `emitted` is a prefix of `authoritative`; otherwise empty.
+    var heldTail: String {
+        if emitted.count < authoritative.count && authoritative.hasPrefix(emitted) {
+            return String(authoritative.dropFirst(emitted.count))
+        }
+        return ""
+    }
 }
 
 /// Prefix diffs for the last assistant row.
