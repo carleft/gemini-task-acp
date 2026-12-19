@@ -1,0 +1,521 @@
+import Foundation
+import SQLite3
+
+final class AcpServerTests {
+    func runAll() throws {
+        try testTurnTimeoutIsOptionalAndConfigurable()
+        try testPersistentObservationErrorEndsTurnAfterGrace()
+        try testTransientObservationErrorDoesNotEndTurn()
+        try testStoreQueries()
+        testNewEnvPrefixWins()
+        testTurnTimeoutAndErrorGraceConfiguration()
+        testModelCatalogOrderAndOverride()
+        try testPrepareSessionOnNewAndResumeReturnsLiveModels()
+        testAcpNegotiationAndPromptText()
+        testPermissionDecision()
+        testDoctorReportsSignedOutState()
+        try testTurnLogRollsAndReplaces()
+        try testTurnLogSerializesConcurrentWrites()
+        try testStoreMaxRowIDAndAfterRowID()
+        try testEventMonitorAndWALWatcherWakeup()
+        try testWALWatcherReentrantDeinitDoesNotDeadlock()
+    }
+
+    func testTurnTimeoutIsOptionalAndConfigurable() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-timeout-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("t3home/scratch/2026-12-18-timeout")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("t3home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "0.3",
+        ]) {
+            let driver = MockAgentDriver()
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "[mock-stall]"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            let message = (finished?["error"] as? [String: Any])?["message"] as? String ?? ""
+            XCTAssertTrue(message.contains("0.3 秒"), message)
+        }
+    }
+
+    func testPersistentObservationErrorEndsTurnAfterGrace() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-error-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("t3home/scratch/2026-12-18-error")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("t3home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_ERROR_GRACE": "0.2",
+        ]) {
+            let driver = MockAgentDriver()
+            driver.setObservationError("Gemini 不可用")
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "hello"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            let message = (finished?["error"] as? [String: Any])?["message"] as? String ?? ""
+            XCTAssertEqual(message, "Gemini 不可用")
+        }
+    }
+
+    func testTransientObservationErrorDoesNotEndTurn() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-transient-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("t3home/scratch/2026-12-18-transient")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("t3home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_ERROR_GRACE": "5.0",
+        ]) {
+            let driver = MockAgentDriver()
+            driver.setObservationError("没有主窗口")
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "hello"]]],
+            ])
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.1) {
+                driver.setObservationError(nil)
+            }
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            let stopReason = (finished?["result"] as? [String: Any])?["stopReason"] as? String
+            XCTAssertEqual(stopReason, "end_turn")
+        }
+    }
+
+    func testStoreQueries() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-\(UUID().uuidString).store")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZENCRYPTEDPROTOBYTES BLOB);
+        CREATE TABLE ZCHATMESSAGESTOREDMODEL (
+          ZCHATUUID TEXT, ZISUSERTURN INTEGER, ZMESSAGEINDEX INTEGER, ZBYTESIZE INTEGER, ZENCRYPTEDPROTOBYTES BLOB
+        );
+        INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_old', '', NULL);
+        INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_new', 'c_robin', NULL);
+        INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('c_new', 1, 1, 10, NULL);
+        INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('c_new', 0, 2, 20, NULL);
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let reader = try ChatStoreReader(path: url.path)
+        XCTAssertEqual(try reader.latestChatUUID(), Optional("c_new"))
+        XCTAssertEqual(try reader.messageCount(chatUUID: "c_new"), 2)
+        XCTAssertEqual(try reader.messageCount(chatUUID: "missing"), 0)
+        let recent = try reader.recentChats(limit: 1)
+        XCTAssertEqual(recent, [ChatIDRow(chatUUID: "c_new", robinConversationID: "c_robin")])
+    }
+
+    func testNewEnvPrefixWins() {
+        let resolved = AccountResolver.resolveStore(
+            home: "/tmp/unused-home",
+            environment: [
+                "GEMINI_TASK_ACP_CHAT_STORE": "/tmp/new.store",
+                "GEMDEX_CHAT_STORE": "/tmp/old.store",
+                "GEMINI_TASK_ACP_USER_ALIAS": "user-new",
+                "GEMDEX_USER_ALIAS": "user-old",
+            ]
+        )
+        XCTAssertEqual(resolved.path, "/tmp/new.store")
+        XCTAssertEqual(resolved.alias, "user-new")
+        XCTAssertEqual(resolved.aliasSource, "GEMINI_TASK_ACP_USER_ALIAS")
+    }
+
+    func testTurnTimeoutAndErrorGraceConfiguration() {
+        XCTAssertNil(RuntimeConfig.turnTimeout(environment: [:]))
+        XCTAssertNil(RuntimeConfig.turnTimeout(environment: ["GEMINI_TASK_ACP_TURN_TIMEOUT": "0"]))
+        XCTAssertNil(RuntimeConfig.turnTimeout(environment: ["GEMINI_TASK_ACP_TURN_TIMEOUT": "-5"]))
+        XCTAssertEqual(RuntimeConfig.turnTimeout(environment: ["GEMINI_TASK_ACP_TURN_TIMEOUT": "600"]), 600)
+        XCTAssertEqual(RuntimeConfig.turnTimeout(environment: ["GEMDEX_TURN_TIMEOUT": "30"]), 30)
+        XCTAssertEqual(RuntimeConfig.errorGrace(environment: [:]), 15)
+        XCTAssertEqual(RuntimeConfig.errorGrace(environment: ["GEMINI_TASK_ACP_ERROR_GRACE": "2.5"]), 2.5)
+        XCTAssertEqual(RuntimeConfig.errorGrace(environment: ["GEMINI_TASK_ACP_ERROR_GRACE": "0"]), 0)
+        XCTAssertEqual(RuntimeConfig.errorGrace(environment: ["GEMINI_TASK_ACP_ERROR_GRACE": "-1"]), 15)
+        XCTAssertEqual(RuntimeConfig.errorGrace(environment: ["GEMINI_TASK_ACP_ERROR_GRACE": "abc"]), 15)
+    }
+
+    func testModelCatalogOrderAndOverride() {
+        XCTAssertEqual(ModelCatalog.names(current: "Neon", environment: [:]), ["Neon", "Hydrogen"])
+        XCTAssertEqual(ModelCatalog.names(current: "Hydrogen", environment: [:]), ["Hydrogen", "Neon"])
+        XCTAssertEqual(ModelCatalog.names(current: "Fast", environment: [:]), ["Fast", "Neon", "Hydrogen"])
+        XCTAssertEqual(
+            ModelCatalog.names(current: "Neon", environment: ["GEMINI_TASK_ACP_MODELS": "Flash, Neon, flash"]),
+            ["Neon", "Flash"]
+        )
+        XCTAssertEqual(
+            ModelCatalog.names(current: nil, environment: ["GEMINI_TASK_ACP_MODELS": "Pro"]),
+            ["Pro"]
+        )
+        XCTAssertEqual(
+            ModelCatalog.names(current: "Neon", discovered: ["Neon", "Helium"], environment: [:]),
+            ["Neon", "Helium"]
+        )
+        XCTAssertEqual(
+            ModelCatalog.names(current: "Helium", discovered: ["Neon", "Helium"], environment: [:]),
+            ["Helium", "Neon"]
+        )
+        XCTAssertEqual(
+            ModelCatalog.names(current: "Neon", discovered: ["Neon", "Helium"], environment: ["GEMINI_TASK_ACP_MODELS": "Flash"]),
+            ["Neon", "Flash"]
+        )
+        let state = ModelCatalog.state(selected: "Hydrogen", environment: [:])
+        let option = state.configOptions[0]
+        XCTAssertEqual(option["id"] as? String, "model")
+        XCTAssertEqual(option["category"] as? String, "model")
+        XCTAssertEqual(option["type"] as? String, "select")
+        XCTAssertEqual(option["currentValue"] as? String, "Hydrogen")
+        XCTAssertEqual(state.models["currentModelId"] as? String, "Hydrogen")
+    }
+
+    func testPrepareSessionOnNewAndResumeReturnsLiveModels() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-prepare-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let t3Home = root.appendingPathComponent("t3home")
+        let scratchCwd = t3Home.appendingPathComponent("scratch/2026-12-19-prep")
+        let workspaceCwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: scratchCwd, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: workspaceCwd, withIntermediateDirectories: true)
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        withEnvironment([
+            "T3CODE_HOME": t3Home.path,
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_PREWARM": "1",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+        ]) {
+            let driver = MockAgentDriver()
+            driver.setMockModels(available: ["Neon", "Helium"], current: "Neon")
+            let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+
+            // 1. session/new prepares New Chat + Task mode and returns live probed models immediately.
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": scratchCwd.path, "mcpServers": []],
+            ])
+            let created = transport.response(id: 2)
+            let createdResult = created?["result"] as? [String: Any]
+            let newSessionId = createdResult?["sessionId"] as? String ?? ""
+            XCTAssertFalse(newSessionId.isEmpty)
+            let createdModels = (createdResult?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
+            XCTAssertEqual(createdModels.compactMap { $0["modelId"] as? String }, ["Neon", "Helium"])
+            XCTAssertEqual((createdResult?["models"] as? [String: Any])?["currentModelId"] as? String, "Neon")
+            XCTAssertEqual(driver.recordedSessionPreparations().count, 1)
+            XCTAssertEqual(driver.recordedSessionPreparations()[0].existingChatUUID, "")
+            XCTAssertEqual(driver.recordedSessionPreparations()[0].mountDir, "")
+
+            // 2. Unauthorized non-scratch session/new still prepares empty New Chat + Task mode to probe models.
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/new",
+                "params": ["cwd": workspaceCwd.path, "mcpServers": []],
+            ])
+            XCTAssertEqual(driver.recordedSessionPreparations().count, 2)
+            XCTAssertEqual(driver.recordedSessionPreparations()[1].existingChatUUID, "")
+            XCTAssertEqual(driver.recordedSessionPreparations()[1].mountDir, "")
+
+            // 3. session/resume on an existing chat focuses that chatUUID and returns live probed models.
+            let existing = SessionRecord(
+                sessionId: "sess_existing",
+                chatUUID: "chat-abc-123",
+                cwd: FolderAuthResolver.canonical(scratchCwd.path),
+                mountDir: nil,
+                model: "Neon",
+                title: "Existing",
+                createdAt: 1,
+                updatedAt: 1,
+                turnCount: 2
+            )
+            store.upsert(existing)
+            driver.setMockModels(available: ["Helium", "Neon"], current: "Helium")
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/resume",
+                "params": ["sessionId": "sess_existing"],
+            ])
+            let resumed = transport.response(id: 4)
+            let resumedResult = resumed?["result"] as? [String: Any]
+            let resumedModels = (resumedResult?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
+            XCTAssertEqual(resumedModels.compactMap { $0["modelId"] as? String }, ["Neon", "Helium"])
+            XCTAssertEqual(driver.recordedSessionPreparations().count, 3)
+            XCTAssertEqual(driver.recordedSessionPreparations()[2].existingChatUUID, "chat-abc-123")
+            XCTAssertEqual(driver.recordedSessionPreparations()[2].mountDir, "")
+            XCTAssertEqual(driver.recordedSessionPreparations()[2].model, "Neon")
+            // Confirm prewarmed new-task list does not record existing-chat resumes.
+            XCTAssertEqual(driver.recordedPrewarms().count, 2)
+
+            // 4. session/set_config_option keeps the live probed model list instead of reverting to builtInTiers.
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/set_config_option",
+                "params": ["sessionId": "sess_existing", "configId": "model", "value": "Helium"],
+            ])
+            let switched = transport.response(id: 5)
+            let switchedModels = ((switched?["result"] as? [String: Any])?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
+            XCTAssertEqual(switchedModels.compactMap { $0["modelId"] as? String }, ["Helium", "Neon"])
+        }
+    }
+
+    func testAcpNegotiationAndPromptText() {
+        XCTAssertEqual(AcpCodec.negotiatedVersion(2), 1)
+        XCTAssertEqual(AcpCodec.negotiatedVersion(1), 1)
+        XCTAssertEqual(AcpCodec.negotiatedVersion(0), 1)
+        let result = AcpCodec.initializeResult(requestedVersion: 2)
+        XCTAssertEqual(result["protocolVersion"] as? Int, 1)
+        let info = result["agentInfo"] as? [String: Any]
+        XCTAssertEqual(info?["name"] as? String, "gemini-task-acp")
+        XCTAssertEqual(info?["version"] as? String, "0.1.0")
+        let capabilities = result["agentCapabilities"] as? [String: Any]
+        XCTAssertEqual(capabilities?["loadSession"] as? Bool, false)
+        let prompt = capabilities?["promptCapabilities"] as? [String: Any]
+        let sessionCaps = capabilities?["sessionCapabilities"] as? [String: Any]
+        let titleCap = sessionCaps?["title"] as? [String: Any]
+        XCTAssertEqual(titleCap?.isEmpty, true)
+        XCTAssertEqual(prompt?["image"] as? Bool, false)
+        XCTAssertEqual(prompt?["audio"] as? Bool, false)
+        XCTAssertEqual(prompt?["embeddedContext"] as? Bool, true)
+        let methods = result["authMethods"] as? [Any]
+        XCTAssertEqual(methods?.count, 0)
+        let blocks: [Any] = [
+            ["type": "text", "text": "hello"],
+            ["type": "resource", "resource": ["uri": "file:///tmp/a.py", "text": "print(1)"]],
+            ["type": "resource_link", "uri": "file:///tmp/b.py", "name": "b.py"],
+        ]
+        XCTAssertEqual(AcpCodec.promptText(blocks), "hello\n\nprint(1)\n\nb.py file:///tmp/b.py")
+    }
+
+    func testPermissionDecision() {
+        let allow = AcpCodec.permissionDecision([
+            "result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]],
+        ])
+        XCTAssertTrue(allow == true)
+        let allowKind = AcpCodec.permissionDecision([
+            "result": ["outcome": "allow_once"],
+        ])
+        XCTAssertTrue(allowKind == true)
+        let reject = AcpCodec.permissionDecision([
+            "result": ["outcome": ["outcome": "selected", "optionId": "reject-once"]],
+        ])
+        XCTAssertTrue(reject == false)
+        XCTAssertNil(AcpCodec.permissionDecision([
+            "result": ["outcome": ["outcome": "cancelled"]],
+        ]))
+        XCTAssertNil(AcpCodec.permissionDecision(nil))
+    }
+
+    func testDoctorReportsSignedOutState() {
+        var report = EnvironmentReport()
+        report.accessibilityTrusted = true
+        report.geminiInstalled = true
+        report.geminiRunning = true
+        report.mainWindow = true
+        report.storeReadable = true
+        XCTAssertTrue(report.ready)
+        report.geminiSignedIn = false
+        XCTAssertFalse(report.ready)
+        XCTAssertEqual(report.jsonObject()["geminiSignedIn"] as? Bool, false)
+        XCTAssertTrue(report.text().contains("登录: 未登录"))
+        report.geminiSignedIn = true
+        XCTAssertTrue(report.ready)
+        XCTAssertTrue(report.text().contains("登录: 已登录"))
+    }
+
+    func testTurnLogRollsAndReplaces() throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gemini-task-acp-log-\(UUID().uuidString).log").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": path])
+        log.begin(sessionId: "sess", chatUUID: "c_1", prompt: "first\nline")
+        log.event("approval kind=folder title=Allow access to AI")
+        log.event("approval kind=folder title=Allow access to AI")
+        var text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertEqual(text.components(separatedBy: "\n").filter { !$0.isEmpty }.count, 2)
+        log.begin(sessionId: "sess", chatUUID: "c_7a79c3593fb987dd", prompt: "看下我电脑上的ai项目")
+        text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(text.contains("c_7a79c3593fb987dd"))
+        XCTAssertFalse(text.contains("first line"))
+        for index in 0..<210 {
+            log.event("thoughtLen=\(index) answerLen=0 hasStop=true hasCopy=false byteSize=1")
+        }
+        text = try String(contentsOfFile: path, encoding: .utf8)
+        let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(lines.count, 200)
+        XCTAssertTrue(text.contains("thoughtLen=209"))
+    }
+
+    func testTurnLogSerializesConcurrentWrites() throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gemini-task-acp-log-\(UUID().uuidString).log").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": path])
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "turn-log-race", attributes: .concurrent)
+        for index in 0..<48 {
+            group.enter()
+            queue.async {
+                if index % 8 == 0 {
+                    log.begin(sessionId: "sess", chatUUID: "c_\(index)", prompt: "prompt \(index)")
+                }
+                log.event("event \(index) answerLen=\(index)")
+                group.leave()
+            }
+        }
+        group.wait()
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertFalse(lines.isEmpty)
+        XCTAssertTrue(lines.count <= 200)
+    }
+
+    func testStoreMaxRowIDAndAfterRowID() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-rowid-\(UUID().uuidString).store")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZENCRYPTEDPROTOBYTES BLOB);
+        INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_1', '', NULL);
+        INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_2', '', NULL);
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let reader = try ChatStoreReader(path: url.path)
+        let before = try reader.maxChatRowID()
+        XCTAssertEqual(before, 2)
+        XCTAssertNil(try reader.latestChatUUID(afterRowID: before))
+        XCTAssertEqual(sqlite3_exec(db, "INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_3', '', NULL);", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(try reader.latestChatUUID(afterRowID: before), Optional("c_3"))
+    }
+
+    func testEventMonitorAndWALWatcherWakeup() throws {
+        let monitor = AXEventMonitor()
+        defer { monitor.stop() }
+        let gen = monitor.currentGeneration()
+        let started = CFAbsoluteTimeGetCurrent()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.04) {
+            monitor.signal()
+        }
+        let woke = monitor.wait(after: gen, timeout: 1.5, coalesce: 0.005)
+        let elapsed = CFAbsoluteTimeGetCurrent() - started
+        XCTAssertTrue(woke)
+        XCTAssertTrue(elapsed < 0.6, "expected fast wakeup, took \(elapsed)s")
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-wal-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storePath = dir.appendingPathComponent("ChatInfo2.store").path
+        let walPath = storePath + "-wal"
+        FileManager.default.createFile(atPath: storePath, contents: Data())
+        FileManager.default.createFile(atPath: walPath, contents: Data())
+        let walSignal = DispatchSemaphore(value: 0)
+        let watcher = WALWatcher {
+            walSignal.signal()
+        }
+        defer { watcher.stop() }
+        watcher.watch(storePath: storePath)
+        usleep(40_000)
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: walPath))
+        handle.seekToEndOfFile()
+        handle.write(Data("wal-frame".utf8))
+        try handle.close()
+        XCTAssertEqual(walSignal.wait(timeout: .now() + 1.0), .success)
+    }
+
+    func testWALWatcherReentrantDeinitDoesNotDeadlock() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-wal-deinit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storePath = dir.appendingPathComponent("ChatInfo2.store").path
+        let walPath = storePath + "-wal"
+        FileManager.default.createFile(atPath: storePath, contents: Data())
+        FileManager.default.createFile(atPath: walPath, contents: Data())
+
+        let done = DispatchSemaphore(value: 0)
+        var holder: WALWatcher?
+        holder = WALWatcher {
+            // Releasing the last reference inside the watcher's own queue must not deadlock in deinit -> stop().
+            holder = nil
+            done.signal()
+        }
+        holder?.watch(storePath: storePath)
+        usleep(40_000)
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: walPath))
+        handle.seekToEndOfFile()
+        handle.write(Data("trigger".utf8))
+        try handle.close()
+        XCTAssertEqual(done.wait(timeout: .now() + 1.5), .success)
+    }
+}

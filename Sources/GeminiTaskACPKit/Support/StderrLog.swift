@@ -1,0 +1,34 @@
+import Darwin
+import Foundation
+
+/// Thread-safe stderr writer backed by `Darwin.write`.
+/// Never throws and ignores `SIGPIPE` so a closed stderr pipe cannot terminate the process.
+enum StderrLog {
+    private static let ignoreSIGPIPE: Void = {
+        signal(SIGPIPE, SIG_IGN)
+    }()
+    /// One lock covers a whole line so concurrent chunks cannot interleave on stderr.
+    private static let lock = NSLock()
+
+    static func write(_ message: String, prefixed: Bool = true) {
+        _ = ignoreSIGPIPE
+        let text = prefixed ? "\(Product.name): \(message)\n" : "\(message)\n"
+        let line = Data(text.utf8)
+        lock.lock()
+        defer { lock.unlock() }
+        line.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let wrote = Darwin.write(STDERR_FILENO, base.advanced(by: offset), raw.count - offset)
+                if wrote > 0 {
+                    offset += wrote
+                } else if wrote < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+    }
+}

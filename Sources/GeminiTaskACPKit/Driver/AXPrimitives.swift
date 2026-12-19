@@ -1,0 +1,538 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+struct AXNodeValues {
+    var role: String
+    var identifier: String
+    var title: String
+    var description: String
+    var value: String
+    var frame: CGRect?
+    var children: [AXUIElement]
+}
+
+private let batchedNodeAttributes: CFArray = [
+    kAXRoleAttribute,
+    "AXIdentifier",
+    kAXTitleAttribute,
+    kAXDescriptionAttribute,
+    kAXValueAttribute,
+    kAXPositionAttribute,
+    kAXSizeAttribute,
+    kAXChildrenAttribute,
+] as CFArray
+
+private let frameAttributes: CFArray = [
+    kAXPositionAttribute,
+    kAXSizeAttribute,
+] as CFArray
+
+private let windowAttributes: CFArray = [
+    kAXSubroleAttribute,
+    "AXIdentifier",
+    kAXPositionAttribute,
+    kAXSizeAttribute,
+    kAXMainAttribute,
+    kAXTitleAttribute,
+] as CFArray
+
+private func isAXErrorValue(_ object: AnyObject) -> Bool {
+    let ref = object as CFTypeRef
+    guard CFGetTypeID(ref) == AXValueGetTypeID() else { return false }
+    return AXValueGetType(ref as! AXValue) == .axError
+}
+
+func axCopyMultiple(_ element: AXUIElement, attributes: CFArray, timeout: Float = 1.5) -> [AnyObject?]? {
+    AXUIElementSetMessagingTimeout(element, timeout)
+    var values: CFArray?
+    let error = AXUIElementCopyMultipleAttributeValues(element, attributes, [], &values)
+    guard error == .success, let array = values as? [AnyObject] else { return nil }
+    return array.map { item in isAXErrorValue(item) ? nil : item }
+}
+
+func axNodeValues(_ element: AXUIElement, timeout: Float = 1.5) -> AXNodeValues? {
+    guard let values = axCopyMultiple(element, attributes: batchedNodeAttributes, timeout: timeout),
+          values.count == 8 else { return nil }
+    let role = values[0] as? String ?? ""
+    let identifier = values[1] as? String ?? ""
+    let title = values[2] as? String ?? ""
+    let description = values[3] as? String ?? ""
+    let value = values[4] as? String ?? ""
+    var frame: CGRect?
+    if let origin = axExtractPoint(values[5]), let size = axExtractSize(values[6]) {
+        frame = CGRect(origin: origin, size: size)
+    }
+    let children = values[7] as? [AXUIElement] ?? []
+    return AXNodeValues(
+        role: role,
+        identifier: identifier,
+        title: title,
+        description: description,
+        value: value,
+        frame: frame,
+        children: children
+    )
+}
+
+func axIsValid(_ element: AXUIElement, timeout: Float = 0.5) -> Bool {
+    AXUIElementSetMessagingTimeout(element, timeout)
+    var value: AnyObject?
+    let error = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value)
+    return error == .success
+}
+
+func axPositionY(_ element: AXUIElement) -> CGFloat? {
+    guard let raw = axAttr(element, kAXPositionAttribute),
+          let origin = axExtractPoint(raw) else { return nil }
+    return origin.y
+}
+
+private func axExtractPoint(_ raw: AnyObject?) -> CGPoint? {
+    guard let raw else { return nil }
+    let ref = raw as CFTypeRef
+    guard CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero
+    return AXValueGetValue(ref as! AXValue, .cgPoint, &point) ? point : nil
+}
+
+private func axExtractSize(_ raw: AnyObject?) -> CGSize? {
+    guard let raw else { return nil }
+    let ref = raw as CFTypeRef
+    guard CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+    var size = CGSize.zero
+    return AXValueGetValue(ref as! AXValue, .cgSize, &size) ? size : nil
+}
+
+func axAttr(_ element: AXUIElement, _ name: String) -> AnyObject? {
+    // Bound every AX message. A modal folder menu can otherwise stall a query until the menu closes.
+    AXUIElementSetMessagingTimeout(element, 1.5)
+    var value: AnyObject?
+    let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+    return error == .success ? value : nil
+}
+
+func axAttrStatus(_ element: AXUIElement, _ name: String, timeout: Float = 1.5) -> (error: AXError, value: AnyObject?) {
+    AXUIElementSetMessagingTimeout(element, timeout)
+    var value: AnyObject?
+    let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+    return (error, error == .success ? value : nil)
+}
+
+func axString(_ element: AXUIElement, _ name: String) -> String {
+    axAttr(element, name) as? String ?? ""
+}
+
+func axBool(_ element: AXUIElement, _ name: String) -> Bool? {
+    if let value = axAttr(element, name) as? Bool { return value }
+    if let number = axAttr(element, name) as? NSNumber { return number.boolValue }
+    return nil
+}
+
+func axChildren(_ element: AXUIElement) -> [AXUIElement] {
+    axAttr(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+}
+
+func axParent(_ element: AXUIElement) -> AXUIElement? {
+    guard let value = axAttr(element, kAXParentAttribute) else { return nil }
+    return (value as! AXUIElement)
+}
+
+/// Normalized alpha of the first character's `AXForegroundColor`, or nil when
+/// the parameterized attribute is missing. Call this only for text leaves.
+func axForegroundAlpha(_ element: AXUIElement) -> Double? {
+    var range = CFRange(location: 0, length: 1)
+    guard let parameter = AXValueCreate(.cfRange, &range) else { return nil }
+    AXUIElementSetMessagingTimeout(element, 1.5)
+    var value: CFTypeRef?
+    let error = AXUIElementCopyParameterizedAttributeValue(
+        element,
+        kAXAttributedStringForRangeParameterizedAttribute as CFString,
+        parameter,
+        &value
+    )
+    guard error == .success, let value else { return nil }
+    guard let attributed = value as? NSAttributedString, attributed.length > 0 else { return nil }
+    let name = kAXForegroundColorTextAttribute.takeUnretainedValue() as String
+    let key = NSAttributedString.Key(name)
+    guard let raw = attributed.attribute(key, at: 0, effectiveRange: nil) else { return nil }
+    if let color = raw as? NSColor {
+        return Double(color.cgColor.alpha)
+    }
+    let object = raw as CFTypeRef
+    guard CFGetTypeID(object) == CGColor.typeID else { return nil }
+    return Double((object as! CGColor).alpha)
+}
+
+func axFrame(_ element: AXUIElement) -> CGRect? {
+    guard let values = axCopyMultiple(element, attributes: frameAttributes),
+          values.count == 2,
+          let origin = axExtractPoint(values[0]),
+          let size = axExtractSize(values[1]) else {
+        return nil
+    }
+    return CGRect(origin: origin, size: size)
+}
+
+func axSame(_ lhs: AXUIElement?, _ rhs: AXUIElement?) -> Bool {
+    switch (lhs, rhs) {
+    case let (left?, right?):
+        return CFEqual(left, right)
+    default:
+        return false
+    }
+}
+
+func axFindAll(
+    _ element: AXUIElement,
+    maxDepth: Int,
+    depth: Int = 0,
+    where predicate: (AXUIElement) -> Bool,
+    into output: inout [AXUIElement]
+) {
+    if predicate(element) {
+        output.append(element)
+    }
+    if depth >= maxDepth { return }
+    for child in axChildren(element) {
+        axFindAll(child, maxDepth: maxDepth, depth: depth + 1, where: predicate, into: &output)
+    }
+}
+
+@discardableResult
+func axPress(_ element: AXUIElement) -> AXError {
+    AXUIElementSetMessagingTimeout(element, 1.5)
+    return AXUIElementPerformAction(element, kAXPressAction as CFString)
+}
+
+@discardableResult
+func axCancel(_ element: AXUIElement) -> AXError {
+    AXUIElementPerformAction(element, kAXCancelAction as CFString)
+}
+
+@discardableResult
+func axSet(_ element: AXUIElement, _ name: String, _ value: CFTypeRef) -> AXError {
+    AXUIElementSetAttributeValue(element, name as CFString, value)
+}
+
+func axDouble(_ element: AXUIElement, _ name: String) -> Double? {
+    (axAttr(element, name) as? NSNumber)?.doubleValue
+}
+
+func axFind(
+    _ element: AXUIElement,
+    maxDepth: Int,
+    depth: Int = 0,
+    where predicate: (AXUIElement) -> Bool
+) -> AXUIElement? {
+    if predicate(element) { return element }
+    if depth >= maxDepth { return nil }
+    for child in axChildren(element) {
+        if let found = axFind(child, maxDepth: maxDepth, depth: depth + 1, where: predicate) {
+            return found
+        }
+    }
+    return nil
+}
+
+func isScreenLocked() -> Bool {
+    guard let raw = CGSessionCopyCurrentDictionary() else { return false }
+    let dict = raw as NSDictionary
+    if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+    if let locked = dict["CGSSessionScreenIsLocked"] as? NSNumber { return locked.boolValue }
+    return false
+}
+
+func isDisplayAsleep() -> Bool {
+    CGDisplayIsAsleep(CGMainDisplayID()) != 0
+}
+
+func windowUnavailableReason() -> String? {
+    if isScreenLocked() {
+        return "macOS 正在锁屏，WindowServer 不会把主窗口交给辅助功能。"
+    }
+    if isDisplayAsleep() {
+        return "显示器正在休眠，主窗口暂时不可读。"
+    }
+    return nil
+}
+
+enum GeminiAX {
+    static let bundleID = "com.google.GeminiMacOS"
+    static let appPath = "/Applications/Gemini.app"
+    static let minimumWindowHeight: CGFloat = 200
+
+    static func resolvedAppURL() -> URL {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+            ?? URL(fileURLWithPath: appPath)
+    }
+
+    static func sidebarSuffix(_ identifier: String) -> String {
+        let prefix = "sidebar.conversation."
+        if identifier.hasPrefix(prefix) {
+            return String(identifier.dropFirst(prefix.count))
+        }
+        return identifier
+    }
+
+    static func runningApplication() -> NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+    }
+
+    static func applicationElement(pid: pid_t) -> AXUIElement {
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 1.5)
+        return element
+    }
+
+    static func mainWindow(in application: AXUIElement) -> AXUIElement? {
+        let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        var candidates: [(element: AXUIElement, main: Bool, title: String)] = []
+        candidates.reserveCapacity(windows.count)
+        for window in windows {
+            guard let values = axCopyMultiple(window, attributes: windowAttributes), values.count == 6 else {
+                continue
+            }
+            let subrole = values[0] as? String ?? ""
+            let identifier = values[1] as? String ?? ""
+            if subrole != "AXStandardWindow" || identifier == "open-panel" { continue }
+            if let size = axExtractSize(values[3]), size.height < minimumWindowHeight { continue }
+            let isMain = (values[4] as? Bool) ?? ((values[4] as? NSNumber)?.boolValue ?? false)
+            let title = values[5] as? String ?? ""
+            candidates.append((window, isMain, title))
+        }
+        if let main = candidates.first(where: \.main) {
+            return main.element
+        }
+        if let titled = candidates.first(where: { $0.title == "Gemini" || $0.title.hasPrefix("Gemini ") }) {
+            return titled.element
+        }
+        if let listed = candidates.first { return listed.element }
+        if let main = axAttr(application, kAXMainWindowAttribute) {
+            return (main as! AXUIElement)
+        }
+        if let focused = axAttr(application, kAXFocusedWindowAttribute) {
+            return (focused as! AXUIElement)
+        }
+        return nil
+    }
+
+    static func splitPanes(in window: AXUIElement) -> [AXUIElement] {
+        var splits: [AXUIElement] = []
+        axFindAll(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSplitGroup" }, into: &splits)
+        guard let split = splits.first else { return [] }
+        return axChildren(split).filter { axString($0, kAXRoleAttribute) != "AXSplitter" }
+    }
+
+    static func sidebarContainer(in window: AXUIElement) -> AXUIElement? {
+        let panes = splitPanes(in: window)
+        if panes.count >= 2 { return panes[0] }
+        if let only = panes.first, containsOutline(only) { return only }
+        return nil
+    }
+
+    static func contentContainer(in window: AXUIElement) -> AXUIElement? {
+        let panes = splitPanes(in: window)
+        if panes.count >= 2 { return panes.last }
+        if let only = panes.first, !containsOutline(only) { return only }
+        return nil
+    }
+
+    static func composer(in root: AXUIElement) -> AXUIElement? {
+        var areas: [AXUIElement] = []
+        axFindAll(root, maxDepth: 20, where: { axString($0, kAXRoleAttribute) == "AXTextArea" }, into: &areas)
+        if let matched = areas.first(where: isComposer) {
+            return matched
+        }
+        return areas.max { lhs, rhs in
+            (axFrame(lhs)?.maxY ?? 0) < (axFrame(rhs)?.maxY ?? 0)
+        }
+    }
+
+    private static func containsOutline(_ element: AXUIElement) -> Bool {
+        var found: [AXUIElement] = []
+        axFindAll(element, maxDepth: 4, where: {
+            axString($0, kAXRoleAttribute) == "AXOutline" || axString($0, "AXIdentifier") == "sidebar_toggle"
+        }, into: &found)
+        return !found.isEmpty
+    }
+
+    private static func isComposer(_ element: AXUIElement) -> Bool {
+        GeminiUICatalog.isComposerField(
+            description: axString(element, kAXDescriptionAttribute),
+            help: axString(element, kAXHelpAttribute)
+        )
+    }
+}
+
+struct SidebarHit {
+    var identifier: String
+    var description: String
+    var selected: Bool
+    var reason: String
+}
+
+func sidebarHits(in window: AXUIElement, sidebar: AXUIElement? = nil) -> [SidebarHit] {
+    let container = sidebar ?? GeminiAX.sidebarContainer(in: window)
+    let root = container ?? window
+    let depth = container == nil ? 16 : 12
+    var buttons: [(element: AXUIElement, identifier: String, description: String)] = []
+    collectSidebarButtons(root, maxDepth: depth, depth: 0, into: &buttons)
+    return buttons.map { entry in
+        let selected = selectionState(entry.element)
+        let flagged = selected.button || selected.value || selected.row
+        let reason: String
+        if selected.row {
+            reason = "row"
+        } else if selected.button {
+            reason = "button"
+        } else if selected.value {
+            reason = "value"
+        } else {
+            reason = "none"
+        }
+        return SidebarHit(
+            identifier: entry.identifier,
+            description: entry.description,
+            selected: flagged,
+            reason: reason
+        )
+    }
+}
+
+func sidebarSelectedButton(
+    in window: AXUIElement,
+    sidebar: AXUIElement? = nil,
+    preferredChatUUID: String? = nil
+) -> (chatUUID: String, button: AXUIElement)? {
+    let container = sidebar ?? GeminiAX.sidebarContainer(in: window)
+    let root = container ?? window
+    let depth = container == nil ? 16 : 12
+    var buttons: [(element: AXUIElement, identifier: String, description: String)] = []
+    collectSidebarButtons(root, maxDepth: depth, depth: 0, into: &buttons)
+    if let preferred = preferredChatUUID, !preferred.isEmpty,
+       let match = buttons.first(where: { GeminiAX.sidebarSuffix($0.identifier) == preferred }) {
+        let state = selectionState(match.element)
+        if state.row || state.button || state.value {
+            return (preferred, match.element)
+        }
+    }
+    var fallback: (chatUUID: String, button: AXUIElement)?
+    for entry in buttons {
+        let suffix = GeminiAX.sidebarSuffix(entry.identifier)
+        guard !suffix.isEmpty else { continue }
+        if suffix == preferredChatUUID { continue }
+        let state = selectionState(entry.element)
+        if state.row {
+            return (suffix, entry.element)
+        }
+        if fallback == nil && (state.button || state.value) {
+            fallback = (suffix, entry.element)
+        }
+    }
+    return fallback
+}
+
+func sidebarConversationIDs(in window: AXUIElement, sidebar: AXUIElement? = nil) -> [String] {
+    let container = sidebar ?? GeminiAX.sidebarContainer(in: window)
+    let root = container ?? window
+    let depth = container == nil ? 16 : 12
+    var buttons: [(element: AXUIElement, identifier: String, description: String)] = []
+    collectSidebarButtons(root, maxDepth: depth, depth: 0, into: &buttons)
+    return buttons.compactMap { entry in
+        let suffix = GeminiAX.sidebarSuffix(entry.identifier)
+        return suffix.isEmpty ? nil : suffix
+    }
+}
+
+func isSidebarButtonSelected(_ button: AXUIElement, expectedChatUUID: String) -> Bool? {
+    guard let state = selectionStateWithIdentifier(button) else { return nil }
+    guard GeminiAX.sidebarSuffix(state.identifier) == expectedChatUUID else { return nil }
+    return state.row || state.button || state.value
+}
+
+private let sidebarScanAttributes: CFArray = [
+    kAXRoleAttribute,
+    "AXIdentifier",
+    kAXDescriptionAttribute,
+    kAXChildrenAttribute,
+] as CFArray
+
+private func collectSidebarButtons(
+    _ element: AXUIElement,
+    maxDepth: Int,
+    depth: Int,
+    into output: inout [(element: AXUIElement, identifier: String, description: String)]
+) {
+    guard let values = axCopyMultiple(element, attributes: sidebarScanAttributes), values.count == 4 else { return }
+    let role = values[0] as? String ?? ""
+    let identifier = values[1] as? String ?? ""
+    if role == "AXButton" && identifier.hasPrefix("sidebar.conversation.") {
+        output.append((element, identifier, values[2] as? String ?? ""))
+        return
+    }
+    if depth >= maxDepth || role == "AXMenu" || role == "AXMenuBar" { return }
+    let children = values[3] as? [AXUIElement] ?? []
+    for child in children {
+        collectSidebarButtons(child, maxDepth: maxDepth, depth: depth + 1, into: &output)
+    }
+}
+
+func chosenSidebar(_ hits: [SidebarHit]) -> SidebarHit? {
+    let selected = hits.filter(\.selected)
+    if let row = selected.first(where: { $0.reason == "row" }) { return row }
+    return selected.first
+}
+
+private let buttonSelectAttributes: CFArray = [
+    kAXSelectedAttribute,
+    kAXValueAttribute,
+    kAXParentAttribute,
+    "AXIdentifier",
+] as CFArray
+
+private let parentSelectAttributes: CFArray = [
+    kAXRoleAttribute,
+    kAXSelectedAttribute,
+    kAXParentAttribute,
+] as CFArray
+
+private func asBool(_ value: AnyObject?) -> Bool {
+    if let b = value as? Bool { return b }
+    if let n = value as? NSNumber { return n.boolValue }
+    return false
+}
+
+private func selectionState(_ button: AXUIElement) -> (button: Bool, value: Bool, row: Bool) {
+    guard let state = selectionStateWithIdentifier(button) else {
+        return (false, false, false)
+    }
+    return (state.button, state.value, state.row)
+}
+
+private func selectionStateWithIdentifier(
+    _ button: AXUIElement
+) -> (button: Bool, value: Bool, row: Bool, identifier: String)? {
+    guard let initial = axCopyMultiple(button, attributes: buttonSelectAttributes),
+          initial.count == 4 else { return nil }
+    let buttonSelected = asBool(initial[0])
+    let valueSelected = asBool(initial[1]) || (initial[1] as? String == "1")
+    let identifier = initial[3] as? String ?? ""
+    var rowSelected = false
+    var nextParent: AXUIElement? = initial[2].map { $0 as! AXUIElement }
+    for _ in 0..<6 {
+        guard let parent = nextParent else { break }
+        guard let values = axCopyMultiple(parent, attributes: parentSelectAttributes), values.count == 3 else { break }
+        let role = values[0] as? String ?? ""
+        if role == "AXRow" || role == "AXCell" || role == "AXGroup" {
+            if asBool(values[1]) {
+                rowSelected = true
+                break
+            }
+        }
+        if role == "AXOutline" || role == "AXScrollArea" { break }
+        nextParent = values[2].map { $0 as! AXUIElement }
+    }
+    return (buttonSelected, valueSelected, rowSelected, identifier)
+}
