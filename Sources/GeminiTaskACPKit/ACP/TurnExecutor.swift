@@ -315,11 +315,11 @@ extension AcpSessionServer {
         )
         turnLog.event("outcome \(TurnLog.json(response))")
         switch AcpCodec.permissionDecision(response) {
-        case true:
+        case .some(true):
             return .allow
-        case false:
+        case .some(false):
             return .reject
-        case nil:
+        case .none:
             return .cancelled
         }
     }
