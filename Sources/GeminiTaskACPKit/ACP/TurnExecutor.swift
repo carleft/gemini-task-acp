@@ -157,7 +157,10 @@ extension AcpSessionServer {
         titles.checkExternalTitleAsync(sessionId: stored.sessionId)
 
         let turnTag = "t\(stored.turnCount)-\(turnId)"
-        var thought = ThoughtStream(idPrefix: "thought-\(turnTag)")
+        var thought = ThoughtStream(
+            idPrefix: "thought-\(turnTag)",
+            dedupAcrossTurn: replySource != "ax"
+        )
         let answerMessageID = "msg-\(turnTag)"
         var answer = StreamingDiffEngine(tailHoldback: answerTailHoldback)
         var gate = TurnEndGate()
@@ -477,7 +480,7 @@ extension AcpSessionServer {
             emit(sessionId: sessionId, kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
             trace.thoughtChunks += 1
             trace.thoughtLen = max(trace.thoughtLen, thought.history.count)
-            trace.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text)
+            trace.recordAcpSend(kind: "agent_thought_chunk", text: chunk.text, messageId: chunk.messageId)
             turnLog.event(
                 "emit_thought chunkLen=\(chunk.text.count) totalThought=\(thought.history.count) chunkIdx=\(trace.thoughtChunks)",
                 dedupe: false
@@ -527,7 +530,12 @@ extension AcpSessionServer {
         if !update.delta.isEmpty {
             emit(sessionId: sessionId, kind: "agent_message_chunk", text: update.delta, messageId: answerMessageID)
             trace.answerChunks += 1
-            trace.recordAcpSend(kind: "agent_message_chunk", text: update.delta, reflowed: update.reflowed)
+            trace.recordAcpSend(
+                kind: "agent_message_chunk",
+                text: update.delta,
+                reflowed: update.reflowed,
+                messageId: answerMessageID
+            )
             turnLog.event(
                 "emit_answer chunkLen=\(update.delta.count) totalEmitted=\(update.emitted.count) authLen=\(update.authoritative.count) held=\(update.heldChars) reflow=\(update.reflowed ? 1 : 0) chunkIdx=\(trace.answerChunks)",
                 dedupe: false

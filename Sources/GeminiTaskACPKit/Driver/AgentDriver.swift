@@ -34,6 +34,8 @@ struct TurnObservation: Equatable {
     var latestRowPK: Int64? = nil
     /// Compact `field:value` list of top-level protobuf varints. Never includes reply text.
     var unknownVarints: String? = nil
+    /// Count of thought `f21` blocks from the decrypted chat row. `0` for AX-only samples.
+    var thoughtField21Count: Int = 0
 }
 
 struct SessionPreparationResult: Equatable {

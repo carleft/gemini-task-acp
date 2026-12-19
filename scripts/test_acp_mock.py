@@ -326,7 +326,8 @@ def run_protocol(server, authorized):
     check(len({mid for mid, _ in thoughts}) == len(thoughts), thoughts)
     check(any("Thinking it through" in text for _, text in thoughts), thoughts)
     check(any("Listing your T3 files..." in text for _, text in thoughts), thoughts)
-    check(all(not text.startswith("\n") for _, text in thoughts), thoughts)
+    check(not thoughts[0][1].startswith("\n"), thoughts)
+    check(all(text.startswith("\n\n") for _, text in thoughts[1:]), thoughts)
 
     server.send({
         "id": 8,

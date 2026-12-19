@@ -861,7 +861,8 @@ enum DBTurnCoordinator {
             hasTaskArtifacts: snapshot.hasTaskArtifacts,
             rowCount: snapshot.rowCount,
             latestRowPK: snapshot.pk,
-            unknownVarints: ChatMessageDecryptor.unknownVarintsSummary(snapshot.topLevelVarints)
+            unknownVarints: ChatMessageDecryptor.unknownVarintsSummary(snapshot.topLevelVarints),
+            thoughtField21Count: snapshot.thoughtField21Count
         )
     }
 
