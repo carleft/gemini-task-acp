@@ -332,6 +332,260 @@ def followup_thoughts_leak_prior_turn(prior_thoughts: str, followup_thoughts: st
     return bool(prior_last and followup_first and followup_first == prior_last)
 
 
+_TABLE_ROW_RE = re.compile(r"^[ \t]*\|.*\|[ \t]*$")
+_PIPELESS_TABLE_ROW_RE = re.compile(r"^[ \t]*\S[^|\n]*\|")
+_TABLE_DELIM_RE = re.compile(
+    r"^(?=[^\n]*\|)[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*$"
+)
+_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\S")
+_LIST_CONT_RE = re.compile(r"^[ \t]{2,3}\S")
+_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+\S")
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})")
+_HR_RE = re.compile(r"^[ \t]*(?:[-*_][ \t]*){3,}$")
+_BLOCKQUOTE_RE = re.compile(r"^[ \t]*>")
+_HTML_BLOCK_RE = re.compile(r"^[ \t]*</?[A-Za-z][^>]*>")
+_SENTENCE_END_RE = re.compile(r"[.!?。！？][\"'”’」』）)]*[ \t]*$")
+_HARD_BREAK_END_RE = re.compile(r"(?:  +|\\)$")
+
+
+def _is_prose_line(line: str) -> bool:
+    if not line.strip():
+        return False
+    if line.startswith("    ") or line.startswith("\t"):
+        return False
+    if _TABLE_ROW_RE.match(line) or _PIPELESS_TABLE_ROW_RE.match(line) or _TABLE_DELIM_RE.match(line):
+        return False
+    if _LIST_CONT_RE.match(line):
+        return False
+    if (
+        _LIST_ITEM_RE.match(line)
+        or _HEADING_RE.match(line)
+        or _FENCE_LINE_RE.match(line)
+        or _HR_RE.match(line)
+        or _BLOCKQUOTE_RE.match(line)
+        or _HTML_BLOCK_RE.match(line)
+    ):
+        return False
+    return True
+
+
+def _leading_indent(line: str) -> tuple[int, str]:
+    indent = 0
+    index = 0
+    while index < len(line):
+        character = line[index]
+        if character == " ":
+            indent += 1
+        elif character == "\t":
+            indent += 4
+        else:
+            break
+        index += 1
+    return indent, line[index:]
+
+
+def _opening_fence(line: str, in_list: bool) -> Optional[tuple[str, int, int, bool]]:
+    indent, rest = _leading_indent(line)
+    if indent > 3 and not in_list:
+        return None
+    match = re.match(r"^(`{3,}|~{3,})(.*)$", rest)
+    if not match:
+        return None
+    marker = match.group(1)
+    if marker[0] == "`" and "`" in match.group(2):
+        return None
+    return marker[0], len(marker), indent, in_list
+
+
+def _closing_fence(
+    line: str, fence_char: str, fence_len: int, open_indent: int, opened_in_list: bool
+) -> bool:
+    indent, rest = _leading_indent(line)
+    if opened_in_list:
+        if indent > open_indent + 3:
+            return False
+    elif indent > 3:
+        return False
+    length = 0
+    while length < len(rest) and rest[length] == fence_char:
+        length += 1
+    if length < fence_len:
+        return False
+    tail = rest[length:]
+    return not tail.strip()
+
+
+def _is_table_row_line(line: str) -> bool:
+    return bool(_TABLE_ROW_RE.match(line) or _PIPELESS_TABLE_ROW_RE.match(line) or _TABLE_DELIM_RE.match(line))
+
+
+def has_markdown_table(text: str) -> bool:
+    if re.search(r"(?m)^\s*\|.*\|\s*$", text or ""):
+        return True
+    return bool(re.search(r"(?m)^[ \t]*\S[^|\n]*\|[^\n]+\n[ \t]*\|?[ \t]*:?-{3,}", text or ""))
+
+
+def table_header_delimiter_contiguous(text: str) -> bool:
+    if re.search(
+        r"(?m)^[ \t]*\|.*\|[ \t]*\n[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*\|",
+        text or "",
+    ):
+        return True
+    return bool(
+        re.search(
+            r"(?m)^[ \t]*\S[^|\n]*\|[^\n]+\n[ \t]*\|?[ \t]*:?-{3,}:?",
+            text or "",
+        )
+    )
+
+
+def _scan_markdown(text: str) -> tuple[list[tuple[int, str]], list[str], bool]:
+    """Split Markdown into outside-fence lines and fenced code block bodies."""
+    outside: list[tuple[int, str]] = []
+    blocks: list[str] = []
+    current: Optional[list[str]] = None
+    fence_char = ""
+    fence_len = 0
+    fence_indent = 0
+    fence_in_list = False
+    in_dollar_math = False
+    in_bracket_math = False
+    in_list = False
+    for index, line in enumerate((text or "").splitlines()):
+        stripped = line.strip()
+        if current is not None:
+            if _closing_fence(line, fence_char, fence_len, fence_indent, fence_in_list):
+                blocks.append("\n".join(current))
+                current = None
+            else:
+                current.append(line)
+            continue
+        if in_dollar_math:
+            if stripped == "$$":
+                in_dollar_math = False
+            continue
+        if in_bracket_math:
+            if stripped == "\\]":
+                in_bracket_math = False
+            continue
+        if not stripped:
+            in_list = False
+            outside.append((index, line))
+            continue
+        opened = _opening_fence(line, in_list)
+        if opened:
+            fence_char, fence_len, fence_indent, fence_in_list = opened
+            current = []
+            in_list = False
+            continue
+        if stripped == "$$":
+            in_dollar_math = True
+            in_list = False
+            continue
+        if stripped == "\\[":
+            in_bracket_math = True
+            in_list = False
+            continue
+        indent, rest = _leading_indent(line)
+        if indent >= 4 or line.startswith("\t"):
+            outside.append((index, line))
+            continue
+        if _LIST_ITEM_RE.match(line):
+            in_list = True
+        elif not _LIST_CONT_RE.match(line):
+            in_list = False
+        outside.append((index, line))
+    balanced = current is None
+    if current is not None:
+        blocks.append("\n".join(current))
+    return outside, blocks, balanced
+
+
+def markdown_format_issues(text: str) -> list[str]:
+    """Detect actual Markdown corruption without re-implementing normalization."""
+    issues: list[str] = []
+    outside, _blocks, balanced = _scan_markdown(text)
+    if not balanced:
+        issues.append("unclosed fenced code block")
+
+    for pos, (line_no, line) in enumerate(outside):
+        if not _is_table_row_line(line):
+            continue
+        if (
+            pos + 2 < len(outside)
+            and not outside[pos + 1][1].strip()
+            and _TABLE_DELIM_RE.match(outside[pos + 2][1])
+        ):
+            issues.append(
+                f"table header line {line_no + 1} separated from delimiter by blank line"
+            )
+            continue
+        if (
+            pos + 2 < len(outside)
+            and not outside[pos + 1][1].strip()
+            and _is_table_row_line(outside[pos + 2][1])
+            and not _TABLE_DELIM_RE.match(outside[pos + 2][1])
+            and not (
+                pos + 3 < len(outside)
+                and _TABLE_DELIM_RE.match(outside[pos + 3][1])
+            )
+        ):
+            issues.append(f"table rows split by blank line after line {line_no + 1}")
+
+    for pos in range(1, len(outside)):
+        prev_no, prev_line = outside[pos - 1]
+        line_no, line = outside[pos]
+        if line_no != prev_no + 1:
+            continue
+        if _HARD_BREAK_END_RE.search(prev_line):
+            continue
+        if (
+            _is_prose_line(prev_line)
+            and _is_prose_line(line)
+            and _SENTENCE_END_RE.search(prev_line)
+        ):
+            issues.append(
+                f"prose paragraph collapsed with single newline between lines "
+                f"{prev_no + 1} and {line_no + 1}"
+            )
+    return issues
+
+
+def markdown_prose_paragraphs(text: str) -> list[str]:
+    outside, _blocks, _balanced = _scan_markdown(text)
+    paragraphs: list[str] = []
+    current: list[str] = []
+    previous_line_no: Optional[int] = None
+    for line_no, line in outside:
+        if previous_line_no is not None and line_no != previous_line_no + 1:
+            if current:
+                paragraphs.append(" ".join(current))
+                current = []
+        previous_line_no = line_no
+        if _is_prose_line(line):
+            current.append(line.strip())
+        elif current:
+            paragraphs.append(" ".join(current))
+            current = []
+    if current:
+        paragraphs.append(" ".join(current))
+    return paragraphs
+
+
+def markdown_code_blocks(text: str) -> list[str]:
+    _outside, blocks, _balanced = _scan_markdown(text)
+    return blocks
+
+
+def code_block_has_adjacent_lines(blocks: list[str], first: str, second: str) -> bool:
+    for block in blocks:
+        lines = block.splitlines()
+        for index in range(len(lines) - 1):
+            if lines[index].strip() == first and lines[index + 1].strip() == second:
+                return True
+    return False
+
+
 def _first_diff_snippet(left: str, right: str, limit: int = 40) -> str:
     common = min(len(left), len(right))
     index = 0
@@ -1860,9 +2114,11 @@ def case_t2(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
         prompt = (
             "Reply with a rich Markdown answer that starts with the exact line "
             f"{begin} and ends with the exact line {end}. "
-            "Include ALL of the following: at least 250 characters total, a bullet list with at least "
-            "3 items, bold text, a Markdown table with a header row and exactly 3 data rows, and one "
-            "fenced swift code block. "
+            "Include ALL of the following: at least 250 characters total, at least two prose "
+            "paragraphs separated by blank lines, a bullet list with at least 3 items, bold text, "
+            "a Markdown table with a header row and exactly 3 data rows, and one fenced swift "
+            "code block whose body is exactly these two consecutive lines: "
+            '`let message = "streamed"` followed by `print(message)` with no blank line between them. '
             f"Do not repeat {begin} or {end} anywhere else."
         )
         turn = run_prompt_turn(rec, ctx, client, sid, prompt, [begin, end, token], "turn1")
@@ -1900,12 +2156,75 @@ def case_t2(rec: CaseRecorder, ctx: RunContext, client: AcpClient) -> None:
         )
         has_bullets = bool(re.search(r"(?m)^\s*[-*]\s+\S", answer))
         has_bold = "**" in answer
-        has_table = bool(re.search(r"(?m)^\s*\|.*\|\s*$", answer))
+        has_table = has_markdown_table(answer)
         has_swift = "```swift" in answer
         rec.soft(
             "t2.markdown_structure",
             f"bullets={has_bullets} bold={has_bold} table={has_table} swiftFence={has_swift}",
         )
+        format_issues = markdown_format_issues(answer)
+        prose_paragraphs = [
+            paragraph
+            for paragraph in markdown_prose_paragraphs(answer)
+            if paragraph not in (begin, end)
+        ]
+        code_blocks = markdown_code_blocks(answer)
+        table_header_contiguous = table_header_delimiter_contiguous(answer)
+        live_mock = ctx.binary_label.startswith("mock:")
+        rec.check(
+            "t2.markdown_format_clean",
+            not format_issues,
+            "clean" if not format_issues else "; ".join(format_issues),
+        )
+        collapsed_prose = any("prose paragraph collapsed" in issue for issue in format_issues)
+        prose_sep_ok = not collapsed_prose and (
+            len(prose_paragraphs) >= 2 if live_mock else len(prose_paragraphs) >= 1
+        )
+        if live_mock:
+            rec.check(
+                "t2.prose_paragraphs_separated",
+                prose_sep_ok,
+                f"proseParagraphs={len(prose_paragraphs)} collapsed={collapsed_prose}",
+            )
+        else:
+            rec.check(
+                "t2.prose_paragraphs_separated",
+                not collapsed_prose,
+                f"collapsedProse={collapsed_prose} issues={format_issues}",
+            )
+            if not collapsed_prose and len(prose_paragraphs) < 2:
+                rec.soft(
+                    "t2.prose_paragraph_count",
+                    f"live run has {len(prose_paragraphs)} prose paragraph(s); need >=2 on mock",
+                )
+        rec.check(
+            "t2.table_intact",
+            has_table
+            and table_header_contiguous
+            and not any("table" in issue for issue in format_issues),
+            f"hasTable={has_table} headerDelimiterContiguous={table_header_contiguous}",
+        )
+        fence_balanced = fences >= 2 and fences % 2 == 0
+        fence_issues = [issue for issue in format_issues if "fenced" in issue]
+        code_adjacent = code_block_has_adjacent_lines(
+            code_blocks, 'let message = "streamed"', "print(message)"
+        )
+        rec.check(
+            "t2.code_fence_intact",
+            fence_balanced and not fence_issues,
+            f"fences={fences} codeBlocks={len(code_blocks)} issues={fence_issues}",
+        )
+        if live_mock:
+            rec.check(
+                "t2.code_snippet_adjacent",
+                code_adjacent,
+                f"codeBlocks={len(code_blocks)}",
+            )
+        elif not code_adjacent:
+            rec.soft(
+                "t2.code_snippet_adjacent",
+                "live model omitted adjacent swift snippet lines",
+            )
         verify_common_turnlog(rec, turn, [begin, end, token], "t2")
         verify_turn_trace_for(rec, turn, "t2")
     finally:
@@ -3527,6 +3846,110 @@ def run_self_test(args: argparse.Namespace) -> int:
             find_sentinel_leaks("promptLen=10 answerLen=20", ["BEGIN-Sabc123"]) == [],
             "clean",
         )
+        normalized_markdown = (
+            "First prose paragraph explains the result.\n\n"
+            "Second prose paragraph stays a separate block.\n\n"
+            "| Step | Detail |\n"
+            "| --- | --- |\n"
+            "| Parse | Read frames |\n\n"
+            "```swift\n"
+            "let a = 1\n"
+            "\n"
+            "let b = 2\n"
+            "```\n"
+        )
+        normalized_issues = markdown_format_issues(normalized_markdown)
+        check(
+            "markdown_format_accepts_normalized",
+            normalized_issues == []
+            and len(markdown_prose_paragraphs(normalized_markdown)) == 2,
+            f"issues={normalized_issues} "
+            f"paragraphs={markdown_prose_paragraphs(normalized_markdown)}",
+        )
+        corrupted_table = (
+            "Intro paragraph.\n\n"
+            "| Step | Detail |\n"
+            "\n"
+            "| --- | --- |\n"
+            "| Parse | Read frames |\n"
+        )
+        corrupted_issues = markdown_format_issues(corrupted_table)
+        check(
+            "markdown_format_rejects_split_table_header",
+            any(
+                "table header" in issue and "delimiter" in issue
+                for issue in corrupted_issues
+            ),
+            f"issues={corrupted_issues}",
+        )
+        split_rows = (
+            "| Step | Detail |\n"
+            "| --- | --- |\n"
+            "| Parse | Read frames |\n"
+            "\n"
+            "| Stream | Emit chunks |\n"
+        )
+        split_row_issues = markdown_format_issues(split_rows)
+        check(
+            "markdown_format_rejects_split_table_rows",
+            any("table rows split" in issue for issue in split_row_issues),
+            f"issues={split_row_issues}",
+        )
+        collapsed_prose = (
+            "First prose paragraph.\n"
+            "Second prose paragraph.\n\n"
+            "| Step | Detail |\n"
+            "| --- | --- |\n"
+            "| Parse | Read frames |\n"
+        )
+        collapsed_issues = markdown_format_issues(collapsed_prose)
+        check(
+            "markdown_format_rejects_collapsed_prose",
+            any("prose paragraph collapsed" in issue for issue in collapsed_issues),
+            f"issues={collapsed_issues}",
+        )
+        intact_code = '```swift\nlet message = "streamed"\nprint(message)\n```\n'
+        broken_code = '```swift\nlet message = "streamed"\n\nprint(message)\n```\n'
+        check(
+            "markdown_code_adjacency_gate",
+            code_block_has_adjacent_lines(
+                markdown_code_blocks(intact_code),
+                'let message = "streamed"',
+                "print(message)",
+            )
+            and not code_block_has_adjacent_lines(
+                markdown_code_blocks(broken_code),
+                'let message = "streamed"',
+                "print(message)",
+            ),
+            "detects blank line inserted between code lines",
+        )
+        pipeless_table = "Name | Value\n--- | ---\nA | B\n"
+        check(
+            "markdown_format_accepts_pipeless_table",
+            markdown_format_issues(pipeless_table) == []
+            and has_markdown_table(pipeless_table)
+            and table_header_delimiter_contiguous(pipeless_table),
+            f"issues={markdown_format_issues(pipeless_table)}",
+        )
+        list_cont = "- item\n  continued line\nSecond paragraph.\n\n"
+        check(
+            "markdown_prose_skips_list_continuation",
+            "prose paragraph collapsed" not in " ".join(markdown_format_issues(list_cont)),
+            f"issues={markdown_format_issues(list_cont)}",
+        )
+        math_block = "Before.\n\n\\[\na = 1\n\\]\n\nAfter.\n"
+        check(
+            "markdown_prose_skips_bracket_math",
+            "prose paragraph collapsed" not in " ".join(markdown_format_issues(math_block)),
+            f"issues={markdown_format_issues(math_block)}",
+        )
+        hard_break = "First sentence ends.  \nSecond line.\n\n"
+        check(
+            "markdown_prose_skips_hard_break",
+            "prose paragraph collapsed" not in " ".join(markdown_format_issues(hard_break)),
+            f"issues={markdown_format_issues(hard_break)}",
+        )
 
         if failures:
             print("SELF-TEST FAILED", file=sys.stderr)
@@ -4290,6 +4713,8 @@ class MockAcpServer:
                     f"BEGIN-{token}\n\n"
                     "## Streaming Markdown\n\n"
                     "This **bold** response checks chunk assembly, lists, tables, and fenced code.\n\n"
+                    "A second prose paragraph confirms consecutive paragraphs stay separate "
+                    "CommonMark blocks.\n\n"
                     "- First bullet covers **incremental chunks**.\n"
                     "- Second bullet covers table rows.\n"
                     "- Third bullet covers code fences.\n\n"
@@ -4299,6 +4724,7 @@ class MockAcpServer:
                     "| Stream | Emit message chunks | Done |\n"
                     "| Verify | Check markers | Done |\n\n"
                     "```swift\nlet message = \"streamed\"\nprint(message)\n```\n\n"
+                    "A closing prose paragraph follows the fenced code block.\n\n"
                     f"END-{token}"
                 )
             elif scenario == "recovered":
