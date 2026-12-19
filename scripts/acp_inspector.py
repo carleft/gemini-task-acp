@@ -1543,6 +1543,7 @@ def list_turn_summaries(
             summary["answer_exact_match"] = meta.get("answer_exact_match")
             summary["thoughts_glued"] = meta.get("thoughts_glued")
             summary["thought_order_drift"] = meta.get("thought_order_drift")
+            summary["post_answer_thought"] = bool(meta.get("post_answer_thought"))
             summary["prompt_preview"] = meta.get("prompt_preview")
             summary["db_answer_len"] = int(meta.get("db_answer_len") or 0)
             summary["client_answer_len"] = int(meta.get("client_answer_len") or 0)
@@ -1554,6 +1555,7 @@ def list_turn_summaries(
             summary["answer_exact_match"] = None
             summary["thoughts_glued"] = None
             summary["thought_order_drift"] = None
+            summary["post_answer_thought"] = None
             summary["prompt_preview"] = None
             summary["db_answer_len"] = None
             summary["client_answer_len"] = None
@@ -1850,6 +1852,7 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
         "thoughts_exact_match": None,
         "thoughts_glued": None,
         "thought_order_drift": None,
+        "post_answer_thought": False,
         "reflow_count": 0,
         "final_completion_signal": "",
         "final_delivery_status": "",
@@ -1862,6 +1865,7 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
     last_obs = None
     assembled_answer = 0
     assembled_thoughts = 0
+    acp_send_events: list[dict[str, Any]] = []
     last_elapsed = 0
     for ev in events:
         ev_type = ev.get("type")
@@ -1871,6 +1875,7 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
             if f21 is not None and f21 > meta["thought_field21_count"]:
                 meta["thought_field21_count"] = f21
         elif ev_type == "acp_send":
+            acp_send_events.append(ev)
             kind = str(ev.get("kind") or "")
             text = str(ev.get("text") or "")
             if kind == "agent_message_chunk":
@@ -1880,6 +1885,7 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
         val = as_int(ev.get("elapsedMs"))
         if val is not None:
             last_elapsed = val
+    meta["post_answer_thought"] = bool(find_post_answer_thoughts(acp_send_events))
     meta["started_at"] = ensure_utc_iso(
         (begin or events[0]).get("ts") if events else ""
     )
@@ -2086,6 +2092,21 @@ def trace_preview(text: str, limit: int = 60) -> str:
     return compact
 
 
+def find_post_answer_thoughts(
+    acp_sends: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return agent_thought_chunk sends that arrived after any answer chunk."""
+    seen_answer = False
+    offenders: list[dict[str, Any]] = []
+    for send in acp_sends or []:
+        kind = str(send.get("kind") or "")
+        if kind == "agent_message_chunk":
+            seen_answer = True
+        elif kind == "agent_thought_chunk" and seen_answer:
+            offenders.append(send)
+    return offenders
+
+
 def build_diff_ops(left: str, right: str) -> list[dict[str, Any]]:
     left = str(left or "")
     right = str(right or "")
@@ -2281,6 +2302,34 @@ def detect_trace_anomalies(
     db_len = int(comparison.get("db_answer_len") or len(db_answer))
     client_len = int(comparison.get("client_answer_len") or len(client_answer))
 
+    post_answer_sends = find_post_answer_thoughts(acp_sends)
+    if post_answer_sends:
+        snippets = "；".join(
+            f"「{trace_preview(str(item.get('text') or ''), 80)}」"
+            for item in post_answer_sends[:3]
+        )
+        first = post_answer_sends[0]
+        first_meta = []
+        if first.get("elapsed_ms") is not None:
+            first_meta.append(f"+{first.get('elapsed_ms')}ms")
+        if first.get("seq") is not None:
+            first_meta.append(f"seq={first.get('seq')}")
+        meta_text = f"（首个 {'，'.join(first_meta)}）" if first_meta else ""
+        anomalies.append(
+            {
+                "severity": "error",
+                "code": "post_answer_thought",
+                "title": "正文发出后又推送了思考块",
+                "detail": (
+                    f"检测到 {len(post_answer_sends)} 个 agent_thought_chunk 在 "
+                    f"agent_message_chunk 之后才推送给 T3{meta_text}。"
+                    "这会导致 T3 Code 把同一条回复拆成两段，并在正文下方再渲染一个 "
+                    "🧠 思考块。"
+                    + (f" 越界思考文本：{snippets}。" if snippets else "")
+                ),
+            }
+        )
+
     if comparison.get("thoughts_glued"):
         glued_pairs = comparison.get("thoughts_glued_pairs") or []
         pair_text = "；".join(
@@ -2442,7 +2491,11 @@ def detect_trace_anomalies(
         for obs in observations
         if str(obs.get("thought_change_kind") or "") in ("rewrite", "shrink")
     ]
-    if bad_thoughts:
+    front_insertion_drift = bool(
+        comparison.get("thought_order_drift") is True
+        and comparison.get("thoughts_complete") is True
+    )
+    if bad_thoughts and not front_insertion_drift:
         first = bad_thoughts[0]
         anomalies.append(
             {
@@ -3214,6 +3267,8 @@ def analyze_trace(
     )
     answer_diff_ops = build_diff_ops(db_answer, client_answer_final)
     thoughts_diff_ops = build_diff_ops(db_thoughts_text, thoughts_compare_client)
+    post_answer_sends = find_post_answer_thoughts(acp_sends)
+    post_answer_thought = bool(post_answer_sends)
     comparison = {
         "final": final,
         "answer_exact_match": answer_exact_match,
@@ -3237,6 +3292,8 @@ def analyze_trace(
         "thought_order_drift": thought_order_drift,
         "thought_order_drift_auto": thought_consistency["order_drift_auto"],
         "thought_field21_count": thought_field21_count,
+        "post_answer_thought": post_answer_thought,
+        "post_answer_thought_count": len(post_answer_sends),
         "thoughts_diff_ops": thoughts_diff_ops,
         "thoughts_comparison": {
             "exact_match": thoughts_exact_match,
@@ -3301,6 +3358,8 @@ def analyze_trace(
         "thoughts_glued": thoughts_glued,
         "thought_order_drift": thought_order_drift,
         "thought_field21_count": thought_field21_count,
+        "post_answer_thought": post_answer_thought,
+        "post_answer_thought_count": len(post_answer_sends),
         "final_completion_signal": final_completion_signal,
         "final_delivery_status": final_delivery_status,
         "final_was_stopped": final_was_stopped,
@@ -3459,6 +3518,7 @@ def summarize_trace_only(entry: dict[str, Any]) -> dict[str, Any]:
         "answer_exact_match": meta.get("answer_exact_match"),
         "thoughts_glued": meta.get("thoughts_glued"),
         "thought_order_drift": meta.get("thought_order_drift"),
+        "post_answer_thought": bool(meta.get("post_answer_thought")),
         "prompt_preview": meta.get("prompt_preview"),
         "trace_only": True,
     }
@@ -3475,6 +3535,7 @@ def attach_trace_to_turn(
         turn["answer_exact_match"] = None
         turn["thoughts_glued"] = None
         turn["thought_order_drift"] = None
+        turn["post_answer_thought"] = None
         turn["prompt_preview"] = None
         return turn
     trace = analyze_trace(
@@ -3488,6 +3549,9 @@ def attach_trace_to_turn(
     turn["answer_exact_match"] = trace["comparison"].get("answer_exact_match")
     turn["thoughts_glued"] = trace["comparison"].get("thoughts_glued")
     turn["thought_order_drift"] = trace["comparison"].get("thought_order_drift")
+    turn["post_answer_thought"] = bool(
+        trace["comparison"].get("post_answer_thought")
+    )
     turn["prompt_preview"] = trace["summary"].get("prompt_preview")
     turn["trace"] = trace
     return turn
@@ -3615,6 +3679,7 @@ def build_trace_only_turn(
         "answer_exact_match": comparison.get("answer_exact_match"),
         "thoughts_glued": comparison.get("thoughts_glued"),
         "thought_order_drift": comparison.get("thought_order_drift"),
+        "post_answer_thought": bool(comparison.get("post_answer_thought")),
         "prompt_preview": summary.get("prompt_preview"),
         "trace": trace,
     }
@@ -3895,7 +3960,9 @@ def print_trace_report(trace: dict[str, Any]) -> None:
         f"正文长度   : DB {comparison.get('db_answer_len', 0)} 字 vs "
         f"T3 拼接 {comparison.get('client_answer_len', 0)} 字"
     )
-    if comparison.get("thoughts_glued"):
+    if comparison.get("post_answer_thought"):
+        thought_status = "❌ 思考拆段（正文发出后又推送了思考块）"
+    elif comparison.get("thoughts_glued"):
         thought_status = "❌ 黏连无换行"
     elif (
         comparison.get("thought_order_drift")
@@ -4294,7 +4361,7 @@ REPORT_CSS = """
 .legend{display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:10px;font-size:12px;color:var(--muted)}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}
 .cols{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.col ul{margin:0;padding-left:18px}.col li{margin:5px 0}.col.read{border-top:3px solid var(--cyan)}.col.sent{border-top:3px solid var(--green)}.col.drop{border-top:3px solid var(--amber)}
 .diag{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}.diag-item{border-left:4px solid var(--muted);padding:10px 12px;border-radius:10px;background:var(--panel);border-top:1px solid var(--line);border-right:1px solid var(--line);border-bottom:1px solid var(--line)}
-.diag-item.warn{border-left-color:var(--amber)}.diag-item.error{border-left-color:var(--red)}.diag-item.ok{border-left-color:var(--green)}.diag-item.info{border-left-color:var(--cyan)}.diag-title{font-weight:700}.diag-detail{color:var(--muted);font-size:13px;margin-top:2px}
+.diag-item.warn{border-left-color:var(--amber)}.diag-item.error{border-left-color:var(--red)}.diag-item.ok{border-left-color:var(--green)}.diag-item.info{border-left-color:var(--cyan);background:rgba(6,182,212,.06)}.diag-title{font-weight:700}.diag-detail{color:var(--muted);font-size:13px;margin-top:2px}
 .rpc{width:100%;border-collapse:collapse}.rpc td,.rpc th{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}.rpc th{color:var(--muted);font-weight:600}
 details.timeline-item{margin:6px 0;border:1px solid var(--line);border-radius:10px;background:rgba(18,26,49,.78)}details.timeline-item summary{cursor:pointer;padding:9px 12px;display:flex;gap:10px;align-items:baseline}.timeline-item .t{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cyan);font-size:12px;flex:0 0 auto}.badge{font-size:11px;padding:1px 7px;border-radius:999px;background:#223052;color:#b9c9e8;flex:0 0 auto}
 pre.raw{margin:0;padding:10px 12px;border-top:1px solid var(--line);overflow:auto;white-space:pre-wrap;word-break:break-word;color:#b8c7e4;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border-radius:0 0 10px 10px}
@@ -4352,7 +4419,7 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
     anomalies = trace.get("anomalies") or []
     if anomalies:
         anomaly_html = '<div class="diag">' + "".join(
-            f'<div class="diag-item {esc("warn" if item.get("code") == "thought_order_drift" else item.get("severity", "warn"))}">'
+            f'<div class="diag-item {esc(item.get("severity", "info"))}">'
             f'<div class="diag-title">{esc(item.get("title"))}</div>'
             f'<div class="diag-detail">{esc(item.get("detail"))}</div></div>'
             for item in anomalies
@@ -4660,7 +4727,7 @@ button{font:inherit;color:inherit;cursor:pointer}.top{display:flex;flex-wrap:wra
 h2{font-size:15px;margin:20px 0 9px;color:#dbe7ff}h3{font-size:13px;margin:0 0 8px;color:#dbe7ff}.muted{color:var(--muted)}
 .phases{display:flex;height:32px;border-radius:9px;overflow:hidden;border:1px solid var(--line);background:#0b1224}.phase{display:flex;align-items:center;justify-content:center;min-width:2px;font-size:11px;color:#07101d;font-weight:800;overflow:hidden;white-space:nowrap}.legend{display:flex;flex-wrap:wrap;gap:7px 14px;margin-top:9px;font-size:12px;color:var(--muted)}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}
 .cols{display:grid;grid-template-columns:repeat(3,1fr);gap:11px}.col ul{margin:0;padding-left:17px}.col li{margin:4px 0}.col.read{border-top:3px solid var(--cyan)}.col.sent{border-top:3px solid var(--green)}.col.drop{border-top:3px solid var(--amber)}
-.diag{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:9px;margin-top:8px}.diag-item{border-left:4px solid var(--muted);padding:9px 11px;border-radius:9px;background:var(--panel);border-top:1px solid var(--line);border-right:1px solid var(--line);border-bottom:1px solid var(--line)}.diag-item.warn{border-left-color:var(--amber)}.diag-item.error{border-left-color:var(--red)}.diag-item.ok{border-left-color:var(--green)}.diag-item.info{border-left-color:var(--cyan)}.diag-title{font-weight:700}.diag-detail{color:var(--muted);font-size:12.5px}
+.diag{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:9px;margin-top:8px}.diag-item{border-left:4px solid var(--muted);padding:9px 11px;border-radius:9px;background:var(--panel);border-top:1px solid var(--line);border-right:1px solid var(--line);border-bottom:1px solid var(--line)}.diag-item.warn{border-left-color:var(--amber)}.diag-item.error{border-left-color:var(--red)}.diag-item.ok{border-left-color:var(--green)}.diag-item.info{border-left-color:var(--cyan);background:rgba(6,182,212,.06)}.diag-title{font-weight:700}.diag-detail{color:var(--muted);font-size:12.5px}
 .toolbar{display:flex;gap:8px;align-items:center;margin:9px 0}.timeline details{margin:5px 0;border:1px solid var(--line);border-radius:9px;background:rgba(18,26,49,.75)}.timeline summary{cursor:pointer;padding:8px 11px;display:flex;gap:9px;align-items:baseline}.timeline .t{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cyan);font-size:12px;flex:0 0 auto}.badge{font-size:10px;padding:1px 6px;border-radius:999px;background:#223052;color:#b9c9e8;flex:0 0 auto}
 pre.raw{margin:0;padding:9px 11px;border-top:1px solid var(--line);overflow:auto;white-space:pre-wrap;word-break:break-word;color:#b8c7e4;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0a1122;border-radius:0 0 9px 9px}.timeline:not(.show-raw) details:not([open]) pre.raw{display:none}
 .rpc{width:100%;border-collapse:collapse}.rpc td,.rpc th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}.rpc th{color:var(--muted);font-weight:600}
@@ -4764,7 +4831,8 @@ function renderTurnCard(t) {
     const dbLen = (t.db_answer_len === null || t.db_answer_len === undefined) ? 0 : t.db_answer_len;
     const t3Len = (t.client_answer_len === null || t.client_answer_len === undefined) ? 0 : t.client_answer_len;
     let verdict;
-    if (t.thoughts_glued === true) verdict = '<span class="tag bad">❌ 思考黏连</span>';
+    if (t.post_answer_thought === true) verdict = '<span class="tag bad">❌ 思考拆段</span>';
+    else if (t.thoughts_glued === true) verdict = '<span class="tag bad">❌ 思考黏连</span>';
     else if (t.answer_exact_match === true && t.thought_order_drift === true) verdict = '<span class="tag warn">⚠️ 顺序漂移</span>';
     else if (t.answer_exact_match === true) verdict = '<span class="tag ok">✅ 一致</span>';
     else if (t.answer_exact_match === false) verdict = '<span class="tag bad">❌ 不一致</span>';
@@ -4872,7 +4940,7 @@ function renderTraceAnomalies(t) {
     return '<div class="diag"><div class="diag-item ok"><div class="diag-title">未发现同步异常</div><div class="diag-detail">正文、思考与扣留释放均未检测到异常。</div></div></div>';
   }
   return '<div class="diag">' + list.map(a => {
-    const sev = a.code === 'thought_order_drift' ? 'warn' : (['warn','info','ok','error'].includes(a.severity) ? a.severity : 'warn');
+    const sev = ['warn','info','ok','error'].includes(a.severity) ? a.severity : 'info';
     return '<div class="diag-item ' + sev + '"><div class="diag-title">' + esc(a.title) + '</div><div class="diag-detail">' + esc(a.detail) + '</div></div>';
   }).join('') + '</div>';
 }
@@ -4934,6 +5002,7 @@ function renderSectionA(t) {
   const dbAnswerHtml = dbAnswer ? esc(visText(dbAnswer)) : '<span class="muted">（空）</span>';
   const glued = c.thoughts_glued === true;
   const orderDrift = c.thought_order_drift === true && c.thoughts_complete !== false && !glued;
+  const postAnswer = c.post_answer_thought === true || (t.anomalies || []).some(a => a.code === 'post_answer_thought');
   const thoughtsExact = (c.thoughts_exact_match !== false || orderDrift) && !glued;
   const rightThoughts = thoughtsExact
     ? (esc(visText(c.client_thoughts_text || '')) || '<span class="muted">（空）</span>')
@@ -4943,9 +5012,11 @@ function renderSectionA(t) {
   const heldHtml = held ? '<div class="held-callout">🟡 当前被暂存扣留未发的尾部：『' + esc(visText(held)) + '』（' + esc(held.length) + ' 字）</div>' : '';
   const gluedHtml = glued ? '<div class="held-callout" style="background:#3d1d24;border-color:#7f2a35;color:#ffb3bd">❌ 思考条目黏连无换行（缺少分隔符）</div>' : '';
   const driftHtml = orderDrift ? '<div class="held-callout">⚠️ 思考顺序漂移（DB 后来在前排插入了新思考，ACP 按先到先发追加，内容完整且已换行）</div>' : '';
-  const thoughtFlagPill = glued
-    ? '<span class="status-pill error">❌ 思考黏连无换行</span>'
-    : (orderDrift ? '<span class="status-pill warn">⚠️ 思考顺序漂移</span>' : '');
+  const thoughtFlagPill = postAnswer
+    ? '<span class="status-pill error">❌ 思考拆段</span>'
+    : (glued
+      ? '<span class="status-pill error">❌ 思考黏连无换行</span>'
+      : (orderDrift ? '<span class="status-pill warn">⚠️ 思考顺序漂移</span>' : ''));
   return '<div class="split-pane">'
     + '<section class="pane pane-db"><div class="pane-head"><div class="pane-title">📥 从 Gemini 数据库 (DB) 抓取的数据</div><div class="pane-pills">' + dbStatusPill(c) + '</div></div>'
     + '<div class="pane-sub"><div class="sub-title">思考摘要（DB 读到 ' + esc(dbThoughts.length) + ' 条）</div>' + thoughtsHtml + '</div>'
@@ -5155,6 +5226,7 @@ function renderVerdict(d) {
   const t = d.trace;
   if (!t) return '<span class="verdict pending">无内容抓包</span>';
   const c = t.comparison || {};
+  if (c.post_answer_thought === true || (t.anomalies || []).some(a => a.code === 'post_answer_thought')) return '<span class="verdict bad">❌ 思考拆段</span>';
   if (c.thoughts_glued === true) return '<span class="verdict bad">❌ 发现差异（思考条目黏连无换行）</span>';
   if (c.answer_exact_match === false) return '<span class="verdict bad">❌ 发现差异（DB ' + esc(c.db_answer_len) + '字 vs T3 ' + esc(c.client_answer_len) + '字）</span>';
   if (c.thought_order_drift === true && c.thoughts_complete !== false && c.thoughts_exact_match !== true) return '<span class="verdict warn">⚠️ 内容完整（思考顺序漂移）</span>';
@@ -6349,6 +6421,152 @@ def run_self_tests() -> int:
             "20261219-132000-000-drift2.jsonl", drift_explicit_events
         )
 
+        post_answer_base = datetime(2026, 12, 19, 15, 0, 0, tzinfo=timezone.utc)
+        post_answer_thought_text = "<img src=x onerror=alert(7)>"
+        post_answer_events = [
+            {
+                "v": 1, "type": "turn_begin", "ts": make_stamp(post_answer_base, 0),
+                "elapsedMs": 0, "turnId": "postanswer1", "sessionId": "sess_postanswer",
+                "chatUUID": "c_postanswer", "promptLen": 5, "promptPreview": "拆段测试",
+                "replySourceMode": "db", "traceTrigger": "file",
+            },
+            {
+                "v": 1, "type": "observation_change",
+                "ts": make_stamp(post_answer_base, 1000), "elapsedMs": 1000,
+                "turnId": "postanswer1", "seq": 1, "source": "db",
+                "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "Answer", "answerLen": 6, "answerChangeKind": "initial",
+                "thoughts": ["Line A", post_answer_thought_text],
+                "thoughtText": "Line A\n\n" + post_answer_thought_text,
+                "thoughtChangeKind": "initial", "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 60, "unknownVarints": [],
+                "thoughtField21Count": 2,
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(post_answer_base, 1100),
+                "elapsedMs": 1100, "turnId": "postanswer1", "seq": 1,
+                "kind": "agent_message_chunk", "text": "Answer",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False, "obsSeq": 1,
+                "messageId": "answer-1",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(post_answer_base, 1200),
+                "elapsedMs": 1200, "turnId": "postanswer1", "seq": 2,
+                "kind": "agent_thought_chunk", "text": post_answer_thought_text,
+                "deltaLen": len(post_answer_thought_text),
+                "cumulativeLen": len(post_answer_thought_text),
+                "reflowed": False, "obsSeq": 1, "messageId": "thought-1",
+            },
+            {
+                "v": 1, "type": "turn_end", "ts": make_stamp(post_answer_base, 2000),
+                "elapsedMs": 2000, "turnId": "postanswer1",
+                "stopReason": "end_turn", "because": "db-complete",
+                "finalDbAnswer": "Answer", "finalClientAnswer": "Answer",
+                "answerExactMatch": True,
+                "finalDbThoughts": ["Line A", post_answer_thought_text],
+                "finalClientThoughts": "Line A\n\n" + post_answer_thought_text,
+                "thoughtChunkCount": 2, "answerChunkCount": 1, "reflowCount": 0,
+                "finalCompletionSignal": "complete",
+                "finalDeliveryStatus": "delivered(index:2)",
+                "finalWasStopped": False, "finalActivityBlockCount": 1,
+                "finalOperationCount": 1, "thoughtOrderDrift": False,
+            },
+        ]
+        post_answer_path = write_trace(
+            "20261219-150000-000-postanswer1.jsonl", post_answer_events
+        )
+
+        drift_rewrite_base = datetime(2026, 12, 19, 15, 10, 0, tzinfo=timezone.utc)
+        drift_rewrite_events = [
+            {
+                "v": 1, "type": "turn_begin", "ts": make_stamp(drift_rewrite_base, 0),
+                "elapsedMs": 0, "turnId": "drift3", "sessionId": "sess_drift3",
+                "chatUUID": "c_drift3", "promptLen": 5, "promptPreview": "漂移重写",
+                "replySourceMode": "db", "traceTrigger": "file",
+            },
+            {
+                "v": 1, "type": "observation_change",
+                "ts": make_stamp(drift_rewrite_base, 1000), "elapsedMs": 1000,
+                "turnId": "drift3", "seq": 1, "source": "db",
+                "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "Answer", "answerLen": 6, "answerChangeKind": "initial",
+                "thoughts": ["Line A", "Line B"],
+                "thoughtText": "Line A\n\nLine B",
+                "thoughtChangeKind": "initial", "completionSignal": "streaming",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 1, "operationCount": 1,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 61, "unknownVarints": [],
+                "thoughtField21Count": 2,
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(drift_rewrite_base, 1100),
+                "elapsedMs": 1100, "turnId": "drift3", "seq": 1,
+                "kind": "agent_thought_chunk", "text": "Line A",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False, "obsSeq": 1,
+                "messageId": "thought-1",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(drift_rewrite_base, 1200),
+                "elapsedMs": 1200, "turnId": "drift3", "seq": 2,
+                "kind": "agent_thought_chunk", "text": "\n\nLine B",
+                "deltaLen": 8, "cumulativeLen": 14, "reflowed": False, "obsSeq": 1,
+                "messageId": "thought-2",
+            },
+            {
+                "v": 1, "type": "observation_change",
+                "ts": make_stamp(drift_rewrite_base, 1500), "elapsedMs": 1500,
+                "turnId": "drift3", "seq": 2, "source": "db",
+                "lightweightAX": False, "stopVisible": True,
+                "waitingForInput": False, "approvalTitle": None,
+                "answer": "Answer", "answerLen": 6, "answerChangeKind": "unchanged",
+                "thoughts": ["New thought", "Line A", "Line B"],
+                "thoughtText": "New thought\n\nLine A\n\nLine B",
+                "thoughtChangeKind": "rewrite", "completionSignal": "complete",
+                "deliveryStatus": "delivered(index:2)", "wasStopped": False,
+                "abortReason": "", "activityBlockCount": 2, "operationCount": 2,
+                "hasToolConsentBlock": False, "hasTaskArtifacts": False,
+                "rowCount": 1, "latestRowPK": 62, "unknownVarints": [],
+                "thoughtField21Count": 3,
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(drift_rewrite_base, 1600),
+                "elapsedMs": 1600, "turnId": "drift3", "seq": 3,
+                "kind": "agent_thought_chunk", "text": "\n\nNew thought",
+                "deltaLen": 13, "cumulativeLen": 27, "reflowed": False, "obsSeq": 2,
+                "messageId": "thought-3",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(drift_rewrite_base, 1700),
+                "elapsedMs": 1700, "turnId": "drift3", "seq": 4,
+                "kind": "agent_message_chunk", "text": "Answer",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False, "obsSeq": 2,
+                "messageId": "answer-1",
+            },
+            {
+                "v": 1, "type": "turn_end", "ts": make_stamp(drift_rewrite_base, 2000),
+                "elapsedMs": 2000, "turnId": "drift3",
+                "stopReason": "end_turn", "because": "db-complete",
+                "finalDbAnswer": "Answer", "finalClientAnswer": "Answer",
+                "answerExactMatch": True,
+                "finalDbThoughts": ["New thought", "Line A", "Line B"],
+                "finalClientThoughts": "Line A\n\nLine B\n\nNew thought",
+                "thoughtChunkCount": 3, "answerChunkCount": 1, "reflowCount": 0,
+                "finalCompletionSignal": "complete",
+                "finalDeliveryStatus": "delivered(index:2)",
+                "finalWasStopped": False, "finalActivityBlockCount": 2,
+                "finalOperationCount": 2,
+            },
+        ]
+        drift_rewrite_path = write_trace(
+            "20261219-151000-000-drift3.jsonl", drift_rewrite_events
+        )
+
         real_trace = analyze_trace(
             real_trace_path,
             "20261219-090908-492-a3f3a728",
@@ -6535,6 +6753,81 @@ def run_self_tests() -> int:
                 for item in drift_explicit_trace["anomalies"]
             ),
             "explicit turn_end thoughtOrderDrift is honored",
+        )
+
+        post_answer_trace = analyze_trace(
+            post_answer_path,
+            "20261219-150000-000-postanswer1",
+            log_dir=log_dir,
+            trace_dir=trace_dir,
+        )
+        post_answer_anomalies = [
+            item
+            for item in post_answer_trace["anomalies"]
+            if item.get("code") == "post_answer_thought"
+        ]
+        check(
+            post_answer_trace["comparison"]["post_answer_thought"] is True
+            and post_answer_trace["comparison"]["post_answer_thought_count"] == 1
+            and post_answer_trace["summary"]["post_answer_thought"] is True
+            and read_trace_meta(post_answer_path)["post_answer_thought"] is True,
+            "post-answer thought detected in comparison, summary and trace meta",
+        )
+        check(
+            len(post_answer_anomalies) == 1
+            and post_answer_anomalies[0]["severity"] == "error"
+            and post_answer_anomalies[0]["title"] == "正文发出后又推送了思考块"
+            and "拆成两段" in post_answer_anomalies[0]["detail"]
+            and "🧠" in post_answer_anomalies[0]["detail"]
+            and "onerror=alert(7)" in post_answer_anomalies[0]["detail"],
+            f"post-answer thought is error anomaly with detail: {post_answer_anomalies}",
+        )
+        post_answer_export = render_trace_report_html(post_answer_trace)
+        check(
+            'class="diag-item error"' in post_answer_export
+            and "正文发出后又推送了思考块" in post_answer_export
+            and "&lt;img src=x onerror=alert(7)&gt;" in post_answer_export
+            and "<img src=x" not in post_answer_export,
+            "post-answer thought HTML export is error-graded and XSS-escaped",
+        )
+
+        drift_rewrite_trace = analyze_trace(
+            drift_rewrite_path,
+            "20261219-151000-000-drift3",
+            log_dir=log_dir,
+            trace_dir=trace_dir,
+        )
+        drift_rewrite_anomalies = drift_rewrite_trace["anomalies"]
+        check(
+            drift_rewrite_trace["comparison"]["thought_order_drift"] is True
+            and drift_rewrite_trace["comparison"]["thoughts_complete"] is True
+            and any(
+                item["code"] == "thought_order_drift"
+                and item["severity"] == "info"
+                for item in drift_rewrite_anomalies
+            )
+            and not any(
+                item["code"] == "thought_rewrite"
+                or "思考摘要发生重写/回退" in item["title"]
+                for item in drift_rewrite_anomalies
+            ),
+            f"front-insertion drift suppresses duplicate thought_rewrite: "
+            f"{[item['title'] for item in drift_rewrite_anomalies]}",
+        )
+        drift_rewrite_export = render_trace_report_html(drift_rewrite_trace)
+        check(
+            'class="diag-item info"' in drift_rewrite_export
+            and "⚠️ 思考顺序漂移" in drift_rewrite_export
+            and 'class="diag-item warn"' not in drift_rewrite_export,
+            "info severity renders as subtle info, not amber warn",
+        )
+        check(
+            ".diag-item.info" in INDEX_HTML
+            and "a.code === 'thought_order_drift' ? 'warn'" not in INDEX_HTML
+            and "const sev = ['warn','info','ok','error'].includes(a.severity)" in INDEX_HTML
+            and "❌ 思考拆段" in INDEX_HTML
+            and "post_answer_thought" in INDEX_HTML,
+            "JS anomaly renderer respects info severity and surfaces 思考拆段 verdict/badge",
         )
         synthetic_steps = build_paired_steps(
             [
@@ -6996,6 +7289,21 @@ def run_self_tests() -> int:
                 and trace_only_summary["has_trace"] is True
                 and trace_only_summary["answer_exact_match"] is False,
                 "HTTP /api/turns lists trace-only turn",
+            )
+            post_answer_summary = next(
+                (
+                    item
+                    for item in turns_with_trace["turns"]
+                    if item["id"] == "20261219-150000-000-postanswer1"
+                ),
+                None,
+            )
+            check(
+                post_answer_summary is not None
+                and post_answer_summary.get("post_answer_thought") is True
+                and post_answer_summary.get("trace_id")
+                == "20261219-150000-000-postanswer1",
+                "HTTP /api/turns exposes post_answer_thought badge flag",
             )
 
             for bad_trace_path, expected_status in (
