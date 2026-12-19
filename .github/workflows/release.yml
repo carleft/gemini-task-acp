@@ -1,0 +1,340 @@
+name: Release
+
+# Optional secrets. When they are unset the job still publishes an unsigned
+# GitHub Release and skips the corresponding extra publish step.
+#
+#   APPLE_DEVELOPER_ID_CERT_P12       base64 Developer ID Application .p12
+#   APPLE_DEVELOPER_ID_CERT_PASSWORD  p12 password (empty if the p12 has none)
+#   APPLE_SIGNING_IDENTITY            optional; otherwise the imported identity is used
+#   APPLE_NOTARY_KEY                  App Store Connect API key (.p8 text or base64)
+#   APPLE_NOTARY_KEY_ID
+#   APPLE_NOTARY_ISSUER_ID
+#   APPLE_NOTARY_APPLE_ID             alternative to the API key
+#   APPLE_NOTARY_PASSWORD
+#   APPLE_NOTARY_TEAM_ID
+#   NPM_TOKEN                         npm publish; skipped when unset
+#   HOMEBREW_TAP_TOKEN                contents permission on the tap
+#   HOMEBREW_TAP_REPO                 owner/name; formula is always uploaded as a release asset
+#
+# A prerelease is a SemVer prerelease identifier (the hyphen before '+'), not a
+# hyphen inside build metadata. Prereleases publish a GitHub prerelease and an
+# npm dist-tag of next. Homebrew tap updates run for stable versions only.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (semver, leading v optional)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: macOS release
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION:-}"
+          if [[ -z "$VERSION" && "$REF_TYPE" == "tag" ]]; then
+            VERSION="$REF_NAME"
+          fi
+          VERSION="${VERSION#v}"
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
+          if [[ ! "$VERSION" =~ $semver_re ]]; then
+            echo "Expected a semver version from the v* tag or the version input, got: ${VERSION:-<empty>}" >&2
+            exit 1
+          fi
+          # Hyphen in the prerelease section only. 1.2.3+build-1 is a stable release.
+          if [[ "${VERSION%%+*}" == *-* ]]; then
+            prerelease=true
+          else
+            prerelease=false
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "is_prerelease=${prerelease}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Version ${VERSION} (prerelease: ${prerelease})"
+
+      - name: Check packaging scripts
+        run: python3 scripts/render-packaging.py --self-test
+
+      - name: Run tests
+        run: make test
+
+      - name: Import Apple signing certificate
+        id: signing
+        env:
+          P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${P12_BASE64:-}" ]]; then
+            echo "APPLE_DEVELOPER_ID_CERT_P12 is unset; the release binary will be unsigned."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          P12_FILE="$RUNNER_TEMP/cert.p12"
+          cleanup_p12() { rm -f "$P12_FILE"; }
+          trap cleanup_p12 EXIT
+          if ! printf '%s' "$P12_BASE64" | tr -d ' \n\r' | base64 -d > "$P12_FILE"; then
+            printf '%s' "$P12_BASE64" | tr -d ' \n\r' | base64 -D > "$P12_FILE"
+          fi
+          security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$P12_FILE" -k "$KEYCHAIN" -P "${P12_PASSWORD:-}" -A -t cert -f pkcs12 -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          keychains=()
+          while IFS= read -r keychain; do
+            keychain="${keychain#"${keychain%%[![:space:]]*}"}"
+            keychain="${keychain%"${keychain##*[![:space:]]}"}"
+            keychain="${keychain#\"}"
+            keychain="${keychain%\"}"
+            if [[ -n "$keychain" ]]; then
+              keychains+=("$keychain")
+            fi
+          done < <(security list-keychains -d user || true)
+          if [[ ${#keychains[@]} -gt 0 ]]; then
+            security list-keychains -d user -s "$KEYCHAIN" "${keychains[@]}"
+          else
+            security list-keychains -d user -s "$KEYCHAIN"
+          fi
+          security find-identity -v -p codesigning "$KEYCHAIN" > "$RUNNER_TEMP/identities.txt" || true
+          IDENTITY_VALUE="${SIGNING_IDENTITY:-}"
+          if [[ -z "$IDENTITY_VALUE" ]]; then
+            IDENTITY_VALUE="$(awk -F'"' '/Developer ID Application/ { print $2; exit }' "$RUNNER_TEMP/identities.txt")"
+          fi
+          if [[ -z "$IDENTITY_VALUE" ]]; then
+            echo "Imported the certificate but found no Developer ID Application identity." >&2
+            cat "$RUNNER_TEMP/identities.txt" >&2
+            exit 1
+          fi
+          if command -v uuidgen >/dev/null 2>&1; then
+            delim="gha$(uuidgen | tr '[:upper:]' '[:lower:]' | tr -d '-')"
+          else
+            delim="gha$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+          fi
+          {
+            printf '%s\n' "enabled=true"
+            printf '%s\n' "identity<<${delim}"
+            printf '%s\n' "$IDENTITY_VALUE"
+            printf '%s\n' "${delim}"
+            printf '%s\n' "keychain<<${delim}"
+            printf '%s\n' "$KEYCHAIN"
+            printf '%s\n' "${delim}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Signing as ${IDENTITY_VALUE}"
+
+      - name: Build release archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SIGN_ENABLED: ${{ steps.signing.outputs.enabled }}
+          SIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
+          SIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+        run: |
+          set -euo pipefail
+          args=(--version "$VERSION" --arch universal --out-dir dist)
+          if [[ "${SIGN_ENABLED:-}" == "true" ]]; then
+            args+=(--sign-identity "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN")
+          fi
+          scripts/build-release.sh "${args[@]}"
+
+      - name: Notarize
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          WORK="$RUNNER_TEMP/notarize"
+          cleanup_notary() { rm -rf "$WORK"; }
+          trap cleanup_notary EXIT
+          mode=""
+          if [[ -n "${NOTARY_KEY:-}" && -n "${NOTARY_KEY_ID:-}" && -n "${NOTARY_ISSUER_ID:-}" ]]; then
+            mode="api"
+          elif [[ -n "${NOTARY_APPLE_ID:-}" && -n "${NOTARY_PASSWORD:-}" && -n "${NOTARY_TEAM_ID:-}" ]]; then
+            mode="appleid"
+          fi
+          if [[ -z "$mode" ]]; then
+            echo "APPLE_NOTARY_* secrets are unset; skipping notarization."
+            exit 0
+          fi
+          mkdir -p "$WORK/stage"
+          ARCHIVE="dist/gemini-task-acp-v${VERSION}-darwin-universal.tar.gz"
+          tar -xzf "$ARCHIVE" -C "$WORK/stage" "gemini-task-acp"
+          BIN="$WORK/stage/gemini-task-acp"
+          ditto -c -k --keepParent "$BIN" "$WORK/submit.zip"
+          if [[ "$mode" == "api" ]]; then
+            KEY_FILE="$WORK/AuthKey.p8"
+            if [[ "$NOTARY_KEY" == *"BEGIN PRIVATE KEY"* || "$NOTARY_KEY" == *"BEGIN EC PRIVATE KEY"* ]]; then
+              printf '%s\n' "$NOTARY_KEY" > "$KEY_FILE"
+            elif ! printf '%s' "$NOTARY_KEY" | tr -d ' \n\r' | base64 -d > "$KEY_FILE"; then
+              printf '%s' "$NOTARY_KEY" | tr -d ' \n\r' | base64 -D > "$KEY_FILE"
+            fi
+            chmod 600 "$KEY_FILE"
+            xcrun notarytool submit "$WORK/submit.zip" \
+              --key "$KEY_FILE" \
+              --key-id "$NOTARY_KEY_ID" \
+              --issuer "$NOTARY_ISSUER_ID" \
+              --wait
+          else
+            xcrun notarytool submit "$WORK/submit.zip" \
+              --apple-id "$NOTARY_APPLE_ID" \
+              --password "$NOTARY_PASSWORD" \
+              --team-id "$NOTARY_TEAM_ID" \
+              --wait
+          fi
+          if ! xcrun stapler staple "$BIN"; then
+            echo "stapler did not attach a ticket to the raw binary; Gatekeeper can still fetch the notarization ticket online."
+          fi
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$WORK/stage" gemini-task-acp
+          digest="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
+          printf '%s  %s\n' "$digest" "$(basename "$ARCHIVE")" > "${ARCHIVE}.sha256"
+          echo "Notarized archive sha256 ${digest}"
+
+      - name: Render packaging
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="dist/gemini-task-acp-v${VERSION}-darwin-universal.tar.gz"
+          python3 scripts/render-packaging.py \
+            --version "$VERSION" \
+            --sha256 "$(cat "${ARCHIVE}.sha256")" \
+            --out dist/packaging
+          {
+            echo "## Release ${VERSION}"
+            echo
+            echo "- \`dist/${ARCHIVE#dist/}\`"
+            echo "- sha256 \`$(awk '{print $1}' "${ARCHIVE}.sha256")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          files: |
+            dist/gemini-task-acp-v${{ steps.version.outputs.version }}-darwin-universal.tar.gz
+            dist/gemini-task-acp-v${{ steps.version.outputs.version }}-darwin-universal.tar.gz.sha256
+            dist/packaging/homebrew/gemini-task-acp.rb
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push Homebrew formula
+        if: steps.version.outputs.is_prerelease != 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ secrets.HOMEBREW_TAP_REPO }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" || -z "${HOMEBREW_TAP_REPO:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN or HOMEBREW_TAP_REPO is unset; the formula stays a release asset only."
+            exit 0
+          fi
+          HOMEBREW_TAP_REPO="${HOMEBREW_TAP_REPO%.git}"
+          if [[ ! "$HOMEBREW_TAP_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "HOMEBREW_TAP_REPO must look like owner/repo" >&2
+            exit 1
+          fi
+          umask 077
+          ASKPASS="$RUNNER_TEMP/git-askpass.sh"
+          TAP="$RUNNER_TEMP/homebrew-tap"
+          cleanup_tap() {
+            rm -f "$ASKPASS"
+            rm -rf "$TAP"
+          }
+          trap cleanup_tap EXIT
+          printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$HOMEBREW_TAP_TOKEN"' > "$ASKPASS"
+          chmod 700 "$ASKPASS"
+          export GIT_ASKPASS="$ASKPASS"
+          export GIT_TERMINAL_PROMPT=0
+          # Drop the runner checkout credential so the tap token is the one used.
+          git -c credential.helper= -c http.extraheader= -c http.https://github.com/.extraheader= \
+            clone "https://x-access-token@github.com/${HOMEBREW_TAP_REPO}.git" "$TAP"
+          mkdir -p "$TAP/Formula"
+          cp dist/packaging/homebrew/gemini-task-acp.rb "$TAP/Formula/gemini-task-acp.rb"
+          git -C "$TAP" add Formula/gemini-task-acp.rb
+          if git -C "$TAP" diff --cached --quiet; then
+            echo "Homebrew formula already matches ${VERSION}."
+            exit 0
+          fi
+          git -C "$TAP" \
+            -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "gemini-task-acp ${VERSION}"
+          git -c credential.helper= -c http.extraheader= -c http.https://github.com/.extraheader= \
+            -C "$TAP" push origin HEAD
+
+      - name: Publish npm package
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NPM_TOKEN:-}" ]]; then
+            echo "NPM_TOKEN is unset; skipping npm publish."
+            exit 0
+          fi
+          umask 077
+          NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
+          cleanup_npmrc() { rm -f "$NPM_CONFIG_USERCONFIG"; }
+          trap cleanup_npmrc EXIT
+          # Leave ${NPM_TOKEN} unexpanded so the token stays in the environment.
+          printf '%s\n' '//registry.npmjs.org/:_authToken=${NPM_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          export NPM_CONFIG_USERCONFIG
+          cd dist/packaging/npm
+          args=(publish --access public --ignore-scripts)
+          if [[ "${IS_PRERELEASE:-}" == "true" ]]; then
+            args+=(--tag next)
+          fi
+          npm "${args[@]}"
+
+      - name: Remove signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
