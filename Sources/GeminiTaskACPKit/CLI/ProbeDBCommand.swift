@@ -1,4 +1,3 @@
-import ApplicationServices
 import Foundation
 
 struct ProbeDBOptions {
@@ -8,7 +7,6 @@ struct ProbeDBOptions {
     var intervalMs = 250
     var chatUUID: String?
     var allowKeychainInteraction = true
-    var withAX = false
 }
 
 struct ProbeDBSample: Equatable {
@@ -26,8 +24,6 @@ struct ProbeDBSample: Equatable {
     var thought19Count: Int?
     var thought21Count: Int?
     var topLevelVarints: [UInt64: UInt64]
-    var stopVisible: Bool?
-    var hasCopyResponse: Bool?
     var error: String?
     var completenessLabel: String? = nil
     var segmentLabel: String? = nil
@@ -62,8 +58,6 @@ struct ProbeDBSample: Equatable {
             "thought19Count": thought19Count.map { NSNumber(value: $0) } ?? NSNull(),
             "thought21Count": thought21Count.map { NSNumber(value: $0) } ?? NSNull(),
             "topLevelVarints": varints,
-            "stopVisible": stopVisible.map { $0 as Any } ?? NSNull(),
-            "hasCopyResponse": hasCopyResponse.map { $0 as Any } ?? NSNull(),
             "completenessState": completenessLabel ?? NSNull(),
             "segmentType": segmentLabel ?? NSNull(),
             "wasStopped": wasStopped.map { $0 as Any } ?? NSNull(),
@@ -90,13 +84,11 @@ struct ProbeDBSample: Equatable {
         } else {
             varints = topLevelVarints.keys.sorted().map { "\($0):\(topLevelVarints[$0] ?? 0)" }.joined(separator: ",")
         }
-        let stop = stopVisible.map { $0 ? "1" : "0" } ?? "-"
-        let copy = hasCopyResponse.map { $0 ? "1" : "0" } ?? "-"
         let stopped = wasStopped.map { $0 ? "1" : "0" } ?? "-"
         let wait = waitingForUser.map { $0 ? "1" : "0" } ?? "-"
         let consent = hasToolConsentBlock.map { $0 ? "1" : "0" } ?? "-"
         let elicit = hasElicitationsBlock.map { $0 ? "1" : "0" } ?? "-"
-        var line = "sample=\(sample) elapsedMs=\(elapsedMs) pk=\(pk.map(String.init) ?? "-") opt=\(opt.map(String.init) ?? "-") idx=\(messageIndex.map(String.init) ?? "-") bytes=\(byteSize.map(String.init) ?? "-") rows=\(rowCount.map(String.init) ?? "-") cipher=\(cipherBytes.map(String.init) ?? "-") plain=\(plainBytes.map(String.init) ?? "-") chars=\(textChars.map(String.init) ?? "-") act=\(activityBlockCount.map(String.init) ?? "-") t19=\(thought19Count.map(String.init) ?? "-") t21=\(thought21Count.map(String.init) ?? "-") varints=\(varints) stop=\(stop) copy=\(copy) comp=\(completenessLabel ?? "-") seg=\(segmentLabel ?? "-") stopped=\(stopped) abort=\(abortReasonLabel ?? "-") deliv=\(deliveryStatusLabel ?? "-") wait=\(wait) consent=\(consent) elicit=\(elicit) goal=\(goalStatusLabel ?? "-") thChars=\(thoughtChars.map(String.init) ?? "-")"
+        var line = "sample=\(sample) elapsedMs=\(elapsedMs) pk=\(pk.map(String.init) ?? "-") opt=\(opt.map(String.init) ?? "-") idx=\(messageIndex.map(String.init) ?? "-") bytes=\(byteSize.map(String.init) ?? "-") rows=\(rowCount.map(String.init) ?? "-") cipher=\(cipherBytes.map(String.init) ?? "-") plain=\(plainBytes.map(String.init) ?? "-") chars=\(textChars.map(String.init) ?? "-") act=\(activityBlockCount.map(String.init) ?? "-") t19=\(thought19Count.map(String.init) ?? "-") t21=\(thought21Count.map(String.init) ?? "-") varints=\(varints) comp=\(completenessLabel ?? "-") seg=\(segmentLabel ?? "-") stopped=\(stopped) abort=\(abortReasonLabel ?? "-") deliv=\(deliveryStatusLabel ?? "-") wait=\(wait) consent=\(consent) elicit=\(elicit) goal=\(goalStatusLabel ?? "-") thChars=\(thoughtChars.map(String.init) ?? "-")"
         if let modelName, !modelName.isEmpty {
             line += " model=\(modelName)"
         }
@@ -105,11 +97,6 @@ struct ProbeDBSample: Equatable {
         }
         return line
     }
-}
-
-private final class ProbeAXCache {
-    var window: AXUIElement?
-    var contentContainer: AXUIElement?
 }
 
 enum ProbeDBCommand {
@@ -150,19 +137,13 @@ enum ProbeDBCommand {
         let sampleCount = options.watch || options.samples > 1 ? options.samples : 1
         let started = CFAbsoluteTimeGetCurrent()
         var samples: [ProbeDBSample] = []
-        var axCache = ProbeAXCache()
         for index in 0..<sampleCount {
             let sampleStart = CFAbsoluteTimeGetCurrent()
-            let ax = options.withAX
-                ? axCompletionFlags(cache: &axCache)
-                : (stopVisible: nil as Bool?, hasCopyResponse: nil as Bool?)
             let result = decryptor.readLatestAssistantSnapshot(chatUUID: chatUUID)
             samples.append(sample(
                 index: index,
                 elapsedMs: Int(((CFAbsoluteTimeGetCurrent() - started) * 1000).rounded()),
-                result: result,
-                stopVisible: ax.stopVisible,
-                hasCopyResponse: ax.hasCopyResponse
+                result: result
             ))
             if index + 1 < sampleCount {
                 let workMs = (CFAbsoluteTimeGetCurrent() - sampleStart) * 1000
@@ -239,9 +220,7 @@ enum ProbeDBCommand {
     private static func sample(
         index: Int,
         elapsedMs: Int,
-        result: DBReplyReadResult,
-        stopVisible: Bool?,
-        hasCopyResponse: Bool?
+        result: DBReplyReadResult
     ) -> ProbeDBSample {
         switch result {
         case .decrypted(let snapshot):
@@ -260,8 +239,6 @@ enum ProbeDBCommand {
                 thought19Count: snapshot.thoughtField19Count,
                 thought21Count: snapshot.thoughtField21Count,
                 topLevelVarints: snapshot.topLevelVarints,
-                stopVisible: stopVisible,
-                hasCopyResponse: hasCopyResponse,
                 error: nil,
                 completenessLabel: snapshot.completenessLabel,
                 segmentLabel: snapshot.segmentLabel,
@@ -292,8 +269,6 @@ enum ProbeDBCommand {
                 thought19Count: nil,
                 thought21Count: nil,
                 topLevelVarints: [:],
-                stopVisible: stopVisible,
-                hasCopyResponse: hasCopyResponse,
                 error: "no-new-row"
             )
         case .transientError(let reason), .hardFailure(let reason):
@@ -312,8 +287,6 @@ enum ProbeDBCommand {
                 thought19Count: nil,
                 thought21Count: nil,
                 topLevelVarints: [:],
-                stopVisible: stopVisible,
-                hasCopyResponse: hasCopyResponse,
                 error: reason
             )
         }
@@ -326,77 +299,6 @@ enum ProbeDBCommand {
             }
             return try reader.latestChatUUID()
         }) ?? nil
-    }
-
-    /// Optional AX completion flags. Returns nils when Gemini's window is not readable.
-    private static func axCompletionFlags(
-        cache: inout ProbeAXCache
-    ) -> (stopVisible: Bool?, hasCopyResponse: Bool?) {
-        guard AXIsProcessTrusted(), let app = GeminiAX.runningApplication() else {
-            return (nil, nil)
-        }
-        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
-        let window: AXUIElement
-        if let cached = cache.window, axIsValid(cached) {
-            window = cached
-        } else if let found = GeminiAX.mainWindow(in: application) {
-            cache.window = found
-            window = found
-        } else {
-            return (nil, nil)
-        }
-
-        let root: AXUIElement
-        if let cached = cache.contentContainer, axIsValid(cached) {
-            root = cached
-        } else if let found = GeminiAX.contentContainer(in: window) {
-            cache.contentContainer = found
-            root = found
-        } else {
-            root = window
-        }
-
-        var stopVisible = false
-        var hasCopyResponse = false
-        axScanCompletionFlags(
-            root,
-            maxDepth: 18,
-            stopVisible: &stopVisible,
-            hasCopyResponse: &hasCopyResponse
-        )
-        return (stopVisible, hasCopyResponse)
-    }
-
-    private static func axScanCompletionFlags(
-        _ element: AXUIElement,
-        maxDepth: Int,
-        depth: Int = 0,
-        stopVisible: inout Bool,
-        hasCopyResponse: inout Bool
-    ) {
-        if stopVisible && hasCopyResponse { return }
-        if !stopVisible, axString(element, "AXIdentifier") == "stop_button" {
-            stopVisible = true
-        }
-        if !hasCopyResponse {
-            let identifier = axString(element, "AXIdentifier")
-            let description = axString(element, kAXDescriptionAttribute)
-            if identifier == "copy-button"
-                || description.localizedCaseInsensitiveContains("Copy response") {
-                hasCopyResponse = true
-            }
-        }
-        if depth >= maxDepth { return }
-        for child in axChildren(element) {
-            axScanCompletionFlags(
-                child,
-                maxDepth: maxDepth,
-                depth: depth + 1,
-                stopVisible: &stopVisible,
-                hasCopyResponse: &hasCopyResponse
-            )
-            if stopVisible && hasCopyResponse { return }
-        }
     }
 
     private static func parse(_ arguments: [String]) -> Result<ProbeDBOptions, ProbeDBParseError> {
@@ -430,8 +332,6 @@ enum ProbeDBCommand {
                 index += 1
             case "--no-interaction":
                 options.allowKeychainInteraction = false
-            case "--with-ax":
-                options.withAX = true
             default:
                 return .failure(ProbeDBParseError("无法识别的参数 \(argument)"))
             }

@@ -31,8 +31,6 @@ final class AcpSessionServer {
     var releaseAfterTurn: Set<String> = []
     let titles: TitleCoordinator
     var turnLog = TurnLog()
-    /// Characters withheld from the live answer tail while a reply is still streaming.
-    var answerTailHoldback = 24
 
     init(driver: AgentDriver, sessions: SessionStore, mock: Bool, transport: AcpTransport = JsonRpcTransport()) {
         self.driver = driver
@@ -475,9 +473,6 @@ final class AcpSessionServer {
 
     private func applyAdapter(_ adapter: ClientAdapter) {
         titles.configure(adapter: adapter)
-        driver.setPromptEnvelopeMatcher { [adapter] text in
-            adapter.isPromptEnvelope(text)
-        }
     }
 
     private func note(_ line: String) {

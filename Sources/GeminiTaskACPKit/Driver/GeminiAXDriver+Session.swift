@@ -15,7 +15,7 @@ extension LiveGeminiAXDriver {
         report.alias = location.alias
         report.aliasSource = location.aliasSource
         report.storePath = location.path
-        report.replySourceMode = replySourceMode.rawValue
+        report.replySourceMode = "db"
         report.connectedFolders = FolderAuthResolver.connectedFolders()
         if !report.accessibilityTrusted {
             report.notes.append("辅助功能未授权，AX 读写会失败。")
@@ -108,6 +108,7 @@ extension LiveGeminiAXDriver {
                 cache.prewarmedAt = CFAbsoluteTimeGetCurrent()
                 cache.prewarmedMountDir = mountDir
                 cache.prewarmedModel = model
+                cache.prewarmedLatestUUID = latestChatUUIDFromStore()
                 activeWindow = cache.window ?? GeminiAX.mainWindow(in: application) ?? window
             }
         } catch {
@@ -130,10 +131,12 @@ extension LiveGeminiAXDriver {
     }
     func isPrewarmReusable(window: AXUIElement) -> Bool {
         guard cache.prewarmedAt > 0, CFAbsoluteTimeGetCurrent() - cache.prewarmedAt < 30 else { return false }
-        let content = cachedContentContainer(in: window)
-        let snap = MessageExtractor.liveTailSnapshot(in: window, content: content, tailLimit: 1, checkStop: false)
-        guard snap.snapshot.rowCount == 0 else { return false }
-        return inTaskMode(window)
+        guard inTaskMode(window) else { return false }
+        return latestChatUUIDFromStore() == cache.prewarmedLatestUUID
+    }
+
+    func latestChatUUIDFromStore() -> String {
+        ((try? chatStore.withReader { try $0.latestChatUUID() }) ?? nil) ?? ""
     }
     func ensureTaskFolderMatch(window: AXUIElement, mountDir: String) throws {
         preservingFocus("ensureTaskFolderMatch", settleMs: 60) {

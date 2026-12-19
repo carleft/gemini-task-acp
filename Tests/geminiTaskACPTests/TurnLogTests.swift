@@ -198,7 +198,9 @@ private final class SentinelTurnDriver: AgentDriver {
                 markdown: "",
                 hasCopyResponse: false,
                 stopVisible: true,
-                byteSize: 1
+                byteSize: 1,
+                replyFromDB: true,
+                dbCompletion: .streaming
             )
         }
         if elapsed < 0.20 {
@@ -207,15 +209,19 @@ private final class SentinelTurnDriver: AgentDriver {
                 markdown: answer,
                 hasCopyResponse: false,
                 stopVisible: true,
-                byteSize: 8
+                byteSize: 8,
+                replyFromDB: true,
+                dbCompletion: .streaming
             )
         }
         return TurnObservation(
             thoughtText: thought,
             markdown: answer,
-            hasCopyResponse: true,
+            hasCopyResponse: false,
             stopVisible: false,
-            byteSize: 8
+            byteSize: 8,
+            replyFromDB: true,
+            dbCompletion: .complete
         )
     }
     func resolveToolCard(allow: Bool) -> Bool {

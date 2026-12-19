@@ -61,10 +61,11 @@ private final class SlowLateTailDBDriver: AgentDriver {
         let late = elapsed >= 1.0
         return TurnObservation(
             markdown: late ? full : first,
-            hasCopyResponse: true,
-            stopVisible: false,
+            hasCopyResponse: false,
+            stopVisible: !late,
             byteSize: late ? 80 : 40,
-            replyFromDB: true
+            replyFromDB: true,
+            dbCompletion: late ? .complete : .streaming
         )
     }
     func resolveToolCard(allow: Bool) -> Bool {
@@ -152,9 +153,11 @@ private final class SplitThought2045Driver: AgentDriver {
         return TurnObservation(
             thoughtText: thoughtText,
             markdown: answer,
-            hasCopyResponse: true,
+            hasCopyResponse: false,
             stopVisible: false,
             byteSize: 4,
+            replyFromDB: true,
+            dbCompletion: .complete,
             thoughts: thoughts,
             activityBlockCount: lateThought ? 2 : 1,
             thoughtField21Count: 2
@@ -233,8 +236,8 @@ private final class Phase2TurnDriver: AgentDriver {
         }
         return TurnObservation(
             markdown: late ? full : first,
-            hasCopyResponse: true,
-            stopVisible: false,
+            hasCopyResponse: false,
+            stopVisible: signal == .streaming,
             byteSize: late ? 80 : 40,
             waitingForInput: waitingForInput,
             replyFromDB: true,
@@ -280,12 +283,13 @@ private final class ReflowStreamingGuardDriver: AgentDriver {
         let elapsed = Date().timeIntervalSince(startedAt)
         lock.unlock()
         let bumped = elapsed >= 0.2
+        let done = elapsed >= 0.45
         return TurnObservation(
             markdown: bumped ? "Reflow guard body updated." : "Reflow guard body",
-            stopVisible: false,
+            stopVisible: !done,
             byteSize: bumped ? 80 : 40,
             replyFromDB: true,
-            dbCompletion: .streaming
+            dbCompletion: done ? .complete : .streaming
         )
     }
     func resolveToolCard(allow: Bool) -> Bool {
@@ -413,11 +417,12 @@ private final class LateTailDBDriver: AgentDriver {
         let late = elapsed >= 0.30
         return TurnObservation(
             markdown: late ? full : first,
-            hasCopyResponse: true,
-            stopVisible: false,
+            hasCopyResponse: false,
+            stopVisible: !late,
             byteSize: late ? 80 : 40,
             replyFromDB: true,
-            dbDiagnostic: late ? "pk=2 opt=2 idx=1 rows=1 act=0 v=-" : "pk=2 opt=1 idx=1 rows=1 act=0 v=-"
+            dbDiagnostic: late ? "pk=2 opt=2 idx=1 rows=1 act=0 v=-" : "pk=2 opt=1 idx=1 rows=1 act=0 v=-",
+            dbCompletion: late ? .complete : .streaming
         )
     }
     func resolveToolCard(allow: Bool) -> Bool {
@@ -450,15 +455,13 @@ final class DBReplySourceTests {
         try testTurnExecutorKeepsLateDBTail()
         testCoordinatorFallbackAndLock()
         testDriverInitDoesNotTouchKeystore()
-        try testAXModeDoesNotTouchKeystore()
         try testInvalidBaselineDoesNotReplayHistory()
         try testStoreGenerationInvalidatesDecryptCache()
         try testSnapshotInvalidatesDecryptCache()
         try testCheckDecryptGlobalLatestAcceptsProtoChatUUID()
         try testUUIDMismatchHardFailure()
         testTransientEscalationAfterGrace()
-        testAutoNoNewRowFallsBackToAX()
-        testDBModeFollowUpPreservesThoughtBaseline()
+        testNoNewRowPendingLifecycle()
         testFollowUpPendingDoesNotLeakPriorTurnThoughts()
         try testLateTailWithTwoSecondSettle()
         try testDoctorCLIExitCodes()
@@ -470,7 +473,6 @@ final class DBReplySourceTests {
         try testStoppedTurnSettlesPromptly()
         try testDBThoughtsAndZeroPlaintextDiagnostics()
         try testDBWaitingAndConsentHoldTurn()
-        testShouldUseLightweightAXMatrix()
         try testMultiRowCombineCompletionAggregation()
         try testDeliveryFailurePrivacyAndRetryableHandling()
         try testReflowConfirmationStreamingGuard()
@@ -483,13 +485,6 @@ final class DBReplySourceTests {
         XCTAssertEqual(RuntimeConfig.dbCompleteSettleInterval(environment: ["GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.25"]), 0.25)
         XCTAssertEqual(RuntimeConfig.dbCompleteSettleInterval(environment: ["GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0"]), 0.15)
         XCTAssertEqual(RuntimeConfig.dbCompleteSettleInterval(environment: ["GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "-1"]), 0.15)
-        XCTAssertTrue(RuntimeConfig.dbThoughtsEnabled(environment: [:]))
-        XCTAssertTrue(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "1"]))
-        XCTAssertTrue(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "true"]))
-        XCTAssertFalse(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "0"]))
-        XCTAssertFalse(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "FALSE"]))
-        XCTAssertFalse(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "No"]))
-        XCTAssertFalse(RuntimeConfig.dbThoughtsEnabled(environment: ["GEMINI_TASK_ACP_DB_THOUGHTS": "off"]))
     }
 
     func testFastDBCompleteSettle() throws {
@@ -560,8 +555,11 @@ final class DBReplySourceTests {
         defer { fixture.cleanup() }
         let thinking = ChatMessageProto.encodeThinkingStateForTesting(
             header: thoughtSecret,
-            body: "Reading the repository",
-            snippet: thoughtSecret
+            body: thoughtSecret,
+            snippet: thoughtSecret,
+            steps: [
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Reading the repository")
+            ]
         )
         let remy = ChatMessageProto.encodeRemyProcessingStateForTesting(
             toolCalls: [(summary: "Listed project files", explanation: nil, name: "list_dir")],
@@ -586,7 +584,9 @@ final class DBReplySourceTests {
             index: 2,
             text: "",
             completenessState: .complete,
-            thinkingStates: [ChatMessageProto.encodeThinkingStateForTesting(header: "Reading the repository")],
+            thinkingStates: [ChatMessageProto.encodeThinkingStateForTesting(
+                steps: [ChatMessageProto.encodeThoughtStepForTesting(header: "Reading the repository")]
+            )],
             modelDisplayName: "Gemini Test"
         )
 
@@ -595,7 +595,7 @@ final class DBReplySourceTests {
             TestLog.fail("expected decrypted thoughts, got \(enabled)")
             return
         }
-        XCTAssertTrue(snapshot.thoughtText.contains(thoughtSecret))
+        XCTAssertFalse(snapshot.thoughtText.contains(thoughtSecret))
         XCTAssertTrue(snapshot.thoughtText.contains("Reading the repository"))
         XCTAssertFalse(snapshot.thoughtText.contains("Listed project files"))
         XCTAssertFalse(snapshot.thoughtText.contains("Block summary"))
@@ -610,17 +610,10 @@ final class DBReplySourceTests {
 
         var state = TurnReplyState()
         let emitted = DBTurnCoordinator.observation(
-            mode: .db,
             state: &state,
             result: .decrypted(snapshot),
-            thoughtText: "ax thought fallback",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: snapshot.byteSize,
             baselineByteSize: snapshot.byteSize,
-            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
-            dbThoughtsEnabled: true,
             log: { _ in }
         )
         XCTAssertEqual(emitted.thoughtText, snapshot.thoughtText)
@@ -628,36 +621,7 @@ final class DBReplySourceTests {
         XCTAssertFalse((emitted.dbDiagnostic ?? "").contains(thoughtSecret))
         XCTAssertFalse((emitted.dbDiagnostic ?? "").contains(answerSecret))
 
-        let disabledDecryptor = ChatMessageDecryptor(
-            chatStore: fixture.store,
-            keystore: fixture.keystore,
-            dbThoughtsEnabled: false
-        )
-        let disabledRead = disabledDecryptor.readLatestReply(chatUUID: "c_thoughts", afterIndex: nil, excludingPK: nil)
-        guard case .decrypted(let disabledSnap) = disabledRead else {
-            TestLog.fail("expected disabled-thoughts decrypt, got \(disabledRead)")
-            return
-        }
-        XCTAssertEqual(disabledSnap.thoughtText, "")
-        XCTAssertEqual(disabledSnap.thoughtChars, 0)
-        var disabledState = TurnReplyState()
-        let fallback = DBTurnCoordinator.observation(
-            mode: .db,
-            state: &disabledState,
-            result: .decrypted(disabledSnap),
-            thoughtText: "ax thought fallback",
-            stopVisible: false,
-            approval: nil,
-            waitingForInput: false,
-            metaByteSize: disabledSnap.byteSize,
-            baselineByteSize: disabledSnap.byteSize,
-            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
-            dbThoughtsEnabled: false,
-            log: { _ in }
-        )
-        XCTAssertEqual(fallback.thoughtText, "ax thought fallback")
-
-        let report = fixture.decryptor.checkDecrypt(chatUUID: "c_thoughts", mode: .db, allowInteraction: false)
+        let report = fixture.decryptor.checkDecrypt(chatUUID: "c_thoughts", allowInteraction: false)
         XCTAssertTrue(report.ok)
         XCTAssertGreaterThan(report.thoughtChars ?? 0, 0)
         XCTAssertEqual(report.completionSignal, "complete")
@@ -685,8 +649,6 @@ final class DBReplySourceTests {
             thought19Count: snapshot.thoughtField19Count,
             thought21Count: snapshot.thoughtField21Count,
             topLevelVarints: snapshot.topLevelVarints,
-            stopVisible: false,
-            hasCopyResponse: false,
             error: nil,
             completenessLabel: snapshot.completenessLabel,
             segmentLabel: snapshot.segmentLabel,
@@ -732,16 +694,10 @@ final class DBReplySourceTests {
         XCTAssertEqual(waitingSnap.completionSignal, .streaming)
         var waitingState = TurnReplyState()
         let waitingObs = DBTurnCoordinator.observation(
-            mode: .db,
             state: &waitingState,
             result: .decrypted(waitingSnap),
-            thoughtText: "",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: waitingSnap.byteSize,
             baselineByteSize: waitingSnap.byteSize,
-            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
             log: { _ in }
         )
         XCTAssertTrue(waitingObs.waitingForInput)
@@ -774,19 +730,16 @@ final class DBReplySourceTests {
         XCTAssertEqual(consentSnap.completionSignal, .streaming)
         var consentState = TurnReplyState()
         let consentObs = DBTurnCoordinator.observation(
-            mode: .db,
             state: &consentState,
             result: .decrypted(consentSnap),
-            thoughtText: "",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: consentSnap.byteSize,
             baselineByteSize: consentSnap.byteSize,
-            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
             log: { _ in }
         )
         XCTAssertEqual(consentObs.dbCompletion, .streaming)
+        XCTAssertTrue(consentObs.hasToolConsentBlock)
+        XCTAssertTrue(consentObs.blocksFinish)
+        XCTAssertTrue(consentObs.stopVisible)
     }
 
     func testMultiRowCombineCompletionAggregation() throws {
@@ -827,7 +780,7 @@ final class DBReplySourceTests {
             chatUUID: "c_delivery_fail",
             index: 1,
             text: "",
-            completenessState: .partial,
+            completenessState: .complete,
             deliveryStatus: .failed(message: secret, retryable: false, isAuthError: false)
         )
         let read = fixture.decryptor.readLatestReply(chatUUID: "c_delivery_fail", afterIndex: nil, excludingPK: nil)
@@ -838,22 +791,16 @@ final class DBReplySourceTests {
         XCTAssertFalse(snapshot.diagnosticSummary.contains(secret))
         var state = TurnReplyState()
         let obs = DBTurnCoordinator.observation(
-            mode: .db,
             state: &state,
             result: .decrypted(snapshot),
-            thoughtText: "",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: snapshot.byteSize,
             baselineByteSize: snapshot.byteSize,
-            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
             log: { _ in }
         )
         XCTAssertEqual(obs.error, DBTurnCoordinator.deliveryFailureError)
         XCTAssertFalse((obs.error ?? "").contains(secret))
 
-        let report = fixture.decryptor.checkDecrypt(chatUUID: "c_delivery_fail", mode: .db, allowInteraction: false)
+        let report = fixture.decryptor.checkDecrypt(chatUUID: "c_delivery_fail", allowInteraction: false)
         XCTAssertTrue(report.ok)
         let reportJSON = String(data: try JSONSerialization.data(withJSONObject: report.jsonObject()), encoding: .utf8) ?? ""
         XCTAssertFalse(report.text().contains(secret))
@@ -875,16 +822,10 @@ final class DBReplySourceTests {
         }
         var retryState = TurnReplyState()
         let retryObs = DBTurnCoordinator.observation(
-            mode: .db,
             state: &retryState,
             result: .decrypted(retrySnap),
-            thoughtText: "",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: retrySnap.byteSize,
             baselineByteSize: retrySnap.byteSize,
-            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
             log: { _ in }
         )
         XCTAssertNil(retryObs.error)
@@ -1006,30 +947,6 @@ final class DBReplySourceTests {
         }
     }
 
-    func testShouldUseLightweightAXMatrix() {
-        XCTAssertTrue(LiveGeminiAXDriver.shouldUseLightweightAX(
-            mode: .db, dbThoughtsEnabled: true, baselineValid: true, emittedFromDB: false
-        ))
-        XCTAssertFalse(LiveGeminiAXDriver.shouldUseLightweightAX(
-            mode: .auto, dbThoughtsEnabled: true, baselineValid: true, emittedFromDB: false
-        ))
-        XCTAssertTrue(LiveGeminiAXDriver.shouldUseLightweightAX(
-            mode: .auto, dbThoughtsEnabled: true, baselineValid: true, emittedFromDB: true
-        ))
-        XCTAssertFalse(LiveGeminiAXDriver.shouldUseLightweightAX(
-            mode: .ax, dbThoughtsEnabled: true, baselineValid: true, emittedFromDB: true
-        ))
-        XCTAssertFalse(LiveGeminiAXDriver.shouldUseLightweightAX(
-            mode: .db, dbThoughtsEnabled: true, baselineValid: false, emittedFromDB: true
-        ))
-        XCTAssertFalse(LiveGeminiAXDriver.shouldUseLightweightAX(
-            mode: .db, dbThoughtsEnabled: false, baselineValid: true, emittedFromDB: true
-        ))
-        XCTAssertFalse(LiveGeminiAXDriver.shouldUseLightweightAX(
-            mode: .auto, dbThoughtsEnabled: false, baselineValid: true, emittedFromDB: true
-        ))
-    }
-
     private struct Phase2TurnResult {
         var finished: Bool
         var seconds: TimeInterval
@@ -1090,18 +1007,6 @@ final class DBReplySourceTests {
     }
 
     func testRuntimeConfig() {
-        XCTAssertEqual(RuntimeConfig.replySource(environment: [:]), .auto)
-        XCTAssertEqual(RuntimeConfig.replySource(environment: ["GEMINI_TASK_ACP_REPLY_SOURCE": "DB"]), .db)
-        XCTAssertEqual(RuntimeConfig.replySource(environment: ["GEMINI_TASK_ACP_REPLY_SOURCE": "Ax"]), .ax)
-        XCTAssertEqual(RuntimeConfig.replySource(environment: ["GEMDEX_REPLY_SOURCE": "db"]), .db)
-        XCTAssertEqual(
-            RuntimeConfig.replySource(environment: [
-                "GEMINI_TASK_ACP_REPLY_SOURCE": "ax",
-                "GEMDEX_REPLY_SOURCE": "db",
-            ]),
-            .ax
-        )
-        XCTAssertEqual(RuntimeConfig.replySource(environment: ["GEMINI_TASK_ACP_REPLY_SOURCE": "nope"]), .auto)
         XCTAssertEqual(RuntimeConfig.dbSettleInterval(environment: [:]), 2.0)
         XCTAssertEqual(RuntimeConfig.dbSettleInterval(environment: ["GEMINI_TASK_ACP_DB_SETTLE": "1.25"]), 1.25)
         XCTAssertEqual(RuntimeConfig.dbSettleInterval(environment: ["GEMINI_TASK_ACP_DB_SETTLE": "0"]), 2.0)
@@ -1207,7 +1112,7 @@ final class DBReplySourceTests {
             extraVarints: [32: 2, 41: 0],
             activityBlocks: 2
         )
-        let report = fixture.decryptor.checkDecrypt(chatUUID: "c_check", mode: .db, allowInteraction: false)
+        let report = fixture.decryptor.checkDecrypt(chatUUID: "c_check", allowInteraction: false)
         XCTAssertTrue(report.ok)
         XCTAssertEqual(report.pk, 30)
         XCTAssertEqual(report.textChars, secretPlaintext.count)
@@ -1229,43 +1134,13 @@ final class DBReplySourceTests {
         try fixture.insertUser(pk: 41, chatUUID: "c_ok", index: 2)
         try fixture.insertAssistant(pk: 42, opt: 1, chatUUID: "c_ok", index: 3, text: "OK")
 
-        var gate = FollowUpGate()
-        let blocked = gate.observe(
-            baseline: TurnBaseline(
-                answerText: "OK",
-                thoughtText: "",
-                rowCount: 2,
-                assistantIndex: 1,
-                assistantByteSize: 10,
-                copyRowCount: 1
-            ),
-            sample: FollowUpSample(
-                answerText: "OK",
-                thoughtText: "",
-                rowCount: 2,
-                assistantIndex: 1,
-                assistantByteSize: 10,
-                stopVisible: false,
-                hasCopyResponse: true,
-                copyRowCount: 1
-            )
-        )
-        XCTAssertEqual(blocked.markdown, "")
-        XCTAssertTrue(blocked.blocksFinish)
-
         let result = fixture.decryptor.readLatestReply(chatUUID: "c_ok", afterIndex: 1, excludingPK: 40)
         var state = TurnReplyState()
         let observation = DBTurnCoordinator.observation(
-            mode: .db,
             state: &state,
             result: result,
-            thoughtText: "",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: 10,
-            baselineByteSize: 10,
-            axFallback: TurnObservation(markdown: "", stopVisible: false, byteSize: 10)
+            baselineByteSize: 10
         )
         XCTAssertEqual(observation.markdown, "OK")
         XCTAssertFalse(observation.blocksFinish)
@@ -1315,50 +1190,24 @@ final class DBReplySourceTests {
             XCTAssertTrue(emitted.contains("late tail"), "late DB tail was truncated: \(emitted)")
             XCTAssertTrue(emitted.contains("Hello from the database reply with a late tail"))
             let log = (try? String(contentsOfFile: root.appendingPathComponent("last-turn.log").path, encoding: .utf8)) ?? ""
-            XCTAssertTrue(log.contains("because=db-settled"), log)
+            XCTAssertTrue(log.contains("because=db-complete") || log.contains("because=db-settled"), log)
             XCTAssertTrue(log.contains("src=db"), log)
             XCTAssertFalse(log.contains(secretPlaintext))
         }
     }
 
     func testCoordinatorFallbackAndLock() {
-        let ax = TurnObservation(markdown: "ax body", stopVisible: true, byteSize: 3)
         var beforeEmit = TurnReplyState()
-        let autoFallback = DBTurnCoordinator.observation(
-            mode: .auto,
+        let dbHard = DBTurnCoordinator.observation(
             state: &beforeEmit,
             result: .hardFailure("keystore disabled"),
-            thoughtText: "",
-            stopVisible: true,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: 3,
             baselineByteSize: 3,
-            axFallback: ax,
-            log: { _ in }
-        )
-        XCTAssertEqual(autoFallback.markdown, "ax body")
-        XCTAssertFalse(autoFallback.replyFromDB)
-        XCTAssertTrue(beforeEmit.lockedToAX)
-        XCTAssertNil(autoFallback.error)
-
-        var dbMode = TurnReplyState()
-        let dbHard = DBTurnCoordinator.observation(
-            mode: .db,
-            state: &dbMode,
-            result: .hardFailure("keystore disabled"),
-            thoughtText: "",
-            stopVisible: true,
-            approval: nil,
-            waitingForInput: false,
-            metaByteSize: 3,
-            baselineByteSize: 3,
-            axFallback: ax,
             log: { _ in }
         )
         XCTAssertEqual(dbHard.error, "DB 回复读取失败: keystore disabled")
         XCTAssertTrue(dbHard.replyFromDB)
-        XCTAssertFalse(dbMode.lockedToAX)
+        XCTAssertTrue(dbHard.blocksFinish)
 
         let snapshot = DBReplySnapshot(
             markdown: "db body",
@@ -1374,137 +1223,72 @@ final class DBReplySourceTests {
             topLevelVarints: [:],
             keyVersion: 1,
             cipherBytes: 40,
-            plainBytes: 24
+            plainBytes: 24,
+            thoughtText: "thinking",
+            completionSignal: .streaming
         )
         var afterEmit = TurnReplyState()
         let emitted = DBTurnCoordinator.observation(
-            mode: .auto,
             state: &afterEmit,
             result: .decrypted(snapshot),
-            thoughtText: "thinking",
-            stopVisible: true,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: 40,
             baselineByteSize: 40,
-            axFallback: ax,
             log: { _ in }
         )
         XCTAssertEqual(emitted.markdown, "db body")
         XCTAssertTrue(afterEmit.emittedFromDB)
         XCTAssertEqual(emitted.thoughtText, "thinking")
+        XCTAssertTrue(emitted.stopVisible)
 
         let held = DBTurnCoordinator.observation(
-            mode: .auto,
             state: &afterEmit,
             result: .transientError("busy"),
-            thoughtText: "thinking",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: 40,
             baselineByteSize: 40,
-            axFallback: ax,
             now: 10,
             log: { _ in }
         )
         XCTAssertEqual(held.markdown, "db body")
         XCTAssertTrue(held.blocksFinish)
+        XCTAssertTrue(held.stopVisible)
         XCTAssertTrue(held.replyFromDB)
         XCTAssertNil(held.error)
-        XCTAssertFalse(afterEmit.lockedToAX)
 
         let interrupted = DBTurnCoordinator.observation(
-            mode: .auto,
             state: &afterEmit,
             result: .hardFailure("decryption failed"),
-            thoughtText: "thinking",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: 40,
             baselineByteSize: 40,
-            axFallback: ax,
             log: { _ in }
         )
-        XCTAssertEqual(interrupted.error, "DB 解密中断: decryption failed")
+        XCTAssertEqual(interrupted.error, "DB 回复读取失败: decryption failed")
         XCTAssertEqual(interrupted.markdown, "db body")
         XCTAssertTrue(interrupted.replyFromDB)
-        XCTAssertFalse(afterEmit.lockedToAX)
-        XCTAssertFalse(interrupted.markdown.contains("ax body"))
     }
 
     func testDriverInitDoesNotTouchKeystore() {
         let keystore = CountingKeystore(key: testKey)
         let store = PersistentChatStore(pathProvider: { "/tmp/gemini-task-acp-missing-store-\(UUID().uuidString)" })
-        _ = LiveGeminiAXDriver(replySourceMode: .auto, keystore: keystore, chatStore: store)
+        _ = LiveGeminiAXDriver(keystore: keystore, chatStore: store)
         XCTAssertEqual(keystore.keyCalls, 0)
         XCTAssertEqual(keystore.probeCalls, 0)
         XCTAssertEqual(keystore.statusCalls, 0)
-    }
-
-    func testAXModeDoesNotTouchKeystore() throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        try fixture.insertAssistant(pk: 50, opt: 1, chatUUID: "c_ax", index: 1, text: secretPlaintext)
-        let driver = LiveGeminiAXDriver(
-            replySourceMode: .ax,
-            keystore: fixture.keystore,
-            chatStore: fixture.store
-        )
-        let observation = driver.dbAwareObservation(
-            chatUUID: "c_ax",
-            axObservation: TurnObservation(markdown: "ax only", stopVisible: false, byteSize: 4),
-            thoughtText: "",
-            stopVisible: false,
-            approval: nil,
-            waitingForInput: false,
-            metaByteSize: 4
-        )
-        XCTAssertEqual(observation.markdown, "ax only")
-        XCTAssertFalse(observation.replyFromDB)
-        XCTAssertEqual(fixture.keystore.keyCalls, 0)
-        XCTAssertEqual(fixture.keystore.probeCalls, 0)
     }
 
     func testInvalidBaselineDoesNotReplayHistory() throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
         try fixture.insertAssistant(pk: 60, opt: 1, chatUUID: "c_bad", index: 1, text: secretPlaintext)
-        let driver = LiveGeminiAXDriver(replySourceMode: .auto, keystore: fixture.keystore, chatStore: fixture.store)
+        let driver = LiveGeminiAXDriver(keystore: fixture.keystore, chatStore: fixture.store)
         driver.baselines["c_bad"] = TurnBaseline(
-            answerText: "",
-            thoughtText: "",
-            rowCount: 0,
-            assistantIndex: 0,
             assistantByteSize: 0,
             dbBaselineValid: false
         )
-        let auto = driver.dbAwareObservation(
-            chatUUID: "c_bad",
-            axObservation: TurnObservation(markdown: "ax path", stopVisible: false, byteSize: 1),
-            thoughtText: "",
-            stopVisible: false,
-            approval: nil,
-            waitingForInput: false,
-            metaByteSize: 99
-        )
-        XCTAssertEqual(auto.markdown, "ax path")
-        XCTAssertFalse(auto.replyFromDB)
-        XCTAssertEqual(fixture.keystore.keyCalls, 0)
-
-        let driverDB = LiveGeminiAXDriver(replySourceMode: .db, keystore: fixture.keystore, chatStore: fixture.store)
-        driverDB.baselines["c_bad"] = driver.baselines["c_bad"]!
-        let db = driverDB.dbAwareObservation(
-            chatUUID: "c_bad",
-            axObservation: TurnObservation(markdown: "", stopVisible: false, byteSize: 1),
-            thoughtText: "",
-            stopVisible: false,
-            approval: nil,
-            waitingForInput: false,
-            metaByteSize: 99
-        )
+        let db = driver.dbAwareObservation(chatUUID: "c_bad")
         XCTAssertEqual(db.error, "DB 基线无效，无法安全读取会话历史")
+        XCTAssertTrue(db.replyFromDB)
+        XCTAssertEqual(fixture.keystore.keyCalls, 0)
+        XCTAssertFalse(db.markdown.contains(secretPlaintext))
     }
 
     func testStoreGenerationInvalidatesDecryptCache() throws {
@@ -1559,18 +1343,11 @@ final class DBReplySourceTests {
 
     func testTransientEscalationAfterGrace() {
         var state = TurnReplyState()
-        let ax = TurnObservation(markdown: "ax", stopVisible: false, byteSize: 5)
         let out = DBTurnCoordinator.observation(
-            mode: .db,
             state: &state,
             result: .transientError("database is locked"),
-            thoughtText: "",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: 99,
             baselineByteSize: 7,
-            axFallback: ax,
             now: 100,
             transientGrace: 5,
             log: { _ in }
@@ -1579,16 +1356,10 @@ final class DBReplySourceTests {
         XCTAssertEqual(out.byteSize, 7)
 
         let timedOut = DBTurnCoordinator.observation(
-            mode: .db,
             state: &state,
             result: .transientError("database is locked"),
-            thoughtText: "",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: 99,
             baselineByteSize: 7,
-            axFallback: ax,
             now: 106,
             transientGrace: 5,
             log: { _ in }
@@ -1596,66 +1367,76 @@ final class DBReplySourceTests {
         XCTAssertEqual(timedOut.error, "DB 回复暂不可用: database is locked")
     }
 
-    func testAutoNoNewRowFallsBackToAX() {
+    func testNoNewRowPendingLifecycle() {
         var state = TurnReplyState()
-        let ax = TurnObservation(markdown: "ax visible", stopVisible: false, byteSize: 4, blocksFinish: false)
-        _ = DBTurnCoordinator.observation(
-            mode: .auto,
+        let pending = DBTurnCoordinator.observation(
             state: &state,
             result: .noNewRow,
-            thoughtText: "",
-            stopVisible: false,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: 99,
             baselineByteSize: 4,
-            axFallback: ax,
-            now: 0,
-            noNewRowFallbackGrace: 2,
             log: { _ in }
         )
-        let fallback = DBTurnCoordinator.observation(
-            mode: .auto,
-            state: &state,
-            result: .noNewRow,
-            thoughtText: "",
-            stopVisible: false,
-            approval: nil,
-            waitingForInput: false,
-            metaByteSize: 99,
-            baselineByteSize: 4,
-            axFallback: ax,
-            now: 2.5,
-            noNewRowFallbackGrace: 2,
-            log: { _ in }
-        )
-        XCTAssertEqual(fallback.markdown, "ax visible")
-        XCTAssertFalse(fallback.replyFromDB)
-        XCTAssertTrue(state.lockedToAX)
-    }
+        XCTAssertEqual(pending.markdown, "")
+        XCTAssertEqual(pending.thoughtText, "")
+        XCTAssertTrue(pending.stopVisible)
+        XCTAssertTrue(pending.blocksFinish)
+        XCTAssertTrue(pending.replyFromDB)
+        XCTAssertEqual(pending.dbCompletion, .streaming)
+        XCTAssertEqual(pending.dbDiagnostic, "no-new-row")
+        XCTAssertEqual(TurnTrace.observationSource(pending), "db-pending")
 
-    func testDBModeFollowUpPreservesThoughtBaseline() {
-        var gate = FollowUpGate()
-        let view = gate.observe(
-            baseline: TurnBaseline(
-                answerText: "",
-                thoughtText: "prior thought",
-                rowCount: 2,
-                assistantIndex: 1,
-                assistantByteSize: 10
-            ),
-            sample: FollowUpSample(
-                answerText: "",
-                thoughtText: "prior thought",
-                rowCount: 2,
-                assistantIndex: 1,
-                assistantByteSize: 10,
-                stopVisible: true,
-                hasCopyResponse: false,
-                copyRowCount: 0
-            )
+        let streamingSnap = DBReplySnapshot(
+            markdown: "partial reply",
+            pk: 8,
+            opt: 1,
+            messageIndex: 2,
+            byteSize: 20,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 0,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 20,
+            plainBytes: 12,
+            completionSignal: .streaming
         )
-        XCTAssertEqual(view.thoughtText, "", "unchanged thought must not republish in db follow-up")
+        let streaming = DBTurnCoordinator.observation(
+            state: &state,
+            result: .decrypted(streamingSnap),
+            log: { _ in }
+        )
+        XCTAssertEqual(streaming.markdown, "partial reply")
+        XCTAssertTrue(streaming.stopVisible)
+        XCTAssertEqual(streaming.dbCompletion, .streaming)
+
+        let completeSnap = DBReplySnapshot(
+            markdown: "partial reply done",
+            pk: 8,
+            opt: 2,
+            messageIndex: 2,
+            byteSize: 24,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 0,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 24,
+            plainBytes: 16,
+            completionSignal: .complete
+        )
+        let complete = DBTurnCoordinator.observation(
+            state: &state,
+            result: .decrypted(completeSnap),
+            log: { _ in }
+        )
+        XCTAssertEqual(complete.markdown, "partial reply done")
+        XCTAssertFalse(complete.stopVisible)
+        XCTAssertEqual(complete.dbCompletion, .complete)
+        XCTAssertFalse(complete.blocksFinish)
     }
 
     func testFollowUpPendingDoesNotLeakPriorTurnThoughts() {
@@ -1665,82 +1446,22 @@ final class DBReplySourceTests {
             "Stored the requested keyword securely.",
         ]
         let priorLast = priorThoughts[priorThoughts.count - 1]
-        let priorJoined = priorThoughts.joined(separator: "\n")
         let nextThoughts = [
             "Retrieving your requested keyword from previous communication",
             "Identified and returned the requested keyword.",
         ]
 
-        var gate = FollowUpGate()
-        let collapsed = gate.observe(
-            baseline: TurnBaseline(
-                answerText: "BEGIN-Sd0b817 ACK KEY-4e79d7 END-Sd0b817",
-                thoughtText: priorJoined,
-                rowCount: 4,
-                assistantIndex: 2,
-                assistantByteSize: 41,
-                copyRowCount: 1,
-                dbAssistantIndex: 2,
-                dbAssistantPK: 279
-            ),
-            sample: FollowUpSample(
-                answerText: "BEGIN-Sd0b817 ACK KEY-4e79d7 END-Sd0b817",
-                thoughtText: priorLast,
-                rowCount: 4,
-                assistantIndex: 2,
-                assistantByteSize: 41,
-                stopVisible: true,
-                hasCopyResponse: true,
-                copyRowCount: 1
-            )
-        )
-        XCTAssertEqual(collapsed.thoughtText, "", "collapsed prior-turn thought must stay out of the follow-up")
-
         var state = TurnReplyState()
         let pending = DBTurnCoordinator.observation(
-            mode: .auto,
             state: &state,
             result: .noNewRow,
-            thoughtText: priorLast,
-            stopVisible: true,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: 41,
             baselineByteSize: 41,
-            axFallback: TurnObservation(
-                thoughtText: priorLast,
-                markdown: "",
-                stopVisible: true,
-                byteSize: 41,
-                thoughts: [priorLast]
-            ),
-            dbThoughtsEnabled: true,
             log: { _ in }
         )
         XCTAssertEqual(pending.thoughtText, "", "db-pending must not publish leftover AX thoughts")
         XCTAssertEqual(TurnTrace.observationSource(pending), "db-pending")
         XCTAssertNil(pending.latestRowPK)
-
-        var axThoughtsState = TurnReplyState()
-        let pendingAXThoughts = DBTurnCoordinator.observation(
-            mode: .auto,
-            state: &axThoughtsState,
-            result: .noNewRow,
-            thoughtText: "Checking project folders in the AI directory",
-            stopVisible: true,
-            approval: nil,
-            waitingForInput: false,
-            metaByteSize: 41,
-            baselineByteSize: 41,
-            axFallback: TurnObservation(markdown: "", stopVisible: true, byteSize: 41),
-            dbThoughtsEnabled: false,
-            log: { _ in }
-        )
-        XCTAssertEqual(
-            pendingAXThoughts.thoughtText,
-            "Checking project folders in the AI directory",
-            "AX thought fallback must still publish while DB thoughts are disabled"
-        )
 
         let snapshot = DBReplySnapshot(
             markdown: "",
@@ -1760,17 +1481,10 @@ final class DBReplySourceTests {
             thoughtText: nextThoughts[0]
         )
         let live = DBTurnCoordinator.observation(
-            mode: .auto,
             state: &state,
             result: .decrypted(snapshot),
-            thoughtText: priorLast,
-            stopVisible: true,
             approval: nil,
-            waitingForInput: false,
-            metaByteSize: 40,
             baselineByteSize: 41,
-            axFallback: TurnObservation(thoughtText: priorLast, markdown: "", stopVisible: true, byteSize: 41),
-            dbThoughtsEnabled: true,
             log: { _ in }
         )
         XCTAssertEqual(live.thoughtText, nextThoughts[0])
@@ -1833,7 +1547,7 @@ final class DBReplySourceTests {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
         try fixture.insertAssistant(pk: 91, opt: 1, chatUUID: "chat-1", index: 1, text: "global latest")
-        let report = fixture.decryptor.checkDecrypt(chatUUID: nil, mode: .auto, allowInteraction: false)
+        let report = fixture.decryptor.checkDecrypt(chatUUID: nil, allowInteraction: false)
         XCTAssertTrue(report.ok)
         XCTAssertNil(report.error)
     }
@@ -1961,9 +1675,8 @@ final class DBReplySourceTests {
     }
 
     func testProbeDBFlagParsing() {
-        switch ProbeDBCommand.parseArguments(["--with-ax", "--no-interaction", "--interval-ms", "100"]) {
+        switch ProbeDBCommand.parseArguments(["--no-interaction", "--interval-ms", "100"]) {
         case .success(let options):
-            XCTAssertTrue(options.withAX)
             XCTAssertFalse(options.allowKeychainInteraction)
             XCTAssertEqual(options.intervalMs, 100)
             XCTAssertFalse(options.json)
@@ -1971,9 +1684,15 @@ final class DBReplySourceTests {
             TestLog.fail("parse failed: \(error)")
         }
 
+        switch ProbeDBCommand.parseArguments(["--with-ax"]) {
+        case .success:
+            TestLog.fail("--with-ax must be rejected")
+        case .failure:
+            break
+        }
+
         switch ProbeDBCommand.parseArguments([]) {
         case .success(let options):
-            XCTAssertFalse(options.withAX)
             XCTAssertTrue(options.allowKeychainInteraction)
         case .failure(let error):
             TestLog.fail("parse failed: \(error)")
@@ -2148,8 +1867,7 @@ final class DBReplySourceTests {
         let keystore = CountingKeystore(key: testKey)
         let decryptor = ChatMessageDecryptor(
             chatStore: store,
-            keystore: keystore,
-            dbThoughtsEnabled: true
+            keystore: keystore
         )
         return Fixture(dir: dir, path: path, store: store, keystore: keystore, decryptor: decryptor, key: testKey)
     }

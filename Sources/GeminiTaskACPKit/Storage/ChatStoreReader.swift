@@ -1,6 +1,11 @@
 import Foundation
 import SQLite3
 
+struct ChatIDRow: Equatable {
+    var chatUUID: String
+    var robinConversationID: String
+}
+
 struct IDCorpus: Equatable {
     var total: Int
     var same: Int

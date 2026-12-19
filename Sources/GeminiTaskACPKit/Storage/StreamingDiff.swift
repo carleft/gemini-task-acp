@@ -5,11 +5,10 @@ struct StreamSample: Equatable {
     var stopVisible: Bool
     var byteSize: Int
     var now: TimeInterval
-    var hasCopyResponse: Bool = false
     /// True while the reply body is still being produced. Defaults to `false` so
     /// existing unit tests keep their previous deterministic flush behavior.
     var isStreaming: Bool = false
-    /// When true, bypass tail holdback so held text is delivered before approval / user-input blocks.
+    /// When true, bypass line buffering so held text is delivered before approval / user-input blocks.
     var flushTail: Bool = false
 }
 
@@ -23,11 +22,11 @@ struct StreamUpdate: Equatable {
     var reflowed: Bool = false
     /// A non-prefix rewrite is being held for one poll.
     var holding: Bool = false
-    /// Characters currently withheld by tail holdback (`authoritative` minus `emitted`).
+    /// Characters currently withheld (`authoritative` minus `emitted`).
     var heldChars: Int = 0
     /// Previously held tail characters released on this push.
     var holdbackFlushed: Int = 0
-    /// Why the held tail flushed: `calm`, `stop_gone`, `flush_tail`, or `commit`.
+    /// Why the held tail flushed: `flush_tail`, `commit`, or `complete`.
     var holdbackFlushReason: String = ""
     /// Shared prefix length between the previously emitted body and the current sample.
     var sharedPrefixCount: Int = 0
@@ -40,18 +39,6 @@ struct StreamUpdate: Equatable {
     }
 }
 
-/// Prefix diffs for the last assistant row.
-/// An empty read or a short truncation keeps the previous text.
-/// While a reply is streaming, an optional tail holdback withholds the last
-/// `tailHoldback` characters so Gemini can rewrite markdown bullets, unclosed
-/// `**`, trailing newlines, or a partial CJK token without forcing a reflow.
-/// A non-prefix rewrite that reaches already-emitted text is held for one poll
-/// so a 1-frame glitch can revert. If the rewrite persists, grows on the new
-/// branch, or `commitReflow` forces it, the client receives a blank line plus
-/// the full current body. ACP `agent_message_chunk` is append-only, so a
-/// common-prefix splice would garble the visible text.
-/// The turn is finished only when `emitted == authoritative`, `stop_button` is gone,
-/// and both the text and `ZBYTESIZE` stay unchanged for `settle` (500ms).
 struct ThoughtChunk: Equatable {
     var messageId: String
     var text: String
@@ -92,7 +79,7 @@ struct ThoughtStream: Equatable {
             .filter { !$0.isEmpty }
         if lines.isEmpty { return [] }
 
-        let hasRealInSnapshot = lines.contains { !StreamingDiffEngine.isPlaceholder($0) }
+        let hasRealInSnapshot = lines.contains { !Self.isPlaceholder($0) }
         let priorLine = lastEmittedLine
         let priorID = lastEmittedID
         let lastStillPresent = lines.contains(priorLine)
@@ -110,7 +97,7 @@ struct ThoughtStream: Equatable {
             if dedupAcrossTurn, emittedLineSet.contains(line) {
                 continue
             }
-            if StreamingDiffEngine.isPlaceholder(line) {
+            if Self.isPlaceholder(line) {
                 if hasRealStep || hasRealInSnapshot || emittedPlaceholder { continue }
                 emittedPlaceholder = true
             }
@@ -123,7 +110,7 @@ struct ThoughtStream: Equatable {
                !priorLine.isEmpty,
                !priorID.isEmpty,
                !lastStillPresent,
-               !StreamingDiffEngine.isPlaceholder(priorLine),
+               !Self.isPlaceholder(priorLine),
                line.hasPrefix(priorLine) {
                 let suffix = String(line.dropFirst(priorLine.count))
                 if !suffix.isEmpty {
@@ -151,13 +138,17 @@ struct ThoughtStream: Equatable {
             lastEmittedID = messageId
             hasEmittedAny = true
             if dedupAcrossTurn { emittedLineSet.insert(line) }
-            if !StreamingDiffEngine.isPlaceholder(line) { hasRealStep = true }
+            if !Self.isPlaceholder(line) { hasRealStep = true }
         }
         return chunks
     }
+
+    static func isPlaceholder(_ text: String) -> Bool {
+        GeminiUICatalog.isThinkingPlaceholder(text)
+    }
 }
 
-/// After `stop_button` disappears, hold the turn while the answer row is still empty
+/// After streaming ends, hold the turn while the answer row is still empty
 /// so a late-rendered reply is not closed out as thoughts only.
 struct TurnEndGate: Equatable {
     var emptyWait: TimeInterval
@@ -194,124 +185,135 @@ struct TurnEndGate: Equatable {
     }
 }
 
+/// Line-buffered prefix diffs for the decrypted assistant reply.
+/// While a reply is streaming, only completed lines are emitted. Gemini rewrites
+/// the unfinished last line (table padding, closing `**`, trailing `\n`); holding
+/// that line keeps the client prefix stable. An empty read or a short truncation
+/// keeps the previous text. A non-prefix rewrite of an already-emitted completed
+/// line is held for one poll, then delivered as a blank line plus the current
+/// line-buffered target. The turn is finished only when `emitted == authoritative`,
+/// streaming has stopped, and both the text and `ZBYTESIZE` stay unchanged for `settle`.
 struct StreamingDiffEngine: Equatable {
     private(set) var emitted = ""
     private(set) var authoritative = ""
     private var calmSince: TimeInterval = -1
-    private var holdbackCalmSince: TimeInterval = -1
     private var byteSize = Int.min
     private var reflowCandidate = ""
-    private var reflowStreak = 0
-    let tailHoldback: Int
-    let holdbackFlushDelay: TimeInterval
+    let lineBuffered: Bool
 
-    init(tailHoldback: Int = 0, holdbackFlushDelay: TimeInterval = 0.8) {
-        self.tailHoldback = max(0, tailHoldback)
-        self.holdbackFlushDelay = holdbackFlushDelay
+    init(lineBuffered: Bool = true) {
+        self.lineBuffered = lineBuffered
     }
 
-    /// `commitReflow` is the confirmation read before `end_turn`. A non-prefix body
+    /// Returns all completed lines before the currently-typing last line.
+    /// Gemini appends a trailing `\n` to the in-progress line, so strip one
+    /// trailing `\n` first, then take everything up to and including the last `\n`.
+    static func completedLinesPrefix(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        let body = text.hasSuffix("\n") ? text.dropLast() : text[...]
+        guard let lastNewline = body.lastIndex(of: "\n") else { return "" }
+        return String(body[...lastNewline])
+    }
+
+    /// `commitFinal` is the confirmation read before `end_turn`. A non-prefix body
     /// there is delivered immediately instead of waiting for a second identical poll.
-    /// When `sample.hasCopyResponse` is true and `stopVisible` is false, Gemini has already
-    /// rendered the finished toolbar, so `copySettle` (120ms) is used and late SQLite
-    /// `ZBYTESIZE` flushes do not reset the calm timer.
     mutating func push(
         _ sample: StreamSample,
         settle: TimeInterval = 0.5,
-        copySettle: TimeInterval = 0.12,
-        commitReflow: Bool = false
+        commitFinal: Bool = false
     ) -> StreamUpdate {
-        // Gemini paints "Thinking it through" in the assistant row before the answer
-        // replaces it. That status is not a prefix of the answer, so emitting it
-        // would stick, and treating the replacement as an AX glitch would end the turn early.
-        let text = Self.isPlaceholder(sample.text) ? "" : sample.text
+        let text = sample.text
         let previousEmitted = emitted
+        let previousAuthoritative = authoritative
         let previousHeld = max(0, authoritative.count - emitted.count)
-        if !text.isEmpty {
-            if text != authoritative {
-                holdbackCalmSince = sample.now
-            } else if holdbackCalmSince < 0 {
-                holdbackCalmSince = sample.now
-            }
-        }
-        var decision = Self.classify(
-            emitted: emitted,
-            authoritative: authoritative,
-            current: text,
-            candidate: reflowCandidate,
-            streak: reflowStreak,
-            force: commitReflow
-        )
-        let streamingActive = (sample.stopVisible || sample.isStreaming) && !commitReflow && !sample.flushTail
-        if !decision.holding && !decision.glitch && !decision.reflowed {
-            decision = applyHoldback(
-                decision: decision,
-                previousEmitted: emitted,
-                current: text,
-                streamingActive: streamingActive,
-                now: sample.now
+        if text.isEmpty && (!emitted.isEmpty || !authoritative.isEmpty) {
+            return StreamUpdate(
+                delta: "",
+                emitted: emitted,
+                authoritative: authoritative,
+                finished: false,
+                ignoredGlitch: true,
+                heldChars: previousHeld,
+                sharedPrefixCount: 0
             )
         }
-        reflowCandidate = decision.candidate
-        reflowStreak = decision.streak
-        var changed = false
-        if decision.holding {
-            calmSince = -1
-        } else if decision.glitch {
-            // Transient AX miss. Leave the timer alone when we already have text.
-        } else if decision.emitted != emitted || decision.authoritative != authoritative {
-            emitted = decision.emitted
-            authoritative = decision.authoritative
-            changed = true
+
+        let streamingActive = (sample.stopVisible || sample.isStreaming) && !commitFinal && !sample.flushTail
+        let target = (lineBuffered && streamingActive) ? Self.completedLinesPrefix(text) : text
+        var glitch = false
+        var holding = false
+        var reflowed = false
+        var delta = ""
+
+        if target.hasPrefix(emitted) {
+            delta = String(target.dropFirst(emitted.count))
+            emitted = target
+            authoritative = text
+            reflowCandidate = ""
+        } else if emitted.hasPrefix(target) {
+            glitch = true
+            if text.count >= authoritative.count {
+                authoritative = text
+            }
+            delta = ""
+        } else {
+            let persisted = !reflowCandidate.isEmpty && (target == reflowCandidate || target.hasPrefix(reflowCandidate))
+            if commitFinal || persisted {
+                delta = emitted.isEmpty ? target : "\n\n" + target
+                emitted = target
+                authoritative = text
+                reflowed = true
+                reflowCandidate = ""
+            } else {
+                holding = true
+                reflowCandidate = target
+                delta = ""
+            }
         }
+
+        let changed = !holding && !glitch && (emitted != previousEmitted || authoritative != previousAuthoritative)
+
         let heldChars = max(0, authoritative.count - emitted.count)
         var holdbackFlushed = 0
         var holdbackFlushReason = ""
-        if previousHeld > 0 && heldChars == 0 && !decision.holding && !decision.glitch && !decision.reflowed {
+        if previousHeld > 0 && heldChars == 0 && !holding && !glitch && !reflowed {
             holdbackFlushed = previousHeld
-            if commitReflow {
+            if commitFinal {
                 holdbackFlushReason = "commit"
             } else if sample.flushTail {
                 holdbackFlushReason = "flush_tail"
-            } else if !streamingActive {
-                holdbackFlushReason = "stop_gone"
             } else {
-                holdbackFlushReason = "calm"
+                holdbackFlushReason = "complete"
             }
         }
+
         let sharedPrefixCount = Self.sharedPrefixCount(previousEmitted, text)
         var byteChanged = false
         if sample.byteSize != byteSize {
             byteSize = sample.byteSize
             byteChanged = true
         }
-        let fastCopy = sample.hasCopyResponse && !sample.stopVisible
-        if !decision.holding {
-            if fastCopy {
-                if changed || calmSince < 0 {
-                    calmSince = sample.now
-                }
-            } else if sample.stopVisible || changed || byteChanged {
-                calmSince = -1
-            } else if calmSince < 0 {
-                calmSince = sample.now
-            }
+        if holding {
+            calmSince = -1
+        } else if sample.stopVisible || changed || byteChanged {
+            calmSince = -1
+        } else if calmSince < 0 {
+            calmSince = sample.now
         }
-        let effectiveSettle = fastCopy ? copySettle : settle
-        let finished = !decision.holding
+        let finished = !holding
             && !sample.stopVisible
             && !authoritative.isEmpty
             && emitted == authoritative
             && calmSince >= 0
-            && sample.now - calmSince >= effectiveSettle
+            && sample.now - calmSince >= settle
         return StreamUpdate(
-            delta: decision.glitch ? "" : decision.delta,
+            delta: glitch ? "" : delta,
             emitted: emitted,
             authoritative: authoritative,
             finished: finished,
-            ignoredGlitch: decision.glitch,
-            reflowed: decision.reflowed,
-            holding: decision.holding,
+            ignoredGlitch: glitch,
+            reflowed: reflowed,
+            holding: holding,
             heldChars: heldChars,
             holdbackFlushed: holdbackFlushed,
             holdbackFlushReason: holdbackFlushReason,
@@ -329,104 +331,5 @@ struct StreamingDiffEngine: Equatable {
             rightIndex = right.index(after: rightIndex)
         }
         return count
-    }
-
-    /// Withhold the live tail while the reply is still streaming so a later
-    /// in-window rewrite stays a prefix of what the client has already seen.
-    private func applyHoldback(
-        decision: DiffChoice,
-        previousEmitted: String,
-        current: String,
-        streamingActive: Bool,
-        now: TimeInterval
-    ) -> DiffChoice {
-        guard current.hasPrefix(previousEmitted) else { return decision }
-        let flushFull = tailHoldback == 0
-            || !streamingActive
-            || (holdbackCalmSince >= 0 && now - holdbackCalmSince >= holdbackFlushDelay)
-        if flushFull {
-            return DiffChoice(
-                delta: String(current.dropFirst(previousEmitted.count)),
-                emitted: current,
-                authoritative: current,
-                candidate: decision.candidate,
-                streak: decision.streak
-            )
-        }
-        let targetCount = max(previousEmitted.count, current.count - tailHoldback)
-        let held = String(current.prefix(targetCount))
-        let delta = String(current.dropFirst(previousEmitted.count).prefix(max(0, targetCount - previousEmitted.count)))
-        return DiffChoice(
-            delta: delta,
-            emitted: held,
-            authoritative: current,
-            candidate: decision.candidate,
-            streak: decision.streak
-        )
-    }
-
-    static func isPlaceholder(_ text: String) -> Bool {
-        GeminiUICatalog.isThinkingPlaceholder(text)
-    }
-
-    private struct DiffChoice {
-        var delta = ""
-        var emitted = ""
-        var authoritative = ""
-        var glitch = false
-        var reflowed = false
-        var holding = false
-        var candidate = ""
-        var streak = 0
-    }
-
-    /// Empty reads and short rollbacks stay glitches. A non-prefix body is held for
-    /// one poll, then reflowed if it persists or grows. `force` is the last read
-    /// before `end_turn` and overrides that hold whenever `current` is a new body.
-    private static func classify(
-        emitted: String,
-        authoritative: String,
-        current: String,
-        candidate: String,
-        streak: Int,
-        force: Bool
-    ) -> DiffChoice {
-        if current.isEmpty && (!emitted.isEmpty || !authoritative.isEmpty) {
-            return DiffChoice(emitted: emitted, authoritative: authoritative, glitch: true)
-        }
-        if current.hasPrefix(emitted) {
-            return DiffChoice(
-                delta: String(current.dropFirst(emitted.count)),
-                emitted: current,
-                authoritative: current
-            )
-        }
-        if emitted.hasPrefix(current) {
-            return DiffChoice(emitted: emitted, authoritative: emitted, glitch: true)
-        }
-        let persisted = !candidate.isEmpty && (current == candidate || current.hasPrefix(candidate))
-        let nextStreak = persisted ? streak + 1 : 1
-        if force || persisted {
-            return DiffChoice(
-                delta: reflowDelta(emitted: emitted, current: current),
-                emitted: current,
-                authoritative: current,
-                reflowed: true
-            )
-        }
-        return DiffChoice(
-            emitted: emitted,
-            authoritative: emitted,
-            glitch: true,
-            holding: true,
-            candidate: current,
-            streak: nextStreak
-        )
-    }
-
-    /// ACP chunks are append-only. Always deliver a clean copy of `current`
-    /// instead of splicing the rewritten suffix onto already-emitted text.
-    private static func reflowDelta(emitted: String, current: String) -> String {
-        emitted.isEmpty ? current : "\n\n" + current
     }
 }
