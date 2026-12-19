@@ -25,10 +25,11 @@ final class ClientAdapterTests {
             .activityStatus(lines: ["  Confirming identity  "], goalStatus: .running)
         ], obsSeq: 1)
         XCTAssertEqual(presented.events.count, 1)
-        if case .thought(let text, let messageId, let source) = presented.events[0] {
+        if case .thought(let text, let messageId, let source, let cumulativeLen) = presented.events[0] {
             XCTAssertEqual(text, "Status: Confirming identity")
-            XCTAssertEqual(messageId, "thought-t1-abcd1234")
+            XCTAssertEqual(messageId, "thought-t1-abcd1234-1")
             XCTAssertEqual(source, .f31)
+            XCTAssertEqual(cumulativeLen, text.count)
         } else {
             XCTAssertTrue(false, "expected f31 thought presentation")
         }

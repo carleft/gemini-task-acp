@@ -17,8 +17,8 @@ enum PresenterStream: String, Equatable {
 }
 
 enum AcpPresentedEvent: Equatable {
-    case thought(text: String, messageId: String, source: PresenterSource)
-    case answer(text: String, messageId: String, reflowed: Bool)
+    case thought(text: String, messageId: String, source: PresenterSource, cumulativeLen: Int)
+    case answer(text: String, messageId: String, reflowed: Bool, cumulativeLen: Int)
     case permissionRequest(ApprovalRequest)
 }
 
@@ -43,7 +43,6 @@ struct PresenterOutput: Equatable {
 protocol TurnPresenter: AnyObject {
     var clientID: String { get }
     func present(_ events: [TurnEvent], obsSeq: Int) -> PresenterOutput
-    func finish(obsSeq: Int) -> PresenterOutput
 }
 
 /// Shared f31 formatting: trim, skip empty, per-turn dedup, `Status:` prefix.
@@ -55,6 +54,10 @@ class BaseTurnPresenter: TurnPresenter {
     var statusCumulative = 0
     var answerCumulative = 0
     var seenStatusLines: Set<String> = []
+    var seenStepKeys: Set<String> = []
+    var seenF21Keys: Set<String> = []
+    var seenF31Keys: Set<String> = []
+    var activeF21StepText = ""
     var answerStarted = false
     var thoughtChunkIndex = 0
     var statusChunkIndex = 0
@@ -87,11 +90,6 @@ class BaseTurnPresenter: TurnPresenter {
         return PresenterOutput(events: presented, decisions: decisions)
     }
 
-    func finish(obsSeq: Int) -> PresenterOutput {
-        _ = obsSeq
-        return PresenterOutput(events: [], decisions: [])
-    }
-
     func handleThought(
         line: String,
         isAppend: Bool,
@@ -99,6 +97,24 @@ class BaseTurnPresenter: TurnPresenter {
         presented: inout [AcpPresentedEvent],
         decisions: inout [PresenterDecision]
     ) {
+        if !isAppend {
+            let cleaned = Self.cleanedNewStepText(line)
+            let key = Self.canonicalStepKey(cleaned)
+            if !key.isEmpty, Self.crossSourceDuplicatesF21(key, seenF31Keys: seenF31Keys) {
+                decisions.append(dropDecision(
+                    stream: .thought,
+                    source: .f21,
+                    reason: "duplicate_cross_source",
+                    messageId: currentThoughtMessageID(),
+                    text: cleaned,
+                    obsSeq: obsSeq
+                ))
+                return
+            }
+            recordF21Step(line: cleaned, isAppend: false)
+        } else {
+            recordF21Step(line: line, isAppend: true)
+        }
         emitThought(
             line: line,
             isAppend: isAppend,
@@ -151,7 +167,7 @@ class BaseTurnPresenter: TurnPresenter {
         }
         answerCumulative += text.count
         answerChunkIndex += 1
-        presented.append(.answer(text: text, messageId: answerMessageID, reflowed: reflowed))
+        presented.append(.answer(text: text, messageId: answerMessageID, reflowed: reflowed, cumulativeLen: answerCumulative))
         decisions.append(PresenterDecision(
             action: .emit,
             stream: .answer,
@@ -186,7 +202,8 @@ class BaseTurnPresenter: TurnPresenter {
             thoughtChunkIndex += 1
         }
         let messageId = currentThoughtMessageID()
-        presented.append(.thought(text: text, messageId: messageId, source: source))
+        let cumulative = source == .f31 ? statusCumulative : thoughtCumulative
+        presented.append(.thought(text: text, messageId: messageId, source: source, cumulativeLen: cumulative))
         decisions.append(PresenterDecision(
             action: .emit,
             stream: stream,
@@ -195,7 +212,7 @@ class BaseTurnPresenter: TurnPresenter {
             messageId: messageId,
             text: text,
             textLen: text.count,
-            cumulativeLen: source == .f31 ? statusCumulative : thoughtCumulative,
+            cumulativeLen: cumulative,
             reflowed: false,
             obsSeq: obsSeq
         ))
@@ -208,18 +225,91 @@ class BaseTurnPresenter: TurnPresenter {
     func formattedStatusLines(_ lines: [String]) -> (text: String, reason: String?) {
         var fresh: [String] = []
         var sawNonEmpty = false
+        var sawCrossSource = false
+        var sawDuplicate = false
         for raw in lines {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
             sawNonEmpty = true
-            if seenStatusLines.insert(trimmed).inserted {
-                fresh.append("Status: \(trimmed)")
+            let key = Self.canonicalStepKey(trimmed)
+            if key.isEmpty { continue }
+            if Self.crossSourceDuplicatesF31(key, seenF21Keys: seenF21Keys) {
+                sawCrossSource = true
+                continue
             }
+            if seenF31Keys.contains(key) || seenStatusLines.contains(trimmed) {
+                sawDuplicate = true
+                continue
+            }
+            seenStatusLines.insert(trimmed)
+            seenF31Keys.insert(key)
+            seenStepKeys.insert(key)
+            fresh.append("Status: \(trimmed)")
         }
         if fresh.isEmpty {
+            if sawCrossSource && !sawDuplicate {
+                return ("", "duplicate_cross_source")
+            }
             return ("", sawNonEmpty ? "duplicate_status" : "empty_status")
         }
         return (fresh.joined(separator: "\n\n"), nil)
+    }
+
+    func recordF21Step(line: String, isAppend: Bool) {
+        if isAppend {
+            activeF21StepText += line
+        } else {
+            activeF21StepText = line
+        }
+        let key = Self.canonicalStepKey(activeF21StepText)
+        guard !key.isEmpty else { return }
+        seenStepKeys.insert(key)
+        seenF21Keys.insert(key)
+    }
+
+    static func canonicalStepKey(_ text: String) -> String {
+        stripStatusPrefix(text)
+    }
+
+    static func stripStatusPrefix(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("status") else { return trimmed }
+        var index = trimmed.index(trimmed.startIndex, offsetBy: min(6, trimmed.count))
+        while index < trimmed.endIndex, trimmed[index].isWhitespace {
+            index = trimmed.index(after: index)
+        }
+        guard index < trimmed.endIndex, trimmed[index] == ":" else { return trimmed }
+        index = trimmed.index(after: index)
+        return String(trimmed[index...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func crossSourceDuplicatesF21(_ key: String, seenF31Keys: Set<String>) -> Bool {
+        guard !key.isEmpty else { return false }
+        for existing in seenF31Keys {
+            if existing == key { return true }
+            if key.count >= 4, existing.hasPrefix(key) { return true }
+            if existing.count >= 4, key.hasPrefix(existing) { return true }
+        }
+        return false
+    }
+
+    static func crossSourceDuplicatesF31(_ key: String, seenF21Keys: Set<String>) -> Bool {
+        guard !key.isEmpty else { return false }
+        for existing in seenF21Keys {
+            if existing == key { return true }
+            if existing.hasPrefix(key) { return true }
+            if existing.count >= 4, key.hasPrefix(existing) { return true }
+        }
+        return false
+    }
+
+    static func cleanedNewStepText(_ line: String) -> String {
+        var text = line
+        while text.hasPrefix("\n") {
+            text.removeFirst()
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func dropDecision(
@@ -264,6 +354,32 @@ final class GenericTurnPresenter: BaseTurnPresenter {
         presented: inout [AcpPresentedEvent],
         decisions: inout [PresenterDecision]
     ) {
+        if !isAppend {
+            let cleaned = Self.cleanedNewStepText(line)
+            let key = Self.canonicalStepKey(cleaned)
+            if !key.isEmpty, Self.crossSourceDuplicatesF21(key, seenF31Keys: seenF31Keys) {
+                decisions.append(dropDecision(
+                    stream: .thought,
+                    source: .f21,
+                    reason: "duplicate_cross_source",
+                    messageId: currentThoughtMessageID(),
+                    text: cleaned,
+                    obsSeq: obsSeq
+                ))
+                return
+            }
+            if cleaned.isEmpty {
+                decisions.append(dropDecision(
+                    stream: .thought,
+                    source: .f21,
+                    reason: "empty_status",
+                    messageId: currentThoughtMessageID(),
+                    text: cleaned,
+                    obsSeq: obsSeq
+                ))
+                return
+            }
+        }
         beginPostAnswerBlockIfNeeded()
         super.handleThought(
             line: line,
@@ -280,8 +396,72 @@ final class GenericTurnPresenter: BaseTurnPresenter {
         presented: inout [AcpPresentedEvent],
         decisions: inout [PresenterDecision]
     ) {
-        beginPostAnswerBlockIfNeeded()
-        super.handleStatus(lines: lines, obsSeq: obsSeq, presented: &presented, decisions: &decisions)
+        var sawNonEmpty = false
+        var emitted = false
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            sawNonEmpty = true
+            let key = Self.canonicalStepKey(trimmed)
+            if key.isEmpty {
+                decisions.append(dropDecision(
+                    stream: .status,
+                    source: .f31,
+                    reason: "empty_status",
+                    messageId: currentThoughtMessageID(),
+                    text: trimmed,
+                    obsSeq: obsSeq
+                ))
+                continue
+            }
+            if Self.crossSourceDuplicatesF31(key, seenF21Keys: seenF21Keys) {
+                decisions.append(dropDecision(
+                    stream: .status,
+                    source: .f31,
+                    reason: "duplicate_cross_source",
+                    messageId: currentThoughtMessageID(),
+                    text: trimmed,
+                    obsSeq: obsSeq
+                ))
+                continue
+            }
+            if seenF31Keys.contains(key) || seenStatusLines.contains(trimmed) {
+                decisions.append(dropDecision(
+                    stream: .status,
+                    source: .f31,
+                    reason: "duplicate_status",
+                    messageId: currentThoughtMessageID(),
+                    text: trimmed,
+                    obsSeq: obsSeq
+                ))
+                continue
+            }
+            beginPostAnswerBlockIfNeeded()
+            seenStatusLines.insert(trimmed)
+            seenF31Keys.insert(key)
+            seenStepKeys.insert(key)
+            emitThought(
+                line: "Status: \(trimmed)",
+                isAppend: false,
+                source: .f31,
+                stream: .status,
+                obsSeq: obsSeq,
+                presented: &presented,
+                decisions: &decisions
+            )
+            emitted = true
+        }
+        if !sawNonEmpty {
+            decisions.append(dropDecision(
+                stream: .status,
+                source: .f31,
+                reason: "empty_status",
+                messageId: currentThoughtMessageID(),
+                text: "",
+                obsSeq: obsSeq
+            ))
+        }
+        _ = emitted
     }
 
     override func handleAnswer(
@@ -313,6 +493,13 @@ final class GenericTurnPresenter: BaseTurnPresenter {
 
 final class T3CodeTurnPresenter: BaseTurnPresenter {
     override var clientID: String { "t3" }
+    private var stepIndex = 0
+    private var activeThoughtMessageID: String?
+    private var activeThoughtDroppedReason: String?
+
+    override func currentThoughtMessageID() -> String {
+        activeThoughtMessageID ?? thoughtMessageID
+    }
 
     override func handleThought(
         line: String,
@@ -326,15 +513,74 @@ final class T3CodeTurnPresenter: BaseTurnPresenter {
                 stream: .thought,
                 source: .f21,
                 reason: "late_thought_after_answer",
-                messageId: thoughtMessageID,
+                messageId: currentThoughtMessageID(),
                 text: line,
                 obsSeq: obsSeq
             ))
             return
         }
-        super.handleThought(
-            line: line,
-            isAppend: isAppend,
+        if isAppend {
+            guard let messageId = activeThoughtMessageID else {
+                let reason = activeThoughtDroppedReason ?? "orphan_append"
+                decisions.append(dropDecision(
+                    stream: .thought,
+                    source: .f21,
+                    reason: reason,
+                    messageId: currentThoughtMessageID(),
+                    text: line,
+                    obsSeq: obsSeq
+                ))
+                return
+            }
+            activeThoughtDroppedReason = nil
+            recordF21Step(line: line, isAppend: true)
+            emitT3Thought(
+                text: line,
+                messageId: messageId,
+                source: .f21,
+                stream: .thought,
+                obsSeq: obsSeq,
+                presented: &presented,
+                decisions: &decisions
+            )
+            return
+        }
+        let cleaned = Self.cleanedNewStepText(line)
+        let key = Self.canonicalStepKey(cleaned)
+        if !key.isEmpty, Self.crossSourceDuplicatesF21(key, seenF31Keys: seenF31Keys) {
+            activeThoughtMessageID = nil
+            activeThoughtDroppedReason = "duplicate_cross_source"
+            decisions.append(dropDecision(
+                stream: .thought,
+                source: .f21,
+                reason: "duplicate_cross_source",
+                messageId: currentThoughtMessageID(),
+                text: cleaned,
+                obsSeq: obsSeq
+            ))
+            return
+        }
+        if cleaned.isEmpty {
+            activeThoughtMessageID = nil
+            activeThoughtDroppedReason = "empty_status"
+            decisions.append(dropDecision(
+                stream: .thought,
+                source: .f21,
+                reason: "empty_status",
+                messageId: currentThoughtMessageID(),
+                text: cleaned,
+                obsSeq: obsSeq
+            ))
+            return
+        }
+        activeThoughtDroppedReason = nil
+        recordF21Step(line: cleaned, isAppend: false)
+        let messageId = allocateThoughtMessageID(asActiveThought: true)
+        emitT3Thought(
+            text: cleaned,
+            messageId: messageId,
+            source: .f21,
+            stream: .thought,
             obsSeq: obsSeq,
             presented: &presented,
             decisions: &decisions
@@ -357,7 +603,7 @@ final class T3CodeTurnPresenter: BaseTurnPresenter {
                     stream: .status,
                     source: .f31,
                     reason: "late_status_after_answer",
-                    messageId: thoughtMessageID,
+                    messageId: currentThoughtMessageID(),
                     text: trimmed,
                     obsSeq: obsSeq
                 ))
@@ -367,13 +613,117 @@ final class T3CodeTurnPresenter: BaseTurnPresenter {
                     stream: .status,
                     source: .f31,
                     reason: "late_status_after_answer",
-                    messageId: thoughtMessageID,
+                    messageId: currentThoughtMessageID(),
                     text: "",
                     obsSeq: obsSeq
                 ))
             }
             return
         }
-        super.handleStatus(lines: lines, obsSeq: obsSeq, presented: &presented, decisions: &decisions)
+        var sawNonEmpty = false
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            sawNonEmpty = true
+            let key = Self.canonicalStepKey(trimmed)
+            if key.isEmpty {
+                decisions.append(dropDecision(
+                    stream: .status,
+                    source: .f31,
+                    reason: "empty_status",
+                    messageId: currentThoughtMessageID(),
+                    text: trimmed,
+                    obsSeq: obsSeq
+                ))
+                continue
+            }
+            if Self.crossSourceDuplicatesF31(key, seenF21Keys: seenF21Keys) {
+                decisions.append(dropDecision(
+                    stream: .status,
+                    source: .f31,
+                    reason: "duplicate_cross_source",
+                    messageId: currentThoughtMessageID(),
+                    text: trimmed,
+                    obsSeq: obsSeq
+                ))
+                continue
+            }
+            if seenF31Keys.contains(key) || seenStatusLines.contains(trimmed) {
+                decisions.append(dropDecision(
+                    stream: .status,
+                    source: .f31,
+                    reason: "duplicate_status",
+                    messageId: currentThoughtMessageID(),
+                    text: trimmed,
+                    obsSeq: obsSeq
+                ))
+                continue
+            }
+            seenStatusLines.insert(trimmed)
+            seenF31Keys.insert(key)
+            seenStepKeys.insert(key)
+            let messageId = allocateThoughtMessageID(asActiveThought: false)
+            emitT3Thought(
+                text: "Status: \(trimmed)",
+                messageId: messageId,
+                source: .f31,
+                stream: .status,
+                obsSeq: obsSeq,
+                presented: &presented,
+                decisions: &decisions
+            )
+        }
+        if !sawNonEmpty {
+            decisions.append(dropDecision(
+                stream: .status,
+                source: .f31,
+                reason: "empty_status",
+                messageId: currentThoughtMessageID(),
+                text: "",
+                obsSeq: obsSeq
+            ))
+        }
+    }
+
+    private func allocateThoughtMessageID(asActiveThought: Bool) -> String {
+        stepIndex += 1
+        let messageId = "thought-\(turnTag)-\(stepIndex)"
+        if asActiveThought {
+            activeThoughtMessageID = messageId
+        }
+        return messageId
+    }
+
+    private func emitT3Thought(
+        text: String,
+        messageId: String,
+        source: PresenterSource,
+        stream: PresenterStream,
+        obsSeq: Int,
+        presented: inout [AcpPresentedEvent],
+        decisions: inout [PresenterDecision]
+    ) {
+        thoughtHasContent = true
+        if source == .f31 {
+            statusCumulative += text.count
+            statusChunkIndex += 1
+        } else {
+            thoughtCumulative += text.count
+            thoughtChunkIndex += 1
+        }
+        let cumulative = source == .f31 ? statusCumulative : thoughtCumulative
+        presented.append(.thought(text: text, messageId: messageId, source: source, cumulativeLen: cumulative))
+        decisions.append(PresenterDecision(
+            action: .emit,
+            stream: stream,
+            source: source,
+            reason: "emit",
+            messageId: messageId,
+            text: text,
+            textLen: text.count,
+            cumulativeLen: cumulative,
+            reflowed: false,
+            obsSeq: obsSeq
+        ))
     }
 }

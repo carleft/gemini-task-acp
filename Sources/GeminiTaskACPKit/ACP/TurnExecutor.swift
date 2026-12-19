@@ -184,12 +184,25 @@ extension AcpSessionServer {
         let errorGrace = RuntimeConfig.errorGrace(environment: environment)
         let deadline = turnTimeout.map { Date().addingTimeInterval($0) }
         var errorSince: Date?
+        var lastSample = TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
         while deadline.map({ Date() < $0 }) ?? true {
             if control.isCancelled() {
                 _ = driver.stopConversation(chatUUID: chatUUID)
                 turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=client")
                 trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "client")
-                _ = engine.markStopped(reason: "client")
+                dispatch(
+                    output: engine.markStopped(reason: "client"),
+                    presenter: presenter,
+                    sessionId: stored.sessionId,
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    sample: lastSample,
+                    trace: trace,
+                    answerChunks: &answerChunks,
+                    thoughtChunks: &thoughtChunks,
+                    statusChunks: &statusChunks,
+                    reflows: &reflows
+                )
                 logEnd(
                     trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "client",
                     sample: nil, engine: engine, polls: polls, answerChunks: answerChunks,
@@ -199,6 +212,7 @@ extension AcpSessionServer {
             }
             let observeStarted = Date()
             let sample = driver.observation(chatUUID: chatUUID)
+            lastSample = sample
             polls += 1
             obsSeq += 1
             trace.polls = polls
@@ -239,7 +253,19 @@ extension AcpSessionServer {
                 if errorSince == nil { errorSince = since }
                 if Date().timeIntervalSince(since) >= errorGrace {
                     _ = driver.stopConversation(chatUUID: chatUUID)
-                    _ = engine.markFailed(reason: "error")
+                    dispatch(
+                        output: engine.markFailed(reason: "error"),
+                        presenter: presenter,
+                        sessionId: stored.sessionId,
+                        turnId: turnId,
+                        obsSeq: obsSeq,
+                        sample: sample,
+                        trace: trace,
+                        answerChunks: &answerChunks,
+                        thoughtChunks: &thoughtChunks,
+                        statusChunks: &statusChunks,
+                        reflows: &reflows
+                    )
                     trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: "error")
                     logEnd(
                         trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "error",
@@ -286,7 +312,19 @@ extension AcpSessionServer {
                         _ = driver.stopConversation(chatUUID: chatUUID)
                         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=permission")
                         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "permission")
-                        _ = engine.markStopped(reason: "permission")
+                        dispatch(
+                            output: engine.markStopped(reason: "permission"),
+                            presenter: presenter,
+                            sessionId: stored.sessionId,
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            sample: sample,
+                            trace: trace,
+                            answerChunks: &answerChunks,
+                            thoughtChunks: &thoughtChunks,
+                            statusChunks: &statusChunks,
+                            reflows: &reflows
+                        )
                         logEnd(
                             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "permission",
                             sample: sample, engine: engine, polls: polls, answerChunks: answerChunks,
@@ -336,6 +374,7 @@ extension AcpSessionServer {
             }
             if output.readyToFinish {
                 let finalSample = driver.observation(chatUUID: chatUUID)
+                lastSample = finalSample
                 polls += 1
                 obsSeq += 1
                 trace.polls = polls
@@ -429,6 +468,21 @@ extension AcpSessionServer {
                         _ = driver.stopConversation(chatUUID: chatUUID)
                         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=client")
                         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "client")
+                        if engine.phase != .complete {
+                            dispatch(
+                                output: engine.markStopped(reason: "client"),
+                                presenter: presenter,
+                                sessionId: stored.sessionId,
+                                turnId: turnId,
+                                obsSeq: obsSeq,
+                                sample: finalSample,
+                                trace: trace,
+                                answerChunks: &answerChunks,
+                                thoughtChunks: &thoughtChunks,
+                                statusChunks: &statusChunks,
+                                reflows: &reflows
+                            )
+                        }
                         logEnd(
                             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "client",
                             sample: finalSample, engine: engine, polls: polls, answerChunks: answerChunks,
@@ -455,6 +509,21 @@ extension AcpSessionServer {
                     _ = driver.stopConversation(chatUUID: chatUUID)
                     turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=client")
                     trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "client")
+                    if engine.phase != .complete {
+                        dispatch(
+                            output: engine.markStopped(reason: "client"),
+                            presenter: presenter,
+                            sessionId: stored.sessionId,
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            sample: finalSample,
+                            trace: trace,
+                            answerChunks: &answerChunks,
+                            thoughtChunks: &thoughtChunks,
+                            statusChunks: &statusChunks,
+                            reflows: &reflows
+                        )
+                    }
                     logEnd(
                         trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "client",
                         sample: finalSample, engine: engine, polls: polls, answerChunks: answerChunks,
@@ -472,7 +541,19 @@ extension AcpSessionServer {
             driver.waitForNextPoll(timeout: pollTimeout(for: sample))
         }
         _ = driver.stopConversation(chatUUID: chatUUID)
-        _ = engine.markFailed(reason: "timeout")
+        dispatch(
+            output: engine.markFailed(reason: "timeout"),
+            presenter: presenter,
+            sessionId: stored.sessionId,
+            turnId: turnId,
+            obsSeq: obsSeq,
+            sample: lastSample,
+            trace: trace,
+            answerChunks: &answerChunks,
+            thoughtChunks: &thoughtChunks,
+            statusChunks: &statusChunks,
+            reflows: &reflows
+        )
         trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: "timeout")
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "timeout")
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=timeout")
@@ -674,6 +755,13 @@ extension AcpSessionServer {
                 trace.recordDiffDecision(stream: "answer", update: update, obsSeq: obsSeq)
             case .permissionRequired:
                 trace.recordEngineEvent(event: "permission_required", obsSeq: obsSeq, reason: "approval")
+            case .turnEnded(let reason):
+                trace.recordEngineEvent(
+                    event: "turn_ended",
+                    obsSeq: obsSeq,
+                    phase: output.phase.rawValue,
+                    reason: reason
+                )
             case .answerDelta(_, let reflowed, _):
                 if reflowed { reflows += 1 }
             default:
@@ -718,14 +806,10 @@ extension AcpSessionServer {
                 )
             }
         }
-        var emitDecisionIndex = 0
-        let emitDecisions = presented.decisions.filter { $0.action == .emit }
         for event in presented.events {
             switch event {
-            case .thought(let text, let messageId, let source):
+            case .thought(let text, let messageId, let source, let cumulative):
                 emit(sessionId: sessionId, kind: "agent_thought_chunk", text: text, messageId: messageId)
-                let cumulative = emitDecisions[emitDecisionIndex].cumulativeLen
-                emitDecisionIndex += 1
                 if source == .f31 {
                     statusChunks += 1
                     trace.statusChunks = statusChunks
@@ -748,27 +832,25 @@ extension AcpSessionServer {
                     event: "acp_send",
                     fields: "kind=agent_thought_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(cumulative) reflowed=0 source=\(source.rawValue)"
                 )
-            case .answer(let text, let messageId, let reflowed):
+            case .answer(let text, let messageId, let reflowed, let cumulative):
                 emit(sessionId: sessionId, kind: "agent_message_chunk", text: text, messageId: messageId)
                 answerChunks += 1
                 trace.answerChunks = answerChunks
                 if reflowed { trace.reflows += 1 }
-                let answerCumulative = emitDecisions[emitDecisionIndex].cumulativeLen
-                emitDecisionIndex += 1
                 trace.recordAcpSend(
                     kind: "agent_message_chunk",
                     text: text,
                     reflowed: reflowed,
                     messageId: messageId,
                     obsSeq: obsSeq,
-                    cumulativeLen: answerCumulative
+                    cumulativeLen: cumulative
                 )
                 turnLog.layer(
                     "acp",
                     turnId: turnId,
                     obsSeq: obsSeq,
                     event: "acp_send",
-                    fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(answerCumulative) reflowed=\(reflowed ? 1 : 0) source=-"
+                    fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(cumulative) reflowed=\(reflowed ? 1 : 0) source=-"
                 )
             case .permissionRequest:
                 break

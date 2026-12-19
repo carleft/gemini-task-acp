@@ -42,6 +42,8 @@ final class TurnTrace {
     private var clientAnswer = ""
     private var clientThoughts = ""
     private var clientStatus = ""
+    private var lastClientThoughtMessageId: String?
+    private var lastClientStatusMessageId: String?
     private var thoughtChunkCount = 0
     private var statusChunkCount = 0
     private var answerChunkCount = 0
@@ -267,10 +269,22 @@ final class TurnTrace {
             answerChunkCount += 1
         } else if kind == "agent_thought_chunk" {
             if source == "f31" {
-                clientStatus += text
+                clientStatus = Self.appendClientChunk(
+                    existing: clientStatus,
+                    text: text,
+                    messageId: messageId,
+                    previousMessageId: lastClientStatusMessageId
+                )
+                lastClientStatusMessageId = messageId
                 statusChunkCount += 1
             } else {
-                clientThoughts += text
+                clientThoughts = Self.appendClientChunk(
+                    existing: clientThoughts,
+                    text: text,
+                    messageId: messageId,
+                    previousMessageId: lastClientThoughtMessageId
+                )
+                lastClientThoughtMessageId = messageId
                 thoughtChunkCount += 1
             }
         }
@@ -357,6 +371,22 @@ final class TurnTrace {
         return nil
     }
 
+    static func appendClientChunk(
+        existing: String,
+        text: String,
+        messageId: String?,
+        previousMessageId: String?
+    ) -> String {
+        if existing.isEmpty { return text }
+        if let previousMessageId, let messageId, previousMessageId == messageId {
+            return existing + text
+        }
+        if previousMessageId == nil && messageId == nil {
+            return existing + text
+        }
+        return existing + "\n\n" + text
+    }
+
     static func changeKind(previous: String?, current: String) -> String {
         guard let previous else { return "initial" }
         if current == previous { return "unchanged" }
@@ -387,6 +417,8 @@ final class TurnTrace {
         clientAnswer = ""
         clientThoughts = ""
         clientStatus = ""
+        lastClientThoughtMessageId = nil
+        lastClientStatusMessageId = nil
         thoughtChunkCount = 0
         statusChunkCount = 0
         answerChunkCount = 0

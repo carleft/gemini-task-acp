@@ -51,6 +51,7 @@ struct TurnEngineOutput: Equatable {
 /// Client-independent turn state machine. Owns thought dedup, answer diffs, and settle.
 final class TurnEngine {
     private(set) var phase: TurnPhase = .pending
+    private var hasEnded = false
     private var thoughts: ThoughtStream
     private var answer: StreamingDiffEngine
     private var gate: TurnEndGate
@@ -130,27 +131,70 @@ final class TurnEngine {
     func finish(_ input: TurnEngineInput) -> TurnEngineOutput {
         var committed = input
         committed.commitFinal = true
-        let output = process(committed)
+        var output = process(committed)
+        if hasEnded || phase == .complete {
+            output.phase = .complete
+            return output
+        }
         if output.canFinish {
+            let previousPhase = phase
+            let reason = output.because
+            if previousPhase != .complete {
+                output.events.append(.phaseChanged(from: previousPhase, to: .complete, reason: reason))
+            }
             phase = .complete
+            output.phase = .complete
+            if !hasEnded {
+                output.events.append(.turnEnded(reason: reason))
+                hasEnded = true
+            }
         }
         return output
     }
 
     func markStopped(reason: String) -> TurnEngineOutput {
+        if hasEnded || phase == .complete {
+            return frozenTerminalOutput()
+        }
+        let previousPhase = phase
         phase = .stopped
-        return terminalOutput(reason: reason, phase: .stopped)
+        return terminalOutput(reason: reason, phase: .stopped, previousPhase: previousPhase)
     }
 
     func markFailed(reason: String) -> TurnEngineOutput {
+        if hasEnded || phase == .complete {
+            return frozenTerminalOutput()
+        }
+        let previousPhase = phase
         phase = .failed
-        return terminalOutput(reason: reason, phase: .failed)
+        return terminalOutput(reason: reason, phase: .failed, previousPhase: previousPhase)
     }
 
-    private func terminalOutput(reason: String, phase: TurnPhase) -> TurnEngineOutput {
+    private func frozenTerminalOutput() -> TurnEngineOutput {
         TurnEngineOutput(
+            phase: .complete,
+            events: [],
+            update: lastUpdate,
+            readyToFinish: false,
+            needsReconcile: needsReconcile(lastUpdate),
+            needsConfirmRead: false,
+            canFinish: false,
+            because: "complete"
+        )
+    }
+
+    private func terminalOutput(reason: String, phase: TurnPhase, previousPhase: TurnPhase) -> TurnEngineOutput {
+        var events: [TurnEvent] = []
+        if previousPhase != phase {
+            events.append(.phaseChanged(from: previousPhase, to: phase, reason: reason))
+        }
+        if !hasEnded {
+            events.append(.turnEnded(reason: reason))
+            hasEnded = true
+        }
+        return TurnEngineOutput(
             phase: phase,
-            events: [.turnEnded(reason: reason)],
+            events: events,
             update: lastUpdate,
             readyToFinish: false,
             needsReconcile: needsReconcile(lastUpdate),
