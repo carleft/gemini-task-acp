@@ -108,26 +108,17 @@ public struct ExportedGeneratedImage: Equatable, Sendable {
     }
 }
 
-struct SessionPreparationResult: Equatable {
-    var availableModels: [String] = []
-    var currentModel: String? = nil
-}
-
 protocol AgentDriver: AnyObject {
     var pollInterval: TimeInterval { get }
     var fastPollInterval: TimeInterval { get }
     func health() -> EnvironmentReport
-    /// The model label currently shown in Gemini. Does not press Next Model.
+    /// The model currently selected in Gemini (read from plist / cache; never presses Next Model).
     func currentModelName() -> String?
-    /// Last live model list discovered from Gemini. Does not interact with UI.
-    func availableModels() -> [String]
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String, attachments: [PromptAttachment]) throws -> String
     func observation(chatUUID: String) -> TurnObservation
     func waitForNextPoll(timeout: TimeInterval)
     func endObservation()
-    /// Moves Gemini into working state (existing chat or New Chat + Task mode) and probes available models.
-    func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult
     func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult
     func stopConversation(chatUUID: String) -> Bool
     /// Drops per-conversation AX/baseline state once a session is closed.
@@ -180,19 +171,12 @@ extension AgentDriver {
 
     var fastPollInterval: TimeInterval { pollInterval }
     var supportsAXImageExport: Bool { false }
-    func availableModels() -> [String] { [] }
     func waitForNextPoll(timeout: TimeInterval) {
         if timeout > 0 {
             Thread.sleep(forTimeInterval: timeout)
         }
     }
     func endObservation() {}
-    func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
-        _ = existingChatUUID
-        _ = mountDir
-        _ = model
-        return SessionPreparationResult(availableModels: availableModels(), currentModel: currentModelName())
-    }
     func releaseSession(chatUUID: String) {
         _ = chatUUID
     }

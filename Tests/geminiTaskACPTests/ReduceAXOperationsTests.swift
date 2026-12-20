@@ -1,0 +1,958 @@
+import CryptoKit
+import Foundation
+import SQLite3
+
+final class ReduceAXOperationsTests {
+    func runAll() throws {
+        try testP0UnauthorizedWorkspacePassesAndInjectsWorkingDirectory()
+        try testP0SessionNewAndResumePerformZeroPrewarmOrAXBeforePrompt()
+        try testP1PlistModelResolutionPriorityFallbackAndGracefulDegradation()
+        try testP1OpaqueHexPlistTriggersReadOnlyAXFallback()
+        testP1ShouldSwitchModelSkipsWhenEmptyNonGeminiOrMatching()
+        try testP21StopConversationDBTerminalPrecheckSkipsAXAndFallsBackConservatively()
+        try testP21FollowUpCancelRequiresNewUserAndTerminalAssistantBeyondBaseline()
+        testP22SendConfirmCoordinatorOnlyDismissesBackupOnTimeout()
+        try testP23AccountResolverAuthStatusAndSignedOutDetectorFastPath()
+        try testP24DeadCodeAndRemovedPathsStayAbsent()
+    }
+
+    // MARK: - P0
+
+    func testP0UnauthorizedWorkspacePassesAndInjectsWorkingDirectory() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p0-unauth-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("unlisted-project")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        withEnvironment(
+            [
+                "GEMINI_TASK_ACP_PLIST": plist.path,
+                "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+                "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            ],
+            clearing: ["T3CODE_HOME", "T3CODE_THREAD_ID", "GEMINI_TASK_ACP_SCRATCH_DIRS"]
+        ) {
+            let driver = MockAgentDriver()
+            let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            XCTAssertTrue(driver.recordedSubmissions().isEmpty, "session/new must not submit a prompt")
+
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "inspect repo"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            XCTAssertNil(finished?["error"])
+            XCTAssertEqual((finished?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+
+            let submissions = driver.recordedSubmissions()
+            XCTAssertEqual(submissions.count, 1)
+            XCTAssertEqual(submissions[0].mountDir, "")
+            XCTAssertTrue(submissions[0].prompt.contains("[Working Directory: \(FolderAuthResolver.canonical(cwd.path))]"))
+            XCTAssertTrue(submissions[0].prompt.hasSuffix("inspect repo"))
+        }
+    }
+
+    func testP0SessionNewAndResumePerformZeroPrewarmOrAXBeforePrompt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p0-noprewarm-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class CountingDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            var submitCount = 0
+            var stopCount = 0
+            var resolveCount = 0
+            var observationCount = 0
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                submitCount += 1
+                return existingChatUUID.isEmpty ? "c_new" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                observationCount += 1
+                return TurnObservation(markdown: "ok", stopVisible: false, byteSize: 2, replyFromDB: true, dbCompletion: .complete)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                resolveCount += 1
+                return .success
+            }
+            func stopConversation(chatUUID: String) -> Bool {
+                stopCount += 1
+                return true
+            }
+        }
+
+        let driver = CountingDriver()
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": ["cwd": cwd.path, "mcpServers": []],
+        ])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        XCTAssertFalse(sid.isEmpty)
+        XCTAssertEqual(driver.submitCount, 0)
+        XCTAssertEqual(driver.stopCount, 0)
+        XCTAssertEqual(driver.resolveCount, 0)
+        XCTAssertEqual(driver.observationCount, 0)
+
+        store.upsert(SessionRecord(
+            sessionId: "sess_resumed",
+            chatUUID: "chat_old",
+            cwd: FolderAuthResolver.canonical(cwd.path),
+            mountDir: nil,
+            model: "Hydrogen",
+            title: "Old",
+            createdAt: 1,
+            updatedAt: 1,
+            turnCount: 1
+        ))
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/resume",
+            "params": ["sessionId": "sess_resumed"],
+        ])
+        XCTAssertNil(transport.response(id: 3)?["error"])
+        XCTAssertEqual(driver.submitCount, 0)
+        XCTAssertEqual(driver.stopCount, 0)
+        XCTAssertEqual(driver.resolveCount, 0)
+        XCTAssertEqual(driver.observationCount, 0)
+
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": ["sessionId": "sess_resumed", "prompt": [["type": "text", "text": "hello"]]],
+        ])
+        let finished = transport.waitForResponse(id: 4, timeout: 5)
+        XCTAssertNil(finished?["error"])
+        XCTAssertEqual(driver.submitCount, 1)
+        XCTAssertEqual(driver.stopCount, 0)
+        XCTAssertEqual(driver.resolveCount, 0)
+    }
+
+    // MARK: - P1
+
+    func testP1PlistModelResolutionPriorityFallbackAndGracefulDegradation() throws {
+        // 1. Exact model names: `<alias>_remy_...` wins over `<alias>_...`.
+        let both: [String: Any] = [
+            "u42_remy_com.google.Gemini.selectedBardModeID": "Hydrogen",
+            "u42_com.google.Gemini.selectedBardModeID": "Neon",
+        ]
+        XCTAssertEqual(
+            ModelCatalog.currentModel(fromPlistDictionary: both, alias: "u42", environment: [:]),
+            "Hydrogen"
+        )
+
+        // 2. Falls back to `<alias>_com...` when the remy key is absent.
+        let fallbackOnly: [String: Any] = [
+            "u42_com.google.Gemini.selectedBardModeID": "Neon",
+        ]
+        XCTAssertEqual(
+            ModelCatalog.currentModel(fromPlistDictionary: fallbackOnly, alias: "u42", environment: [:]),
+            "Neon"
+        )
+
+        // 3. Supports custom configured model list via GEMINI_TASK_ACP_MODELS.
+        let customPlist: [String: Any] = [
+            "u42_remy_com.google.Gemini.selectedBardModeID": "Helium",
+        ]
+        XCTAssertEqual(
+            ModelCatalog.currentModel(
+                fromPlistDictionary: customPlist,
+                alias: "u42",
+                environment: ["GEMINI_TASK_ACP_MODELS": "Neon, Helium"]
+            ),
+            "Helium"
+        )
+
+        // 4. Only exact names map; opaque hex and substring guesses return nil.
+        let opaqueHex: [String: Any] = [
+            "user1_remy_com.google.Gemini.selectedBardModeID": "e6fa609c3fa255c0",
+        ]
+        XCTAssertNil(ModelCatalog.currentModel(fromPlistDictionary: opaqueHex, alias: "user1", environment: [:]))
+        XCTAssertNil(ModelCatalog.resolveModelName(fromModeID: "e6fa609c3fa255c0", candidates: ["Neon", "Hydrogen"]))
+        for nonExact in [
+            "hydrogen_task_mode",
+            "neon_default",
+            "bard_mode_neon",
+            "xxneonxx",
+            "opaque_unknown_mode_999",
+        ] {
+            XCTAssertNil(
+                ModelCatalog.resolveModelName(fromModeID: nonExact, candidates: ["Neon", "Hydrogen"]),
+                "must not substring-match \(nonExact)"
+            )
+        }
+        XCTAssertEqual(ModelCatalog.resolveModelName(fromModeID: "hydrogen", candidates: ["Neon", "Hydrogen"]), "Hydrogen")
+        XCTAssertNil(ModelCatalog.currentModel(fromPlistDictionary: [:], alias: "u42", environment: [:]))
+        XCTAssertNil(ModelCatalog.currentModel(fromPlistDictionary: both, alias: "", environment: [:]))
+
+        // 5. End-to-end file read from custom plist path.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p1-plist-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plistURL = root.appendingPathComponent("com.google.GeminiMacOS.plist")
+        let dict: NSDictionary = [
+            "u7_remy_com.google.Gemini.selectedBardModeID": "Hydrogen",
+            "u7_com.google.Gemini.selectedBardModeID": "Neon",
+        ]
+        XCTAssertTrue(dict.write(toFile: plistURL.path, atomically: true))
+        XCTAssertEqual(
+            ModelCatalog.currentModelFromPlist(
+                environment: ["GEMINI_TASK_ACP_PLIST": plistURL.path, "GEMINI_TASK_ACP_USER_ALIAS": "u7"],
+                alias: "u7",
+                plistPath: plistURL.path
+            ),
+            "Hydrogen"
+        )
+        XCTAssertNil(
+            ModelCatalog.currentModelFromPlist(
+                environment: [:],
+                alias: "u7",
+                plistPath: root.appendingPathComponent("missing.plist").path
+            )
+        )
+    }
+
+    func testP1OpaqueHexPlistTriggersReadOnlyAXFallback() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p1-hex-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plistURL = root.appendingPathComponent("com.google.GeminiMacOS.plist")
+        let dict: NSDictionary = [
+            "user1_remy_com.google.Gemini.selectedBardModeID": "e6fa609c3fa255c0",
+            "user1_com.google.Gemini.selectedBardModeID": "e6fa609c3fa255c0",
+        ]
+        XCTAssertTrue(dict.write(toFile: plistURL.path, atomically: true))
+
+        withEnvironment([
+            "GEMINI_TASK_ACP_PLIST": plistURL.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user1",
+        ]) {
+            // The opaque hex cannot be mapped from the plist.
+            XCTAssertNil(ModelCatalog.currentModelFromPlist())
+
+            // Pure fallback order: exact plist -> short cache -> one AX label read.
+            var axReads = 0
+            XCTAssertEqual(
+                ModelCatalog.resolveLiveModel(
+                    plistModel: "Neon",
+                    cachedModel: nil,
+                    cachedAge: .infinity,
+                    readAX: {
+                        axReads += 1
+                        return "Hydrogen"
+                    }
+                ),
+                "Neon"
+            )
+            XCTAssertEqual(axReads, 0)
+
+            XCTAssertEqual(
+                ModelCatalog.resolveLiveModel(
+                    plistModel: nil,
+                    cachedModel: "Hydrogen",
+                    cachedAge: 0.5,
+                    readAX: {
+                        axReads += 1
+                        return "Neon"
+                    }
+                ),
+                "Hydrogen"
+            )
+            XCTAssertEqual(axReads, 0)
+
+            XCTAssertEqual(
+                ModelCatalog.resolveLiveModel(
+                    plistModel: nil,
+                    cachedModel: nil,
+                    cachedAge: .infinity,
+                    readAX: {
+                        axReads += 1
+                        return "Hydrogen"
+                    }
+                ),
+                "Hydrogen"
+            )
+            XCTAssertEqual(axReads, 1)
+
+            // Driver currentModelName() falls back to the AX-populated short cache
+            // instead of returning nil when the plist holds opaque hex.
+            let driver = LiveGeminiAXDriver()
+            driver.cache.cachedModelName = "Hydrogen"
+            driver.cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
+            XCTAssertEqual(driver.currentModelName(), "Hydrogen")
+        }
+    }
+
+    func testP1ShouldSwitchModelSkipsWhenEmptyNonGeminiOrMatching() {
+        // Empty or non-Gemini model names never drive AX model picker.
+        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "", currentKnownModel: "Neon"))
+        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "   ", currentKnownModel: nil))
+        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "gpt-5", currentKnownModel: "Neon"))
+        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "claude-sonnet", currentKnownModel: "Neon"))
+        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "openai/gpt-4o", currentKnownModel: "Neon"))
+        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "unknown-model", currentKnownModel: "Neon"))
+        XCTAssertFalse(ModelCatalog.isKnownGeminiModel("unknown-model"))
+        XCTAssertTrue(ModelCatalog.isKnownGeminiModel("Neon"))
+        XCTAssertTrue(ModelCatalog.isKnownGeminiModel("hydrogen"))
+
+        // Target already matches known current model -> skip AX.
+        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "Neon", currentKnownModel: "Neon"))
+        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "neon", currentKnownModel: "Neon"))
+        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "Hydrogen", currentKnownModel: "Hydrogen (Pro)"))
+
+        // Explicit different Gemini model -> needs AX switch.
+        XCTAssertTrue(ModelCatalog.shouldSwitchModel(target: "Hydrogen", currentKnownModel: "Neon"))
+        XCTAssertTrue(ModelCatalog.shouldSwitchModel(target: "Hydrogen", currentKnownModel: nil))
+
+        // A stale plist must not suppress a switch when the UI shows another model.
+        XCTAssertFalse(ModelCatalog.shouldSkipModelSwitch(
+            target: "Hydrogen",
+            uiModel: "Neon",
+            plistModel: "Hydrogen"
+        ))
+        XCTAssertTrue(ModelCatalog.shouldSkipModelSwitch(
+            target: "Hydrogen",
+            uiModel: "Hydrogen",
+            plistModel: "Neon"
+        ))
+        // Only when the UI label is unreadable may the plist decide.
+        XCTAssertTrue(ModelCatalog.shouldSkipModelSwitch(
+            target: "Hydrogen",
+            uiModel: nil,
+            plistModel: "Hydrogen"
+        ))
+        XCTAssertFalse(ModelCatalog.shouldSkipModelSwitch(
+            target: "Hydrogen",
+            uiModel: nil,
+            plistModel: "Neon"
+        ))
+        // Empty or non-Gemini targets never skip a switch.
+        XCTAssertFalse(ModelCatalog.shouldSkipModelSwitch(target: "", uiModel: "Neon", plistModel: "Neon"))
+        XCTAssertFalse(ModelCatalog.shouldSkipModelSwitch(target: "gpt-5", uiModel: "gpt-5", plistModel: "gpt-5"))
+    }
+
+    // MARK: - P2.1
+
+    func testP21StopConversationDBTerminalPrecheckSkipsAXAndFallsBackConservatively() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p21-stop-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storePath = dir.appendingPathComponent("ChatInfo2.store").path
+        let key = SymmetricKey(size: .bits256)
+        try createStopTestStore(at: storePath)
+
+        let chatStore = PersistentChatStore(pathProvider: { storePath }, pathRefreshInterval: 60)
+        let decryptor = ChatMessageDecryptor(chatStore: chatStore, keystore: StaticTestKeystore(key: key))
+
+        // Case 1: Completed assistant row -> skip AX stop.
+        try insertStopTestUser(path: storePath, pk: 1, chatUUID: "c_done", index: 0)
+        try insertStopTestAssistant(
+            path: storePath,
+            pk: 2,
+            chatUUID: "c_done",
+            index: 1,
+            key: key,
+            completeness: .complete
+        )
+        XCTAssertTrue(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_done", chatStore: chatStore, decryptor: decryptor))
+        var axCalled = 0
+        let doneResult = StopConversationCoordinator.stop(
+            chatUUID: "c_done",
+            isAlreadyTerminal: {
+                StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_done", chatStore: chatStore, decryptor: decryptor)
+            },
+            performAXStop: {
+                axCalled += 1
+                return true
+            }
+        )
+        XCTAssertTrue(doneResult)
+        XCTAssertEqual(axCalled, 0)
+
+        // Case 2: Stopped assistant row (`wasStopped = true`) -> skip AX stop.
+        try insertStopTestUser(path: storePath, pk: 3, chatUUID: "c_stopped", index: 0)
+        try insertStopTestAssistant(
+            path: storePath,
+            pk: 4,
+            chatUUID: "c_stopped",
+            index: 1,
+            key: key,
+            completeness: .partial,
+            wasStopped: true
+        )
+        XCTAssertTrue(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_stopped", chatStore: chatStore, decryptor: decryptor))
+
+        // Case 3: Streaming assistant row -> conservative fallback to AX.
+        try insertStopTestUser(path: storePath, pk: 5, chatUUID: "c_streaming", index: 0)
+        try insertStopTestAssistant(
+            path: storePath,
+            pk: 6,
+            chatUUID: "c_streaming",
+            index: 1,
+            key: key,
+            completeness: .partial
+        )
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_streaming", chatStore: chatStore, decryptor: decryptor))
+        let streamResult = StopConversationCoordinator.stop(
+            chatUUID: "c_streaming",
+            isAlreadyTerminal: {
+                StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_streaming", chatStore: chatStore, decryptor: decryptor)
+            },
+            performAXStop: {
+                axCalled += 1
+                return true
+            }
+        )
+        XCTAssertTrue(streamResult)
+        XCTAssertEqual(axCalled, 1)
+
+        // Case 4: Pending approval / action card / tool consent block -> conservative fallback to AX.
+        try insertStopTestUser(path: storePath, pk: 7, chatUUID: "c_consent", index: 0)
+        try insertStopTestAssistant(
+            path: storePath,
+            pk: 8,
+            chatUUID: "c_consent",
+            index: 1,
+            key: key,
+            completeness: .complete,
+            messageTree: ChatMessageProto.encodeActionCardBlockForTesting(
+                cardID: "card_1",
+                title: "Allow folder access",
+                body: "Grant access to /tmp/proj",
+                allowLabel: "Allow",
+                denyLabel: "Deny",
+                targetPath: "/tmp/proj"
+            ),
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .blocked),
+            ]
+        )
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_consent", chatStore: chatStore, decryptor: decryptor))
+
+        // Case 5: waitingForUser == true (browser actuation waiting state) -> conservative fallback to AX.
+        try insertStopTestUser(path: storePath, pk: 10, chatUUID: "c_waiting", index: 0)
+        try insertStopTestAssistant(
+            path: storePath,
+            pk: 11,
+            chatUUID: "c_waiting",
+            index: 1,
+            key: key,
+            completeness: .complete,
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(browserActuationState: 2),
+            ]
+        )
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_waiting", chatStore: chatStore, decryptor: decryptor))
+
+        // Case 6: Latest message is a user turn (newer than last completed assistant) -> conservative fallback to AX.
+        try insertStopTestUser(path: storePath, pk: 9, chatUUID: "c_done", index: 2)
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_done", chatStore: chatStore, decryptor: decryptor))
+
+        // Case 7: Missing chat / empty chatUUID / unavailable DB -> conservative fallback to AX.
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_missing", chatStore: chatStore, decryptor: decryptor))
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "", chatStore: chatStore, decryptor: decryptor))
+        let missingStore = PersistentChatStore(pathProvider: { dir.appendingPathComponent("missing.store").path }, pathRefreshInterval: 60)
+        let missingDecryptor = ChatMessageDecryptor(chatStore: missingStore, keystore: StaticTestKeystore(key: key))
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_done", chatStore: missingStore, decryptor: missingDecryptor))
+    }
+
+    func testP21FollowUpCancelRequiresNewUserAndTerminalAssistantBeyondBaseline() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p21-followup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storePath = dir.appendingPathComponent("ChatInfo2.store").path
+        let key = SymmetricKey(size: .bits256)
+        try createStopTestStore(at: storePath)
+
+        let chatStore = PersistentChatStore(pathProvider: { storePath }, pathRefreshInterval: 60)
+        let decryptor = ChatMessageDecryptor(chatStore: chatStore, keystore: StaticTestKeystore(key: key))
+
+        let followUpChats = [
+            "c_followup_old",
+            "c_followup_user_only",
+            "c_followup_streaming",
+            "c_followup_terminal",
+        ]
+        for (offset, chat) in followUpChats.enumerated() {
+            let base = Int64(100 + offset * 10)
+            try insertStopTestUser(path: storePath, pk: base, chatUUID: chat, index: 0)
+            try insertStopTestAssistant(
+                path: storePath,
+                pk: base + 1,
+                chatUUID: chat,
+                index: 1,
+                key: key,
+                completeness: .complete
+            )
+        }
+
+        // Case A: follow-up sent, new user row not flushed yet; DB still shows the
+        // previous complete assistant. Must NOT skip AX stop.
+        let oldBaseline = StopTurnBaseline(userPK: 100, assistantPK: 101)
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(
+            chatUUID: "c_followup_old",
+            chatStore: chatStore,
+            decryptor: decryptor,
+            baseline: oldBaseline
+        ))
+        var axCalls = 0
+        _ = StopConversationCoordinator.stop(
+            chatUUID: "c_followup_old",
+            isAlreadyTerminal: {
+                StopConversationCoordinator.shouldSkipAXStop(
+                    chatUUID: "c_followup_old",
+                    chatStore: chatStore,
+                    decryptor: decryptor,
+                    baseline: oldBaseline
+                )
+            },
+            performAXStop: {
+                axCalls += 1
+                return true
+            }
+        )
+        XCTAssertEqual(axCalls, 1, "stale previous turn must fall back to AX stop")
+
+        // Case B1: new user row flushed, but no new assistant row yet.
+        try insertStopTestUser(path: storePath, pk: 112, chatUUID: "c_followup_user_only", index: 2)
+        let userOnlyBaseline = StopTurnBaseline(userPK: 110, assistantPK: 111)
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(
+            chatUUID: "c_followup_user_only",
+            chatStore: chatStore,
+            decryptor: decryptor,
+            baseline: userOnlyBaseline
+        ))
+
+        // Case B2: new user row flushed and new assistant still streaming.
+        try insertStopTestUser(path: storePath, pk: 122, chatUUID: "c_followup_streaming", index: 2)
+        try insertStopTestAssistant(
+            path: storePath,
+            pk: 123,
+            chatUUID: "c_followup_streaming",
+            index: 3,
+            key: key,
+            completeness: .partial
+        )
+        let streamingBaseline = StopTurnBaseline(userPK: 120, assistantPK: 121)
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(
+            chatUUID: "c_followup_streaming",
+            chatStore: chatStore,
+            decryptor: decryptor,
+            baseline: streamingBaseline
+        ))
+
+        // Case C: new user row and terminal assistant beyond baseline -> skip AX stop.
+        try insertStopTestUser(path: storePath, pk: 132, chatUUID: "c_followup_terminal", index: 2)
+        try insertStopTestAssistant(
+            path: storePath,
+            pk: 133,
+            chatUUID: "c_followup_terminal",
+            index: 3,
+            key: key,
+            completeness: .complete
+        )
+        let terminalBaseline = StopTurnBaseline(userPK: 130, assistantPK: 131)
+        XCTAssertTrue(StopConversationCoordinator.shouldSkipAXStop(
+            chatUUID: "c_followup_terminal",
+            chatStore: chatStore,
+            decryptor: decryptor,
+            baseline: terminalBaseline
+        ))
+
+        // Case D: brand-new chat baseline (0, 0) requires a new user row first.
+        let newBaseline = StopTurnBaseline(userPK: 0, assistantPK: 0)
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(
+            chatUUID: "c_followup_new",
+            chatStore: chatStore,
+            decryptor: decryptor,
+            baseline: newBaseline
+        ))
+        try insertStopTestUser(path: storePath, pk: 140, chatUUID: "c_followup_new", index: 0)
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(
+            chatUUID: "c_followup_new",
+            chatStore: chatStore,
+            decryptor: decryptor,
+            baseline: newBaseline
+        ))
+        try insertStopTestAssistant(
+            path: storePath,
+            pk: 141,
+            chatUUID: "c_followup_new",
+            index: 1,
+            key: key,
+            completeness: .complete
+        )
+        XCTAssertTrue(StopConversationCoordinator.shouldSkipAXStop(
+            chatUUID: "c_followup_new",
+            chatStore: chatStore,
+            decryptor: decryptor,
+            baseline: newBaseline
+        ))
+
+        // Case E: invalid baseline (DB read failed before submit) always falls back to AX.
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(
+            chatUUID: "c_followup_terminal",
+            chatStore: chatStore,
+            decryptor: decryptor,
+            baseline: StopTurnBaseline(userPK: 0, assistantPK: 0, valid: false)
+        ))
+    }
+
+    // MARK: - P2.2
+
+    func testP22SendConfirmCoordinatorOnlyDismissesBackupOnTimeout() {
+        // 1. Happy path: primary wait confirms send -> dismissBackup is NEVER called.
+        var dismissCalls = 0
+        var afterDismissCalls = 0
+        let fast = SendConfirmCoordinator.confirmSend(
+            waitPrimary: { true },
+            dismissBackup: {
+                dismissCalls += 1
+                return true
+            },
+            waitAfterDismiss: {
+                afterDismissCalls += 1
+                return true
+            }
+        )
+        XCTAssertTrue(fast)
+        XCTAssertEqual(dismissCalls, 0)
+        XCTAssertEqual(afterDismissCalls, 0)
+
+        // 2. Timeout + backup popup dismissed -> dismissBackup called once, then post-dismiss wait runs once.
+        dismissCalls = 0
+        afterDismissCalls = 0
+        let recovered = SendConfirmCoordinator.confirmSend(
+            waitPrimary: { false },
+            dismissBackup: {
+                dismissCalls += 1
+                return true
+            },
+            waitAfterDismiss: {
+                afterDismissCalls += 1
+                return true
+            }
+        )
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(dismissCalls, 1)
+        XCTAssertEqual(afterDismissCalls, 1)
+
+        // 3. Timeout + no backup popup -> dismissBackup called once, no extra wait.
+        dismissCalls = 0
+        afterDismissCalls = 0
+        let unconfirmed = SendConfirmCoordinator.confirmSend(
+            waitPrimary: { false },
+            dismissBackup: {
+                dismissCalls += 1
+                return false
+            },
+            waitAfterDismiss: {
+                afterDismissCalls += 1
+                return true
+            }
+        )
+        XCTAssertFalse(unconfirmed)
+        XCTAssertEqual(dismissCalls, 1)
+        XCTAssertEqual(afterDismissCalls, 0)
+    }
+
+    // MARK: - P2.3
+
+    func testP23AccountResolverAuthStatusAndSignedOutDetectorFastPath() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p23-auth-\(UUID().uuidString)")
+        let accountDir = home.appendingPathComponent("Library/Application Support/com.google.GeminiMacOS")
+        try FileManager.default.createDirectory(at: accountDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let configURL = accountDir.appendingPathComponent("account_config")
+
+        // 1. Missing account_config -> .unknown (fall back to AX; never misclassify a signed-in user)
+        XCTAssertEqual(AccountResolver.authStatus(home: home.path, environment: [:]), .unknown)
+
+        // 2. Empty file -> .unknown
+        try Data().write(to: configURL)
+        XCTAssertEqual(AccountResolver.authStatus(home: home.path, environment: [:]), .unknown)
+
+        // 3. Existing non-empty file that cannot be read -> .unknown
+        var noField4 = Data()
+        ProtobufWireWriter.appendString(1, "meta", to: &noField4)
+        try noField4.write(to: configURL)
+        XCTAssertEqual(
+            AccountResolver.authStatus(home: home.path, environment: [:], readData: { _ in nil }),
+            .unknown
+        )
+
+        // 4. Valid non-empty protobuf without field 4 -> .signedOut
+        XCTAssertEqual(AccountResolver.authStatus(home: home.path, environment: [:]), .signedOut)
+
+        // 5. Valid protobuf with empty field 4 -> .signedOut
+        var emptyField4 = Data()
+        ProtobufWireWriter.appendString(4, "   ", to: &emptyField4)
+        try emptyField4.write(to: configURL)
+        XCTAssertEqual(AccountResolver.authStatus(home: home.path, environment: [:]), .signedOut)
+
+        // 6. Valid protobuf with active alias in field 4 -> .signedIn
+        var signedInData = Data()
+        ProtobufWireWriter.appendString(4, "user_active_9", to: &signedInData)
+        try signedInData.write(to: configURL)
+        XCTAssertEqual(
+            AccountResolver.authStatus(home: home.path, environment: [:]),
+            .signedIn(alias: "user_active_9", source: "account_config")
+        )
+
+        // 7. Corrupt protobuf bytes -> .unknown (does not falsely claim signedOut)
+        try Data([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).write(to: configURL)
+        XCTAssertEqual(AccountResolver.authStatus(home: home.path, environment: [:]), .unknown)
+
+        // 8. SignedOutDetector matrix: a visible composer always wins over static status.
+        var axChecks = 0
+        XCTAssertTrue(SignedOutDetector.isSignedOut(authStatus: .signedOut, hasComposer: false) {
+            axChecks += 1
+            return false
+        })
+        XCTAssertEqual(axChecks, 0)
+
+        XCTAssertFalse(SignedOutDetector.isSignedOut(authStatus: .signedOut, hasComposer: true) {
+            axChecks += 1
+            return true
+        })
+        XCTAssertEqual(axChecks, 0)
+
+        XCTAssertFalse(SignedOutDetector.isSignedOut(
+            authStatus: .signedIn(alias: "user_active_9", source: "account_config"),
+            hasComposer: true
+        ) {
+            axChecks += 1
+            return true
+        })
+        XCTAssertEqual(axChecks, 0)
+
+        XCTAssertTrue(SignedOutDetector.isSignedOut(
+            authStatus: .signedIn(alias: "user_active_9", source: "account_config"),
+            hasComposer: false
+        ) {
+            axChecks += 1
+            return true
+        })
+        XCTAssertEqual(axChecks, 1)
+
+        XCTAssertFalse(SignedOutDetector.isSignedOut(authStatus: .unknown, hasComposer: true) {
+            axChecks += 1
+            return true
+        })
+        XCTAssertEqual(axChecks, 1)
+
+        XCTAssertTrue(SignedOutDetector.isSignedOut(authStatus: .unknown, hasComposer: false) {
+            axChecks += 1
+            return true
+        })
+        XCTAssertEqual(axChecks, 2)
+    }
+
+    // MARK: - P2.4
+
+    func testP24DeadCodeAndRemovedPathsStayAbsent() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let axPrimitives = try String(
+            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Driver/AXPrimitives.swift"),
+            encoding: .utf8
+        )
+        for dead in ["axForegroundAlpha", "sidebarHits", "sidebarConversationIDs", "chosenSidebar"] {
+            XCTAssertFalse(
+                containsFuncDeclaration(axPrimitives, name: dead),
+                "AXPrimitives still declares func \(dead)"
+            )
+        }
+        let toolCard = try String(
+            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Driver/GeminiAXDriver+ToolCard.swift"),
+            encoding: .utf8
+        )
+        for dead in ["findSheetToolCard", "findToolCard"] {
+            XCTAssertFalse(
+                containsFuncDeclaration(toolCard, name: dead),
+                "GeminiAXDriver+ToolCard still declares func \(dead)"
+            )
+        }
+        let folder = try String(
+            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Driver/GeminiAXDriver+Folder.swift"),
+            encoding: .utf8
+        )
+        for removed in ["connectFolder", "connectFolderMenu", "acceptFolderSheet", "captureDesktop", "restoreDesktop"] {
+            XCTAssertFalse(
+                containsFuncDeclaration(folder, name: removed),
+                "GeminiAXDriver+Folder still declares func \(removed)"
+            )
+        }
+        XCTAssertTrue(
+            containsFuncDeclaration(folder, name: "removeFolderButton"),
+            "removeFolderButton declaration must be preserved"
+        )
+        let session = try String(
+            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Driver/GeminiAXDriver+Session.swift"),
+            encoding: .utf8
+        )
+        for removed in ["prepareSessionImpl", "probeModelsImpl", "ensureTaskFolderMatch"] {
+            XCTAssertFalse(
+                containsFuncDeclaration(session, name: removed),
+                "GeminiAXDriver+Session still declares func \(removed)"
+            )
+        }
+        XCTAssertTrue(
+            containsFuncDeclaration(session, name: "startNewTaskImpl"),
+            "startNewTaskImpl declaration must be preserved"
+        )
+        XCTAssertTrue(session.contains("removeFolderButton("), "startNewTaskImpl must keep removeFolderButton cleanup")
+    }
+}
+
+private func containsFuncDeclaration(_ source: String, name: String) -> Bool {
+    let escaped = NSRegularExpression.escapedPattern(for: name)
+    let pattern = #"(?m)^[ \t]*(?:(?:public|private|internal|fileprivate|static|override|final)[ \t]+)*func[ \t]+"#
+        + escaped
+        + #"[ \t]*[(<]"#
+    return source.range(of: pattern, options: .regularExpression) != nil
+}
+
+private final class StaticTestKeystore: KeyProviding {
+    let key: SymmetricKey
+    init(key: SymmetricKey) { self.key = key }
+    func key(keyID: UInt32, version: UInt32, allowReload: Bool) throws -> SymmetricKey {
+        _ = allowReload
+        guard keyID == 2 else { throw KeystoreError.disallowedKeyID(keyID) }
+        guard version == 1 else { throw KeystoreError.missingKeyVersion(version) }
+        return key
+    }
+    func status() -> KeystoreStatus {
+        KeystoreStatus(state: "loaded", loadedVersions: [1], failureReason: nil)
+    }
+    func probeLoad(allowInteraction: Bool) -> Result<[UInt32], KeystoreError> {
+        _ = allowInteraction
+        return .success([1])
+    }
+}
+
+private func createStopTestStore(at path: String) throws {
+    var db: OpaquePointer?
+    guard sqlite3_open(path, &db) == SQLITE_OK, let db else {
+        if let db { sqlite3_close(db) }
+        throw NSError(domain: "ReduceAXOperationsTests", code: 1)
+    }
+    defer { sqlite3_close(db) }
+    let sql = """
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE ZCHATINFOSTOREDMODEL (
+      ZCHATUUID TEXT,
+      ZROBINCONVERSATIONID TEXT,
+      ZENCRYPTEDPROTOBYTES BLOB
+    );
+    CREATE TABLE ZCHATMESSAGESTOREDMODEL (
+      Z_PK INTEGER PRIMARY KEY,
+      Z_OPT INTEGER,
+      ZCHATUUID TEXT,
+      ZISUSERTURN INTEGER,
+      ZMESSAGEINDEX INTEGER,
+      ZBYTESIZE INTEGER,
+      ZMESSAGEUUID TEXT,
+      ZHASTASKARTIFACTS INTEGER,
+      ZENCRYPTEDPROTOBYTES BLOB
+    );
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_done', '');
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_stopped', '');
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_streaming', '');
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_consent', '');
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_waiting', '');
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_followup_old', '');
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_followup_user_only', '');
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_followup_streaming', '');
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_followup_terminal', '');
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_followup_new', '');
+    """
+    guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+        throw NSError(domain: "ReduceAXOperationsTests", code: 2)
+    }
+}
+
+private func insertStopTestUser(path: String, pk: Int64, chatUUID: String, index: Int) throws {
+    var db: OpaquePointer?
+    guard sqlite3_open(path, &db) == SQLITE_OK, let db else {
+        if let db { sqlite3_close(db) }
+        throw NSError(domain: "ReduceAXOperationsTests", code: 3)
+    }
+    defer { sqlite3_close(db) }
+    let sql = """
+    INSERT INTO ZCHATMESSAGESTOREDMODEL
+      (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+    VALUES (\(pk), 1, '\(chatUUID)', 1, \(index), 1, 'u\(pk)', 0, X'01');
+    """
+    guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+        throw NSError(domain: "ReduceAXOperationsTests", code: 4)
+    }
+}
+
+private func insertStopTestAssistant(
+    path: String,
+    pk: Int64,
+    chatUUID: String,
+    index: Int,
+    key: SymmetricKey,
+    completeness: ChatMessageCompletenessState,
+    wasStopped: Bool = false,
+    messageTree: Data? = nil,
+    remyProcessingStates: [Data] = []
+) throws {
+    let proto = ChatMessageProto.encodeForTesting(
+        messageUUID: "m\(pk)",
+        text: "reply \(pk)",
+        chatUUID: chatUUID,
+        completenessState: completeness,
+        wasStopped: wasStopped,
+        messageTree: messageTree,
+        remyProcessingStates: remyProcessingStates
+    )
+    var nonce = Data(repeating: 0, count: 12)
+    nonce[0] = UInt8(truncatingIfNeeded: pk)
+    let blob = try ArgoCrypt.encryptForTesting(plaintext: proto, key: key, nonce: nonce)
+    let hex = "X'" + blob.map { String(format: "%02X", $0) }.joined() + "'"
+    var db: OpaquePointer?
+    guard sqlite3_open(path, &db) == SQLITE_OK, let db else {
+        if let db { sqlite3_close(db) }
+        throw NSError(domain: "ReduceAXOperationsTests", code: 5)
+    }
+    defer { sqlite3_close(db) }
+    let sql = """
+    INSERT INTO ZCHATMESSAGESTOREDMODEL
+      (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+    VALUES (\(pk), 1, '\(chatUUID)', 0, \(index), \(blob.count), 'm\(pk)', 0, \(hex));
+    """
+    guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+        throw NSError(domain: "ReduceAXOperationsTests", code: 6)
+    }
+}

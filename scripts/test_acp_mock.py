@@ -355,7 +355,6 @@ def main():
                 extra_env={
                     "GEMINI_TASK_ACP_PLIST": empty_plist,
                     "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-                    "GEMINI_TASK_ACP_ALLOW_FOLDERLESS": "1",
                     "GEMINI_TASK_ACP_CLIENT_ADAPTER": None,
                     "GEMINI_TASK_ACP_SCRATCH_DIRS": None,
                 },
@@ -390,12 +389,12 @@ def run_protocol(server, authorized):
     current = assert_model_config(switched["result"])
     check(current["currentValue"] == "Hydrogen", switched)
 
-    denied = server.request("session/prompt", {
+    unlisted = server.request("session/prompt", {
         "sessionId": probe_id,
         "prompt": [{"type": "text", "text": "hello"}],
     }, 5)
-    check("error" in denied, denied)
-    check("关联的文件夹" in denied["error"]["message"], denied)
+    check("error" not in unlisted, unlisted)
+    check(unlisted["result"]["stopReason"] == "end_turn", unlisted)
 
     created = server.request("session/new", {"cwd": authorized, "mcpServers": []}, 6)
     session_id = created["result"]["sessionId"]

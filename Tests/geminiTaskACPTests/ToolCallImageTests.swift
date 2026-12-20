@@ -3018,9 +3018,6 @@ final class ToolCallImageTests {
             "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
             "GEMINI_TASK_ACP_TURN_TIMEOUT": "8",
         ]
-        if !t3 {
-            env["GEMINI_TASK_ACP_ALLOW_FOLDERLESS"] = "1"
-        }
         for (key, value) in environmentOverrides {
             env[key] = value
         }

@@ -102,23 +102,8 @@ enum FolderAuthResolver {
         return paths.sorted()
     }
 
-    /// Deepest authorized ancestor of `cwd`, including an exact match.
-    static func bestMount(cwd: String, folders: [String]) -> String? {
-        let target = canonical(cwd)
-        var best: String?
-        for raw in folders {
-            let root = canonical(raw)
-            guard isUnder(target: target, root: root) else { continue }
-            if best == nil || root.count > best!.count {
-                best = root
-            }
-        }
-        return best
-    }
-
     /// T3 Code's "no project" (scratch) sessions get a temporary cwd under
-    /// `<T3CODE_HOME>/scratch/<date>-<slug>`. Only that subtree is scratch:
-    /// real workspaces elsewhere under `~/.t3` still need folder authorization.
+    /// `<T3CODE_HOME>/scratch/<date>-<slug>`.
     /// The check itself lives on `T3CodeClientAdapter`.
     static func isT3ScratchDirectory(
         _ cwd: String,
@@ -165,13 +150,6 @@ enum FolderAuthResolver {
             return false
         }
         return path.hasPrefix("/")
-    }
-
-    static func isUnder(target: String, root: String) -> Bool {
-        guard isAllowedRoot(root) else { return false }
-        if target == root { return true }
-        let prefix = root.hasSuffix("/") ? root : root + "/"
-        return target.hasPrefix(prefix)
     }
 
     private static func bookmarkDicts(in dict: NSDictionary, alias: String?) -> [[String: Data]] {

@@ -320,6 +320,36 @@ extension LiveGeminiAXDriver {
         return false
     }
 
+    private func quickString(_ element: AXUIElement, _ name: String) -> String {
+        AXUIElementSetMessagingTimeout(element, 0.3)
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return "" }
+        return value as? String ?? ""
+    }
+
+    private func collectQuickMenus(_ element: AXUIElement, depth: Int, into menus: inout [AXUIElement]) {
+        if depth > 10 { return }
+        let role = quickString(element, kAXRoleAttribute)
+        if role == "AXMenu" {
+            menus.append(element)
+            return
+        }
+        if role == "AXMenuBar" || role == "AXRow" || role == "AXOutline" { return }
+        for child in axChildren(element) {
+            collectQuickMenus(child, depth: depth + 1, into: &menus)
+        }
+    }
+
+    private func collectQuickItems(_ element: AXUIElement, depth: Int, into items: inout [AXUIElement]) {
+        if depth > 6 { return }
+        if quickString(element, kAXRoleAttribute) == "AXMenuItem" {
+            items.append(element)
+        }
+        for child in axChildren(element) {
+            collectQuickItems(child, depth: depth + 1, into: &items)
+        }
+    }
+
     func bestEffortRemoveAddedChips(in roots: [AXUIElement], baselineAtStart: Int, count: Int) {
         let chips = collectAttachmentChips(in: roots)
         guard chips.count > baselineAtStart else { return }

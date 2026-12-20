@@ -22,7 +22,6 @@ final class AcpSessionServer {
     private var clientTitle = ""
     private var clientName = ""
     private var active: [String: TurnControl] = [:]
-    private var activeTurnCount = 0
     var runningSessionId: String?
     /// Chat ids learned during an in-flight turn, including a first submit that has not been stored yet.
     var turnChatUUIDs: [String: String] = [:]
@@ -140,25 +139,14 @@ final class AcpSessionServer {
         }
         let cwd = FolderAuthResolver.canonical(raw)
         maybeUpgradeAdapter(params: params, prompt: "")
-        let folderless = isFolderlessSession(cwd)
-        let mount = folderless ? nil : FolderAuthResolver.bestMount(cwd: cwd, folders: FolderAuthResolver.connectedFolders())
         let requested = (params["model"] as? String) ?? (params["modelId"] as? String) ?? ""
-        let prepared = prepareSessionIfIdle(
-            existingChatUUID: "",
-            mountDir: folderless ? "" : (mount ?? ""),
-            model: requested
-        )
-        let model = preferredModel(
-            requested: requested,
-            probedCurrent: prepared.currentModel,
-            discovered: prepared.availableModels
-        )
+        let model = preferredModel(requested: requested)
         let now = Date().timeIntervalSince1970
         let record = SessionRecord(
             sessionId: "sess_" + String(UUID().uuidString.prefix(12)).lowercased(),
             chatUUID: "",
             cwd: cwd,
-            mountDir: mount,
+            mountDir: nil,
             model: model,
             title: "",
             createdAt: now,
@@ -166,28 +154,7 @@ final class AcpSessionServer {
             turnCount: 0
         )
         sessions.upsert(record)
-        transport.respond(id: id, result: sessionResult(record, includeID: true, discovered: prepared.availableModels))
-    }
-
-    private func prewarmEnabled(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
-        guard let raw = RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_PREWARM"]) else {
-            return true
-        }
-        let folded = raw.lowercased()
-        return folded != "0" && folded != "false" && folded != "off" && folded != "no"
-    }
-
-    private func prepareSessionIfIdle(
-        existingChatUUID: String,
-        mountDir: String,
-        model: String
-    ) -> SessionPreparationResult {
-        guard !mock, prewarmEnabled(), !hasActiveTurns() else {
-            return SessionPreparationResult(availableModels: driver.availableModels(), currentModel: nil)
-        }
-        return driver.prepareSession(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model)
+        transport.respond(id: id, result: sessionResult(record, includeID: true))
     }
 
     private func resumeSession(id: Any, params: [String: Any]) {
@@ -209,21 +176,11 @@ final class AcpSessionServer {
         }
         maybeUpgradeAdapter(params: params, prompt: "")
         record.updatedAt = Date().timeIntervalSince1970
-        let resumeMount = record.chatUUID.isEmpty ? (record.mountDir ?? "") : ""
-        let prepared = prepareSessionIfIdle(
-            existingChatUUID: record.chatUUID,
-            mountDir: resumeMount,
-            model: record.model
-        )
         if record.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            record.model = preferredModel(
-                requested: "",
-                probedCurrent: prepared.currentModel,
-                discovered: prepared.availableModels
-            )
+            record.model = preferredModel(requested: "")
         }
         sessions.upsert(record)
-        transport.respond(id: id, result: sessionResult(record, includeID: false, discovered: prepared.availableModels))
+        transport.respond(id: id, result: sessionResult(record, includeID: false))
     }
 
     private func setConfigOption(id: Any, params: [String: Any]) {
@@ -244,7 +201,7 @@ final class AcpSessionServer {
         record.model = model
         record.updatedAt = Date().timeIntervalSince1970
         sessions.upsert(record)
-        let state = ModelCatalog.state(selected: model, discovered: driver.availableModels())
+        let state = ModelCatalog.state(selected: model)
         transport.respond(id: id, result: ["configOptions": state.configOptions, "models": state.models])
     }
 
@@ -274,24 +231,17 @@ final class AcpSessionServer {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private func preferredModel(
-        requested: String,
-        probedCurrent: String? = nil,
-        discovered: [String] = []
-    ) -> String {
+    private func preferredModel(requested: String) -> String {
         let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
-        if let probed = probedCurrent?.trimmingCharacters(in: .whitespacesAndNewlines), !probed.isEmpty {
-            return probed
-        }
         if let live = driver.currentModelName()?.trimmingCharacters(in: .whitespacesAndNewlines), !live.isEmpty {
             return live
         }
-        return ModelCatalog.names(current: nil, discovered: discovered).first ?? ModelCatalog.builtInTiers[0]
+        return ModelCatalog.names(current: nil).first ?? ModelCatalog.builtInTiers[0]
     }
 
-    private func sessionResult(_ record: SessionRecord, includeID: Bool, discovered: [String]) -> [String: Any] {
-        let state = ModelCatalog.state(selected: record.model, discovered: discovered)
+    private func sessionResult(_ record: SessionRecord, includeID: Bool) -> [String: Any] {
+        let state = ModelCatalog.state(selected: record.model)
         var result: [String: Any] = [
             "configOptions": state.configOptions,
             "models": state.models,
@@ -300,12 +250,6 @@ final class AcpSessionServer {
             result["sessionId"] = record.sessionId
         }
         return result
-    }
-
-    private func unauthorizedMessage(cwd: String) -> String {
-        let folders = FolderAuthResolver.connectedFolders()
-        let known = folders.isEmpty ? "无" : folders.joined(separator: ", ")
-        return "目录 \(cwd) 不在 Gemini 已授权的父目录里。请打开 Gemini 设置 → 任务 → 关联的文件夹，添加这个目录或其父目录后再派发任务。当前已授权：\(known)"
     }
 
     private func startPrompt(id: Any, params: [String: Any]) {
@@ -342,19 +286,7 @@ final class AcpSessionServer {
         }
         maybeUpgradeAdapter(params: params, prompt: text)
         let turnAdapter = currentAdapter()
-        var ready = record
-        if ready.chatUUID.isEmpty {
-            if isFolderlessSession(ready.cwd) {
-                ready.mountDir = nil
-            } else {
-                guard let mount = FolderAuthResolver.bestMount(cwd: ready.cwd, folders: FolderAuthResolver.connectedFolders()) else {
-                    transport.respondError(id: id, code: -32602, message: unauthorizedMessage(cwd: ready.cwd))
-                    return
-                }
-                ready.mountDir = mount
-            }
-            sessions.upsert(ready)
-        }
+        let ready = record
         let control = TurnControl()
         lock.lock()
         if active[sessionId] != nil {
@@ -363,7 +295,6 @@ final class AcpSessionServer {
             return
         }
         active[sessionId] = control
-        activeTurnCount += 1
         lock.unlock()
 
         var dispatched = false
@@ -373,7 +304,6 @@ final class AcpSessionServer {
                 PromptInputImageStore.shared.cleanup(attachments)
                 lock.lock()
                 active[sessionId] = nil
-                activeTurnCount = max(0, activeTurnCount - 1)
                 lock.unlock()
             }
         }
@@ -427,7 +357,6 @@ final class AcpSessionServer {
     private func deliver(_ outcome: TurnOutcome, id: Any, sessionId: String) {
         lock.lock()
         active[sessionId] = nil
-        activeTurnCount = max(0, activeTurnCount - 1)
         let pendingRelease = releaseAfterTurn.remove(sessionId) != nil
         let tracked = turnChatUUIDs.removeValue(forKey: sessionId) ?? ""
         lock.unlock()
@@ -463,12 +392,6 @@ final class AcpSessionServer {
             record.updatedAt = Date().timeIntervalSince1970
         }
         transport.respond(id: id, result: ["title": trimmed])
-    }
-
-    private func hasActiveTurns() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return activeTurnCount > 0
     }
 
     private func rememberClient(_ params: [String: Any]) {

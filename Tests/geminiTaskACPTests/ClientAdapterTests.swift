@@ -346,13 +346,11 @@ final class ClientAdapterTests {
             [
                 "GEMINI_TASK_ACP_PLIST": plist.path,
                 "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-                "GEMINI_TASK_ACP_PREWARM": "0",
                 "GEMINI_TASK_ACP_CLIENT_ADAPTER": "generic",
                 "T3CODE_THREAD_ID": "thread-proof",
             ],
             clearing: [
                 "T3CODE_HOME",
-                "GEMINI_TASK_ACP_ALLOW_FOLDERLESS",
                 "GEMINI_TASK_ACP_SCRATCH_DIRS",
             ]
         ) {
@@ -476,7 +474,6 @@ final class ClientAdapterTests {
             [
                 "GEMINI_TASK_ACP_PLIST": plist.path,
                 "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-                "GEMINI_TASK_ACP_PREWARM": "0",
                 "T3CODE_THREAD_ID": "thread-zed",
             ],
             clearing: ["T3CODE_HOME", "GEMINI_TASK_ACP_CLIENT_ADAPTER"]
@@ -530,7 +527,6 @@ final class ClientAdapterTests {
         withEnvironment(
             [
                 "T3CODE_HOME": t3Home.path,
-                "GEMINI_TASK_ACP_PREWARM": "0",
             ],
             clearing: ["GEMINI_TASK_ACP_CLIENT_ADAPTER"]
         ) {
