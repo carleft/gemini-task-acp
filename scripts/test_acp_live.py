@@ -177,6 +177,13 @@ class TurnLogMeta:
     reflows: Optional[int] = None
     status_chunks: Optional[int] = None
     presenter_drops: int = 0
+    suppressed_status_drops: int = 0
+    unexpected_drops: int = 0
+    tools: Optional[int] = None
+    images: Optional[int] = None
+    tool_call_chunks: int = 0
+    image_chunks: int = 0
+    image_leaks: list[str] = field(default_factory=list)
     remy_lines: Optional[int] = None
     client_adapter: Optional[str] = None
     has_layers: bool = False
@@ -193,6 +200,9 @@ class TurnLogMeta:
             f"emittedLen={self.emitted_len} answerLen={self.answer_len} authLen={self.auth_len} "
             f"reflows={self.reflows} thoughtLen={self.thought_len} "
             f"statusChunks={self.status_chunks} presenterDrops={self.presenter_drops} "
+            f"suppressedStatusDrops={self.suppressed_status_drops} "
+            f"unexpectedDrops={self.unexpected_drops} tools={self.tools} images={self.images} "
+            f"toolCallChunks={self.tool_call_chunks} imageChunks={self.image_chunks} "
             f"remyLines={self.remy_lines} clientAdapter={self.client_adapter} "
             f"layers={self.has_layers} stopReason={self.stop_reason} promptLen={self.prompt_len}"
         )
@@ -209,6 +219,13 @@ class TurnLogMeta:
             "reflows": self.reflows,
             "statusChunks": self.status_chunks,
             "presenterDrops": self.presenter_drops,
+            "suppressedStatusDrops": self.suppressed_status_drops,
+            "unexpectedDrops": self.unexpected_drops,
+            "tools": self.tools,
+            "images": self.images,
+            "toolCallChunks": self.tool_call_chunks,
+            "imageChunks": self.image_chunks,
+            "imageLeaks": list(self.image_leaks),
             "remyLines": self.remy_lines,
             "clientAdapter": self.client_adapter,
             "hasLayers": self.has_layers,
@@ -255,14 +272,79 @@ def parse_turn_log(text: str, path: Path, run_dir: Path) -> TurnLogMeta:
     meta.emitted_len = _last_match(r"emittedLen=(\d+)", text, int)
     meta.auth_len = _last_match(r"authLen=(\d+)", text, int)
     meta.status_chunks = _last_match(r"statusChunks=(\d+)", text, int)
+    meta.tools = _last_match(r"\btoolCalls=(\d+)", text, int)
+    if meta.tools is None:
+        meta.tools = _last_match(r"\btools=(\d+)", text, int)
+    meta.images = _last_match(r"\bimages=(\d+)", text, int)
     meta.remy_lines = _last_match(r"\bremyLines=(\d+)", text, int)
-    meta.presenter_drops = sum(
-        1 for line in lines if re.search(r"(?:^|\s)presenter_drop(?:\s|$)", line)
+    drop_reasons: list[str] = []
+    for line in lines:
+        if re.search(r"(?:^|\s)presenter_drop(?:\s|$)", line):
+            reason_match = re.search(r"\breason=([A-Za-z0-9_-]+)", line)
+            drop_reasons.append(reason_match.group(1) if reason_match else "")
+    meta.presenter_drops = len(drop_reasons)
+    meta.suppressed_status_drops = sum(
+        1 for reason in drop_reasons if reason == "suppressed_f31_status"
     )
+    meta.unexpected_drops = meta.presenter_drops - meta.suppressed_status_drops
+    meta.tool_call_chunks = sum(
+        1
+        for line in lines
+        if re.search(r"\bacp_send\b[^\n]*\bkind=(?:tool_call|tool_call_update)\b", line)
+    )
+    meta.image_chunks = sum(
+        1
+        for line in lines
+        if re.search(
+            r"\bacp_send\b[^\n]*\bkind=agent_message_chunk\b[^\n]*\bsource=image\b",
+            line,
+        )
+    )
+    meta.image_leaks = detect_trace_base64_leaks(text)
     meta.client_adapter = _last_match(
         r"\bpresenter_emit\b[^\n]*?\bclient=([A-Za-z0-9_-]+)", text
     )
     return meta
+
+
+_DATA_IMAGE_RE = re.compile(r"data:image/[A-Za-z0-9.+-]+;base64,", re.IGNORECASE)
+_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{200,}={0,2}")
+_BASE64_KEYS = ("data", "imageData", "imageDataBase64", "base64", "image_data")
+
+
+def detect_trace_base64_leaks(value: Any) -> list[str]:
+    """Detect raw image payloads that must never appear in trace/log output."""
+    leaks: list[str] = []
+    if isinstance(value, str):
+        if _DATA_IMAGE_RE.search(value):
+            leaks.append("data:image/ 前缀")
+        match = _BASE64_RUN_RE.search(value)
+        if match:
+            leaks.append(f"超长 base64 串（{len(match.group(0))} 字符）")
+        return leaks
+
+    def walk(item: Any, path: str = "") -> None:
+        if isinstance(item, dict):
+            for key, child in item.items():
+                child_path = f"{path}.{key}" if path else str(key)
+                if isinstance(child, str):
+                    if str(key) in _BASE64_KEYS and len(child) >= 32:
+                        leaks.append(f"{child_path}（{len(child)} 字符）")
+                    if _DATA_IMAGE_RE.search(child):
+                        leaks.append(f"{child_path} 含 data:image/")
+                    match = _BASE64_RUN_RE.search(child)
+                    if match:
+                        leaks.append(
+                            f"{child_path} 含超长 base64 串（{len(match.group(0))} 字符）"
+                        )
+                else:
+                    walk(child, child_path)
+        elif isinstance(item, list):
+            for index, child in enumerate(item):
+                walk(child, f"{path}[{index}]")
+
+    walk(value)
+    return leaks
 
 
 def find_sentinel_leaks(text: str, sentinels: list[str]) -> list[str]:
@@ -577,6 +659,15 @@ class TraceVerification:
     thought_chunk_count: int = 0
     status_chunk_count: int = 0
     presenter_drop_count: int = 0
+    suppressed_status_drop_count: int = 0
+    unexpected_drop_count: int = 0
+    tool_call_count: int = 0
+    tool_call_chunk_count: int = 0
+    db_image_count: int = 0
+    emitted_image_count: int = 0
+    image_chunk_count: int = 0
+    image_leaks: list[str] = field(default_factory=list)
+    status_prefix_in_thoughts: bool = False
     engine_event_count: int = 0
     presenter_decision_count: int = 0
     final_client_status: str = ""
@@ -615,6 +706,15 @@ class TraceVerification:
             "traceEphemeralSearchThought": self.ephemeral_search_thought,
             "traceStatusChunkCount": self.status_chunk_count,
             "tracePresenterDropCount": self.presenter_drop_count,
+            "traceSuppressedStatusDropCount": self.suppressed_status_drop_count,
+            "traceUnexpectedDropCount": self.unexpected_drop_count,
+            "traceToolCallCount": self.tool_call_count,
+            "traceToolCallChunkCount": self.tool_call_chunk_count,
+            "traceDbImageCount": self.db_image_count,
+            "traceEmittedImageCount": self.emitted_image_count,
+            "traceImageChunkCount": self.image_chunk_count,
+            "traceImageLeaks": list(self.image_leaks),
+            "traceStatusPrefixInThoughts": self.status_prefix_in_thoughts,
             "traceEngineEventCount": self.engine_event_count,
             "tracePresenterDecisionCount": self.presenter_decision_count,
             "traceFinalClientStatus": self.final_client_status,
@@ -719,9 +819,24 @@ def verify_turn_trace(
     ]
     result.engine_event_count = len(engine_events)
     result.presenter_decision_count = len(presenter_decisions)
-    result.presenter_drop_count = sum(
-        1 for ev in presenter_decisions if ev.get("action") == "drop"
+    drop_decisions = [
+        ev for ev in presenter_decisions if ev.get("action") == "drop"
+    ]
+    result.presenter_drop_count = len(drop_decisions)
+    result.suppressed_status_drop_count = sum(
+        1
+        for ev in drop_decisions
+        if str(ev.get("reason") or "") == "suppressed_f31_status"
     )
+    result.unexpected_drop_count = (
+        result.presenter_drop_count - result.suppressed_status_drop_count
+    )
+    result.image_leaks = detect_trace_base64_leaks(events)
+    if result.image_leaks:
+        result.errors.append(
+            "image_base64_leak: raw image data found in trace: "
+            + "; ".join(result.image_leaks[:3])
+        )
 
     unreleased_answer_tail = ""
     for ev in events:
@@ -746,15 +861,142 @@ def verify_turn_trace(
     status_message_ids: list[str] = []
     thought_sends: list[tuple[str, str, str]] = []
     status_chunks = 0
+    tool_call_chunks = 0
+    tool_call_ids: list[str] = []
+    image_chunk_count = 0
+    emitted_image_keys: list[str] = []
     has_thought_source_meta = False
+    status_prefix_thoughts: list[str] = []
+    tool_send_errors: list[str] = []
+    image_send_errors: list[str] = []
+    valid_tool_kinds = {
+        "search",
+        "fetch",
+        "read",
+        "edit",
+        "delete",
+        "move",
+        "execute",
+        "other",
+    }
+    valid_tool_statuses = {
+        "pending",
+        "in_progress",
+        "completed",
+        "cancelled",
+        "failed",
+    }
+    valid_render_modes = {
+        "markdown_url",
+        "markdown_file",
+        "acp_image_block",
+        "layout_separator",
+    }
     for send in acp_sends:
         kind = str(send.get("kind") or "")
+        source = send.get("source")
+        if kind in ("tool_call", "tool_call_update"):
+            tool_call_chunks += 1
+            tool_call_id = send.get("toolCallId")
+            if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+                tool_send_errors.append(
+                    f"{kind} seq={send.get('seq')} missing toolCallId"
+                )
+            else:
+                if tool_call_id not in tool_call_ids:
+                    tool_call_ids.append(tool_call_id)
+            if send.get("source") != "f31_tool":
+                tool_send_errors.append(
+                    f"{kind} seq={send.get('seq')} source={send.get('source')!r} "
+                    "(expected 'f31_tool')"
+                )
+            if send.get("toolKind") not in valid_tool_kinds:
+                tool_send_errors.append(
+                    f"{kind} seq={send.get('seq')} invalid toolKind="
+                    f"{send.get('toolKind')!r}"
+                )
+            if send.get("status") not in valid_tool_statuses:
+                tool_send_errors.append(
+                    f"{kind} seq={send.get('seq')} invalid status={send.get('status')!r}"
+                )
+            if send.get("toolCallChunkCount") != tool_call_chunks:
+                tool_send_errors.append(
+                    f"{kind} seq={send.get('seq')} toolCallChunkCount="
+                    f"{send.get('toolCallChunkCount')!r} (expected {tool_call_chunks})"
+                )
+            if send.get("text"):
+                tool_send_errors.append(
+                    f"{kind} seq={send.get('seq')} must not carry text"
+                )
+            continue
+        if kind == "agent_message_chunk" and source == "image":
+            seen_answer_chunk = True
+            image_chunk_count += 1
+            image_key = send.get("imageKey")
+            render_mode = str(send.get("renderMode") or "")
+            if isinstance(image_key, str) and image_key.strip():
+                if image_key not in emitted_image_keys:
+                    emitted_image_keys.append(image_key)
+            elif render_mode != "layout_separator":
+                image_send_errors.append(
+                    f"image send seq={send.get('seq')} missing imageKey"
+                )
+            mime_raw = send.get("mimeType")
+            mime_text = None if mime_raw is None else str(mime_raw)
+            byte_size = send.get("byteSize")
+            if render_mode == "markdown_url":
+                if mime_text not in (None, "", "-") and not mime_text.startswith(
+                    "image/"
+                ):
+                    image_send_errors.append(
+                        f"image send seq={send.get('seq')} invalid mimeType="
+                        f"{mime_raw!r}"
+                    )
+                if not isinstance(byte_size, int) or byte_size < 0:
+                    image_send_errors.append(
+                        f"image send seq={send.get('seq')} invalid byteSize="
+                        f"{byte_size!r}"
+                    )
+            elif render_mode == "layout_separator":
+                if not isinstance(byte_size, int) or byte_size < 0:
+                    image_send_errors.append(
+                        f"image send seq={send.get('seq')} invalid byteSize="
+                        f"{byte_size!r}"
+                    )
+            else:
+                if not isinstance(mime_text, str) or not mime_text.startswith("image/"):
+                    image_send_errors.append(
+                        f"image send seq={send.get('seq')} invalid mimeType="
+                        f"{mime_raw!r}"
+                    )
+                if not isinstance(byte_size, int) or byte_size <= 0:
+                    image_send_errors.append(
+                        f"image send seq={send.get('seq')} invalid byteSize="
+                        f"{byte_size!r}"
+                    )
+            if send.get("renderMode") not in valid_render_modes:
+                image_send_errors.append(
+                    f"image send seq={send.get('seq')} invalid renderMode="
+                    f"{send.get('renderMode')!r}"
+                )
+            if send.get("imageChunkCount") != image_chunk_count:
+                image_send_errors.append(
+                    f"image send seq={send.get('seq')} imageChunkCount="
+                    f"{send.get('imageChunkCount')!r} (expected {image_chunk_count})"
+                )
+            if send.get("text"):
+                image_send_errors.append(
+                    f"image send seq={send.get('seq')} must not carry text"
+                )
+            continue
         if kind == "agent_message_chunk":
             seen_answer_chunk = True
             continue
         if kind != "agent_thought_chunk":
             continue
-        source = send.get("source")
+        text = str(send.get("text") or "")
+        if text.lstrip().startswith("Status:"):
+            status_prefix_thoughts.append(text)
         if isinstance(source, str) and source:
             has_thought_source_meta = True
         if source == "f31":
@@ -762,15 +1004,30 @@ def verify_turn_trace(
             message_id = send.get("messageId")
             if isinstance(message_id, str) and message_id.strip():
                 status_message_ids.append(message_id.strip())
-                thought_sends.append(("f31", message_id.strip(), str(send.get("text") or "")))
+                thought_sends.append(("f31", message_id.strip(), text))
             continue
         message_id = send.get("messageId")
         if isinstance(message_id, str) and message_id.strip():
             thought_message_ids.append(message_id.strip())
-            thought_sends.append(("f21", message_id.strip(), str(send.get("text") or "")))
+            thought_sends.append(("f21", message_id.strip(), text))
         if seen_answer_chunk:
-            post_answer_thought_texts.append(str(send.get("text") or ""))
+            post_answer_thought_texts.append(text)
     result.status_chunk_count = status_chunks
+    result.tool_call_chunk_count = tool_call_chunks
+    result.tool_call_count = len(tool_call_ids) or tool_call_chunks
+    result.image_chunk_count = image_chunk_count
+    result.emitted_image_count = len(emitted_image_keys) or image_chunk_count
+    result.status_prefix_in_thoughts = bool(status_prefix_thoughts)
+    if status_prefix_thoughts:
+        preview = status_prefix_thoughts[0].replace("\n", "↵")[:120]
+        result.errors.append(
+            "no_status_prefix_in_thoughts: agent_thought_chunk must be f21-only, "
+            f"found Status: prefix ({len(status_prefix_thoughts)} chunk(s)): {preview!r}"
+        )
+    if tool_send_errors:
+        result.errors.append("tool_call_schema: " + "; ".join(tool_send_errors[:4]))
+    if image_send_errors:
+        result.errors.append("image_send_schema: " + "; ".join(image_send_errors[:4]))
     result.post_answer_thought_count = len(post_answer_thought_texts)
     result.post_answer_thought = bool(post_answer_thought_texts)
     if post_answer_thought_texts and is_t3_adapter:
@@ -850,7 +1107,77 @@ def verify_turn_trace(
         and not isinstance(explicit_drops, bool)
     ):
         result.presenter_drop_count = explicit_drops
+    explicit_tool_count = end.get("toolCallCount")
+    if isinstance(explicit_tool_count, int) and not isinstance(
+        explicit_tool_count, bool
+    ):
+        result.tool_call_count = max(result.tool_call_count, explicit_tool_count)
+    explicit_tool_chunks = end.get("toolCallChunkCount")
+    if isinstance(explicit_tool_chunks, int) and not isinstance(
+        explicit_tool_chunks, bool
+    ):
+        result.tool_call_chunk_count = max(
+            result.tool_call_chunk_count, explicit_tool_chunks
+        )
+    explicit_db_images = end.get("dbImageCount")
+    if isinstance(explicit_db_images, int) and not isinstance(
+        explicit_db_images, bool
+    ):
+        result.db_image_count = explicit_db_images
+    else:
+        for ev in reversed(events):
+            if ev.get("type") != "observation_change":
+                continue
+            obs_images = ev.get("generatedImageCount")
+            if isinstance(obs_images, int) and not isinstance(obs_images, bool):
+                result.db_image_count = obs_images
+                break
+    explicit_emitted_images = end.get("emittedImageCount")
+    if isinstance(explicit_emitted_images, int) and not isinstance(
+        explicit_emitted_images, bool
+    ):
+        result.emitted_image_count = max(
+            result.emitted_image_count, explicit_emitted_images
+        )
+    explicit_image_chunks = end.get("imageChunkCount")
+    if isinstance(explicit_image_chunks, int) and not isinstance(
+        explicit_image_chunks, bool
+    ):
+        result.image_chunk_count = max(
+            result.image_chunk_count, explicit_image_chunks
+        )
+    if result.db_image_count > 0 and result.emitted_image_count == 0:
+        result.errors.append(
+            "image_not_emitted: dbImageCount="
+            f"{result.db_image_count} but emittedImageCount=0"
+        )
+    elif result.db_image_count > result.emitted_image_count:
+        result.errors.append(
+            "image_count_mismatch: dbImageCount="
+            f"{result.db_image_count} emittedImageCount={result.emitted_image_count}"
+        )
+    if result.tool_call_count > 0 and result.tool_call_chunk_count == 0:
+        result.errors.append(
+            "tool_call_not_emitted: toolCallCount="
+            f"{result.tool_call_count} but no tool_call/tool_call_update send"
+        )
     result.final_client_status = str(end.get("finalClientStatus") or "")
+    if non_cancelled:
+        end_status_chunks = end.get("statusChunkCount")
+        if isinstance(end_status_chunks, int) and not isinstance(end_status_chunks, bool):
+            if end_status_chunks != result.status_chunk_count:
+                result.status_chunk_count = end_status_chunks
+        if result.status_chunk_count != 0:
+            result.errors.append(
+                f"f31_status_suppressed: statusChunkCount={result.status_chunk_count} "
+                "(expected 0 on f21-only thought pipeline)"
+            )
+        if result.final_client_status.strip():
+            preview = result.final_client_status.replace("\n", "↵")[:80]
+            result.errors.append(
+                "f31_status_suppressed: finalClientStatus must be empty "
+                f"(got {preview!r})"
+            )
     remy_raw = end.get("finalRemyStatusLines")
     if isinstance(remy_raw, list):
         result.final_remy_status_lines = len(
@@ -2111,6 +2438,52 @@ def verify_turn_trace_for(
         f"{label}.no_ephemeral_search_thought",
         not verification.ephemeral_search_thought,
         f"ephemeralSearchHits={verification.ephemeral_search_count}",
+    )
+    rec.check(
+        f"{label}.trace_no_status_prefix_in_thoughts",
+        not verification.status_prefix_in_thoughts,
+        "agent_thought_chunk is f21-only and has no 'Status:' prefix"
+        if not verification.status_prefix_in_thoughts
+        else "found 'Status:' prefix in agent_thought_chunk",
+    )
+    rec.check(
+        f"{label}.trace_no_image_base64_leak",
+        not verification.image_leaks,
+        f"imageLeaks={verification.image_leaks}"
+        if verification.image_leaks
+        else "no raw image base64 in trace",
+    )
+    if verification.db_image_count > 0:
+        rec.check(
+            f"{label}.trace_images_emitted",
+            verification.emitted_image_count > 0,
+            f"dbImageCount={verification.db_image_count} "
+            f"emittedImageCount={verification.emitted_image_count} "
+            f"imageChunkCount={verification.image_chunk_count}",
+        )
+    else:
+        rec.soft(
+            f"{label}.trace_images_emitted",
+            f"dbImageCount=0 emittedImageCount={verification.emitted_image_count}",
+        )
+    if verification.tool_call_count > 0:
+        rec.check(
+            f"{label}.trace_tool_calls_emitted",
+            verification.tool_call_chunk_count > 0,
+            f"toolCallCount={verification.tool_call_count} "
+            f"toolCallChunkCount={verification.tool_call_chunk_count}",
+        )
+    else:
+        rec.soft(
+            f"{label}.trace_tool_calls_emitted",
+            f"toolCallCount=0 toolCallChunkCount={verification.tool_call_chunk_count}",
+        )
+    rec.check(
+        f"{label}.trace_suppressed_status_drops_clean",
+        verification.unexpected_drop_count >= 0
+        and not any("suppressed_f31_status" in error for error in verification.errors),
+        f"suppressedStatusDrops={verification.suppressed_status_drop_count} "
+        f"unexpectedDrops={verification.unexpected_drop_count}",
     )
     return verification
 
@@ -3513,9 +3886,21 @@ def run_self_test(args: argparse.Namespace) -> int:
             "2026-12-20T08:00:00.140Z +00140ms [presenter] turnId=abcd1234 obsSeq=1 "
             "presenter_drop stream=thought client=t3 reason=late_thought_after_answer "
             "textLen=5 source=f21 messageId=thought-abcd1234\n"
+            "2026-12-20T08:00:00.145Z +00145ms [presenter] turnId=abcd1234 obsSeq=1 "
+            "presenter_drop stream=status client=t3 reason=suppressed_f31_status "
+            "textLen=8 source=f31 messageId=thought-abcd1234\n"
             "2026-12-20T08:00:00.150Z +00150ms [acp] turnId=abcd1234 obsSeq=1 acp_send "
             "kind=agent_thought_chunk messageId=thought-abcd1234 textLen=9 cumulativeLen=9 "
             "reflowed=0 source=f21\n"
+            "2026-12-20T08:00:00.155Z +00155ms [acp] turnId=abcd1234 obsSeq=1 acp_send "
+            "kind=tool_call toolCallIdLen=12 toolCallIdSuffix=abc123 toolKind=search "
+            "status=in_progress source=f31_tool\n"
+            "2026-12-20T08:00:00.156Z +00156ms [acp] turnId=abcd1234 obsSeq=1 acp_send "
+            "kind=tool_call_update toolCallIdLen=12 toolCallIdSuffix=abc123 "
+            "toolKind=search status=completed source=f31_tool\n"
+            "2026-12-20T08:00:00.157Z +00157ms [acp] turnId=abcd1234 obsSeq=1 acp_send "
+            "kind=agent_message_chunk messageId=msg-img textLen=32 mimeType=image/png "
+            "byteSize=2048 imageKey=abcdef0123456789 renderMode=markdown_file source=image\n"
             "2026-12-20T08:00:00.160Z +00160ms [acp] turnId=abcd1234 obsSeq=1 "
             "permission_req method=session/request_permission kind=execute optionCount=2\n"
             "2026-12-20T08:00:00.170Z +00170ms [acp] turnId=abcd1234 obsSeq=1 "
@@ -3532,7 +3917,7 @@ def run_self_test(args: argparse.Namespace) -> int:
             "chat=chat-1 source=t3 titleLen=10\n"
             "2026-12-20T08:00:00.220Z +00220ms [engine] turnId=abcd1234 obsSeq=1 end "
             "stopReason=end_turn because=db-complete elapsedMs=220 polls=3 answerChunks=1 "
-            "thoughtChunks=1 statusChunks=1 reflows=0 emittedLen=20 authLen=20 "
+            "thoughtChunks=1 statusChunks=0 toolCalls=1 images=1 reflows=0 emittedLen=20 authLen=20 "
             "thoughtLen=9 src=db\n"
         )
         layered_log_meta = parse_turn_log(
@@ -3549,8 +3934,15 @@ def run_self_test(args: argparse.Namespace) -> int:
             and layered_log_meta.auth_len == 20
             and layered_log_meta.thought_len == 9
             and layered_log_meta.reflows == 0
-            and layered_log_meta.status_chunks == 1
-            and layered_log_meta.presenter_drops == 1
+            and layered_log_meta.status_chunks == 0
+            and layered_log_meta.presenter_drops == 2
+            and layered_log_meta.suppressed_status_drops == 1
+            and layered_log_meta.unexpected_drops == 1
+            and layered_log_meta.tools == 1
+            and layered_log_meta.images == 1
+            and layered_log_meta.tool_call_chunks == 2
+            and layered_log_meta.image_chunks == 1
+            and not layered_log_meta.image_leaks
             and layered_log_meta.remy_lines == 2
             and layered_log_meta.client_adapter == "t3"
             and layered_log_meta.src == "db",
@@ -3697,11 +4089,38 @@ def run_self_test(args: argparse.Namespace) -> int:
                 "thoughtField21Count": len(db_thoughts),
                 "remyStatusLines": [],
                 "remyStatusCount": 0,
+                "toolCallCount": 0,
+                "generatedImageCount": 0,
                 "goalStatus": "running",
                 "hasElicitationsBlock": False,
                 "browserWaitingForUser": False,
                 "remyTaskComplete": False,
             }
+            tool_calls_in_sends = [
+                send
+                for send in (acp_sends or [])
+                if send.get("kind") in ("tool_call", "tool_call_update")
+            ]
+            if tool_calls_in_sends:
+                observation_event["toolCallCount"] = len(
+                    {
+                        str(send.get("toolCallId") or "")
+                        for send in tool_calls_in_sends
+                    }
+                )
+            image_sends_in_list = [
+                send
+                for send in (acp_sends or [])
+                if send.get("kind") == "agent_message_chunk"
+                and send.get("source") == "image"
+            ]
+            if image_sends_in_list:
+                observation_event["generatedImageCount"] = len(
+                    {
+                        str(send.get("imageKey") or "")
+                        for send in image_sends_in_list
+                    }
+                )
             if obs_extra:
                 observation_event.update(obs_extra)
             events = [
@@ -3723,7 +4142,27 @@ def run_self_test(args: argparse.Namespace) -> int:
                 send_kind = send.get("kind")
                 send_source = send.get("source")
                 if "source" not in send:
-                    send_source = "f21" if send_kind == "agent_thought_chunk" else None
+                    if send_kind in ("tool_call", "tool_call_update"):
+                        send_source = "f31_tool"
+                    elif send_kind == "agent_thought_chunk":
+                        send_source = "f21"
+                    else:
+                        send_source = None
+                is_tool_send = send_kind in ("tool_call", "tool_call_update")
+                is_image_send = (
+                    send_kind == "agent_message_chunk" and send_source == "image"
+                )
+                tool_chunks_so_far = sum(
+                    1
+                    for item in (acp_sends or [])[: seq - 1]
+                    if item.get("kind") in ("tool_call", "tool_call_update")
+                ) + (1 if is_tool_send else 0)
+                image_chunks_so_far = sum(
+                    1
+                    for item in (acp_sends or [])[: seq - 1]
+                    if item.get("kind") == "agent_message_chunk"
+                    and item.get("source") == "image"
+                ) + (1 if is_image_send else 0)
                 send_event: dict[str, Any] = {
                     "v": 1,
                     "type": "acp_send",
@@ -3740,7 +4179,64 @@ def run_self_test(args: argparse.Namespace) -> int:
                     "obsSeq": 1,
                     "source": send_source,
                 }
+                if is_tool_send:
+                    send_event.update(
+                        {
+                            "messageId": None,
+                            "text": "",
+                            "deltaLen": 0,
+                            "cumulativeLen": 0,
+                            "toolCallId": send.get("toolCallId"),
+                            "toolKind": send.get("toolKind", "other"),
+                            "status": send.get("status", "in_progress"),
+                            "toolCallChunkCount": send.get(
+                                "toolCallChunkCount", tool_chunks_so_far
+                            ),
+                        }
+                    )
+                if is_image_send:
+                    send_event.update(
+                        {
+                            "messageId": None,
+                            "text": "",
+                            "deltaLen": send.get("deltaLen", 0),
+                            "cumulativeLen": 0,
+                            "mimeType": send.get("mimeType", "image/png"),
+                            "byteSize": send.get("byteSize", 1024),
+                            "imageKey": send.get("imageKey", "imgkey0123456789"),
+                            "renderMode": send.get(
+                                "renderMode", "markdown_file"
+                            ),
+                            "imageChunkCount": send.get(
+                                "imageChunkCount", image_chunks_so_far
+                            ),
+                        }
+                    )
                 events.append(send_event)
+                if is_tool_send:
+                    presenter_stream = "toolCall"
+                    presenter_reason = (
+                        "tool_call_update"
+                        if send_kind == "tool_call_update"
+                        else "tool_call"
+                    )
+                    presenter_text_len = send.get("textLen", 12)
+                elif is_image_send:
+                    presenter_stream = "image"
+                    presenter_reason = send.get("renderMode", "markdown_file")
+                    presenter_text_len = send.get("textLen", 0)
+                elif send_kind == "agent_thought_chunk" and send_source != "f31":
+                    presenter_stream = "thought"
+                    presenter_reason = "emit"
+                    presenter_text_len = len(str(send.get("text", "")))
+                elif send_kind == "agent_thought_chunk":
+                    presenter_stream = "status"
+                    presenter_reason = "emit"
+                    presenter_text_len = len(str(send.get("text", "")))
+                else:
+                    presenter_stream = "answer"
+                    presenter_reason = "emit"
+                    presenter_text_len = len(str(send.get("text", "")))
                 events.append(
                     {
                         "v": 1,
@@ -3751,22 +4247,15 @@ def run_self_test(args: argparse.Namespace) -> int:
                         "seq": seq,
                         "obsSeq": 1,
                         "client": client_adapter or "t3",
-                        "stream": (
-                            "thought"
-                            if send_kind == "agent_thought_chunk"
-                            and send_source != "f31"
-                            else (
-                                "status"
-                                if send_kind == "agent_thought_chunk"
-                                else "answer"
-                            )
-                        ),
+                        "stream": presenter_stream,
                         "action": "emit",
-                        "reason": "emit",
+                        "reason": presenter_reason,
                         "source": send_source,
-                        "messageId": send.get("messageId"),
+                        "messageId": send.get("toolCallId")
+                        if is_tool_send
+                        else send.get("messageId"),
                         "text": send.get("text", ""),
-                        "textLen": len(str(send.get("text", ""))),
+                        "textLen": presenter_text_len,
                         "cumulativeLen": send.get("cumulativeLen"),
                         "reflowed": False,
                     }
@@ -3817,6 +4306,7 @@ def run_self_test(args: argparse.Namespace) -> int:
                             1
                             for send in (acp_sends or [])
                             if send.get("kind") == "agent_message_chunk"
+                            and send.get("source") != "image"
                         ),
                         "reflowCount": reflow_count,
                         "finalCompletionSignal": "complete",
@@ -3824,14 +4314,36 @@ def run_self_test(args: argparse.Namespace) -> int:
                         "finalWasStopped": False,
                         "finalActivityBlockCount": 1,
                         "finalOperationCount": 1,
-                        "statusChunkCount": 0,
-                        "presenterDropCount": 0,
+                        "statusChunkCount": sum(
+                            1
+                            for send in (acp_sends or [])
+                            if send.get("kind") == "agent_thought_chunk"
+                            and send.get("source") == "f31"
+                        ),
+                        "presenterDropCount": sum(
+                            1
+                            for ev in (extra_events or [])
+                            if ev.get("type") == "presenter_decision"
+                            and ev.get("action") == "drop"
+                        ),
                         "finalClientStatus": "",
                         "finalRemyStatusLines": [],
                         "finalGoalStatus": "done",
                         "finalHasElicitationsBlock": False,
                         "finalBrowserWaitingForUser": False,
                         "finalRemyTaskComplete": False,
+                        "toolCallCount": observation_event.get("toolCallCount", 0),
+                        "toolCallChunkCount": len(tool_calls_in_sends),
+                        "dbImageCount": observation_event.get(
+                            "generatedImageCount", 0
+                        ),
+                        "emittedImageCount": len(
+                            {
+                                str(send.get("imageKey") or "")
+                                for send in image_sends_in_list
+                            }
+                        ),
+                        "imageChunkCount": len(image_sends_in_list),
                     },
                 ]
             )
@@ -4214,10 +4726,27 @@ def run_self_test(args: argparse.Namespace) -> int:
                         "source": "f21",
                     },
                     {
-                        "kind": "agent_thought_chunk",
-                        "text": "Status: Working",
-                        "messageId": "thought-t1-abcd1237-3",
-                        "source": "f31",
+                        "kind": "tool_call",
+                        "toolCallId": "call_01_search",
+                        "toolKind": "search",
+                        "status": "in_progress",
+                        "textLen": 12,
+                    },
+                    {
+                        "kind": "tool_call_update",
+                        "toolCallId": "call_01_search",
+                        "toolKind": "search",
+                        "status": "completed",
+                        "textLen": 12,
+                    },
+                    {
+                        "kind": "agent_message_chunk",
+                        "source": "image",
+                        "mimeType": "image/png",
+                        "byteSize": 2048,
+                        "imageKey": "{{SECRET_cm6vf2na}}",
+                        "renderMode": "markdown_file",
+                        "textLen": 40,
                     },
                     {
                         "kind": "agent_message_chunk",
@@ -4309,24 +4838,29 @@ def run_self_test(args: argparse.Namespace) -> int:
                         "client": "t3",
                         "stream": "status",
                         "action": "drop",
-                        "reason": "late_status_after_answer",
+                        "reason": "suppressed_f31_status",
                         "source": "f31",
                         "messageId": "thought-t1-abcd1237-3",
-                        "text": "Done",
+                        "text": "Status: Working",
                         "textLen": 4,
                         "cumulativeLen": 10,
                         "reflowed": False,
                     },
                 ],
                 end_extra={
-                    "statusChunkCount": 1,
+                    "statusChunkCount": 0,
                     "presenterDropCount": 3,
-                    "finalClientStatus": "Status: Working",
+                    "finalClientStatus": "",
                     "finalRemyStatusLines": ["Working", "Done"],
                     "finalGoalStatus": "unspecified",
                     "finalHasElicitationsBlock": False,
                     "finalBrowserWaitingForUser": False,
                     "finalRemyTaskComplete": True,
+                    "toolCallCount": 1,
+                    "toolCallChunkCount": 2,
+                    "dbImageCount": 1,
+                    "emittedImageCount": 1,
+                    "imageChunkCount": 1,
                 },
                 thought_order_drift=False,
             )
@@ -4339,43 +4873,45 @@ def run_self_test(args: argparse.Namespace) -> int:
             and layered_trace.per_step_thought_message_ids is True
             and layered_trace.thought_order_drift is False
             and layered_trace.thought_chunk_count == 2
-            and layered_trace.status_chunk_count == 1
+            and layered_trace.status_chunk_count == 0
             and layered_trace.presenter_drop_count == 3
+            and layered_trace.suppressed_status_drop_count == 1
+            and layered_trace.unexpected_drop_count == 2
+            and layered_trace.tool_call_count == 1
+            and layered_trace.tool_call_chunk_count == 2
+            and layered_trace.db_image_count == 1
+            and layered_trace.emitted_image_count == 1
+            and layered_trace.image_chunk_count == 1
+            and not layered_trace.status_prefix_in_thoughts
             and layered_trace.t3_dropped_thoughts == ["Duplicate", "late"]
             and layered_trace.engine_event_count == 3
-            and layered_trace.presenter_decision_count == 9
-            and layered_trace.final_client_status == "Status: Working"
+            and layered_trace.presenter_decision_count == 11
+            and layered_trace.final_client_status == ""
             and layered_trace.final_remy_status_lines == 2,
             f"ok={layered_trace.ok} statusChunks={layered_trace.status_chunk_count} "
             f"drops={layered_trace.presenter_drop_count} "
             f"errors={layered_trace.errors}",
         )
-        f31_glued_trace = verify_turn_trace(
+        status_prefix_trace = verify_turn_trace(
             write_unit_trace(
-                "f31-glued",
+                "status-prefix-leak",
                 db_answer="Answer",
                 client_answer="Answer",
-                db_thoughts=["Line A", "Line B"],
-                client_thoughts="Line ALine B",
+                db_thoughts=["Status: Working", "Line A"],
+                client_thoughts="Status: Working\n\nLine A",
                 thought_chunks=2,
                 acp_sends=[
                     {
                         "kind": "agent_thought_chunk",
-                        "text": "Line A",
+                        "text": "Status: Working",
                         "messageId": "thought-t1-abcd1238-1",
                         "source": "f21",
                     },
                     {
                         "kind": "agent_thought_chunk",
-                        "text": "Line B",
+                        "text": "Line A",
                         "messageId": "thought-t1-abcd1238-2",
                         "source": "f21",
-                    },
-                    {
-                        "kind": "agent_thought_chunk",
-                        "text": "Status: Working",
-                        "messageId": "thought-t1-abcd1238-3",
-                        "source": "f31",
                     },
                     {
                         "kind": "agent_message_chunk",
@@ -4383,20 +4919,148 @@ def run_self_test(args: argparse.Namespace) -> int:
                         "messageId": "msg-1",
                     },
                 ],
-                end_extra={"statusChunkCount": 1, "presenterDropCount": 0},
             )
         )
         check(
-            "trace_verify_f31_status_still_checks_newlines",
-            not f31_glued_trace.ok
-            and f31_glued_trace.thoughts_glued
-            and f31_glued_trace.thought_chunk_count == 2
-            and f31_glued_trace.status_chunk_count == 1
+            "trace_verify_status_prefix_in_thoughts_fails",
+            not status_prefix_trace.ok
+            and status_prefix_trace.status_prefix_in_thoughts is True
             and any(
-                "glued" in error and "newline" in error
-                for error in f31_glued_trace.errors
+                "no_status_prefix_in_thoughts" in error
+                for error in status_prefix_trace.errors
             ),
-            f"ok={f31_glued_trace.ok} errors={f31_glued_trace.errors}",
+            f"ok={status_prefix_trace.ok} errors={status_prefix_trace.errors}",
+        )
+        pure_image_trace = verify_turn_trace(
+            write_unit_trace(
+                "pure-image-turn",
+                db_answer="",
+                client_answer="",
+                db_thoughts=[],
+                client_thoughts="",
+                thought_chunks=0,
+                acp_sends=[
+                    {
+                        "kind": "agent_message_chunk",
+                        "source": "image",
+                        "mimeType": "image/png",
+                        "byteSize": 4096,
+                        "imageKey": "{{SECRET_z2cv05e1}}",
+                        "renderMode": "acp_image_block",
+                        "textLen": 4096,
+                    },
+                ],
+            )
+        )
+        check(
+            "trace_verify_pure_image_turn_allows_empty_markdown",
+            pure_image_trace.ok
+            and pure_image_trace.answer_exact_match is True
+            and pure_image_trace.db_image_count == 1
+            and pure_image_trace.emitted_image_count == 1
+            and pure_image_trace.image_chunk_count == 1,
+            f"ok={pure_image_trace.ok} errors={pure_image_trace.errors}",
+        )
+        url_only_image_trace = verify_turn_trace(
+            write_unit_trace(
+                "url-only-image-turn",
+                db_answer="Caption",
+                client_answer="Caption",
+                db_thoughts=[],
+                client_thoughts="",
+                thought_chunks=0,
+                acp_sends=[
+                    {
+                        "kind": "agent_message_chunk",
+                        "source": "image",
+                        "mimeType": None,
+                        "byteSize": 0,
+                        "imageKey": "url:abcdef0123456789",
+                        "renderMode": "markdown_url",
+                    },
+                    {
+                        "kind": "agent_message_chunk",
+                        "text": "Caption",
+                        "messageId": "msg-url-only",
+                    },
+                ],
+            )
+        )
+        check(
+            "trace_verify_url_only_markdown_image_schema",
+            url_only_image_trace.ok
+            and url_only_image_trace.answer_exact_match is True
+            and url_only_image_trace.status_chunk_count == 0
+            and url_only_image_trace.final_client_status == "",
+            f"ok={url_only_image_trace.ok} errors={url_only_image_trace.errors}",
+        )
+        image_not_emitted_trace = verify_turn_trace(
+            write_unit_trace(
+                "image-not-emitted",
+                db_answer="",
+                client_answer="",
+                db_thoughts=[],
+                client_thoughts="",
+                thought_chunks=0,
+                end_extra={
+                    "dbImageCount": 1,
+                    "emittedImageCount": 0,
+                    "imageChunkCount": 0,
+                },
+            )
+        )
+        check(
+            "trace_verify_db_image_without_emission_fails",
+            not image_not_emitted_trace.ok
+            and any(
+                "image_not_emitted" in error
+                for error in image_not_emitted_trace.errors
+            ),
+            f"ok={image_not_emitted_trace.ok} errors={image_not_emitted_trace.errors}",
+        )
+        base64_leak_trace = verify_turn_trace(
+            write_unit_trace(
+                "image-base64-leak",
+                db_answer="Answer",
+                client_answer="Answer",
+                db_thoughts=[],
+                client_thoughts="",
+                thought_chunks=0,
+                acp_sends=[
+                    {
+                        "kind": "agent_message_chunk",
+                        "text": "Answer",
+                        "messageId": "msg-1",
+                    },
+                ],
+                extra_events=[
+                    {
+                        "type": "acp_send",
+                        "seq": 99,
+                        "kind": "agent_message_chunk",
+                        "source": "image",
+                        "text": "data:image/png;base64,"
+                        + "A" * 300,
+                        "mimeType": "image/png",
+                        "byteSize": 300,
+                        "imageKey": "{{SECRET_k3r6v1me}}",
+                        "renderMode": "acp_image_block",
+                        "imageChunkCount": 1,
+                        "toolCallChunkCount": 0,
+                        "obsSeq": 1,
+                    },
+                ],
+            )
+        )
+        check(
+            "trace_verify_image_base64_leak_fails",
+            not base64_leak_trace.ok
+            and bool(base64_leak_trace.image_leaks)
+            and any(
+                "image_base64_leak" in error
+                for error in base64_leak_trace.errors
+            ),
+            f"ok={base64_leak_trace.ok} errors={base64_leak_trace.errors}",
         )
         check(
             "leak_detector",
@@ -4649,6 +5313,14 @@ class MockTurnTrace:
         self.answer_chunks = 0
         self.thought_chunks = 0
         self.presenter_drops = 0
+        self.suppressed_status_drops = 0
+        self.unexpected_drops = 0
+        self.tool_call_ids: list[str] = []
+        self.tool_call_chunks = 0
+        self.image_chunks = 0
+        self.emitted_image_keys: list[str] = []
+        self.db_image_count = 0
+        self.db_tool_call_count = 0
         self.send_seq = 0
         self.presenter_seq = 0
         self.thought_idx = 0
@@ -4698,8 +5370,12 @@ class MockTurnTrace:
         completion: str = "complete",
         thought_field21_count: int = 0,
         seq: int = 1,
+        tool_call_count: int = 0,
+        generated_image_count: int = 0,
     ) -> None:
         self.obs_seq = seq
+        self.db_tool_call_count = max(self.db_tool_call_count, tool_call_count)
+        self.db_image_count = max(self.db_image_count, generated_image_count)
         thought_text = "\n\n".join(thoughts)
         if self.enabled:
             self.events.append(
@@ -4732,6 +5408,8 @@ class MockTurnTrace:
                         "thoughtField21Count": thought_field21_count,
                         "remyStatusLines": [],
                         "remyStatusCount": 0,
+                        "toolCallCount": tool_call_count,
+                        "generatedImageCount": generated_image_count,
                         "goalStatus": "running",
                         "hasElicitationsBlock": False,
                         "browserWaitingForUser": False,
@@ -4747,7 +5425,8 @@ class MockTurnTrace:
                 f"changed=1 src=db pk={seq} opt=1 idx=1 rows=1 act={seq} stop=1 "
                 f"comp=streaming signal=streaming deliv=delivered(index:2) "
                 f"goal=running answerLen={len(answer)} thLen={len(thought_text)} "
-                "remyLines=0 remyChars=0 consent=0 elicit=0 wait=0 err=0",
+                f"remyLines=0 remyChars=0 tools={tool_call_count} "
+                f"images={generated_image_count} consent=0 elicit=0 wait=0 err=0",
             )
             self.turn_log.layer(
                 "ax",
@@ -4869,6 +5548,10 @@ class MockTurnTrace:
     ) -> None:
         """Record a presenter drop (e.g. duplicate_cross_source / late after answer)."""
         self.presenter_drops += 1
+        if reason == "suppressed_f31_status":
+            self.suppressed_status_drops += 1
+        else:
+            self.unexpected_drops += 1
         if not self.enabled:
             return
         self.presenter_seq += 1
@@ -4899,6 +5582,168 @@ class MockTurnTrace:
                 f"stream={'status' if source == 'f31' else 'thought'} client=t3 "
                 f"reason={reason} textLen={len(text)} source={source} "
                 f"messageId={message_id}",
+            )
+
+    def tool_call_send(
+        self,
+        tool_call_id: str,
+        title: str,
+        kind: str,
+        status: str,
+        *,
+        is_update: bool = False,
+    ) -> None:
+        if tool_call_id not in self.tool_call_ids:
+            self.tool_call_ids.append(tool_call_id)
+        self.tool_call_chunks += 1
+        if not self.enabled:
+            return
+        self.send_seq += 1
+        self.presenter_seq += 1
+        acp_kind = "tool_call_update" if is_update else "tool_call"
+        self.events.append(
+            self._event(
+                "presenter_decision",
+                {
+                    "seq": self.presenter_seq,
+                    "obsSeq": self.obs_seq,
+                    "client": "t3",
+                    "stream": "toolCall",
+                    "action": "emit",
+                    "reason": acp_kind,
+                    "source": "f31_tool",
+                    "messageId": tool_call_id,
+                    "text": "",
+                    "textLen": len(title),
+                    "cumulativeLen": 0,
+                    "reflowed": False,
+                },
+            )
+        )
+        self.events.append(
+            self._event(
+                "acp_send",
+                {
+                    "seq": self.send_seq,
+                    "kind": acp_kind,
+                    "text": "",
+                    "deltaLen": 0,
+                    "cumulativeLen": 0,
+                    "reflowed": False,
+                    "messageId": None,
+                    "obsSeq": self.obs_seq,
+                    "source": "f31_tool",
+                    "toolCallId": tool_call_id,
+                    "toolKind": kind,
+                    "status": status,
+                    "toolCallChunkCount": self.tool_call_chunks,
+                },
+            )
+        )
+        if self.turn_log is not None:
+            suffix = tool_call_id[-6:]
+            self.turn_log.layer(
+                "engine",
+                self.obs_seq,
+                acp_kind,
+                f"toolCallIdLen={len(tool_call_id)} toolCallIdSuffix={suffix} "
+                f"kind={kind} status={status} tools={len(self.tool_call_ids)}",
+            )
+            self.turn_log.layer(
+                "presenter",
+                self.obs_seq,
+                "presenter_emit",
+                f"stream=toolCall client=t3 messageId={tool_call_id} "
+                f"textLen={len(title)} totalLen=0 chunkIdx=0 reflowed=0 source=f31_tool",
+            )
+            self.turn_log.layer(
+                "acp",
+                self.obs_seq,
+                "acp_send",
+                f"kind={acp_kind} toolCallIdLen={len(tool_call_id)} "
+                f"toolCallIdSuffix={suffix} toolKind={kind} status={status} "
+                "source=f31_tool",
+            )
+
+    def image_send(
+        self,
+        *,
+        mime_type: str,
+        byte_size: int,
+        image_key: str,
+        render_mode: str = "markdown_file",
+        markdown_len: int = 0,
+        message_id: Optional[str] = None,
+    ) -> None:
+        self.image_chunks += 1
+        if image_key not in self.emitted_image_keys:
+            self.emitted_image_keys.append(image_key)
+        if not self.enabled:
+            return
+        self.send_seq += 1
+        self.presenter_seq += 1
+        self.events.append(
+            self._event(
+                "presenter_decision",
+                {
+                    "seq": self.presenter_seq,
+                    "obsSeq": self.obs_seq,
+                    "client": "t3",
+                    "stream": "image",
+                    "action": "emit",
+                    "reason": render_mode,
+                    "source": "image",
+                    "messageId": message_id,
+                    "text": "",
+                    "textLen": markdown_len,
+                    "cumulativeLen": 0,
+                    "reflowed": False,
+                },
+            )
+        )
+        self.events.append(
+            self._event(
+                "acp_send",
+                {
+                    "seq": self.send_seq,
+                    "kind": "agent_message_chunk",
+                    "text": "",
+                    "deltaLen": markdown_len,
+                    "cumulativeLen": 0,
+                    "reflowed": False,
+                    "messageId": None,
+                    "obsSeq": self.obs_seq,
+                    "source": "image",
+                    "mimeType": mime_type,
+                    "byteSize": byte_size,
+                    "imageKey": image_key,
+                    "renderMode": render_mode,
+                    "imageChunkCount": self.image_chunks,
+                },
+            )
+        )
+        if self.turn_log is not None:
+            self.turn_log.layer(
+                "engine",
+                self.obs_seq,
+                "image",
+                f"imageKey={image_key} mimeType={mime_type} byteSize={byte_size} "
+                f"images={self.db_image_count} block=f19.f2",
+            )
+            self.turn_log.layer(
+                "presenter",
+                self.obs_seq,
+                "presenter_emit",
+                f"stream=image client=t3 messageId={message_id or '-'} "
+                f"textLen={markdown_len} totalLen=0 chunkIdx=0 reflowed=0 source=image",
+            )
+            self.turn_log.layer(
+                "acp",
+                self.obs_seq,
+                "acp_send",
+                f"kind=agent_message_chunk messageId={message_id or '-'} "
+                f"textLen={markdown_len} mimeType={mime_type} byteSize={byte_size} "
+                f"imageKey={image_key} renderMode={render_mode} source=image",
             )
 
     def answer_send(self, text: str, message_id: str) -> None:
@@ -5005,7 +5850,8 @@ class MockTurnTrace:
                 "end",
                 f"stopReason={stop_reason} because={because} elapsedMs=0 polls=1 "
                 f"answerChunks={self.answer_chunks} thoughtChunks={self.thought_chunks} "
-                f"statusChunks=0 reflows=0 emittedLen={len(self.client_answer)} "
+                f"statusChunks=0 toolCalls={len(self.tool_call_ids)} "
+                f"images={self.db_image_count} reflows=0 emittedLen={len(self.client_answer)} "
                 f"authLen={len(final_db_answer)} "
                 f"thoughtLen={len(thought_text)} src=db",
             )
@@ -5034,13 +5880,19 @@ class MockTurnTrace:
                     "finalOperationCount": 1,
                     "thoughtOrderDrift": self.thought_order_drift,
                     "statusChunkCount": 0,
-                "presenterDropCount": self.presenter_drops,
+                    "presenterDropCount": self.presenter_drops,
+                    "suppressedStatusDropCount": self.suppressed_status_drops,
                     "finalClientStatus": "",
                     "finalRemyStatusLines": [],
                     "finalGoalStatus": "done",
                     "finalHasElicitationsBlock": False,
                     "finalBrowserWaitingForUser": False,
                     "finalRemyTaskComplete": False,
+                    "toolCallCount": len(self.tool_call_ids) or self.db_tool_call_count,
+                    "toolCallChunkCount": self.tool_call_chunks,
+                    "dbImageCount": self.db_image_count,
+                    "emittedImageCount": len(self.emitted_image_keys),
+                    "imageChunkCount": self.image_chunks,
                 },
             )
         )

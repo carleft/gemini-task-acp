@@ -160,17 +160,58 @@ def assert_chunks(updates, require_thought=False):
     check(updates, updates)
     kinds = set()
     answer_ids = set()
+    tool_kinds = ("search", "fetch", "read", "edit", "delete", "move", "execute", "other")
+    tool_statuses = ("pending", "in_progress", "completed", "cancelled", "failed")
     for message in updates:
         update = message["params"]["update"]
-        kinds.add(update["sessionUpdate"])
-        check(update["sessionUpdate"] in ("agent_message_chunk", "agent_thought_chunk"), message)
+        session_update = update["sessionUpdate"]
+        kinds.add(session_update)
+        check(
+            session_update
+            in (
+                "agent_message_chunk",
+                "agent_thought_chunk",
+                "tool_call",
+                "tool_call_update",
+            ),
+            message,
+        )
+        if session_update in ("tool_call", "tool_call_update"):
+            check(isinstance(update.get("toolCallId"), str) and update["toolCallId"], message)
+            check(isinstance(update.get("title"), str) and update["title"], message)
+            check(update.get("kind") in tool_kinds, message)
+            check(update.get("status") in tool_statuses, message)
+            check("messageId" not in update, message)
+            content = update.get("content")
+            if content is not None:
+                check(isinstance(content, list), message)
+                for item in content:
+                    check(isinstance(item, dict), message)
+                    check(item.get("type") == "content", message)
+                    inner = item.get("content") or {}
+                    check(inner.get("type") == "text", message)
+                    check(isinstance(inner.get("text"), str), message)
+            continue
         check(isinstance(update.get("messageId"), str) and update["messageId"], message)
-        if update["sessionUpdate"] == "agent_message_chunk":
+        content = update.get("content")
+        check(isinstance(content, dict), message)
+        if content.get("type") == "image":
+            check(session_update == "agent_message_chunk", message)
+            check(isinstance(content.get("data"), str) and content["data"], message)
+            check(
+                isinstance(content.get("mimeType"), str)
+                and content["mimeType"].startswith("image/"),
+                message,
+            )
+            continue
+        check(content.get("type") == "text", message)
+        check(isinstance(content.get("text"), str) and content["text"], message)
+        if session_update == "agent_thought_chunk":
+            check(not content["text"].startswith("Status:"), message)
+        if session_update == "agent_message_chunk":
             answer_ids.add(update["messageId"])
-        check(update["content"]["type"] == "text", message)
-        check(isinstance(update["content"]["text"], str) and update["content"]["text"], message)
     check("agent_message_chunk" in kinds, updates)
-    check(len(answer_ids) == 1, answer_ids)
+    check(len(answer_ids) <= 1, answer_ids)
     if require_thought:
         check("agent_thought_chunk" in kinds, updates)
 
@@ -180,6 +221,7 @@ def message_ids(updates, kind):
         message["params"]["update"]["messageId"]
         for message in updates
         if message["params"]["update"]["sessionUpdate"] == kind
+        and isinstance(message["params"]["update"].get("messageId"), str)
     }
 
 
@@ -221,23 +263,16 @@ def assert_t3_per_step_thought_ids(updates, expected_steps=None):
         all("\n\n" not in update["content"]["text"] for update in chunks),
         chunks,
     )
+    check(
+        all(not update["content"]["text"].startswith("Status:") for update in chunks),
+        chunks,
+    )
     ids = [update["messageId"] for update in chunks]
-    f21_ids = [
-        update["messageId"]
-        for update in chunks
-        if not (update["content"]["text"].startswith("Status:"))
-    ]
-    contiguous_f21 = []
-    for mid in f21_ids:
-        if not contiguous_f21 or contiguous_f21[-1] != mid:
-            contiguous_f21.append(mid)
-    check(len(contiguous_f21) == len(set(contiguous_f21)), chunks)
-    status_ids = [
-        update["messageId"]
-        for update in chunks
-        if update["content"]["text"].startswith("Status:")
-    ]
-    check(len(status_ids) == len(set(status_ids)), chunks)
+    contiguous = []
+    for mid in ids:
+        if not contiguous or contiguous[-1] != mid:
+            contiguous.append(mid)
+    check(len(contiguous) == len(set(contiguous)), chunks)
     first_seen = []
     for mid in ids:
         if mid not in first_seen:
@@ -253,7 +288,9 @@ def chunk_text(updates, kind):
     for message in updates:
         update = message["params"]["update"]
         if update["sessionUpdate"] == kind:
-            parts.append(update["content"]["text"])
+            content = update.get("content")
+            if isinstance(content, dict) and isinstance(content.get("text"), str):
+                parts.append(content["text"])
     return "".join(parts)
 
 
