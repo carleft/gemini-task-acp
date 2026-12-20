@@ -90,6 +90,14 @@ public struct DecodedGeneratedImage: Equatable, Sendable {
     public var widthPx: Int?
     public var heightPx: Int?
     public var blockSource: String
+    /// Hash of the current signed URL. Kept separate so URL rotation does not change identity.
+    public var urlKey: String?
+    /// Message-local slot, e.g. `f19.f21:0:0`, before the DB row pk is known.
+    public var localSlotKey: String?
+    /// Row-scoped slot, e.g. `slot:pk418:f19.f21:0:0`. When set, this is `dedupKey`.
+    public var slotKey: String?
+    public var blockOrdinal: Int?
+    public var itemIndex: Int?
 
     public init(
         dedupKey: String,
@@ -99,7 +107,12 @@ public struct DecodedGeneratedImage: Equatable, Sendable {
         altText: String? = nil,
         widthPx: Int? = nil,
         heightPx: Int? = nil,
-        blockSource: String
+        blockSource: String,
+        urlKey: String? = nil,
+        localSlotKey: String? = nil,
+        slotKey: String? = nil,
+        blockOrdinal: Int? = nil,
+        itemIndex: Int? = nil
     ) {
         self.dedupKey = dedupKey
         self.url = url
@@ -109,11 +122,17 @@ public struct DecodedGeneratedImage: Equatable, Sendable {
         self.widthPx = widthPx
         self.heightPx = heightPx
         self.blockSource = blockSource
+        self.urlKey = urlKey
+        self.localSlotKey = localSlotKey
+        self.slotKey = slotKey
+        self.blockOrdinal = blockOrdinal
+        self.itemIndex = itemIndex
     }
 
     public var byteSize: Int { data?.count ?? 0 }
 
     public var shortKey: String {
+        if dedupKey.hasPrefix("slot:") { return dedupKey }
         if dedupKey.count <= 20 { return dedupKey }
         return String(dedupKey.prefix(20))
     }
@@ -133,7 +152,12 @@ public struct DecodedGeneratedImage: Equatable, Sendable {
             altText: altText,
             widthPx: widthPx ?? self.widthPx,
             heightPx: heightPx ?? self.heightPx,
-            blockSource: blockSource
+            blockSource: blockSource,
+            urlKey: urlKey,
+            localSlotKey: localSlotKey,
+            slotKey: slotKey,
+            blockOrdinal: blockOrdinal,
+            itemIndex: itemIndex
         )
     }
 }
@@ -302,17 +326,135 @@ enum DecodedMediaSupport {
         return order.compactMap { byID[$0] }
     }
 
+    static func localImageSlotKey(blockSource: String, blockOrdinal: Int, itemIndex: Int) -> String {
+        "\(blockSource):\(blockOrdinal):\(itemIndex)"
+    }
+
+    static func rowImageSlotKey(pk: Int64, localSlotKey: String) -> String {
+        "slot:pk\(pk):\(localSlotKey)"
+    }
+
+    /// Stamps row-scoped `slotKey` and uses it as `dedupKey` so signed-URL rotation stays stable.
+    static func stampSlotKeys(_ images: [DecodedGeneratedImage], pk: Int64) -> [DecodedGeneratedImage] {
+        images.map { image in
+            var stamped = image
+            if let existing = stamped.slotKey, !existing.isEmpty {
+                stamped.dedupKey = existing
+                return stamped
+            }
+            guard let local = stamped.localSlotKey, !local.isEmpty else { return stamped }
+            let slot = rowImageSlotKey(pk: pk, localSlotKey: local)
+            stamped.slotKey = slot
+            stamped.dedupKey = slot
+            return stamped
+        }
+    }
+
+    /// Fills empty metadata on `kept` from `incoming` without changing identity.
+    static func mergeImageMetadata(
+        _ kept: DecodedGeneratedImage,
+        _ incoming: DecodedGeneratedImage
+    ) -> DecodedGeneratedImage {
+        var merged = kept
+        if (merged.altText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            merged.altText = boundedAlt(incoming.altText) ?? merged.altText
+        }
+        if merged.data == nil, let data = incoming.data, !data.isEmpty {
+            merged.data = data
+            merged.mimeType = incoming.mimeType ?? merged.mimeType
+        } else if merged.mimeType == nil {
+            merged.mimeType = incoming.mimeType
+        }
+        if merged.url == nil {
+            merged.url = incoming.url
+        }
+        if merged.urlKey == nil {
+            merged.urlKey = incoming.urlKey
+        }
+        if merged.widthPx == nil {
+            merged.widthPx = incoming.widthPx
+        }
+        if merged.heightPx == nil {
+            merged.heightPx = incoming.heightPx
+        }
+        if merged.localSlotKey == nil {
+            merged.localSlotKey = incoming.localSlotKey
+        }
+        if merged.slotKey == nil {
+            merged.slotKey = incoming.slotKey
+        }
+        if merged.blockOrdinal == nil {
+            merged.blockOrdinal = incoming.blockOrdinal
+        }
+        if merged.itemIndex == nil {
+            merged.itemIndex = incoming.itemIndex
+        }
+        return merged
+    }
+
     static func mergeImages(
         _ existing: [DecodedGeneratedImage],
         _ incoming: [DecodedGeneratedImage],
         cap: Int = maxImagesPerMessage
     ) -> [DecodedGeneratedImage] {
-        var seen: Set<String> = []
         var merged: [DecodedGeneratedImage] = []
-        for image in existing + incoming {
-            guard merged.count < cap else { break }
-            guard seen.insert(image.dedupKey).inserted else { continue }
+        var indexByKey: [String: Int] = [:]
+
+        func validatedURL(_ image: DecodedGeneratedImage) -> String? {
+            guard let url = image.url, !url.isEmpty else { return nil }
+            return url
+        }
+
+        func upsert(_ image: DecodedGeneratedImage) {
+            if let idx = indexByKey[image.dedupKey] {
+                if merged[idx].blockSource == "f19.f2", image.blockSource == "f19.f21" {
+                    var preferred = mergeImageMetadata(image, merged[idx])
+                    preferred.blockSource = "f19.f21"
+                    merged[idx] = preferred
+                    indexByKey[preferred.dedupKey] = idx
+                } else {
+                    merged[idx] = mergeImageMetadata(merged[idx], image)
+                }
+                return
+            }
+            if let urlKey = image.urlKey,
+               let idx = merged.firstIndex(where: { $0.urlKey == urlKey }) {
+                if merged[idx].blockSource == "f19.f2", image.blockSource == "f19.f21" {
+                    let previousKey = merged[idx].dedupKey
+                    var preferred = mergeImageMetadata(image, merged[idx])
+                    preferred.blockSource = "f19.f21"
+                    indexByKey.removeValue(forKey: previousKey)
+                    merged[idx] = preferred
+                    indexByKey[preferred.dedupKey] = idx
+                } else {
+                    merged[idx] = mergeImageMetadata(merged[idx], image)
+                }
+                return
+            }
+            if let url = validatedURL(image) {
+                if image.blockSource == "f19.f2",
+                   let idx = merged.firstIndex(where: { $0.blockSource == "f19.f21" && $0.url == url }) {
+                    merged[idx] = mergeImageMetadata(merged[idx], image)
+                    return
+                }
+                if image.blockSource == "f19.f21",
+                   let idx = merged.firstIndex(where: { $0.blockSource == "f19.f2" && $0.url == url }) {
+                    let previousKey = merged[idx].dedupKey
+                    var preferred = mergeImageMetadata(image, merged[idx])
+                    preferred.blockSource = "f19.f21"
+                    indexByKey.removeValue(forKey: previousKey)
+                    merged[idx] = preferred
+                    indexByKey[preferred.dedupKey] = idx
+                    return
+                }
+            }
+            guard merged.count < cap else { return }
+            indexByKey[image.dedupKey] = merged.count
             merged.append(image)
+        }
+
+        for image in existing + incoming {
+            upsert(image)
         }
         return merged
     }
@@ -324,7 +466,9 @@ enum DecodedMediaSupport {
         altText: String?,
         widthPx: Int?,
         heightPx: Int?,
-        blockSource: String
+        blockSource: String,
+        blockOrdinal: Int? = nil,
+        itemIndex: Int? = nil
     ) -> DecodedGeneratedImage? {
         let validatedURL = validatedHTTPURL(url)
         var payload = data
@@ -341,13 +485,22 @@ enum DecodedMediaSupport {
         if validatedURL == nil && payload == nil {
             return nil
         }
+        let urlKey = validatedURL.map { urlDedupKey($0) }
         let key: String
-        if let validatedURL {
-            key = urlDedupKey(validatedURL)
+        if let urlKey {
+            key = urlKey
         } else if let payload, !payload.isEmpty {
             key = binDedupKey(payload)
         } else {
             return nil
+        }
+        var localSlot: String?
+        if let blockOrdinal, let itemIndex {
+            localSlot = localImageSlotKey(
+                blockSource: blockSource,
+                blockOrdinal: blockOrdinal,
+                itemIndex: itemIndex
+            )
         }
         return DecodedGeneratedImage(
             dedupKey: key,
@@ -357,7 +510,12 @@ enum DecodedMediaSupport {
             altText: boundedAlt(altText),
             widthPx: widthPx,
             heightPx: heightPx,
-            blockSource: blockSource
+            blockSource: blockSource,
+            urlKey: urlKey,
+            localSlotKey: localSlot,
+            slotKey: nil,
+            blockOrdinal: blockOrdinal,
+            itemIndex: itemIndex
         )
     }
 }

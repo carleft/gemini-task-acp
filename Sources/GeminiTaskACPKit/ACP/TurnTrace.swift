@@ -259,6 +259,9 @@ final class TurnTrace {
         payload["textLen"] = decision.textLen
         payload["cumulativeLen"] = decision.cumulativeLen
         payload["reflowed"] = decision.reflowed
+        if !decision.imageKey.isEmpty {
+            payload["imageKey"] = decision.imageKey
+        }
         writeLocked(payload)
     }
 
