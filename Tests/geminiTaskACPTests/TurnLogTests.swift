@@ -302,7 +302,9 @@ private final class SentinelTurnDriver: AgentDriver {
             dbCompletion: .complete
         )
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }

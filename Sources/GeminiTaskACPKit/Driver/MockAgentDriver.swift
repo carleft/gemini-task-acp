@@ -196,7 +196,9 @@ final class MockAgentDriver: AgentDriver {
         )
     }
 
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         lock.lock()
         defer { lock.unlock() }
         let name = pendingApproval?.target ?? "tool"

@@ -83,7 +83,9 @@ enum GeminiUICatalog {
             "Continue", "Approve", "Submit", "Upload", "Download", "Confirm",
             "允许", "允许一次", "在此对话中允许", "始终允许", "继续", "确认", "提交", "上传", "下载",
         ]
-        return labels.contains { exact(title, $0) || exact(description, $0) }
+        return labels.contains {
+            exact(stripButtonShortcut(title), $0) || exact(stripButtonShortcut(description), $0)
+        }
     }
 
     static func isDeny(id: String, title: String, description: String) -> Bool {
@@ -97,7 +99,33 @@ enum GeminiUICatalog {
             "Skip", "Cancel", "Deny", "Decline", "Don't allow", "Don’t allow", "Not now",
             "跳过", "取消", "拒绝", "不允许", "以后再说",
         ]
-        return labels.contains { exact(title, $0) || exact(description, $0) }
+        return labels.contains {
+            exact(stripButtonShortcut(title), $0) || exact(stripButtonShortcut(description), $0)
+        }
+    }
+
+    /// Drops trailing keyboard-shortcut hints such as `⌘↵` or `Esc` before allow/deny matching.
+    static func stripButtonShortcut(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffixes = ["⌘↵", "⌘↩", "⌘⏎", "⎋"]
+        var changed = true
+        while changed {
+            changed = false
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.count >= 3, text.suffix(3).lowercased() == "esc" {
+                text = String(text.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                changed = true
+                continue
+            }
+            for suffix in suffixes {
+                if text.hasSuffix(suffix) {
+                    text = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    changed = true
+                    break
+                }
+            }
+        }
+        return text
     }
 
     /// Exact status labels. A sentence that merely mentions waiting stays content.
@@ -315,7 +343,10 @@ enum GeminiUICatalog {
 
     static func isCopyResponseLabel(_ text: String) -> Bool {
         let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return folded == "copy response" || folded == "复制回复"
+        return folded == "copy response"
+            || folded == "copy button"
+            || folded == "复制回复"
+            || folded == "复制回答"
     }
 
     static func isAuxiliaryCopyLabel(_ text: String) -> Bool {

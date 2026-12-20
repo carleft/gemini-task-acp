@@ -16,6 +16,7 @@ runSection("TurnLog") { try TurnLogTests().runAll() }
 runSection("TurnTrace") { try TurnTraceTests().runAll() }
 runSection("TurnPipeline") { try TurnPipelineTests().runAll() }
 runSection("ToolCallImage") { try ToolCallImageTests().runAll() }
+runSection("DBConsentCard") { try DBConsentCardTests().runAll() }
 
 if TestLog.failures > 0 {
     FileHandle.standardError.write(Data("\(TestLog.failures) assertion(s) failed\n".utf8))

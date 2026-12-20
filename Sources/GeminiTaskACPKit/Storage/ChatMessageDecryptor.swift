@@ -41,6 +41,17 @@ struct DBReplySnapshot: Equatable {
     var goalStatus: RemyGoalStatus = .unspecified
     var browserWaitingForUser: Bool = false
     var remyTaskComplete: Bool = false
+    var chatUUID: String = ""
+    var messageUUID: String = ""
+    var actionCards: [DecodedActionCard] = []
+
+    /// Non-nil only while the latest action card is waiting on a user decision.
+    var pendingActionCard: DecodedActionCard? {
+        guard !actionCards.isEmpty else { return nil }
+        let blocked = goalStatus == .blocked || hasToolConsentBlock
+        guard blocked, !remyTaskComplete, !wasStopped else { return nil }
+        return actionCards.last
+    }
 
     /// Character count of combined thought text. Metadata only.
     var thoughtChars: Int { thoughtText.count }
@@ -57,7 +68,7 @@ struct DBReplySnapshot: Equatable {
                 "\(key):\(topLevelVarints[key] ?? 0)"
             }.joined(separator: ",")
         }
-        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) toolCalls=\(remyToolCalls.count) images=\(generatedImages.count) taskComplete=\(remyTaskComplete ? 1 : 0) v=\(varintsSummary)"
+        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) toolCalls=\(remyToolCalls.count) images=\(generatedImages.count) actionCards=\(actionCards.count) pendingCard=\(pendingActionCard == nil ? 0 : 1) taskComplete=\(remyTaskComplete ? 1 : 0) v=\(varintsSummary)"
     }
 }
 
@@ -66,6 +77,12 @@ enum DBReplyReadResult: Equatable {
     case decrypted(DBReplySnapshot)
     case transientError(String)
     case hardFailure(String)
+}
+
+enum RawProtoDecryptResult {
+    case decrypted(row: EncryptedAssistantRow, keyVersion: UInt32, plaintext: Data)
+    case notFound
+    case failure(String)
 }
 
 struct DecryptCheckReport: Equatable {
@@ -208,6 +225,8 @@ private struct CachedDecodedRow {
     var goalStatus: RemyGoalStatus = .unspecified
     var browserWaitingForUser: Bool = false
     var remyTaskComplete: Bool = false
+    var messageUUID: String = ""
+    var actionCards: [DecodedActionCard] = []
 }
 
 private struct CachedDecryptEntry {
@@ -335,6 +354,33 @@ final class ChatMessageDecryptor {
         }
     }
 
+    /// Decrypt a single row by `Z_PK` (user or assistant) without mutating the row cache.
+    func decryptRawProto(pk: Int64) -> RawProtoDecryptResult {
+        do {
+            guard let wrapped = try chatStore.withReader({ reader in
+                try reader.encryptedRow(pk: pk)
+            }) else {
+                return .failure("chat store unavailable")
+            }
+            guard let row = wrapped else {
+                return .notFound
+            }
+            let opened = try ArgoCrypt.decrypt(row.encryptedBytes) { keyID, version in
+                try self.keystore.key(keyID: keyID, version: version, allowReload: true)
+            }
+            return .decrypted(row: row, keyVersion: opened.preamble.keyVersion, plaintext: opened.plaintext)
+        } catch {
+            switch classify(error) {
+            case .transientError(let reason), .hardFailure(let reason):
+                return .failure(reason)
+            case .noNewRow:
+                return .notFound
+            case .decrypted:
+                return .failure("unexpected state")
+            }
+        }
+    }
+
     func checkDecrypt(
         chatUUID: String? = nil,
         allowInteraction: Bool = true
@@ -456,7 +502,9 @@ final class ChatMessageDecryptor {
             ),
             goalStatus: decoded.latestGoalStatus,
             browserWaitingForUser: decoded.browserWaitingForUser,
-            remyTaskComplete: decoded.remyTaskComplete
+            remyTaskComplete: decoded.remyTaskComplete,
+            messageUUID: decoded.messageUUID.isEmpty ? row.messageUUID : decoded.messageUUID,
+            actionCards: decoded.actionCards
         )
     }
 
@@ -533,9 +581,179 @@ final class ChatMessageDecryptor {
             remyToolCalls: remyToolCalls,
             generatedImages: generatedImages,
             goalStatus: goalStatus,
-            browserWaitingForUser: rows.contains(where: \.browserWaitingForUser),
-            remyTaskComplete: rows.contains(where: \.remyTaskComplete)
+            browserWaitingForUser: latest.browserWaitingForUser,
+            remyTaskComplete: latest.remyTaskComplete,
+            chatUUID: latest.chatUUID,
+            messageUUID: latest.messageUUID,
+            actionCards: latest.actionCards
         )
+    }
+
+    /// Locates one generated image in conversation order using the `(pk, opt)` decode cache.
+    /// Fails closed (`nil`) when any assistant row in the chat cannot be decrypted.
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        guard let layout = conversationImageLayout(chatUUID: chatUUID) else { return nil }
+        guard let turn = layout.turns.first(where: { $0.pk == messagePK }) else { return nil }
+        let needle = imageSlotKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return nil }
+        guard let imageIndex = turn.images.firstIndex(where: { image in
+            image.slotKey == needle || image.dedupKey == needle || image.localSlotKey == needle
+        }) else {
+            return nil
+        }
+        return DBImageAddress(
+            chatUUID: chatUUID,
+            messagePK: messagePK,
+            messageUUID: turn.messageUUID,
+            messageIndex: turn.messageIndex,
+            assistantTurnOrdinal: turn.ordinal,
+            totalAssistantTurnsInChat: layout.turns.count,
+            imageIndexInMessage: imageIndex,
+            messageImageCount: turn.images.count,
+            conversationImageIndex: turn.conversationImageOffset + imageIndex,
+            totalConversationImages: layout.totalImages
+        )
+    }
+
+    /// Counts generated images on assistant rows in `chatUUID`.
+    /// When `upToInclusivePK` is set, only rows with `Z_PK <= upToInclusivePK` are counted.
+    /// Fails closed when any required assistant row cannot be decrypted.
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        guard let layout = conversationImageLayout(chatUUID: chatUUID) else { return nil }
+        guard let upToInclusivePK else { return layout.totalImages }
+        let baselineIndex = layout.turns.first(where: { $0.pk == upToInclusivePK })?.messageIndex
+        return layout.turns
+            .filter { turn in
+                if let baselineIndex {
+                    return turn.messageIndex < baselineIndex
+                        || (turn.messageIndex == baselineIndex && turn.pk <= upToInclusivePK)
+                }
+                return turn.pk <= upToInclusivePK
+            }
+            .reduce(0) { $0 + $1.images.count }
+    }
+
+    private struct ConversationImageTurn {
+        var pk: Int64
+        var ordinal: Int
+        var messageIndex: Int
+        var messageUUID: String
+        var images: [DecodedGeneratedImage]
+        var conversationImageOffset: Int
+    }
+
+    private struct ConversationImageLayout {
+        var turns: [ConversationImageTurn]
+        var totalImages: Int
+    }
+
+    private func conversationImageLayout(chatUUID: String) -> ConversationImageLayout? {
+        guard !chatUUID.isEmpty else { return nil }
+        do {
+            guard let metas = try chatStore.withReader({ reader in
+                try reader.allMessageMetas(chatUUID: chatUUID)
+            }) else {
+                return nil
+            }
+            invalidateCacheIfStoreChanged()
+            let assistant = collapsedAssistantMetas(metas.filter { !$0.isUser })
+            var encryptedRows: [Int64: EncryptedAssistantRow]?
+            do {
+                try chatStore.withReader { reader in
+                    var map: [Int64: EncryptedAssistantRow] = [:]
+                    for meta in assistant {
+                        guard let row = try reader.encryptedAssistantRow(pk: meta.pk) else {
+                            encryptedRows = nil
+                            return
+                        }
+                        map[meta.pk] = row
+                    }
+                    encryptedRows = map
+                }
+            } catch {
+                return nil
+            }
+            guard let encryptedRows else { return nil }
+            var turns: [ConversationImageTurn] = []
+            var offset = 0
+            for (ordinal, meta) in assistant.enumerated() {
+                guard let encrypted = encryptedRows[meta.pk],
+                      let row = decodedAssistantRow(
+                          meta: meta,
+                          chatUUID: chatUUID,
+                          encrypted: encrypted
+                      ) else {
+                    return nil
+                }
+                turns.append(
+                    ConversationImageTurn(
+                        pk: meta.pk,
+                        ordinal: ordinal,
+                        messageIndex: meta.messageIndex,
+                        messageUUID: row.messageUUID.isEmpty ? meta.messageUUID : row.messageUUID,
+                        images: row.generatedImages,
+                        conversationImageOffset: offset
+                    )
+                )
+                offset += row.generatedImages.count
+            }
+            return ConversationImageLayout(turns: turns, totalImages: offset)
+        } catch {
+            return nil
+        }
+    }
+
+    private func collapsedAssistantMetas(_ rows: [MessageMeta]) -> [MessageMeta] {
+        var bestByKey: [String: MessageMeta] = [:]
+        for meta in rows {
+            let uuid = meta.messageUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = uuid.isEmpty ? "idx:\(meta.messageIndex)" : "uuid:\(uuid)"
+            if let existing = bestByKey[key] {
+                if meta.pk > existing.pk || (meta.pk == existing.pk && meta.opt > existing.opt) {
+                    bestByKey[key] = meta
+                }
+            } else {
+                bestByKey[key] = meta
+            }
+        }
+        return bestByKey.values.sorted {
+            $0.messageIndex != $1.messageIndex
+                ? $0.messageIndex < $1.messageIndex
+                : $0.pk < $1.pk
+        }
+    }
+
+    private func decodedAssistantRow(meta: MessageMeta, chatUUID: String) -> CachedDecodedRow? {
+        if let cached = cachedRow(pk: meta.pk, opt: meta.opt) {
+            return cached
+        }
+        do {
+            guard let wrapped = try chatStore.withReader({ reader in
+                try reader.encryptedAssistantRow(pk: meta.pk)
+            }), let encrypted = wrapped else {
+                return nil
+            }
+            return decodedAssistantRow(meta: meta, chatUUID: chatUUID, encrypted: encrypted)
+        } catch {
+            return nil
+        }
+    }
+
+    private func decodedAssistantRow(
+        meta: MessageMeta,
+        chatUUID: String,
+        encrypted: EncryptedAssistantRow
+    ) -> CachedDecodedRow? {
+        if let cached = cachedRow(pk: meta.pk, opt: meta.opt) {
+            return cached
+        }
+        do {
+            let decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
+            storeCache(decoded)
+            return decoded
+        } catch {
+            return nil
+        }
     }
 
     static func deliveryStatusCode(_ status: ChatMessageDeliveryStatus) -> Int? {
@@ -724,10 +942,18 @@ enum DBTurnCoordinator {
             } else {
                 surfacedError = nil
             }
+            var resolvedApproval = approval
+            if resolvedApproval == nil, let card = snapshot.pendingActionCard {
+                resolvedApproval = ApprovalRequest.fromDBActionCard(
+                    card,
+                    pk: snapshot.pk,
+                    toolCalls: snapshot.remyToolCalls
+                )
+            }
             return dbObservation(
                 snapshot: snapshot,
-                approval: approval,
-                blocksFinish: snapshot.hasToolConsentBlock,
+                approval: resolvedApproval,
+                blocksFinish: resolvedApproval != nil,
                 error: surfacedError,
                 diagnostic: snapshot.diagnosticSummary
             )
@@ -832,7 +1058,9 @@ enum DBTurnCoordinator {
             goalStatus: snapshot.goalStatus,
             hasElicitationsBlock: snapshot.hasElicitationsBlock,
             browserWaitingForUser: snapshot.browserWaitingForUser,
-            remyTaskComplete: snapshot.remyTaskComplete
+            remyTaskComplete: snapshot.remyTaskComplete,
+            actionCards: snapshot.actionCards,
+            pendingActionCard: snapshot.pendingActionCard
         )
     }
 

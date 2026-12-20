@@ -41,8 +41,9 @@ private let helpText = """
   检查辅助功能、Gemini.app、账号、ChatInfo2.store、已授权目录和当前模型。
   默认不访问 Keychain。--check-decrypt 会读取密钥并解密最新一条助手消息，只输出元数据。
   退出码: 0 就绪（或未加 --check-decrypt），1 --check-decrypt 失败，2 参数错误。
-\(Product.name) probe-db [--json] [--no-interaction] [--watch] [--samples N] [--interval-ms 250] [--chat <uuid>]
+\(Product.name) probe-db [--json] [--no-interaction] [--watch] [--samples N] [--interval-ms 250] [--chat <uuid>] [--pk <N>] [--dump-proto]
   只读采样 ChatInfo2.store 里最新助手行的解密元数据时间线，不输出正文。
+  --pk 只检查指定 Z_PK；可配合 --dump-proto 输出该行的解密 protobuf 结构（必须带 --pk）。
   退出码: 0 成功，1 解密或数据库失败，2 参数错误。
 
 """

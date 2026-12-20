@@ -269,6 +269,8 @@ struct DecodedChatMessage: Equatable {
     var remyToolCalls: [DecodedToolCall] = []
     /// Generated / referenced images from `f19.f2` and `f19.f21`.
     var generatedImages: [DecodedGeneratedImage] = []
+    /// Action / consent cards from `f19.f1.f24`.
+    var actionCards: [DecodedActionCard] = []
     var thoughtLines: [String] = []
 
     var modelName: String {
@@ -277,6 +279,14 @@ struct DecodedChatMessage: Equatable {
 
     var waitingForUserFromDB: Bool {
         browserWaitingForUser || hasElicitationsBlock
+    }
+
+    /// Non-nil only while this row is blocked on a user decision for the latest action card.
+    var pendingActionCard: DecodedActionCard? {
+        guard !actionCards.isEmpty else { return nil }
+        let blocked = latestGoalStatus == .blocked || hasToolConsentBlock
+        guard blocked, !remyTaskComplete, !wasStopped else { return nil }
+        return actionCards.last
     }
 
     var thoughtText: String {
@@ -353,7 +363,7 @@ enum ChatMessageProto {
     static let senderFrontendAgent: UInt64 = 2
     static let maxThoughtLineChars = 4096
 
-    private static let maxNestedDepth = 8
+    private static let maxNestedDepth = 12
     private static let maxNestedFields = 16_384
     private static let maxBlocksPerTree = 4096
     private static let maxTopLevelFields = 16_384
@@ -377,6 +387,7 @@ enum ChatMessageProto {
         var hasToolConsentBlock = false
         var hasElicitationsBlock = false
         var images: [DecodedGeneratedImage] = []
+        var actionCards: [DecodedActionCard] = []
     }
 
     private struct ParsedThinkingState {
@@ -423,6 +434,7 @@ enum ChatMessageProto {
         var remyStatusLines: [String] = []
         var remyToolCalls: [DecodedToolCall] = []
         var generatedImages: [DecodedGeneratedImage] = []
+        var actionCards: [DecodedActionCard] = []
         var seenThinking: Set<String> = []
         var topLevelFieldCount = 0
         var decodedTreeInstances = 0
@@ -511,6 +523,7 @@ enum ChatMessageProto {
                                 hasElicitationsBlock = true
                             }
                             generatedImages = DecodedMediaSupport.mergeImages(generatedImages, flags.images)
+                            actionCards.append(contentsOf: flags.actionCards)
                         }
                     }
                 case 21:
@@ -611,8 +624,28 @@ enum ChatMessageProto {
             remyStatusLines: remyStatusLines,
             remyToolCalls: remyToolCalls,
             generatedImages: generatedImages,
+            actionCards: deduplicatedActionCards(actionCards),
             thoughtLines: thinkingLines
         )
+    }
+
+    private static func deduplicatedActionCards(_ cards: [DecodedActionCard]) -> [DecodedActionCard] {
+        var output: [DecodedActionCard] = []
+        var indexByID: [String: Int] = [:]
+        for card in cards {
+            let id = card.cardID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if id.isEmpty {
+                output.append(card)
+                continue
+            }
+            if let index = indexByID[id] {
+                output[index] = card
+            } else {
+                indexByID[id] = output.count
+                output.append(card)
+            }
+        }
+        return output
     }
 
     private static func decodeDeliveryStatus(
@@ -700,7 +733,11 @@ enum ChatMessageProto {
                 }
                 guard case .bytes(let nestedRange) = blockValue,
                       let nested = nestedSlice(block, range: nestedRange) else { return }
-                if blockField == 2 {
+                if blockField == 24 {
+                    if let card = decodeActionCardBlock(nested, depth: depth + 2) {
+                        blockFlags.actionCards.append(card)
+                    }
+                } else if blockField == 2 {
                     let decoded = decodeImagesBlock(
                         nested,
                         depth: depth + 2,
@@ -722,9 +759,194 @@ enum ChatMessageProto {
                 flags.hasToolConsentBlock = flags.hasToolConsentBlock || blockFlags.hasToolConsentBlock
                 flags.hasElicitationsBlock = flags.hasElicitationsBlock || blockFlags.hasElicitationsBlock
                 flags.images = DecodedMediaSupport.mergeImages(flags.images, blockFlags.images)
+                flags.actionCards.append(contentsOf: blockFlags.actionCards)
             }
         }
         return ok ? flags : nil
+    }
+
+    /// `BlockNode.f24` action_card_block: `f1` payload with card UI and optional metadata.
+    private static func decodeActionCardBlock(_ data: Data, depth: Int) -> DecodedActionCard? {
+        var payload: Data?
+        let parsed = parseNested(data, depth: depth) { field, value in
+            if field == 1, case .bytes(let range) = value {
+                payload = nestedSlice(data, range: range)
+            }
+        }
+        guard parsed, let payload else { return nil }
+        return decodeActionCardPayload(payload, depth: depth + 1)
+    }
+
+    private static func decodeActionCardPayload(_ data: Data, depth: Int) -> DecodedActionCard? {
+        var cardID = ""
+        var title = ""
+        var body = ""
+        var allowLabel = ""
+        var denyLabel = ""
+        var warningText: String?
+        var detailLabel: String?
+        var detailText: String?
+        var iconName: String?
+        var actionKindCode: Int?
+        var targetPath: String?
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 2:
+                guard case .bytes(let range) = value,
+                      let nested = nestedSlice(data, range: range) else { return }
+                _ = parseNested(nested, depth: depth + 1) { nestedField, nestedValue in
+                    if nestedField == 1, case .bytes(let stringRange) = nestedValue,
+                       let string = bestEffortUTF8(nested, range: stringRange) {
+                        cardID = string
+                    }
+                }
+            case 154:
+                guard case .bytes(let range) = value,
+                      let ui = nestedSlice(data, range: range) else { return }
+                decodeActionCardUI(
+                    ui,
+                    depth: depth + 1,
+                    title: &title,
+                    body: &body,
+                    allowLabel: &allowLabel,
+                    denyLabel: &denyLabel,
+                    warningText: &warningText,
+                    detailLabel: &detailLabel,
+                    detailText: &detailText,
+                    iconName: &iconName
+                )
+            case 166:
+                guard case .bytes(let range) = value,
+                      let metadata = nestedSlice(data, range: range) else { return }
+                _ = parseNested(metadata, depth: depth + 1) { nestedField, nestedValue in
+                    switch nestedField {
+                    case 1:
+                        if case .varint(let raw) = nestedValue {
+                            actionKindCode = Int(clamping: raw)
+                        }
+                    case 2:
+                        guard case .bytes(let pathRange) = nestedValue,
+                              let pathMsg = nestedSlice(metadata, range: pathRange) else { return }
+                        _ = parseNested(pathMsg, depth: depth + 2) { pathField, pathValue in
+                            if pathField == 1, case .bytes(let stringRange) = pathValue,
+                               let string = bestEffortUTF8(pathMsg, range: stringRange) {
+                                targetPath = string
+                            }
+                        }
+                    default:
+                        break
+                    }
+                }
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedID = cardID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedID.isEmpty && trimmedTitle.isEmpty && trimmedBody.isEmpty {
+            return nil
+        }
+        return DecodedActionCard(
+            cardID: trimmedID,
+            title: trimmedTitle,
+            body: body,
+            allowLabel: allowLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+            denyLabel: denyLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+            warningText: warningText,
+            detailLabel: detailLabel,
+            detailText: detailText,
+            iconName: iconName,
+            actionKindCode: actionKindCode,
+            targetPath: targetPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    private static func decodeActionCardUI(
+        _ data: Data,
+        depth: Int,
+        title: inout String,
+        body: inout String,
+        allowLabel: inout String,
+        denyLabel: inout String,
+        warningText: inout String?,
+        detailLabel: inout String?,
+        detailText: inout String?,
+        iconName: inout String?
+    ) {
+        _ = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 2:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    title = string
+                }
+            case 3:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    body = string
+                }
+            case 7:
+                guard case .bytes(let range) = value,
+                      let button = nestedSlice(data, range: range) else { return }
+                allowLabel = decodeActionCardButtonLabel(button, depth: depth + 1) ?? allowLabel
+            case 9:
+                guard case .bytes(let range) = value,
+                      let button = nestedSlice(data, range: range) else { return }
+                denyLabel = decodeActionCardButtonLabel(button, depth: depth + 1) ?? denyLabel
+            case 11:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    warningText = trimmed.isEmpty ? nil : string
+                }
+            case 12:
+                guard case .bytes(let range) = value,
+                      let box = nestedSlice(data, range: range) else { return }
+                _ = parseNested(box, depth: depth + 1) { boxField, boxValue in
+                    guard case .bytes(let stringRange) = boxValue,
+                          let string = bestEffortUTF8(box, range: stringRange) else { return }
+                    let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if boxField == 2, !trimmed.isEmpty {
+                        detailLabel = trimmed
+                    } else if boxField == 3, !trimmed.isEmpty {
+                        detailText = string
+                    }
+                }
+            case 16:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    iconName = trimmed.isEmpty ? nil : trimmed
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private static func decodeActionCardButtonLabel(_ data: Data, depth: Int) -> String? {
+        var primary = ""
+        var fallback = ""
+        _ = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    primary = string
+                }
+            case 2:
+                guard case .bytes(let range) = value,
+                      let nested = nestedSlice(data, range: range) else { return }
+                _ = parseNested(nested, depth: depth + 1) { nestedField, nestedValue in
+                    if nestedField == 4, case .bytes(let stringRange) = nestedValue,
+                       let string = bestEffortUTF8(nested, range: stringRange) {
+                        fallback = string
+                    }
+                }
+            case 10:
+                break
+            default:
+                break
+            }
+        }
+        return firstNonEmpty([primary, fallback])
     }
 
     /// `BlockNode.f2` Images: `f1[]` Image.
@@ -1130,6 +1352,8 @@ enum ChatMessageProto {
         var toolCallId = ""
         var sourceURLs: [String] = []
         var phaseId = ""
+        var permissionNamespace: String?
+        var permissionName: String?
         let parsed = parseNested(data, depth: depth) { field, value in
             switch field {
             case 1:
@@ -1165,6 +1389,24 @@ enum ChatMessageProto {
                     let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty { sourceURLs.append(trimmed) }
                 }
+            case 8:
+                guard case .bytes(let range) = value,
+                      let permission = nestedSlice(data, range: range) else { return }
+                _ = parseNested(permission, depth: depth + 1) { permField, permValue in
+                    guard permField == 1, case .bytes(let innerRange) = permValue,
+                          let inner = nestedSlice(permission, range: innerRange) else { return }
+                    _ = parseNested(inner, depth: depth + 2) { innerField, innerValue in
+                        guard case .bytes(let stringRange) = innerValue,
+                              let string = bestEffortUTF8(inner, range: stringRange) else { return }
+                        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        if innerField == 1 {
+                            permissionNamespace = trimmed
+                        } else if innerField == 2 {
+                            permissionName = trimmed
+                        }
+                    }
+                }
             case 12:
                 if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
                     phaseId = string
@@ -1183,11 +1425,14 @@ enum ChatMessageProto {
             action: action.trimmingCharacters(in: .whitespacesAndNewlines),
             toolCallType: toolCallType,
             sourceURLs: sourceURLs,
-            phaseId: phaseId.trimmingCharacters(in: .whitespacesAndNewlines)
+            phaseId: phaseId.trimmingCharacters(in: .whitespacesAndNewlines),
+            permissionNamespace: permissionNamespace,
+            permissionName: permissionName
         )
         if call.toolCallId.isEmpty && call.toolExecutionId.isEmpty
             && call.name.isEmpty && call.summary.isEmpty
-            && call.explanation.isEmpty && call.action.isEmpty {
+            && call.explanation.isEmpty && call.action.isEmpty
+            && (call.permissionNamespace ?? "").isEmpty && (call.permissionName ?? "").isEmpty {
             return nil
         }
         return call
@@ -1571,7 +1816,105 @@ enum ChatMessageProto {
         if !call.phaseId.isEmpty {
             ProtobufWireWriter.appendString(12, call.phaseId, to: &data)
         }
+        let permissionNamespace = call.permissionNamespace ?? ""
+        let permissionName = call.permissionName ?? ""
+        if !permissionNamespace.isEmpty || !permissionName.isEmpty {
+            var inner = Data()
+            if let namespace = call.permissionNamespace, !namespace.isEmpty {
+                ProtobufWireWriter.appendString(1, namespace, to: &inner)
+            }
+            if let name = call.permissionName, !name.isEmpty {
+                ProtobufWireWriter.appendString(2, name, to: &inner)
+            }
+            var permission = Data()
+            ProtobufWireWriter.appendBytes(1, inner, to: &permission)
+            ProtobufWireWriter.appendBytes(8, permission, to: &data)
+        }
         return data
+    }
+
+    static func encodeActionCardBlockForTesting(
+        cardID: String,
+        title: String,
+        body: String,
+        allowLabel: String,
+        denyLabel: String,
+        warningText: String? = nil,
+        detailIcon: String? = nil,
+        detailLabel: String? = nil,
+        detailText: String? = nil,
+        iconName: String? = nil,
+        stateFlag: UInt64? = nil,
+        actionKindCode: UInt64? = nil,
+        targetPath: String? = nil,
+        allowResolved: String? = nil,
+        denyResolved: String? = nil
+    ) -> Data {
+        var cardIDMsg = Data()
+        ProtobufWireWriter.appendString(1, cardID, to: &cardIDMsg)
+
+        var allow = Data()
+        ProtobufWireWriter.appendString(1, allowLabel, to: &allow)
+        if let allowResolved {
+            ProtobufWireWriter.appendString(10, allowResolved, to: &allow)
+        }
+        var deny = Data()
+        ProtobufWireWriter.appendString(1, denyLabel, to: &deny)
+        if let denyResolved {
+            ProtobufWireWriter.appendString(10, denyResolved, to: &deny)
+        }
+
+        var ui = Data()
+        ProtobufWireWriter.appendString(2, title, to: &ui)
+        ProtobufWireWriter.appendString(3, body, to: &ui)
+        ProtobufWireWriter.appendBytes(7, allow, to: &ui)
+        ProtobufWireWriter.appendBytes(9, deny, to: &ui)
+        if let stateFlag {
+            ProtobufWireWriter.appendVarintField(10, stateFlag, to: &ui)
+        }
+        if let warningText {
+            ProtobufWireWriter.appendString(11, warningText, to: &ui)
+        }
+        if detailIcon != nil || detailLabel != nil || detailText != nil {
+            var box = Data()
+            if let detailIcon {
+                ProtobufWireWriter.appendString(1, detailIcon, to: &box)
+            }
+            if let detailLabel {
+                ProtobufWireWriter.appendString(2, detailLabel, to: &box)
+            }
+            if let detailText {
+                ProtobufWireWriter.appendString(3, detailText, to: &box)
+            }
+            ProtobufWireWriter.appendBytes(12, box, to: &ui)
+        }
+        if let iconName {
+            ProtobufWireWriter.appendString(16, iconName, to: &ui)
+        }
+
+        var payload = Data()
+        ProtobufWireWriter.appendBytes(2, cardIDMsg, to: &payload)
+        ProtobufWireWriter.appendBytes(154, ui, to: &payload)
+        if actionKindCode != nil || targetPath != nil {
+            var metadata = Data()
+            if let actionKindCode {
+                ProtobufWireWriter.appendVarintField(1, actionKindCode, to: &metadata)
+            }
+            if let targetPath {
+                var pathMsg = Data()
+                ProtobufWireWriter.appendString(1, targetPath, to: &pathMsg)
+                ProtobufWireWriter.appendBytes(2, pathMsg, to: &metadata)
+            }
+            ProtobufWireWriter.appendBytes(166, metadata, to: &payload)
+        }
+
+        var block = Data()
+        ProtobufWireWriter.appendBytes(1, payload, to: &block)
+        var treeBlock = Data()
+        ProtobufWireWriter.appendBytes(24, block, to: &treeBlock)
+        var tree = Data()
+        ProtobufWireWriter.appendBytes(1, treeBlock, to: &tree)
+        return tree
     }
 
     static func encodeImagesBlockForTesting(

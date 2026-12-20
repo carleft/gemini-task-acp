@@ -703,7 +703,9 @@ private final class NormalizedParagraphDriver: AgentDriver {
             dbCompletion: streaming ? .streaming : .complete
         )
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -788,7 +790,9 @@ private final class HoldbackReflowDriver: AgentDriver {
             dbCompletion: .complete
         )
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
