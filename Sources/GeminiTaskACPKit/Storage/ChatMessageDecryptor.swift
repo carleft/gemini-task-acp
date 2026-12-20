@@ -50,6 +50,9 @@ struct DBReplySnapshot: Equatable {
     var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
     var protoTimestamp: UInt64? = nil
     var turnPairUserUUID: String = ""
+    var remyDisplayTruncated: Bool = false
+    var toolCallsDisplayTruncated: Bool = false
+    var topLevelFieldsTruncated: Bool = false
 
     /// Non-nil only while the latest action card is waiting on a user decision.
     var pendingActionCard: DecodedActionCard? {
@@ -78,7 +81,7 @@ struct DBReplySnapshot: Equatable {
                 "\(key):\(topLevelVarints[key] ?? 0)"
             }.joined(separator: ",")
         }
-        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) toolCalls=\(remyToolCalls.count) images=\(generatedImages.count) actionCards=\(actionCards.count) pendingCard=\(pendingActionCard == nil ? 0 : 1) taskComplete=\(remyTaskComplete ? 1 : 0) f52=\(followUpSuggestions?.items.count ?? 0) f61=\(documentArtifacts.count) sources=\(webSources.count) unkF19=\(unhandledFieldToken) v=\(varintsSummary)"
+        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) toolCalls=\(remyToolCalls.count) images=\(generatedImages.count) actionCards=\(actionCards.count) pendingCard=\(pendingActionCard == nil ? 0 : 1) taskComplete=\(remyTaskComplete ? 1 : 0) f52=\(followUpSuggestions?.items.count ?? 0) f61=\(documentArtifacts.count) sources=\(webSources.count) unkF19=\(unhandledFieldToken) truncR=\(remyDisplayTruncated ? 1 : 0) truncT=\(toolCallsDisplayTruncated ? 1 : 0) truncF=\(topLevelFieldsTruncated ? 1 : 0) v=\(varintsSummary)"
     }
 }
 
@@ -196,7 +199,7 @@ struct DecryptCheckReport: Equatable {
 }
 
 /// Per-row decoded cache entry. Holds plaintext in memory only.
-private struct CachedDecodedRow {
+struct CachedDecodedRow {
     var chatUUID: String
     var pk: Int64
     var opt: Int
@@ -244,6 +247,9 @@ private struct CachedDecodedRow {
     var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
     var protoTimestamp: UInt64? = nil
     var turnPairUserUUID: String = ""
+    var remyDisplayTruncated: Bool = false
+    var toolCallsDisplayTruncated: Bool = false
+    var topLevelFieldsTruncated: Bool = false
 }
 
 private struct CachedDecryptEntry {
@@ -432,7 +438,7 @@ final class ChatMessageDecryptor {
             if decodedRows.isEmpty {
                 return .noNewRow(userRowConfirmed: matchedUserMeta != nil)
             }
-            return .decrypted(combine(decodedRows))
+            return .decrypted(Self.combine(decodedRows))
         } catch {
             return classify(error)
         }
@@ -458,11 +464,11 @@ final class ChatMessageDecryptor {
             }
             invalidateCacheIfStoreChanged()
             if let cached = cachedRow(pk: encrypted.pk, opt: encrypted.opt) {
-                return .decrypted(combine([cached]))
+                return .decrypted(Self.combine([cached]))
             }
             let decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID ?? "")
             storeCache(decoded)
-            return .decrypted(combine([decoded]))
+            return .decrypted(Self.combine([decoded]))
         } catch {
             return classify(error)
         }
@@ -625,11 +631,14 @@ final class ChatMessageDecryptor {
             webSourcesFromFallbackOnly: decoded.webSourcesFromFallbackOnly,
             unhandledMessageTreeFields: decoded.unhandledMessageTreeFields,
             protoTimestamp: decoded.timestamp,
-            turnPairUserUUID: decoded.turnPairUserUUID
+            turnPairUserUUID: decoded.turnPairUserUUID,
+            remyDisplayTruncated: decoded.remyDisplayTruncated,
+            toolCallsDisplayTruncated: decoded.toolCallsDisplayTruncated,
+            topLevelFieldsTruncated: decoded.topLevelFieldsTruncated
         )
     }
 
-    private func combine(_ rows: [CachedDecodedRow]) -> DBReplySnapshot {
+    static func combine(_ rows: [CachedDecodedRow]) -> DBReplySnapshot {
         let latest = rows[rows.count - 1]
         // Per-row normalization (cached on decode) prevents an unclosed fence in one row
         // from suppressing breaks in subsequent rows when rows are joined.
@@ -739,7 +748,10 @@ final class ChatMessageDecryptor {
             webSources: webSources,
             unhandledMessageTreeFields: unhandledMessageTreeFields,
             protoTimestamp: latest.protoTimestamp,
-            turnPairUserUUID: latest.turnPairUserUUID
+            turnPairUserUUID: latest.turnPairUserUUID,
+            remyDisplayTruncated: rows.contains(where: \.remyDisplayTruncated),
+            toolCallsDisplayTruncated: rows.contains(where: \.toolCallsDisplayTruncated),
+            topLevelFieldsTruncated: rows.contains(where: \.topLevelFieldsTruncated)
         )
     }
 
@@ -946,7 +958,7 @@ final class ChatMessageDecryptor {
         }.joined(separator: ",")
     }
 
-    private func combinedThoughtText(_ rows: [CachedDecodedRow]) -> String {
+    private static func combinedThoughtText(_ rows: [CachedDecodedRow]) -> String {
         var lines: [String] = []
         var seen: Set<String> = []
         for row in rows {
