@@ -10,6 +10,7 @@ Encyclopedia reference for the locally installed Gemini macOS client. Live AX va
 4. [Sidebar AX structure and conversation targeting](#4-sidebar-ax-structure-and-conversation-targeting)
 5. [Main content area](#5-main-content-area)
 6. [Interactive cards, approval popovers, status copy, and noise filters](#6-interactive-cards-approval-popovers-status-copy-and-noise-filters)
+    - [6.6 Generated image cards](#66-generated-image-cards)
 7. [Engineering quick reference](#7-engineering-quick-reference)
 
 ---
@@ -586,6 +587,8 @@ These are not localization keys.
 | `content` | AXColumn | Message table column. |
 | `ListColumn` | AXColumn | Sidebar outline column. |
 | `ImageGenerationCell.ImageView` | AXButton | Generated image; flatter snapshot. |
+| `tab_stop_rich_image_card_*` | AXButton | Generated image card on 1.159.4. See §6.6. |
+| `rich_image_card_*` | AXButton | Fallback generated-image card identifier. |
 | `your_gemini_presence_spark` | AXButton | Presence; flatter snapshot. |
 | `tab_stop_Allow` / `Cancel` / `Skip` | AXButton | Card decisions (older / card UI). |
 
@@ -629,6 +632,29 @@ Previously observed read-only on a logged-out Gemini.app window. Strings still m
 | Access denied (`LOGIN_ACCESS_DENIED_TITLE`) | `Gemini isn’t available for this account` | `此账号无法使用 Gemini` |
 
 There is no composer (`AXTextArea`) on the signed-out screen. `LiveGeminiAXDriver` checks for it before creating a task, so dispatch fails fast with `Gemini.app 尚未登录…` instead of the generic `新建对话后没有进入可输入状态`. `doctor` reports `登录: 未登录` and `ready: false`.
+
+### 6.6 Generated image cards
+
+Live 1.159.4 generated-image chrome. Identifiers and action names only; no prompt text, chat ids, or image bytes.
+
+| Item | Value |
+| --- | --- |
+| Card | `AXButton`, `AXIdentifier` prefix `tab_stop_rich_image_card_` (example shape `tab_stop_rich_image_card_0`) |
+| Fallback id | prefix `rich_image_card_` |
+| `AXDescription` | image prompt / description placeholder `<image-prompt>` |
+| Related ids | `rich_image_*`, `image_gen_overlay_*` |
+
+`AXActionNames` on the card are SwiftUI custom actions with literal newline separators. `AXUIElementCopyActionDescription` returns the localized label. Observed English names:
+
+| Raw action shape | `AXUIElementCopyActionDescription` |
+| --- | --- |
+| `Name:Copy image\nTarget:0x0\nSelector:(null)` | `Copy image` |
+| `Name:Download image\nTarget:0x0\nSelector:(null)` | `Download image` |
+| `Name:Share image\nTarget:0x0\nSelector:(null)` | `Share image` |
+| `Name:Animate image\nTarget:0x0\nSelector:(null)` | `Animate image` |
+| `Name:Edit image\nTarget:0x0\nSelector:(null)` | `Edit image` |
+
+The card exposes 9 custom actions in total; the remaining names follow the same `Name:…\nTarget:0x0\nSelector:(null)` pattern. Chinese UI uses `复制图片` for the copy action. `AXUIElementPerformAction(card, rawCopyImageAction)` is the sanctioned way to place the full-resolution image on `NSPasteboard.general`.
 
 ---
 
