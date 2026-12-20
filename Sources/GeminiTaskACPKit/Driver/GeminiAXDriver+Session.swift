@@ -333,7 +333,10 @@ extension LiveGeminiAXDriver {
         var discovered = [start]
         var seen = start
         for _ in 0..<8 {
-            guard axPress(next) == .success else { break }
+            let pressed = preservingFocus("probeModels") {
+                axPress(next) == .success
+            }
+            guard pressed else { break }
             cache.cachedModelName = nil
             var updated = seen
             let changed = waitUntil(1.2, intervalUs: 25_000) {
@@ -377,9 +380,7 @@ extension LiveGeminiAXDriver {
         return SessionPreparationResult(availableModels: discovered, currentModel: finalModel)
     }
     func selectModelIfNeeded(application: AXUIElement, window: AXUIElement, target: String) throws {
-        try preservingFocus("selectModelIfNeeded", settleMs: 60) {
-            try selectModelIfNeededImpl(application: application, window: window, target: target)
-        }
+        try selectModelIfNeededImpl(application: application, window: window, target: target)
     }
 
     private func selectModelIfNeededImpl(application: AXUIElement, window: AXUIElement, target: String) throws {
@@ -394,7 +395,9 @@ extension LiveGeminiAXDriver {
         }
         var seen = current
         for _ in 0..<8 {
-            _ = axPress(next)
+            preservingFocus("selectModelIfNeeded", settleMs: 60) {
+                _ = axPress(next)
+            }
             cache.cachedModelName = nil
             var updated = seen
             _ = waitUntil(1.2, intervalUs: 25_000) {

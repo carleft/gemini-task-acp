@@ -9,8 +9,7 @@ enum ImageExportSupport {
     static let pngSoftLimit = 12 * 1024 * 1024
     static let jpegQuality = 0.90
     static let cardPollSeconds: TimeInterval = 4
-    static let inactivePasteboardWaitSeconds: TimeInterval = 2.5
-    static let postActivatePasteboardWaitSeconds: TimeInterval = 1.5
+    static let copyRetryDelaySeconds: TimeInterval = 0.20
     static let defaultTimeoutMs = 15_000
     static let pollIntervalSeconds: TimeInterval = 0.10
     static let maxImageDimensionPx = 16_384
@@ -340,6 +339,50 @@ enum ImageExportSupport {
         }
         pasteboard.writeObjects(objects)
     }
+
+    /// Runs the copy action in pure background and polls for the pasted result until `deadline`.
+    ///
+    /// There is no activation path in here. The action is performed as-is (once, or twice after a
+    /// short delay when the first `AXUIElementPerformAction` fails), then the pasteboard is polled
+    /// for the whole remaining budget so Gemini's first uncached `DownloadGeneratedImage` RPC
+    /// (observed 6–13 s) can land while another app stays frontmost. The caller wraps only the
+    /// short action call in `preservingFocus` as a defensive net.
+    static func copyImageInPureBackground<T>(
+        deadline: Date,
+        pollInterval: TimeInterval = pollIntervalSeconds,
+        retryDelay: TimeInterval = copyRetryDelaySeconds,
+        now: () -> Date = { Date() },
+        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        shouldCancel: () -> Bool,
+        performCopy: () -> Bool,
+        readResult: () -> T?
+    ) -> T? {
+        guard !shouldCancel(), now() < deadline else { return nil }
+        if !performCopy() {
+            if shouldCancel() { return nil }
+            if let result = readResult() { return result }
+            var remainingRetry = min(retryDelay, deadline.timeIntervalSince(now()))
+            while remainingRetry > 0 {
+                if shouldCancel() { return nil }
+                if let result = readResult() { return result }
+                let step = min(pollInterval, remainingRetry)
+                sleep(step)
+                remainingRetry -= step
+            }
+            guard !shouldCancel(), now() < deadline else { return nil }
+            if let result = readResult() { return result }
+            _ = performCopy()
+        }
+        while now() < deadline {
+            if shouldCancel() { return nil }
+            if let result = readResult() { return result }
+            let remaining = deadline.timeIntervalSince(now())
+            if remaining <= 0 { break }
+            sleep(min(pollInterval, remaining))
+        }
+        if shouldCancel() { return nil }
+        return readResult()
+    }
 }
 
 extension LiveGeminiAXDriver {
@@ -371,16 +414,12 @@ extension LiveGeminiAXDriver {
                 return nil
             }
             if shouldCancel() { return nil }
-            let geminiPID = context.app.processIdentifier
-            let geminiWasActive = NSWorkspace.shared.frontmostApplication?.processIdentifier == geminiPID
             return copyImageFromCard(
                 selected.element,
                 cardIdentifier: selected.candidate.identifier,
                 started: started,
                 globalDeadline: globalDeadline,
-                shouldCancel: shouldCancel,
-                geminiPID: geminiPID,
-                geminiWasActive: geminiWasActive
+                shouldCancel: shouldCancel
             )
         } catch {
             return nil
@@ -484,9 +523,7 @@ extension LiveGeminiAXDriver {
         cardIdentifier: String,
         started: Date,
         globalDeadline: Date,
-        shouldCancel: @escaping () -> Bool,
-        geminiPID: pid_t,
-        geminiWasActive: Bool
+        shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
         let names = axActionNames(card)
         let descriptions = names.map { axActionDescription(card, $0) }
@@ -494,14 +531,16 @@ extension LiveGeminiAXDriver {
             return nil
         }
 
-        ImageExportSupport.clipboardLock.lock()
-        defer { ImageExportSupport.clipboardLock.unlock() }
-
         let pasteboard = NSPasteboard.general
+        ImageExportSupport.clipboardLock.lock()
         let snapshot = ImageExportSupport.snapshotPasteboard(pasteboard)
         let snapshotChangeCount = pasteboard.changeCount
+        ImageExportSupport.clipboardLock.unlock()
+
         var mutatedByCopyChangeCount: Int?
         defer {
+            ImageExportSupport.clipboardLock.lock()
+            defer { ImageExportSupport.clipboardLock.unlock() }
             if ImageExportSupport.shouldRestorePasteboard(
                 snapshot: snapshot,
                 mutatedByCopyChangeCount: mutatedByCopyChangeCount,
@@ -519,6 +558,8 @@ extension LiveGeminiAXDriver {
         }
 
         func tryReadCopiedImage() -> ExportedGeneratedImage? {
+            ImageExportSupport.clipboardLock.lock()
+            defer { ImageExportSupport.clipboardLock.unlock() }
             let current = pasteboard.changeCount
             if current < snapshotChangeCount || current == snapshotChangeCount {
                 return nil
@@ -546,64 +587,24 @@ extension LiveGeminiAXDriver {
             )
         }
 
-        func pollUntil(_ deadline: Date) -> ExportedGeneratedImage? {
-            while Date() < deadline {
-                if shouldCancel() { return nil }
-                if pasteboard.changeCount > snapshotChangeCount + 1 {
-                    mutatedByCopyChangeCount = nil
-                    return nil
+        return ImageExportSupport.copyImageInPureBackground(
+            deadline: globalDeadline,
+            // A foreign pasteboard write (or user copy) beyond our single mutation ends the wait early.
+            shouldCancel: {
+                if shouldCancel() { return true }
+                ImageExportSupport.clipboardLock.lock()
+                let foreign = pasteboard.changeCount > snapshotChangeCount + 1
+                ImageExportSupport.clipboardLock.unlock()
+                return foreign
+            },
+            performCopy: {
+                preservingFocus("exportGeneratedImage") {
+                    AXUIElementPerformAction(card, rawAction as CFString) == .success
                 }
-                if let exported = tryReadCopiedImage() {
-                    return exported
-                }
-                Thread.sleep(forTimeInterval: ImageExportSupport.pollIntervalSeconds)
+            },
+            readResult: {
+                tryReadCopiedImage()
             }
-            if pasteboard.changeCount > snapshotChangeCount + 1 {
-                mutatedByCopyChangeCount = nil
-                return nil
-            }
-            return tryReadCopiedImage()
-        }
-
-        let initialPerform = AXUIElementPerformAction(card, rawAction as CFString)
-        let performSucceeded = initialPerform == .success
-        let firstPhaseEnd = min(
-            Date().addingTimeInterval(ImageExportSupport.inactivePasteboardWaitSeconds),
-            globalDeadline
         )
-        if let exported = pollUntil(firstPhaseEnd) {
-            return exported
-        }
-        if shouldCancel() { return nil }
-
-        let unchangedBoard = pasteboard.changeCount == snapshotChangeCount
-        let plentyOfTimeRemaining = globalDeadline.timeIntervalSinceNow > ImageExportSupport.postActivatePasteboardWaitSeconds
-        let needsActivationRetry = !performSucceeded
-            || (!geminiWasActive && unchangedBoard && plentyOfTimeRemaining)
-        guard needsActivationRetry, globalDeadline.timeIntervalSinceNow > 0 else {
-            return nil
-        }
-
-        return preservingFocus("exportGeneratedImage", settleMs: 40) {
-            if !geminiWasActive {
-                FocusGuard.shared.activatePIDHandler(geminiPID)
-                Thread.sleep(forTimeInterval: 0.12)
-            }
-            if !performSucceeded {
-                _ = AXUIElementPerformAction(card, rawAction as CFString)
-            } else {
-                let reperformDeadline = min(
-                    Date().addingTimeInterval(ImageExportSupport.postActivatePasteboardWaitSeconds),
-                    globalDeadline
-                )
-                if let exported = pollUntil(reperformDeadline) {
-                    return exported
-                }
-                if pasteboard.changeCount == snapshotChangeCount {
-                    _ = AXUIElementPerformAction(card, rawAction as CFString)
-                }
-            }
-            return pollUntil(globalDeadline)
-        }
     }
 }

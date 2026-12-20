@@ -52,6 +52,11 @@ final class ToolCallImageTests {
         try testMidTurnAXMissDeferredAndRetryLogTokens()
         try testTerminalFailureFlushesDeferredImageOnce()
         testT3DuplicateImageDropDoesNotMarkAnswerStarted()
+        testPureBackgroundCopyWaitsFullDeadlineForSlowFirstTimeRPC()
+        testPureBackgroundCopyRetriesFailedActionOnceInPureBackground()
+        testPureBackgroundCopyGivesUpAtDeadlineWithoutExtraPerform()
+        testPureBackgroundCopyCancelsBeforePerformAndDuringPoll()
+        try testImageExportSourceKeepsPureBackgroundCopyPath()
     }
 
     func testFindCopyImageActionMatchesLocalizedAndMultilineNames() {
@@ -1601,6 +1606,219 @@ final class ToolCallImageTests {
         let late = t3.present([.thoughtDelta(line: "Still planning", isAppend: false)], obsSeq: 2)
         XCTAssertFalse(late.decisions.contains { $0.reason == "late_thought_after_answer" })
         XCTAssertTrue(late.events.contains { if case .thought = $0 { return true }; return false })
+    }
+
+    func testPureBackgroundCopyWaitsFullDeadlineForSlowFirstTimeRPC() {
+        var clock = Date(timeIntervalSinceReferenceDate: 1_000)
+        let start = clock
+        var performs = 0
+        let result = ImageExportSupport.copyImageInPureBackground(
+            deadline: start.addingTimeInterval(15),
+            now: { clock },
+            sleep: { clock = clock.addingTimeInterval($0) },
+            shouldCancel: { false },
+            performCopy: {
+                performs += 1
+                return true
+            },
+            readResult: { () -> String? in
+                clock.timeIntervalSince(start) >= 6.5 ? "public.tiff" : nil
+            }
+        )
+        XCTAssertEqual(result, "public.tiff")
+        XCTAssertEqual(performs, 1)
+        XCTAssertTrue(
+            clock.timeIntervalSince(start) >= 6.5,
+            "poll must outlast a first-time DownloadGeneratedImage RPC instead of the old 2.5 s window"
+        )
+    }
+
+    func testPureBackgroundCopyRetriesFailedActionOnceInPureBackground() {
+        var clock = Date(timeIntervalSinceReferenceDate: 2_000)
+        let start = clock
+        var performs = 0
+        var sleeps: [TimeInterval] = []
+        var performTimes: [TimeInterval] = []
+        let result = ImageExportSupport.copyImageInPureBackground(
+            deadline: start.addingTimeInterval(15),
+            now: { clock },
+            sleep: { interval in
+                sleeps.append(interval)
+                clock = clock.addingTimeInterval(interval)
+            },
+            shouldCancel: { false },
+            performCopy: {
+                performs += 1
+                performTimes.append(clock.timeIntervalSince(start))
+                return performs > 1
+            },
+            readResult: { () -> String? in
+                performs >= 2 ? "public.tiff" : nil
+            }
+        )
+        XCTAssertEqual(result, "public.tiff")
+        XCTAssertEqual(performs, 2)
+        XCTAssertEqual(ImageExportSupport.copyRetryDelaySeconds, 0.20)
+        XCTAssertTrue(
+            abs(sleeps.reduce(0, +) - ImageExportSupport.copyRetryDelaySeconds) < 1e-6,
+            "retry delay is sliced by poll interval without blocking cancellation checks"
+        )
+        XCTAssertEqual(performTimes.count, 2)
+        if performTimes.count == 2 {
+            let gap = performTimes[1] - performTimes[0]
+            XCTAssertTrue(
+                abs(gap - ImageExportSupport.copyRetryDelaySeconds) < 1e-6,
+                "retry must wait a short delay, not activate anything"
+            )
+        }
+    }
+
+    func testPureBackgroundCopyGivesUpAtDeadlineWithoutExtraPerform() {
+        var clock = Date(timeIntervalSinceReferenceDate: 3_000)
+        let start = clock
+        var performs = 0
+        let result = ImageExportSupport.copyImageInPureBackground(
+            deadline: start.addingTimeInterval(15),
+            now: { clock },
+            sleep: { clock = clock.addingTimeInterval($0) },
+            shouldCancel: { false },
+            performCopy: {
+                performs += 1
+                return true
+            },
+            readResult: { () -> String? in nil }
+        )
+        XCTAssertNil(result)
+        XCTAssertEqual(performs, 1)
+        let elapsed = clock.timeIntervalSince(start)
+        XCTAssertTrue(abs(elapsed - 15.0) < 1e-6, "poll should consume the full deadline")
+    }
+
+    func testPureBackgroundCopySkipsSecondPerformWhenFirstFailsButPasteboardAlreadyHasImage() {
+        var clock = Date(timeIntervalSinceReferenceDate: 3_100)
+        let start = clock
+        var performs = 0
+        let result = ImageExportSupport.copyImageInPureBackground(
+            deadline: start.addingTimeInterval(15),
+            now: { clock },
+            sleep: { clock = clock.addingTimeInterval($0) },
+            shouldCancel: { false },
+            performCopy: {
+                performs += 1
+                return false
+            },
+            readResult: { () -> String? in
+                performs >= 1 ? "public.tiff" : nil
+            }
+        )
+        XCTAssertEqual(result, "public.tiff")
+        XCTAssertEqual(performs, 1)
+    }
+
+    func testPureBackgroundCopyCancelsDuringRetrySleepWithoutSecondPerform() {
+        var clock = Date(timeIntervalSinceReferenceDate: 3_200)
+        let start = clock
+        var performs = 0
+        let result = ImageExportSupport.copyImageInPureBackground(
+            deadline: start.addingTimeInterval(15),
+            retryDelay: 0.20,
+            now: { clock },
+            sleep: { clock = clock.addingTimeInterval($0) },
+            shouldCancel: { clock.timeIntervalSince(start) >= 0.05 },
+            performCopy: {
+                performs += 1
+                return false
+            },
+            readResult: { () -> String? in nil }
+        )
+        XCTAssertNil(result)
+        XCTAssertEqual(performs, 1)
+        XCTAssertTrue(clock.timeIntervalSince(start) < ImageExportSupport.copyRetryDelaySeconds)
+    }
+
+    func testPureBackgroundCopyNeverRetriesWhenFirstPerformSucceeds() {
+        var clock = Date(timeIntervalSinceReferenceDate: 3_300)
+        let start = clock
+        var performs = 0
+        let result = ImageExportSupport.copyImageInPureBackground(
+            deadline: start.addingTimeInterval(15),
+            now: { clock },
+            sleep: { clock = clock.addingTimeInterval($0) },
+            shouldCancel: { false },
+            performCopy: {
+                performs += 1
+                return true
+            },
+            readResult: { () -> String? in
+                clock.timeIntervalSince(start) >= 0.30 ? "public.tiff" : nil
+            }
+        )
+        XCTAssertEqual(result, "public.tiff")
+        XCTAssertEqual(performs, 1)
+    }
+
+    func testPureBackgroundCopyCancelsBeforePerformAndDuringPoll() {
+        var clock = Date(timeIntervalSinceReferenceDate: 4_000)
+        let start = clock
+        var performs = 0
+        let neverStarted = ImageExportSupport.copyImageInPureBackground(
+            deadline: start.addingTimeInterval(15),
+            now: { clock },
+            sleep: { clock = clock.addingTimeInterval($0) },
+            shouldCancel: { true },
+            performCopy: {
+                performs += 1
+                return true
+            },
+            readResult: { () -> String? in "public.tiff" }
+        )
+        XCTAssertNil(neverStarted)
+        XCTAssertEqual(performs, 0)
+
+        var laterClock = Date(timeIntervalSinceReferenceDate: 5_000)
+        let laterStart = laterClock
+        var laterPerforms = 0
+        let stoppedMidPoll = ImageExportSupport.copyImageInPureBackground(
+            deadline: laterStart.addingTimeInterval(15),
+            now: { laterClock },
+            sleep: { laterClock = laterClock.addingTimeInterval($0) },
+            shouldCancel: { laterClock.timeIntervalSince(laterStart) >= 1.0 },
+            performCopy: {
+                laterPerforms += 1
+                return true
+            },
+            readResult: { () -> String? in nil }
+        )
+        XCTAssertNil(stoppedMidPoll)
+        XCTAssertEqual(laterPerforms, 1)
+        XCTAssertTrue(laterClock.timeIntervalSince(laterStart) >= 1.0)
+        XCTAssertTrue(laterClock.timeIntervalSince(laterStart) < 15)
+    }
+
+    func testImageExportSourceKeepsPureBackgroundCopyPath() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let source = try String(
+            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Driver/GeminiAXDriver+ImageExport.swift"),
+            encoding: .utf8
+        )
+        let forbidden = [
+            "activatePIDHandler",
+            ".activate(",
+            "frontmostApplication",
+            "FocusGuard",
+            "needsActivationRetry",
+            "geminiWasActive",
+            "inactivePasteboardWaitSeconds",
+            "postActivatePasteboardWaitSeconds",
+        ]
+        for token in forbidden {
+            XCTAssertFalse(source.contains(token), "ImageExport contains \(token)")
+        }
+        XCTAssertTrue(source.contains("preservingFocus(\"exportGeneratedImage\")"), "perform call keeps the focus net")
+        XCTAssertTrue(source.contains("copyImageInPureBackground"), "pure-background copy loop is used")
     }
 
     func testMergeImagesPrefersGenerationBlockAndKeepsAlt() {
