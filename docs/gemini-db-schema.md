@@ -460,25 +460,38 @@ Fields absent from all 57 rows: `f4`, `f6`–`f8`, `f11`, `f12`, `f14`–`f18`, 
 
 ### 3.5 MessageTree f19 block taxonomy
 
-`f19` is `Assistant_Mobile_Robin_MessageTree` (`{f1: repeated Assistant_Mobile_Robin_BlockNode}`). In the 71-assistant / 70-user snapshot (141 messages), 71 assistant rows produced 606 blocks. Each block is a oneof wrapper: exactly one of the following sub-fields is present. Counts are `occurrences / messages` over the 71 assistant rows; `—` marks schema-known fields not observed in that snapshot.
+`f19` is `Assistant_Mobile_Robin_MessageTree` (`{f1: repeated Assistant_Mobile_Robin_BlockNode}`). Re-verified across a 102-row assistant snapshot (superseding earlier tentative labels from the 71-row scan). Each block is a oneof wrapper: exactly one of the following sub-fields is present. Counts are `occurrences / messages`; `—` marks schema-known fields not observed in that snapshot.
 
 | Block field | Occ / Msgs | Sub-structure / official message | Meaning |
 | --- | --- | --- | --- |
 | `f1` | 356 / 68 | `{f1: {f1: {f1: text 6–532, f2: {f1: varint code, f2: varint code, f3: {f1: {f5: 2/3}, f8, f9, ...}}}}, f2: 2/3/4}` | Status / progress line block |
 | `f2` | 1 / 1 | `images` (`Images`), 401 B — see below | Image reference block (`Images.Image`) |
-| `f3` | 84 / 46 | `{f1: {f1: {f1: {f1: {f1: text, f2: ...}}}, f2: 1}}` | Tool-call block |
+| `f3` | 84 / 46 | `{f1: {f1: {f1: {f1: {f1: text, f2: ...}}}, f2: 1}}` | **Formatted rich paragraph with inline style spans** (NOT a tool-call block) |
 | `f4` | 48 / 33 | `{f1: {f1: {f1: {f1: ..., f2: ...}, f3: {f1: ..., f2: 2}, f4: ...}}, f2: 1/3/5, f3: 1-char token, f4: 1}` | Markdown bullet-list block (checked live rows `pk=459, 456, 453, 450` are lists, NOT consent cards) |
-| `f5` | 17 / 14 | `{f1: text (69–8,370 chars), f2: token (4–8 chars)}` | Web/source result block |
-| `f6` | 16 / 15 | `{f1: {f1: {f1: {f1: {f1: ...}}}, f2: 1}}` | Nested result block |
-| `f10` | 1 / 1 | `{f1: {f1: {f1: {f1: text 246, f2: ...}}}}` | One-off rich block |
-| `f18` | 3 / 3 | `{f1: {f5: {f2: ..., f3: ..., f4: ...}}, f2: 32-char token}`, 25–173 KB | Vector/canvas drawing artifact — RGBA uint32 colors, gradient stops, geometry floats, opaque non-raster blobs, 0 raster magic bytes; **NOT** a generated bitmap |
+| `f5` | 17 / 14 | `{f1: code string (69–8,370 chars), f2: lang token (4–8 chars)}` | **Fenced code block mirror** `{f1: code, f2: lang}` (NOT web/source results) |
+| `f6` | 16 / 15 | `{f1: {f1: {f1: {f1: {f1: ...}}}, f2: 1}}` | Nested prose/result mirror block |
+| `f10` | 1 / 1 | `{f1: {f1: {f1: {f1: text 246, f2: ...}}}}` | **Cited/callout prose paragraph mirror** (`SELECTED_SOURCE` span referencing top-level `f22.f1`) |
+| `f18` | 3 / 3 | `{f1: {f5: {f2: ..., f3: ..., f4: ...}}, f2: 32-char token}`, 25–173 KB | **Opaque YouTube Elements UI widget** (`questionnaire.eml` / `elicitations.eml`; NOT a vector drawing or raster bitmap) |
 | `f21` | — | `image_generation_block` (`ImageGenerationBlock`) | Generated image block (`f21.f1` carries `f10` `im_...` ID and `f11.f1` `image_generation_content/...` URL; see below) |
 | `f24` | 1 / 1 | `action_card_content` (`{f1: {f2: {f1: url}, f154: {f2, f3, f7, f9, f10=1, f11, f12, f16}, f166: {f1: 2|5, f2: {f1: path}}}}`), 1,357 B | **Blocking action / consent card** (folder access, command execution; see below) — NOT an image payload |
-| `f31` | 9 / 9 | `{f1: {f32: {f1: {f18: ...}, f2: {f7}, f3: big, f4: 2}}, f3: 2}` | Nested sub-agent/activity block |
+| `f31` | 9 / 9 | `{f1: {f32: {f1: {f18: ...}, f2: {f7}, f3: big, f4: 2}}, f3: 2}` | **Opaque `robin_button.eml` UI chrome** ("Sources" button paired 1:1 with top-level `f22`) |
 | `f33` | 62 / 62 | `{f1: {f10: {f1: repeated steps, f2: 1, f3: 247,832}}, f2: {f1: {f6: {f1: {f1: token, f2: token}}}}}` | Thinking-summary mirror block |
 | `f38` | — | `video_generation_block` | Video generation block (schema-known, not counted in snapshot) |
-| `f52` | 5 / 5 | `{f1: repeated {f1: {f1: label}, f2: prompt}, f3: {f1: header}}` | Post-answer follow-up suggestion chips on completed responses (`pk=400, 374, 370`), NOT blocking folder/command consent cards |
-| `f61` | 3 / 3 | `{f1: text 27, f2: {f1: text 180,163, f2: big, f3: 200, f5: 0, f6: 0, f7: 1, f8: 19-char token}, f3: text 1,535, f4: {f1: token 14}}`, 181,795 B | HTML slide/document artifact (embedded HTML + external URLs, not raster bytes) |
+| `f52` | 5 / 5 | `{f1: repeated {f1: {f1: label}, f2: prompt}, f3: {f1: header}}` | **Follow-up suggestion chips** (`f3.f1` header + repeated `f1 {f1.f1 label, f2 prompt}`) on completed responses (`pk=400, 374, 370`); **non-blocking** on completed turns, NOT consent cards |
+| `f61` | 3 / 3 | `{f1: title, f2: {f1: HTML, f2: big, f3: 200, f5: 0, f6: 0, f7: 1, f8: artifact_id}, f3: JSON, f4: {f1: category}}`, 181,795 B | **Interactive HTML document/canvas artifact** (`f1` title, `f2.f1` HTML, `f2.f8` artifact_id, `f3` JSON, `f4.f1` category; not raster bytes) |
+
+#### Top-level `f22` grounding sources & `f21.f7.f3.f6` search-step fallback
+
+- **Top-level `f22`** (12 rows / 150 occurrences in the 102-row empirical check): primary web/grounding sources (paired 1:1 with `f19.f1.f31` "Sources" button chrome). Includes both web-source entries and `f10` attachment variants, deduplicated via `f21` dedupeid.
+- **`f21.f7.f3.f6`** fallback: Google Search step detail inside completed `ThinkingState` steps (`f21.f7.f3`) serves as a secondary fallback when top-level `f22` sources are absent.
+
+#### Explicit `f19.f1` block guard classification
+
+| Category | Fields | Handling |
+| --- | --- | --- |
+| `handledMessageTreeFields` | `2, 13, 21, 24, 52, 61` | Explicitly decoded (`2` Images, `13` legacy tool consent, `21` ImageGenerationBlock, `24` action/consent card, `52` follow-up suggestion chips, `61` HTML document artifact) |
+| `knownIgnoredMessageTreeFields` | `1, 3, 4, 5, 6, 10, 31, 33` | Empirically verified mirrors or UI chrome safe to ignore without warning (`1` status line, `3` rich paragraph, `4` bullet list, `5` code block mirror, `6` nested mirror, `10` cited prose mirror, `31` `robin_button.eml` Sources chrome, `33` thinking mirror) |
+| `unhandledMessageTreeFields` | any other field number (e.g. **`f18`** YouTube Elements / questionnaire widget, `f38` video block) | Recorded as unknown-block guard metadata (field number only, never raw body) and surfaced in trace tokens (`unkF19`; `none` when empty) |
 
 #### `BlockNode.f2` — `images` (`Images`)
 
@@ -679,10 +692,10 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 
 #### Storage verdict: URL-only in `ChatInfo2.store`
 
-- **No inline raster bytes:** 0 PNG/JPEG/WebP/GIF/HEIC/AVIF/BMP magic bytes across all 71 assistant rows.
+- **No inline raster bytes:** 0 PNG/JPEG/WebP/GIF/HEIC/AVIF/BMP magic bytes across assistant rows in the 102-row snapshot (supersedes the earlier 71-row scan).
 - **No Markdown/data-URI references:** assistant `f3` Markdown contains 0 `![](...)`, `<img>`, or `data:image/` references.
 - **Where generated images live:** remote HTTPS URLs (`https://<lh3-host>/...`, no query params) inside `f19.f2` (`Images`) and `f19.f21` (`ImageGenerationBlock`).
-- **`f18` is not a bitmap:** empirically confirmed vector/canvas drawing artifact (RGBA `uint32` colors, gradient stops, geometry floats, opaque non-raster blobs, 0 raster magic bytes).
+- **`f18` is not a bitmap:** empirically confirmed opaque YouTube Elements UI widget (`questionnaire.eml` / `elicitations.eml`, 0 raster magic bytes); not a vector drawing or raster image.
 - **`f24` is not an image payload:** `action_card_content` consent/approval card (e.g. folder access / command execution) with `f2.f1` URL ID, `f154` UI card, and `f166` metadata (1,357 B); not an image payload.
 - **`f61` is not raster:** HTML slide/document artifact (embedded HTML + external URLs, 181,795 B).
 

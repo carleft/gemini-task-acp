@@ -11,6 +11,7 @@ Encyclopedia reference for the locally installed Gemini macOS client. Live AX va
 5. [Main content area](#5-main-content-area)
 6. [Interactive cards, approval popovers, status copy, and noise filters](#6-interactive-cards-approval-popovers-status-copy-and-noise-filters)
     - [6.6 Generated image cards](#66-generated-image-cards)
+    - [6.7 Input image attachment](#67-input-image-attachment-pure-background-r2-exp)
 7. [Engineering quick reference](#7-engineering-quick-reference)
 
 ---
@@ -680,6 +681,28 @@ Measured live with a zero-activation probe while another app stayed frontmost; G
 | Window focus | unchanged; `frontmostApplication` is the same non-Gemini app before and after |
 
 `AXUIElementPerformAction(card, rawCopyImageAction)` is the sanctioned way to place the full-resolution image on `NSPasteboard.general`, and it works in pure background. The driver performs it once, retries once after ~200 ms only when the call itself returns non-`.success` and the pasteboard still has not changed, and then polls `NSPasteboard.changeCount` for the whole remaining export deadline (default 15 s) so the first uncached RPC completes without activating Gemini.app. Neither the retry nor the poll activates anything; the only focus interaction is a defensive `preservingFocus` wrapper around the short action call. The user pasteboard is snapshotted before the copy and restored only when the snapshot was complete (`isComplete`) and this export was its sole writer. If another app writes the pasteboard (`changeCount > snapshot + 1`), the export aborts early without overwriting the user's clipboard.
+
+### 6.7 Input image attachment (pure background, R2-Exp)
+
+Measured live on `Gemini.app` `1.159.4` while keeping `isActive=false` and another app frontmost:
+
+| Method | Background behavior | Verdict |
+| --- | --- | --- |
+| **A.** Menu bar `Edit -> Paste` (`paste:`) | `AXEnabled=false` in background | Rejected |
+| **B.** Menu bar `Edit -> Paste and Match Style` (`menuAction:`) | No-op in background | Rejected |
+| **C.** `CGEvent` `Cmd+V` via `postToPid` | Ignored in background | Rejected |
+| **D.** `Attach -> Files` | Opens `open-panel` without focus steal, but `Cmd+Shift+G` fails in background | Rejected |
+| **E.** Composer `AXTextArea` **`AXShowMenu`** → floating `AXMenu` → `AXPress` **`Paste`** (`AXIdentifier == "_NS:29"`, fallback title `"Paste"` / `"粘贴"`) | **403–458 ms**, zero focus steal (`isActive=false`, frontmost unchanged); works for `public.file-url` (preserves exact filename in `AXHelp`), `public.png`, `public.tiff`, and multi-image sequences | **Adopted** |
+
+Key hierarchy & timing details for Method E:
+
+- **Composer container hops:** active chat exposes the composer `AXHostingView` at **`hop 2`** above the composer `AXTextArea`; `"New chat"` Task mode inserts an `AXScrollArea` at `hop 2`, placing `AXHostingView` at **`hop 3`**. Image input scans up to `hop 3` while skipping `AXMenu` / `AXMenuItem` / `AXMenuBar` / `AXRow` / `AXOutline`.
+- **`AXShowMenu` blocks until dismissed:** dispatch `AXShowMenu` asynchronously on a background queue (same pattern as `connectFolderMenu`), poll `AXApplication` for the floating `AXMenu`, match `AXIdentifier == "_NS:29"` or title `"Paste"` / `"粘贴"`, and `AXPress` it (calling `AXCancel` on menu if Paste is missing or disabled).
+- **Attachment strip & chip selectors:** the attachment strip lives inside an `AXScrollArea` above the composer. Active uploads show `AXBusyIndicator`; settled chips are `AXButton`s with `AXDescription` matching `"Preview attachment"` / `"预览附件"` or a custom action matching `"Remove attachment"` / `"移除附件"`.
+- **Upload gating & image-only send:** wait for zero `AXBusyIndicator`s after pasting all attachments (up to 12 s). For image-only submissions (`prompt` empty), wait for `send_button` `AXEnabled == true` (up to 10 s) and press `send_button`.
+- **Clipboard safety:** reuse `ImageExportSupport.clipboardLock`, `snapshotPasteboard`, `shouldRestorePasteboard`, and `restorePasteboard`. Restore only when `isComplete`, `NSPasteboard.general.changeCount == lastExpectedChangeCount` (sole writer), and no foreign pasteboard write occurred. Abort before `clearContents()` if `changeCount` changed unexpectedly.
+- **Focus:** `kAXFocusedAttribute` write on the composer is **not** used (omitted); `AXShowMenu` does not require keyboard focus.
+- **Chip scan:** prefer composer's direct container (`hop 2`) before `hop 3` when counting attachment chips.
 
 ---
 
