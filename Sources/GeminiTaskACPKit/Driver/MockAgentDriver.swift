@@ -24,9 +24,6 @@ final class MockAgentDriver: AgentDriver {
         defer { lock.unlock() }
         return submittedAttachments
     }
-    private(set) var prewarms: [(mountDir: String, model: String)] = []
-    private(set) var sessionPreparations: [(existingChatUUID: String, mountDir: String, model: String)] = []
-    private var mockModels: [String] = ["Neon", "Hydrogen"]
     private var mockCurrentModel: String? = "Neon"
 
     func health() -> EnvironmentReport {
@@ -51,15 +48,8 @@ final class MockAgentDriver: AgentDriver {
         return mockCurrentModel
     }
 
-    func availableModels() -> [String] {
+    func setMockCurrentModel(_ current: String?) {
         lock.lock()
-        defer { lock.unlock() }
-        return mockModels
-    }
-
-    func setMockModels(available: [String], current: String?) {
-        lock.lock()
-        mockModels = available
         mockCurrentModel = current
         lock.unlock()
     }
@@ -136,16 +126,6 @@ final class MockAgentDriver: AgentDriver {
         return chatUUID
     }
 
-    func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
-        lock.lock()
-        sessionPreparations.append((existingChatUUID: existingChatUUID, mountDir: mountDir, model: model))
-        if existingChatUUID.isEmpty {
-            prewarms.append((mountDir: mountDir, model: model))
-        }
-        let result = SessionPreparationResult(availableModels: mockModels, currentModel: mockCurrentModel)
-        lock.unlock()
-        return result
-    }
 
     func setObservationError(_ message: String?) {
         lock.lock()
@@ -271,17 +251,6 @@ final class MockAgentDriver: AgentDriver {
         return submissions
     }
 
-    func recordedPrewarms() -> [(mountDir: String, model: String)] {
-        lock.lock()
-        defer { lock.unlock() }
-        return prewarms
-    }
-
-    func recordedSessionPreparations() -> [(existingChatUUID: String, mountDir: String, model: String)] {
-        lock.lock()
-        defer { lock.unlock() }
-        return sessionPreparations
-    }
 
     private func canned(_ prompt: String) -> String {
         if prompt.contains("pong") { return "pong" }

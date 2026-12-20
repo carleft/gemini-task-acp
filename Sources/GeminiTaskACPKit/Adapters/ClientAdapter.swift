@@ -12,16 +12,11 @@ protocol ClientAdapter: AnyObject {
 /// Does not watch `~/.t3` and does not treat T3 XML as a prompt envelope.
 final class GenericClientAdapter: ClientAdapter {
     let id = "generic"
-    static let folderlessKey = "GEMINI_TASK_ACP_ALLOW_FOLDERLESS"
     static let scratchDirsKey = "GEMINI_TASK_ACP_SCRATCH_DIRS"
 
     func isFolderlessSession(cwd: String, environment: [String: String], home: String) -> Bool {
-        if Self.matchesScratchDirs(cwd, environment: environment) {
-            return true
-        }
-        guard Self.isTruthy(environment[Self.folderlessKey]) else { return false }
-        let folders = FolderAuthResolver.connectedFolders(home: home, environment: environment)
-        return FolderAuthResolver.bestMount(cwd: cwd, folders: folders) == nil
+        _ = home
+        return Self.matchesScratchDirs(cwd, environment: environment)
     }
 
     func extractPromptSummary(_ prompt: String, limit: Int) -> String {

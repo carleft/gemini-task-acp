@@ -40,7 +40,7 @@ cd gemini-task-acp && make
 - 发布二进制的 deployment target 是 14.0。
 - Gemini.app 的 bundle id 是 `com.google.GeminiMacOS`。Launch Services 能按 bundle id 找到时优先用那一份。
 - 运行本二进制的宿主（终端、Zed、T3 Code、Node）已获得辅助功能权限：系统设置 → 隐私与安全性 → 辅助功能。勾选的是启动本进程的那个应用。
-- 工作目录已在 Gemini 里关联：Gemini 设置 → 任务 → 关联的文件夹。这些 bookmark 读自 `~/Library/Preferences/com.google.GeminiMacOS.plist`。没有关联目录时，把 `GEMINI_TASK_ACP_ALLOW_FOLDERLESS=1` 打开，允许 cwd 不在已授权父目录下的会话；T3 的 scratch 目录另有规则，见下文。
+- 所有工作区默认放行，无需先在 Gemini 里关联文件夹。首轮 prompt 会注入 `[Working Directory: <cwd>]`；需要访问目录时由 Gemini 弹出原生权限卡片，经 ACP `session/request_permission` 交给客户端授权。`GEMINI_TASK_ACP_SCRATCH_DIRS` 与 T3 的 scratch 目录仅用于跳过首轮工作目录前缀，见下文。
 - 文本输出里的「就绪」为「是」，或 `--json` 里的 `ready` / `ok` 为 `true`，才表示辅助功能、Gemini、主窗口、锁屏、显示器、`ChatInfo2.store` 都通过，且 `geminiSignedIn != false`（`null` 表示未探测到登录状态，不阻塞 `ready`）。默认 `doctor` 未就绪时退出码仍是 0，以报告字段为准；`--check-decrypt` 失败时退出码为 `1`；`--json` 编码失败或未知参数时分别为 `1` / `2`。
 
 <a id="install"></a>
@@ -194,21 +194,9 @@ Zed、Neovim、JetBrains 以及其他报了明确非 T3 名字的客户端使用
 }
 ```
 
-需要 folderless 会话时，加上 `env`：
+所有工作区默认放行：不再要求 cwd 落在 Gemini 已关联的父目录下，也不会自动点击文件夹菜单。generic 会话首轮会在 prompt 前注入 `[Working Directory: <cwd>]`；需要访问目录时由 Gemini 弹出原生权限卡片，并通过 ACP `session/request_permission` 交给客户端授权。
 
-```json
-{
-  "command": "gemini-task-acp",
-  "env": {
-    "GEMINI_TASK_ACP_ALLOW_FOLDERLESS": "1"
-  }
-}
-```
-
-没有关联文件夹时，generic 会话默认要求 cwd 落在某个已授权父目录下。下面两种情况可以不点文件夹菜单：
-
-- `GEMINI_TASK_ACP_ALLOW_FOLDERLESS` 为 `1`、`true`、`yes` 或 `on`，且 cwd 没有任何已授权祖先
-- cwd 等于或位于 `GEMINI_TASK_ACP_SCRATCH_DIRS`（冒号分隔）中的某一项
+唯一例外是 cwd 等于或位于 `GEMINI_TASK_ACP_SCRATCH_DIRS`（冒号分隔）中的某一项：这类 scratch 会话首轮不注入 `[Working Directory: ...]`。
 
 ### T3 Code
 
@@ -222,7 +210,7 @@ GEMINI_TASK_ACP_CLIENT_ADAPTER=t3 gemini-task-acp
 
 T3 adapter 在 generic 行为之外自动加上：
 
-- **scratch 即 folderless。** `<T3CODE_HOME>/scratch` 及其子目录（默认 `~/.t3/scratch`）不要求关联文件夹。`~/.t3` 下的其他路径仍是正式工作区，需要授权。
+- **scratch 即 folderless。** `<T3CODE_HOME>/scratch` 及其子目录（默认 `~/.t3/scratch`）首轮不注入 `[Working Directory: ...]`；`~/.t3` 下的其他路径仍是正式工作区，首轮会注入工作目录前缀。
 - **`<user_request>` 摘要。** 本地会话标题取该标签内的正文，而不是整段编排提示。
 
 <a id="commands"></a>
@@ -267,10 +255,8 @@ T3 adapter 在 generic 行为之外自动加上：
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
 | `GEMINI_TASK_ACP_CLIENT_ADAPTER` | 按客户端自动选择 | `generic` 或 `t3`。其他值忽略 |
-| `GEMINI_TASK_ACP_ALLOW_FOLDERLESS` | 关 | `1` / `true` / `yes` / `on` 时，generic adapter 允许没有已授权祖先的 cwd |
-| `GEMINI_TASK_ACP_SCRATCH_DIRS` | 空 | 冒号分隔的目录。cwd 等于或位于其中时，generic adapter 把该会话视为 folderless |
-| `GEMINI_TASK_ACP_PREWARM` | 开 | 空闲时预热空白任务。`0` / `false` / `off` / `no` 关闭 |
-| `GEMINI_TASK_ACP_MODELS` | 探针结果，否则 `Neon,Hydrogen` | 逗号分隔的模型列表，同时替换探针结果和内置列表。当前模型仍排在第一位 |
+| `GEMINI_TASK_ACP_SCRATCH_DIRS` | 空 | 冒号分隔的目录。cwd 等于或位于其中时，generic adapter 把该会话视为 scratch，首轮不注入 `[Working Directory: ...]` |
+| `GEMINI_TASK_ACP_MODELS` | `Neon,Hydrogen` | 逗号分隔的模型列表，替换内置列表。当前模型仍排在第一位。模型列表不再通过点击 UI 探测 |
 | `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | DB 内容稳定多久后 flush（秒）。非法或非正数回到 2 |
 | `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE` | `0.15` | proto 报告 complete/stopped 后的 settle（秒）。非法或非正数回到 0.15 |
 | `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` | 开 | `0` / `false` / `no` 禁止交互式 Keychain 授权（headless / CI 探针用） |
