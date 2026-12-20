@@ -9,7 +9,7 @@ Encyclopedia-grade, read-only reference for the local storage of the macOS `Gemi
 | Target | `Gemini.app` `1.159.4.1815` (launcher `1.159.04.0`; cached updater payload `1.159.5.1849`) |
 | Primary store | `~/Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/ChatInfo2.store` |
 | Access mode | SQLite opened read-only (`mode=ro`, `PRAGMA query_only=ON`); no writes, no `VACUUM`, no plist writes |
-| Protobuf access | Rows decrypted in memory through the repository's own `ArgoKeystore` + `ArgoCrypt` (`SecItemCopyMatching`, non-interactive) and walked structurally; plaintext was never persisted |
+| Protobuf access | Rows decrypted in memory through the repository's own `ArgoKeystore` + `ArgoCrypt` (`SecItemCopyMatching`, non-interactive) and walked structurally (e.g. `probe-db --pk <N> --dump-proto`); plaintext was never persisted |
 | Redaction | All paths use `~` and `<alias>`; all identifiers are described by shape/length/equality only |
 | Snapshot time | 2026-12-20 (UTC+8), while Gemini.app was running |
 
@@ -362,7 +362,7 @@ Live read-only AX scan of the running Gemini window yielded 52 sidebar rows (`AX
 | `Z_PK`, `Z_ENT`, `ZCHATUUID`, `ZMESSAGEUUID`, `ZISUSERTURN`, `ZMESSAGEINDEX`, `ZCREATEDTIME` | No | New row for each turn | No |
 | `ZBYTESIZE` | Yes (grows each flush) | New row | Yes (proto grows) |
 | `Z_OPT` | Yes (every flush) | New row starts at 1 | Yes |
-| `ZENCRYPTEDPROTOBYTES` | Yes (full re-encrypt each flush) | New row | Yes (`f19` block `f13`/`f52`, `f31` updates) |
+| `ZENCRYPTEDPROTOBYTES` | Yes (full re-encrypt each flush) | New row | Yes (`f19` block `f24` action card, `f31.f5` goal status, `f31` updates) |
 | `ZHASTASKARTIFACTS` | 0 in all observed rows | 0 in all observed rows | Would flip to 1 when artifacts attach (not observed) |
 
 ---
@@ -464,17 +464,17 @@ Fields absent from all 57 rows: `f4`, `f6`–`f8`, `f11`, `f12`, `f14`–`f18`, 
 | `f1` | 356 / 68 | `{f1: {f1: {f1: text 6–532, f2: {f1: varint code, f2: varint code, f3: {f1: {f5: 2/3}, f8, f9, ...}}}}, f2: 2/3/4}` | Status / progress line block |
 | `f2` | 1 / 1 | `images` (`Images`), 401 B — see below | Image reference block (`Images.Image`) |
 | `f3` | 84 / 46 | `{f1: {f1: {f1: {f1: {f1: text, f2: ...}}}, f2: 1}}` | Tool-call block |
-| `f4` | 48 / 33 | `{f1: {f1: {f1: {f1: ..., f2: ...}, f3: {f1: ..., f2: 2}, f4: ...}}, f2: 1/3/5, f3: 1-char token, f4: 1}` | Tool-result / approval block |
+| `f4` | 48 / 33 | `{f1: {f1: {f1: {f1: ..., f2: ...}, f3: {f1: ..., f2: 2}, f4: ...}}, f2: 1/3/5, f3: 1-char token, f4: 1}` | Markdown bullet-list block (checked live rows `pk=459, 456, 453, 450` are lists, NOT consent cards) |
 | `f5` | 17 / 14 | `{f1: text (69–8,370 chars), f2: token (4–8 chars)}` | Web/source result block |
 | `f6` | 16 / 15 | `{f1: {f1: {f1: {f1: {f1: ...}}}, f2: 1}}` | Nested result block |
 | `f10` | 1 / 1 | `{f1: {f1: {f1: {f1: text 246, f2: ...}}}}` | One-off rich block |
 | `f18` | 3 / 3 | `{f1: {f5: {f2: ..., f3: ..., f4: ...}}, f2: 32-char token}`, 25–173 KB | Vector/canvas drawing artifact — RGBA uint32 colors, gradient stops, geometry floats, opaque non-raster blobs, 0 raster magic bytes; **NOT** a generated bitmap |
-| `f21` | — | `image_generation_block` (`ImageGenerationBlock`) | Generated image block; schema-verified from Gemini.app 1.159.4 SwiftProtobuf metadata (not counted in snapshot) |
-| `f24` | 1 / 1 | `{f1: {f2: {f1: text 85}, f154: {f2, f3, f7, f9, f10=1, f11, f12, f16}, f166: {f1: 2}}}`, 1,357 B | Rich card with `<lh3-host>` / `<google-host>` link metadata (not an image payload) |
+| `f21` | — | `image_generation_block` (`ImageGenerationBlock`) | Generated image block (`f21.f1` carries `f10` `im_...` ID and `f11.f1` `image_generation_content/...` URL; see below) |
+| `f24` | 1 / 1 | `action_card_content` (`{f1: {f2: {f1: url}, f154: {f2, f3, f7, f9, f10=1, f11, f12, f16}, f166: {f1: 2|5, f2: {f1: path}}}}`), 1,357 B | **Blocking action / consent card** (folder access, command execution; see below) — NOT an image payload |
 | `f31` | 9 / 9 | `{f1: {f32: {f1: {f18: ...}, f2: {f7}, f3: big, f4: 2}}, f3: 2}` | Nested sub-agent/activity block |
 | `f33` | 62 / 62 | `{f1: {f10: {f1: repeated steps, f2: 1, f3: 247,832}}, f2: {f1: {f6: {f1: {f1: token, f2: token}}}}}` | Thinking-summary mirror block |
 | `f38` | — | `video_generation_block` | Video generation block (schema-known, not counted in snapshot) |
-| `f52` | 5 / 5 | `{f1: repeated 8 items {f1: {f1: {f1: text}}, f2: text, f3: empty}, f3: {f1: text}}` | Elicitations / consent card; `ChatMessageProto` flags it as `hasElicitationsBlock` |
+| `f52` | 5 / 5 | `{f1: repeated {f1: {f1: label}, f2: prompt}, f3: {f1: header}}` | Post-answer follow-up suggestion chips on completed responses (`pk=400, 374, 370`), NOT blocking folder/command consent cards |
 | `f61` | 3 / 3 | `{f1: text 27, f2: {f1: text 180,163, f2: big, f3: 200, f5: 0, f6: 0, f7: 1, f8: 19-char token}, f3: text 1,535, f4: {f1: token 14}}`, 181,795 B | HTML slide/document artifact (embedded HTML + external URLs, not raster bytes) |
 
 #### `BlockNode.f2` — `images` (`Images`)
@@ -511,16 +511,44 @@ Live DB observation (redacted): `f2 { f1 { f1: https://<lh3-host>/<2 segments> (
 
 #### `BlockNode.f21` — `image_generation_block` (`ImageGenerationBlock`)
 
-Verified from Gemini.app 1.159.4 SwiftProtobuf metadata (no occurrence count recorded in the 71-row snapshot).
+Verified from Gemini.app 1.159.4 SwiftProtobuf metadata and live rows (no occurrence count recorded in the 71-row snapshot).
 
 | Message | Fields |
 | --- | --- |
 | `ImageGenerationBlock` | `1 images` (repeated `GeneratedImage`), `2 more_button`, `3 is_interleaved`, `4 active_image_index`, `5 image_enlarged`, `6 prompt_starters`, `7 is_sticker_pack` |
-| `GeneratedImage` | `1 image_url`, `2 download_url`, `4 has_error`, `5 is_pending`, `12 image_metadata`, `14 image_size` |
+| `GeneratedImage` (`f21.f1`) | `1 image_url`, `2 download_url`, `4 has_error`, `5 is_pending`, `10` (`im_...` generated image ID, live), `11.f1` (`http://googleusercontent.com/image_generation_content/...`, live), `12 image_metadata`, `14 image_size` |
 | `GeneratedImageMetadata` | `1 generated_by` (`ImageGenerator` enum incl. Imagen/Juno/Pictor/Gempix), `2 prompt`, `3 parameters`, `5 prompt_locale`, `6 prompt_alternatives`, `7 generation_seed`, `8 image_edit_parameters`, `9 vnli_score`, `28 is_sticker` (`4` reserved) |
 | `ImageSize` / `GeneratedImageSize` | `1 width`, `2 height` |
 
-`ChatMessageProto.decodeMessageTree` checks block field `13` (tool consent) and `52` (elicitations), and decodes `f2` (`Images`) and `f21` (`ImageGenerationBlock`) into `DecodedGeneratedImage`. **Block field `13` was not present in any observed row**; consent-state UI was instead observable through `f31.f5` (goal status 2/4) and `f52`.
+#### `BlockNode.f24` — `action_card_content` (live consent / approval card)
+
+Confirmed live in `ChatInfo2.store` on active blocked (`pk=468`) and completed (`pk=62`) rows:
+
+| Path | Shape / observed values | Meaning |
+| --- | --- | --- |
+| `f24.f1.f2.f1` | `http://googleusercontent.com/action_card_content/<id>` | Stable action card URL ID |
+| `f24.f1.f154` | UI card message | Display title, body, warning, detail box, and decision buttons |
+| `f154.f2` | string (e.g. `"关联文件夹"`, `"运行命令"`) | Card title |
+| `f154.f3` | string | Card description / body |
+| `f154.f7` | `{f1, f2.f4, f10}` | Allow button descriptor |
+| `f154.f9` | `{f1, f2.f4, f10}` (e.g. `"跳过"`, `"拒绝"`) | Deny button descriptor |
+| `f154.f10` | varint `1` | Observed on **both** blocked (`pk=468`) and completed (`pk=62`) rows — cannot alone distinguish pending state |
+| `f154.f11` | string (optional) | Optional warning markdown |
+| `f154.f12` | `{f1 icon, f2 label, f3 command/code}` (optional) | Optional detail box (e.g. command preview) |
+| `f154.f16` | string (e.g. `"folder_open"`, `"shield_lock_rond100"`) | Card icon name |
+| `f24.f1.f166` | action metadata message | Structured action kind & target |
+| `f166.f1` | varint `5` = folder access, `2` = command execution | Action kind code |
+| `f166.f2.f1` | string (e.g. `/Users/.../attachments`) | Target path (folder access) |
+
+**Pending consent condition (distinguishing active `pk=468` from completed `pk=62`):**
+
+`f19.f1.f24` present **AND** `f31.f5.f1 = 2` (`goal = blocked`) **AND** `!remyTaskComplete` (`f31.f14 != 1`) **AND** `!wasStopped` (`f29 != 1`). Because `f154.f10 = 1` persists on completed rows (`pk=62`), `f154.f10` must NOT be treated as an active/pending flag.
+
+#### `BlockNode.f52` & `BlockNode.f4` clarifications (live rows)
+
+- **`f19.f1.f52`** (verified on `pk=400, 374, 370`): post-answer follow-up suggestion chips on completed responses (`f3.f1` header + repeated `f1` `{f1.f1 label, f2 prompt}`), **NOT** blocking folder/command consent cards.
+- **`f19.f1.f4`** (verified on `pk=459, 456, 453, 450`): markdown bullet-list blocks, **NOT** consent cards.
+- **Legacy `f19.f1.f13`**: `ChatMessageProto.decodeMessageTree` also checks block field `13` (tool consent), which was **not present in any observed row**. Live folder/command consent cards use `f19.f1.f24` + `f31.f5.f1 = 2`.
 
 ### 3.6 ThinkingState f21
 
@@ -568,7 +596,7 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 | 5 | `name` | String; populated in live rows |
 | 6 | `favicon_uri` | String |
 | 7 | `active_plan_task_index` | Varint |
-| 8 | `permission_id` | String |
+| 8 | `permission_id` | `{f1: {f1: namespace (e.g. "client", "image_gen"), f2: name (e.g. "connect_folders", "generate_image")}}` |
 | 9 | `tool_execution_id` | 32-char token |
 | 10 | `tool_call_id` | 23–25-char token |
 | 11 | `source_urls` | Repeated string |
@@ -609,7 +637,7 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 | --- | --- | --- | --- |
 | Submitted | New user row (`Z_OPT = 1`), new chat row update (`Z_OPT` +1, `ZLASTUPDATEDTIME` refreshed) | — | `f1`/`f5` ids, `f3` prompt, `f9.f2.f1 = idx`, `f13` send time, `f25`/`f26` context links |
 | Thinking | Assistant row inserted (`Z_OPT = 1`, small `ZBYTESIZE`) | `f21` present (`f7.f3` steps), `f32 = 1` (partial) while streaming, `f31` progress blocks | — |
-| Tool consent / waiting user | Assistant row keeps growing; `Z_OPT` increments | `f19` block `f13` (tool consent) or `f52` (elicitations); `f31.f5.f1 = 4` (running) or `2` (blocked); `f9` pending | — |
+| Tool consent / waiting user | Assistant row keeps growing; `Z_OPT` increments | `f19.f1.f24` (`action_card_content`) present **AND** `f31.f5.f1 = 2` (`blocked`) **AND** `!remyTaskComplete` **AND** `!wasStopped` (note: `f154.f10=1` persists on completed rows like `pk=62`; `f52` is post-answer follow-up chips, not consent; legacy `f13` unseen) | — |
 | Streaming | Repeated `0x90` updates on assistant row; `ZBYTESIZE`/`ZENCRYPTEDPROTOBYTES` grow; `Z_OPT` increments | `f32 = 1` (partial), `f21` updates, `f31` blocks accumulate; `f3` text grows | — |
 | Complete | Final `0x90` update; `Z_OPT` stops | `f32 = 2` (complete), `f31.f14 = 1` (taskComplete), `f31.f5.f1 = 1` (done), `f9` delivered | — |
 | Stopped | `Z_OPT` stops | `f29 = 1` (wasStopped) and/or `f41 = 1` (userStopped) | — |
@@ -625,8 +653,9 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 | --- | --- | --- |
 | ChatInfo `f10` | `ChatInfoProto.decodeTitle` | Chat title |
 | User/assistant `f1`, `f2`, `f3`, `f5`, `f9`, `f10`, `f13`, `f16`, `f28`, `f29`, `f32`, `f41`, `f47` | Core message fields (`DecodedChatMessage`) | UUIDs, sender/role, text, chat UUID, delivery status, timestamp, segment/completeness/abort state, `wasStopped`, model names |
-| Assistant `f19` block `f13` / `f52` | Presence flags | `hasToolConsentBlock`, `hasElicitationsBlock` |
-| Assistant `f19.f2` (`Images`) / `f19.f21` (`ImageGenerationBlock`) | `DecodedGeneratedImage` | Generated/referenced images; `f19.f2` skips `ICON`/`TINTED_ICON` (`5`/`6`) and `error_code != 0`, preferring validated `full_size_url` over `url` |
+| Assistant `f19` block `f24` (`action_card_content`) | `DecodedActionCard` / pending check | Folder access (`f166.f1=5`) & command execution (`f166.f1=2`) consent card payload (`f2.f1`, `f154`, `f166`); pending iff paired with `f31.f5.f1 = 2` (`blocked`) + `!remyTaskComplete` + `!wasStopped` |
+| Assistant `f19` block `f13` / `f52` | Presence flags | `hasToolConsentBlock` (legacy `f13`, unseen live), `hasElicitationsBlock` (`f52` confirmed live as post-answer follow-up suggestion chips) |
+| Assistant `f19.f2` (`Images`) / `f19.f21` (`ImageGenerationBlock`) | `DecodedGeneratedImage` | Generated/referenced images; `f19.f2` skips `ICON`/`TINTED_ICON` (`5`/`6`) and `error_code != 0`, preferring validated `full_size_url` over `url`; `f21.f1` carries `f10` (`im_...`) and `f11.f1` (`image_generation_content/...`) |
 | Assistant `f21` | `thinkingLines` | `f7.f3` step lines emitted as ACP thoughts; `f5` step lines from live planning; `f1`/`f2`/`f4` live status lines parsed internally (not emitted as separate ACP chunks) |
 | Assistant `f31.f1` | `DecodedToolCall` | Structured tool call -> ACP `tool_call` / `tool_call_update` (merged by stable id) |
 | Assistant `f31.f4` / `f6` / `f10` | `remyStatusLines` | Trace/phase-only status lines; suppressed from `agent_thought_chunk` with `suppressed_f31_status` |
@@ -639,7 +668,7 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 - **ChatInfo proto:** `f1`, `f3`, `f5`, `f9`, `f11`, `f12`, `f13`, `f16`, `f17`, `f18`, `f19`, `f20`, `f22` (only `f10` is decoded).
 - **User message:** `f4` (attachment/context envelope), `f25` (context pointers), `f26` (self reference), `f39` (flag).
 - **Assistant message:** `f22` (model/agent metadata and context image attachment references), `f25` (context pointers), `f26` (previous/self UUIDs), `f27` (capability flags), `f46` (constant triple).
-- **Nested `f19` blocks:** `f1`, `f3`, `f4`, `f5`, `f6`, `f10`, `f18`, `f24`, `f31`, `f33`, `f38`, `f61` (only presence checks for `f13`/`f52` and image decode for `f2`/`f21`).
+- **Nested `f19` blocks:** `f1`, `f3`, `f4` (bullet lists), `f5`, `f6`, `f10`, `f18`, `f31`, `f33`, `f38`, `f61` (decoded: `f2`/`f21` images, `f24` action card; presence checks for `f13`/`f52`).
 - **`f21`:** `f3`/`f7.f3` sub-steps are only partially read (`f1`/`f2`/`f4` live lines, `f7.f3` steps).
 - **`f31`:** `f2` (`accessed_workspace_files`), `f3` (`plan_tasks`), `f7` (`all_tools_used`), `f8` (`skill_status_update`), `f9` (`goal_title`), `f11` (`subagent_updates`), `f13` (`vm_command_execution_metadata`), `f15` (`response_segment_metadata`) are not decoded.
 
@@ -651,7 +680,7 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 - **No Markdown/data-URI references:** assistant `f3` Markdown contains 0 `![](...)`, `<img>`, or `data:image/` references.
 - **Where generated images live:** remote HTTPS URLs (`https://<lh3-host>/...`, no query params) inside `f19.f2` (`Images`) and `f19.f21` (`ImageGenerationBlock`).
 - **`f18` is not a bitmap:** empirically confirmed vector/canvas drawing artifact (RGBA `uint32` colors, gradient stops, geometry floats, opaque non-raster blobs, 0 raster magic bytes).
-- **`f24` is not an image payload:** rich card containing `<lh3-host>` / `<google-host>` link metadata (1,357 B).
+- **`f24` is not an image payload:** `action_card_content` consent/approval card (e.g. folder access / command execution) with `f2.f1` URL ID, `f154` UI card, and `f166` metadata (1,357 B); not an image payload.
 - **`f61` is not raster:** HTML slide/document artifact (embedded HTML + external URLs, 181,795 B).
 
 #### Attachment reference shapes (redacted)
@@ -687,4 +716,4 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 - **Read-only guarantee:** every SQLite connection used `mode=ro` + `PRAGMA query_only=ON`; no write, checkpoint, vacuum, or schema change was issued. The database file mtime/size changed only because Gemini.app itself was running.
 - **Keychain:** decryption used the repository's `ArgoKeystore` with `SecItemCopyMatching` and `interactionNotAllowed = true`; the key blob was zeroed in memory after parsing and never written to disk or printed.
 - **Redaction scan:** the finished document was scanned for the local username, `@` email patterns, `c_`/`r_`/`rc` id strings, hex key material, and conversation text; none are present. All identifiers are described by shape/length/equality only.
-- **Temporary artifacts:** probe sources, binaries, and decrypted structural dumps lived under `/tmp/gtacp-doc-db-probe-*` and were removed after analysis.
+- **Temporary artifacts & live inspection:** probe sources, binaries, and decrypted structural dumps lived under `/tmp/gtacp-doc-db-probe-*` and were removed after analysis. To inspect a specific row's decrypted protobuf structure read-only, use `probe-db --pk <N> --dump-proto`.
