@@ -30,6 +30,38 @@ func withEnvironment(
     try body()
 }
 
+final class PermissionAllowTransport: AcpTransport {
+    private let lock = NSLock()
+    private var responses: [String: [String: Any]] = [:]
+    var permissionRequestCount = 0
+
+    func readMessage() -> [String: Any]? { nil }
+    func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+    func respond(id: Any, result: Any) {
+        lock.lock()
+        responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
+        lock.unlock()
+    }
+    func respondError(id: Any, code: Int, message: String) {}
+    func notify(method: String, params: [String: Any]) {}
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
+        _ = params
+        _ = timeout
+        guard method == "session/request_permission" else { return nil }
+        lock.lock()
+        permissionRequestCount += 1
+        lock.unlock()
+        return [
+            "result": [
+                "outcome": [
+                    "outcome": "selected",
+                    "optionId": "allow-once",
+                ],
+            ],
+        ]
+    }
+}
+
 final class RecordingTransport: AcpTransport {
     private let lock = NSLock()
     private var responses: [String: [String: Any]] = [:]

@@ -4,8 +4,21 @@ import Foundation
 /// `zh_CN.lproj` `App.strings` / `Shared.strings` (there is no `.loctable`).
 /// Button matching stays exact so a title like `Allow access to AI?` is not an Allow button.
 enum GeminiUICatalog {
+    /// Strip Unicode bidi isolate/formatting characters Gemini.app wraps around folder names in AX text.
+    static func stripUnicodeBidiFormatting(_ text: String) -> String {
+        let filtered = text.unicodeScalars.filter { scalar in
+            switch scalar.value {
+            case 0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069:
+                return false
+            default:
+                return true
+            }
+        }
+        return String(String.UnicodeScalarView(filtered))
+    }
+
     static func parse(_ text: String) -> ApprovalRequest? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
         let lines = trimmed.split(whereSeparator: \.isNewline).map {
             String($0).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,6 +85,9 @@ enum GeminiUICatalog {
     }
 
     static func isAllow(id: String, title: String, description: String) -> Bool {
+        let id = stripUnicodeBidiFormatting(id)
+        let title = stripUnicodeBidiFormatting(title)
+        let description = stripUnicodeBidiFormatting(description)
         let folded = id.lowercased()
         let allowIDs = [
             "tab_stop_允许", "tab_stop_allow", "tab_stop_continue", "tab_stop_approve",
@@ -83,10 +99,15 @@ enum GeminiUICatalog {
             "Continue", "Approve", "Submit", "Upload", "Download", "Confirm",
             "允许", "允许一次", "在此对话中允许", "始终允许", "继续", "确认", "提交", "上传", "下载",
         ]
-        return labels.contains { exact(title, $0) || exact(description, $0) }
+        return labels.contains {
+            exact(stripButtonShortcut(title), $0) || exact(stripButtonShortcut(description), $0)
+        }
     }
 
     static func isDeny(id: String, title: String, description: String) -> Bool {
+        let id = stripUnicodeBidiFormatting(id)
+        let title = stripUnicodeBidiFormatting(title)
+        let description = stripUnicodeBidiFormatting(description)
         let folded = id.lowercased()
         let denyIDs = [
             "tab_stop_拒绝", "tab_stop_deny", "tab_stop_取消", "tab_stop_cancel",
@@ -97,7 +118,33 @@ enum GeminiUICatalog {
             "Skip", "Cancel", "Deny", "Decline", "Don't allow", "Don’t allow", "Not now",
             "跳过", "取消", "拒绝", "不允许", "以后再说",
         ]
-        return labels.contains { exact(title, $0) || exact(description, $0) }
+        return labels.contains {
+            exact(stripButtonShortcut(title), $0) || exact(stripButtonShortcut(description), $0)
+        }
+    }
+
+    /// Drops trailing keyboard-shortcut hints such as `⌘↵` or `Esc` before allow/deny matching.
+    static func stripButtonShortcut(_ raw: String) -> String {
+        var text = stripUnicodeBidiFormatting(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffixes = ["⌘↵", "⌘↩", "⌘⏎", "⎋"]
+        var changed = true
+        while changed {
+            changed = false
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.count >= 3, text.suffix(3).lowercased() == "esc" {
+                text = String(text.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                changed = true
+                continue
+            }
+            for suffix in suffixes {
+                if text.hasSuffix(suffix) {
+                    text = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    changed = true
+                    break
+                }
+            }
+        }
+        return text
     }
 
     /// Exact status labels. A sentence that merely mentions waiting stays content.
@@ -188,7 +235,7 @@ enum GeminiUICatalog {
             #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
             #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
         ]
-        let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
                   let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
@@ -199,10 +246,11 @@ enum GeminiUICatalog {
     }
 
     static func isFolderPrompt(_ text: String) -> Bool {
-        let folded = text.lowercased()
-        if folded.contains("connect folders") || text.contains("连接文件夹") { return true }
-        if folded.contains("allow access to") || text.contains("允许访问") { return true }
-        if folded.contains("following folder") || text.contains("以下文件夹") { return true }
+        let normalized = stripUnicodeBidiFormatting(text)
+        let folded = normalized.lowercased()
+        if folded.contains("connect folders") || normalized.contains("连接文件夹") { return true }
+        if folded.contains("allow access to") || normalized.contains("允许访问") { return true }
+        if folded.contains("following folder") || normalized.contains("以下文件夹") { return true }
         if folded.contains("see and control") && (folded.contains("complete your task") || folded.contains("folder")) {
             return true
         }
@@ -210,18 +258,19 @@ enum GeminiUICatalog {
     }
 
     static func folderTarget(_ text: String) -> String? {
-        let paths = absolutePaths(text)
+        let normalized = stripUnicodeBidiFormatting(text)
+        let paths = absolutePaths(normalized)
         if !paths.isEmpty { return paths.joined(separator: ", ") }
-        if let name = firstCapture(text, #"(?i)allow access to\s+([^?\n]+?)\s*[?？]"#), !isGenericFolderName(name) {
-            return name
+        if let name = firstCapture(normalized, #"(?i)allow access to\s+([^?\n]+?)\s*[?？]"#), !isGenericFolderName(name) {
+            return stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let name = firstCapture(text, #"(?i)see and control\s+(.+?)\s+to complete"#), !isGenericFolderName(name) {
-            return name
+        if let name = firstCapture(normalized, #"(?i)see and control\s+(.+?)\s+to complete"#), !isGenericFolderName(name) {
+            return stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let name = firstCapture(text, #"允许访问\s*([^：:\n?？]+)"#), !isGenericFolderName(name) {
-            return name
+        if let name = firstCapture(normalized, #"允许访问\s*([^：:\n?？]+)"#), !isGenericFolderName(name) {
+            return stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if isFolderPrompt(text) { return "folders" }
+        if isFolderPrompt(normalized) { return "folders" }
         return nil
     }
 
@@ -292,6 +341,66 @@ enum GeminiUICatalog {
         help == "移除此选择" || help == "Remove this selection" || (description == "移除" && help.contains("选择"))
     }
 
+    static func isPasteMenuItem(identifier: String, title: String, description: String) -> Bool {
+        if identifier.trimmingCharacters(in: .whitespacesAndNewlines) == "_NS:29" {
+            return true
+        }
+        let labels = ["paste", "粘贴"]
+        let foldedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let foldedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return labels.contains(foldedTitle) || labels.contains(foldedDescription)
+    }
+
+    static func isAttachmentPreviewLabel(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folded = trimmed.lowercased()
+        return folded == "preview attachment"
+            || folded.hasPrefix("preview attachment")
+            || trimmed == "预览附件"
+            || trimmed.hasPrefix("预览附件")
+    }
+
+    static func isRemoveAttachmentLabel(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folded = trimmed.lowercased()
+        return folded == "remove attachment" || trimmed == "移除附件"
+    }
+
+    static func rawActionHasRemoveAttachmentName(_ rawAction: String) -> Bool {
+        for line in rawAction.split(whereSeparator: \.isNewline) {
+            let lowered = String(line).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowered == "name:remove attachment" || lowered == "name:移除附件" {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func findRemoveAttachmentAction(actionNames: [String], descriptions: [String] = []) -> String? {
+        for (index, raw) in actionNames.enumerated() {
+            if index < descriptions.count, isRemoveAttachmentLabel(descriptions[index]) {
+                return raw
+            }
+            if rawActionHasRemoveAttachmentName(raw) {
+                return raw
+            }
+        }
+        return nil
+    }
+
+    static func isAttachmentChip(
+        description: String,
+        actionNames: [String],
+        actionDescriptions: [String] = []
+    ) -> Bool {
+        isAttachmentPreviewLabel(description)
+            || findRemoveAttachmentAction(actionNames: actionNames, descriptions: actionDescriptions) != nil
+    }
+
+    static func isBusyIndicatorRole(_ role: String) -> Bool {
+        role == "AXBusyIndicator"
+    }
+
     static func isRenameMenuItem(title: String, description: String) -> Bool {
         let blob = (title + " " + description).lowercased()
         return title.contains("重命名") || description.contains("重命名") || blob.contains("rename")
@@ -315,7 +424,10 @@ enum GeminiUICatalog {
 
     static func isCopyResponseLabel(_ text: String) -> Bool {
         let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return folded == "copy response" || folded == "复制回复"
+        return folded == "copy response"
+            || folded == "copy button"
+            || folded == "复制回复"
+            || folded == "复制回答"
     }
 
     static func isAuxiliaryCopyLabel(_ text: String) -> Bool {

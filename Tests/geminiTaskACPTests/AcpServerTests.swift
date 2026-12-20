@@ -344,7 +344,7 @@ final class AcpServerTests {
         let sessionCaps = capabilities?["sessionCapabilities"] as? [String: Any]
         let titleCap = sessionCaps?["title"] as? [String: Any]
         XCTAssertEqual(titleCap?.isEmpty, true)
-        XCTAssertEqual(prompt?["image"] as? Bool, false)
+        XCTAssertEqual(prompt?["image"] as? Bool, true)
         XCTAssertEqual(prompt?["audio"] as? Bool, false)
         XCTAssertEqual(prompt?["embeddedContext"] as? Bool, true)
         let methods = result["authMethods"] as? [Any]
@@ -461,7 +461,7 @@ final class AcpServerTests {
     }
 
     func testEventMonitorAndWALWatcherWakeup() throws {
-        let monitor = AXEventMonitor()
+        let monitor = WALEventSignal()
         defer { monitor.stop() }
         let gen = monitor.currentGeneration()
         let started = CFAbsoluteTimeGetCurrent()

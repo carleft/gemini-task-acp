@@ -39,6 +39,12 @@ func XCTAssertNil(_ value: Any?, _ message: String = "", file: StaticString = #f
     }
 }
 
+func XCTAssertNotNil(_ value: Any?, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) {
+    if value == nil {
+        TestLog.fail("\(file):\(line) expected non-nil \(message)")
+    }
+}
+
 func XCTAssertGreaterThan<T: Comparable>(
     _ lhs: T,
     _ rhs: T,

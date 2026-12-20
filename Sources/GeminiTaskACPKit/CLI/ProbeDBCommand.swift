@@ -1,4 +1,3 @@
-import ApplicationServices
 import Foundation
 
 struct ProbeDBOptions {
@@ -7,8 +6,9 @@ struct ProbeDBOptions {
     var samples = 1
     var intervalMs = 250
     var chatUUID: String?
+    var pk: Int64?
+    var dumpProto = false
     var allowKeychainInteraction = true
-    var withAX = false
 }
 
 struct ProbeDBSample: Equatable {
@@ -26,8 +26,6 @@ struct ProbeDBSample: Equatable {
     var thought19Count: Int?
     var thought21Count: Int?
     var topLevelVarints: [UInt64: UInt64]
-    var stopVisible: Bool?
-    var hasCopyResponse: Bool?
     var error: String?
     var completenessLabel: String? = nil
     var segmentLabel: String? = nil
@@ -62,8 +60,6 @@ struct ProbeDBSample: Equatable {
             "thought19Count": thought19Count.map { NSNumber(value: $0) } ?? NSNull(),
             "thought21Count": thought21Count.map { NSNumber(value: $0) } ?? NSNull(),
             "topLevelVarints": varints,
-            "stopVisible": stopVisible.map { $0 as Any } ?? NSNull(),
-            "hasCopyResponse": hasCopyResponse.map { $0 as Any } ?? NSNull(),
             "completenessState": completenessLabel ?? NSNull(),
             "segmentType": segmentLabel ?? NSNull(),
             "wasStopped": wasStopped.map { $0 as Any } ?? NSNull(),
@@ -90,13 +86,11 @@ struct ProbeDBSample: Equatable {
         } else {
             varints = topLevelVarints.keys.sorted().map { "\($0):\(topLevelVarints[$0] ?? 0)" }.joined(separator: ",")
         }
-        let stop = stopVisible.map { $0 ? "1" : "0" } ?? "-"
-        let copy = hasCopyResponse.map { $0 ? "1" : "0" } ?? "-"
         let stopped = wasStopped.map { $0 ? "1" : "0" } ?? "-"
         let wait = waitingForUser.map { $0 ? "1" : "0" } ?? "-"
         let consent = hasToolConsentBlock.map { $0 ? "1" : "0" } ?? "-"
         let elicit = hasElicitationsBlock.map { $0 ? "1" : "0" } ?? "-"
-        var line = "sample=\(sample) elapsedMs=\(elapsedMs) pk=\(pk.map(String.init) ?? "-") opt=\(opt.map(String.init) ?? "-") idx=\(messageIndex.map(String.init) ?? "-") bytes=\(byteSize.map(String.init) ?? "-") rows=\(rowCount.map(String.init) ?? "-") cipher=\(cipherBytes.map(String.init) ?? "-") plain=\(plainBytes.map(String.init) ?? "-") chars=\(textChars.map(String.init) ?? "-") act=\(activityBlockCount.map(String.init) ?? "-") t19=\(thought19Count.map(String.init) ?? "-") t21=\(thought21Count.map(String.init) ?? "-") varints=\(varints) stop=\(stop) copy=\(copy) comp=\(completenessLabel ?? "-") seg=\(segmentLabel ?? "-") stopped=\(stopped) abort=\(abortReasonLabel ?? "-") deliv=\(deliveryStatusLabel ?? "-") wait=\(wait) consent=\(consent) elicit=\(elicit) goal=\(goalStatusLabel ?? "-") thChars=\(thoughtChars.map(String.init) ?? "-")"
+        var line = "sample=\(sample) elapsedMs=\(elapsedMs) pk=\(pk.map(String.init) ?? "-") opt=\(opt.map(String.init) ?? "-") idx=\(messageIndex.map(String.init) ?? "-") bytes=\(byteSize.map(String.init) ?? "-") rows=\(rowCount.map(String.init) ?? "-") cipher=\(cipherBytes.map(String.init) ?? "-") plain=\(plainBytes.map(String.init) ?? "-") chars=\(textChars.map(String.init) ?? "-") act=\(activityBlockCount.map(String.init) ?? "-") t19=\(thought19Count.map(String.init) ?? "-") t21=\(thought21Count.map(String.init) ?? "-") varints=\(varints) comp=\(completenessLabel ?? "-") seg=\(segmentLabel ?? "-") stopped=\(stopped) abort=\(abortReasonLabel ?? "-") deliv=\(deliveryStatusLabel ?? "-") wait=\(wait) consent=\(consent) elicit=\(elicit) goal=\(goalStatusLabel ?? "-") thChars=\(thoughtChars.map(String.init) ?? "-")"
         if let modelName, !modelName.isEmpty {
             line += " model=\(modelName)"
         }
@@ -105,11 +99,6 @@ struct ProbeDBSample: Equatable {
         }
         return line
     }
-}
-
-private final class ProbeAXCache {
-    var window: AXUIElement?
-    var contentContainer: AXUIElement?
 }
 
 enum ProbeDBCommand {
@@ -147,22 +136,26 @@ enum ProbeDBCommand {
             )
         }
 
+        if let pk = options.pk {
+            return probePK(
+                options: options,
+                pk: pk,
+                storePath: chatStore.currentPath(),
+                keystoreStatus: keystoreStatus,
+                decryptor: decryptor
+            )
+        }
+
         let sampleCount = options.watch || options.samples > 1 ? options.samples : 1
         let started = CFAbsoluteTimeGetCurrent()
         var samples: [ProbeDBSample] = []
-        var axCache = ProbeAXCache()
         for index in 0..<sampleCount {
             let sampleStart = CFAbsoluteTimeGetCurrent()
-            let ax = options.withAX
-                ? axCompletionFlags(cache: &axCache)
-                : (stopVisible: nil as Bool?, hasCopyResponse: nil as Bool?)
             let result = decryptor.readLatestAssistantSnapshot(chatUUID: chatUUID)
             samples.append(sample(
                 index: index,
                 elapsedMs: Int(((CFAbsoluteTimeGetCurrent() - started) * 1000).rounded()),
-                result: result,
-                stopVisible: ax.stopVisible,
-                hasCopyResponse: ax.hasCopyResponse
+                result: result
             ))
             if index + 1 < sampleCount {
                 let workMs = (CFAbsoluteTimeGetCurrent() - sampleStart) * 1000
@@ -183,6 +176,162 @@ enum ProbeDBCommand {
             keystoreError: nil,
             samples: samples
         )
+    }
+
+    private static func probePK(
+        options: ProbeDBOptions,
+        pk: Int64,
+        storePath: String,
+        keystoreStatus: KeystoreStatus,
+        decryptor: ChatMessageDecryptor
+    ) -> Int32 {
+        let rawResult = decryptor.decryptRawProto(pk: pk)
+        switch rawResult {
+        case .notFound:
+            StderrLog.write("probe-db: pk=\(pk) not found or empty blob", prefixed: false)
+            return 1
+        case .failure(let reason):
+            StderrLog.write("probe-db: pk=\(pk) failed: \(reason)", prefixed: false)
+            return 1
+        case .decrypted(let row, let keyVersion, let plaintext):
+            let versionsText = keystoreStatus.loadedVersions.map(String.init).joined(separator: ",")
+            var lines: [String] = [
+                "\(Product.name) probe-db",
+                "store: \(storePath)",
+                "row: pk=\(row.pk) opt=\(row.opt) chat=\(row.chatUUID) idx=\(row.messageIndex) isUser=\(row.isUser ? 1 : 0) uuid=\(row.messageUUID) byteSize=\(row.byteSize) hasArtifacts=\(row.hasTaskArtifacts ? 1 : 0) cipher=\(row.encryptedBytes.count) plain=\(plaintext.count) keyVersion=\(keyVersion)",
+                "keystore: \(keystoreStatus.state) versions=\(versionsText.isEmpty ? "-" : versionsText)",
+            ]
+            if options.dumpProto {
+                lines.append("proto:")
+                var lineCount = 0
+                let maxLines = 10_000
+                var truncated = false
+                dumpProtobuf(
+                    plaintext,
+                    indent: 1,
+                    maxDepth: 16,
+                    maxLines: maxLines,
+                    lineCount: &lineCount,
+                    truncated: &truncated,
+                    into: &lines
+                )
+                if truncated {
+                    lines.append("  ... (truncated at \(maxLines) lines)")
+                }
+            } else if let decoded = try? ChatMessageProto.decode(plaintext) {
+                let pairUser = decoded.turnPairUserUUID.isEmpty ? "-" : decoded.turnPairUserUUID
+                let tsText = decoded.timestamp.map(String.init) ?? "-"
+                lines.append("decoded: textChars=\(decoded.text.count) act=\(decoded.activityBlockCount) t19=\(decoded.thoughtField19Count) t21=\(decoded.thoughtField21Count) comp=\(decoded.completenessState.label) seg=\(decoded.segmentType.label) stopped=\(decoded.wasStopped ? 1 : 0) abort=\(decoded.abortReason.label) deliv=\(decoded.deliveryStatus.label) wait=\(decoded.waitingForUserFromDB ? 1 : 0) consent=\(decoded.hasToolConsentBlock ? 1 : 0) elicit=\(decoded.hasElicitationsBlock ? 1 : 0) goal=\(decoded.latestGoalStatus.label) taskComplete=\(decoded.remyTaskComplete ? 1 : 0) images=\(decoded.generatedImages.count) toolCalls=\(decoded.remyToolCalls.count) actionCards=\(decoded.actionCards.count) pendingCard=\(decoded.pendingActionCard == nil ? 0 : 1) pairUser=\(pairUser) ts=\(tsText)")
+            }
+            FileHandle.standardOutput.write(Data((lines.joined(separator: "\n") + "\n").utf8))
+            return 0
+        }
+    }
+
+    private static func dumpProtobuf(
+        _ data: Data,
+        indent: Int,
+        maxDepth: Int,
+        maxLines: Int,
+        lineCount: inout Int,
+        truncated: inout Bool,
+        into lines: inout [String]
+    ) {
+        if lineCount >= maxLines {
+            truncated = true
+            return
+        }
+        let prefix = String(repeating: "  ", count: indent)
+        let base = data.startIndex
+        do {
+            try ProtobufWireReader.parse(data) { fieldNumber, value in
+                guard lineCount < maxLines else {
+                    truncated = true
+                    return
+                }
+                lineCount += 1
+                switch value {
+                case .varint(let raw):
+                    lines.append("\(prefix)f\(fieldNumber) (varint) = \(raw)")
+                case .fixed64(let raw):
+                    lines.append("\(prefix)f\(fieldNumber) (fixed64) = 0x\(String(raw, radix: 16)) (\(raw))")
+                case .fixed32(let raw):
+                    lines.append("\(prefix)f\(fieldNumber) (fixed32) = 0x\(String(raw, radix: 16)) (\(raw))")
+                case .bytes(let range):
+                    let start = base + range.lowerBound
+                    let end = base + range.upperBound
+                    let slice = data[start..<end]
+                    if slice.isEmpty {
+                        lines.append("\(prefix)f\(fieldNumber) (bytes, 0B) <empty>")
+                        return
+                    }
+                    let copy = Data(slice)
+                    let canParseNested = indent < maxDepth && isValidNestedProtobuf(copy)
+                    let utf8 = printableUTF8(copy)
+                    let startsWithControl = copy[0] == 0x09 || copy[0] == 0x0A || copy[0] == 0x0D
+                    if canParseNested && (utf8 == nil || startsWithControl) {
+                        lines.append("\(prefix)f\(fieldNumber) (msg, \(copy.count)B):")
+                        dumpProtobuf(
+                            copy,
+                            indent: indent + 1,
+                            maxDepth: maxDepth,
+                            maxLines: maxLines,
+                            lineCount: &lineCount,
+                            truncated: &truncated,
+                            into: &lines
+                        )
+                    } else if let str = utf8 {
+                        lines.append("\(prefix)f\(fieldNumber) (str, \(copy.count)B) = \"\(formatPreview(str, maxChars: 160))\"")
+                    } else {
+                        let preview = copy.prefix(24).map { String(format: "%02x", $0) }.joined()
+                        let suffix = copy.count > 24 ? "..." : ""
+                        lines.append("\(prefix)f\(fieldNumber) (bytes, \(copy.count)B) 0x\(preview)\(suffix)")
+                    }
+                }
+            }
+        } catch {
+            lines.append("\(prefix)<parse-error: \(error)>")
+        }
+    }
+
+    private static func isValidNestedProtobuf(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        var count = 0
+        var valid = true
+        do {
+            try ProtobufWireReader.parse(data) { fieldNumber, _ in
+                count += 1
+                if fieldNumber == 0 || fieldNumber > 10_000 || count > 4096 {
+                    valid = false
+                }
+            }
+        } catch {
+            return false
+        }
+        return valid && count > 0
+    }
+
+    private static func printableUTF8(_ data: Data) -> String? {
+        guard let str = String(data: data, encoding: .utf8) else { return nil }
+        for scalar in str.unicodeScalars {
+            let v = scalar.value
+            if v == 0x09 || v == 0x0A || v == 0x0D { continue }
+            if v < 0x20 || v == 0x7F { return nil }
+        }
+        return str
+    }
+
+    private static func formatPreview(_ string: String, maxChars: Int) -> String {
+        let escaped = string
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\t", with: "\\t")
+        if escaped.count <= maxChars {
+            return escaped
+        }
+        return String(escaped.prefix(maxChars)) + "...(\(string.count) chars)"
     }
 
     private static func emitReport(
@@ -239,9 +388,7 @@ enum ProbeDBCommand {
     private static func sample(
         index: Int,
         elapsedMs: Int,
-        result: DBReplyReadResult,
-        stopVisible: Bool?,
-        hasCopyResponse: Bool?
+        result: DBReplyReadResult
     ) -> ProbeDBSample {
         switch result {
         case .decrypted(let snapshot):
@@ -260,8 +407,6 @@ enum ProbeDBCommand {
                 thought19Count: snapshot.thoughtField19Count,
                 thought21Count: snapshot.thoughtField21Count,
                 topLevelVarints: snapshot.topLevelVarints,
-                stopVisible: stopVisible,
-                hasCopyResponse: hasCopyResponse,
                 error: nil,
                 completenessLabel: snapshot.completenessLabel,
                 segmentLabel: snapshot.segmentLabel,
@@ -292,8 +437,6 @@ enum ProbeDBCommand {
                 thought19Count: nil,
                 thought21Count: nil,
                 topLevelVarints: [:],
-                stopVisible: stopVisible,
-                hasCopyResponse: hasCopyResponse,
                 error: "no-new-row"
             )
         case .transientError(let reason), .hardFailure(let reason):
@@ -312,8 +455,6 @@ enum ProbeDBCommand {
                 thought19Count: nil,
                 thought21Count: nil,
                 topLevelVarints: [:],
-                stopVisible: stopVisible,
-                hasCopyResponse: hasCopyResponse,
                 error: reason
             )
         }
@@ -326,77 +467,6 @@ enum ProbeDBCommand {
             }
             return try reader.latestChatUUID()
         }) ?? nil
-    }
-
-    /// Optional AX completion flags. Returns nils when Gemini's window is not readable.
-    private static func axCompletionFlags(
-        cache: inout ProbeAXCache
-    ) -> (stopVisible: Bool?, hasCopyResponse: Bool?) {
-        guard AXIsProcessTrusted(), let app = GeminiAX.runningApplication() else {
-            return (nil, nil)
-        }
-        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
-        let window: AXUIElement
-        if let cached = cache.window, axIsValid(cached) {
-            window = cached
-        } else if let found = GeminiAX.mainWindow(in: application) {
-            cache.window = found
-            window = found
-        } else {
-            return (nil, nil)
-        }
-
-        let root: AXUIElement
-        if let cached = cache.contentContainer, axIsValid(cached) {
-            root = cached
-        } else if let found = GeminiAX.contentContainer(in: window) {
-            cache.contentContainer = found
-            root = found
-        } else {
-            root = window
-        }
-
-        var stopVisible = false
-        var hasCopyResponse = false
-        axScanCompletionFlags(
-            root,
-            maxDepth: 18,
-            stopVisible: &stopVisible,
-            hasCopyResponse: &hasCopyResponse
-        )
-        return (stopVisible, hasCopyResponse)
-    }
-
-    private static func axScanCompletionFlags(
-        _ element: AXUIElement,
-        maxDepth: Int,
-        depth: Int = 0,
-        stopVisible: inout Bool,
-        hasCopyResponse: inout Bool
-    ) {
-        if stopVisible && hasCopyResponse { return }
-        if !stopVisible, axString(element, "AXIdentifier") == "stop_button" {
-            stopVisible = true
-        }
-        if !hasCopyResponse {
-            let identifier = axString(element, "AXIdentifier")
-            let description = axString(element, kAXDescriptionAttribute)
-            if identifier == "copy-button"
-                || description.localizedCaseInsensitiveContains("Copy response") {
-                hasCopyResponse = true
-            }
-        }
-        if depth >= maxDepth { return }
-        for child in axChildren(element) {
-            axScanCompletionFlags(
-                child,
-                maxDepth: maxDepth,
-                depth: depth + 1,
-                stopVisible: &stopVisible,
-                hasCopyResponse: &hasCopyResponse
-            )
-            if stopVisible && hasCopyResponse { return }
-        }
     }
 
     private static func parse(_ arguments: [String]) -> Result<ProbeDBOptions, ProbeDBParseError> {
@@ -428,10 +498,16 @@ enum ProbeDBCommand {
                 }
                 options.chatUUID = arguments[index + 1]
                 index += 1
+            case "--pk":
+                guard index + 1 < arguments.count, let value = Int64(arguments[index + 1]), value > 0 else {
+                    return .failure(ProbeDBParseError("--pk 需要一个正整数"))
+                }
+                options.pk = value
+                index += 1
+            case "--dump-proto":
+                options.dumpProto = true
             case "--no-interaction":
                 options.allowKeychainInteraction = false
-            case "--with-ax":
-                options.withAX = true
             default:
                 return .failure(ProbeDBParseError("无法识别的参数 \(argument)"))
             }
@@ -442,6 +518,9 @@ enum ProbeDBCommand {
         }
         if options.intervalMs < 50 || options.intervalMs > 5000 {
             return .failure(ProbeDBParseError("--interval-ms 需要在 50 到 5000 之间"))
+        }
+        if options.dumpProto, options.pk == nil {
+            return .failure(ProbeDBParseError("--dump-proto 需要同时指定 --pk"))
         }
         return .success(options)
     }

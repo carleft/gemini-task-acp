@@ -13,6 +13,22 @@ final class ClientAdapterTests {
         try testExplicitNonT3ClientStaysGenericWhenPromptQuotesT3()
         try testT3SweepSkipsHistoricalSessionWithoutThreadID()
         try testResumeDoesNotStampEnvThreadOntoHistoricalSession()
+        testAdaptersMakeTurnPresenters()
+    }
+
+    func testAdaptersMakeTurnPresenters() {
+        let generic = GenericClientAdapter().makeTurnPresenter(turnTag: "t1-abcd1234")
+        XCTAssertEqual(generic.clientID, "generic")
+        let t3 = T3CodeClientAdapter().makeTurnPresenter(turnTag: "t1-abcd1234")
+        XCTAssertEqual(t3.clientID, "t3")
+        let presented = t3.present([
+            .activityStatus(lines: ["  Confirming identity  "], goalStatus: .running)
+        ], obsSeq: 1)
+        XCTAssertTrue(presented.events.isEmpty)
+        XCTAssertTrue(presented.decisions.contains {
+            $0.action == .drop && $0.source == .f31 && $0.reason == "suppressed_f31_status"
+        })
+        XCTAssertFalse(presented.decisions.contains { $0.text.contains("Status:") })
     }
 
     func testSessionStoreRoundTrip() throws {

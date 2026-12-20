@@ -20,6 +20,13 @@ final class MockAgentDriver: AgentDriver {
     private(set) var observationError: String?
     private(set) var renames: [(chatUUID: String, title: String)] = []
     private(set) var submissions: [(mountDir: String, prompt: String)] = []
+    private(set) var submittedAttachments: [[PromptAttachment]] = []
+
+    func recordedSubmittedAttachments() -> [[PromptAttachment]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return submittedAttachments
+    }
     private(set) var prewarms: [(mountDir: String, model: String)] = []
     private(set) var sessionPreparations: [(existingChatUUID: String, mountDir: String, model: String)] = []
     private var mockModels: [String] = ["Neon", "Hydrogen"]
@@ -60,7 +67,30 @@ final class MockAgentDriver: AgentDriver {
         lock.unlock()
     }
 
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment]
+    ) throws -> String {
+        lock.lock()
+        submittedAttachments.append(attachments)
+        lock.unlock()
+        return try submitCore(existingChatUUID: existingChatUUID, mountDir: mountDir, prompt: prompt)
+    }
+
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        try submit(
+            existingChatUUID: existingChatUUID,
+            mountDir: mountDir,
+            model: model,
+            prompt: prompt,
+            attachments: []
+        )
+    }
+
+    private func submitCore(existingChatUUID: String, mountDir: String, prompt: String) throws -> String {
         lock.lock()
         defer { lock.unlock() }
         submissions.append((mountDir: mountDir, prompt: prompt))
@@ -138,21 +168,23 @@ final class MockAgentDriver: AgentDriver {
                     ? "Locating your ai folder to list your local engineering projects\n查找电脑上名为 ai 的文件夹"
                     : "Thinking it through",
                 markdown: "",
-                hasCopyResponse: folder,
-                stopVisible: !folder,
+                stopVisible: true,
                 byteSize: bytes,
                 approval: pendingApproval,
-                error: nil
+                error: nil,
+                replyFromDB: true,
+                dbCompletion: .streaming
             )
         }
         if let stallUntil, Date() < stallUntil {
             return TurnObservation(
                 thoughtText: "Locating your ai folder to list your local engineering projects",
                 markdown: "",
-                hasCopyResponse: true,
-                stopVisible: false,
+                stopVisible: true,
                 byteSize: bytes,
-                error: nil
+                error: nil,
+                replyFromDB: true,
+                dbCompletion: .streaming
             )
         }
         if stallUntil != nil {
@@ -164,7 +196,15 @@ final class MockAgentDriver: AgentDriver {
         if streaming, pendingApproval == nil, phase < 2, !folder {
             phase += 1
             let step = phase == 1 ? "Thinking it through" : "Listing your T3 files..."
-            return TurnObservation(thoughtText: step, markdown: "", hasCopyResponse: false, stopVisible: true, byteSize: bytes, error: nil)
+            return TurnObservation(
+                thoughtText: step,
+                markdown: "",
+                stopVisible: true,
+                byteSize: bytes,
+                error: nil,
+                replyFromDB: true,
+                dbCompletion: .streaming
+            )
         }
         if streaming, pendingApproval == nil, Date() >= nextChunk, !pending.isEmpty {
             shown += pending.removeFirst()
@@ -178,14 +218,17 @@ final class MockAgentDriver: AgentDriver {
         return TurnObservation(
             thoughtText: folder ? "Checking project folders in the AI directory" : "Listing your T3 files...",
             markdown: shown,
-            hasCopyResponse: !shown.isEmpty && !stopVisible,
             stopVisible: stopVisible,
             byteSize: bytes,
-            error: nil
+            error: nil,
+            replyFromDB: true,
+            dbCompletion: stopVisible ? .streaming : .complete
         )
     }
 
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        _ = chatUUID
+        _ = expected
         lock.lock()
         defer { lock.unlock() }
         let name = pendingApproval?.target ?? "tool"
@@ -199,14 +242,14 @@ final class MockAgentDriver: AgentDriver {
             stopVisible = false
             stallUntil = Date().addingTimeInterval(0.25)
             phase = 2
-            return true
+            return .success
         }
         shown = allow ? "approved \(name)" : "declined \(name)"
         pending = []
         streaming = false
         stopVisible = false
         bytes += 4
-        return true
+        return .success
     }
 
     func stopGeneration() -> Bool {

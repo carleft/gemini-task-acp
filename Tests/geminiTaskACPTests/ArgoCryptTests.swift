@@ -29,6 +29,11 @@ final class ArgoCryptTests {
         try testChatMessageTimestampAndModelName()
         try testChatMessageMalformedNestedFields()
         try testChatMessagePhase2RegressionGuards()
+        try testChatMessageSeparatesF21ThinkingFromF31RemyStatus()
+        try test2045F21F31ObservationSequenceKeepsThoughtsOnF21()
+        try test2147F21WebSearchStatusDoesNotEnterThoughts()
+        testDecodedToolCallDisplayTitlePrecedence()
+        try testChatMessageDecodeThreeSharedExecutionToolCalls()
     }
 
     func testProtobufWireReaderValues() throws {
@@ -788,8 +793,32 @@ final class ArgoCryptTests {
         ))
         XCTAssertFalse(elicitation.hasToolConsentBlock)
         XCTAssertTrue(elicitation.hasElicitationsBlock)
-        XCTAssertTrue(elicitation.waitingForUserFromDB)
-        XCTAssertEqual(elicitation.completionSignal, .streaming)
+        XCTAssertFalse(elicitation.waitingForUserFromDB)
+        XCTAssertEqual(elicitation.completionSignal, .complete)
+
+        let blockedElicitation = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            messageTree: ChatMessageProto.encodeMessageTreeForTesting(hasElicitationsBlock: true),
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .blocked)
+            ]
+        ))
+        XCTAssertTrue(blockedElicitation.hasElicitationsBlock)
+        XCTAssertTrue(blockedElicitation.waitingForUserFromDB)
+        XCTAssertEqual(blockedElicitation.completionSignal, .streaming)
+
+        let unansweredElicitation = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "",
+            chatUUID: "c",
+            completenessState: .partial,
+            messageTree: ChatMessageProto.encodeMessageTreeForTesting(hasElicitationsBlock: true)
+        ))
+        XCTAssertTrue(unansweredElicitation.hasElicitationsBlock)
+        XCTAssertTrue(unansweredElicitation.waitingForUserFromDB)
 
         let both = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
             messageUUID: "m",
@@ -802,7 +831,7 @@ final class ArgoCryptTests {
         ))
         XCTAssertTrue(both.hasToolConsentBlock)
         XCTAssertTrue(both.hasElicitationsBlock)
-        XCTAssertTrue(both.waitingForUserFromDB)
+        XCTAssertFalse(both.waitingForUserFromDB)
 
         let emptyTree = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
             messageUUID: "m",
@@ -834,7 +863,10 @@ final class ArgoCryptTests {
         let duplicate = ChatMessageProto.encodeThinkingStateForTesting(
             header: "Checking files",
             body: "   ",
-            snippet: "Reading the repository"
+            snippet: "Reading the repository",
+            steps: [
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Step one")
+            ]
         )
         let decoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
             messageUUID: "m",
@@ -843,15 +875,17 @@ final class ArgoCryptTests {
             thinkingStates: [state, duplicate]
         ))
         XCTAssertEqual(decoded.thoughtField21Count, 2)
-        XCTAssertEqual(decoded.thoughtLines, [
-            "Checking files",
-            "Reading the repository",
-            "snippet",
+        XCTAssertEqual(decoded.thinkingLines, [
             "Step one",
             "Tool header",
             "grep",
             "Searching sources",
         ])
+        XCTAssertFalse(decoded.thinkingLines.contains("Checking files"))
+        XCTAssertFalse(decoded.thinkingLines.contains("Reading the repository"))
+        XCTAssertFalse(decoded.thinkingLines.contains("snippet"))
+        XCTAssertEqual(decoded.thoughtLines, decoded.thinkingLines)
+        XCTAssertEqual(decoded.remyStatusLines, [])
         XCTAssertEqual(decoded.thoughtText, decoded.thoughtLines.joined(separator: "\n"))
 
         var invalidState = Data()
@@ -864,7 +898,7 @@ final class ArgoCryptTests {
             thinkingStates: [invalidState]
         ))
         XCTAssertEqual(invalid.text, "answer")
-        XCTAssertEqual(invalid.thoughtText, "Valid header")
+        XCTAssertEqual(invalid.thoughtText, "")
     }
 
     func testChatMessageRemyProcessingStates() throws {
@@ -891,10 +925,13 @@ final class ArgoCryptTests {
             remyProcessingStates: [tools, milestones, textOnly]
         ))
         XCTAssertEqual(decoded.activityBlockCount, 3)
-        XCTAssertEqual(decoded.thoughtLines, [
-            "Listed project files",
-            "run_command",
-            "fallback explanation",
+        XCTAssertEqual(decoded.thoughtLines, [])
+        XCTAssertEqual(decoded.thinkingLines, [])
+        XCTAssertEqual(decoded.remyToolCalls.count, 3)
+        XCTAssertEqual(decoded.remyToolCalls[0].displayTitle, "verbose explanation")
+        XCTAssertEqual(decoded.remyToolCalls[1].displayTitle, "only explanation")
+        XCTAssertEqual(decoded.remyToolCalls[2].displayTitle, "fallback explanation")
+        XCTAssertEqual(decoded.remyStatusLines, [
             "Model thought summary",
             "Block summary",
             "Milestone one",
@@ -989,8 +1026,84 @@ final class ArgoCryptTests {
                 ChatMessageProto.encodeRemyProcessingStateForTesting(toolCalls: manyCalls)
             ]
         ))
-        XCTAssertEqual(capped.thoughtLines.count, 256)
-        XCTAssertEqual(capped.thoughtLines.last, "Tool call 255")
+        XCTAssertEqual(capped.thoughtLines, [])
+        XCTAssertEqual(capped.remyStatusLines, [])
+        XCTAssertEqual(capped.remyToolCalls.count, 128)
+        XCTAssertEqual(capped.remyToolCalls.last?.displayTitle, "Tool call 127")
+    }
+
+    func testChatMessageDecodeThreeSharedExecutionToolCalls() throws {
+        let sharedExec = "exec-wire-batch-aaaaaaaaaaaaaa"
+        let remy = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            detailedToolCalls: [
+                DecodedToolCall(
+                    toolCallId: "call-wire-alpha-111111111",
+                    toolExecutionId: sharedExec,
+                    name: "Viewing file",
+                    explanation: "查看 magpie 目录结构"
+                ),
+                DecodedToolCall(
+                    toolCallId: "call-wire-beta-2222222222",
+                    toolExecutionId: sharedExec,
+                    name: "Google Search",
+                    explanation: ""
+                ),
+                DecodedToolCall(
+                    toolCallId: "call-wire-gamma-333333333",
+                    toolExecutionId: sharedExec,
+                    name: "Connecting folders",
+                    explanation: "解析 magpie 配置中的运营商列表"
+                ),
+            ]
+        )
+        let decoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            remyProcessingStates: [remy]
+        ))
+        XCTAssertEqual(decoded.remyToolCalls.count, 3)
+        XCTAssertEqual(decoded.remyToolCalls.map(\.toolCallId), [
+            "call-wire-alpha-111111111",
+            "call-wire-beta-2222222222",
+            "call-wire-gamma-333333333",
+        ])
+        XCTAssertEqual(decoded.remyToolCalls.map(\.displayTitle), [
+            "查看 magpie 目录结构",
+            "Google Search",
+            "解析 magpie 配置中的运营商列表",
+        ])
+    }
+
+    func testDecodedToolCallDisplayTitlePrecedence() {
+        XCTAssertEqual(
+            DecodedToolCall(
+                name: "Searching for folders",
+                summary: "Searched files",
+                explanation: "搜索本机包含Magpie的文件夹"
+            ).displayTitle,
+            "搜索本机包含Magpie的文件夹"
+        )
+        XCTAssertEqual(
+            DecodedToolCall(name: "tool_name", summary: "Fallback summary", explanation: "").displayTitle,
+            "Fallback summary"
+        )
+        XCTAssertEqual(
+            DecodedToolCall(name: "Viewing file", explanation: "查看目录").displayTitle,
+            "查看目录"
+        )
+        XCTAssertEqual(
+            DecodedToolCall(name: "Google Search").displayTitle,
+            "Google Search"
+        )
+        XCTAssertEqual(
+            DecodedToolCall().displayTitle,
+            "Tool call"
+        )
+        XCTAssertEqual(
+            DecodedToolCall(name: "x", explanation: "line1\nline2").displayTitle,
+            "line1 line2"
+        )
     }
 
     func testChatMessageTimestampAndModelName() throws {
@@ -1078,8 +1191,10 @@ final class ArgoCryptTests {
         ProtobufWireWriter.appendBytes(1, Data([0x68, 0x01]), to: &badTree)
         ProtobufWireWriter.appendBytes(19, badTree, to: &data)
 
-        var badThinking = Data()
-        ProtobufWireWriter.appendString(1, "Header survives", to: &badThinking)
+        var badThinking = ChatMessageProto.encodeThinkingStateForTesting(
+            header: "Searching the web",
+            steps: [ChatMessageProto.encodeThoughtStepForTesting(header: "Header survives")]
+        )
         ProtobufWireWriter.appendBytes(7, Data([0x1A, 0x05, 0x08]), to: &badThinking)
         ProtobufWireWriter.appendBytes(21, badThinking, to: &data)
 
@@ -1097,7 +1212,8 @@ final class ArgoCryptTests {
         XCTAssertEqual(decoded.thoughtField21Count, 2)
         XCTAssertEqual(decoded.activityBlockCount, 2)
         XCTAssertTrue(decoded.thoughtText.contains("Header survives"))
-        XCTAssertTrue(decoded.thoughtText.contains("Summary survives"))
+        XCTAssertFalse(decoded.thoughtText.contains("Summary survives"))
+        XCTAssertTrue(decoded.remyStatusLines.contains("Summary survives"))
     }
 
     func testChatMessagePhase2RegressionGuards() throws {
@@ -1120,7 +1236,9 @@ final class ArgoCryptTests {
             messageUUID: "m",
             text: "answer",
             chatUUID: "c",
-            thinkingStates: [ChatMessageProto.encodeThinkingStateForTesting(body: giantLine)]
+            thinkingStates: [ChatMessageProto.encodeThinkingStateForTesting(
+                steps: [ChatMessageProto.encodeThoughtStepForTesting(body: giantLine)]
+            )]
         ))
         XCTAssertTrue((truncated.thoughtLines.first?.count ?? 0) <= ChatMessageProto.maxThoughtLineChars)
 
@@ -1130,7 +1248,9 @@ final class ArgoCryptTests {
             chatUUID: "c"
         )
         for index in 0..<300 {
-            let state = ChatMessageProto.encodeThinkingStateForTesting(header: "thought \(index)")
+            let state = ChatMessageProto.encodeThinkingStateForTesting(
+                steps: [ChatMessageProto.encodeThoughtStepForTesting(header: "thought \(index)")]
+            )
             ProtobufWireWriter.appendBytes(21, state, to: &manyThinking)
         }
         let manyF21 = try ChatMessageProto.decode(manyThinking)
@@ -1164,6 +1284,182 @@ final class ArgoCryptTests {
         ))
         XCTAssertTrue(responseFailed.hasNonUserAbort)
         XCTAssertFalse(responseFailed.completionSignal == .stopped)
+    }
+
+    func testChatMessageSeparatesF21ThinkingFromF31RemyStatus() throws {
+        let thinking = ChatMessageProto.encodeThinkingStateForTesting(
+            steps: [
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Stating the required model identity"),
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Drafting the identity reply"),
+            ]
+        )
+        let remy = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            milestoneSummaries: ["Provided the required model identity information."],
+            summary: "Confirming identity as a Gemini model",
+            isTaskComplete: true
+        )
+        let decoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "I am Gemini.",
+            chatUUID: "c",
+            completenessState: .complete,
+            thinkingStates: [thinking],
+            remyProcessingStates: [remy]
+        ))
+        XCTAssertEqual(decoded.thinkingLines, [
+            "Stating the required model identity",
+            "Drafting the identity reply",
+        ])
+        XCTAssertEqual(decoded.thoughtLines, decoded.thinkingLines)
+        XCTAssertEqual(decoded.remyStatusLines, [
+            "Provided the required model identity information.",
+            "Confirming identity as a Gemini model",
+        ])
+        XCTAssertFalse(decoded.thoughtLines.contains("Confirming identity as a Gemini model"))
+        XCTAssertFalse(decoded.thoughtLines.contains("Provided the required model identity information."))
+        XCTAssertEqual(decoded.activityBlockCount, 1)
+        XCTAssertTrue(decoded.remyTaskComplete)
+        XCTAssertEqual(decoded.completionSignal, DBCompletionSignal.complete)
+    }
+
+    func test2045F21F31ObservationSequenceKeepsThoughtsOnF21() throws {
+        let confirming = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            summary: "Confirming identity as a Gemini model"
+        )
+        let stating = ChatMessageProto.encodeThinkingStateForTesting(
+            steps: [ChatMessageProto.encodeThoughtStepForTesting(header: "Stating the required model identity")]
+        )
+        let drafting = ChatMessageProto.encodeThinkingStateForTesting(
+            steps: [
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Stating the required model identity"),
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Drafting the identity reply"),
+            ]
+        )
+        let provided = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            summary: "Provided the required model identity information.",
+            isTaskComplete: true
+        )
+
+        let obs1 = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "",
+            chatUUID: "c",
+            completenessState: .partial,
+            remyProcessingStates: [confirming]
+        ))
+        XCTAssertEqual(obs1.thoughtLines, [])
+        XCTAssertEqual(obs1.remyStatusLines, ["Confirming identity as a Gemini model"])
+        XCTAssertEqual(obs1.activityBlockCount, 1)
+        XCTAssertEqual(obs1.completionSignal, .streaming)
+
+        let obs2 = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "",
+            chatUUID: "c",
+            completenessState: .partial,
+            thinkingStates: [stating],
+            remyProcessingStates: [confirming]
+        ))
+        XCTAssertEqual(obs2.thoughtLines, ["Stating the required model identity"])
+        XCTAssertEqual(obs2.remyStatusLines, ["Confirming identity as a Gemini model"])
+
+        let obs3 = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "",
+            chatUUID: "c",
+            completenessState: .partial,
+            thinkingStates: [drafting],
+            remyProcessingStates: [confirming]
+        ))
+        XCTAssertEqual(obs3.thoughtLines, [
+            "Stating the required model identity",
+            "Drafting the identity reply",
+        ])
+        XCTAssertFalse(TurnTrace.detectThoughtOrderDrift(
+            thoughts: obs3.thoughtLines,
+            seen: Set(obs2.thoughtLines)
+        ))
+
+        let obs5 = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "I am Gemini.",
+            chatUUID: "c",
+            completenessState: .complete,
+            thinkingStates: [drafting],
+            remyProcessingStates: [confirming, provided]
+        ))
+        XCTAssertEqual(obs5.thoughtLines, obs3.thoughtLines)
+        XCTAssertTrue(obs5.remyStatusLines.contains("Provided the required model identity information."))
+        XCTAssertTrue(obs5.remyTaskComplete)
+        XCTAssertEqual(obs5.activityBlockCount, 2)
+        XCTAssertEqual(obs5.completionSignal, DBCompletionSignal.complete)
+        XCTAssertFalse(TurnTrace.detectThoughtOrderDrift(
+            thoughts: obs5.thoughtLines,
+            seen: Set(obs3.thoughtLines)
+        ))
+    }
+
+    func test2147F21WebSearchStatusDoesNotEnterThoughts() throws {
+        let evaluating = ChatMessageProto.encodeThinkingStateForTesting(
+            steps: [ChatMessageProto.encodeThoughtStepForTesting(header: "Evaluating...")]
+        )
+        let searching = ChatMessageProto.encodeThinkingStateForTesting(
+            header: "Searching the web",
+            body: "**Searching the web**\n\n**Searching the web**",
+            steps: [
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Evaluating..."),
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Mapping..."),
+            ]
+        )
+        let browsing = ChatMessageProto.encodeThinkingStateForTesting(
+            steps: [
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Evaluating..."),
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Mapping..."),
+                ChatMessageProto.encodeThoughtStepForTesting(header: "Browsing..."),
+            ]
+        )
+
+        let obs1 = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "",
+            chatUUID: "c",
+            completenessState: .partial,
+            thinkingStates: [evaluating]
+        ))
+        XCTAssertEqual(obs1.thoughtLines, ["Evaluating..."])
+        XCTAssertFalse(obs1.thoughtLines.contains("Searching the web"))
+        XCTAssertFalse(obs1.thoughtLines.contains("**Searching the web**"))
+
+        let obs2 = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "",
+            chatUUID: "c",
+            completenessState: .partial,
+            thinkingStates: [searching]
+        ))
+        XCTAssertEqual(obs2.thoughtLines, ["Evaluating...", "Mapping..."])
+        XCTAssertFalse(obs2.thoughtLines.contains("Searching the web"))
+        XCTAssertFalse(obs2.thoughtText.contains("Searching the web"))
+        XCTAssertFalse(TurnTrace.detectThoughtOrderDrift(
+            thoughts: obs2.thoughtLines,
+            seen: Set(obs1.thoughtLines)
+        ))
+
+        let obs3 = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "",
+            chatUUID: "c",
+            completenessState: .partial,
+            thinkingStates: [browsing]
+        ))
+        XCTAssertEqual(obs3.thoughtLines, ["Evaluating...", "Mapping...", "Browsing..."])
+        XCTAssertFalse(obs3.thoughtLines.contains("Searching the web"))
+        XCTAssertFalse(obs3.thoughtLines.contains("**Searching the web**"))
+        XCTAssertFalse(TurnTrace.detectThoughtOrderDrift(
+            thoughts: obs3.thoughtLines,
+            seen: Set(obs2.thoughtLines)
+        ))
+        XCTAssertTrue(obs3.thoughtLines.starts(with: obs2.thoughtLines))
     }
 
     private func parseWire(_ data: Data) throws {

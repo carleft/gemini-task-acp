@@ -50,6 +50,10 @@ final class T3CodeClientAdapter: ClientAdapter {
         T3SQLiteTitleSource(environment: environment, homeDirectory: homeDirectory)
     }
 
+    func makeTurnPresenter(turnTag: String) -> TurnPresenter {
+        T3CodeTurnPresenter(turnTag: turnTag)
+    }
+
     /// `<T3CODE_HOME>/scratch` and its children. Other paths under `~/.t3` are real workspaces.
     static func isScratchDirectory(
         _ cwd: String,
