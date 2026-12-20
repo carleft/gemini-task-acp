@@ -19,6 +19,7 @@ runSection("ToolCallImage") { try ToolCallImageTests().runAll() }
 runSection("DBConsentCard") { try DBConsentCardTests().runAll() }
 runSection("RichMediaAndGuard") { try RichMediaAndGuardTests().runAll() }
 runSection("ImageInputAndPromptGuard") { try ImageInputAndPromptGuardTests().runAll() }
+runSection("ReduceAXOperations") { try ReduceAXOperationsTests().runAll() }
 
 if TestLog.failures > 0 {
     FileHandle.standardError.write(Data("\(TestLog.failures) assertion(s) failed\n".utf8))

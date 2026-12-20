@@ -3,9 +3,30 @@ import ApplicationServices
 import Darwin
 import Foundation
 
+enum SignedOutDetector {
+    /// P2.3: A visible composer takes precedence over static `account_config` state.
+    /// - `hasComposer == true`: signed in, zero AX calls.
+    /// - `.signedOut` without a composer: confirmed signed out, zero AX calls.
+    /// - `.signedIn` / `.unknown` without a composer: one AX sign-in screen check.
+    static func isSignedOut(
+        authStatus: AccountAuthStatus,
+        hasComposer: Bool,
+        axSignInCheck: () -> Bool
+    ) -> Bool {
+        if hasComposer { return false }
+        switch authStatus {
+        case .signedOut:
+            return true
+        case .signedIn, .unknown:
+            return axSignInCheck()
+        }
+    }
+}
+
 extension LiveGeminiAXDriver {
     func healthImpl() -> EnvironmentReport {
         let location = AccountResolver.resolveStore()
+        let authStatus = AccountResolver.authStatus()
         var report = EnvironmentReport()
         report.accessibilityTrusted = AXIsProcessTrusted()
         let geminiURL = GeminiAX.resolvedAppURL()
@@ -17,6 +38,7 @@ extension LiveGeminiAXDriver {
         report.storePath = location.path
         report.replySourceMode = "db"
         report.connectedFolders = FolderAuthResolver.connectedFolders()
+        report.model = ModelCatalog.currentModelFromPlist()
         if !report.accessibilityTrusted {
             report.notes.append("辅助功能未授权，AX 读写会失败。")
         }
@@ -25,6 +47,10 @@ extension LiveGeminiAXDriver {
         }
         guard let app = GeminiAX.runningApplication() else {
             report.notes.append("Gemini.app 没有在运行。")
+            if case .signedOut = authStatus {
+                report.geminiSignedIn = false
+                report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
+            }
             report.storeReadable = readableStore(location.path, into: &report)
             return report
         }
@@ -32,13 +58,18 @@ extension LiveGeminiAXDriver {
         let application = GeminiAX.applicationElement(pid: app.processIdentifier)
         if let window = GeminiAX.mainWindow(in: application) {
             report.mainWindow = true
-            report.model = readModelName(window: window)
+            if report.model == nil {
+                report.model = readModelName(window: window)
+            }
             if signInScreenVisible(application: application, window: window) {
                 report.geminiSignedIn = false
                 report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
             } else if cachedComposer(in: window) != nil {
                 report.geminiSignedIn = true
             }
+        } else if case .signedOut = authStatus {
+            report.geminiSignedIn = false
+            report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
         } else if anySignInWindow(in: application) {
             report.geminiSignedIn = false
             report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
@@ -49,7 +80,7 @@ extension LiveGeminiAXDriver {
         }
         report.storeReadable = readableStore(location.path, into: &report)
         if report.connectedFolders.isEmpty {
-            report.notes.append("当前账号没有已授权的父目录。首轮仍会带上 Working Directory，但不会点文件夹菜单。")
+            report.notes.append("当前账号没有已授权的父目录。首轮仍会带上 Working Directory，并由 Gemini 按需弹出目录授权。")
         }
         return report
     }
@@ -66,132 +97,21 @@ extension LiveGeminiAXDriver {
             return false
         }
     }
-    func cachedPreparation() -> SessionPreparationResult {
-        SessionPreparationResult(
-            availableModels: cache.cachedAvailableModels,
-            currentModel: cache.cachedModelName
-        )
-    }
-    func prepareSessionImpl(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
-        guard AXIsProcessTrusted(), !isScreenLocked(), !isDisplayAsleep() else { return cachedPreparation() }
-        guard let app = GeminiAX.runningApplication(), !app.isHidden else { return cachedPreparation() }
-        guard let (application, window) = cachedWindow(for: app) else { return cachedPreparation() }
-        if signInScreenVisible(application: application, window: window) { return cachedPreparation() }
-        if axBool(window, kAXMinimizedAttribute) == true { return cachedPreparation() }
-        // Never disturb an active generation or an unsent user draft in the composer.
-        let content = cachedContentContainer(in: window)
-        if findStopFast(in: window, content: content) != nil { return cachedPreparation() }
-        if let composer = cachedComposer(in: window),
-           !axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return cachedPreparation()
-        }
-        let t0 = CFAbsoluteTimeGetCurrent()
-        var activeWindow = window
-        let mode: String
-        do {
-            if !existingChatUUID.isEmpty {
-                mode = "existing:\(existingChatUUID)"
-                try focusImpl(existingChatUUID)
-                _ = waitUntil(2.0, intervalUs: 25_000) {
-                    guard let win = GeminiAX.mainWindow(in: application) else { return false }
-                    self.updateCachedWindow(win)
-                    return self.readModelName(window: win) != nil
-                }
-                activeWindow = cache.window ?? GeminiAX.mainWindow(in: application) ?? window
-            } else {
-                mode = "new-task"
-                if isPrewarmReusable(window: window) {
-                    try ensureTaskFolderMatch(window: window, mountDir: mountDir)
-                } else {
-                    let before = currentNewChatStoreSnapshot()
-                    try startNewTask(application: application, window: window, mountDir: mountDir)
-                    if let before {
-                        cache.prewarmBeforeSnapshot = before
-                        cache.prewarmedChatUUID = detectPrewarmedChatUUID(before: before) ?? ""
-                    } else {
-                        cache.clearPrewarmBinding()
-                    }
-                }
-                cache.prewarmedAt = CFAbsoluteTimeGetCurrent()
-                cache.prewarmedMountDir = mountDir
-                cache.prewarmedModel = model
-                cache.prewarmedLatestUUID = latestChatUUIDFromStore()
-                if cache.prewarmedChatUUID.isEmpty, let before = cache.prewarmBeforeSnapshot {
-                    cache.prewarmedChatUUID = detectPrewarmedChatUUID(before: before) ?? ""
-                }
-                activeWindow = cache.window ?? GeminiAX.mainWindow(in: application) ?? window
-            }
-        } catch {
-            if existingChatUUID.isEmpty {
-                cache.prewarmedAt = 0
-                cache.clearPrewarmBinding()
-            }
-            StderrLog.write("prepare skipped mode=\(mode) error=\(error)")
-            return cachedPreparation()
-        }
-        let forceProbe = cache.cachedAvailableModels.isEmpty
-        let result = probeModelsImpl(
-            application: application,
-            window: activeWindow,
-            preferredModel: model,
-            forceProbe: forceProbe
-        )
-        let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
-        StderrLog.write("prepare ready (\(ms)ms mode=\(mode) mount=\(mountDir) models=\(result.availableModels) current=\(result.currentModel ?? "-"))")
-        return result
-    }
-    func isPrewarmReusable(window: AXUIElement) -> Bool {
-        guard cache.prewarmedAt > 0, CFAbsoluteTimeGetCurrent() - cache.prewarmedAt < 30 else { return false }
-        guard inTaskMode(window) else { return false }
-        return latestChatUUIDFromStore() == cache.prewarmedLatestUUID
-    }
-
-    func latestChatUUIDFromStore() -> String {
-        ((try? chatStore.withReader { try $0.latestChatUUID() }) ?? nil) ?? ""
-    }
-
-    func currentNewChatStoreSnapshot() -> NewChatStoreSnapshot? {
-        try? chatStore.withReader { try $0.newChatStoreSnapshot() }
-    }
-
-    /// UUID of the blank chat `startNewTask` just opened, if the store has flushed it.
-    func detectPrewarmedChatUUID(before: NewChatStoreSnapshot) -> String? {
-        let detected: String = ((try? chatStore.withReader { reader -> String in
-            let created = try reader.chats(afterRowID: before.maxChatRowID)
-            if let newest = created.first(where: { !before.allChatUUIDs.contains($0.chatUUID) }) {
-                return newest.chatUUID
-            }
-            if let latest = try reader.latestChatUUID(), !latest.isEmpty,
-               !before.allChatUUIDs.contains(latest) {
-                return latest
-            }
-            let emptyNow = try reader.emptyChatUUIDs()
-            let freshEmpty = emptyNow.subtracting(before.emptyChatUUIDs)
-            if freshEmpty.count == 1, let only = freshEmpty.first { return only }
-            return ""
-        }) ?? nil) ?? ""
-        return detected.isEmpty ? nil : detected
-    }
-    func ensureTaskFolderMatch(window: AXUIElement, mountDir: String) throws {
-        preservingFocus("ensureTaskFolderMatch", settleMs: 60) {
-            if !mountDir.isEmpty && canReuseFolderChip(window, mountDir: mountDir) { return }
-            if let remove = removeFolderButton(window) {
-                _ = axPress(remove)
-                _ = waitUntil(1.5, intervalUs: 20_000) {
-                    self.folderButton(window) != nil
-                }
-            }
-        }
-    }
     func signInScreenVisible(application: AXUIElement, window: AXUIElement) -> Bool {
-        if cachedComposer(in: window) != nil { return false }
-        if isSignInWindow(window, composerChecked: true) { return true }
-        let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
-        return windows.contains { !axSame($0, window) && isSignInWindow($0, composerChecked: false) }
+        let authStatus = AccountResolver.authStatus()
+        let hasComposer = cachedComposer(in: window) != nil
+        return SignedOutDetector.isSignedOut(authStatus: authStatus, hasComposer: hasComposer) {
+            if isSignInWindow(window, composerChecked: true) { return true }
+            let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+            return windows.contains { !axSame($0, window) && isSignInWindow($0, composerChecked: false) }
+        }
     }
     func anySignInWindow(in application: AXUIElement) -> Bool {
-        let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
-        return windows.contains { isSignInWindow($0, composerChecked: false) }
+        let authStatus = AccountResolver.authStatus()
+        return SignedOutDetector.isSignedOut(authStatus: authStatus, hasComposer: false) {
+            let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+            return windows.contains { isSignInWindow($0, composerChecked: false) }
+        }
     }
     func isSignInWindow(_ window: AXUIElement, composerChecked: Bool) -> Bool {
         if !composerChecked && GeminiAX.composer(in: window) != nil { return false }
@@ -226,13 +146,13 @@ extension LiveGeminiAXDriver {
             hasComposer: false
         )
     }
-    func startNewTask(application: AXUIElement, window: AXUIElement, mountDir: String) throws {
+    func startNewTask(application: AXUIElement, window: AXUIElement) throws {
         try preservingFocus("startNewTask", settleMs: 60) {
-            try startNewTaskImpl(application: application, window: window, mountDir: mountDir)
+            try startNewTaskImpl(application: application, window: window)
         }
     }
 
-    private func startNewTaskImpl(application: AXUIElement, window: AXUIElement, mountDir: String) throws {
+    private func startNewTaskImpl(application: AXUIElement, window: AXUIElement) throws {
         if signInScreenVisible(application: application, window: window) {
             throw DriverError(message: Self.signInMessage)
         }
@@ -289,28 +209,15 @@ extension LiveGeminiAXDriver {
             }
             cache.clearConversationRefs()
         }
-        // Only remove an existing folder chip if it does NOT already match `mountDir`
-        // (or if multiple authorized roots share the same basename).
-        if let current = cache.window ?? GeminiAX.mainWindow(in: application) {
-            let alreadyMatched = !mountDir.isEmpty && canReuseFolderChip(current, mountDir: mountDir)
-            if !alreadyMatched, let remove = removeFolderButton(current) {
-                _ = axPress(remove)
-                _ = waitUntil(1.5, intervalUs: 20_000) {
-                    guard let win = GeminiAX.mainWindow(in: application) else { return false }
-                    return self.folderButton(win) != nil
-                }
+        // Lightweight cleanup: clear any residual folder chip left on a new chat composer.
+        if let current = cache.window ?? GeminiAX.mainWindow(in: application),
+           let remove = removeFolderButton(current) {
+            _ = axPress(remove)
+            _ = waitUntil(1.5, intervalUs: 20_000) {
+                guard let win = GeminiAX.mainWindow(in: application) else { return false }
+                return self.removeFolderButton(win) == nil || self.folderButton(win) != nil
             }
         }
-    }
-    func shouldDriveModelPicker(_ model: String) -> Bool {
-        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return false }
-        let folded = trimmed.lowercased()
-        if folded.contains("/") || folded.hasPrefix("group") || folded.hasPrefix("gpt")
-            || folded.hasPrefix("codex") || folded.hasPrefix("claude") {
-            return false
-        }
-        return true
     }
     func nextModelMenuItem(application: AXUIElement) -> AXUIElement? {
         guard let menuBar = axAttr(application, kAXMenuBarAttribute) else { return nil }
@@ -319,115 +226,48 @@ extension LiveGeminiAXDriver {
             GeminiUICatalog.isNextModelTitle(axString($0, kAXTitleAttribute))
         })
     }
-    func probeModelsImpl(
-        application: AXUIElement,
-        window: AXUIElement,
-        preferredModel: String,
-        forceProbe: Bool
-    ) -> SessionPreparationResult {
-        var start = ""
-        let ready = waitUntil(1.5, intervalUs: 25_000) {
-            guard let win = self.cache.window ?? GeminiAX.mainWindow(in: application),
-                  let name = self.readModelName(window: win),
-                  !name.isEmpty else { return false }
-            start = name
-            return true
-        }
-        guard ready, !start.isEmpty else {
-            return cachedPreparation()
-        }
-        let now = CFAbsoluteTimeGetCurrent()
-        let activeWindow = cache.window ?? GeminiAX.mainWindow(in: application) ?? window
-        if !forceProbe,
-           !cache.cachedAvailableModels.isEmpty,
-           now - cache.cachedAvailableModelsAt < Self.modelProbeTTL {
-            var finalModel = start
-            if shouldDriveModelPicker(preferredModel),
-               let match = cache.cachedAvailableModels.first(where: { modelMatches($0, preferredModel) }),
-               !exactModelMatch(finalModel, match) {
-                try? selectModelIfNeeded(application: application, window: activeWindow, target: match)
-                if let win = cache.window ?? GeminiAX.mainWindow(in: application),
-                   let updated = readModelName(window: win), !updated.isEmpty {
-                    finalModel = updated
-                }
-            }
-            cache.cachedModelName = finalModel
-            cache.cachedModelAt = now
-            return SessionPreparationResult(availableModels: cache.cachedAvailableModels, currentModel: finalModel)
-        }
-        guard let next = nextModelMenuItem(application: application),
-              axBool(next, kAXEnabledAttribute) != false else {
-            let single = [start]
-            cache.cachedAvailableModels = single
-            cache.cachedAvailableModelsAt = now
-            cache.cachedModelName = start
-            cache.cachedModelAt = now
-            return SessionPreparationResult(availableModels: single, currentModel: start)
-        }
-        var discovered = [start]
-        var seen = start
-        for _ in 0..<8 {
-            let pressed = preservingFocus("probeModels") {
-                axPress(next) == .success
-            }
-            guard pressed else { break }
-            cache.cachedModelName = nil
-            var updated = seen
-            let changed = waitUntil(1.2, intervalUs: 25_000) {
-                guard let win = self.cache.window ?? GeminiAX.mainWindow(in: application),
-                      let name = self.readModelName(window: win),
-                      !name.isEmpty else { return false }
-                updated = name
-                return !self.exactModelMatch(name, seen)
-            }
-            guard changed else { break }
-            if exactModelMatch(updated, start) {
-                seen = updated
-                break
-            }
-            if !discovered.contains(where: { exactModelMatch($0, updated) }) {
-                discovered.append(updated)
-            }
-            seen = updated
-        }
-        let targetModel: String
-        if shouldDriveModelPicker(preferredModel),
-           let match = discovered.first(where: { modelMatches($0, preferredModel) }) {
-            targetModel = match
-        } else {
-            targetModel = start
-        }
-        var finalModel = seen
-        if !exactModelMatch(seen, targetModel) {
-            let currentWin = cache.window ?? GeminiAX.mainWindow(in: application) ?? activeWindow
-            try? selectModelIfNeeded(application: application, window: currentWin, target: targetModel)
-            if let win = cache.window ?? GeminiAX.mainWindow(in: application),
-               let refreshed = readModelName(window: win), !refreshed.isEmpty {
-                finalModel = refreshed
-            }
-        }
-        let finishedAt = CFAbsoluteTimeGetCurrent()
-        cache.cachedAvailableModels = discovered
-        cache.cachedAvailableModelsAt = finishedAt
-        cache.cachedModelName = finalModel
-        cache.cachedModelAt = finishedAt
-        return SessionPreparationResult(availableModels: discovered, currentModel: finalModel)
-    }
     func selectModelIfNeeded(application: AXUIElement, window: AXUIElement, target: String) throws {
         try selectModelIfNeededImpl(application: application, window: window, target: target)
     }
 
     private func selectModelIfNeededImpl(application: AXUIElement, window: AXUIElement, target: String) throws {
-        guard shouldDriveModelPicker(target) else { return }
-        let current = readModelName(window: window) ?? ""
-        if modelMatches(current, target) { return }
+        guard ModelCatalog.shouldDriveModelPicker(target) else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let cacheAge = now - cache.cachedModelAt
+        let cachedCurrent = cacheAge < 5 ? cache.cachedModelName : nil
+        let plistCurrent = ModelCatalog.currentModelFromPlist()
+        guard ModelCatalog.isKnownGeminiModel(target, currentModel: cachedCurrent ?? plistCurrent) else {
+            return
+        }
+        // Read the actual UI label first. The plist flushes lazily after a manual model
+        // switch, so it must never be the sole reason to skip a requested switch.
+        let uiCurrent = readModelName(window: window)
+        if let uiCurrent = RuntimeConfig.cleaned(uiCurrent) {
+            cache.cachedModelName = uiCurrent
+            cache.cachedModelAt = now
+        }
+        if ModelCatalog.shouldSkipModelSwitch(
+            target: target,
+            uiModel: uiCurrent,
+            plistModel: plistCurrent,
+            cachedModel: cachedCurrent,
+            cachedAge: cacheAge
+        ) {
+            return
+        }
+        let initialSeen = ModelCatalog.resolvedCurrentModelForSwitch(
+            uiModel: uiCurrent,
+            plistModel: plistCurrent,
+            cachedModel: cachedCurrent,
+            cachedAge: cacheAge
+        ) ?? ""
         guard axAttr(application, kAXMenuBarAttribute) != nil else {
             throw DriverError(message: "没有菜单栏，不能切换模型")
         }
         guard let next = nextModelMenuItem(application: application) else {
             throw DriverError(message: "菜单栏没有「下一个模型」")
         }
-        var seen = current
+        var seen = initialSeen
         for _ in 0..<8 {
             preservingFocus("selectModelIfNeeded", settleMs: 60) {
                 _ = axPress(next)
@@ -442,12 +282,12 @@ extension LiveGeminiAXDriver {
                 return name != seen
             }
             seen = updated
-            if modelMatches(seen, target) {
+            if ModelCatalog.modelMatches(seen, target) {
                 cache.cachedModelName = seen
                 cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
                 return
             }
-            if seen == current { break }
+            if seen == initialSeen { break }
         }
         throw DriverError(message: "模型选择器里没有「\(target)」，当前是「\(seen)」")
     }
@@ -486,16 +326,5 @@ extension LiveGeminiAXDriver {
         })
         cache.modelButton = fallback
         return fallback
-    }
-    func exactModelMatch(_ left: String, _ right: String) -> Bool {
-        let a = left.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let b = right.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !a.isEmpty && a == b
-    }
-    func modelMatches(_ actual: String, _ target: String) -> Bool {
-        let left = actual.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let right = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if left.isEmpty || right.isEmpty { return false }
-        return left == right || left.contains(right) || right.contains(left)
     }
 }

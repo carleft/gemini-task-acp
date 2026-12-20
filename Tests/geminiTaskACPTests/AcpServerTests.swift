@@ -10,7 +10,7 @@ final class AcpServerTests {
         testNewEnvPrefixWins()
         testTurnTimeoutAndErrorGraceConfiguration()
         testModelCatalogOrderAndOverride()
-        try testPrepareSessionOnNewAndResumeReturnsLiveModels()
+        try testNewAndResumeReturnStaticCatalogWithoutPrewarm()
         testAcpNegotiationAndPromptText()
         testPermissionDecision()
         testDoctorReportsSignedOutState()
@@ -212,18 +212,6 @@ final class AcpServerTests {
             ModelCatalog.names(current: nil, environment: ["GEMINI_TASK_ACP_MODELS": "Pro"]),
             ["Pro"]
         )
-        XCTAssertEqual(
-            ModelCatalog.names(current: "Neon", discovered: ["Neon", "Helium"], environment: [:]),
-            ["Neon", "Helium"]
-        )
-        XCTAssertEqual(
-            ModelCatalog.names(current: "Helium", discovered: ["Neon", "Helium"], environment: [:]),
-            ["Helium", "Neon"]
-        )
-        XCTAssertEqual(
-            ModelCatalog.names(current: "Neon", discovered: ["Neon", "Helium"], environment: ["GEMINI_TASK_ACP_MODELS": "Flash"]),
-            ["Neon", "Flash"]
-        )
         let state = ModelCatalog.state(selected: "Hydrogen", environment: [:])
         let option = state.configOptions[0]
         XCTAssertEqual(option["id"] as? String, "model")
@@ -233,7 +221,7 @@ final class AcpServerTests {
         XCTAssertEqual(state.models["currentModelId"] as? String, "Hydrogen")
     }
 
-    func testPrepareSessionOnNewAndResumeReturnsLiveModels() throws {
+    func testNewAndResumeReturnStaticCatalogWithoutPrewarm() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-prepare-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -249,17 +237,16 @@ final class AcpServerTests {
             "T3CODE_HOME": t3Home.path,
             "GEMINI_TASK_ACP_PLIST": plist.path,
             "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-            "GEMINI_TASK_ACP_PREWARM": "1",
             "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
         ]) {
             let driver = MockAgentDriver()
-            driver.setMockModels(available: ["Neon", "Helium"], current: "Neon")
+            driver.setMockCurrentModel("Neon")
             let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
             let transport = RecordingTransport()
             let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
             server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
 
-            // 1. session/new prepares New Chat + Task mode and returns live probed models immediately.
+            // 1. session/new returns static catalog immediately with zero AX/prewarm.
             server.handle([
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -271,28 +258,15 @@ final class AcpServerTests {
             let newSessionId = createdResult?["sessionId"] as? String ?? ""
             XCTAssertFalse(newSessionId.isEmpty)
             let createdModels = (createdResult?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
-            XCTAssertEqual(createdModels.compactMap { $0["modelId"] as? String }, ["Neon", "Helium"])
+            XCTAssertEqual(createdModels.compactMap { $0["modelId"] as? String }, ["Neon", "Hydrogen"])
             XCTAssertEqual((createdResult?["models"] as? [String: Any])?["currentModelId"] as? String, "Neon")
-            XCTAssertEqual(driver.recordedSessionPreparations().count, 1)
-            XCTAssertEqual(driver.recordedSessionPreparations()[0].existingChatUUID, "")
-            XCTAssertEqual(driver.recordedSessionPreparations()[0].mountDir, "")
+            XCTAssertEqual(driver.recordedSubmissions().count, 0)
 
-            // 2. Unauthorized non-scratch session/new still prepares empty New Chat + Task mode to probe models.
-            server.handle([
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "session/new",
-                "params": ["cwd": workspaceCwd.path, "mcpServers": []],
-            ])
-            XCTAssertEqual(driver.recordedSessionPreparations().count, 2)
-            XCTAssertEqual(driver.recordedSessionPreparations()[1].existingChatUUID, "")
-            XCTAssertEqual(driver.recordedSessionPreparations()[1].mountDir, "")
-
-            // 3. session/resume on an existing chat focuses that chatUUID and returns live probed models.
+            // 2. session/resume on an existing chat returns static catalog with zero AX/prewarm.
             let existing = SessionRecord(
                 sessionId: "sess_existing",
                 chatUUID: "chat-abc-123",
-                cwd: FolderAuthResolver.canonical(scratchCwd.path),
+                cwd: FolderAuthResolver.canonical(workspaceCwd.path),
                 mountDir: nil,
                 model: "Neon",
                 title: "Existing",
@@ -301,7 +275,6 @@ final class AcpServerTests {
                 turnCount: 2
             )
             store.upsert(existing)
-            driver.setMockModels(available: ["Helium", "Neon"], current: "Helium")
             server.handle([
                 "jsonrpc": "2.0",
                 "id": 4,
@@ -311,24 +284,19 @@ final class AcpServerTests {
             let resumed = transport.response(id: 4)
             let resumedResult = resumed?["result"] as? [String: Any]
             let resumedModels = (resumedResult?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
-            XCTAssertEqual(resumedModels.compactMap { $0["modelId"] as? String }, ["Neon", "Helium"])
-            XCTAssertEqual(driver.recordedSessionPreparations().count, 3)
-            XCTAssertEqual(driver.recordedSessionPreparations()[2].existingChatUUID, "chat-abc-123")
-            XCTAssertEqual(driver.recordedSessionPreparations()[2].mountDir, "")
-            XCTAssertEqual(driver.recordedSessionPreparations()[2].model, "Neon")
-            // Confirm prewarmed new-task list does not record existing-chat resumes.
-            XCTAssertEqual(driver.recordedPrewarms().count, 2)
+            XCTAssertEqual(resumedModels.compactMap { $0["modelId"] as? String }, ["Neon", "Hydrogen"])
+            XCTAssertEqual(driver.recordedSubmissions().count, 0)
 
-            // 4. session/set_config_option keeps the live probed model list instead of reverting to builtInTiers.
+            // 3. session/set_config_option switches active model cleanly.
             server.handle([
                 "jsonrpc": "2.0",
                 "id": 5,
                 "method": "session/set_config_option",
-                "params": ["sessionId": "sess_existing", "configId": "model", "value": "Helium"],
+                "params": ["sessionId": "sess_existing", "configId": "model", "value": "Hydrogen"],
             ])
             let switched = transport.response(id: 5)
             let switchedModels = ((switched?["result"] as? [String: Any])?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
-            XCTAssertEqual(switchedModels.compactMap { $0["modelId"] as? String }, ["Helium", "Neon"])
+            XCTAssertEqual(switchedModels.compactMap { $0["modelId"] as? String }, ["Hydrogen", "Neon"])
         }
     }
 
@@ -550,9 +518,6 @@ final class AcpServerTests {
             func observation(chatUUID: String) -> TurnObservation {
                 TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
             }
-            func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
-                SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
-            }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func releaseSession(chatUUID: String) {
@@ -566,7 +531,6 @@ final class AcpServerTests {
             "T3CODE_HOME": t3Home.path,
             "GEMINI_TASK_ACP_PLIST": plist.path,
             "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-            "GEMINI_TASK_ACP_PREWARM": "0",
         ]) {
             let driver = CloseTrackingDriver()
             let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
@@ -639,9 +603,6 @@ final class AcpServerTests {
                 }
                 return TurnObservation(markdown: "partial", stopVisible: true, byteSize: 7, replyFromDB: true, dbCompletion: .streaming)
             }
-            func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
-                SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
-            }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func releaseSession(chatUUID: String) {
@@ -655,7 +616,6 @@ final class AcpServerTests {
             "T3CODE_HOME": t3Home.path,
             "GEMINI_TASK_ACP_PLIST": plist.path,
             "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-            "GEMINI_TASK_ACP_PREWARM": "0",
         ]) {
             let driver = HoldDriver()
             let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
@@ -723,9 +683,6 @@ final class AcpServerTests {
                 }
                 return TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
             }
-            func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
-                SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
-            }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
         }
@@ -734,7 +691,6 @@ final class AcpServerTests {
             "T3CODE_HOME": t3Home.path,
             "GEMINI_TASK_ACP_PLIST": plist.path,
             "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-            "GEMINI_TASK_ACP_PREWARM": "0",
         ]) {
             let driver = HoldDriver()
             let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])

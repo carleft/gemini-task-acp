@@ -3248,7 +3248,6 @@ def build_env(ctx: RunContext) -> dict[str, str]:
         "GEMINI_TASK_ACP_LOG",
         "GEMINI_TASK_ACP_LOG_DIR",
         "GEMINI_TASK_ACP_STATE_DIR",
-        "GEMINI_TASK_ACP_ALLOW_FOLDERLESS",
         "GEMINI_TASK_ACP_TURN_TIMEOUT",
         "GEMINI_TASK_ACP_TRACE_CONTENT",
         "GEMINI_TASK_ACP_TRACE_DIR",
@@ -3257,7 +3256,6 @@ def build_env(ctx: RunContext) -> dict[str, str]:
     env["GEMINI_TASK_ACP_LOG_DIR"] = str(ctx.turn_log_dir)
     env["GEMINI_TASK_ACP_LOG"] = str(ctx.turn_log_dir / "last-turn.log")
     env["GEMINI_TASK_ACP_STATE_DIR"] = str(ctx.state_dir)
-    env["GEMINI_TASK_ACP_ALLOW_FOLDERLESS"] = "1"
     env["GEMINI_TASK_ACP_TRACE_CONTENT"] = "1"
     env["GEMINI_TASK_ACP_TRACE_DIR"] = str(ctx.trace_dir)
     return env
@@ -6654,7 +6652,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cwd",
         default=None,
-        help="optional session cwd (default: sandbox dir; folderless sessions enabled)",
+        help="optional session cwd (default: sandbox dir; all workspaces allowed)",
     )
     parser.add_argument(
         "--self-test",

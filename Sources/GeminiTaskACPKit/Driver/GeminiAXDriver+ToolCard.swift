@@ -78,50 +78,6 @@ extension LiveGeminiAXDriver {
         }
     }
 
-    func findSheetToolCard(in window: AXUIElement, expected: ApprovalRequest? = nil) -> ToolCard? {
-        guard let sheet = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) else {
-            return nil
-        }
-        let skip = overlaySkipElements(in: window)
-        var found: [ToolCard] = []
-        collectCards(sheet, depth: 0, skip: skip, expected: expected, into: &found)
-        return selectToolCard(from: found, expected: expected)
-    }
-
-    func findToolCard(inRows rows: [AXUIElement], expected: ApprovalRequest? = nil) -> ToolCard? {
-        guard !rows.isEmpty else { return nil }
-        var found: [ToolCard] = []
-        for row in rows {
-            collectCards(row, depth: 0, skip: [], expected: expected, into: &found)
-        }
-        return selectToolCard(from: found, expected: expected)
-    }
-
-    func findToolCard(in window: AXUIElement, expected: ApprovalRequest? = nil) -> ToolCard? {
-        let content = cachedContentContainer(in: window)
-        let sidebar = cachedSidebarContainer(in: window)
-        let overlaySkip = ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
-        let contentSkip = ToolCardTraversal.contentScanSkip(content: content, sidebar: sidebar)
-        var found: [ToolCard] = []
-        collectCards(content, depth: 0, skip: contentSkip, expected: expected, into: &found)
-        if !axSame(content, window) {
-            collectWindowOverlayCards(
-                window,
-                sidebar: sidebar,
-                skip: overlaySkip,
-                expected: expected,
-                into: &found
-            )
-        }
-        return selectToolCard(from: found, expected: expected)
-    }
-
-    private func overlaySkipElements(in window: AXUIElement) -> [AXUIElement] {
-        let content = cachedContentContainer(in: window)
-        let sidebar = cachedSidebarContainer(in: window)
-        return ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
-    }
-
     /// Window-level overlays outside the content pane, excluding the sidebar outline.
     private func collectWindowOverlayCards(
         _ window: AXUIElement,

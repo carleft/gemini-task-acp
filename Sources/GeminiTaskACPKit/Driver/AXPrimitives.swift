@@ -155,31 +155,6 @@ func axParent(_ element: AXUIElement) -> AXUIElement? {
     return (value as! AXUIElement)
 }
 
-/// Normalized alpha of the first character's `AXForegroundColor`, or nil when
-/// the parameterized attribute is missing. Call this only for text leaves.
-func axForegroundAlpha(_ element: AXUIElement) -> Double? {
-    var range = CFRange(location: 0, length: 1)
-    guard let parameter = AXValueCreate(.cfRange, &range) else { return nil }
-    AXUIElementSetMessagingTimeout(element, 1.5)
-    var value: CFTypeRef?
-    let error = AXUIElementCopyParameterizedAttributeValue(
-        element,
-        kAXAttributedStringForRangeParameterizedAttribute as CFString,
-        parameter,
-        &value
-    )
-    guard error == .success, let value else { return nil }
-    guard let attributed = value as? NSAttributedString, attributed.length > 0 else { return nil }
-    let name = kAXForegroundColorTextAttribute.takeUnretainedValue() as String
-    let key = NSAttributedString.Key(name)
-    guard let raw = attributed.attribute(key, at: 0, effectiveRange: nil) else { return nil }
-    if let color = raw as? NSColor {
-        return Double(color.cgColor.alpha)
-    }
-    let object = raw as CFTypeRef
-    guard CFGetTypeID(object) == CGColor.typeID else { return nil }
-    return Double((object as! CGColor).alpha)
-}
 
 func axFrame(_ element: AXUIElement) -> CGRect? {
     guard let values = axCopyMultiple(element, attributes: frameAttributes),
@@ -400,40 +375,6 @@ enum GeminiAX {
     }
 }
 
-struct SidebarHit {
-    var identifier: String
-    var description: String
-    var selected: Bool
-    var reason: String
-}
-
-func sidebarHits(in window: AXUIElement, sidebar: AXUIElement? = nil) -> [SidebarHit] {
-    let container = sidebar ?? GeminiAX.sidebarContainer(in: window)
-    let root = container ?? window
-    let depth = container == nil ? 16 : 12
-    var buttons: [(element: AXUIElement, identifier: String, description: String)] = []
-    collectSidebarButtons(root, maxDepth: depth, depth: 0, into: &buttons)
-    return buttons.map { entry in
-        let selected = selectionState(entry.element)
-        let flagged = selected.button || selected.value || selected.row
-        let reason: String
-        if selected.row {
-            reason = "row"
-        } else if selected.button {
-            reason = "button"
-        } else if selected.value {
-            reason = "value"
-        } else {
-            reason = "none"
-        }
-        return SidebarHit(
-            identifier: entry.identifier,
-            description: entry.description,
-            selected: flagged,
-            reason: reason
-        )
-    }
-}
 
 func sidebarSelectedButton(
     in window: AXUIElement,
@@ -558,19 +499,6 @@ func selectedSidebarChatUUID(
     return nil
 }
 
-func sidebarConversationIDs(
-    in window: AXUIElement,
-    sidebar: AXUIElement? = nil,
-    deadline: CFAbsoluteTime = .infinity
-) -> [String] {
-    guard let root = sidebar ?? GeminiAX.sidebarContainer(in: window) else { return [] }
-    var buttons: [(element: AXUIElement, identifier: String, description: String)] = []
-    collectSidebarButtonsIdentifiersOnly(root, maxDepth: 12, depth: 0, deadline: deadline, into: &buttons)
-    return buttons.compactMap { entry in
-        let suffix = GeminiAX.sidebarSuffix(entry.identifier)
-        return suffix.isEmpty ? nil : suffix
-    }
-}
 
 func isSidebarButtonSelected(_ button: AXUIElement, expectedChatUUID: String) -> Bool? {
     isSidebarButtonSelected(button, candidateIDs: SidebarLocate.seedCandidateIDs(expectedChatUUID))
@@ -679,34 +607,6 @@ private func collectSidebarButtons(
     }
 }
 
-private func collectSidebarButtonsIdentifiersOnly(
-    _ element: AXUIElement,
-    maxDepth: Int,
-    depth: Int,
-    deadline: CFAbsoluteTime,
-    into output: inout [(element: AXUIElement, identifier: String, description: String)]
-) {
-    guard CFAbsoluteTimeGetCurrent() < deadline else { return }
-    guard let values = axCopyMultiple(element, attributes: sidebarScanAttributes), values.count == 6 else { return }
-    let role = values[0] as? String ?? ""
-    let identifier = values[1] as? String ?? ""
-    if role == "AXButton", identifier.hasPrefix("sidebar.conversation.") {
-        output.append((element, identifier, values[2] as? String ?? ""))
-        return
-    }
-    if depth >= maxDepth || role == "AXMenu" || role == "AXMenuBar" { return }
-    let children = values[3] as? [AXUIElement] ?? []
-    for child in children {
-        collectSidebarButtonsIdentifiersOnly(
-            child,
-            maxDepth: maxDepth,
-            depth: depth + 1,
-            deadline: deadline,
-            into: &output
-        )
-    }
-}
-
 private func collectSidebarButtons(
     _ element: AXUIElement,
     maxDepth: Int,
@@ -716,12 +616,6 @@ private func collectSidebarButtons(
     var entries: [SidebarButtonScanEntry] = []
     collectSidebarButtons(element, maxDepth: maxDepth, depth: depth, deadline: .infinity, into: &entries)
     output.append(contentsOf: entries.map { ($0.element, $0.identifier, $0.description) })
-}
-
-func chosenSidebar(_ hits: [SidebarHit]) -> SidebarHit? {
-    let selected = hits.filter(\.selected)
-    if let row = selected.first(where: { $0.reason == "row" }) { return row }
-    return selected.first
 }
 
 private let buttonSelectAttributes: CFArray = [
