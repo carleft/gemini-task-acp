@@ -262,6 +262,11 @@ enum GeminiAX {
     static let bundleID = "com.google.GeminiMacOS"
     static let appPath = "/Applications/Gemini.app"
     static let minimumWindowHeight: CGFloat = 200
+    static let sidebarSearchSheetID = "janus.sidebarSearchSheet"
+
+    static func isSearchSheetWindow(_ window: AXUIElement) -> Bool {
+        axString(window, "AXIdentifier") == sidebarSearchSheetID
+    }
 
     static func resolvedAppURL() -> URL {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
@@ -297,6 +302,7 @@ enum GeminiAX {
             let subrole = values[0] as? String ?? ""
             let identifier = values[1] as? String ?? ""
             if subrole != "AXStandardWindow" || identifier == "open-panel" { continue }
+            if identifier == sidebarSearchSheetID { continue }
             if let size = axExtractSize(values[3]), size.height < minimumWindowHeight { continue }
             let isMain = (values[4] as? Bool) ?? ((values[4] as? NSNumber)?.boolValue ?? false)
             let title = values[5] as? String ?? ""
@@ -310,10 +316,12 @@ enum GeminiAX {
         }
         if let listed = candidates.first { return listed.element }
         if let main = axAttr(application, kAXMainWindowAttribute) {
-            return (main as! AXUIElement)
+            let window = main as! AXUIElement
+            if !isSearchSheetWindow(window) { return window }
         }
         if let focused = axAttr(application, kAXFocusedWindowAttribute) {
-            return (focused as! AXUIElement)
+            let window = focused as! AXUIElement
+            if !isSearchSheetWindow(window) { return window }
         }
         return nil
     }
@@ -404,6 +412,7 @@ func sidebarHits(in window: AXUIElement, sidebar: AXUIElement? = nil) -> [Sideba
 func sidebarSelectedButton(
     in window: AXUIElement,
     sidebar: AXUIElement? = nil,
+    candidateIDs: Set<String> = [],
     preferredChatUUID: String? = nil
 ) -> (chatUUID: String, button: AXUIElement)? {
     let container = sidebar ?? GeminiAX.sidebarContainer(in: window)
@@ -411,18 +420,31 @@ func sidebarSelectedButton(
     let depth = container == nil ? 16 : 12
     var buttons: [(element: AXUIElement, identifier: String, description: String)] = []
     collectSidebarButtons(root, maxDepth: depth, depth: 0, into: &buttons)
-    if let preferred = preferredChatUUID, !preferred.isEmpty,
-       let match = buttons.first(where: { GeminiAX.sidebarSuffix($0.identifier) == preferred }) {
+    let preferredIDs: Set<String>
+    if !candidateIDs.isEmpty {
+        preferredIDs = candidateIDs
+    } else if let preferredChatUUID {
+        preferredIDs = SidebarLocate.seedCandidateIDs(preferredChatUUID)
+    } else {
+        preferredIDs = []
+    }
+    if !preferredIDs.isEmpty,
+       let match = buttons.first(where: {
+           SidebarLocate.sidebarButtonMatches(identifier: $0.identifier, candidateIDs: preferredIDs)
+       }) {
         let state = selectionState(match.element)
         if state.row || state.button || state.value {
-            return (preferred, match.element)
+            return (GeminiAX.sidebarSuffix(match.identifier), match.element)
         }
     }
     var fallback: (chatUUID: String, button: AXUIElement)?
     for entry in buttons {
         let suffix = GeminiAX.sidebarSuffix(entry.identifier)
         guard !suffix.isEmpty else { continue }
-        if suffix == preferredChatUUID { continue }
+        if !preferredIDs.isEmpty,
+           SidebarLocate.sidebarButtonMatches(identifier: entry.identifier, candidateIDs: preferredIDs) {
+            continue
+        }
         let state = selectionState(entry.element)
         if state.row {
             return (suffix, entry.element)
@@ -447,8 +469,14 @@ func sidebarConversationIDs(in window: AXUIElement, sidebar: AXUIElement? = nil)
 }
 
 func isSidebarButtonSelected(_ button: AXUIElement, expectedChatUUID: String) -> Bool? {
+    isSidebarButtonSelected(button, candidateIDs: SidebarLocate.seedCandidateIDs(expectedChatUUID))
+}
+
+func isSidebarButtonSelected(_ button: AXUIElement, candidateIDs: Set<String>) -> Bool? {
     guard let state = selectionStateWithIdentifier(button) else { return nil }
-    guard GeminiAX.sidebarSuffix(state.identifier) == expectedChatUUID else { return nil }
+    guard SidebarLocate.sidebarButtonMatches(identifier: state.identifier, candidateIDs: candidateIDs) else {
+        return nil
+    }
     return state.row || state.button || state.value
 }
 

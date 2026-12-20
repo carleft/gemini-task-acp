@@ -118,6 +118,11 @@ final class ReadOnlySQLite {
         return sqlite3_column_int64(statement, index)
     }
 
+    func columnDouble(_ statement: OpaquePointer?, _ index: Int32) -> Double {
+        if sqlite3_column_type(statement, index) == SQLITE_NULL { return 0 }
+        return sqlite3_column_double(statement, index)
+    }
+
     func columnBlob(_ statement: OpaquePointer?, _ index: Int32) -> Data? {
         if sqlite3_column_type(statement, index) == SQLITE_NULL {
             return nil

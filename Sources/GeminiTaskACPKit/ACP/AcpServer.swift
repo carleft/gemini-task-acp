@@ -2,8 +2,9 @@ import Foundation
 
 enum AcpServer {
     static func run(mock: Bool) -> Int32 {
-        let driver: AgentDriver = mock ? MockAgentDriver() : LiveGeminiAXDriver()
-        let server = AcpSessionServer(driver: driver, sessions: SessionStore(), mock: mock)
+        let sessions = SessionStore()
+        let driver: AgentDriver = mock ? MockAgentDriver() : LiveGeminiAXDriver(sessions: sessions)
+        let server = AcpSessionServer(driver: driver, sessions: sessions, mock: mock)
         return server.serve()
     }
 }
