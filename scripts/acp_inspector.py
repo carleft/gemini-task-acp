@@ -804,6 +804,17 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
             f"来源 {source or '-'}，id={fields.get('messageId', '-')}，"
             f"重排={'是' if fields.get('reflowed') == '1' else '否'}"
         )
+    if kind == "image_export":
+        result = str(fields.get("result", "-"))
+        result_cn = {"ok": "成功", "miss": "未命中"}.get(result, result)
+        extra = ""
+        if fields.get("mimeType"):
+            extra += f"，mimeType={fields.get('mimeType')}"
+        if fields.get("byteSize") is not None:
+            extra += f"，大小 {fields.get('byteSize')} 字节"
+        if fields.get("ms") is not None:
+            extra += f"，耗时 {fmt_duration(as_int(fields.get('ms'), 0))}"
+        return f"AX 图片导出：{result_cn}（{result}）{extra}"
     if kind == "observe":
         return (
             f"AX 观察：耗时 {fmt_duration(as_int(fields.get('ms'), 0))}，"
@@ -8338,6 +8349,29 @@ def run_self_tests() -> int:
             and "取消回合" in translate_event(layered_cancel_event, False)
             and "权限" in translate_event(layered_cancel_event, False),
             "layered cancel translated",
+        )
+        image_export_ok = parse_line(
+            "2026-12-20T02:00:00.000Z +00000ms [ax] turnId=imgexp1 obsSeq=3 image_export result=ok mimeType=image/png byteSize=12345 ms=88",
+            1,
+        )
+        image_export_miss = parse_line(
+            "2026-12-20T02:00:01.000Z +00000ms [ax] turnId=imgexp1 obsSeq=4 image_export result=miss ms=1500",
+            1,
+        )
+        check(
+            image_export_ok is not None
+            and "AX 图片导出" in translate_event(image_export_ok, False)
+            and "成功" in translate_event(image_export_ok, False)
+            and "image/png" in translate_event(image_export_ok, False)
+            and "12345" in translate_event(image_export_ok, False),
+            "image_export ok translated",
+        )
+        check(
+            image_export_miss is not None
+            and "AX 图片导出" in translate_event(image_export_miss, False)
+            and "未命中" in translate_event(image_export_miss, False)
+            and "未知事件" not in translate_event(image_export_miss, False),
+            "image_export miss translated",
         )
         layered_cancel_turn = analyze_turn(
             layered_cancel_path, "cancel1", t3_logs=False

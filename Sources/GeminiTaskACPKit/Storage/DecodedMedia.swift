@@ -117,6 +117,25 @@ public struct DecodedGeneratedImage: Equatable, Sendable {
         if dedupKey.count <= 20 { return dedupKey }
         return String(dedupKey.prefix(20))
     }
+
+    /// Replaces URL-only image metadata with locally materialized bytes.
+    public func withMaterializedData(
+        _ data: Data,
+        mimeType: String,
+        widthPx: Int?,
+        heightPx: Int?
+    ) -> DecodedGeneratedImage {
+        DecodedGeneratedImage(
+            dedupKey: dedupKey,
+            url: url,
+            mimeType: mimeType,
+            data: data,
+            altText: altText,
+            widthPx: widthPx ?? self.widthPx,
+            heightPx: heightPx ?? self.heightPx,
+            blockSource: blockSource
+        )
+    }
 }
 
 enum DecodedMediaSupport {
@@ -169,6 +188,10 @@ enum DecodedMediaSupport {
         components.user = nil
         components.password = nil
         return components.string ?? trimmed
+    }
+
+    static func detectImageMagic(_ data: Data) -> String? {
+        sniffMIME(data)
     }
 
     static func sniffMIME(_ data: Data) -> String? {

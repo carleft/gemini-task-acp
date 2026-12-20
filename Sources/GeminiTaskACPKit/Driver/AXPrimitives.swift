@@ -134,6 +134,22 @@ func axChildren(_ element: AXUIElement) -> [AXUIElement] {
     axAttr(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
 }
 
+func axActionNames(_ element: AXUIElement) -> [String] {
+    AXUIElementSetMessagingTimeout(element, 1.5)
+    var names: CFArray?
+    let error = AXUIElementCopyActionNames(element, &names)
+    guard error == .success, let array = names as? [String] else { return [] }
+    return array
+}
+
+func axActionDescription(_ element: AXUIElement, _ action: String) -> String {
+    AXUIElementSetMessagingTimeout(element, 1.5)
+    var description: CFString?
+    let error = AXUIElementCopyActionDescription(element, action as CFString, &description)
+    guard error == .success, let description else { return "" }
+    return description as String
+}
+
 func axParent(_ element: AXUIElement) -> AXUIElement? {
     guard let value = axAttr(element, kAXParentAttribute) else { return nil }
     return (value as! AXUIElement)
