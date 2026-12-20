@@ -34,6 +34,12 @@ final class ArgoCryptTests {
         try test2147F21WebSearchStatusDoesNotEnterThoughts()
         testDecodedToolCallDisplayTitlePrecedence()
         try testChatMessageDecodeThreeSharedExecutionToolCalls()
+        try testLongRemyF31CompletionIsNotTruncated()
+        try testRemyControlPlaneSurvivesDisplayCaps()
+        try testToolCallMergeTruncationPrecision()
+        try testRemyDefaultDisplayCapPreservesCompletion()
+        try testRemyPastDisplayCapUpdatesExistingCallsOnly()
+        try testTopLevelF19ControlPlaneSurvivesCap()
     }
 
     func testProtobufWireReaderValues() throws {
@@ -1028,8 +1034,352 @@ final class ArgoCryptTests {
         ))
         XCTAssertEqual(capped.thoughtLines, [])
         XCTAssertEqual(capped.remyStatusLines, [])
-        XCTAssertEqual(capped.remyToolCalls.count, 128)
-        XCTAssertEqual(capped.remyToolCalls.last?.displayTitle, "Tool call 127")
+        XCTAssertEqual(capped.remyToolCalls.count, 300)
+        XCTAssertEqual(capped.remyToolCalls.last?.displayTitle, "Tool call 299")
+        XCTAssertFalse(capped.toolCallsDisplayTruncated)
+
+        let overCapCalls: [(summary: String?, explanation: String?, name: String?)] = (0..<1100).map { index in
+            ("Tool call \(index)", nil, nil)
+        }
+        let overCap = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(toolCalls: overCapCalls)
+            ]
+        ))
+        XCTAssertEqual(overCap.remyToolCalls.count, DecodedMediaSupport.maxToolCallsPerRow)
+        XCTAssertEqual(overCap.remyToolCalls.last?.displayTitle, "Tool call 1023")
+        XCTAssertTrue(overCap.toolCallsDisplayTruncated)
+    }
+
+    func testLongRemyF31CompletionIsNotTruncated() throws {
+        let proto = encodeLongRemyCompletionProto(blockCount: 1262, toolCallCount: 200)
+        let decoded = try ChatMessageProto.decode(proto)
+        XCTAssertEqual(decoded.activityBlockCount, 1262)
+        XCTAssertEqual(decoded.latestGoalStatus, .done)
+        XCTAssertTrue(decoded.remyTaskComplete)
+        XCTAssertEqual(decoded.completenessState, .complete)
+        XCTAssertEqual(decoded.completionSignal, .complete)
+        XCTAssertFalse(decoded.completionSignal == .streaming)
+        XCTAssertEqual(decoded.remyToolCalls.count, 200)
+        XCTAssertFalse(decoded.remyDisplayTruncated)
+        XCTAssertFalse(decoded.toolCallsDisplayTruncated)
+        XCTAssertFalse(decoded.topLevelFieldsTruncated)
+        XCTAssertEqual(decoded.text, "long remy answer")
+    }
+
+    func testRemyControlPlaneSurvivesDisplayCaps() throws {
+        let states: [Data] = [
+            ChatMessageProto.encodeRemyProcessingStateForTesting(
+                detailedToolCalls: [
+                    DecodedToolCall(toolCallId: "call-a", name: "read", explanation: "start-a"),
+                    DecodedToolCall(toolCallId: "call-b", name: "search", explanation: "start-b"),
+                ],
+                goalStatus: .running
+            ),
+            ChatMessageProto.encodeRemyProcessingStateForTesting(
+                detailedToolCalls: [
+                    DecodedToolCall(toolCallId: "call-c", name: "write", explanation: "new-c"),
+                    DecodedToolCall(toolCallId: "call-a", name: "read", explanation: "done-a"),
+                ]
+            ),
+            ChatMessageProto.encodeRemyProcessingStateForTesting(browserActuationState: 2),
+            ChatMessageProto.encodeRemyProcessingStateForTesting(
+                goalStatus: .done,
+                browserActuationState: 4,
+                isTaskComplete: true
+            ),
+        ]
+        let proto = ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "capped remy answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            remyProcessingStates: states
+        )
+        let decoded = try ChatMessageProto.decode(
+            proto,
+            limits: ChatMessageDecodeLimits(
+                maxTopLevelFields: 5,
+                maxDecodedRemyInstances: 2,
+                maxToolCalls: 2
+            )
+        )
+        XCTAssertEqual(decoded.activityBlockCount, 4)
+        XCTAssertTrue(decoded.remyDisplayTruncated)
+        XCTAssertTrue(decoded.toolCallsDisplayTruncated)
+        XCTAssertTrue(decoded.topLevelFieldsTruncated)
+        XCTAssertEqual(decoded.remyToolCalls.map(\.toolCallId), ["call-a", "call-b"])
+        XCTAssertEqual(decoded.remyToolCalls.first?.explanation, "done-a")
+        XCTAssertEqual(decoded.latestGoalStatus, .done)
+        XCTAssertTrue(decoded.remyTaskComplete)
+        XCTAssertEqual(decoded.latestBrowserActuationState, 4)
+        XCTAssertFalse(decoded.browserWaitingForUser)
+        XCTAssertEqual(decoded.completenessState, .complete)
+        XCTAssertEqual(decoded.completionSignal, .complete)
+
+        let waitingPastCap = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m",
+                text: "still waiting",
+                chatUUID: "c",
+                completenessState: .complete,
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .running),
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(summary: "working"),
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(
+                        goalStatus: .blocked,
+                        browserActuationState: 2
+                    ),
+                ]
+            ),
+            limits: ChatMessageDecodeLimits(
+                maxTopLevelFields: 65_536,
+                maxDecodedRemyInstances: 1,
+                maxToolCalls: 2
+            )
+        )
+        XCTAssertTrue(waitingPastCap.remyDisplayTruncated)
+        XCTAssertEqual(waitingPastCap.latestGoalStatus, .blocked)
+        XCTAssertTrue(waitingPastCap.browserWaitingForUser)
+        XCTAssertEqual(waitingPastCap.completionSignal, .streaming)
+    }
+
+    func testToolCallMergeTruncationPrecision() throws {
+        let sharedExec = "exec-precision-aaaaaaaaaaaa"
+        let owner = DecodedToolCall(
+            toolCallId: "call-owner-1111111111",
+            toolExecutionId: sharedExec,
+            name: "read_file",
+            explanation: "start"
+        )
+        let sharedUpdate = DecodedToolCall(
+            toolExecutionId: sharedExec,
+            name: "read_file",
+            explanation: "merged-update"
+        )
+
+        let merged = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m",
+                text: "answer",
+                chatUUID: "c",
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(detailedToolCalls: [owner]),
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(detailedToolCalls: [sharedUpdate]),
+                ]
+            ),
+            limits: ChatMessageDecodeLimits(
+                maxTopLevelFields: 65_536,
+                maxDecodedRemyInstances: 8_192,
+                maxToolCalls: 1
+            )
+        )
+        XCTAssertEqual(merged.remyToolCalls.count, 1)
+        XCTAssertEqual(merged.remyToolCalls.first?.toolCallId, "call-owner-1111111111")
+        XCTAssertEqual(merged.remyToolCalls.first?.explanation, "merged-update")
+        XCTAssertFalse(merged.toolCallsDisplayTruncated)
+
+        let secondOwner = DecodedToolCall(
+            toolCallId: "call-second-2222222222",
+            toolExecutionId: sharedExec,
+            name: "run_command",
+            explanation: "run"
+        )
+        let dropStub = DecodedToolCall(
+            toolExecutionId: sharedExec,
+            name: "read_file",
+            explanation: ""
+        )
+        let dropped = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m",
+                text: "answer",
+                chatUUID: "c",
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(
+                        detailedToolCalls: [owner, secondOwner, dropStub]
+                    )
+                ]
+            ),
+            limits: ChatMessageDecodeLimits(
+                maxTopLevelFields: 65_536,
+                maxDecodedRemyInstances: 8_192,
+                maxToolCalls: 2
+            )
+        )
+        XCTAssertEqual(dropped.remyToolCalls.map(\.toolCallId), [
+            "call-owner-1111111111",
+            "call-second-2222222222",
+        ])
+        XCTAssertFalse(dropped.toolCallsDisplayTruncated)
+
+        let extra = DecodedToolCall(
+            toolCallId: "call-extra-3333333333",
+            name: "write_file",
+            explanation: "new"
+        )
+        let lateUpdate = DecodedToolCall(
+            toolCallId: "call-owner-1111111111",
+            name: "read_file",
+            explanation: "late-update"
+        )
+        let overCap = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m",
+                text: "answer",
+                chatUUID: "c",
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(detailedToolCalls: [owner]),
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(detailedToolCalls: [extra]),
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(detailedToolCalls: [lateUpdate]),
+                ]
+            ),
+            limits: ChatMessageDecodeLimits(
+                maxTopLevelFields: 65_536,
+                maxDecodedRemyInstances: 8_192,
+                maxToolCalls: 1
+            )
+        )
+        XCTAssertEqual(overCap.remyToolCalls.count, 1)
+        XCTAssertEqual(overCap.remyToolCalls.first?.explanation, "late-update")
+        XCTAssertTrue(overCap.toolCallsDisplayTruncated)
+    }
+
+    func testRemyDefaultDisplayCapPreservesCompletion() throws {
+        let blockCount = ChatMessageDecodeLimits.default.maxDecodedRemyInstances + 8
+        var states: [Data] = []
+        states.reserveCapacity(blockCount)
+        states.append(ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .running))
+        for _ in 1..<(blockCount - 1) {
+            states.append(ChatMessageProto.encodeRemyProcessingStateForTesting())
+        }
+        states.append(ChatMessageProto.encodeRemyProcessingStateForTesting(
+            goalStatus: .done,
+            isTaskComplete: true
+        ))
+        let decoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "long f31 answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            remyProcessingStates: states
+        ))
+        XCTAssertEqual(decoded.activityBlockCount, blockCount)
+        XCTAssertTrue(decoded.remyDisplayTruncated)
+        XCTAssertEqual(decoded.latestGoalStatus, .done)
+        XCTAssertTrue(decoded.remyTaskComplete)
+        XCTAssertEqual(decoded.completionSignal, .complete)
+        XCTAssertFalse(decoded.toolCallsDisplayTruncated)
+        XCTAssertFalse(decoded.topLevelFieldsTruncated)
+    }
+
+    func testRemyPastDisplayCapUpdatesExistingCallsOnly() throws {
+        let states: [Data] = [
+            ChatMessageProto.encodeRemyProcessingStateForTesting(
+                detailedToolCalls: [
+                    DecodedToolCall(toolCallId: "call-a", name: "read", explanation: "start-a")
+                ],
+                modelThoughtSummary: "visible line",
+                goalStatus: .running
+            ),
+            ChatMessageProto.encodeRemyProcessingStateForTesting(
+                detailedToolCalls: [
+                    DecodedToolCall(toolCallId: "call-a", name: "read", explanation: "done-a"),
+                    DecodedToolCall(toolCallId: "call-b", name: "write", explanation: "new-b"),
+                ],
+                modelThoughtSummary: "hidden line",
+                goalStatus: .done,
+                summary: "hidden summary",
+                isTaskComplete: true
+            ),
+        ]
+        let decoded = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m",
+                text: "answer",
+                chatUUID: "c",
+                completenessState: .complete,
+                remyProcessingStates: states
+            ),
+            limits: ChatMessageDecodeLimits(
+                maxTopLevelFields: 65_536,
+                maxDecodedRemyInstances: 1,
+                maxToolCalls: 1024
+            )
+        )
+        XCTAssertTrue(decoded.remyDisplayTruncated)
+        XCTAssertEqual(decoded.remyToolCalls.map(\.toolCallId), ["call-a"])
+        XCTAssertEqual(decoded.remyToolCalls.first?.explanation, "done-a")
+        XCTAssertFalse(decoded.toolCallsDisplayTruncated)
+        XCTAssertEqual(decoded.remyStatusLines, ["visible line"])
+        XCTAssertEqual(decoded.latestGoalStatus, .done)
+        XCTAssertTrue(decoded.remyTaskComplete)
+    }
+
+    func testTopLevelF19ControlPlaneSurvivesCap() throws {
+        let cardID = "card-f19-tail"
+        let actionCardTree = ChatMessageProto.encodeActionCardBlockForTesting(
+            cardID: cardID,
+            title: "Approve",
+            body: "Allow?",
+            allowLabel: "Allow",
+            denyLabel: "Deny"
+        )
+        let consentTree = ChatMessageProto.encodeMessageTreeForTesting(hasToolConsentBlock: true)
+        let decoded = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m",
+                text: "answer",
+                chatUUID: "c",
+                completenessState: .complete,
+                messageTree: actionCardTree + consentTree
+            ),
+            limits: ChatMessageDecodeLimits(
+                maxTopLevelFields: 4,
+                maxDecodedRemyInstances: 8_192,
+                maxToolCalls: 1024
+            )
+        )
+        XCTAssertTrue(decoded.topLevelFieldsTruncated)
+        XCTAssertEqual(decoded.actionCards.count, 1)
+        XCTAssertEqual(decoded.actionCards.first?.cardID, cardID)
+        XCTAssertTrue(decoded.hasToolConsentBlock)
+        XCTAssertEqual(decoded.completionSignal, .streaming)
+        XCTAssertEqual(decoded.text, "answer")
+    }
+
+    private func encodeLongRemyCompletionProto(blockCount: Int, toolCallCount: Int) -> Data {
+        var states: [Data] = [
+            ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .running)
+        ]
+        for index in 0..<toolCallCount {
+            states.append(ChatMessageProto.encodeRemyProcessingStateForTesting(
+                detailedToolCalls: [
+                    DecodedToolCall(
+                        toolCallId: "call-\(index)",
+                        name: "tool_\(index)",
+                        explanation: "Tool call \(index)"
+                    )
+                ]
+            ))
+        }
+        while states.count < blockCount - 2 {
+            states.append(ChatMessageProto.encodeRemyProcessingStateForTesting(
+                summary: "progress \(states.count)"
+            ))
+        }
+        states.append(ChatMessageProto.encodeRemyProcessingStateForTesting(isTaskComplete: true))
+        states.append(ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .done))
+        return ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "long remy answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            remyProcessingStates: states
+        )
     }
 
     func testChatMessageDecodeThreeSharedExecutionToolCalls() throws {

@@ -381,7 +381,7 @@ extension DecodedGeneratedImage {
 enum DecodedMediaSupport {
     static let maxImageBytes = 16 * 1024 * 1024
     static let maxImagesPerMessage = 16
-    static let maxToolCallsPerRow = 128
+    static let maxToolCallsPerRow = 1024
     static let maxAltChars = 500
     static let maxMediaFiles = 50
     static let maxArtifactBytes = 8 * 1024 * 1024
@@ -1016,7 +1016,7 @@ enum DecodedMediaSupport {
     }
 
     /// Merge tool calls without aliasing distinct `tool_call_id`s on a shared `tool_execution_id`.
-    private struct ToolCallMergeAccumulator {
+    struct ToolCallMergeAccumulator {
         var order: [String] = []
         var byID: [String: DecodedToolCall] = [:]
         var callAliases: [String: String] = [:]
@@ -1025,12 +1025,15 @@ enum DecodedMediaSupport {
         var concreteExecOwners: [String: [String]] = [:]
         var fallbackAliases: [String: String] = [:]
         let cap: Int
+        /// True only when a new identity was dropped because `order.count` reached `cap`.
+        /// Merges into tracked entries and `.dropStub` discards never set this.
+        private(set) var truncated = false
 
         var orderedCalls: [DecodedToolCall] {
             order.compactMap { byID[$0] }
         }
 
-        mutating func ingest(_ call: DecodedToolCall) {
+        mutating func ingest(_ call: DecodedToolCall, allowNew: Bool = true) {
             let toolID = call.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
             let execution = call.toolExecutionId.trimmingCharacters(in: .whitespacesAndNewlines)
             let execKey = execution.isEmpty ? nil : "exec:\(execution)"
@@ -1041,12 +1044,13 @@ enum DecodedMediaSupport {
                     return
                 }
                 if toolID.hasPrefix("fallback:") {
+                    guard allowNew else { return }
                     let canon = toolID
                     callAliases["call:\(toolID)"] = canon
                     if let execKey {
                         recordProvisionalFallback(execKey: execKey, canon: canon)
                     }
-                    upsert(canon, call, rewriteToolCallID: true)
+                    upsert(canon, call, rewriteToolCallID: true, allowNew: allowNew)
                     return
                 }
                 if let execKey {
@@ -1078,11 +1082,13 @@ enum DecodedMediaSupport {
                     }
                 }
                 let canon = toolID
-                callAliases["call:\(toolID)"] = canon
-                if let execKey {
-                    recordConcreteOwner(execKey: execKey, canon: canon)
+                if allowNew {
+                    callAliases["call:\(toolID)"] = canon
+                    if let execKey {
+                        recordConcreteOwner(execKey: execKey, canon: canon)
+                    }
                 }
-                upsert(canon, call, rewriteToolCallID: false)
+                upsert(canon, call, rewriteToolCallID: false, allowNew: allowNew)
                 return
             }
 
@@ -1105,9 +1111,10 @@ enum DecodedMediaSupport {
                    provisionalExec[execKey] == nil,
                    (provisionalFallbackExec[execKey]?.isEmpty ?? true),
                    byID[execution] == nil {
+                    guard allowNew else { return }
                     let canon = execution
                     provisionalExec[execKey] = canon
-                    upsert(canon, call, rewriteToolCallID: false)
+                    upsert(canon, call, rewriteToolCallID: false, allowNew: allowNew)
                     return
                 }
                 let existingOwners: [DecodedToolCall]
@@ -1124,12 +1131,13 @@ enum DecodedMediaSupport {
                 case .dropStub:
                     return
                 case .fallback(let disambiguator):
+                    guard allowNew else { return }
                     let canon = DecodedMediaSupport.sharedExecFallbackID(for: call, disambiguator: disambiguator)
                     callAliases["call:\(canon)"] = canon
                     if !(concreteExecOwners[execKey]?.contains(canon) ?? false) {
                         recordProvisionalFallback(execKey: execKey, canon: canon)
                     }
-                    upsert(canon, call, rewriteToolCallID: true)
+                    upsert(canon, call, rewriteToolCallID: true, allowNew: allowNew)
                     return
                 }
             }
@@ -1139,9 +1147,10 @@ enum DecodedMediaSupport {
                 mergeInto(canon, call)
                 return
             }
+            guard allowNew else { return }
             let canon = call.stableID
             fallbackAliases[fb] = canon
-            upsert(canon, call, rewriteToolCallID: false)
+            upsert(canon, call, rewriteToolCallID: false, allowNew: allowNew)
         }
 
         private mutating func mergeInto(_ canon: String, _ call: DecodedToolCall, preserveFallbackID: Bool = false) {
@@ -1153,20 +1162,29 @@ enum DecodedMediaSupport {
             byID[canon] = merged
         }
 
-        private mutating func upsert(_ canon: String, _ call: DecodedToolCall, rewriteToolCallID: Bool) {
+        private mutating func upsert(
+            _ canon: String,
+            _ call: DecodedToolCall,
+            rewriteToolCallID: Bool,
+            allowNew: Bool = true
+        ) {
             if let existing = byID[canon] {
                 var merged = existing.merging(call)
                 if rewriteToolCallID {
                     merged.toolCallId = canon
                 }
                 byID[canon] = merged
-            } else if order.count < cap {
-                order.append(canon)
-                var stored = call
-                if rewriteToolCallID {
-                    stored.toolCallId = canon
+            } else if allowNew {
+                if order.count < cap {
+                    order.append(canon)
+                    var stored = call
+                    if rewriteToolCallID {
+                        stored.toolCallId = canon
+                    }
+                    byID[canon] = stored
+                } else {
+                    truncated = true
                 }
-                byID[canon] = stored
             }
         }
 

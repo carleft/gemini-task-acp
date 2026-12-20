@@ -286,6 +286,12 @@ struct DecodedChatMessage: Equatable {
     var turnPairUserUUID: String = ""
     /// `f26.f2`: paired assistant response UUID (`rc_...`), when present.
     var turnPairAssistantUUID: String = ""
+    /// True when `f31` display decode stopped at the instance cap; control-plane fields still scanned.
+    var remyDisplayTruncated: Bool = false
+    /// True when new `f31.f1` tool calls were dropped at `maxToolCallsPerRow`; existing `callID` updates still applied.
+    var toolCallsDisplayTruncated: Bool = false
+    /// True when top-level field walking hit `maxTopLevelFields`; control-plane fields still scanned.
+    var topLevelFieldsTruncated: Bool = false
 
     var modelName: String {
         !modelDisplayName.isEmpty ? modelDisplayName : modelAttributionName
@@ -383,6 +389,15 @@ enum ChatMessageProtoError: Error, Equatable, CustomStringConvertible {
     }
 }
 
+/// Decode caps for display materialization. Control-plane `f31` fields are scanned past these caps.
+struct ChatMessageDecodeLimits: Equatable {
+    var maxTopLevelFields: Int = 65_536
+    var maxDecodedRemyInstances: Int = 8_192
+    var maxToolCalls: Int = DecodedMediaSupport.maxToolCallsPerRow
+
+    static let `default` = ChatMessageDecodeLimits()
+}
+
 enum ChatMessageProto {
     static let senderFrontendAgent: UInt64 = 2
     static let maxThoughtLineChars = 4096
@@ -399,12 +414,11 @@ enum ChatMessageProto {
     private static let maxNestedDepth = 12
     private static let maxNestedFields = 16_384
     private static let maxBlocksPerTree = 4096
-    private static let maxTopLevelFields = 16_384
     private static let maxDecodedTreeInstances = 64
     private static let maxDecodedThinkingInstances = 256
-    private static let maxDecodedRemyInstances = 1024
     private static let maxThoughtSteps = 256
-    private static let maxToolCalls = DecodedMediaSupport.maxToolCallsPerRow
+    /// Top-level fields that affect turn completion, delivery, or wait/block state.
+    private static let controlPlaneTopLevelFields: Set<UInt64> = [9, 16, 19, 29, 31, 32, 41]
     private static let maxMilestones = 256
     private static let maxThoughtLines = 256
     private static let maxImages = DecodedMediaSupport.maxImagesPerMessage
@@ -440,7 +454,10 @@ enum ChatMessageProto {
         var taskComplete = false
     }
 
-    static func decode(_ data: Data) throws -> DecodedChatMessage {
+    static func decode(
+        _ data: Data,
+        limits: ChatMessageDecodeLimits = .default
+    ) throws -> DecodedChatMessage {
         let base = data.startIndex
         var messageUUID = ""
         var sender: UInt64 = 0
@@ -471,7 +488,7 @@ enum ChatMessageProto {
         var turnPairAssistantUUID = ""
         var thinkingLines: [String] = []
         var remyStatusLines: [String] = []
-        var remyToolCalls: [DecodedToolCall] = []
+        var toolCallAccumulator = DecodedMediaSupport.ToolCallMergeAccumulator(cap: limits.maxToolCalls)
         var generatedImages: [DecodedGeneratedImage] = []
         var actionCards: [DecodedActionCard] = []
         var followUpSuggestions: DecodedFollowUpSuggestions? = nil
@@ -486,12 +503,17 @@ enum ChatMessageProto {
         var decodedRemyInstances = 0
         var imagesBlockOrdinal = 0
         var generationBlockOrdinal = 0
+        var remyDisplayTruncated = false
+        var topLevelFieldsTruncated = false
 
         do {
             try ProtobufWireReader.parse(data) { fieldNumber, value in
                 topLevelFieldCount += 1
-                if topLevelFieldCount > maxTopLevelFields {
-                    return
+                if topLevelFieldCount > limits.maxTopLevelFields {
+                    topLevelFieldsTruncated = true
+                    if !controlPlaneTopLevelFields.contains(fieldNumber) {
+                        return
+                    }
                 }
                 fieldNumbers.insert(fieldNumber)
                 if case .varint(let raw) = value {
@@ -629,28 +651,34 @@ enum ChatMessageProto {
                     }
                 case 31:
                     activityBlockCount += 1
-                    if decodedRemyInstances < maxDecodedRemyInstances,
-                       case .bytes(let range) = value,
-                       let blockData = nestedSlice(data, base: base, range: range) {
+                    guard case .bytes(let range) = value,
+                          let blockData = nestedSlice(data, base: base, range: range) else {
+                        return
+                    }
+                    let decodeDisplay = decodedRemyInstances < limits.maxDecodedRemyInstances
+                    if decodeDisplay {
                         decodedRemyInstances += 1
-                        if let parsed = decodeRemyProcessingState(blockData, depth: 1) {
+                    } else {
+                        remyDisplayTruncated = true
+                    }
+                    if let parsed = decodeRemyProcessingState(
+                        blockData,
+                        depth: 1,
+                        decodeDisplay: decodeDisplay
+                    ) {
+                        if decodeDisplay {
                             appendRemyStatusLines(parsed.lines, into: &remyStatusLines)
-                            remyToolCalls = DecodedMediaSupport.mergeToolCalls(
-                                remyToolCalls,
-                                parsed.toolCalls,
-                                cap: maxToolCalls
-                            )
-                            if let goalStatus = parsed.goalStatus {
-                                latestGoalStatus = goalStatus
-                            }
-                            if let actuationState = parsed.browserActuationState {
-                                latestBrowserActuationState = actuationState
-                                browserWaitingForUser = browserWaitingStates.contains(actuationState)
-                            }
-                            if parsed.taskComplete {
-                                remyTaskComplete = true
-                            }
                         }
+                        for call in parsed.toolCalls {
+                            toolCallAccumulator.ingest(call, allowNew: decodeDisplay)
+                        }
+                        applyRemyControlPlane(
+                            parsed,
+                            latestGoalStatus: &latestGoalStatus,
+                            latestBrowserActuationState: &latestBrowserActuationState,
+                            browserWaitingForUser: &browserWaitingForUser,
+                            remyTaskComplete: &remyTaskComplete
+                        )
                     }
                 case 32:
                     if case .varint(let raw) = value {
@@ -686,7 +714,7 @@ enum ChatMessageProto {
             throw error
         }
 
-        return DecodedChatMessage(
+        let decoded = DecodedChatMessage(
             messageUUID: messageUUID,
             sender: sender,
             text: text,
@@ -713,7 +741,7 @@ enum ChatMessageProto {
             modelAttributionName: modelAttributionName,
             thinkingLines: thinkingLines,
             remyStatusLines: remyStatusLines,
-            remyToolCalls: remyToolCalls,
+            remyToolCalls: toolCallAccumulator.orderedCalls,
             generatedImages: generatedImages,
             actionCards: deduplicatedActionCards(actionCards),
             followUpSuggestions: followUpSuggestions,
@@ -723,8 +751,31 @@ enum ChatMessageProto {
             unhandledMessageTreeFields: unhandledMessageTreeFields,
             thoughtLines: thinkingLines,
             turnPairUserUUID: turnPairUserUUID,
-            turnPairAssistantUUID: turnPairAssistantUUID
+            turnPairAssistantUUID: turnPairAssistantUUID,
+            remyDisplayTruncated: remyDisplayTruncated,
+            toolCallsDisplayTruncated: toolCallAccumulator.truncated,
+            topLevelFieldsTruncated: topLevelFieldsTruncated
         )
+        return decoded
+    }
+
+    private static func applyRemyControlPlane(
+        _ parsed: ParsedRemyState,
+        latestGoalStatus: inout RemyGoalStatus,
+        latestBrowserActuationState: inout UInt64?,
+        browserWaitingForUser: inout Bool,
+        remyTaskComplete: inout Bool
+    ) {
+        if let goalStatus = parsed.goalStatus {
+            latestGoalStatus = goalStatus
+        }
+        if let actuationState = parsed.browserActuationState {
+            latestBrowserActuationState = actuationState
+            browserWaitingForUser = browserWaitingStates.contains(actuationState)
+        }
+        if parsed.taskComplete {
+            remyTaskComplete = true
+        }
     }
 
     private static func deduplicatedActionCards(_ cards: [DecodedActionCard]) -> [DecodedActionCard] {
@@ -1373,24 +1424,25 @@ enum ChatMessageProto {
         return ok ? result : nil
     }
 
-    private static func decodeRemyProcessingState(_ data: Data, depth: Int) -> ParsedRemyState? {
+    private static func decodeRemyProcessingState(
+        _ data: Data,
+        depth: Int,
+        decodeDisplay: Bool
+    ) -> ParsedRemyState? {
         var result = ParsedRemyState()
-        var toolCallCount = 0
         let ok = parseNested(data, depth: depth) { field, value in
             switch field {
             case 1:
+                // Always decode f1 so an existing `callID` update is not dropped past
+                // the display cap. The row-level accumulator decides whether to add
+                // new identities or only merge updates into tracked ones.
                 guard case .bytes(let range) = value,
-                      toolCallCount < maxToolCalls,
                       let call = nestedSlice(data, range: range) else { return }
-                toolCallCount += 1
                 if let decoded = decodeRemyToolCall(call, depth: depth + 1) {
-                    result.toolCalls = DecodedMediaSupport.mergeToolCalls(
-                        result.toolCalls,
-                        [decoded],
-                        cap: maxToolCalls
-                    )
+                    result.toolCalls.append(decoded)
                 }
             case 4:
+                guard decodeDisplay else { return }
                 guard case .bytes(let range) = value,
                       let line = bestEffortUTF8(data, range: range) else { return }
                 if result.lines.count < maxThoughtLines {
@@ -1409,6 +1461,7 @@ enum ChatMessageProto {
                     result.goalStatus = status
                 }
             case 6:
+                guard decodeDisplay else { return }
                 guard case .bytes(let range) = value,
                       let summary = nestedSlice(data, range: range) else { return }
                 var text = ""
@@ -1451,6 +1504,7 @@ enum ChatMessageProto {
                     }
                 }
             case 10:
+                guard decodeDisplay else { return }
                 guard case .bytes(let range) = value,
                       let line = bestEffortUTF8(data, range: range) else { return }
                 if result.lines.count < maxThoughtLines {
