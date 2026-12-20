@@ -3,15 +3,14 @@ import SQLite3
 
 final class FolderAuthTests {
     func runAll() throws {
-        try testFolderBookmarkPicksDeepestParent()
+        try testFolderBookmarkResolvesConnectedFolders()
         testFolderTestArrayRequiresCustomPlist()
         try testT3ScratchDirectoryDetection()
-        try testScratchSessionCompletesFirstPromptWithoutFolderAuth()
-        testUniqueAuthorizedMountValidation()
-        try testGenericFolderlessSessionWhenAllowed()
+        try testScratchAndWorkspaceSessionsCompleteWithoutFolderBlocking()
+        try testGenericScratchAndUnauthorizedSessionsPassThrough()
     }
 
-    func testFolderBookmarkPicksDeepestParent() throws {
+    func testFolderBookmarkResolvesConnectedFolders() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-auth-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -28,9 +27,6 @@ final class FolderAuthTests {
             plist: plist.path
         )
         XCTAssertEqual(folders, [FolderAuthResolver.canonical(projects.path)])
-        let mount = FolderAuthResolver.bestMount(cwd: ai.path, folders: folders)
-        XCTAssertEqual(mount, FolderAuthResolver.canonical(projects.path))
-        XCTAssertNil(FolderAuthResolver.bestMount(cwd: "/Users", folders: folders))
     }
 
     func testFolderTestArrayRequiresCustomPlist() {
@@ -118,7 +114,7 @@ final class FolderAuthTests {
         ))
     }
 
-    func testScratchSessionCompletesFirstPromptWithoutFolderAuth() throws {
+    func testScratchAndWorkspaceSessionsCompleteWithoutFolderBlocking() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-scratch-flow-\(UUID().uuidString)")
         let t3Home = root.appendingPathComponent("t3home")
         let scratchCwd = t3Home.appendingPathComponent("scratch/2026-12-18-abc")
@@ -136,7 +132,6 @@ final class FolderAuthTests {
             "T3CODE_HOME": t3Home.path,
             "GEMINI_TASK_ACP_PLIST": plist.path,
             "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-            "GEMINI_TASK_ACP_PREWARM": "1",
             "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
         ]) {
             let driver = MockAgentDriver()
@@ -156,14 +151,6 @@ final class FolderAuthTests {
             XCTAssertFalse(sessionId.isEmpty)
             XCTAssertNil(store.get(sessionId)?.mountDir)
 
-            let prewarmDeadline = Date().addingTimeInterval(2)
-            while Date() < prewarmDeadline && driver.recordedPrewarms().isEmpty {
-                Thread.sleep(forTimeInterval: 0.02)
-            }
-            let prewarms = driver.recordedPrewarms()
-            XCTAssertEqual(prewarms.count, 1)
-            XCTAssertEqual(prewarms.first?.mountDir, "")
-
             server.handle([
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -180,6 +167,8 @@ final class FolderAuthTests {
             XCTAssertFalse(submissions.first?.prompt.contains("[Working Directory:") ?? true)
             XCTAssertNil(store.get(sessionId)?.mountDir)
 
+            // P0: Unauthorized workspace is no longer blocked with -32602; it passes through
+            // and injects [Working Directory: <cwd>] on turn 1.
             server.handle([
                 "jsonrpc": "2.0",
                 "id": 4,
@@ -196,27 +185,17 @@ final class FolderAuthTests {
                 "method": "session/prompt",
                 "params": ["sessionId": workspaceId, "prompt": [["type": "text", "text": "hello"]]],
             ])
-            let denied = transport.response(id: 5)
-            let deniedMessage = (denied?["error"] as? [String: Any])?["message"] as? String ?? ""
-            XCTAssertTrue(deniedMessage.contains("关联的文件夹"), deniedMessage)
+            let workspaceFinished = transport.waitForResponse(id: 5, timeout: 10)
+            XCTAssertNil(workspaceFinished?["error"])
+            XCTAssertEqual((workspaceFinished?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+            let allSubmissions = driver.recordedSubmissions()
+            XCTAssertEqual(allSubmissions.count, 2)
+            XCTAssertEqual(allSubmissions[1].mountDir, "")
+            XCTAssertTrue(allSubmissions[1].prompt.contains("[Working Directory: \(FolderAuthResolver.canonical(workspaceCwd.path))]"))
         }
     }
 
-    func testUniqueAuthorizedMountValidation() {
-        XCTAssertFalse(LiveGeminiAXDriver.isUniqueAuthorizedMount("/Personal/app", folders: []))
-        XCTAssertFalse(LiveGeminiAXDriver.isUniqueAuthorizedMount("/Personal/app", folders: ["/Work/app"]))
-        XCTAssertFalse(LiveGeminiAXDriver.isUniqueAuthorizedMount(
-            "/Personal/app",
-            folders: ["/Work/app", "/Personal/app"]
-        ))
-        XCTAssertTrue(LiveGeminiAXDriver.isUniqueAuthorizedMount(
-            "/Personal/app",
-            folders: ["/Work/other", "/Personal/app"]
-        ))
-        XCTAssertFalse(LiveGeminiAXDriver.isUniqueAuthorizedMount("", folders: ["/Personal/app"]))
-    }
-
-    func testGenericFolderlessSessionWhenAllowed() throws {
+    func testGenericScratchAndUnauthorizedSessionsPassThrough() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("generic-folderless-\(UUID().uuidString)")
         let cwd = root.appendingPathComponent("unauth")
         try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
@@ -229,9 +208,6 @@ final class FolderAuthTests {
         ]
         let adapter = GenericClientAdapter()
         XCTAssertFalse(adapter.isFolderlessSession(cwd: cwd.path, environment: baseEnv, home: root.path))
-        var allowed = baseEnv
-        allowed["GEMINI_TASK_ACP_ALLOW_FOLDERLESS"] = "yes"
-        XCTAssertTrue(adapter.isFolderlessSession(cwd: cwd.path, environment: allowed, home: root.path))
         XCTAssertTrue(adapter.isFolderlessSession(
             cwd: cwd.appendingPathComponent("job").path,
             environment: ["GEMINI_TASK_ACP_SCRATCH_DIRS": cwd.path],
@@ -245,10 +221,8 @@ final class FolderAuthTests {
 
         withEnvironment(
             [
-                "GEMINI_TASK_ACP_ALLOW_FOLDERLESS": "1",
                 "GEMINI_TASK_ACP_PLIST": plist.path,
                 "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-                "GEMINI_TASK_ACP_PREWARM": "0",
             ],
             clearing: [
                 "T3CODE_THREAD_ID",
@@ -285,8 +259,9 @@ final class FolderAuthTests {
             XCTAssertEqual((finished?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
             XCTAssertNil(transport.response(id: 3)?["error"])
             XCTAssertNil(store.get(sessionId)?.mountDir)
-            XCTAssertEqual(driver.recordedSubmissions().first?.prompt, "hello")
-            XCTAssertFalse(driver.recordedSubmissions().first?.prompt.contains("[Working Directory:") ?? true)
+            let submitted = driver.recordedSubmissions().first?.prompt ?? ""
+            XCTAssertTrue(submitted.contains("[Working Directory: \(FolderAuthResolver.canonical(cwd.path))]"))
+            XCTAssertTrue(submitted.hasSuffix("hello"))
         }
     }
 }
