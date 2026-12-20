@@ -303,8 +303,13 @@ final class LiveGeminiAXDriver: AgentDriver {
             try selectModelIfNeeded(application: context.application, window: window, target: model)
             let modelMs = Int(((CFAbsoluteTimeGetCurrent() - tModelStart) * 1000).rounded())
 
-            // Brand new task starts empty — no prior assistant row to exclude.
-            armedBaseline = .empty
+            // Brand new task starts empty — no prior assistant/user row to exclude,
+            // but still bind replies to the new user row and reject stale backfills.
+            armedBaseline = TurnBaseline(
+                assistantByteSize: 0,
+                requireNewUserRow: true,
+                turnStartedAt: Date().timeIntervalSince1970
+            )
 
             let tSendStart = CFAbsoluteTimeGetCurrent()
             StderrLog.write("sending prompt")
@@ -406,7 +411,11 @@ final class LiveGeminiAXDriver: AgentDriver {
         let result = decryptor.readLatestReply(
             chatUUID: chatUUID,
             afterIndex: baseline.dbAssistantIndex,
-            excludingPK: baseline.dbAssistantPK
+            excludingPK: baseline.dbAssistantPK,
+            afterUserIndex: baseline.dbUserIndex,
+            excludingUserPK: baseline.dbUserPK,
+            requireNewUserRow: baseline.requireNewUserRow,
+            turnStartedAt: baseline.turnStartedAt
         )
         let observation = DBTurnCoordinator.observation(
             state: &state,
@@ -419,21 +428,27 @@ final class LiveGeminiAXDriver: AgentDriver {
         return observation
     }
 
-    /// Record the last assistant store cursor. Zero AX calls and zero scrolling.
+    /// Record the last assistant and user store cursors. Zero AX calls and zero scrolling.
     func armBaseline(chatUUID: String) {
         let meta = assistantMeta(chatUUID)
         let prior = baselines[chatUUID]
         var dbIndex: Int?
         var dbPK: Int64?
+        var dbUserIndex: Int?
+        var dbUserPK: Int64?
         var dbValid = true
-        switch latestAssistantDBMeta(chatUUID) {
-        case .success(let dbMeta):
-            dbIndex = dbMeta?.messageIndex
-            dbPK = dbMeta?.pk
+        switch latestTurnDBMetas(chatUUID) {
+        case .success(let pair):
+            dbIndex = pair.assistant?.messageIndex
+            dbPK = pair.assistant?.pk
+            dbUserIndex = pair.user?.messageIndex
+            dbUserPK = pair.user?.pk
         case .failure:
             if let prior, prior.dbBaselineValid {
                 dbIndex = prior.dbAssistantIndex
                 dbPK = prior.dbAssistantPK
+                dbUserIndex = prior.dbUserIndex
+                dbUserPK = prior.dbUserPK
                 dbValid = true
             } else {
                 dbValid = false
@@ -443,35 +458,49 @@ final class LiveGeminiAXDriver: AgentDriver {
             assistantByteSize: meta.byteSize,
             dbAssistantIndex: dbIndex,
             dbAssistantPK: dbPK,
+            dbUserIndex: dbUserIndex,
+            dbUserPK: dbUserPK,
+            requireNewUserRow: true,
+            turnStartedAt: Date().timeIntervalSince1970,
             dbBaselineValid: dbValid
         )
         armedBaseline = baseline
-        StderrLog.write("baseline bytes=\(baseline.assistantByteSize) dbIndex=\(baseline.dbAssistantIndex.map(String.init) ?? "-") dbPK=\(baseline.dbAssistantPK.map(String.init) ?? "-")")
+        StderrLog.write("baseline bytes=\(baseline.assistantByteSize) dbIndex=\(baseline.dbAssistantIndex.map(String.init) ?? "-") dbPK=\(baseline.dbAssistantPK.map(String.init) ?? "-") userIndex=\(baseline.dbUserIndex.map(String.init) ?? "-") userPK=\(baseline.dbUserPK.map(String.init) ?? "-")")
     }
 
-    func latestAssistantDBMeta(_ chatUUID: String) -> Result<AssistantMessageMeta?, Error> {
-        guard !chatUUID.isEmpty else { return .success(nil) }
+    func latestTurnDBMetas(_ chatUUID: String) -> Result<(assistant: AssistantMessageMeta?, user: MessageMeta?), Error> {
+        guard !chatUUID.isEmpty else { return .success((nil, nil)) }
         do {
-            guard let meta = try chatStore.withReader({
-                try $0.latestAssistantMeta(chatUUID: chatUUID)
+            guard let pair = try chatStore.withReader({ reader -> (AssistantMessageMeta?, MessageMeta?) in
+                let assistant = try reader.latestAssistantMeta(chatUUID: chatUUID)
+                let user = try reader.latestUserMeta(chatUUID: chatUUID)
+                return (assistant, user)
             }) else {
                 return .failure(StoreError.open("chat store unavailable"))
             }
-            return .success(meta)
+            return .success(pair)
         } catch {
             return .failure(error)
         }
     }
 
+    func latestAssistantDBMeta(_ chatUUID: String) -> Result<AssistantMessageMeta?, Error> {
+        latestTurnDBMetas(chatUUID).map(\.assistant)
+    }
+
     func applyReusedExistingChatBaseline(chatUUID: String, preSend: StoreSnapshot) {
         var baseline = armedBaseline ?? .empty
-        guard preSend.latestAssistantMetaValid, preSend.latestUUID == chatUUID else {
+        guard preSend.latestAssistantMetaValid, preSend.latestUserMetaValid, preSend.latestUUID == chatUUID else {
             baseline.dbBaselineValid = false
             armedBaseline = baseline
             return
         }
         baseline.dbAssistantIndex = preSend.latestAssistantMeta?.messageIndex
         baseline.dbAssistantPK = preSend.latestAssistantMeta?.pk
+        baseline.dbUserIndex = preSend.latestUserMeta?.messageIndex
+        baseline.dbUserPK = preSend.latestUserMeta?.pk
+        baseline.requireNewUserRow = true
+        baseline.turnStartedAt = baseline.turnStartedAt ?? Date().timeIntervalSince1970
         baseline.dbBaselineValid = true
         armedBaseline = baseline
     }
@@ -670,6 +699,8 @@ final class LiveGeminiAXDriver: AgentDriver {
         var latestCount: Int
         var latestAssistantMeta: AssistantMessageMeta?
         var latestAssistantMetaValid: Bool
+        var latestUserMeta: MessageMeta? = nil
+        var latestUserMetaValid: Bool = true
     }
 
     func snapshotStoreBeforeNewChat() -> StoreSnapshot {
@@ -680,12 +711,20 @@ final class LiveGeminiAXDriver: AgentDriver {
             let count = latest.flatMap { id in try? reader.messageCount(chatUUID: id) } ?? 0
             var assistantMeta: AssistantMessageMeta?
             var assistantMetaValid = true
+            var userMeta: MessageMeta?
+            var userMetaValid = true
             if let latest, !latest.isEmpty {
                 do {
                     assistantMeta = try reader.latestAssistantMeta(chatUUID: latest)
                     assistantMetaValid = true
                 } catch {
                     assistantMetaValid = false
+                }
+                do {
+                    userMeta = try reader.latestUserMeta(chatUUID: latest)
+                    userMetaValid = true
+                } catch {
+                    userMetaValid = false
                 }
             }
             return StoreSnapshot(
@@ -694,7 +733,9 @@ final class LiveGeminiAXDriver: AgentDriver {
                 latestUUID: latest,
                 latestCount: count,
                 latestAssistantMeta: assistantMeta,
-                latestAssistantMetaValid: assistantMetaValid
+                latestAssistantMetaValid: assistantMetaValid,
+                latestUserMeta: userMeta,
+                latestUserMetaValid: userMetaValid
             )
         }
         return result ?? StoreSnapshot(
@@ -703,7 +744,9 @@ final class LiveGeminiAXDriver: AgentDriver {
             latestUUID: nil,
             latestCount: 0,
             latestAssistantMeta: nil,
-            latestAssistantMetaValid: false
+            latestAssistantMetaValid: false,
+            latestUserMeta: nil,
+            latestUserMetaValid: false
         )
     }
 

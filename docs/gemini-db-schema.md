@@ -443,15 +443,18 @@ Fields absent: `f6`–`f8`, `f11`, `f12`, `f14`–`f24`, `f27`–`f38`, `f40+`.
 | `f21` | 2 | 53 | ThinkingState (§3.6), 102–2,532 bytes | Reasoning/thinking steps |
 | `f22` | 2 | 55 | Agent/model metadata (§3.8), 865–1,038 bytes; image-context refs on 1 row (§3.11) | Model & server config snapshot; context image attachment references |
 | `f25` | 2 | 57 | `{f1: str(18/empty), f2: str(19/empty)}` | Context pointers: `f25.2` = message at `idx−2` (previous assistant message, 44/48 non-empty rows); `f25.1` matches none of `idx±1/±2` (unverified; 18 chars); both empty on the first assistant turn (9 rows) |
-| `f26` | 2 | 57 | `{f1: 18-char string, f2: 19-char string}` | `f26.1` = previous message UUID (the paired user message, 56/56), `f26.2` = own `ZMESSAGEUUID` (57/57) |
+| `f26` | 2 | 57 | `{f1: 18-char string, f2: 19-char string}` | `f26.1` = paired user message `ZMESSAGEUUID` (`r_...`, 56/56 normal turns; server-generated orphan `r_...` on backfilled error rows such as `pk=473`), `f26.2` = own `ZMESSAGEUUID` (57/57) |
 | `f27` | 2 | 57 | Flags + tool-capability list (§3.8), 46–903 bytes | Capability/feature flags |
 | `f28` | 2 | 57 | text, 15–21 chars | Model attribution name |
-| `f29` | 0 | 57 | always 0 | `wasStopped` flag |
+| `f29` | 0 | 57 | `0` normally, `1` on stopped/aborted backfill (`pk=473`) | `wasStopped` flag |
 | `f31` | 2 | 632 (0–13/msg) | RemyProcessingState (§3.7), 30–679 bytes each; 810 blocks / 59 rows in the 71-assistant snapshot | Tool calls, goal status, progress, task-complete |
 | `f32` | 0 | 57 | always 2 | Completeness state (`2 = complete`) |
-| `f41` | 0 | 52 | always 0 | Abort reason (`0 = unspecified`; absent in 5 rows) |
+| `f41` | 0 | 52 | `0` normally, `3` observed on stopped error backfill (`pk=473`) | Abort reason (`0 = unspecified`; absent in 5 rows) |
 | `f46` | 2 | 51 | `{f1: 41, f2: 41, f3: 41}` | Constant metadata triple |
 | `f47` | 2 | 57 | text/token, 4–10 chars | Model display name (e.g. the UI label shown in the composer) |
+
+**Historical server backfill & turn-binding rule (live verified `pk=469`/`pk=470`/`pk=472`/`pk=473` in `c_e521462d90371866`):**
+When switching back into a chat whose previous turn was cancelled, Gemini's history refresh can insert an older server-side assistant row (e.g. `pk=469`, `"Gemini can't respond right now. Try again later.\n"`, `f13.f1` from 57 minutes earlier, `f26.f1 = r_1f3dd3e9c931aad6`) **after** `armBaseline` and **before** the new user prompt row (`pk=470`, `ZISUSERTURN=1`) is persisted; later syncs can even re-insert it (`pk=473`, `idx=11 < 12`). Readers must bind assistant rows to the current turn with three DB-only guards: (1) wait for a new `ZISUSERTURN=1` row after `(baselineUserIndex, baselineUserPK)` and require assistant `(ZMESSAGEINDEX, Z_PK) > (user.ZMESSAGEINDEX, user.Z_PK)`; (2) when both `user.ZMESSAGEUUID` and assistant `f26.f1` are non-empty, require `f26.f1 == user.ZMESSAGEUUID`; (3) reject candidate user or assistant rows whose proto `f13.f1` timestamp is older than `turnStartedAt - 60s`.
 
 Fields absent from all 57 rows: `f4`, `f6`–`f8`, `f11`, `f12`, `f14`–`f18`, `f20`, `f23`, `f24`, `f30`, `f33`–`f40`, `f42`–`f45`, `f48+`. In particular, **`f16` (segment type) was never present** on assistant rows in this snapshot; streaming state was carried by `f32` and `f31`.
 

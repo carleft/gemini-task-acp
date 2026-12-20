@@ -498,6 +498,8 @@ final class DBReplySourceTests {
         try testTurnExecutorReconcilesTailRewriteGrowth()
         try test2045LateRemyStatusDoesNotSplitThoughtsAfterAnswer()
         testPureImageCoordinatorObservation()
+        try testBackfilledErrorBeforeUserRowIsIgnoredUntilRealTurnArrives()
+        try testMismatchedPairUUIDAndStaleTimestampRejected()
     }
 
     func testPhase2RuntimeConfig() {
@@ -1817,6 +1819,267 @@ final class DBReplySourceTests {
         }
     }
 
+    func testBackfilledErrorBeforeUserRowIsIgnoredUntilRealTurnArrives() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let chat = "c_backfill_race"
+        let turnStart: TimeInterval = 1_797_756_856 // 16:54:16
+
+        // Turn 3 prior to submit: user pk=466 idx=5, assistant pk=468 idx=6.
+        try fixture.insertUser(
+            pk: 466,
+            chatUUID: chat,
+            index: 5,
+            messageUUID: "r_turn3",
+            text: "prior prompt",
+            timestamp: 1_797_753_318
+        )
+        try fixture.insertAssistant(
+            pk: 468,
+            opt: 14,
+            chatUUID: chat,
+            index: 6,
+            text: "",
+            messageUUID: "rc_turn3",
+            completenessState: .complete,
+            timestamp: 1_797_753_318,
+            turnPairUserUUID: "r_turn3"
+        )
+
+        // Step A: History sync backfills an old cancelled-turn error row (pk=469 idx=8)
+        // BEFORE Turn 4's user row is persisted. Must stay pending (.noNewRow).
+        try fixture.insertAssistant(
+            pk: 469,
+            opt: 1,
+            chatUUID: chat,
+            index: 8,
+            text: "Gemini can't respond right now. Try again later.\n",
+            messageUUID: "rc_backfill_err",
+            completenessState: .complete,
+            timestamp: 1_797_753_438, // 57 minutes before turnStart
+            turnPairUserUUID: "r_orphan_req"
+        )
+        let r1 = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: 6,
+            excludingPK: 468,
+            afterUserIndex: 5,
+            excludingUserPK: 466,
+            requireNewUserRow: true,
+            turnStartedAt: turnStart
+        )
+        XCTAssertEqual(r1, .noNewRow)
+
+        // Step B: Turn 4's user row arrives at idx=12 while pk=469 (idx=8) is still present.
+        // Assistant floor is now idx > 12, so pk=469 is still rejected.
+        try fixture.insertUser(
+            pk: 470,
+            chatUUID: chat,
+            index: 12,
+            messageUUID: "r_turn4",
+            text: "再来一张吧，小猫玩耍图，换个场景",
+            timestamp: 1_797_756_859
+        )
+        let r2 = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: 6,
+            excludingPK: 468,
+            afterUserIndex: 5,
+            excludingUserPK: 466,
+            requireNewUserRow: true,
+            turnStartedAt: turnStart
+        )
+        XCTAssertEqual(r2, .noNewRow)
+
+        // Step C: Turn 4's real assistant reply arrives at idx=13 paired with r_turn4.
+        try fixture.insertAssistant(
+            pk: 472,
+            opt: 20,
+            chatUUID: chat,
+            index: 13,
+            text: "换了个阳光洒满木地板的窗边纸箱场景。\n",
+            messageUUID: "rc_turn4",
+            completenessState: .complete,
+            timestamp: 1_797_756_859,
+            turnPairUserUUID: "r_turn4"
+        )
+        let r3 = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: 6,
+            excludingPK: 468,
+            afterUserIndex: 5,
+            excludingUserPK: 466,
+            requireNewUserRow: true,
+            turnStartedAt: turnStart
+        )
+        switch r3 {
+        case .decrypted(let snap):
+            XCTAssertEqual(snap.pk, 472)
+            XCTAssertEqual(snap.rowCount, 1)
+            XCTAssertEqual(snap.turnPairUserUUID, "r_turn4")
+            XCTAssertTrue(snap.markdown.contains("阳光洒满木地板"), snap.markdown)
+        default:
+            TestLog.fail("expected real Turn 4 reply, got \(r3)")
+        }
+
+        // Step D: Post-turn server sync re-inserts the old error row as pk=473 at idx=11 (< 12).
+        // Must NOT pollute Turn 4's snapshot.
+        try fixture.insertAssistant(
+            pk: 473,
+            opt: 2,
+            chatUUID: chat,
+            index: 11,
+            text: "Gemini can't respond right now. Try again later.\n",
+            messageUUID: "rc_backfill_err2",
+            completenessState: .complete,
+            timestamp: 1_797_753_438,
+            turnPairUserUUID: "r_orphan_req"
+        )
+        let r4 = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: 6,
+            excludingPK: 468,
+            afterUserIndex: 5,
+            excludingUserPK: 466,
+            requireNewUserRow: true,
+            turnStartedAt: turnStart
+        )
+        switch r4 {
+        case .decrypted(let snap):
+            XCTAssertEqual(snap.pk, 472)
+            XCTAssertEqual(snap.rowCount, 1)
+            XCTAssertFalse(snap.markdown.contains("can't respond"), snap.markdown)
+        default:
+            TestLog.fail("expected Turn 4 reply unaffected by idx=11 backfill, got \(r4)")
+        }
+    }
+
+    func testMismatchedPairUUIDAndStaleTimestampRejected() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let chat = "c_pair_guard"
+        let turnStart: TimeInterval = 1_797_757_000
+
+        // Verify f26 proto decode directly.
+        let encoded = ChatMessageProto.encodeForTesting(
+            messageUUID: "rc_pair_check",
+            text: "ok",
+            chatUUID: chat,
+            timestamp: 1_797_757_002,
+            turnPairUserUUID: "r_pair_user",
+            turnPairAssistantUUID: "rc_pair_check"
+        )
+        let decoded = try ChatMessageProto.decode(encoded)
+        XCTAssertEqual(decoded.turnPairUserUUID, "r_pair_user")
+        XCTAssertEqual(decoded.turnPairAssistantUUID, "rc_pair_check")
+        XCTAssertEqual(decoded.timestamp, 1_797_757_002)
+
+        // Historical backfilled user + assistant pair (both 1 hour old) must be ignored.
+        try fixture.insertUser(
+            pk: 10,
+            chatUUID: chat,
+            index: 1,
+            messageUUID: "r_old_web",
+            text: "old web message",
+            timestamp: 1_797_753_400
+        )
+        try fixture.insertAssistant(
+            pk: 11,
+            opt: 1,
+            chatUUID: chat,
+            index: 2,
+            text: "old web reply",
+            messageUUID: "rc_old_web",
+            completenessState: .complete,
+            timestamp: 1_797_753_400,
+            turnPairUserUUID: "r_old_web"
+        )
+        let staleBoth = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: nil,
+            excludingPK: nil,
+            afterUserIndex: nil,
+            excludingUserPK: nil,
+            requireNewUserRow: true,
+            turnStartedAt: turnStart
+        )
+        XCTAssertEqual(staleBoth, .noNewRow)
+
+        // Fresh user row arrives at idx=3, followed by two bad assistant rows at idx=4 & idx=5:
+        // - idx=4 has mismatched f26.f1
+        // - idx=5 has empty f26.f1 but stale f13 timestamp
+        try fixture.insertUser(
+            pk: 20,
+            chatUUID: chat,
+            index: 3,
+            messageUUID: "r_fresh",
+            text: "new prompt",
+            timestamp: 1_797_757_001
+        )
+        try fixture.insertAssistant(
+            pk: 21,
+            opt: 1,
+            chatUUID: chat,
+            index: 4,
+            text: "wrong pair",
+            messageUUID: "rc_wrong_pair",
+            completenessState: .complete,
+            timestamp: 1_797_757_002,
+            turnPairUserUUID: "r_some_other_turn"
+        )
+        try fixture.insertAssistant(
+            pk: 22,
+            opt: 1,
+            chatUUID: chat,
+            index: 5,
+            text: "stale timestamp",
+            messageUUID: "rc_stale_ts",
+            completenessState: .complete,
+            timestamp: 1_797_753_000,
+            turnPairUserUUID: nil
+        )
+        let filtered = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: nil,
+            excludingPK: nil,
+            afterUserIndex: nil,
+            excludingUserPK: nil,
+            requireNewUserRow: true,
+            turnStartedAt: turnStart
+        )
+        XCTAssertEqual(filtered, .noNewRow)
+
+        // Now a valid streaming placeholder (empty f26.f1, no f13 yet) arrives at idx=6 → accepted!
+        try fixture.insertAssistant(
+            pk: 23,
+            opt: 1,
+            chatUUID: chat,
+            index: 6,
+            text: "fresh streaming reply",
+            messageUUID: "rc_fresh",
+            completenessState: .partial,
+            timestamp: nil,
+            turnPairUserUUID: nil
+        )
+        let ok = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: nil,
+            excludingPK: nil,
+            afterUserIndex: nil,
+            excludingUserPK: nil,
+            requireNewUserRow: true,
+            turnStartedAt: turnStart
+        )
+        switch ok {
+        case .decrypted(let snap):
+            XCTAssertEqual(snap.pk, 23)
+            XCTAssertEqual(snap.rowCount, 1)
+            XCTAssertEqual(snap.markdown, "fresh streaming reply")
+        default:
+            TestLog.fail("expected fresh streaming reply, got \(ok)")
+        }
+    }
+
     private struct Fixture {
         var dir: URL
         var path: String
@@ -1829,12 +2092,39 @@ final class DBReplySourceTests {
             try? FileManager.default.removeItem(at: dir)
         }
 
-        func insertUser(pk: Int64, chatUUID: String, index: Int) throws {
-            try exec("""
-            INSERT INTO ZCHATMESSAGESTOREDMODEL
-              (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
-            VALUES (\(pk), 1, '\(chatUUID)', 1, \(index), 0, 'u\(pk)', 0, NULL);
-            """)
+        func insertUser(
+            pk: Int64,
+            chatUUID: String,
+            index: Int,
+            messageUUID: String? = nil,
+            text: String? = nil,
+            timestamp: UInt64? = nil
+        ) throws {
+            let rowUUID = messageUUID ?? "u\(pk)"
+            if let text {
+                let blob = try encrypt(
+                    text: text,
+                    chatUUID: chatUUID,
+                    extraVarints: [:],
+                    activityBlocks: 0,
+                    nonceSeed: pk,
+                    messageUUID: rowUUID,
+                    sender: 1,
+                    timestamp: timestamp,
+                    turnPairUserUUID: rowUUID
+                )
+                try exec("""
+                INSERT INTO ZCHATMESSAGESTOREDMODEL
+                  (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+                VALUES (\(pk), 1, '\(chatUUID)', 1, \(index), \(blob.count), '\(rowUUID)', 0, \(hexLiteral(blob)));
+                """)
+            } else {
+                try exec("""
+                INSERT INTO ZCHATMESSAGESTOREDMODEL
+                  (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+                VALUES (\(pk), 1, '\(chatUUID)', 1, \(index), 0, '\(rowUUID)', 0, NULL);
+                """)
+            }
         }
 
         func insertAssistant(
@@ -1853,7 +2143,9 @@ final class DBReplySourceTests {
             messageTree: Data? = nil,
             thinkingStates: [Data] = [],
             remyProcessingStates: [Data] = [],
-            modelDisplayName: String? = nil
+            modelDisplayName: String? = nil,
+            timestamp: UInt64? = nil,
+            turnPairUserUUID: String? = nil
         ) throws {
             let rowUUID = messageUUID ?? "m\(pk)"
             let blob = try encrypt(
@@ -1869,7 +2161,9 @@ final class DBReplySourceTests {
                 messageTree: messageTree,
                 thinkingStates: thinkingStates,
                 remyProcessingStates: remyProcessingStates,
-                modelDisplayName: modelDisplayName
+                modelDisplayName: modelDisplayName,
+                timestamp: timestamp,
+                turnPairUserUUID: turnPairUserUUID
             )
             try exec("""
             INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID)
@@ -1928,27 +2222,34 @@ final class DBReplySourceTests {
             activityBlocks: Int,
             nonceSeed: Int64,
             messageUUID: String,
+            sender: UInt64 = 2,
             completenessState: ChatMessageCompletenessState? = nil,
             segmentType: ChatMessageSegmentType? = nil,
             deliveryStatus: ChatMessageDeliveryStatus? = nil,
             messageTree: Data? = nil,
             thinkingStates: [Data] = [],
             remyProcessingStates: [Data] = [],
-            modelDisplayName: String? = nil
+            modelDisplayName: String? = nil,
+            timestamp: UInt64? = nil,
+            turnPairUserUUID: String? = nil
         ) throws -> Data {
             let proto = ChatMessageProto.encodeForTesting(
                 messageUUID: messageUUID,
+                sender: sender,
                 text: text,
                 chatUUID: chatUUID,
                 extraVarints: extraVarints,
                 activityBlocks: activityBlocks,
+                timestamp: timestamp,
                 segmentType: segmentType,
                 completenessState: completenessState,
                 deliveryStatus: deliveryStatus,
                 messageTree: messageTree,
                 thinkingStates: thinkingStates,
                 remyProcessingStates: remyProcessingStates,
-                modelDisplayName: modelDisplayName
+                modelDisplayName: modelDisplayName,
+                turnPairUserUUID: turnPairUserUUID,
+                turnPairAssistantUUID: sender == 2 ? messageUUID : nil
             )
             var nonce = Data(repeating: 0, count: 12)
             nonce[0] = UInt8(truncatingIfNeeded: nonceSeed)

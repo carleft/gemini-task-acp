@@ -272,6 +272,10 @@ struct DecodedChatMessage: Equatable {
     /// Action / consent cards from `f19.f1.f24`.
     var actionCards: [DecodedActionCard] = []
     var thoughtLines: [String] = []
+    /// `f26.f1`: paired user request UUID (`r_...`). Matches user row `ZMESSAGEUUID`.
+    var turnPairUserUUID: String = ""
+    /// `f26.f2`: paired assistant response UUID (`rc_...`), when present.
+    var turnPairAssistantUUID: String = ""
 
     var modelName: String {
         !modelDisplayName.isEmpty ? modelDisplayName : modelAttributionName
@@ -430,6 +434,8 @@ enum ChatMessageProto {
         var remyTaskComplete = false
         var modelDisplayName = ""
         var modelAttributionName = ""
+        var turnPairUserUUID = ""
+        var turnPairAssistantUUID = ""
         var thinkingLines: [String] = []
         var remyStatusLines: [String] = []
         var remyToolCalls: [DecodedToolCall] = []
@@ -536,6 +542,23 @@ enum ChatMessageProto {
                             mergeThoughtLines(parsed.stepLines, into: &thinkingLines, seen: &seenThinking)
                         }
                     }
+                case 26:
+                    if case .bytes(let range) = value,
+                       let pairData = nestedSlice(data, base: base, range: range) {
+                        _ = parseNested(pairData, depth: 1) { field, nestedValue in
+                            guard case .bytes(let nestedRange) = nestedValue,
+                                  let str = bestEffortUTF8(pairData, base: pairData.startIndex, range: nestedRange) else {
+                                return
+                            }
+                            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { return }
+                            if field == 1 {
+                                turnPairUserUUID = trimmed
+                            } else if field == 2 {
+                                turnPairAssistantUUID = trimmed
+                            }
+                        }
+                    }
                 case 28:
                     if case .bytes(let range) = value,
                        let string = bestEffortUTF8(data, base: base, range: range) {
@@ -625,7 +648,9 @@ enum ChatMessageProto {
             remyToolCalls: remyToolCalls,
             generatedImages: generatedImages,
             actionCards: deduplicatedActionCards(actionCards),
-            thoughtLines: thinkingLines
+            thoughtLines: thinkingLines,
+            turnPairUserUUID: turnPairUserUUID,
+            turnPairAssistantUUID: turnPairAssistantUUID
         )
     }
 
@@ -1570,7 +1595,9 @@ enum ChatMessageProto {
         thinkingStates: [Data] = [],
         remyProcessingStates: [Data] = [],
         modelAttributionName: String? = nil,
-        modelDisplayName: String? = nil
+        modelDisplayName: String? = nil,
+        turnPairUserUUID: String? = nil,
+        turnPairAssistantUUID: String? = nil
     ) -> Data {
         var data = Data()
         ProtobufWireWriter.appendString(1, messageUUID, to: &data)
@@ -1594,6 +1621,16 @@ enum ChatMessageProto {
         }
         for state in thinkingStates {
             ProtobufWireWriter.appendBytes(21, state, to: &data)
+        }
+        if turnPairUserUUID != nil || turnPairAssistantUUID != nil {
+            var pair = Data()
+            if let turnPairUserUUID {
+                ProtobufWireWriter.appendString(1, turnPairUserUUID, to: &pair)
+            }
+            if let turnPairAssistantUUID {
+                ProtobufWireWriter.appendString(2, turnPairAssistantUUID, to: &pair)
+            }
+            ProtobufWireWriter.appendBytes(26, pair, to: &data)
         }
         if let modelAttributionName {
             ProtobufWireWriter.appendString(28, modelAttributionName, to: &data)
