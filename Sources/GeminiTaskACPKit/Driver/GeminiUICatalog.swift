@@ -401,27 +401,6 @@ enum GeminiUICatalog {
         role == "AXBusyIndicator"
     }
 
-    static func isRenameMenuItem(title: String, description: String) -> Bool {
-        let blob = (title + " " + description).lowercased()
-        return title.contains("重命名") || description.contains("重命名") || blob.contains("rename")
-    }
-
-    static func isRenameCancel(title: String, description: String) -> Bool {
-        let exact: Set<String> = ["取消", "cancel"]
-        return exact.contains(title) || exact.contains(title.lowercased())
-            || exact.contains(description) || exact.contains(description.lowercased())
-    }
-
-    static func isRenameConfirm(identifier: String, title: String, description: String) -> Bool {
-        let foldedID = identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if foldedID == "tab_stop_确认" || foldedID == "tab_stop_confirm" || foldedID == "tab_stop_save" {
-            return true
-        }
-        let exact: Set<String> = ["确认", "重命名", "确定", "保存", "完成", "confirm", "rename", "ok", "save", "done"]
-        return exact.contains(title) || exact.contains(title.lowercased())
-            || exact.contains(description) || exact.contains(description.lowercased())
-    }
-
     static func isCopyResponseLabel(_ text: String) -> Bool {
         let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return folded == "copy response"

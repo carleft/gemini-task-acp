@@ -10,65 +10,17 @@ struct SessionRecord: Codable, Equatable {
     var createdAt: Double
     var updatedAt: Double
     var turnCount: Int
-    /// Set once a sidebar rename has been applied.
-    var renamed: Bool
-    /// Last title written to the Gemini sidebar. Empty until the first successful rename.
-    var lastSyncedTitle: String
-    /// Client-specific ids captured at `session/new`. `t3ThreadID` is one entry.
-    var clientMetadata: [String: String]
-    /// Short fallback taken from the first prompt. Later prompts do not replace it.
-    var titleSeed: String
-    /// Prefix resolved for this session, such as `[T3] `. Later turns reuse it.
-    /// A set `GEMINI_TASK_ACP_TITLE_PREFIX` still overrides this.
-    var titlePrefix: String
-
-    /// T3 thread id captured from the process environment or `session/new`.
-    /// Stored in `clientMetadata` so older `sessions.json` files still decode.
-    var t3ThreadID: String {
-        get { clientMetadata["t3ThreadID"] ?? "" }
-        set {
-            if newValue.isEmpty {
-                clientMetadata.removeValue(forKey: "t3ThreadID")
-            } else {
-                clientMetadata["t3ThreadID"] = newValue
-            }
-        }
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case sessionId
-        case chatUUID
-        case cwd
-        case mountDir
-        case model
-        case title
-        case createdAt
-        case updatedAt
-        case turnCount
-        case renamed
-        case lastSyncedTitle
-        case t3ThreadID
-        case clientMetadata
-        case titleSeed
-        case titlePrefix
-    }
 
     init(
         sessionId: String,
         chatUUID: String,
         cwd: String,
-        mountDir: String?,
+        mountDir: String? = nil,
         model: String,
         title: String,
         createdAt: Double,
         updatedAt: Double,
-        turnCount: Int,
-        renamed: Bool = false,
-        lastSyncedTitle: String = "",
-        t3ThreadID: String = "",
-        titleSeed: String = "",
-        titlePrefix: String = "",
-        clientMetadata: [String: String] = [:]
+        turnCount: Int
     ) {
         self.sessionId = sessionId
         self.chatUUID = chatUUID
@@ -79,15 +31,6 @@ struct SessionRecord: Codable, Equatable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.turnCount = turnCount
-        self.renamed = renamed
-        self.lastSyncedTitle = lastSyncedTitle
-        self.titleSeed = titleSeed
-        self.titlePrefix = titlePrefix
-        var metadata = clientMetadata
-        if !t3ThreadID.isEmpty {
-            metadata["t3ThreadID"] = t3ThreadID
-        }
-        self.clientMetadata = metadata
     }
 
     init(from decoder: Decoder) throws {
@@ -97,21 +40,18 @@ struct SessionRecord: Codable, Equatable {
         cwd = try container.decode(String.self, forKey: .cwd)
         mountDir = try container.decodeIfPresent(String.self, forKey: .mountDir)
         model = try container.decode(String.self, forKey: .model)
-        title = try container.decode(String.self, forKey: .title)
         createdAt = try container.decode(Double.self, forKey: .createdAt)
         updatedAt = try container.decode(Double.self, forKey: .updatedAt)
         turnCount = try container.decode(Int.self, forKey: .turnCount)
-        renamed = try container.decodeIfPresent(Bool.self, forKey: .renamed) ?? false
-        lastSyncedTitle = try container.decodeIfPresent(String.self, forKey: .lastSyncedTitle) ?? ""
-        titleSeed = try container.decodeIfPresent(String.self, forKey: .titleSeed) ?? ""
-        titlePrefix = try container.decodeIfPresent(String.self, forKey: .titlePrefix) ?? ""
-        var metadata = try container.decodeIfPresent([String: String].self, forKey: .clientMetadata) ?? [:]
-        if let legacy = try container.decodeIfPresent(String.self, forKey: .t3ThreadID), !legacy.isEmpty {
-            if (metadata["t3ThreadID"] ?? "").isEmpty {
-                metadata["t3ThreadID"] = legacy
+        var decodedTitle = try container.decode(String.self, forKey: .title)
+        if decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let legacy = try container.decodeIfPresent(String.self, forKey: .lastSyncedTitle) {
+            let promoted = legacy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !promoted.isEmpty {
+                decodedTitle = promoted
             }
         }
-        clientMetadata = metadata
+        title = decodedTitle
     }
 
     func encode(to encoder: Encoder) throws {
@@ -125,12 +65,19 @@ struct SessionRecord: Codable, Equatable {
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)
         try container.encode(turnCount, forKey: .turnCount)
-        try container.encode(renamed, forKey: .renamed)
-        try container.encode(lastSyncedTitle, forKey: .lastSyncedTitle)
-        try container.encode(t3ThreadID, forKey: .t3ThreadID)
-        try container.encode(clientMetadata, forKey: .clientMetadata)
-        try container.encode(titleSeed, forKey: .titleSeed)
-        try container.encode(titlePrefix, forKey: .titlePrefix)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId
+        case chatUUID
+        case cwd
+        case mountDir
+        case model
+        case title
+        case createdAt
+        case updatedAt
+        case turnCount
+        case lastSyncedTitle
     }
 }
 
@@ -163,7 +110,7 @@ final class SessionStore {
         return sessions[sessionId]
     }
 
-    /// Known sidebar title for a chat id, if a session already stored one.
+    /// Stored local session title for a chat id, if a session already stored one.
     func title(matchingChatUUID chatUUID: String) -> String? {
         let needle = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return nil }
@@ -183,11 +130,8 @@ final class SessionStore {
             }
         }
         guard let match = best else { return nil }
-        for candidate in [match.lastSyncedTitle, match.title] {
-            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
-        }
-        return nil
+        let trimmed = match.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     func all() -> [SessionRecord] {
@@ -201,44 +145,24 @@ final class SessionStore {
 
     /// Inserts a new session or updates an existing one from a caller-held snapshot.
     ///
-    /// A rename/synced title is write-once here: `upsert` never overwrites a stored
-    /// `lastSyncedTitle`, and once the stored record has `renamed == true` (or a synced
-    /// title) the stored `title`/`renamed` pair is preserved so a stale snapshot cannot
-    /// undo a sidebar rename. Empty `t3ThreadID`, `titleSeed`, and `titlePrefix` are
-    /// filled from the stored record.
-    ///
-    /// Use `mutate(_:_:)` as the explicit path for title updates and other in-place edits.
+    /// A non-empty stored `title` is write-once here: `upsert` never replaces it with an
+    /// empty title or a stale snapshot (for example a turn that started before
+    /// `session/set_title`). Use `mutate(_:_:)` for explicit title updates.
     func upsert(_ record: SessionRecord) {
         lock.lock()
         defer { lock.unlock() }
         var incoming = record
         if let existing = sessions[record.sessionId] {
-            let hasSyncedTitle = !existing.lastSyncedTitle.isEmpty
-            if hasSyncedTitle {
-                incoming.lastSyncedTitle = existing.lastSyncedTitle
-            }
-            if existing.renamed || hasSyncedTitle {
-                incoming.renamed = true
+            let storedTitle = existing.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !storedTitle.isEmpty {
                 incoming.title = existing.title
-            }
-            if incoming.t3ThreadID.isEmpty {
-                incoming.t3ThreadID = existing.t3ThreadID
-            }
-            for (key, value) in existing.clientMetadata where incoming.clientMetadata[key] == nil {
-                incoming.clientMetadata[key] = value
-            }
-            if incoming.titleSeed.isEmpty {
-                incoming.titleSeed = existing.titleSeed
-            }
-            if incoming.titlePrefix.isEmpty {
-                incoming.titlePrefix = existing.titlePrefix
             }
         }
         sessions[incoming.sessionId] = incoming
         saveLocked()
     }
 
-    /// Explicit in-place update path, including title / `lastSyncedTitle` / `renamed` changes.
+    /// Explicit in-place update path, including title changes.
     func mutate(_ sessionId: String, _ body: (inout SessionRecord) -> Void) {
         lock.lock()
         defer { lock.unlock() }

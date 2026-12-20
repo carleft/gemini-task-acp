@@ -25,7 +25,6 @@ final class LiveGeminiAXDriver: AgentDriver {
     var sessionRecency: [String] = []
     static let maxCachedSessions = 64
     var armedBaseline: TurnBaseline?
-    var renameError = ""
     var lastObservedGeneration: UInt64 = 0
     var cache = AXCache()
     var lastImageExportDiagnostics = ""
@@ -200,18 +199,6 @@ final class LiveGeminiAXDriver: AgentDriver {
             }
             return preservingFocus("stopConversation") { stopImpl() }
         }
-    }
-
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        sync {
-            preservingFocus("renameConversation", settleMs: 60) {
-                renameImpl(chatUUID: chatUUID, title: title)
-            }
-        }
-    }
-
-    func renameFailure() -> String {
-        sync { renameError }
     }
 
     func exportGeneratedImage(

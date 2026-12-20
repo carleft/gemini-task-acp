@@ -11,6 +11,7 @@ final class SidebarLocateTests {
         testSearchRowIDMatching()
         try testSessionStoreTitleLookup()
         try testSessionStoreTitleDeterminism()
+        try testChatExistsTreatsPlaceholderRowsAsPresent()
     }
 
     func testSidebarRankOrderingAndPlaceholders() throws {
@@ -266,11 +267,10 @@ final class SidebarLocateTests {
             title: "Stored title",
             createdAt: 1,
             updatedAt: 2,
-            turnCount: 1,
-            lastSyncedTitle: "Synced title"
+            turnCount: 1
         ))
-        XCTAssertEqual(store.title(matchingChatUUID: "c_local"), "Synced title")
-        XCTAssertEqual(store.title(matchingChatUUID: "local"), "Synced title")
+        XCTAssertEqual(store.title(matchingChatUUID: "c_local"), "Stored title")
+        XCTAssertEqual(store.title(matchingChatUUID: "local"), "Stored title")
         XCTAssertNil(store.title(matchingChatUUID: "c_missing"))
     }
 
@@ -287,8 +287,7 @@ final class SidebarLocateTests {
             title: "Older title",
             createdAt: 1,
             updatedAt: 2,
-            turnCount: 1,
-            lastSyncedTitle: ""
+            turnCount: 1
         ))
         store.upsert(SessionRecord(
             sessionId: "sess_new",
@@ -296,14 +295,33 @@ final class SidebarLocateTests {
             cwd: "/tmp",
             mountDir: nil,
             model: "flash",
-            title: "Fallback title",
+            title: "Newest title",
             createdAt: 1,
             updatedAt: 9,
-            turnCount: 1,
-            lastSyncedTitle: "Newest synced"
+            turnCount: 1
         ))
-        XCTAssertEqual(store.title(matchingChatUUID: "c_local"), "Newest synced")
-        XCTAssertEqual(store.title(matchingChatUUID: "local"), "Newest synced")
+        XCTAssertEqual(store.title(matchingChatUUID: "c_local"), "Newest title")
+        XCTAssertEqual(store.title(matchingChatUUID: "local"), "Newest title")
+    }
+
+    func testChatExistsTreatsPlaceholderRowsAsPresent() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("exists.store")
+        try createRankStore(at: url.path, rows: [
+            RankRow(pk: 1, opt: 4, updated: 300, chatUUID: "c_live", robin: "robin_live"),
+            RankRow(pk: 2, opt: 1, updated: 900, chatUUID: "c_placeholder", robin: ""),
+        ])
+        let reader = try ChatStoreReader(path: url.path)
+        XCTAssertTrue(try reader.chatExists(matching: ["c_live"]))
+        XCTAssertTrue(try reader.chatExists(matching: ["robin_live"]))
+        XCTAssertTrue(try reader.chatExists(matching: ["c_placeholder"]))
+        XCTAssertFalse(try reader.chatExists(matching: ["c_deleted"]))
+        XCTAssertFalse(try reader.chatExists(matching: ["c_absent"]))
+        XCTAssertFalse(try reader.chatExists(matching: []))
+        let placeholder = try reader.sidebarRank(matching: "c_placeholder")
+        XCTAssertNil(placeholder?.rank)
+        XCTAssertEqual(placeholder?.zOpt, 1 as Int?)
     }
 
     private func assertNoSkippedGaps(_ values: [Double], maxGap: Double) {
