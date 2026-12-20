@@ -136,7 +136,6 @@ final class FolderAuthTests {
             "T3CODE_HOME": t3Home.path,
             "GEMINI_TASK_ACP_PLIST": plist.path,
             "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-            "GEMINI_TASK_ACP_TITLE_PREFIX": "",
             "GEMINI_TASK_ACP_PREWARM": "1",
             "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
         ]) {
@@ -254,9 +253,7 @@ final class FolderAuthTests {
             clearing: [
                 "T3CODE_THREAD_ID",
                 "T3CODE_HOME",
-                "GEMINI_TASK_ACP_T3_STATE_DB",
                 "GEMINI_TASK_ACP_CLIENT_ADAPTER",
-                "GEMINI_TASK_ACP_TITLE_PREFIX",
                 "GEMINI_TASK_ACP_SCRATCH_DIRS",
             ]
         ) {

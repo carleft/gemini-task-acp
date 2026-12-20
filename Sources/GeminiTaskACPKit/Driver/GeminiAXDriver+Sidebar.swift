@@ -18,11 +18,6 @@ extension LiveGeminiAXDriver {
         var candidateIDs: Set<String> = []
     }
 
-    struct RenameField {
-        var element: AXUIElement
-        var container: AXUIElement
-    }
-
     struct LocateContext {
         var chatUUID: String
         var candidateIDs: Set<String>
@@ -94,88 +89,6 @@ extension LiveGeminiAXDriver {
             cache.selectedSidebarButton = item
         }
     }
-    func renameImpl(chatUUID: String, title: String) -> Bool {
-        renameError = ""
-        return preservingFocus("renameImpl", settleMs: 40) {
-            renameImplBody(chatUUID: chatUUID, title: title)
-        }
-    }
-
-    private func renameImplBody(chatUUID: String, title: String) -> Bool {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !chatUUID.isEmpty else {
-            renameError = "标题或会话 id 为空"
-            return false
-        }
-        guard let app = GeminiAX.runningApplication() else {
-            renameError = "Gemini.app 没有在运行"
-            return false
-        }
-        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
-        let search = findConversation(chatUUID, application: application)
-        defer {
-            restoreScroll(application: application, search: search)
-            restoreSidebarIfNeeded(application: application, search: search)
-        }
-        var button = search.item
-        if search.switchedViaSearch && (search.sidebarWasCollapsed || button == nil) {
-            if var window = GeminiAX.mainWindow(in: application) {
-                if isSidebarCollapsed(window) {
-                    _ = expandSidebar(application: application, window: window)
-                    cache.sidebarContainer = nil
-                    _ = waitUntil(1.5, intervalUs: 40_000) {
-                        guard let current = GeminiAX.mainWindow(in: application) else { return false }
-                        return !self.isSidebarCollapsed(current)
-                    }
-                    if let current = GeminiAX.mainWindow(in: application) {
-                        window = current
-                        updateCachedWindow(current)
-                    }
-                }
-                button = sidebarButton(window, candidateIDs: search.candidateIDs)
-            }
-        }
-        if button == nil, search.switchedViaSearch || search.alreadySelected,
-           let window = GeminiAX.mainWindow(in: application) {
-            button = sidebarButton(window, candidateIDs: search.candidateIDs)
-        }
-        guard let button else {
-            renameError = "侧栏没有会话 \(chatUUID)"
-            return false
-        }
-        let current = TitlePrefix.clean(sidebarLabel(button))
-        if !current.isEmpty && current == TitlePrefix.clean(trimmed) {
-            return true
-        }
-        guard let menu = openConversationMenu(button: button, application: application, chatUUID: chatUUID) else {
-            renameError = "未能打开侧栏会话菜单"
-            return false
-        }
-        guard let item = renameMenuItem(in: menu) else {
-            _ = axCancel(menu)
-            renameError = "菜单里没有重命名"
-            return false
-        }
-        guard axPress(item) == .success else {
-            _ = axCancel(menu)
-            renameError = "点击重命名失败"
-            return false
-        }
-        guard let field = waitForRenameField(application: application) else {
-            renameError = "没有找到标题输入框"
-            return false
-        }
-        guard axSet(field.element, kAXValueAttribute, trimmed as CFTypeRef) == .success else {
-            dismissRenameField(field)
-            renameError = "写入标题失败"
-            return false
-        }
-        usleep(120_000)
-        if confirmRename(field) { return true }
-        dismissRenameField(field)
-        renameError = "确认重命名失败"
-        return false
-    }
     func isSelectedChat(_ chatUUID: String, in window: AXUIElement) -> Bool {
         isSelectedChat(candidateIDs: locateCandidateIDs(chatUUID), in: window)
     }
@@ -223,6 +136,16 @@ extension LiveGeminiAXDriver {
             StderrLog.write(
                 "locate chat=\(chatUUID) hitTier=\(result.hitTier) sidebarWasCollapsed=\(result.sidebarWasCollapsed) dbRank=\(rankText) dbTotal=\(result.dbTotal) zOpt=\(zOptText) ms=\(ms)"
             )
+        }
+        if locate.zOpt == nil {
+            do {
+                if let exists = try chatStore.withReader({ try $0.chatExists(matching: locate.candidateIDs) }), !exists {
+                    result.hitTier = "db-missing"
+                    return result
+                }
+            } catch {
+                // Store open/read failed: keep the existing AX locate path.
+            }
         }
         guard var window = GeminiAX.mainWindow(in: application) else {
             return result
@@ -380,178 +303,6 @@ extension LiveGeminiAXDriver {
         let clamped = min(1, max(0, value))
         return axSet(bar, kAXValueAttribute, NSNumber(value: clamped) as CFTypeRef) == .success
     }
-    func sidebarLabel(_ button: AXUIElement) -> String {
-        TitlePrefix.preferredSidebarLabel(
-            title: axString(button, kAXTitleAttribute),
-            description: axString(button, kAXDescriptionAttribute),
-            value: axString(button, kAXValueAttribute)
-        )
-    }
-    func openConversationMenu(
-        button: AXUIElement,
-        application: AXUIElement,
-        chatUUID: String
-    ) -> AXUIElement? {
-        if let menu = siblingConversationMenu(button: button, chatUUID: chatUUID) {
-            return menu
-        }
-        if let more = sidebarMoreButton(button) {
-            _ = axPress(more)
-            if let menu = waitForRenameMenu(button: button, application: application, chatUUID: chatUUID) {
-                return menu
-            }
-        }
-        AXUIElementSetMessagingTimeout(button, 1.5)
-        _ = AXUIElementPerformAction(button, kAXShowMenuAction as CFString)
-        if let menu = waitForRenameMenu(button: button, application: application, chatUUID: chatUUID) {
-            return menu
-        }
-        if let parent = axParent(button) {
-            AXUIElementSetMessagingTimeout(parent, 1.5)
-            _ = AXUIElementPerformAction(parent, kAXShowMenuAction as CFString)
-            if let menu = waitForRenameMenu(button: button, application: application, chatUUID: chatUUID) {
-                return menu
-            }
-        }
-        return nil
-    }
-    func waitForRenameMenu(
-        button: AXUIElement,
-        application: AXUIElement,
-        chatUUID: String
-    ) -> AXUIElement? {
-        var found: AXUIElement?
-        let ok = waitUntil(2) {
-            if let menu = siblingConversationMenu(button: button, chatUUID: chatUUID) {
-                found = menu
-                return true
-            }
-            found = visibleRenameMenu(application: application, chatUUID: chatUUID)
-            return found != nil
-        }
-        return ok ? found : nil
-    }
-    func siblingConversationMenu(button: AXUIElement, chatUUID: String) -> AXUIElement? {
-        guard let parent = axParent(button) else { return nil }
-        for child in axChildren(parent) where axString(child, kAXRoleAttribute) == "AXMenu" {
-            let menuID = axString(child, "AXIdentifier")
-            if !menuID.isEmpty && !menuIdentifies(menuID, chatUUID: chatUUID) { continue }
-            if renameMenuItem(in: child) != nil { return child }
-        }
-        return nil
-    }
-    func visibleRenameMenu(application: AXUIElement, chatUUID: String) -> AXUIElement? {
-        guard let window = GeminiAX.mainWindow(in: application) else { return nil }
-        var menus: [AXUIElement] = []
-        axFindAll(window, maxDepth: 16, where: { axString($0, kAXRoleAttribute) == "AXMenu" }, into: &menus)
-        for menu in menus {
-            guard renameMenuItem(in: menu) != nil else { continue }
-            let menuID = axString(menu, "AXIdentifier")
-            if menuIdentifies(menuID, chatUUID: chatUUID) { return menu }
-            if !menuID.isEmpty { continue }
-            if (axFrame(menu)?.width ?? 0) > 1 { return menu }
-        }
-        return nil
-    }
-    func menuIdentifies(_ menuID: String, chatUUID: String) -> Bool {
-        if menuID.isEmpty { return false }
-        let candidates = locateCandidateIDs(chatUUID)
-        if SidebarLocate.matchesAny(menuID, candidateIDs: candidates) { return true }
-        if menuID.hasPrefix("sidebar.conversation.") {
-            return SidebarLocate.sidebarButtonMatches(identifier: menuID, candidateIDs: candidates)
-        }
-        return candidates.contains { menuID.hasSuffix($0) }
-    }
-    func sidebarMoreButton(_ button: AXUIElement) -> AXUIElement? {
-        var current: AXUIElement? = button
-        for _ in 0..<3 {
-            guard let parent = current.flatMap({ axParent($0) }) else { return nil }
-            let role = axString(parent, kAXRoleAttribute)
-            if role == "AXOutline" || role == "AXScrollArea" { return nil }
-            var candidates: [AXUIElement] = []
-            axFindAll(parent, maxDepth: 3, where: { element in
-                if axSame(element, button) { return false }
-                let elementRole = axString(element, kAXRoleAttribute)
-                if elementRole == "AXMenuButton" { return true }
-                guard elementRole == "AXButton" else { return false }
-                let blob = [
-                    axString(element, "AXIdentifier"),
-                    axString(element, kAXDescriptionAttribute),
-                    axString(element, kAXTitleAttribute),
-                    axString(element, kAXHelpAttribute),
-                ].joined(separator: " ").lowercased()
-                return blob.contains("more") || blob.contains("menu") || blob.contains("option")
-                    || blob.contains("ellipsis") || blob.contains("更多") || blob.contains("选项") || blob.contains("菜单")
-            }, into: &candidates)
-            if let first = candidates.first { return first }
-            current = parent
-        }
-        return nil
-    }
-    func renameMenuItem(in menu: AXUIElement) -> AXUIElement? {
-        var items: [AXUIElement] = []
-        axFindAll(menu, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, into: &items)
-        return items.first { item in
-            return GeminiUICatalog.isRenameMenuItem(
-                title: axString(item, kAXTitleAttribute),
-                description: axString(item, kAXDescriptionAttribute)
-            )
-        }
-    }
-    func waitForRenameField(application: AXUIElement) -> RenameField? {
-        var found: RenameField?
-        let ok = waitUntil(2) {
-            found = locateRenameField(application: application)
-            return found != nil
-        }
-        return ok ? found : nil
-    }
-    func locateRenameField(application: AXUIElement) -> RenameField? {
-        guard let window = GeminiAX.mainWindow(in: application) else { return nil }
-        if let sheet = axFind(window, maxDepth: 8, where: { element in
-            let role = axString(element, kAXRoleAttribute)
-            return role == "AXSheet" || role == "AXDialog" || role == "AXPopover"
-        }), let field = axFind(sheet, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXTextField" }) {
-            return RenameField(element: field, container: sheet)
-        }
-        if let area = sidebarScrollArea(window),
-           let field = axFind(area, maxDepth: 16, where: { axString($0, kAXRoleAttribute) == "AXTextField" }) {
-            return RenameField(element: field, container: area)
-        }
-        return nil
-    }
-    func confirmRename(_ field: RenameField) -> Bool {
-        if let button = axFind(field.container, maxDepth: 8, where: isRenameConfirmButton),
-           axPress(button) == .success {
-            return true
-        }
-        AXUIElementSetMessagingTimeout(field.element, 1.5)
-        return AXUIElementPerformAction(field.element, kAXConfirmAction as CFString) == .success
-    }
-    func dismissRenameField(_ field: RenameField) {
-        if let button = axFind(field.container, maxDepth: 8, where: isRenameCancelButton),
-           axPress(button) == .success {
-            return
-        }
-        _ = axCancel(field.container)
-    }
-    func isRenameCancelButton(_ element: AXUIElement) -> Bool {
-        guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
-        if axBool(element, kAXEnabledAttribute) == false { return false }
-        return GeminiUICatalog.isRenameCancel(
-            title: axString(element, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines),
-            description: axString(element, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-    }
-    func isRenameConfirmButton(_ element: AXUIElement) -> Bool {
-        guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
-        if axBool(element, kAXEnabledAttribute) == false { return false }
-        return GeminiUICatalog.isRenameConfirm(
-            identifier: axString(element, "AXIdentifier"),
-            title: axString(element, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines),
-            description: axString(element, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-    }
 
     func locateCandidateIDs(_ chatUUID: String) -> Set<String> {
         if let info = (try? chatStore.withReader { try $0.sidebarRank(matching: chatUUID) }) ?? nil {
@@ -581,6 +332,10 @@ extension LiveGeminiAXDriver {
     }
 
     func searchKeyword(chatUUID: String, candidateIDs: Set<String>) -> String? {
+        if let dbTitle = decryptedChatTitle(candidateIDs: candidateIDs) {
+            let trimmed = dbTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
         if let sessions {
             for id in candidateIDs.union([chatUUID]) {
                 if let title = sessions.title(matchingChatUUID: id) {
@@ -589,7 +344,7 @@ extension LiveGeminiAXDriver {
                 }
             }
         }
-        return decryptedChatTitle(candidateIDs: candidateIDs)
+        return nil
     }
 
     func decryptedChatTitle(candidateIDs: Set<String>) -> String? {

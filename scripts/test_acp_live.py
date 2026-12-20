@@ -3245,7 +3245,6 @@ def build_env(ctx: RunContext) -> dict[str, str]:
         if key.startswith("T3CODE_"):
             env.pop(key, None)
     for key in (
-        "GEMINI_TASK_ACP_T3_STATE_DB",
         "GEMINI_TASK_ACP_LOG",
         "GEMINI_TASK_ACP_LOG_DIR",
         "GEMINI_TASK_ACP_STATE_DIR",

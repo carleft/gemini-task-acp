@@ -127,37 +127,6 @@ final class FocusGuardTests {
         XCTAssertEqual(activated, 0)
     }
 
-    func testBackgroundAutoRenameSkippedWhenGeminiNotFrontmost() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("bg-rename-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = SessionStore(directory: root, environment: [:])
-        let driver = MockAgentDriver()
-        let coordinator = TitleCoordinator(sessions: store, driver: driver, mock: false)
-        coordinator.configureBackgroundRename(
-            allowBackgroundAutoRename: { false },
-            isGeminiFrontmost: { false },
-            geminiIsRunning: { true }
-        )
-        let now = Date().timeIntervalSince1970
-        let record = SessionRecord(
-            sessionId: "s1",
-            chatUUID: "c_bg",
-            cwd: "/tmp",
-            mountDir: nil,
-            model: "Neon",
-            title: "",
-            createdAt: now,
-            updatedAt: now,
-            turnCount: 0,
-            titleSeed: "hello"
-        )
-        store.upsert(record)
-        coordinator.schedulePostTurnSync(sessionId: "s1", prompt: "hello")
-        Thread.sleep(forTimeInterval: 0.4)
-        XCTAssertTrue(driver.renames.isEmpty)
-    }
-
     func testStoreResolverUsesAliasAndOverride() {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
         let root = (home as NSString).appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini/user3")
@@ -207,7 +176,6 @@ final class FocusGuardTests {
         testFocusGuardRestoresWhenGeminiStealsFocus()
         testFocusGuardDoesNotRestoreWhenUserSwitchedToThirdApp()
         testFocusGuardDisabledDoesNothing()
-        try testBackgroundAutoRenameSkippedWhenGeminiNotFrontmost()
         testStoreResolverUsesAliasAndOverride()
         try testReaderJoinsRobinToChatUUIDWithoutBlob()
     }

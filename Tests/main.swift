@@ -4,7 +4,6 @@ runSection("FocusGuard") { try FocusGuardTests().runAll() }
 runSection("FolderAuth") { try FolderAuthTests().runAll() }
 runSection("StreamingDiff") { try StreamingDiffTests().runAll() }
 runSection("MarkdownParagraphNormalizer") { try MarkdownParagraphNormalizerTests().runAll() }
-runSection("TitleSync") { try TitleSyncTests().runAll() }
 runSection("ClientAdapter") { try ClientAdapterTests().runAll() }
 runSection("AcpServer") { try AcpServerTests().runAll() }
 runSection("ArgoCrypt") { try ArgoCryptTests().runAll() }

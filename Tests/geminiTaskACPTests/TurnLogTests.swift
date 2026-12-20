@@ -311,10 +311,4 @@ private final class SentinelTurnDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }

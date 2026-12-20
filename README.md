@@ -24,7 +24,7 @@ cd gemini-task-acp && make
 `gemini-task-acp` 是一个零第三方依赖的 macOS 原生 **ACP v1 (Agent Client Protocol)** stdio server。Zed、T3 Code、Neovim、JetBrains，或自己写的 CLI，都可以把它当作 ACP agent 拉起。
 
 - **单个 Swift 二进制。** `swiftc` 直接链接系统框架 `Cocoa`、`ApplicationServices`、`Security`、`LocalAuthentication` 和 `libsqlite3`。
-- **纯 DB 回复路径。** 助手正文与 thought 一律来自只读 `ChatInfo2.store` + 内存 AES-256-GCM 解密（`key_id == 2` / USER_DATA only）。Accessibility (AX) 只负责发 prompt、扫描停止/审批控制面并点击允许或停止，不读窗口正文。T3 状态库同样只读打开。
+- **纯 DB 回复路径。** 助手正文与 thought 一律来自只读 `ChatInfo2.store` + 内存 AES-256-GCM 解密（`key_id == 2` / USER_DATA only）。Accessibility (AX) 只负责发 prompt、扫描停止/审批控制面并点击允许或停止，不读窗口正文。
 - **隐私边界。** 只读 SQLite（`mode=ro`，`PRAGMA query_only = ON`）；不读 OAuth/refresh token（`key_id == 1`）；不解密内容写入日志、`doctor --check-decrypt` 或 `probe-db`；无网络、MITM 或注入。
 - **权限原样转发。** Gemini 弹出审批卡片时，`AcpSessionServer`（`TurnExecutor.swift`）向客户端发送 `session/request_permission`（`allow_once` / `reject_once`），由客户端决定允许或拒绝。
 - **可替换的 `ClientAdapter`。** 默认 `GenericClientAdapter`。识别到 T3 Code 时改用 `T3CodeClientAdapter`，也可用环境变量显式指定。
@@ -160,13 +160,13 @@ flowchart LR
 | `[engine]` | `begin`、`phase_change`、`diff_decision`、`confirm_read`、`reconcile_pending`、`end` |
 | `[presenter]` | `presenter_emit`、`presenter_drop` |
 | `[acp]` | `send_prompt`、`acp_send`、`permission_req`、`permission_res` |
-| `[ax]` | `observe`、`click`、`rename` |
+| `[ax]` | `observe`、`click` |
 
 可选内容追踪（`GEMINI_TASK_ACP_TRACE_CONTENT=1` 或 `<logDir>/trace-content.enabled`）写入 `last-trace.jsonl` / `traces/*.jsonl`。除 `turn_begin`、`observation_change`、`diff_decision`、`acp_send` 外，新版 schema 增加 **`engine_event`**（阶段/失败/权限）与 **`presenter_decision`**（emit/drop 及 reason）。
 
-`AcpSessionServer` 在 `initialize` 之后处理 `session/new`、`session/prompt`、`session/resume`、`session/list`、`session/set_title`、`session/set_config_option`、`session/close`、模型切换和 `session/cancel`；`session/set_mode` 忽略并原样回显。`session/load` 关闭（`loadSession: false`），已有会话用 `session/resume`。会话表写在 `SessionStore` 的 `sessions.json`。同一时刻只有一个 turn 占用 Gemini 的前台窗口。
+`AcpSessionServer` 在 `initialize` 之后处理 `session/new`、`session/prompt`、`session/resume`、`session/list`、`session/set_title`、`session/set_config_option`、`session/close`、模型切换和 `session/cancel`；`session/set_mode` 忽略并原样回显。`session/load` 关闭（`loadSession: false`），已有会话用 `session/resume`。会话表写在 `SessionStore` 的 `sessions.json`。`session/set_title` 只更新本地会话标题，不改 Gemini 侧栏。同一时刻只有一个 turn 占用 Gemini 的前台窗口。
 
-侧栏标题由 `TitleCoordinator` 决定。T3 adapter 会只读监听线程标题；其他客户端用 prompt 摘要加前缀（`[Zed] `、`[JetBrains] `、`[Nvim] `、`[ACP] `，或客户端短名）。审批卡片的中英文文案录在 [`docs/gemini-ui-catalog.md`](docs/gemini-ui-catalog.md)，运行时匹配在 `GeminiUICatalog`。
+审批卡片的中英文文案录在 [`docs/gemini-ui-catalog.md`](docs/gemini-ui-catalog.md)，运行时匹配在 `GeminiUICatalog`。
 
 <a id="clients"></a>
 ## 接入指南
@@ -194,19 +194,16 @@ Zed、Neovim、JetBrains 以及其他报了明确非 T3 名字的客户端使用
 }
 ```
 
-需要 folderless 会话或自定义侧栏前缀时，加上 `env`：
+需要 folderless 会话时，加上 `env`：
 
 ```json
 {
   "command": "gemini-task-acp",
   "env": {
-    "GEMINI_TASK_ACP_ALLOW_FOLDERLESS": "1",
-    "GEMINI_TASK_ACP_TITLE_PREFIX": "[Gemini] "
+    "GEMINI_TASK_ACP_ALLOW_FOLDERLESS": "1"
   }
 }
 ```
-
-侧栏前缀按 `clientInfo` 选择：Zed 为 `[Zed] `，JetBrains / IntelliJ 为 `[JetBrains] `，Neovim / nvim 为 `[Nvim] `，其他实名客户端用其短名，未具名客户端用 `[ACP] `。`GEMINI_TASK_ACP_TITLE_PREFIX` 可以改掉或关掉。
 
 没有关联文件夹时，generic 会话默认要求 cwd 落在某个已授权父目录下。下面两种情况可以不点文件夹菜单：
 
@@ -215,7 +212,7 @@ Zed、Neovim、JetBrains 以及其他报了明确非 T3 名字的客户端使用
 
 ### T3 Code
 
-客户端名或标题匹配 `t3 code` / `t3code` / `t3-code` / `t3_code`，或单独的 `t3` 时，自动使用 `T3CodeClientAdapter`。`chat3`、`git3` 不算。未具名客户端若带有 `T3CODE_THREAD_ID`、`T3CODE_HOME` 或 `GEMINI_TASK_ACP_T3_STATE_DB`，同样走 T3 adapter。强制指定：
+客户端名或标题匹配 `t3 code` / `t3code` / `t3-code` / `t3_code`，或单独的 `t3` 时，自动使用 `T3CodeClientAdapter`。`chat3`、`git3` 不算。未具名客户端若带有 `T3CODE_THREAD_ID` 或 `T3CODE_HOME`，同样走 T3 adapter。强制指定：
 
 ```sh
 GEMINI_TASK_ACP_CLIENT_ADAPTER=t3 gemini-task-acp
@@ -225,9 +222,8 @@ GEMINI_TASK_ACP_CLIENT_ADAPTER=t3 gemini-task-acp
 
 T3 adapter 在 generic 行为之外自动加上：
 
-- **只读标题同步。** 监听 `~/.t3/userdata/statev2.sqlite`（`T3CODE_HOME` 改根目录，`GEMINI_TASK_ACP_T3_STATE_DB` 改文件）。只读该会话捕获到的 thread id，不写 `~/.t3`。
 - **scratch 即 folderless。** `<T3CODE_HOME>/scratch` 及其子目录（默认 `~/.t3/scratch`）不要求关联文件夹。`~/.t3` 下的其他路径仍是正式工作区，需要授权。
-- **`<user_request>` 摘要。** 侧栏回退标题取该标签内的正文，而不是整段编排提示。同时识别 `<t3_code_instructions>` 等 T3 信封，避免把系统提示当成用户标题。默认前缀是 `[T3] `。
+- **`<user_request>` 摘要。** 本地会话标题取该标签内的正文，而不是整段编排提示。
 
 <a id="commands"></a>
 ## 命令
@@ -263,7 +259,7 @@ T3 adapter 在 generic 行为之外自动加上：
 <a id="env"></a>
 ## 环境变量
 
-除 `GEMINI_TASK_ACP_TITLE_PREFIX` 外，空字符串视为未设置（`GEMINI_TASK_ACP_TITLE_PREFIX` 设为空或纯空白时显式关闭侧栏重命名）。
+空字符串视为未设置。
 
 <details>
 <summary><strong>完整环境变量表</strong></summary>
@@ -273,7 +269,6 @@ T3 adapter 在 generic 行为之外自动加上：
 | `GEMINI_TASK_ACP_CLIENT_ADAPTER` | 按客户端自动选择 | `generic` 或 `t3`。其他值忽略 |
 | `GEMINI_TASK_ACP_ALLOW_FOLDERLESS` | 关 | `1` / `true` / `yes` / `on` 时，generic adapter 允许没有已授权祖先的 cwd |
 | `GEMINI_TASK_ACP_SCRATCH_DIRS` | 空 | 冒号分隔的目录。cwd 等于或位于其中时，generic adapter 把该会话视为 folderless |
-| `GEMINI_TASK_ACP_TITLE_PREFIX` | 按客户端自动加前缀 | 非空则原样用作前缀（包括没有尾部空格）。设为空或纯空白则关闭侧栏重命名 |
 | `GEMINI_TASK_ACP_PREWARM` | 开 | 空闲时预热空白任务。`0` / `false` / `off` / `no` 关闭 |
 | `GEMINI_TASK_ACP_MODELS` | 探针结果，否则 `Neon,Hydrogen` | 逗号分隔的模型列表，同时替换探针结果和内置列表。当前模型仍排在第一位 |
 | `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | DB 内容稳定多久后 flush（秒）。非法或非正数回到 2 |
@@ -292,14 +287,13 @@ T3 adapter 在 generic 行为之外自动加上：
 | `GEMINI_TASK_ACP_USER_ALIAS` | 优先读 `account_config`，否则缓存目录里含 `ChatInfo2.store` 的 `user1`（其次排序最前的目录），都没有时回退 `user1` | Gemini 账号别名 |
 | `GEMINI_TASK_ACP_ACCOUNT_CONFIG` | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | 账号配置路径。活跃别名是其中的 protobuf field 4 |
 | `GEMINI_TASK_ACP_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | 已关联文件夹 bookmark 所在 plist |
-| `GEMINI_TASK_ACP_T3_STATE_DB` | `$T3CODE_HOME/userdata/statev2.sqlite`，否则 `~/.t3/userdata/statev2.sqlite` | T3 adapter 只读的线程标题库 |
 
 T3 客户端还会读这两个变量（使用 `T3CODE_` 前缀）：
 
 | 变量 | 作用 |
 | --- | --- |
-| `T3CODE_HOME` | T3 数据根。scratch 在其下的 `scratch/`，状态库在 `userdata/statev2.sqlite`。未设置时用 `~/.t3` |
-| `T3CODE_THREAD_ID` | 当前线程 id。在 `session/new` 时捕获；`params` / `_meta` / `mcpServers` 里显式的 `threadId` 在 `session/new` 与 `session/resume` 都会捕获，只补空缺、不覆盖已有值，也不会改写历史非 T3 会话 |
+| `T3CODE_HOME` | T3 数据根。scratch 在其下的 `scratch/`。未设置时用 `~/.t3` |
+| `T3CODE_THREAD_ID` | 当前线程 id。未具名客户端可用它识别 T3 adapter；`params` / `_meta` / `mcpServers` 里的 `threadId` 同样用于识别 |
 
 </details>
 
@@ -334,7 +328,7 @@ python3 scripts/test_acp_live.py --self-test
 ## 排查
 
 > [!TIP]
-> 先看上一轮日志 `~/.config/gemini-task-acp/last-turn.log`（或 `GEMINI_TASK_ACP_LOG` / `GEMINI_TASK_ACP_LOG_DIR` 下的 `turns/` 归档），再跑 `gemini-task-acp doctor --json`。日志只记元数据（`promptLen`、`replySource`、`dbSettle`、`diff_decision`、`titleLen` 等，**无解密正文**）。`stderr` 会输出启动信息、`session/set_mode` 与重命名诊断；ACP 客户端的 `stdout` 始终保持纯 JSON-RPC。
+> 先看上一轮日志 `~/.config/gemini-task-acp/last-turn.log`（或 `GEMINI_TASK_ACP_LOG` / `GEMINI_TASK_ACP_LOG_DIR` 下的 `turns/` 归档），再跑 `gemini-task-acp doctor --json`。日志只记元数据（`promptLen`、`replySource`、`dbSettle`、`diff_decision` 等，**无解密正文**）。`stderr` 会输出启动信息与 `session/set_mode`；ACP 客户端的 `stdout` 始终保持纯 JSON-RPC。
 
 ```sh
 gemini-task-acp doctor --json

@@ -1,22 +1,10 @@
 import Foundation
 
-/// Optional external title feed. Generic ACP clients leave this unimplemented
-/// so the server never opens a client-specific database.
-protocol ExternalTitleSource: AnyObject {
-    func startWatching(onChange: @escaping () -> Void)
-    func stopWatching()
-    func readTitle(for record: SessionRecord, environment: [String: String]) -> TitleSync.Read
-    func captureMetadata(environment: [String: String], params: [String: Any]) -> [String: String]
-}
-
-/// Per-client policy for folder auth, prompt summaries, and sidebar prefixes.
+/// Per-client policy for folder auth and prompt summaries.
 protocol ClientAdapter: AnyObject {
     var id: String { get }
-    func resolveTitlePrefix(environment: [String: String], clientTitle: String, clientName: String, prompt: String) -> TitlePrefix.Choice
     func isFolderlessSession(cwd: String, environment: [String: String], home: String) -> Bool
     func extractPromptSummary(_ prompt: String, limit: Int) -> String
-    func isPromptEnvelope(_ text: String) -> Bool
-    func makeExternalTitleSource(environment: [String: String], homeDirectory: String) -> ExternalTitleSource?
     func makeTurnPresenter(turnTag: String) -> TurnPresenter
 }
 
@@ -26,21 +14,6 @@ final class GenericClientAdapter: ClientAdapter {
     let id = "generic"
     static let folderlessKey = "GEMINI_TASK_ACP_ALLOW_FOLDERLESS"
     static let scratchDirsKey = "GEMINI_TASK_ACP_SCRATCH_DIRS"
-
-    func resolveTitlePrefix(
-        environment: [String: String],
-        clientTitle: String,
-        clientName: String,
-        prompt: String
-    ) -> TitlePrefix.Choice {
-        TitlePrefix.resolve(
-            environment: environment,
-            clientTitle: clientTitle,
-            clientName: clientName,
-            prompt: prompt,
-            sniffT3Prompt: false
-        )
-    }
 
     func isFolderlessSession(cwd: String, environment: [String: String], home: String) -> Bool {
         if Self.matchesScratchDirs(cwd, environment: environment) {
@@ -52,21 +25,21 @@ final class GenericClientAdapter: ClientAdapter {
     }
 
     func extractPromptSummary(_ prompt: String, limit: Int) -> String {
-        TitlePrefix.promptSnippet(prompt, limit: limit)
-    }
-
-    func isPromptEnvelope(_ text: String) -> Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[Working Directory:")
-    }
-
-    func makeExternalTitleSource(environment: [String: String], homeDirectory: String) -> ExternalTitleSource? {
-        _ = environment
-        _ = homeDirectory
-        return nil
+        Self.promptSnippet(prompt, limit: limit)
     }
 
     func makeTurnPresenter(turnTag: String) -> TurnPresenter {
         GenericTurnPresenter(turnTag: turnTag)
+    }
+
+    static func promptSnippet(_ prompt: String, limit: Int = 24) -> String {
+        let flat = prompt
+            .replacingOccurrences(of: "\n", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if flat.isEmpty { return "" }
+        return String(flat.prefix(limit)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func isTruthy(_ raw: String?) -> Bool {
@@ -91,6 +64,8 @@ final class GenericClientAdapter: ClientAdapter {
 
 enum ClientAdapterRegistry {
     static let overrideKey = "GEMINI_TASK_ACP_CLIENT_ADAPTER"
+    static let threadEnvironmentKey = "T3CODE_THREAD_ID"
+    static let homeEnvironmentKey = "T3CODE_HOME"
 
     static func select(
         clientTitle: String,
@@ -128,7 +103,14 @@ enum ClientAdapterRegistry {
     /// Initialize named a real client that is not T3. Empty and generic names stay unpinned.
     static func isExplicitNonT3(title: String, name: String) -> Bool {
         if matchesT3(title: title, name: name) { return false }
-        return !TitlePrefix.isUnspecifiedClient(title: title, name: name)
+        return !isUnspecifiedClient(title: title, name: name)
+    }
+
+    /// Empty, or every supplied name is a placeholder such as `client` or `acp`.
+    static func isUnspecifiedClient(title: String, name: String) -> Bool {
+        let names = [title, name].map(shortName).filter { !$0.isEmpty }
+        if names.isEmpty { return true }
+        return names.allSatisfy(isGenericClient)
     }
 
     /// `generic` or `t3` when the process asked for a specific adapter. Anything else is ignored.
@@ -155,7 +137,7 @@ enum ClientAdapterRegistry {
         if select(clientTitle: "", clientName: "", environment: environment).id == "t3" {
             return T3CodeClientAdapter()
         }
-        if !TitleSync.threadID(environment: environment, params: params).isEmpty {
+        if !threadID(environment: environment, params: params).isEmpty {
             return T3CodeClientAdapter()
         }
         let folded = prompt.lowercased()
@@ -165,13 +147,110 @@ enum ClientAdapterRegistry {
         return nil
     }
 
+    /// `params` is a `session/new` payload. The process environment is the channel T3 actually fills.
+    static func threadID(environment: [String: String], params: [String: Any]?) -> String {
+        if let params {
+            if let direct = RuntimeConfig.cleaned(string(params["threadId"])) { return direct }
+            if let meta = dictionary(params["_meta"]) {
+                if let nested = RuntimeConfig.cleaned(string(meta["threadId"])) { return nested }
+                if let nested = RuntimeConfig.cleaned(string(meta[threadEnvironmentKey])) { return nested }
+            }
+            if let nested = mcpThreadID(params["mcpServers"]) { return nested }
+        }
+        return RuntimeConfig.cleaned(environment[threadEnvironmentKey]) ?? ""
+    }
+
     private static func hasT3Environment(_ environment: [String: String]) -> Bool {
-        hasText(environment[TitleSync.threadEnvironmentKey])
-            || hasText(environment[TitleSync.homeEnvironmentKey])
-            || hasText(environment[TitleSync.databaseEnvironmentKey])
+        hasText(environment[threadEnvironmentKey])
+            || hasText(environment[homeEnvironmentKey])
     }
 
     private static func hasText(_ raw: String?) -> Bool {
         RuntimeConfig.cleaned(raw) != nil
+    }
+
+    private static func shortName(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("["), text.hasSuffix("]"), text.count > 2 {
+            text = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let range = text.range(
+            of: #"\s+v?\d+(?:\.\d+){0,3}$"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) {
+            text.removeSubrange(range)
+        }
+        text = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        if text.count > 24 {
+            text = String(text.prefix(24)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text
+    }
+
+    private static func isGenericClient(_ raw: String) -> Bool {
+        let words = raw
+            .lowercased()
+            .replacingOccurrences(of: "[-_]+", with: " ", options: .regularExpression)
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+        let joined = words.joined(separator: " ")
+        if joined.isEmpty { return true }
+        let generics: Set<String> = [
+            "client",
+            "acp",
+            "acp client",
+            "acpclient",
+            "agent",
+            "unknown",
+            "generic",
+            "default",
+            "test",
+            "user",
+            "app",
+            "application",
+            "host",
+        ]
+        return generics.contains(joined) || generics.contains(words.joined())
+    }
+
+    private static func mcpThreadID(_ value: Any?) -> String? {
+        for server in array(value) ?? [] {
+            guard let fields = dictionary(server) else { continue }
+            if let direct = RuntimeConfig.cleaned(string(fields["threadId"])) { return direct }
+            if let env = dictionary(fields["env"]),
+               let direct = RuntimeConfig.cleaned(string(env[threadEnvironmentKey])) {
+                return direct
+            }
+            for entry in array(fields["env"]) ?? [] {
+                guard let item = dictionary(entry) else { continue }
+                let name = string(item["name"]) ?? ""
+                guard name.caseInsensitiveCompare(threadEnvironmentKey) == .orderedSame else { continue }
+                if let direct = RuntimeConfig.cleaned(string(item["value"])) { return direct }
+            }
+        }
+        return nil
+    }
+
+    private static func string(_ value: Any?) -> String? {
+        if let text = value as? String { return text }
+        if let text = value as? NSString { return text as String }
+        return nil
+    }
+
+    private static func dictionary(_ value: Any?) -> [String: Any]? {
+        if let object = value as? [String: Any] { return object }
+        guard let object = value as? NSDictionary else { return nil }
+        var result: [String: Any] = [:]
+        for (key, item) in object {
+            guard let key = key as? String else { continue }
+            result[key] = item
+        }
+        return result
+    }
+
+    private static func array(_ value: Any?) -> [Any]? {
+        if let items = value as? [Any] { return items }
+        if let items = value as? NSArray { return Array(items) }
+        return nil
     }
 }
