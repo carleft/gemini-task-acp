@@ -54,7 +54,6 @@ class BaseTurnPresenter: TurnPresenter {
     var statusCumulative = 0
     var answerCumulative = 0
     var seenStatusLines: Set<String> = []
-    var seenStepKeys: Set<String> = []
     var seenF21Keys: Set<String> = []
     var seenF31Keys: Set<String> = []
     var activeF21StepText = ""
@@ -243,7 +242,6 @@ class BaseTurnPresenter: TurnPresenter {
             }
             seenStatusLines.insert(trimmed)
             seenF31Keys.insert(key)
-            seenStepKeys.insert(key)
             fresh.append("Status: \(trimmed)")
         }
         if fresh.isEmpty {
@@ -263,7 +261,6 @@ class BaseTurnPresenter: TurnPresenter {
         }
         let key = Self.canonicalStepKey(activeF21StepText)
         guard !key.isEmpty else { return }
-        seenStepKeys.insert(key)
         seenF21Keys.insert(key)
     }
 
@@ -298,7 +295,7 @@ class BaseTurnPresenter: TurnPresenter {
         guard !key.isEmpty else { return false }
         for existing in seenF21Keys {
             if existing == key { return true }
-            if existing.hasPrefix(key) { return true }
+            if key.count >= 4, existing.hasPrefix(key) { return true }
             if existing.count >= 4, key.hasPrefix(existing) { return true }
         }
         return false
@@ -397,7 +394,6 @@ final class GenericTurnPresenter: BaseTurnPresenter {
         decisions: inout [PresenterDecision]
     ) {
         var sawNonEmpty = false
-        var emitted = false
         for raw in lines {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
@@ -439,7 +435,6 @@ final class GenericTurnPresenter: BaseTurnPresenter {
             beginPostAnswerBlockIfNeeded()
             seenStatusLines.insert(trimmed)
             seenF31Keys.insert(key)
-            seenStepKeys.insert(key)
             emitThought(
                 line: "Status: \(trimmed)",
                 isAppend: false,
@@ -449,7 +444,6 @@ final class GenericTurnPresenter: BaseTurnPresenter {
                 presented: &presented,
                 decisions: &decisions
             )
-            emitted = true
         }
         if !sawNonEmpty {
             decisions.append(dropDecision(
@@ -461,7 +455,6 @@ final class GenericTurnPresenter: BaseTurnPresenter {
                 obsSeq: obsSeq
             ))
         }
-        _ = emitted
     }
 
     override func handleAnswer(
@@ -661,7 +654,6 @@ final class T3CodeTurnPresenter: BaseTurnPresenter {
             }
             seenStatusLines.insert(trimmed)
             seenF31Keys.insert(key)
-            seenStepKeys.insert(key)
             let messageId = allocateThoughtMessageID(asActiveThought: false)
             emitT3Thought(
                 text: "Status: \(trimmed)",

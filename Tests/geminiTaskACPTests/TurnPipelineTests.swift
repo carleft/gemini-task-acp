@@ -12,6 +12,7 @@ final class TurnPipelineTests {
         testT3DistinctThoughtAndStatusMessageIds()
         testCrossSourceDedupBetweenF21AndF31()
         testStreamingPrefixCrossSourceDedup()
+        testShortF31StatusNotDroppedByF21Prefix()
         testT3DroppedStepAppendDoesNotGlueToPriorThought()
         testGenericDuplicateStatusAfterAnswerDoesNotAdvanceBlock()
         testTurnEngineFinishEmitsCompleteAndTurnEnded()
@@ -411,6 +412,66 @@ final class TurnPipelineTests {
         ], obsSeq: 2)
         XCTAssertTrue(f31Full.events.isEmpty)
         XCTAssertTrue(f31Full.decisions.contains {
+            $0.action == .drop && $0.source == .f31 && $0.reason == "duplicate_cross_source"
+        })
+    }
+
+    func testShortF31StatusNotDroppedByF21Prefix() {
+        let t3 = T3CodeTurnPresenter(turnTag: "short-f31-t3")
+        _ = t3.present([
+            .thoughtDelta(line: "OK, checking the database schema", isAppend: false),
+        ], obsSeq: 1)
+        let shortStatus = t3.present([
+            .activityStatus(lines: ["OK"], goalStatus: .running),
+        ], obsSeq: 2)
+        XCTAssertEqual(shortStatus.events.count, 1)
+        XCTAssertTrue(shortStatus.decisions.contains {
+            $0.action == .emit && $0.source == .f31 && $0.text == "Status: OK"
+        })
+        XCTAssertFalse(shortStatus.decisions.contains { $0.reason == "duplicate_cross_source" })
+
+        let prefixStatus = t3.present([
+            .activityStatus(lines: ["OK, c"], goalStatus: .running),
+        ], obsSeq: 3)
+        XCTAssertTrue(prefixStatus.events.isEmpty)
+        XCTAssertTrue(prefixStatus.decisions.contains {
+            $0.action == .drop && $0.source == .f31 && $0.reason == "duplicate_cross_source"
+        })
+
+        let exactStatus = t3.present([
+            .activityStatus(lines: ["OK, checking the database schema"], goalStatus: .running),
+        ], obsSeq: 4)
+        XCTAssertTrue(exactStatus.events.isEmpty)
+        XCTAssertTrue(exactStatus.decisions.contains {
+            $0.action == .drop && $0.source == .f31 && $0.reason == "duplicate_cross_source"
+        })
+
+        let reverse = T3CodeTurnPresenter(turnTag: "short-f31-reverse")
+        _ = reverse.present([
+            .thoughtDelta(line: "Checking the database schema", isAppend: false),
+        ], obsSeq: 1)
+        let reversePrefix = reverse.present([
+            .activityStatus(lines: ["Checking the database schema thoroughly"], goalStatus: .running),
+        ], obsSeq: 2)
+        XCTAssertTrue(reversePrefix.events.isEmpty)
+        XCTAssertTrue(reversePrefix.decisions.contains {
+            $0.action == .drop && $0.source == .f31 && $0.reason == "duplicate_cross_source"
+        })
+
+        let generic = GenericTurnPresenter(turnTag: "short-f31-generic")
+        _ = generic.present([
+            .thoughtDelta(line: "OK, checking the database schema", isAppend: false),
+        ], obsSeq: 1)
+        let genericShort = generic.present([
+            .activityStatus(lines: ["OK"], goalStatus: .running),
+        ], obsSeq: 2)
+        XCTAssertEqual(genericShort.events.count, 1)
+        XCTAssertFalse(genericShort.decisions.contains { $0.reason == "duplicate_cross_source" })
+        let genericPrefix = generic.present([
+            .activityStatus(lines: ["OK, c"], goalStatus: .running),
+        ], obsSeq: 3)
+        XCTAssertTrue(genericPrefix.events.isEmpty)
+        XCTAssertTrue(genericPrefix.decisions.contains {
             $0.action == .drop && $0.source == .f31 && $0.reason == "duplicate_cross_source"
         })
     }
