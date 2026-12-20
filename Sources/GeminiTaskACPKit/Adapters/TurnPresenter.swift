@@ -233,6 +233,10 @@ class BaseTurnPresenter: TurnPresenter {
         }
     }
 
+    func toolCallKind(for call: DecodedToolCall) -> String {
+        call.acpKind
+    }
+
     func handleToolCall(
         call: DecodedToolCall,
         isUpdate: Bool,
@@ -242,12 +246,18 @@ class BaseTurnPresenter: TurnPresenter {
         decisions: inout [PresenterDecision]
     ) {
         let title = call.displayTitle
+        let kind = toolCallKind(for: call)
         let sanitizedExplanation = call.explanation.isEmpty
             ? nil
             : DecodedMediaSupport.sanitizedDisplayLine(call.explanation)
+        let sanitizedSummary = call.summary.isEmpty
+            ? nil
+            : DecodedMediaSupport.sanitizedDisplayLine(call.summary)
         var rawInput: [String: String] = [:]
         if !call.name.isEmpty { rawInput["name"] = call.name }
+        if kind != call.acpKind, call.acpKind != "other" { rawInput["inferredKind"] = call.acpKind }
         if !call.action.isEmpty, call.action != title { rawInput["action"] = call.action }
+        if !call.summary.isEmpty, sanitizedSummary != title { rawInput["summary"] = call.summary }
         if !call.explanation.isEmpty, sanitizedExplanation != title { rawInput["explanation"] = call.explanation }
         if !call.sourceURLs.isEmpty { rawInput["sourceURLs"] = call.sourceURLs.joined(separator: " ") }
         if !call.phaseId.isEmpty { rawInput["phaseId"] = call.phaseId }
@@ -265,7 +275,7 @@ class BaseTurnPresenter: TurnPresenter {
         presented.append(.toolCall(
             toolCallId: call.stableID,
             title: title,
-            kind: call.acpKind,
+            kind: kind,
             status: status,
             isUpdate: isUpdate,
             rawInput: rawInput,
@@ -928,6 +938,11 @@ final class T3CodeTurnPresenter: BaseTurnPresenter {
 
     override func currentThoughtMessageID() -> String {
         activeThoughtMessageID ?? thoughtMessageID
+    }
+
+    override func toolCallKind(for call: DecodedToolCall) -> String {
+        _ = call
+        return "other"
     }
 
     override func handleThought(

@@ -640,8 +640,8 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 
 | Field | Name | Notes |
 | --- | --- | --- |
-| 1 | `explanation` | String; localized human-readable step title shown in Gemini.app (often Chinese); preferred for display when `f2` is empty |
-| 2 | `summary` | String; often empty in live rows |
+| 1 | `explanation` | String; localized human-readable step title shown in Gemini.app (often Chinese); highest display-title priority (`explanation > summary > name`) |
+| 2 | `summary` | String; often empty in live rows; secondary fallback after `explanation` (preserved in `rawInput["summary"]` when distinct) |
 | 3 | `action` | String |
 | 4 | `tool_call_type` | `0 UNSPECIFIED`, `1 REGULAR_TOOL_CALL`, `2 SKILL_LOADING_CALL`, `3 SKILL_ENABLE_CALL` |
 | 5 | `name` | String; populated in live rows |
@@ -655,7 +655,7 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 
 `ChatMessageProto.decodeRemyProcessingState` decodes:
 
-- `f1` -> structured `DecodedToolCall` (merged by `tool_call_id` f10; provisional f9 only when f10 is empty; surfaced as ACP `tool_call` / `tool_call_update`).
+- `f1` -> structured `DecodedToolCall` (merged by `tool_call_id` f10; provisional f9 when f10 is empty and unambiguous, or stable `fallback:` disambiguation on shared f9; surfaced as ACP `tool_call` / `tool_call_update`, with T3 emitting `kind: "other"` and preserving `rawInput["inferredKind"]`).
 - `f4` / `f6` / `f10` -> `remyStatusLines` (trace/phase-only; suppressed from `agent_thought_chunk` with `suppressed_f31_status`).
 - `f5` -> `latestGoalStatus`; `f12` -> `latestBrowserActuationState` / `browserWaitingForUser`; `f14` -> `remyTaskComplete`.
 
@@ -708,7 +708,7 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 | Assistant `f19` block `f13` / `f52` | Presence flags | `hasToolConsentBlock` (legacy `f13`, unseen live), `hasElicitationsBlock` (`f52` confirmed live as post-answer follow-up suggestion chips) |
 | Assistant `f19.f2` (`Images`) / `f19.f21` (`ImageGenerationBlock`) | `DecodedGeneratedImage` | Generated/referenced images; `f19.f2` skips `ICON`/`TINTED_ICON` (`5`/`6`) and `error_code != 0`, preferring validated `full_size_url` over `url`; `f21.f1` carries `f10` (`im_...`) and `f11.f1` (`image_generation_content/...`) |
 | Assistant `f21` | `thinkingLines` | `f7.f3` step lines emitted as ACP thoughts; `f5` step lines from live planning; `f1`/`f2`/`f4` live status lines parsed internally (not emitted as separate ACP chunks) |
-| Assistant `f31.f1` | `DecodedToolCall` | Structured tool call -> ACP `tool_call` / `tool_call_update` (merged by `tool_call_id` f10; provisional f9 only when f10 is empty) |
+| Assistant `f31.f1` | `DecodedToolCall` | Structured tool call -> ACP `tool_call` / `tool_call_update` (merged by `tool_call_id` f10; provisional f9 or stable `fallback:` disambiguation on shared f9; T3 emits `kind: "other"` + `rawInput["inferredKind"]`) |
 | Assistant `f31.f4` / `f6` / `f10` | `remyStatusLines` | Trace/phase-only status lines; suppressed from `agent_thought_chunk` with `suppressed_f31_status` |
 | Assistant `f31.f5` | `latestGoalStatus` | Goal status (`0` / `1` / `2` / `4`) |
 | Assistant `f31.f12` | `latestBrowserActuationState`, `browserWaitingForUser` | Browser actuation state; waiting states 2/7/8/9/10 |
