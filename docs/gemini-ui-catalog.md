@@ -654,7 +654,20 @@ Live 1.159.4 generated-image chrome. Identifiers and action names only; no promp
 | `Name:Animate image\nTarget:0x0\nSelector:(null)` | `Animate image` |
 | `Name:Edit image\nTarget:0x0\nSelector:(null)` | `Edit image` |
 
-The card exposes 9 custom actions in total; the remaining names follow the same `Name:…\nTarget:0x0\nSelector:(null)` pattern. Chinese UI uses `复制图片` for the copy action. `AXUIElementPerformAction(card, rawCopyImageAction)` is the sanctioned way to place the full-resolution image on `NSPasteboard.general`.
+The card exposes 9 custom actions in total; the remaining names follow the same `Name:…\nTarget:0x0\nSelector:(null)` pattern. Chinese UI uses `复制图片` for the copy action.
+
+#### Background copy (no activation)
+
+Measured live with a zero-activation probe while another app stayed frontmost; Gemini.app never became frontmost during or after the copy:
+
+| Observation | Result |
+| --- | --- |
+| `AXUIElementPerformAction(card, "Name:Copy image\nTarget:0x0\nSelector:(null)")` | `kAXErrorSuccess` with Gemini.app in the background |
+| Cached image | full-resolution TIFF on `NSPasteboard.general` in ~105 ms |
+| First uncached image | Gemini runs `DownloadGeneratedImage` first; the pasteboard changes after ~6–13 s |
+| Window focus | unchanged; `frontmostApplication` is the same non-Gemini app before and after |
+
+`AXUIElementPerformAction(card, rawCopyImageAction)` is the sanctioned way to place the full-resolution image on `NSPasteboard.general`, and it works in pure background. The driver performs it once, retries once after ~200 ms only when the call itself returns non-`.success` and the pasteboard still has not changed, and then polls `NSPasteboard.changeCount` for the whole remaining export deadline (default 15 s) so the first uncached RPC completes without activating Gemini.app. Neither the retry nor the poll activates anything; the only focus interaction is a defensive `preservingFocus` wrapper around the short action call. The user pasteboard is snapshotted before the copy and restored only when the snapshot was complete (`isComplete`) and this export was its sole writer. If another app writes the pasteboard (`changeCount > snapshot + 1`), the export aborts early without overwriting the user's clipboard.
 
 ---
 
