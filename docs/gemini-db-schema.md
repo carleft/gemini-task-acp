@@ -43,7 +43,8 @@ Encyclopedia-grade, read-only reference for the local storage of the macOS `Gemi
    - [3.7 RemyProcessingState f31](#37-remyprocessingstate-f31)
    - [3.8 Model, agent, and request metadata (f22, f27, f28, f46, f47)](#38-model-agent-and-request-metadata-f22-f27-f28-f46-f47)
    - [3.9 Turn state machine quick reference](#39-turn-state-machine-quick-reference)
-   - [3.10 Fields not yet decoded in ChatMessageProto.swift](#310-fields-not-yet-decoded-in-chatmessageprotoswift)
+   - [3.10 Decoded vs. undecoded mapping](#310-decoded-vs-undecoded-mapping)
+   - [3.11 Generated image storage, attachments, and local cache verdict](#311-generated-image-storage-attachments-and-local-cache-verdict)
 4. [Verification and redaction notes](#4-verification-and-redaction-notes)
 
 ---
@@ -368,7 +369,7 @@ Live read-only AX scan of the running Gemini window yielded 52 sidebar rows (`AX
 
 ## 3. Complete Protobuf Field Manual
 
-All rows decrypted in memory with the repository's `ArgoCrypt`/`ArgoKeystore` (keyID 2, keyVersion 1, dataFormat 1). Counts below are over the 295 encrypted rows present at scan: 182 chat-info + 56 user messages + 57 assistant messages. Wire types observed: `0` (varint) and `2` (length-delimited); no fixed32/fixed64 at top level (one fixed64 appears at `f4.f13.f12.f13`).
+All rows decrypted in memory with the repository's `ArgoCrypt`/`ArgoKeystore` (keyID 2, keyVersion 1, dataFormat 1). The baseline scan covered 295 encrypted rows: 182 chat-info + 56 user messages + 57 assistant messages. Block, image, and Remy counts in §3.5, §3.7, and §3.11 were re-verified on a later snapshot of 71 assistant + 70 user rows (141 messages); other sections retain baseline-scan counts unless noted. Wire types observed: `0` (varint) and `2` (length-delimited); no fixed32/fixed64 at top level (one fixed64 appears at `f4.f13.f12.f13`).
 
 ### 3.1 Wire conventions observed
 
@@ -409,7 +410,7 @@ Fields absent from all 182 rows: `f2`, `f4`, `f6`–`f8`, `f14`, `f15`, `f21`, `
 | `f1` | 2 | 56 | 18-char string | Message UUID; equals `ZMESSAGEUUID` (56/56) |
 | `f2` | 0 | 56 | always 1 | Sender = user |
 | `f3` | 2 | 56 | text, 15–20,895 chars | User prompt / message text |
-| `f4` | 2 | 1 | Attachment/context envelope (see below) | Attachments / connected-folder context |
+| `f4` | 2 | 3 (image variant; 70-user snapshot) | Attachment/context envelope (see §3.11) | Attachments / connected-folder context; image variant carries MIME + dimensions |
 | `f5` | 2 | 56 | 18-char string | Chat UUID; equals `ZCHATUUID` (56/56) |
 | `f9` | 2 | 56 | `{f2: {f1: varint messageIndex}}` | Delivery status = delivered(index); index equals `ZMESSAGEINDEX` as signed int |
 | `f10` | 0 | 56 | always 1 | Role = user |
@@ -418,7 +419,10 @@ Fields absent from all 182 rows: `f2`, `f4`, `f6`–`f8`, `f14`, `f15`, `f21`, `
 | `f26` | 2 | 56 | `{f1: 18-char string}` | Self reference; equals own `ZMESSAGEUUID` (56/56) |
 | `f39` | 0 | 56 | always 0 | Flag |
 
-**`f4` structure (1/56, 1,073 bytes):** `f1` text 325 chars; `f13` sub-message with `f2=1`, `f3` token 40 chars, `f4` text 331 chars, `f6` text 325 chars, `f9=1`, `f10` timestamp `{f1: sec, f2: nanos}`, `f12 {f13: fixed64}`, `f16 {f1: 1151, f2: 412}`. Consistent with an attached file/folder reference (path/name/size metadata).
+**`f4` structure:** the envelope is `{ f1: text, f13 { f2, f3, f4, f6, f9, f10, f12, f16 } }` with two observed variants:
+
+- **Image attachment (3 rows, 70-user snapshot):** `f13.f4` = `https://<lh3-host>/<2 segments>`, `f12` = `"image/png"`, `f16 { f1: width, f2: height }`; full redacted shape in §3.11.
+- **File/folder reference (baseline scan, 1 row, 1,073 bytes):** `f1` text 325 chars; `f13` with `f2=1`, `f3` token 40 chars, `f4` text 331 chars, `f6` text 325 chars, `f9=1`, `f10` timestamp `{f1: sec, f2: nanos}`, `f12 {f13: fixed64}`, `f16 {f1: 1151, f2: 412}`.
 
 Fields absent: `f6`–`f8`, `f11`, `f12`, `f14`–`f24`, `f27`–`f38`, `f40+`.
 
@@ -437,13 +441,13 @@ Fields absent: `f6`–`f8`, `f11`, `f12`, `f14`–`f24`, `f27`–`f38`, `f40+`.
 | `f13` | 2 | 57 | `{f1: seconds, f2: nanos}` | Turn timestamp; identical to paired user message |
 | `f19` | 2 | 57 | MessageTree (§3.5), 264–359,170 bytes | Ordered activity/tool/consent blocks |
 | `f21` | 2 | 53 | ThinkingState (§3.6), 102–2,532 bytes | Reasoning/thinking steps |
-| `f22` | 2 | 55 | Agent/model metadata (§3.8), 865–1,038 bytes | Model & server config snapshot |
+| `f22` | 2 | 55 | Agent/model metadata (§3.8), 865–1,038 bytes; image-context refs on 1 row (§3.11) | Model & server config snapshot; context image attachment references |
 | `f25` | 2 | 57 | `{f1: str(18/empty), f2: str(19/empty)}` | Context pointers: `f25.2` = message at `idx−2` (previous assistant message, 44/48 non-empty rows); `f25.1` matches none of `idx±1/±2` (unverified; 18 chars); both empty on the first assistant turn (9 rows) |
 | `f26` | 2 | 57 | `{f1: 18-char string, f2: 19-char string}` | `f26.1` = previous message UUID (the paired user message, 56/56), `f26.2` = own `ZMESSAGEUUID` (57/57) |
 | `f27` | 2 | 57 | Flags + tool-capability list (§3.8), 46–903 bytes | Capability/feature flags |
 | `f28` | 2 | 57 | text, 15–21 chars | Model attribution name |
 | `f29` | 0 | 57 | always 0 | `wasStopped` flag |
-| `f31` | 2 | 632 (0–13/msg) | RemyProcessingState (§3.7), 30–679 bytes each | Tool calls, goal status, progress, task-complete |
+| `f31` | 2 | 632 (0–13/msg) | RemyProcessingState (§3.7), 30–679 bytes each; 810 blocks / 59 rows in the 71-assistant snapshot | Tool calls, goal status, progress, task-complete |
 | `f32` | 0 | 57 | always 2 | Completeness state (`2 = complete`) |
 | `f41` | 0 | 52 | always 0 | Abort reason (`0 = unspecified`; absent in 5 rows) |
 | `f46` | 2 | 51 | `{f1: 41, f2: 41, f3: 41}` | Constant metadata triple |
@@ -453,24 +457,70 @@ Fields absent from all 57 rows: `f4`, `f6`–`f8`, `f11`, `f12`, `f14`–`f18`, 
 
 ### 3.5 MessageTree f19 block taxonomy
 
-`f19` is `{f1: repeated block}`. 57 messages produced 477 blocks (1–17 per message). Each block is a oneof wrapper: exactly one of the following sub-fields is present. Counts are block occurrences over 57 messages.
+`f19` is `Assistant_Mobile_Robin_MessageTree` (`{f1: repeated Assistant_Mobile_Robin_BlockNode}`). In the 71-assistant / 70-user snapshot (141 messages), 71 assistant rows produced 606 blocks. Each block is a oneof wrapper: exactly one of the following sub-fields is present. Counts are `occurrences / messages` over the 71 assistant rows; `—` marks schema-known fields not observed in that snapshot.
 
-| Block field | Occurrences | Messages | Sub-structure (observed) | Inferred meaning |
-| --- | --- | --- | --- | --- |
-| `f1` | 280 | 54 | `{f1: {f1: {f1: text 6–532, f2: {f1: varint code, f2: varint code, f3: {f1: {f5: 2/3}, f8, f9, ...}}}}, f2: 2/3/4}` | Status / progress line block |
-| `f3` | 65 | 36 | `{f1: {f1: {f1: {f1: {f1: text, f2: ...}}}, f2: 1}}` | Tool-call block |
-| `f4` | 40 | 28 | `{f1: {f1: {f1: {f1: ..., f2: ...}, f3: {f1: ..., f2: 2}, f4: ...}}, f2: 1/3/5, f3: 1-char token, f4: 1}` | Tool-result / approval block |
-| `f5` | 15 | 12 | `{f1: text (69–8,370 chars), f2: token (4–8 chars)}` | Web/source result block |
-| `f6` | 12 | 12 | `{f1: {f1: {f1: {f1: {f1: ...}}}, f2: 1}}` | Nested result block |
-| `f10` | 1 | 1 | `{f1: {f1: {f1: {f1: text 246, f2: ...}}}}` | One-off rich block |
-| `f18` | 1 | 1 | `{f1: {f5: {f2: {f2: binary 2,628 B}, f3: {f1: 133,706 B}, f4: 10,911 B}}, f2: 32-char token}` | Large binary/media block (172,584 B) |
-| `f24` | 1 | 1 | `{f1: {f2: {f1: text 85}, f154: {f2, f3, f7, f9, f10=1, f11, f12, f16}, f166: {f1: 2}}}` | Rich card block (1,350 B) |
-| `f31` | 3 | 3 | `{f1: {f32: {f1: {f18: ...}, f2: {f7}, f3: big, f4: 2}}, f3: 2}` | Nested sub-agent/activity block (18,623 B) |
-| `f33` | 53 | 53 | `{f1: {f10: {f1: repeated steps, f2: 1, f3: 247,832}}, f2: {f1: {f6: {f1: {f1: token, f2: token}}}}}` | Thinking-summary mirror block |
-| `f52` | 3 | 3 | `{f1: repeated 8 items {f1: {f1: {f1: text}}, f2: text, f3: empty}, f3: {f1: text}}` | Elicitations / consent card; `ChatMessageProto` flags it as `hasElicitationsBlock` |
-| `f61` | 3 | 3 | `{f1: text 27, f2: {f1: text 180,163, f2: big, f3: 200, f5: 0, f6: 0, f7: 1, f8: 19-char token}, f3: text 1,535, f4: {f1: token 14}}` | Large document block (181,790 B) |
+| Block field | Occ / Msgs | Sub-structure / official message | Meaning |
+| --- | --- | --- | --- |
+| `f1` | 356 / 68 | `{f1: {f1: {f1: text 6–532, f2: {f1: varint code, f2: varint code, f3: {f1: {f5: 2/3}, f8, f9, ...}}}}, f2: 2/3/4}` | Status / progress line block |
+| `f2` | 1 / 1 | `images` (`Images`), 401 B — see below | Image reference block (`Images.Image`) |
+| `f3` | 84 / 46 | `{f1: {f1: {f1: {f1: {f1: text, f2: ...}}}, f2: 1}}` | Tool-call block |
+| `f4` | 48 / 33 | `{f1: {f1: {f1: {f1: ..., f2: ...}, f3: {f1: ..., f2: 2}, f4: ...}}, f2: 1/3/5, f3: 1-char token, f4: 1}` | Tool-result / approval block |
+| `f5` | 17 / 14 | `{f1: text (69–8,370 chars), f2: token (4–8 chars)}` | Web/source result block |
+| `f6` | 16 / 15 | `{f1: {f1: {f1: {f1: {f1: ...}}}, f2: 1}}` | Nested result block |
+| `f10` | 1 / 1 | `{f1: {f1: {f1: {f1: text 246, f2: ...}}}}` | One-off rich block |
+| `f18` | 3 / 3 | `{f1: {f5: {f2: ..., f3: ..., f4: ...}}, f2: 32-char token}`, 25–173 KB | Vector/canvas drawing artifact — RGBA uint32 colors, gradient stops, geometry floats, opaque non-raster blobs, 0 raster magic bytes; **NOT** a generated bitmap |
+| `f21` | — | `image_generation_block` (`ImageGenerationBlock`) | Generated image block; schema-verified from Gemini.app 1.159.4 SwiftProtobuf metadata (not counted in snapshot) |
+| `f24` | 1 / 1 | `{f1: {f2: {f1: text 85}, f154: {f2, f3, f7, f9, f10=1, f11, f12, f16}, f166: {f1: 2}}}`, 1,357 B | Rich card with `<lh3-host>` / `<google-host>` link metadata (not an image payload) |
+| `f31` | 9 / 9 | `{f1: {f32: {f1: {f18: ...}, f2: {f7}, f3: big, f4: 2}}, f3: 2}` | Nested sub-agent/activity block |
+| `f33` | 62 / 62 | `{f1: {f10: {f1: repeated steps, f2: 1, f3: 247,832}}, f2: {f1: {f6: {f1: {f1: token, f2: token}}}}}` | Thinking-summary mirror block |
+| `f38` | — | `video_generation_block` | Video generation block (schema-known, not counted in snapshot) |
+| `f52` | 5 / 5 | `{f1: repeated 8 items {f1: {f1: {f1: text}}, f2: text, f3: empty}, f3: {f1: text}}` | Elicitations / consent card; `ChatMessageProto` flags it as `hasElicitationsBlock` |
+| `f61` | 3 / 3 | `{f1: text 27, f2: {f1: text 180,163, f2: big, f3: 200, f5: 0, f6: 0, f7: 1, f8: 19-char token}, f3: text 1,535, f4: {f1: token 14}}`, 181,795 B | HTML slide/document artifact (embedded HTML + external URLs, not raster bytes) |
 
-`ChatMessageProto.decodeMessageTree` only checks for block field `13` (tool consent) and `52` (elicitations). **Block field `13` was not present in any row of this snapshot** (0/477); consent-state UI was instead observable through `f31.f5` (goal status 2/4) and `f52`.
+#### `BlockNode.f2` — `images` (`Images`)
+
+Newly observed live in `ChatInfo2.store` (1 occurrence / 1 message, 401 B).
+
+`Images` fields:
+
+| Field | Name | Notes |
+| --- | --- | --- |
+| 1 | `images` | repeated `Image` |
+| 2 | `component_feedback` | message |
+| 3 | `miro_telemetry_metadata` | message |
+
+`Images.Image` fields:
+
+| Field | Name | Notes |
+| --- | --- | --- |
+| 1 | `url` | string; remote HTTPS URL |
+| 2 | `description` | string; alt text |
+| 4 | `attribution_spec` | message: `1 text`, `2 link_action`, `3 favicon_url` |
+| 5 | `error_code` | varint |
+| 6 | `style` | message: `1 use_real_image_size`, `2 original_aspect_ratio { 1 scale_to_full_width, 2 scale_to_fixed_height, 3 fixed_height }` |
+| 7 | `image_type` | enum: `0 UNSPECIFIED`, `1 GENERIC`, `2 CODE_GENERATED`, `5 ICON`, `6 TINTED_ICON` |
+| 8 | `ve_id` | string |
+| 9 | `image_source` | enum: `0 UNSPECIFIED`, `1 CREATIVE_CONTENT_SERVICE`, `2 IMAGE_SEARCH_SERVICE` |
+| 10 | `should_hide_share_button` | bool |
+| 11 | `should_hide_download_button` | bool |
+| 12 | `full_size_url` | string |
+| 13 | `width_px` | varint |
+| 14 | `height_px` | varint (`3` reserved) |
+
+Live DB observation (redacted): `f2 { f1 { f1: https://<lh3-host>/<2 segments> (len=384, no query params), f6 { f2 { f1: 1 } }, f7: 2 (CODE_GENERATED) } }`.
+
+#### `BlockNode.f21` — `image_generation_block` (`ImageGenerationBlock`)
+
+Verified from Gemini.app 1.159.4 SwiftProtobuf metadata (no occurrence count recorded in the 71-row snapshot).
+
+| Message | Fields |
+| --- | --- |
+| `ImageGenerationBlock` | `1 images` (repeated `GeneratedImage`), `2 more_button`, `3 is_interleaved`, `4 active_image_index`, `5 image_enlarged`, `6 prompt_starters`, `7 is_sticker_pack` |
+| `GeneratedImage` | `1 image_url`, `2 download_url`, `4 has_error`, `5 is_pending`, `12 image_metadata`, `14 image_size` |
+| `GeneratedImageMetadata` | `1 generated_by` (`ImageGenerator` enum incl. Imagen/Juno/Pictor/Gempix), `2 prompt`, `3 parameters`, `5 prompt_locale`, `6 prompt_alternatives`, `7 generation_seed`, `8 image_edit_parameters`, `9 vnli_score`, `28 is_sticker` (`4` reserved) |
+| `ImageSize` / `GeneratedImageSize` | `1 width`, `2 height` |
+
+`ChatMessageProto.decodeMessageTree` checks block field `13` (tool consent) and `52` (elicitations), and decodes `f2` (`Images`) and `f21` (`ImageGenerationBlock`) into `DecodedGeneratedImage`. **Block field `13` was not present in any observed row**; consent-state UI was instead observable through `f31.f5` (goal status 2/4) and `f52`.
 
 ### 3.6 ThinkingState f21
 
@@ -487,23 +537,48 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 
 ### 3.7 RemyProcessingState f31
 
-632 blocks across 57 assistant messages (0–13 per message; 30–679 bytes each).
+`f31` is `Assistant_Lamda_RemyProcessingState`. In the 71-assistant snapshot, 59 assistant rows contained 810 blocks. Occurrence counts below are block counts in that snapshot; `—` means no aggregate count was recorded.
 
-| Sub-field | Occ | Shape | Meaning |
+| Field | Name | Occ | Shape / notes |
 | --- | --- | --- | --- |
-| `f1` | 265 | `{f1: explanation str, f2: empty, f3: empty, f4: 1, f5: token, f6: str/empty, f8: {f1: {f1: token, f2: token}}, f9: 32-char token, f10: 23–25 char token}` | Tool call card |
-| `f3` | 94 | `{f1: empty, f2: 1/2, f3: text 29–58}` | Tool execution phase (`f2`: 1 = start, 2 = end) |
-| `f4` | 631 | text 0–103 (475 empty, 156 non-empty) | Status text line |
-| `f5` | 61 | `{f1: 0/1/2/4, f2: 18-char token (chat UUID)}` | Goal status: `0 unspecified, 1 done, 2 blocked, 3 failed, 4 running` |
-| `f6` | 156 | `{f1: text 8–103, f2: 0}` | Progress/milestone text |
-| `f7` | 252 | `{f1: token, f2: str, f3: {f1: {f1: token, f2: token}}, f4: 1}` | Tool summary card |
-| `f8` | 3 | `{f1: text 13, f2: {f1: text, f3: text 292–324}}` | Rich detail block |
-| `f9` | 631 | text (44 non-empty, 587 empty) | Secondary label |
-| `f10` | 631 | text (92 non-empty, 539 empty) | Tertiary label |
-| `f14` | 98 | varint 1 | `taskComplete` flag |
-| `f15` | 473 | `{f1: 22-char token, f2: text 39–79 (49 rows)}` | Tool/step identity |
+| 1 | `tool_calls` | 353 | `RemyToolCall` (see below) |
+| 2 | `accessed_workspace_files` | — | Workspace file references |
+| 3 | `plan_tasks` | 110 | Repeated `RemyPlanTask`: `1 title`, `2 description`, `3 status` (`RemyPlanTaskStatus`: `0 UNSPECIFIED`, `1 PENDING`, `2 COMPLETED`, `3 IN_PROGRESS`) |
+| 4 | `model_thought_summary` | 809 (190 non-empty) | Status text; co-occurs with `f6` |
+| 5 | `goal_status_changed` | 70 | `{f1: goal status, f2: 18-char chat id}`; `f1`: `0 UNSPECIFIED`, `1 DONE`, `2 BLOCKED`, `4 RUNNING` |
+| 6 | `remy_model_thought_summary` | 190 | Progress/milestone summary |
+| 7 | `all_tools_used` | 203 | Repeated `RemyToolUsed`: `1 name`, `2 favicon_uri`, `3 permission_id`, `4 tool_call_type` |
+| 8 | `skill_status_update` | 6 | Skill status update |
+| 9 | `goal_title` | 809 (52 non-empty) | Goal title |
+| 10 | `summary` | 809 (108 non-empty) | Summary text |
+| 11 | `subagent_updates` | — | Sub-agent updates |
+| 12 | `browser_actuation_status_update` | — | `ActuationState`: `0 UNSPECIFIED`, `1 RUNNING`, `2 WAITING_FOR_USER`, `3 PAUSED`, `4 COMPLETED`, `5 FAILED`, `6 STOPPED`, `7 PROMPTING_USER_WITH_PREVIEW`, `8 WAITING_FOR_REAUTH`, `9 REAUTH_FALLBACK_WAITING_FOR_USER`, `10 WAITING_FOR_OPT_IN` |
+| 13 | `vm_command_execution_metadata` | 4 | Newly observed |
+| 14 | `is_task_complete` | 114 blocks / 58 rows | Varint `1` |
+| 15 | `response_segment_metadata` | 610 | `{f1: 22-char token (id), f2: title}` |
 
-`ChatMessageProto.decodeRemyProcessingState` maps `f1` (explanation/summary/name), `f4`, `f5` (goal), `f6` (summary/milestones), `f10`, `f12` (browser actuation state, not observed here), `f14` (task complete).
+**`RemyToolCall` (field 1):**
+
+| Field | Name | Notes |
+| --- | --- | --- |
+| 1 | `explanation` | String; often populated in live rows |
+| 2 | `summary` | String; often empty in live rows |
+| 3 | `action` | String |
+| 4 | `tool_call_type` | `0 UNSPECIFIED`, `1 REGULAR_TOOL_CALL`, `2 SKILL_LOADING_CALL`, `3 SKILL_ENABLE_CALL` |
+| 5 | `name` | String; populated in live rows |
+| 6 | `favicon_uri` | String |
+| 7 | `active_plan_task_index` | Varint |
+| 8 | `permission_id` | String |
+| 9 | `tool_execution_id` | 32-char token |
+| 10 | `tool_call_id` | 23–25-char token |
+| 11 | `source_urls` | Repeated string |
+| 12 | `phase_id` | String |
+
+`ChatMessageProto.decodeRemyProcessingState` decodes:
+
+- `f1` -> structured `DecodedToolCall` (merged by stable id; surfaced as ACP `tool_call` / `tool_call_update`).
+- `f4` / `f6` / `f10` -> `remyStatusLines` (trace/phase-only; suppressed from `agent_thought_chunk` with `suppressed_f31_status`).
+- `f5` -> `latestGoalStatus`; `f12` -> `latestBrowserActuationState` / `browserWaitingForUser`; `f14` -> `remyTaskComplete`.
 
 ### 3.8 Model, agent, and request metadata (f22, f27, f28, f46, f47)
 
@@ -542,16 +617,68 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 
 Observed snapshot: all 57 assistant rows had `f32 = 2`, `f29 = 0`, `f9` delivered; 52 had `f41 = 0` and 5 omitted it; 8 rows had `f31.f5.f1 = 4` (running) or `2` (blocked) with `f31.f14` absent, showing that `f31` status lags the final completeness flag.
 
-### 3.10 Fields not yet decoded in ChatMessageProto.swift
+### 3.10 Decoded vs. undecoded mapping
 
-The following are observed in the store but not currently parsed by `ChatMessageProto.swift`:
+Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 
-- **ChatInfo proto (all fields):** `f1`, `f3`, `f5`, `f9`, `f10`, `f11`, `f12`, `f13`, `f16`, `f17`, `f18`, `f19`, `f20`, `f22`.
+| Wire path | Decoded into | Surfaced / behavior |
+| --- | --- | --- |
+| ChatInfo `f10` | `ChatInfoProto.decodeTitle` | Chat title |
+| User/assistant `f1`, `f2`, `f3`, `f5`, `f9`, `f10`, `f13`, `f16`, `f28`, `f29`, `f32`, `f41`, `f47` | Core message fields (`DecodedChatMessage`) | UUIDs, sender/role, text, chat UUID, delivery status, timestamp, segment/completeness/abort state, `wasStopped`, model names |
+| Assistant `f19` block `f13` / `f52` | Presence flags | `hasToolConsentBlock`, `hasElicitationsBlock` |
+| Assistant `f19.f2` (`Images`) / `f19.f21` (`ImageGenerationBlock`) | `DecodedGeneratedImage` | Generated/referenced images; `f19.f2` skips `ICON`/`TINTED_ICON` (`5`/`6`) and `error_code != 0`, preferring validated `full_size_url` over `url` |
+| Assistant `f21` | `thinkingLines` | `f7.f3` step lines emitted as ACP thoughts; `f5` step lines from live planning; `f1`/`f2`/`f4` live status lines parsed internally (not emitted as separate ACP chunks) |
+| Assistant `f31.f1` | `DecodedToolCall` | Structured tool call -> ACP `tool_call` / `tool_call_update` (merged by stable id) |
+| Assistant `f31.f4` / `f6` / `f10` | `remyStatusLines` | Trace/phase-only status lines; suppressed from `agent_thought_chunk` with `suppressed_f31_status` |
+| Assistant `f31.f5` | `latestGoalStatus` | Goal status (`0` / `1` / `2` / `4`) |
+| Assistant `f31.f12` | `latestBrowserActuationState`, `browserWaitingForUser` | Browser actuation state; waiting states 2/7/8/9/10 |
+| Assistant `f31.f14` | `remyTaskComplete` | Task-complete flag |
+
+**Observed but not decoded**
+
+- **ChatInfo proto:** `f1`, `f3`, `f5`, `f9`, `f11`, `f12`, `f13`, `f16`, `f17`, `f18`, `f19`, `f20`, `f22` (only `f10` is decoded).
 - **User message:** `f4` (attachment/context envelope), `f25` (context pointers), `f26` (self reference), `f39` (flag).
-- **Assistant message:** `f22` (model/agent metadata), `f25` (context pointers), `f26` (previous/self UUIDs), `f27` (capability flags), `f46` (constant triple).
-- **Nested `f19` blocks:** all except the `f13`/`f52` presence checks — `f1`, `f3`, `f4`, `f5`, `f6`, `f10`, `f18`, `f24`, `f31`, `f33`, `f61`.
+- **Assistant message:** `f22` (model/agent metadata and context image attachment references), `f25` (context pointers), `f26` (previous/self UUIDs), `f27` (capability flags), `f46` (constant triple).
+- **Nested `f19` blocks:** `f1`, `f3`, `f4`, `f5`, `f6`, `f10`, `f18`, `f24`, `f31`, `f33`, `f38`, `f61` (only presence checks for `f13`/`f52` and image decode for `f2`/`f21`).
 - **`f21`:** `f3`/`f7.f3` sub-steps are only partially read (`f1`/`f2`/`f4` live lines, `f7.f3` steps).
-- **`f31`:** `f3` phase, `f7` summary card, `f8` detail, `f9`/`f10` labels, `f15` tool identity are not decoded.
+- **`f31`:** `f2` (`accessed_workspace_files`), `f3` (`plan_tasks`), `f7` (`all_tools_used`), `f8` (`skill_status_update`), `f9` (`goal_title`), `f11` (`subagent_updates`), `f13` (`vm_command_execution_metadata`), `f15` (`response_segment_metadata`) are not decoded.
+
+### 3.11 Generated image storage, attachments, and local cache verdict
+
+#### Storage verdict: URL-only in `ChatInfo2.store`
+
+- **No inline raster bytes:** 0 PNG/JPEG/WebP/GIF/HEIC/AVIF/BMP magic bytes across all 71 assistant rows.
+- **No Markdown/data-URI references:** assistant `f3` Markdown contains 0 `![](...)`, `<img>`, or `data:image/` references.
+- **Where generated images live:** remote HTTPS URLs (`https://<lh3-host>/...`, no query params) inside `f19.f2` (`Images`) and `f19.f21` (`ImageGenerationBlock`).
+- **`f18` is not a bitmap:** empirically confirmed vector/canvas drawing artifact (RGBA `uint32` colors, gradient stops, geometry floats, opaque non-raster blobs, 0 raster magic bytes).
+- **`f24` is not an image payload:** rich card containing `<lh3-host>` / `<google-host>` link metadata (1,357 B).
+- **`f61` is not raster:** HTML slide/document artifact (embedded HTML + external URLs, 181,795 B).
+
+#### Attachment reference shapes (redacted)
+
+| Row type | Field | Observed | Shape |
+| --- | --- | --- | --- |
+| Assistant | `f22` | 1 row, 4 × 333 B | `{ f1: text, f2: url(https://<lh3-host>/<4 segments>), f3: text, f10 { f2: "image/png" }, f15 { f1: url, f2: 0 }, f19 { f1, f2 }, f21: text }` |
+| User | `f4` | 3 rows | `{ f1: text, f13 { f2: 1, f3: text, f4: url(https://<lh3-host>/<2 segments>), f6: text, f9: 1, f10: timestamp, f12: "image/png", f16 { f1: width, f2: height } } }` |
+
+#### Local cache verdict
+
+| Location | Contents | Verdict |
+| --- | --- | --- |
+| `~/Library/Caches/com.google.GeminiMacOS/ZeroStateTakeoverImageCache/fsCachedData/<UUID>` | 31 WebPs on the `encrypted-tbn` host | Onboarding / UI assets only |
+| `.../ZeroStateTakeoverImageCache/fsCachedData/<UUID>` | 1 PNG (192 × 192) | Onboarding / UI asset only |
+| `~/Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/AvatarCache/` | Empty | No conversation images |
+| WebKit `NetworkCache` | Empty | No conversation images |
+| `~/Library/Application Support/Gemini/` | Does not exist | No separate image store |
+
+- 0 cache files match any conversation protobuf URL or ID.
+- **App loading path:** `Gemini.app` loads `f19.f2` images via `JANElementsImageLoader` / `ELMNImageLoader` (conditional Google auth / Bearer token) and `f19.f21` images via `GeneratedImageDownloadServiceImpl` (`DownloadGeneratedImage` RPC / `GeneratedImageDownloadURLCache`).
+
+#### ACP / T3 Code rendering contract
+
+- **T3 Code v0.1.17:** flattens ACP `{"type": "image"}` blocks to `[ACP image (mimeType)]` and strips `data:` URIs.
+- **`T3CodeTurnPresenter`:** renders URL images as Markdown `![alt](https://...)`; for inline binary, saves locally with `0600` under `~/.config/gemini-task-acp/media/` and emits `![alt](file:///...)`. Direct `https://` URLs shown in T3 Code `<img>` depend on URL accessibility without Gemini.app credentials.
+- **`GenericTurnPresenter`:** emits ACP v1 `image` content blocks for inline binary, and Markdown URLs for URL-only images (`mimeType` may be absent in trace when `renderMode=markdown_url`).
 
 ---
 
