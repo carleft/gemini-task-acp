@@ -712,12 +712,6 @@ private final class NormalizedParagraphDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 /// Streams a long answer (tail holdback), rewrites it (candidate hold + reflow), then settles.
@@ -798,10 +792,4 @@ private final class HoldbackReflowDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }

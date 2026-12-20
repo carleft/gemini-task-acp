@@ -735,8 +735,7 @@ final class TurnPipelineTests {
                 title: "",
                 createdAt: now,
                 updatedAt: now,
-                turnCount: 0,
-                titleSeed: "hi"
+                turnCount: 0
             )
             store.upsert(record)
             outcome = server.runTurn(
@@ -841,12 +840,4 @@ private final class ScriptPermissionDriver: AgentDriver {
         lock.unlock()
         return true
     }
-
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-
-    func renameFailure() -> String { "" }
 }

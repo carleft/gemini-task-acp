@@ -134,6 +134,45 @@ final class ChatStoreReader {
         )
     }
 
+    /// True when any `ZCHATINFOSTOREDMODEL` row matches a candidate `ZCHATUUID` or Robin id.
+    /// Placeholder `Z_OPT = 1` rows still count as present. Missing rows return `false`.
+    func chatExists(matching candidateIDs: Set<String>) throws -> Bool {
+        var needles: [String] = []
+        var seen = Set<String>()
+        for raw in candidateIDs {
+            for needle in orderedLookupNeedles(SidebarLocate.trimmedID(raw)) {
+                if seen.insert(needle).inserted {
+                    needles.append(needle)
+                }
+            }
+        }
+        guard !needles.isEmpty else { return false }
+        let placeholders = Array(repeating: "?", count: needles.count).joined(separator: ", ")
+        let sql = """
+        SELECT 1
+        FROM ZCHATINFOSTOREDMODEL
+        WHERE ZCHATUUID IN (\(placeholders)) OR ZROBINCONVERSATIONID IN (\(placeholders))
+        LIMIT 1
+        """
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        var position: Int32 = 1
+        for value in needles {
+            sqlite.bind(value, to: statement, at: position)
+            position += 1
+        }
+        for value in needles {
+            sqlite.bind(value, to: statement, at: position)
+            position += 1
+        }
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return false }
+        guard step == SQLITE_ROW else {
+            throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+        }
+        return true
+    }
+
     /// Encrypted ChatInfo blob for title fallback. Read-only; never writes the store.
     func encryptedChatInfo(matching chatUUID: String) throws -> EncryptedChatInfoRow? {
         let needle = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -76,12 +76,6 @@ private final class SlowLateTailDBDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 private final class SplitThought2045Driver: AgentDriver {
@@ -182,12 +176,6 @@ private final class SplitThought2045Driver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 private final class Phase2TurnDriver: AgentDriver {
@@ -263,12 +251,6 @@ private final class Phase2TurnDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 private final class ReflowStreamingGuardDriver: AgentDriver {
@@ -312,12 +294,6 @@ private final class ReflowStreamingGuardDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 private final class TailRewriteGrowDBDriver: AgentDriver {
@@ -394,12 +370,6 @@ private final class TailRewriteGrowDBDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 private final class LateTailDBDriver: AgentDriver {
@@ -445,12 +415,6 @@ private final class LateTailDBDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 final class DBReplySourceTests {
