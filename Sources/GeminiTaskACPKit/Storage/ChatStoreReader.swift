@@ -6,6 +6,26 @@ struct ChatIDRow: Equatable {
     var robinConversationID: String
 }
 
+/// Read-only sidebar placement for one `ZCHATINFOSTOREDMODEL` row.
+struct SidebarRankInfo: Equatable {
+    /// 0-based index in `WHERE Z_OPT > 1 ORDER BY ZLASTUPDATEDTIME DESC, Z_PK DESC`.
+    /// `nil` when the matched row is not in the sidebar (`Z_OPT <= 1`).
+    var rank: Int?
+    /// Count of rows with `Z_OPT > 1`.
+    var total: Int
+    /// Input id plus the row's non-empty `ZCHATUUID` / `ZROBINCONVERSATIONID`.
+    var candidateIDs: Set<String>
+    var zOpt: Int
+    var chatUUID: String
+    var robinConversationID: String
+}
+
+struct EncryptedChatInfoRow: Equatable {
+    var chatUUID: String
+    var robinConversationID: String
+    var encryptedBytes: Data
+}
+
 struct IDCorpus: Equatable {
     var total: Int
     var same: Int
@@ -62,9 +82,8 @@ enum StoreError: Error, Equatable, CustomStringConvertible {
 }
 
 /// Read-only view of Gemini's `ChatInfo2.store`.
-/// Plaintext metadata methods select IDs, sizes, and flags only and never read
-/// `ZENCRYPTEDPROTOBYTES`; encrypted-row methods read `ZENCRYPTEDPROTOBYTES`
-/// strictly read-only through `ReadOnlySQLite`.
+/// Most methods avoid `ZENCRYPTEDPROTOBYTES`; `encryptedChatInfo(matching:)` reads
+/// that column strictly read-only through `ReadOnlySQLite`.
 final class ChatStoreReader {
     let path: String
     private let sqlite: ReadOnlySQLite
@@ -76,6 +95,44 @@ final class ChatStoreReader {
         } catch let failure as SQLiteFailure {
             throw StoreError.open(failure.message, code: failure.code)
         }
+    }
+
+    /// Sidebar rank for a chat or Robin conversation id. Returns `nil` only when no
+    /// `ZCHATINFOSTOREDMODEL` row matches. Placeholder `Z_OPT = 1` rows return `rank == nil`.
+    func sidebarRank(matching chatUUID: String) throws -> SidebarRankInfo? {
+        let needle = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return nil }
+        guard let row = try matchedChatInfoRow(matching: needle) else { return nil }
+        let total = try sidebarVisibleCount()
+        var rank: Int?
+        if row.zOpt > 1 {
+            rank = try sidebarRankIndex(updatedTime: row.updatedTime, pk: row.pk)
+        }
+        return SidebarRankInfo(
+            rank: rank,
+            total: total,
+            candidateIDs: SidebarLocate.candidateIDs(
+                input: needle,
+                chatUUID: row.chatUUID,
+                robinConversationID: row.robinConversationID
+            ),
+            zOpt: row.zOpt,
+            chatUUID: row.chatUUID,
+            robinConversationID: row.robinConversationID
+        )
+    }
+
+    /// Encrypted ChatInfo blob for title fallback. Read-only; never writes the store.
+    func encryptedChatInfo(matching chatUUID: String) throws -> EncryptedChatInfoRow? {
+        let needle = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return nil }
+        guard let row = try matchedChatInfoRow(matching: needle) else { return nil }
+        guard let blob = row.encryptedBytes, !blob.isEmpty else { return nil }
+        return EncryptedChatInfoRow(
+            chatUUID: row.chatUUID,
+            robinConversationID: row.robinConversationID,
+            encryptedBytes: blob
+        )
     }
 
     func chats(matching suffix: String) throws -> [ChatIDRow] {
@@ -418,6 +475,122 @@ final class ChatStoreReader {
             hasTaskArtifacts: sqlite.columnInt(statement, 5) != 0,
             encryptedBytes: blob
         )
+    }
+
+    private struct MatchedChatInfoRow {
+        var pk: Int64
+        var zOpt: Int
+        var chatUUID: String
+        var robinConversationID: String
+        var updatedTime: Double
+        var encryptedBytes: Data?
+    }
+
+    private func orderedLookupNeedles(_ needle: String) -> [String] {
+        var ordered: [String] = []
+        var seen = Set<String>()
+        func add(_ raw: String) {
+            let trimmed = SidebarLocate.trimmedID(raw)
+            guard !trimmed.isEmpty, !seen.contains(trimmed) else { return }
+            seen.insert(trimmed)
+            ordered.append(trimmed)
+            let normalized = SidebarLocate.normalizedChatID(trimmed)
+            if !seen.contains(normalized) {
+                seen.insert(normalized)
+                ordered.append(normalized)
+            }
+            if trimmed.hasPrefix("c_"), trimmed.count > 2 {
+                let bare = String(trimmed.dropFirst(2))
+                if !seen.contains(bare) {
+                    seen.insert(bare)
+                    ordered.append(bare)
+                }
+            }
+        }
+        add(needle)
+        return ordered
+    }
+
+    private func matchedChatInfoRow(matching needle: String) throws -> MatchedChatInfoRow? {
+        let needles = orderedLookupNeedles(needle)
+        guard let primary = needles.first else { return nil }
+        let placeholders = Array(repeating: "?", count: needles.count).joined(separator: ", ")
+        let sql = """
+        SELECT Z_PK, IFNULL(Z_OPT, 0), IFNULL(ZCHATUUID, ''), IFNULL(ZROBINCONVERSATIONID, ''),
+               IFNULL(ZLASTUPDATEDTIME, 0), ZENCRYPTEDPROTOBYTES
+        FROM ZCHATINFOSTOREDMODEL
+        WHERE ZCHATUUID IN (\(placeholders)) OR ZROBINCONVERSATIONID IN (\(placeholders))
+        ORDER BY CASE
+          WHEN ZCHATUUID = ? THEN 0
+          WHEN ZCHATUUID IN (\(placeholders)) THEN 1
+          WHEN ZROBINCONVERSATIONID = ? THEN 2
+          ELSE 3
+        END, Z_OPT DESC, Z_PK DESC
+        LIMIT 1
+        """
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        var position: Int32 = 1
+        for value in needles {
+            sqlite.bind(value, to: statement, at: position)
+            position += 1
+        }
+        for value in needles {
+            sqlite.bind(value, to: statement, at: position)
+            position += 1
+        }
+        sqlite.bind(primary, to: statement, at: position)
+        position += 1
+        for value in needles {
+            sqlite.bind(value, to: statement, at: position)
+            position += 1
+        }
+        sqlite.bind(primary, to: statement, at: position)
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW else {
+            throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+        }
+        return MatchedChatInfoRow(
+            pk: sqlite.columnInt64(statement, 0),
+            zOpt: sqlite.columnInt(statement, 1),
+            chatUUID: sqlite.columnText(statement, 2),
+            robinConversationID: sqlite.columnText(statement, 3),
+            updatedTime: sqlite.columnDouble(statement, 4),
+            encryptedBytes: sqlite.columnBlob(statement, 5)
+        )
+    }
+
+    private func sidebarVisibleCount() throws -> Int {
+        let sql = "SELECT COUNT(*) FROM ZCHATINFOSTOREDMODEL WHERE IFNULL(Z_OPT, 0) > 1"
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        let step = sqlite3_step(statement)
+        guard step == SQLITE_ROW else {
+            throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+        }
+        return sqlite.columnInt(statement, 0)
+    }
+
+    private func sidebarRankIndex(updatedTime: Double, pk: Int64) throws -> Int {
+        let sql = """
+        SELECT COUNT(*)
+        FROM ZCHATINFOSTOREDMODEL
+        WHERE IFNULL(Z_OPT, 0) > 1
+          AND (
+            IFNULL(ZLASTUPDATEDTIME, 0) > ?1
+            OR (IFNULL(ZLASTUPDATEDTIME, 0) = ?1 AND Z_PK > ?2)
+          )
+        """
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, updatedTime)
+        sqlite.bindInt64(pk, to: statement, at: 2)
+        let step = sqlite3_step(statement)
+        guard step == SQLITE_ROW else {
+            throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+        }
+        return sqlite.columnInt(statement, 0)
     }
 
     /// Keeps `ChatStoreReader`'s public errors inside `StoreError`.

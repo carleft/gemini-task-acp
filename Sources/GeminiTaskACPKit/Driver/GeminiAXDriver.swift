@@ -13,6 +13,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     let keystore: KeyProviding
     let chatStore: PersistentChatStore
     let decryptor: ChatMessageDecryptor
+    let sessions: SessionStore?
     let eventMonitor = WALEventSignal()
     lazy var walWatcher = WALWatcher { [weak self] in
         self?.eventMonitor.signal()
@@ -86,10 +87,12 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     init(
         keystore: KeyProviding = ArgoKeystore(allowInteraction: RuntimeConfig.keychainInteractionAllowed()),
-        chatStore: PersistentChatStore = PersistentChatStore()
+        chatStore: PersistentChatStore = PersistentChatStore(),
+        sessions: SessionStore? = nil
     ) {
         self.keystore = keystore
         self.chatStore = chatStore
+        self.sessions = sessions
         self.decryptor = ChatMessageDecryptor(
             chatStore: chatStore,
             keystore: keystore,

@@ -10,6 +10,7 @@ runSection("AcpServer") { try AcpServerTests().runAll() }
 runSection("ArgoCrypt") { try ArgoCryptTests().runAll() }
 runSection("ArgoKeystore") { try ArgoKeystoreTests().runAll() }
 runSection("ChatStoreReader") { try ChatStoreReaderTests().runAll() }
+runSection("SidebarLocate") { try SidebarLocateTests().runAll() }
 runSection("DBReplySource") { try DBReplySourceTests().runAll() }
 runSection("TurnLog") { try TurnLogTests().runAll() }
 runSection("TurnTrace") { try TurnTraceTests().runAll() }
