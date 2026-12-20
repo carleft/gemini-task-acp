@@ -343,6 +343,8 @@ PRESENTER_STREAM_CN = {
     "thought": "思考",
     "status": "状态",
     "answer": "正文",
+    "toolCall": "工具调用",
+    "image": "图片",
 }
 
 PRESENTER_DROP_REASON_CN = {
@@ -351,6 +353,37 @@ PRESENTER_DROP_REASON_CN = {
     "duplicate_cross_source": "与另一来源（f21/f31）步骤文案重复",
     "duplicate_status": "重复状态",
     "empty_status": "空状态",
+    "duplicate_thought": "重复思考",
+    "suppressed_f31_status": "f31 状态进度已抑制（仅保留 f21 思考）",
+    "undeliverable_image": "图片无法投递",
+    "unsupported_image": "客户端不支持图片",
+}
+
+EXPECTED_DROP_REASONS = ("suppressed_f31_status",)
+
+TOOL_KIND_CN = {
+    "search": "搜索",
+    "fetch": "获取",
+    "read": "读取",
+    "edit": "编辑",
+    "delete": "删除",
+    "move": "移动",
+    "execute": "执行",
+    "other": "其他",
+}
+
+TOOL_STATUS_CN = {
+    "pending": "等待中",
+    "in_progress": "进行中",
+    "completed": "已完成",
+    "cancelled": "已取消",
+    "failed": "失败",
+}
+
+IMAGE_RENDER_MODE_CN = {
+    "markdown_url": "Markdown 链接",
+    "markdown_file": "Markdown 本地文件",
+    "acp_image_block": "ACP 图片块",
 }
 
 ENGINE_EVENT_CN = {
@@ -362,6 +395,9 @@ ENGINE_EVENT_CN = {
     "cancel": "取消回合",
     "fail": "失败",
     "permission_required": "等待授权",
+    "tool_call": "工具调用",
+    "tool_call_update": "工具调用更新",
+    "image": "生成图片",
 }
 
 RENAME_SOURCE_CN = {
@@ -433,6 +469,64 @@ def deliv_cn(value: Any) -> str:
     if text == "unspecified":
         return "未指定"
     return text
+
+
+def tool_kind_cn(value: Any) -> str:
+    text = str(value or "")
+    return TOOL_KIND_CN.get(text, text or "未知")
+
+
+def tool_status_cn(value: Any) -> str:
+    text = str(value or "")
+    return TOOL_STATUS_CN.get(text, text or "未知")
+
+
+def image_render_mode_cn(value: Any) -> str:
+    text = str(value or "")
+    return IMAGE_RENDER_MODE_CN.get(text, text or "未知")
+
+
+DATA_IMAGE_RE = re.compile(r"data:image/[A-Za-z0-9.+-]+;base64,", re.IGNORECASE)
+BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{200,}={0,2}")
+BASE64_KEYS = ("data", "imageData", "imageDataBase64", "base64", "image_data")
+
+
+def _iter_string_values(value: Any, key_path: str = ""):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child = f"{key_path}.{key}" if key_path else str(key)
+            yield from _iter_string_values(item, child)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _iter_string_values(item, f"{key_path}[{index}]")
+    elif isinstance(value, str):
+        yield key_path, value
+
+
+def detect_base64_leaks(value: Any) -> list[str]:
+    """Detect base64 image payloads in trace/log values (metadata must stay text-free)."""
+    leaks: list[str] = []
+    if isinstance(value, str):
+        if DATA_IMAGE_RE.search(value):
+            leaks.append("data:image/ 前缀")
+        match = BASE64_RUN_RE.search(value)
+        if match:
+            leaks.append(f"超长 base64 串（{len(match.group(0))} 字符）")
+        return leaks
+    for key_path, text in _iter_string_values(value):
+        leaf = key_path.rsplit(".", 1)[-1].split("[", 1)[0]
+        if leaf in BASE64_KEYS and len(text) >= 32:
+            leaks.append(f"{key_path}（{len(text)} 字符）")
+        if DATA_IMAGE_RE.search(text):
+            leaks.append(f"{key_path}: data:image/ 前缀")
+        match = BASE64_RUN_RE.search(text)
+        if match:
+            leaks.append(f"{key_path}: 超长 base64 串（{len(match.group(0))} 字符）")
+    unique: list[str] = []
+    for item in leaks:
+        if item not in unique:
+            unique.append(item)
+    return unique[:5]
 
 
 def _as_bool(value: Any) -> bool:
@@ -568,6 +662,10 @@ def obs_summary(obs: dict[str, Any]) -> str:
         if obs.get("remyChars") not in (None, ""):
             remy_text += f" / {obs.get('remyChars')} 字"
         parts.append(remy_text)
+    if obs.get("tools") not in (None, ""):
+        parts.append(f"工具调用 {obs.get('tools')}")
+    if obs.get("images") not in (None, ""):
+        parts.append(f"图片 {obs.get('images')}")
     if str(obs.get("wait")) == "1":
         parts.append("等待用户输入")
     if obs.get("card") not in (None, "", "-"):
@@ -667,6 +765,12 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
         stream_cn = PRESENTER_STREAM_CN.get(stream, stream or "未知")
         reason = str(fields.get("reason", ""))
         reason_cn = PRESENTER_DROP_REASON_CN.get(reason, reason or "未知")
+        if reason in EXPECTED_DROP_REASONS:
+            return (
+                f"呈现器抑制{stream_cn}块（原因：{reason_cn}）："
+                f"{fields.get('textLen', '-')} 字，来源 {fields.get('source', '-')}，"
+                f"客户端 {fields.get('client', '-')}，id={fields.get('messageId', '-')}"
+            )
         return (
             f"⚠️ 呈现器丢弃{stream_cn}块（原因：{reason_cn}）："
             f"{fields.get('textLen', '-')} 字，来源 {fields.get('source', '-')}，"
@@ -675,10 +779,29 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
     if kind == "acp_send":
         send_kind = str(fields.get("kind", ""))
         label = ACP_KIND_CN.get(send_kind, send_kind or "未知")
+        source = str(fields.get("source", "") or "")
+        if send_kind in ("tool_call", "tool_call_update"):
+            return (
+                f"发给 T3 {label}（{send_kind}）："
+                f"id=…{fields.get('toolCallIdSuffix', '-')}"
+                f"（长度 {fields.get('toolCallIdLen', '-')}），"
+                f"类型 {tool_kind_cn(fields.get('toolKind'))}（{fields.get('toolKind', '-')}），"
+                f"状态 {tool_status_cn(fields.get('status'))}（{fields.get('status', '-')}），"
+                f"来源 {source or '-'}"
+            )
+        if source == "image" or fields.get("renderMode"):
+            return (
+                f"发给 T3 {label}（{send_kind}，图片）："
+                f"imageKey={fields.get('imageKey', '-')}，"
+                f"mimeType={fields.get('mimeType', '-')}，"
+                f"大小 {fields.get('byteSize', '-')} 字节，"
+                f"渲染模式 {image_render_mode_cn(fields.get('renderMode'))}"
+                f"（{fields.get('renderMode', '-')}），来源 {source or '-'}"
+            )
         return (
             f"发给 T3 {label}（{send_kind}）：{fields.get('textLen', '-')} 字，"
             f"累计 {fields.get('cumulativeLen', '-')} 字，"
-            f"来源 {fields.get('source', '-')}，id={fields.get('messageId', '-')}，"
+            f"来源 {source or '-'}，id={fields.get('messageId', '-')}，"
             f"重排={'是' if fields.get('reflowed') == '1' else '否'}"
         )
     if kind == "observe":
@@ -724,10 +847,30 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
             f"已发 {fields.get('emittedLen', '-')} / 权威 {fields.get('authLen', '-')}，"
             f"重排={'是' if fields.get('reflowed') == '1' else '否'}"
         )
+    if kind in ("tool_call", "tool_call_update"):
+        label = "工具调用" if kind == "tool_call" else "工具调用更新"
+        return (
+            f"{label}（{kind}）：id=…{fields.get('toolCallIdSuffix', '-')}"
+            f"（长度 {fields.get('toolCallIdLen', '-')}），"
+            f"类型 {tool_kind_cn(fields.get('kind'))}（{fields.get('kind', '-')}），"
+            f"状态 {tool_status_cn(fields.get('status'))}（{fields.get('status', '-')}），"
+            f"工具总数 {fields.get('tools', '-')}"
+        )
+    if kind == "image":
+        return (
+            f"生成图片：imageKey={fields.get('imageKey', '-')}，"
+            f"mimeType={fields.get('mimeType', '-')}，"
+            f"大小 {fields.get('byteSize', '-')} 字节，"
+            f"来源 {fields.get('block', '-')}，图片总数 {fields.get('images', '-')}"
+        )
     if kind == "end":
         extra = ""
         if fields.get("statusChunks") is not None:
             extra += f" / 状态块 {fields.get('statusChunks')}"
+        if fields.get("toolCalls") is not None:
+            extra += f" / 工具调用 {fields.get('toolCalls')}"
+        if fields.get("images") is not None:
+            extra += f" / 图片 {fields.get('images')}"
         if fields.get("thoughtLen") is not None:
             extra += f"，思考 {fields.get('thoughtLen')} 字"
         return (
@@ -997,7 +1140,7 @@ def build_diagnostics(turn: dict[str, Any]) -> list[dict[str, str]]:
                 f"最长静默 {fmt_duration(max_gap)}（+{turn.get('maxSilentGapStartMs', 0)}ms → "
                 f"+{turn.get('maxSilentGapEndMs', 0)}ms），期间 act "
                 f"{turn.get('maxSilentGapActFrom', '-')} → {turn.get('maxSilentGapActTo', '-')}，"
-                "疑似内部工具活动未转发。"
+                "期间没有新的思考/正文/工具/图片增量。"
             )
             title = "长时间静默且活动块增长"
         else:
@@ -1088,6 +1231,43 @@ def build_diagnostics(turn: dict[str, Any]) -> list[dict[str, str]]:
                 "title": f"呈现器丢弃了 {turn.get('presenter_drops')} 个块",
                 "detail": "；".join(details[:3])
                 or "重复状态或迟到的思考/状态已按策略丢弃。",
+            }
+        )
+    if turn.get("suppressed_status_drops"):
+        diagnostics.append(
+            {
+                "severity": "info",
+                "title": f"已抑制 {turn.get('suppressed_status_drops')} 条 f31 状态进度",
+                "detail": "f31 状态行按策略丢弃，仅转发 f21 思考，属于预期行为。",
+            }
+        )
+    if turn.get("tool_calls"):
+        diagnostics.append(
+            {
+                "severity": "info",
+                "title": f"转发结构化工具调用 {turn.get('tool_calls')} 个",
+                "detail": (
+                    f"tool_call / tool_call_update 共 {turn.get('tool_call_chunks', 0)} 次。"
+                ),
+            }
+        )
+    if turn.get("image_chunks"):
+        diagnostics.append(
+            {
+                "severity": "info",
+                "title": f"转发生成图片 {turn.get('image_chunks')} 张",
+                "detail": (
+                    f"DB 读到 {turn.get('db_images', 0)} 张，"
+                    f"已发 {turn.get('emitted_images', 0)} 张。"
+                ),
+            }
+        )
+    if turn.get("image_leaks"):
+        diagnostics.append(
+            {
+                "severity": "error",
+                "title": "日志疑似泄漏图片 base64 数据",
+                "detail": "；".join(turn.get("image_leaks", [])[:3]),
             }
         )
     if turn.get("status_chunks"):
@@ -1285,65 +1465,112 @@ def analyze_turn(
         fields = event.get("fields", {})
         return as_int(fields.get("textLen"), 0) or 0
 
+    def _stream_events(stream_name: str) -> list[dict[str, Any]]:
+        return [
+            event
+            for event in presenter_emit_events
+            if str(event.get("fields", {}).get("stream", "")) == stream_name
+        ]
+
+    def _acp_send_kind(event: dict[str, Any]) -> tuple[str, str]:
+        fields = event.get("fields", {})
+        return (
+            str(fields.get("kind", "")),
+            str(fields.get("source", "")),
+        )
+
+    def _is_image_send(kind: str, source: str) -> bool:
+        return kind == "agent_message_chunk" and source == "image"
+
+    def _is_tool_send(kind: str, source: str) -> bool:
+        return kind in ("tool_call", "tool_call_update")
+
+    def _is_text_answer_send(kind: str, source: str) -> bool:
+        return kind == "agent_message_chunk" and source != "image"
+
     if presenter_emit_events:
-        thought_events = [
-            event
-            for event in presenter_emit_events
-            if str(event.get("fields", {}).get("stream", "")) == "thought"
-        ]
-        status_events = [
-            event
-            for event in presenter_emit_events
-            if str(event.get("fields", {}).get("stream", "")) == "status"
-        ]
-        answer_events = [
-            event
-            for event in presenter_emit_events
-            if str(event.get("fields", {}).get("stream", "")) == "answer"
-        ]
+        thought_events = _stream_events("thought")
+        status_events = _stream_events("status")
+        answer_events = _stream_events("answer")
+        tool_events = _stream_events("toolCall")
+        image_events = _stream_events("image")
         if not thought_events:
             thought_events = [
                 event
                 for event in acp_send_events
-                if str(event.get("fields", {}).get("kind", "")) == "agent_thought_chunk"
-                and str(event.get("fields", {}).get("source", "")) != "f31"
+                if _acp_send_kind(event)[0] == "agent_thought_chunk"
+                and _acp_send_kind(event)[1] != "f31"
             ]
         if not status_events:
             status_events = [
                 event
                 for event in acp_send_events
-                if str(event.get("fields", {}).get("kind", "")) == "agent_thought_chunk"
-                and str(event.get("fields", {}).get("source", "")) == "f31"
+                if _acp_send_kind(event)[0] == "agent_thought_chunk"
+                and _acp_send_kind(event)[1] == "f31"
             ]
         if not answer_events:
             answer_events = [
                 event
                 for event in acp_send_events
-                if str(event.get("fields", {}).get("kind", "")) == "agent_message_chunk"
+                if _is_text_answer_send(*_acp_send_kind(event))
+            ]
+        if not tool_events:
+            tool_events = [
+                event
+                for event in acp_send_events
+                if _is_tool_send(*_acp_send_kind(event))
+            ]
+        if not image_events:
+            image_events = [
+                event
+                for event in acp_send_events
+                if _is_image_send(*_acp_send_kind(event))
             ]
     elif acp_send_events:
         thought_events = [
             event
             for event in acp_send_events
-            if str(event.get("fields", {}).get("kind", "")) == "agent_thought_chunk"
-            and str(event.get("fields", {}).get("source", "")) != "f31"
+            if _acp_send_kind(event)[0] == "agent_thought_chunk"
+            and _acp_send_kind(event)[1] != "f31"
         ]
         status_events = [
             event
             for event in acp_send_events
-            if str(event.get("fields", {}).get("kind", "")) == "agent_thought_chunk"
-            and str(event.get("fields", {}).get("source", "")) == "f31"
+            if _acp_send_kind(event)[0] == "agent_thought_chunk"
+            and _acp_send_kind(event)[1] == "f31"
         ]
         answer_events = [
             event
             for event in acp_send_events
-            if str(event.get("fields", {}).get("kind", "")) == "agent_message_chunk"
+            if _is_text_answer_send(*_acp_send_kind(event))
+        ]
+        tool_events = [
+            event
+            for event in acp_send_events
+            if _is_tool_send(*_acp_send_kind(event))
+        ]
+        image_events = [
+            event
+            for event in acp_send_events
+            if _is_image_send(*_acp_send_kind(event))
         ]
     else:
         thought_events = []
         status_events = []
         answer_events = []
-    emit_events = thought_events + status_events + answer_events
+        tool_events = []
+        image_events = []
+    emit_events = thought_events + status_events + answer_events + tool_events + image_events
+    suppressed_drop_events = [
+        event
+        for event in presenter_drop_events
+        if str(event.get("fields", {}).get("reason", "")) in EXPECTED_DROP_REASONS
+    ]
+    unexpected_drop_events = [
+        event
+        for event in presenter_drop_events
+        if str(event.get("fields", {}).get("reason", "")) not in EXPECTED_DROP_REASONS
+    ]
     diff_events = [
         event
         for event in events
@@ -1468,6 +1695,85 @@ def analyze_turn(
         if end_status_chunks is not None
         else len(status_events)
     )
+    tool_acp_events = [
+        event
+        for event in acp_send_events
+        if str(event.get("fields", {}).get("kind", "")) in ("tool_call", "tool_call_update")
+    ]
+    tool_engine_events = [
+        event
+        for event in events
+        if event["kind"] in ("tool_call", "tool_call_update")
+    ]
+    image_acp_events = [
+        event
+        for event in acp_send_events
+        if str(event.get("fields", {}).get("kind", "")) == "agent_message_chunk"
+        and str(event.get("fields", {}).get("source", "")) == "image"
+    ]
+    image_engine_events = [
+        event for event in events if event["kind"] == "image"
+    ]
+    tool_call_chunks = len(tool_acp_events) or len(tool_engine_events)
+    tool_call_ids = [
+        str(event.get("fields", {}).get("messageId", "") or "")
+        for event in tool_events
+        if str(event.get("fields", {}).get("messageId", "") or "") not in ("", "-")
+    ]
+    if not tool_call_ids:
+        tool_call_ids = [
+            str(event.get("fields", {}).get("toolCallIdSuffix", "") or "")
+            for event in tool_engine_events
+            if str(event.get("fields", {}).get("toolCallIdSuffix", "") or "") not in ("", "-")
+        ]
+    tool_call_count = len(dict.fromkeys(tool_call_ids))
+    end_tool_calls = as_int(end_fields.get("toolCalls"))
+    if end_tool_calls is not None:
+        tool_call_count = max(tool_call_count, end_tool_calls)
+    image_chunks = len(image_acp_events) or len(image_events) or len(image_engine_events)
+    emitted_images = len({
+        str(event.get("fields", {}).get("imageKey", "") or "")
+        for event in image_acp_events
+        if str(event.get("fields", {}).get("imageKey", "") or "")
+    })
+    if emitted_images == 0:
+        emitted_images = len({
+            str(event.get("fields", {}).get("imageKey", "") or "")
+            for event in image_engine_events
+            if str(event.get("fields", {}).get("imageKey", "") or "")
+        })
+    if emitted_images == 0:
+        emitted_images = image_chunks
+    db_images_values = [
+        as_int((event.get("obs") or {}).get("images"), 0) or 0
+        for event in obs_events
+    ]
+    db_images = max(db_images_values) if db_images_values else 0
+    end_images = as_int(end_fields.get("images"))
+    if end_images is not None:
+        db_images = max(db_images, end_images)
+    if db_images == 0:
+        db_images = max(
+            [
+                as_int(event.get("fields", {}).get("images"), 0) or 0
+                for event in image_engine_events
+            ]
+            or [0]
+        )
+    tools_values = [
+        as_int((event.get("obs") or {}).get("tools"), 0) or 0
+        for event in obs_events
+    ]
+    read_tools = max(tools_values) if tools_values else 0
+    if read_tools == 0:
+        read_tools = max(
+            [
+                as_int(event.get("fields", {}).get("tools"), 0) or 0
+                for event in tool_engine_events
+            ]
+            or [0]
+        )
+    image_leaks = detect_base64_leaks(text)
     remy_lines_values = [
         _remy_status_count_from_obs(event.get("obs"))
         for event in obs_events
@@ -1535,6 +1841,8 @@ def analyze_turn(
         "consent": str(last_obs.get("consent", "0") or "0"),
         "elicit": str(last_obs.get("elicit", "0") or "0"),
         "remy_lines": remy_lines,
+        "tools": read_tools,
+        "images": db_images,
         "proto_decoded": proto_decoded,
         "proto_text": proto_text,
         "undecoded_fields": undecoded_display,
@@ -1543,7 +1851,8 @@ def analyze_turn(
         f"来源 {read_info['mode']}；pk={pk}；opt {opt_range}；rows={rows}；"
         f"act {read_info['act_progression']}；完整度 {read_info['comp']}；"
         f"目标 {read_info['goal']}；投递 {read_info['deliv']}；"
-        f"Remy 状态 {remy_lines} 行；等待输入 {read_info['wait']}；"
+        f"Remy 状态 {remy_lines} 行；工具 {read_tools} 个；图片 {db_images} 张；"
+        f"等待输入 {read_info['wait']}；"
         f"审批卡 {read_info['card']}；未解码字段 "
         f"{('、'.join(undecoded_display) if undecoded_display else '无')}"
     )
@@ -1553,9 +1862,15 @@ def analyze_turn(
         "agent_thought_chars": thought_chars,
         "agent_message_chunks": len(answer_events),
         "agent_message_chars": answer_chars,
+        "tool_calls": tool_call_count,
+        "tool_call_chunks": tool_call_chunks,
+        "image_chunks": image_chunks,
+        "emitted_images": emitted_images,
+        "db_images": db_images,
+        "suppressed_status_drops": len(suppressed_drop_events),
         "status_chunks": status_chunk_count,
         "status_chars": status_chars,
-        "presenter_drops": len(presenter_drop_events),
+        "presenter_drops": len(unexpected_drop_events),
         "holdback_flush_count": len(flush_events),
         "holdback_flush_chars": flush_chars,
         "session_request_permission_count": len(permission_events),
@@ -1566,18 +1881,26 @@ def analyze_turn(
     sent_info["summary"] = (
         f"agent_thought_chunk {len(thought_events)} 块 / {thought_chars} 字；"
         f"agent_message_chunk {len(answer_events)} 块 / {answer_chars} 字；"
+        f"工具调用 {tool_call_count} 个 / {tool_call_chunks} 次；"
+        f"图片 {emitted_images} 张 / {image_chunks} 块；"
         f"状态块 {status_chunk_count} 块 / {status_chars} 字；"
-        f"呈现器丢弃 {len(presenter_drop_events)} 次；"
+        f"f31 状态抑制 {len(suppressed_drop_events)} 条；"
+        f"呈现器丢弃 {len(unexpected_drop_events)} 次；"
         f"尾部暂留释放 {len(flush_events)} 次 / {flush_chars} 字；"
         f"session/request_permission {len(permission_events)} 次；"
         f"stopReason={stop_reason_cn(stop_reason)}（{stop_reason or '-'}）"
     )
 
     dropped: list[str] = [
-        "tool_call / tool_call_update：当前 ACP 只转发思考块与正文块，不发送结构化工具调用。",
         "plan：未作为结构化 plan 更新转发。",
-        "artifacts / attachments：当前链路未解码、未转发。",
+        "非图片 artifacts / attachments：未作为独立附件转发"
+        "（生成图片已作为 image 块转发，工具调用已作为 tool_call / tool_call_update 转发）。",
     ]
+    if suppressed_drop_events:
+        dropped.append(
+            f"f31 状态进度：已按策略抑制 {len(suppressed_drop_events)} 条"
+            "（仅保留 f21 思考，属于预期行为）。"
+        )
     if undecoded_display:
         dropped.append(
             "未解码 Protobuf 字段："
@@ -1591,14 +1914,14 @@ def analyze_turn(
             f"{silent.get('maxSilentGapActFrom')} → {silent.get('maxSilentGapActTo')}，"
             "期间没有新的思考/正文块。"
         )
-    if presenter_drop_events:
+    if unexpected_drop_events:
         dropped.append(
-            f"呈现器丢弃 {len(presenter_drop_events)} 个块："
+            f"呈现器丢弃 {len(unexpected_drop_events)} 个块："
             + "；".join(
                 translate_event(event, show_titles)
-                for event in presenter_drop_events[:3]
+                for event in unexpected_drop_events[:3]
             )
-            + ("…" if len(presenter_drop_events) > 3 else "")
+            + ("…" if len(unexpected_drop_events) > 3 else "")
         )
 
     timeline = build_timeline(events, show_titles)
@@ -1653,10 +1976,20 @@ def analyze_turn(
         "answer_chars": answer_chars,
         "status_chunks": status_chunk_count,
         "status_chars": status_chars,
-        "presenter_drops": len(presenter_drop_events),
+        "presenter_drops": len(unexpected_drop_events),
         "presenter_drop_details": [
-            translate_event(event, show_titles) for event in presenter_drop_events
+            translate_event(event, show_titles) for event in unexpected_drop_events
         ],
+        "suppressed_status_drops": len(suppressed_drop_events),
+        "suppressed_status_drop_details": [
+            translate_event(event, show_titles) for event in suppressed_drop_events
+        ],
+        "tool_calls": tool_call_count,
+        "tool_call_chunks": tool_call_chunks,
+        "image_chunks": image_chunks,
+        "db_images": db_images,
+        "emitted_images": emitted_images,
+        "image_leaks": image_leaks,
         "remy_lines": remy_lines,
         "layers": layers,
         "phase_changes": phase_changes,
@@ -1720,6 +2053,12 @@ def summarize_turn(turn: dict[str, Any]) -> dict[str, Any]:
         "thought_chars": turn["thought_chars"],
         "status_chunks": turn.get("status_chunks", 0),
         "presenter_drops": turn.get("presenter_drops", 0),
+        "suppressed_status_drops": turn.get("suppressed_status_drops", 0),
+        "tool_calls": turn.get("tool_calls", 0),
+        "tool_call_chunks": turn.get("tool_call_chunks", 0),
+        "image_chunks": turn.get("image_chunks", 0),
+        "db_images": turn.get("db_images", 0),
+        "emitted_images": turn.get("emitted_images", 0),
         "remy_lines": turn.get("remy_lines", 0),
         "has_layers": bool(turn.get("layers")),
         "send_ms": turn["send_ms"],
@@ -1811,7 +2150,31 @@ def list_turn_summaries(
             )
             summary["presenter_drops"] = max(
                 int(summary.get("presenter_drops") or 0),
-                int(meta.get("presenter_drop_count") or 0),
+                int(meta.get("unexpected_drop_count") or 0),
+            )
+            summary["suppressed_status_drops"] = max(
+                int(summary.get("suppressed_status_drops") or 0),
+                int(meta.get("suppressed_status_drop_count") or 0),
+            )
+            summary["tool_calls"] = max(
+                int(summary.get("tool_calls") or 0),
+                int(meta.get("tool_call_count") or 0),
+            )
+            summary["tool_call_chunks"] = max(
+                int(summary.get("tool_call_chunks") or 0),
+                int(meta.get("tool_call_chunk_count") or 0),
+            )
+            summary["db_images"] = max(
+                int(summary.get("db_images") or 0),
+                int(meta.get("db_image_count") or 0),
+            )
+            summary["emitted_images"] = max(
+                int(summary.get("emitted_images") or 0),
+                int(meta.get("emitted_image_count") or 0),
+            )
+            summary["image_chunks"] = max(
+                int(summary.get("image_chunks") or 0),
+                int(meta.get("image_chunk_count") or 0),
             )
             summary["remy_lines"] = max(
                 int(summary.get("remy_lines") or 0),
@@ -1895,6 +2258,8 @@ DIFF_DECISION_CN = {
 ACP_KIND_CN = {
     "agent_thought_chunk": "思考增量",
     "agent_message_chunk": "正文增量",
+    "tool_call": "工具调用",
+    "tool_call_update": "工具调用更新",
     "permission_request": "权限请求",
     "permission_response": "权限响应",
 }
@@ -2131,6 +2496,14 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
         "client_status_len": 0,
         "final_client_status": "",
         "presenter_drop_count": 0,
+        "suppressed_status_drop_count": 0,
+        "unexpected_drop_count": 0,
+        "tool_call_count": 0,
+        "tool_call_chunk_count": 0,
+        "db_image_count": 0,
+        "emitted_image_count": 0,
+        "image_chunk_count": 0,
+        "image_leaks": [],
         "engine_event_count": 0,
         "presenter_decision_count": 0,
         "final_remy_status_lines": 0,
@@ -2151,7 +2524,13 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
     assembled_status = 0
     assembled_thought_chunks = 0
     assembled_status_chunks = 0
+    assembled_tool_chunks = 0
+    assembled_tool_ids: list[str] = []
+    assembled_image_chunks = 0
+    assembled_image_keys: list[str] = []
     presenter_drops = 0
+    suppressed_drops = 0
+    unexpected_drops = 0
     presenter_decisions = 0
     engine_events = 0
     acp_send_events: list[dict[str, Any]] = []
@@ -2164,12 +2543,24 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
             f21 = as_int(ev.get("thoughtField21Count"))
             if f21 is not None and f21 > meta["thought_field21_count"]:
                 meta["thought_field21_count"] = f21
+            tool_count = as_int(ev.get("toolCallCount"))
+            if tool_count is not None and tool_count > meta["tool_call_count"]:
+                meta["tool_call_count"] = tool_count
+            image_count = as_int(ev.get("generatedImageCount"))
+            if image_count is not None and image_count > meta["db_image_count"]:
+                meta["db_image_count"] = image_count
         elif ev_type == "acp_send":
             acp_send_events.append(ev)
             kind = str(ev.get("kind") or "")
             text = str(ev.get("text") or "")
             if kind == "agent_message_chunk":
-                assembled_answer += len(text)
+                if str(ev.get("source") or "") == "image":
+                    assembled_image_chunks += 1
+                    image_key = str(ev.get("imageKey") or "")
+                    if image_key:
+                        assembled_image_keys.append(image_key)
+                else:
+                    assembled_answer += len(text)
             elif kind == "agent_thought_chunk":
                 if str(ev.get("source") or "") == "f31":
                     assembled_status += len(text)
@@ -2177,12 +2568,21 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
                 else:
                     assembled_thoughts += len(text)
                     assembled_thought_chunks += 1
+            elif kind in ("tool_call", "tool_call_update"):
+                assembled_tool_chunks += 1
+                tool_call_id = str(ev.get("toolCallId") or "")
+                if tool_call_id:
+                    assembled_tool_ids.append(tool_call_id)
         elif ev_type == "engine_event":
             engine_events += 1
         elif ev_type == "presenter_decision":
             presenter_decisions += 1
             if str(ev.get("action") or "") == "drop":
                 presenter_drops += 1
+                if str(ev.get("reason") or "") in EXPECTED_DROP_REASONS:
+                    suppressed_drops += 1
+                else:
+                    unexpected_drops += 1
                 if str(ev.get("stream") or "") == "thought":
                     dropped_thought_decisions.append(
                         {
@@ -2199,6 +2599,9 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
     meta["engine_event_count"] = engine_events
     meta["presenter_decision_count"] = presenter_decisions
     meta["presenter_drop_count"] = presenter_drops
+    meta["suppressed_status_drop_count"] = suppressed_drops
+    meta["unexpected_drop_count"] = unexpected_drops
+    meta["image_leaks"] = detect_base64_leaks(events)
     meta["post_answer_thought"] = bool(find_post_answer_thoughts(acp_send_events))
     meta["started_at"] = ensure_utc_iso(
         (begin or events[0]).get("ts") if events else ""
@@ -2247,7 +2650,36 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
         meta["status_chunk_count"] = as_int(end.get("statusChunkCount"), 0) or 0
         meta["final_client_status"] = str(end.get("finalClientStatus") or "")
         meta["client_status_len"] = len(meta["final_client_status"])
-        meta["presenter_drop_count"] = as_int(end.get("presenterDropCount"), 0) or 0
+        meta["presenter_drop_count"] = as_int(
+            end.get("presenterDropCount"), presenter_drops
+        ) or presenter_drops
+        meta["unexpected_drop_count"] = max(
+            0, meta["presenter_drop_count"] - suppressed_drops
+        )
+        end_tool_calls = as_int(end.get("toolCallCount"))
+        if end_tool_calls is not None:
+            meta["tool_call_count"] = max(
+                meta["tool_call_count"], end_tool_calls
+            )
+        else:
+            meta["tool_call_count"] = max(
+                meta["tool_call_count"], len(set(assembled_tool_ids))
+            )
+        meta["tool_call_chunk_count"] = as_int(
+            end.get("toolCallChunkCount"), assembled_tool_chunks
+        ) or assembled_tool_chunks
+        end_db_images = as_int(end.get("dbImageCount"))
+        if end_db_images is not None:
+            meta["db_image_count"] = max(meta["db_image_count"], end_db_images)
+        assembled_emitted_images = (
+            len(set(assembled_image_keys)) or assembled_image_chunks
+        )
+        meta["emitted_image_count"] = as_int(
+            end.get("emittedImageCount"), assembled_emitted_images
+        ) or assembled_emitted_images
+        meta["image_chunk_count"] = as_int(
+            end.get("imageChunkCount"), assembled_image_chunks
+        ) or assembled_image_chunks
         final_remy = end.get("finalRemyStatusLines")
         meta["final_remy_status_lines"] = _count_lines(final_remy)
         meta["final_remy_status_text"] = _lines_text(final_remy)
@@ -2300,6 +2732,17 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
         meta["thought_chunk_count"] = assembled_thought_chunks
         meta["status_chunk_count"] = assembled_status_chunks
         meta["client_status_len"] = assembled_status
+        meta["tool_call_count"] = max(
+            meta["tool_call_count"], len(set(assembled_tool_ids))
+        )
+        meta["tool_call_chunk_count"] = assembled_tool_chunks
+        meta["emitted_image_count"] = (
+            len(set(assembled_image_keys)) or assembled_image_chunks
+        )
+        meta["image_chunk_count"] = assembled_image_chunks
+        meta["presenter_drop_count"] = presenter_drops
+        meta["suppressed_status_drop_count"] = suppressed_drops
+        meta["unexpected_drop_count"] = unexpected_drops
     with _TRACE_META_LOCK:
         _TRACE_META_CACHE[key] = (sig, dict(meta))
     return meta
@@ -2431,6 +2874,8 @@ def find_post_answer_thoughts(
     for send in acp_sends or []:
         kind = str(send.get("kind") or "")
         if kind == "agent_message_chunk":
+            if str(send.get("source") or "") == "image":
+                continue
             seen_answer = True
         elif kind == "agent_thought_chunk":
             if str(send.get("source") or "") == "f31":
@@ -2798,8 +3243,15 @@ def detect_trace_anomalies(
 
     if final:
         mismatch = exact is False or (exact is None and db_answer != client_answer)
+        pure_image_turn = (
+            not db_answer
+            and not client_answer
+            and int(comparison.get("emitted_image_count") or 0) > 0
+        )
         if mismatch:
-            if db_answer.startswith(client_answer) and len(client_answer) < len(db_answer):
+            if pure_image_turn:
+                mismatch = False
+            elif db_answer.startswith(client_answer) and len(client_answer) < len(db_answer):
                 missing = db_answer[len(client_answer):]
                 detail = (
                     f"正文不一致（DB 读到 {db_len} 字，但发给 T3 拼出 {client_len} 字）："
@@ -2816,14 +3268,15 @@ def detect_trace_anomalies(
                     f"正文不一致（DB 读到 {db_len} 字，但发给 T3 拼出 {client_len} 字）："
                     "内容存在改写或重排，详见下方并排对比。"
                 )
-            anomalies.append(
-                {
-                    "severity": "error",
-                    "code": "answer_mismatch",
-                    "title": "正文不一致",
-                    "detail": detail,
-                }
-            )
+            if mismatch:
+                anomalies.append(
+                    {
+                        "severity": "error",
+                        "code": "answer_mismatch",
+                        "title": "正文不一致",
+                        "detail": detail,
+                    }
+                )
         if not comparison.get("thoughts_glued") and comparison.get(
             "thought_order_drift"
         ) and comparison.get(
@@ -3098,6 +3551,77 @@ def detect_trace_anomalies(
                     ),
                 }
             )
+
+    status_chunk_count = int(comparison.get("status_chunk_count") or 0)
+    final_client_status = str(comparison.get("final_client_status") or "")
+    if status_chunk_count > 0 or final_client_status.strip():
+        anomalies.append(
+            {
+                "severity": "warn",
+                "code": "f31_status_should_be_suppressed",
+                "title": "f31 状态块泄露到客户端",
+                "detail": (
+                    f"新管道应完全抑制 f31 状态；statusChunkCount={status_chunk_count}，"
+                    f"finalClientStatus 长度={len(final_client_status)}。"
+                ),
+            }
+        )
+
+    # suppressed_f31_status is expected behavior, never an anomaly.
+    image_leaks = comparison.get("image_leaks") or []
+    if image_leaks:
+        anomalies.append(
+            {
+                "severity": "error",
+                "code": "image_base64_leak",
+                "title": "内容抓包/日志疑似泄漏图片 base64",
+                "detail": (
+                    "检测到图片原始数据："
+                    + "；".join(str(item) for item in image_leaks[:3])
+                    + "。TurnTrace/TurnLog 只应保留 imageKey/mimeType/byteSize/renderMode 等元数据。"
+                ),
+            }
+        )
+    db_image_count = int(comparison.get("db_image_count") or 0)
+    emitted_image_count = int(comparison.get("emitted_image_count") or 0)
+    if db_image_count > 0 and emitted_image_count == 0:
+        anomalies.append(
+            {
+                "severity": "error",
+                "code": "image_not_emitted",
+                "title": "生成图片未转发给客户端",
+                "detail": (
+                    f"DB 读到 {db_image_count} 张生成图片，"
+                    "但 T3 未收到任何图片块（emittedImageCount=0）。"
+                ),
+            }
+        )
+    elif db_image_count > emitted_image_count:
+        anomalies.append(
+            {
+                "severity": "warn",
+                "code": "image_count_mismatch",
+                "title": "生成图片数量不一致",
+                "detail": (
+                    f"DB 读到 {db_image_count} 张生成图片，"
+                    f"但仅发出 {emitted_image_count} 张。"
+                ),
+            }
+        )
+    tool_call_count = int(comparison.get("tool_call_count") or 0)
+    tool_call_chunk_count = int(comparison.get("tool_call_chunk_count") or 0)
+    if tool_call_count > 0 and tool_call_chunk_count == 0:
+        anomalies.append(
+            {
+                "severity": "warn",
+                "code": "tool_call_not_emitted",
+                "title": "工具调用未转发给客户端",
+                "detail": (
+                    f"DB 读到 {tool_call_count} 个工具调用，"
+                    "但未发出任何 tool_call / tool_call_update。"
+                ),
+            }
+        )
     return anomalies
 
 
@@ -3146,6 +3670,7 @@ def build_paired_steps(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "has_send": False,
             "has_holdback": False,
             "has_drop": False,
+            "has_expected_drop": False,
             "has_diff": bool(
                 (observation or {}).get("is_diff") or frame.get("is_diff")
             ),
@@ -3221,8 +3746,14 @@ def build_paired_steps(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 steps.append(current)
             current["presenter_decisions"].append(frame)
             if str(frame.get("action") or "") == "drop":
-                current["has_drop"] = True
-                current["is_anomaly"] = True
+                expected = (
+                    str(frame.get("reason") or "") in EXPECTED_DROP_REASONS
+                )
+                if expected:
+                    current["has_expected_drop"] = True
+                else:
+                    current["has_drop"] = True
+                    current["is_anomaly"] = True
             for stream in frame.get("streams") or []:
                 if stream not in current["streams"]:
                     current["streams"].append(stream)
@@ -3291,9 +3822,15 @@ def analyze_trace(
     presenter_decisions: list[dict[str, Any]] = []
     prev_answer = ""
     prev_thoughts: list[str] = []
+    prev_tool_count = 0
+    prev_image_count = 0
     client_answer = ""
     client_thoughts = ""
     client_status = ""
+    client_image_keys: list[str] = []
+    client_tool_ids: list[str] = []
+    tool_call_send_count = 0
+    image_send_count = 0
     last_thought_message_id: str | None = None
     last_status_message_id: str | None = None
     client_thoughts_raw_len = 0
@@ -3375,6 +3912,14 @@ def analyze_trace(
                 or thoughts_diff["changed"]
             ):
                 streams.append("thought")
+            obs_tool_count = as_int(ev.get("toolCallCount"), 0) or 0
+            if obs_tool_count > prev_tool_count:
+                streams.append("toolCall")
+            prev_tool_count = obs_tool_count
+            obs_image_count = as_int(ev.get("generatedImageCount"), 0) or 0
+            if obs_image_count > prev_image_count:
+                streams.append("image")
+            prev_image_count = obs_image_count
             if not streams:
                 streams.append("control")
             is_diff = (
@@ -3399,6 +3944,12 @@ def analyze_trace(
                 parts.append(f"Remy 状态 {remy_count} 行")
             if ev.get("goalStatus") not in (None, ""):
                 parts.append(f"目标 {ev.get('goalStatus')}")
+            tool_call_count_obs = as_int(ev.get("toolCallCount"))
+            if tool_call_count_obs:
+                parts.append(f"工具调用 {tool_call_count_obs}")
+            generated_image_count_obs = as_int(ev.get("generatedImageCount"))
+            if generated_image_count_obs:
+                parts.append(f"图片 {generated_image_count_obs}")
             if _as_bool(ev.get("hasElicitationsBlock")):
                 parts.append("追问块")
             if _as_bool(ev.get("browserWaitingForUser")):
@@ -3417,6 +3968,8 @@ def analyze_trace(
                     "answer_change_kind": answer_kind,
                     "thought_change_kind": thought_kind,
                     "thought_field21_count": thought_field21_count,
+                    "tool_call_count": obs_tool_count,
+                    "generated_image_count": obs_image_count,
                     "answer_diff": answer_diff,
                     "thoughts_diff": thoughts_diff,
                     "streams": streams,
@@ -3434,6 +3987,8 @@ def analyze_trace(
                     "answer_change_kind": answer_kind,
                     "thought_change_kind": thought_kind,
                     "thought_field21_count": thought_field21_count,
+                    "tool_call_count": obs_tool_count,
+                    "generated_image_count": obs_image_count,
                     "answer_diff": answer_diff,
                     "thoughts_diff": thoughts_diff,
                 }
@@ -3596,7 +4151,14 @@ def analyze_trace(
             reflowed = _as_bool(ev.get("reflowed"))
             stream_cn = PRESENTER_STREAM_CN.get(stream, stream or "未知")
             reason_cn = PRESENTER_DROP_REASON_CN.get(reason, reason or "未知")
-            if action == "drop":
+            expected_drop = action == "drop" and reason in EXPECTED_DROP_REASONS
+            if expected_drop:
+                summary_text = (
+                    f"呈现器抑制{stream_cn}块（原因：{reason_cn}）："
+                    f"{text_len} 字，来源 {source or '-'}，客户端 {client or '-'}，"
+                    f"id={message_id or '-'}（预期行为）"
+                )
+            elif action == "drop":
                 summary_text = (
                     f"⚠️ 呈现器丢弃{stream_cn}块（原因：{reason_cn}）："
                     f"{text_len} 字，来源 {source or '-'}，客户端 {client or '-'}，"
@@ -3632,9 +4194,11 @@ def analyze_trace(
                     "data": ev,
                     "summary": summary_text,
                     "streams": [
-                        stream if stream in ("answer", "thought", "status") else "control"
+                        stream
+                        if stream in ("answer", "thought", "status", "toolCall", "image")
+                        else "control"
                     ],
-                    "is_diff": action == "drop",
+                    "is_diff": action == "drop" and not expected_drop,
                 }
             )
             frames.append(frame)
@@ -3655,6 +4219,7 @@ def analyze_trace(
                     "text_len": text_len,
                     "cumulative_len": cumulative_len,
                     "reflowed": reflowed,
+                    "expected_drop": expected_drop,
                 }
             )
             continue
@@ -3669,6 +4234,8 @@ def analyze_trace(
                 else None
             )
             is_status = kind == "agent_thought_chunk" and source == "f31"
+            is_tool_send = kind in ("tool_call", "tool_call_update")
+            is_image_send = kind == "agent_message_chunk" and source == "image"
             delta_len = as_int(ev.get("deltaLen"), len(text))
             if delta_len is None:
                 delta_len = len(text)
@@ -3688,7 +4255,17 @@ def analyze_trace(
             latency_ms = None
             if ts_ms is not None and obs_ts is not None:
                 latency_ms = max(0, int(round((ts_ms - obs_ts) * 1000)))
-            if kind == "agent_message_chunk":
+            if is_image_send:
+                image_key = str(ev.get("imageKey") or "")
+                if image_key and image_key not in client_image_keys:
+                    client_image_keys.append(image_key)
+                image_send_count += 1
+            elif is_tool_send:
+                tool_call_id = str(ev.get("toolCallId") or "")
+                if tool_call_id and tool_call_id not in client_tool_ids:
+                    client_tool_ids.append(tool_call_id)
+                tool_call_send_count += 1
+            elif kind == "agent_message_chunk":
                 client_answer += text
             elif kind == "agent_thought_chunk":
                 if is_status:
@@ -3711,7 +4288,11 @@ def analyze_trace(
                     client_thoughts_raw_len += len(text)
             cumulative_matches = None
             if cumulative_len is not None:
-                if kind == "agent_message_chunk":
+                if is_tool_send:
+                    actual = cumulative_len
+                elif is_image_send:
+                    actual = 0
+                elif kind == "agent_message_chunk":
                     actual = len(client_answer)
                 elif kind == "agent_thought_chunk":
                     actual = (
@@ -3724,13 +4305,35 @@ def analyze_trace(
                 cumulative_matches = actual == cumulative_len
             if is_status:
                 streams = ["status"]
+            elif is_tool_send:
+                streams = ["toolCall"]
+            elif is_image_send:
+                streams = ["image"]
             elif kind == "agent_thought_chunk":
                 streams = ["thought"]
             elif kind == "agent_message_chunk":
                 streams = ["answer"]
             else:
                 streams = ["control"]
-            if is_status:
+            if is_tool_send:
+                parts = [
+                    f"发给 T3 #{seq if seq is not None else '-'} {kind}"
+                    f"（source={source or '-'}）：id={ev.get('toolCallId') or '-'}，"
+                    f"类型 {tool_kind_cn(ev.get('toolKind'))}（{ev.get('toolKind') or '-'}），"
+                    f"状态 {tool_status_cn(ev.get('status'))}（{ev.get('status') or '-'}），"
+                    f"累计发送 {ev.get('toolCallChunkCount', '-')} 次"
+                ]
+            elif is_image_send:
+                parts = [
+                    f"发给 T3 #{seq if seq is not None else '-'} 图片块"
+                    f"（agent_message_chunk，source=image）：imageKey={ev.get('imageKey') or '-'}，"
+                    f"mimeType={ev.get('mimeType') or '-'}，"
+                    f"大小 {ev.get('byteSize', '-')} 字节，"
+                    f"渲染模式 {image_render_mode_cn(ev.get('renderMode'))}"
+                    f"（{ev.get('renderMode') or '-'}），"
+                    f"累计图片 {ev.get('imageChunkCount', '-')} 张"
+                ]
+            elif is_status:
                 parts = [
                     f"发给 T3 #{seq if seq is not None else '-'} 状态增量"
                     f"（agent_thought_chunk，source=f31）：增量 {delta_len} 字"
@@ -3739,11 +4342,11 @@ def analyze_trace(
                 parts = [
                     f"发给 T3 #{seq if seq is not None else '-'} {kind or '未知'}：增量 {delta_len} 字"
                 ]
-            if source and not is_status:
+            if source and not is_status and not is_tool_send and not is_image_send:
                 parts.append(f"source={source}")
-            if cumulative_len is not None:
+            if cumulative_len is not None and not is_tool_send and not is_image_send:
                 parts.append(f"累计 {cumulative_len} 字")
-            if kind == "agent_message_chunk":
+            if kind == "agent_message_chunk" and not is_image_send:
                 parts.append(f"T3 拼接正文共 {len(client_answer)} 字")
             elif is_status:
                 parts.append(f"T3 拼接状态共 {len(client_status)} 字")
@@ -3765,6 +4368,8 @@ def analyze_trace(
                     "kind": kind,
                     "source": source,
                     "is_status": is_status,
+                    "is_tool": is_tool_send,
+                    "is_image": is_image_send,
                     "message_id": message_id,
                     "data": ev,
                     "summary": "；".join(parts),
@@ -3786,12 +4391,23 @@ def analyze_trace(
                 "kind": kind,
                 "source": source,
                 "is_status": is_status,
+                "is_tool": is_tool_send,
+                "is_image": is_image_send,
                 "text": text,
                 "delta_len": delta_len,
                 "cumulative_len": cumulative_len,
                 "reflowed": reflowed,
                 "obs_seq": obs_seq,
                 "message_id": message_id,
+                "tool_call_id": ev.get("toolCallId"),
+                "tool_kind": ev.get("toolKind"),
+                "status": ev.get("status"),
+                "tool_call_chunk_count": ev.get("toolCallChunkCount"),
+                "mime_type": ev.get("mimeType"),
+                "byte_size": ev.get("byteSize"),
+                "image_key": ev.get("imageKey"),
+                "render_mode": ev.get("renderMode"),
+                "image_chunk_count": ev.get("imageChunkCount"),
                 "latency_ms": latency_ms,
                 "client_answer_len": len(client_answer),
                 "client_thoughts_len": len(client_thoughts),
@@ -3875,10 +4491,21 @@ def analyze_trace(
                 and item.get("source") == "f31"
             )
             computed_drop_count = sum(
-                1 for item in presenter_decisions if item.get("action") == "drop"
+                1
+                for item in presenter_decisions
+                if item.get("action") == "drop"
+                and item.get("reason") not in EXPECTED_DROP_REASONS
+            )
+            computed_suppressed_drop_count = sum(
+                1
+                for item in presenter_decisions
+                if item.get("action") == "drop"
+                and item.get("reason") in EXPECTED_DROP_REASONS
             )
             end_status_chunks = as_int(ev.get("statusChunkCount"))
             end_drop_count = as_int(ev.get("presenterDropCount"))
+            if end_drop_count is not None:
+                end_drop_count = max(0, end_drop_count - computed_suppressed_drop_count)
             final_client_status = str(ev.get("finalClientStatus") or client_status)
             final_remy_raw = ev.get("finalRemyStatusLines")
             if final_remy_raw is None:
@@ -3919,6 +4546,7 @@ def analyze_trace(
                 f"{end_status_chunks if end_status_chunks is not None else computed_status_chunks}，"
                 f"呈现器丢弃 "
                 f"{end_drop_count if end_drop_count is not None else computed_drop_count}"
+                f"，f31 状态抑制 {computed_suppressed_drop_count}"
             )
             frame = frame_common(ev, elapsed)
             frame.update(
@@ -3926,7 +4554,7 @@ def analyze_trace(
                     "type": "turn_end",
                     "data": ev,
                     "summary": summary_text,
-                    "streams": ["answer", "thought"],
+                    "streams": ["answer", "thought", "toolCall", "image"],
                     "is_diff": answer_exact_match is False
                     or thought_consistency["glued"]
                     or (
@@ -3965,6 +4593,12 @@ def analyze_trace(
                     if end_drop_count is not None
                     else computed_drop_count
                 ),
+                "suppressedStatusDropCount": computed_suppressed_drop_count,
+                "toolCallCount": as_int(ev.get("toolCallCount")),
+                "toolCallChunkCount": as_int(ev.get("toolCallChunkCount")),
+                "dbImageCount": as_int(ev.get("dbImageCount")),
+                "emittedImageCount": as_int(ev.get("emittedImageCount")),
+                "imageChunkCount": as_int(ev.get("imageChunkCount")),
                 "finalRemyStatusLines": final_remy_status_lines,
                 "finalRemyStatusText": final_remy_status_text,
                 "finalGoalStatus": final_goal_status,
@@ -3976,7 +4610,9 @@ def analyze_trace(
             continue
 
     computed_answer_chunks = sum(
-        1 for item in acp_sends if item.get("kind") == "agent_message_chunk"
+        1
+        for item in acp_sends
+        if item.get("kind") == "agent_message_chunk" and not item.get("is_image")
     )
     computed_thought_chunks = sum(
         1
@@ -3993,6 +4629,31 @@ def analyze_trace(
     computed_reflows = sum(1 for item in acp_sends if item.get("reflowed"))
     if computed_reflows == 0:
         computed_reflows = sum(1 for item in diff_decisions if item.get("kind") == "reflow")
+    computed_tool_call_chunks = sum(
+        1 for item in acp_sends if item.get("is_tool")
+    )
+    computed_tool_call_count = len(client_tool_ids) or computed_tool_call_chunks
+    computed_image_chunks = sum(1 for item in acp_sends if item.get("is_image"))
+    computed_emitted_images = len(client_image_keys) or computed_image_chunks
+    computed_db_images = max(
+        [
+            as_int(obs.get("generated_image_count"), 0) or 0
+            for obs in observations
+        ]
+        or [0]
+    )
+    computed_suppressed_drops = sum(
+        1
+        for item in presenter_decisions
+        if item.get("action") == "drop"
+        and item.get("reason") in EXPECTED_DROP_REASONS
+    )
+    computed_unexpected_drops = sum(
+        1
+        for item in presenter_decisions
+        if item.get("action") == "drop"
+        and item.get("reason") not in EXPECTED_DROP_REASONS
+    )
 
     if turn_end_info is not None:
         db_answer = turn_end_info["finalDbAnswer"]
@@ -4013,6 +4674,7 @@ def analyze_trace(
         thought_chunks_for_consistency = computed_thought_chunks
         status_chunk_count = turn_end_info["statusChunkCount"]
         presenter_drop_count = turn_end_info["presenterDropCount"]
+        suppressed_status_drop_count = computed_suppressed_drops
         client_status_final = turn_end_info["finalClientStatus"]
         final_remy_status_lines = turn_end_info["finalRemyStatusLines"]
         final_remy_status_text = turn_end_info["finalRemyStatusText"]
@@ -4048,6 +4710,26 @@ def analyze_trace(
             if turn_end_info["finalOperationCount"] is not None
             else last_obs_event.get("operationCount")
         )
+        tool_call_count = max(
+            turn_end_info["toolCallCount"] or 0,
+            computed_tool_call_count,
+        )
+        tool_call_chunk_count = max(
+            turn_end_info["toolCallChunkCount"] or 0,
+            computed_tool_call_chunks,
+        )
+        db_image_count = max(
+            turn_end_info["dbImageCount"] or 0,
+            computed_db_images,
+        )
+        emitted_image_count = max(
+            turn_end_info["emittedImageCount"] or 0,
+            computed_emitted_images,
+        )
+        image_chunk_count = max(
+            turn_end_info["imageChunkCount"] or 0,
+            computed_image_chunks,
+        )
         final = True
     else:
         db_answer = prev_answer
@@ -4059,9 +4741,13 @@ def analyze_trace(
         thought_chunks_count = computed_thought_chunks
         thought_chunks_for_consistency = computed_thought_chunks
         status_chunk_count = computed_status_chunks
-        presenter_drop_count = sum(
-            1 for item in presenter_decisions if item.get("action") == "drop"
-        )
+        presenter_drop_count = computed_unexpected_drops
+        suppressed_status_drop_count = computed_suppressed_drops
+        tool_call_count = computed_tool_call_count
+        tool_call_chunk_count = computed_tool_call_chunks
+        db_image_count = computed_db_images
+        emitted_image_count = computed_emitted_images
+        image_chunk_count = computed_image_chunks
         client_status_final = client_status
         final_remy_status_lines = _remy_status_count_from_obs(last_obs_event)
         final_remy_status_text = _lines_text(last_obs_event.get("remyStatusLines"))
@@ -4193,6 +4879,13 @@ def analyze_trace(
         "statusChunkCount": status_chunk_count,
         "presenter_drop_count": presenter_drop_count,
         "presenterDrops": presenter_drop_count,
+        "suppressed_status_drop_count": suppressed_status_drop_count,
+        "tool_call_count": tool_call_count,
+        "tool_call_chunk_count": tool_call_chunk_count,
+        "db_image_count": db_image_count,
+        "emitted_image_count": emitted_image_count,
+        "image_chunk_count": image_chunk_count,
+        "image_leaks": detect_base64_leaks(events),
         "client_status": client_status_final,
         "finalClientStatus": client_status_final,
         "final_remy_status_lines": final_remy_status_lines,
@@ -4253,6 +4946,13 @@ def analyze_trace(
         "statusChunkCount": status_chunk_count,
         "presenter_drop_count": presenter_drop_count,
         "presenterDrops": presenter_drop_count,
+        "suppressed_status_drop_count": suppressed_status_drop_count,
+        "tool_call_count": tool_call_count,
+        "tool_call_chunk_count": tool_call_chunk_count,
+        "db_image_count": db_image_count,
+        "emitted_image_count": emitted_image_count,
+        "image_chunk_count": image_chunk_count,
+        "image_leaks": detect_base64_leaks(events),
         "final_client_status": client_status_final,
         "finalClientStatus": client_status_final,
         "final_remy_status_lines": final_remy_status_lines,
@@ -4422,7 +5122,15 @@ def summarize_trace_only(entry: dict[str, Any]) -> dict[str, Any]:
         "answer_chunks": int(meta.get("answer_chunk_count") or 0),
         "thought_chunks": int(meta.get("thought_chunk_count") or 0),
         "status_chunks": int(meta.get("status_chunk_count") or 0),
-        "presenter_drops": int(meta.get("presenter_drop_count") or 0),
+        "presenter_drops": int(meta.get("unexpected_drop_count") or 0),
+        "suppressed_status_drops": int(
+            meta.get("suppressed_status_drop_count") or 0
+        ),
+        "tool_calls": int(meta.get("tool_call_count") or 0),
+        "tool_call_chunks": int(meta.get("tool_call_chunk_count") or 0),
+        "db_images": int(meta.get("db_image_count") or 0),
+        "emitted_images": int(meta.get("emitted_image_count") or 0),
+        "image_chunks": int(meta.get("image_chunk_count") or 0),
         "remy_lines": int(meta.get("final_remy_status_lines") or 0),
         "client_adapter": meta.get("client_adapter") or "",
         "has_layers": False,
@@ -4481,6 +5189,24 @@ def attach_trace_to_turn(
     )
     turn["presenter_drops"] = int(
         trace["comparison"].get("presenter_drop_count") or 0
+    )
+    turn["suppressed_status_drops"] = int(
+        trace["comparison"].get("suppressed_status_drop_count") or 0
+    )
+    turn["tool_calls"] = int(
+        trace["comparison"].get("tool_call_count") or 0
+    )
+    turn["tool_call_chunks"] = int(
+        trace["comparison"].get("tool_call_chunk_count") or 0
+    )
+    turn["db_images"] = int(
+        trace["comparison"].get("db_image_count") or 0
+    )
+    turn["emitted_images"] = int(
+        trace["comparison"].get("emitted_image_count") or 0
+    )
+    turn["image_chunks"] = int(
+        trace["comparison"].get("image_chunk_count") or 0
     )
     turn["remy_lines"] = int(
         trace["comparison"].get("final_remy_status_lines") or 0
@@ -4551,6 +5277,14 @@ def build_trace_only_turn(
         "status_chunks": int(summary.get("status_chunk_count") or 0),
         "status_chars": len(str(comparison.get("final_client_status") or "")),
         "presenter_drops": int(summary.get("presenter_drop_count") or 0),
+        "suppressed_status_drops": int(
+            summary.get("suppressed_status_drop_count") or 0
+        ),
+        "tool_calls": int(summary.get("tool_call_count") or 0),
+        "tool_call_chunks": int(summary.get("tool_call_chunk_count") or 0),
+        "db_images": int(summary.get("db_image_count") or 0),
+        "emitted_images": int(summary.get("emitted_image_count") or 0),
+        "image_chunks": int(summary.get("image_chunk_count") or 0),
         "remy_lines": int(summary.get("final_remy_status_lines") or 0),
         "client_adapter": summary.get("client_adapter") or "",
         "has_layers": False,
@@ -4591,6 +5325,14 @@ def build_trace_only_turn(
             "status_chunks": int(summary.get("status_chunk_count") or 0),
             "status_chars": len(str(comparison.get("final_client_status") or "")),
             "presenter_drops": int(summary.get("presenter_drop_count") or 0),
+            "suppressed_status_drops": int(
+                summary.get("suppressed_status_drop_count") or 0
+            ),
+            "tool_calls": int(summary.get("tool_call_count") or 0),
+            "tool_call_chunks": int(summary.get("tool_call_chunk_count") or 0),
+            "db_images": int(summary.get("db_image_count") or 0),
+            "emitted_images": int(summary.get("emitted_image_count") or 0),
+            "image_chunks": int(summary.get("image_chunk_count") or 0),
             "holdback_flush_count": 0,
             "holdback_flush_chars": 0,
             "session_request_permission_count": 0,
@@ -4960,9 +5702,12 @@ def print_trace_report(trace: dict[str, Any]) -> None:
     print(
         f"发送包数   : 正文 {comparison.get('answer_chunk_count', 0)} / "
         f"思考 {comparison.get('thought_chunk_count', 0)} / "
-        f"状态 {comparison.get('status_chunk_count', 0)}，"
+        f"状态 {comparison.get('status_chunk_count', 0)} / "
+        f"工具 {comparison.get('tool_call_count', 0)}（{comparison.get('tool_call_chunk_count', 0)} 次） / "
+        f"图片 {comparison.get('emitted_image_count', 0)}/{comparison.get('db_image_count', 0)} 张，"
         f"重排 {comparison.get('reflow_count', 0)} 次，"
-        f"呈现器丢弃 {comparison.get('presenter_drop_count', 0)} 次"
+        f"呈现器丢弃 {comparison.get('presenter_drop_count', 0)} 次，"
+        f"f31 状态抑制 {comparison.get('suppressed_status_drop_count', 0)} 条"
     )
     reflow_n = int(comparison.get("reflow_count") or 0)
     print(
@@ -5023,6 +5768,16 @@ def print_trace_report(trace: dict[str, Any]) -> None:
                 + (
                     f"，f21={data.get('thoughtField21Count')}"
                     if as_int(data.get("thoughtField21Count")) not in (None, 0)
+                    else ""
+                )
+                + (
+                    f"，工具调用 {data.get('toolCallCount')}"
+                    if as_int(data.get("toolCallCount")) not in (None, 0)
+                    else ""
+                )
+                + (
+                    f"，图片 {data.get('generatedImageCount')}"
+                    if as_int(data.get("generatedImageCount")) not in (None, 0)
                     else ""
                 )
                 + (
@@ -5100,7 +5855,13 @@ def print_trace_report(trace: dict[str, Any]) -> None:
             )
         elif frame_type == "presenter_decision":
             action = str(frame.get("action") or "")
-            if action == "drop":
+            expected_drop = (
+                action == "drop"
+                and str(frame.get("reason") or "") in EXPECTED_DROP_REASONS
+            )
+            if expected_drop:
+                icon = "ℹ️ 呈现器抑制"
+            elif action == "drop":
                 icon = "⛔ 呈现器丢弃"
             else:
                 icon = "🎯 呈现器发送"
@@ -5133,14 +5894,37 @@ def print_trace_report(trace: dict[str, Any]) -> None:
                 f"reflowed={data.get('reflowed')}，obsSeq={data.get('obsSeq')}，"
                 f"延迟={frame.get('latency_ms')}ms{message_suffix}{source_suffix}"
             )
-            print_exact_text_block(str(data.get("text") or ""))
+            if frame.get("is_tool"):
+                print(
+                    f"    toolCallId={data.get('toolCallId')}，"
+                    f"toolKind={data.get('toolKind')}，"
+                    f"status={data.get('status')}，"
+                    f"toolCallChunkCount={data.get('toolCallChunkCount')}"
+                )
+            elif frame.get("is_image"):
+                print(
+                    f"    imageKey={data.get('imageKey')}，"
+                    f"mimeType={data.get('mimeType')}，"
+                    f"byteSize={data.get('byteSize')}，"
+                    f"renderMode={data.get('renderMode')}，"
+                    f"imageChunkCount={data.get('imageChunkCount')}"
+                )
+            else:
+                print_exact_text_block(str(data.get("text") or ""))
         elif frame_type == "turn_end":
             print(f"+{elapsed}ms（本机 {wall}，间隔 +{gap}ms）🏁 {frame.get('summary')}")
             data = frame.get("data") or {}
-            if data.get("finalClientStatus") or data.get("finalRemyStatusLines"):
+            if (
+                data.get("finalClientStatus")
+                or data.get("finalRemyStatusLines")
+                or data.get("toolCallCount") is not None
+                or data.get("dbImageCount") is not None
+            ):
                 print(
                     f"    最终状态块={data.get('statusChunkCount', '-')}，"
                     f"呈现器丢弃={data.get('presenterDropCount', '-')}，"
+                    f"工具调用={data.get('toolCallCount', '-')}，"
+                    f"图片={data.get('emittedImageCount', '-')}/{data.get('dbImageCount', '-')}，"
                     f"最终状态 {len(str(data.get('finalClientStatus') or ''))} 字，"
                     f"Remy 状态 {_count_lines(data.get('finalRemyStatusLines'))} 行"
                 )
@@ -5333,7 +6117,16 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
             reason = str(event.get("reason") or "")
             source = event.get("source")
             text = str(event.get("text") or "")
-            if action == "drop":
+            if action == "drop" and reason in EXPECTED_DROP_REASONS:
+                reason_cn = PRESENTER_DROP_REASON_CN.get(reason, reason or "未知")
+                print(
+                    f"+{elapsed}ms（本机 {fmt_local_time(event.get('ts'))}）"
+                    f"ℹ️ 呈现器抑制{stream_cn}块 seq={event.get('seq')} "
+                    f"obsSeq={event.get('obsSeq')} client={event.get('client')} "
+                    f"reason={reason}（{reason_cn}）textLen={event.get('textLen')} "
+                    f"source={source or '-'} id={event.get('messageId') or '-'}"
+                )
+            elif action == "drop":
                 reason_cn = PRESENTER_DROP_REASON_CN.get(reason, reason or "未知")
                 print(
                     f"+{elapsed}ms（本机 {fmt_local_time(event.get('ts'))}）"
@@ -5359,6 +6152,8 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
             text = str(event.get("text") or "")
             source = event.get("source")
             is_status = kind == "agent_thought_chunk" and source == "f31"
+            is_tool = kind in ("tool_call", "tool_call_update")
+            is_image = kind == "agent_message_chunk" and source == "image"
             obs_seq = event.get("obsSeq")
             ts_ms = parse_iso_epoch(str(event.get("ts") or ""))
             base_ts = obs_ts.get(str(obs_seq)) if obs_seq is not None else None
@@ -5367,7 +6162,11 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
             latency = None
             if ts_ms is not None and base_ts is not None:
                 latency = max(0, int(round((ts_ms - base_ts) * 1000)))
-            if kind == "agent_message_chunk":
+            if is_image:
+                pass
+            elif is_tool:
+                pass
+            elif kind == "agent_message_chunk":
                 client_answer += text
             elif kind == "agent_thought_chunk":
                 if is_status:
@@ -5407,7 +6206,23 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
                 f"reflowed={event.get('reflowed')}，obsSeq={obs_seq}，延迟={latency}ms"
                 f"{id_suffix}{source_suffix}"
             )
-            print_exact_text_block(text)
+            if is_tool:
+                print(
+                    f"    toolCallId={event.get('toolCallId')}，"
+                    f"toolKind={event.get('toolKind')}，"
+                    f"status={event.get('status')}，"
+                    f"toolCallChunkCount={event.get('toolCallChunkCount')}"
+                )
+            elif is_image:
+                print(
+                    f"    imageKey={event.get('imageKey')}，"
+                    f"mimeType={event.get('mimeType')}，"
+                    f"byteSize={event.get('byteSize')}，"
+                    f"renderMode={event.get('renderMode')}，"
+                    f"imageChunkCount={event.get('imageChunkCount')}"
+                )
+            else:
+                print_exact_text_block(text)
             return
         if ev_type == "turn_end":
             db_answer = str(event.get("finalDbAnswer") or prev_answer)
@@ -5425,7 +6240,9 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
             print(
                 f"    发送包数：正文 {event.get('answerChunkCount')} / "
                 f"思考 {event.get('thoughtChunkCount')} / "
-                f"状态 {event.get('statusChunkCount', '-')}，"
+                f"状态 {event.get('statusChunkCount', '-')} / "
+                f"工具 {event.get('toolCallCount', '-')} / "
+                f"图片 {event.get('emittedImageCount', '-')}/{event.get('dbImageCount', '-')}，"
                 f"重排 {event.get('reflowCount')} 次，"
                 f"呈现器丢弃 {event.get('presenterDropCount', '-')} 次，"
                 f"completionSignal={event.get('finalCompletionSignal')}，"
@@ -5562,7 +6379,8 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
         f'<div class="card kpi"><div class="label">正文一致性</div><div class="value">{exact_html}</div></div>'
         f'<div class="card kpi"><div class="label">DB 最终字数 / T3 收到字数</div><div class="value">{esc(comparison.get("db_answer_len", 0))} / {esc(comparison.get("client_answer_len", 0))} 字</div></div>'
         f'<div class="card kpi"><div class="label">发送正文包 / 思考包 / 状态块</div><div class="value">{esc(comparison.get("answer_chunk_count", 0))} / {esc(comparison.get("thought_chunk_count", 0))} / {esc(comparison.get("status_chunk_count", 0))}</div></div>'
-        f'<div class="card kpi"><div class="label">重排次数 / 呈现器丢弃</div><div class="value">{esc(comparison.get("reflow_count", 0))} / {esc(comparison.get("presenter_drop_count", 0))}</div></div>'
+        f'<div class="card kpi"><div class="label">工具调用 / 图片（DB→已发）</div><div class="value">{esc(comparison.get("tool_call_count", 0))}（{esc(comparison.get("tool_call_chunk_count", 0))} 次） / {esc(comparison.get("db_image_count", 0))} → {esc(comparison.get("emitted_image_count", 0))}</div></div>'
+        f'<div class="card kpi"><div class="label">重排次数 / 呈现器丢弃 / f31 抑制</div><div class="value">{esc(comparison.get("reflow_count", 0))} / {esc(comparison.get("presenter_drop_count", 0))} / {esc(comparison.get("suppressed_status_drop_count", 0))}</div></div>'
         f'<div class="card kpi"><div class="label">客户端适配器</div><div class="value">{esc(summary.get("client_adapter") or "-")}</div></div>'
         f'<div class="card kpi"><div class="label">最终状态块 / Remy 状态行</div><div class="value">{esc(len(str(comparison.get("final_client_status") or "")))} 字 / {esc(comparison.get("final_remy_status_lines", 0))} 行</div></div>'
         f'<div class="card kpi"><div class="label">目标 / 追问块 / 等待用户</div><div class="value">{esc(comparison.get("final_goal_status") or "-")} / {esc(comparison.get("final_has_elicitations_block"))} / {esc(comparison.get("final_browser_waiting_for_user"))}</div></div>'
@@ -5672,6 +6490,12 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
                 status_tags += '<span class="trace-tag">等待浏览器用户</span>'
             if _as_bool(data.get("remyTaskComplete")):
                 status_tags += '<span class="trace-tag">Remy 完成</span>'
+            obs_tools = as_int(data.get("toolCallCount")) or 0
+            if obs_tools:
+                status_tags += f'<span class="trace-tag">工具调用 {esc(obs_tools)}</span>'
+            obs_images = as_int(data.get("generatedImageCount")) or 0
+            if obs_images:
+                status_tags += f'<span class="trace-tag">图片 {esc(obs_images)}</span>'
             frames_html_parts.append(
                 f'<div class="trace-frame"><div class="trace-frame-head">{time_html}'
                 f'<span class="trace-tag">🟦 DB 读取变化 #{esc(frame.get("seq"))}</span>'
@@ -5743,16 +6567,20 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
             )
         elif frame_type == "presenter_decision":
             is_drop = str(frame.get("action") or "") == "drop"
-            action_tag = (
-                '<span class="trace-tag bad">⛔ 丢弃</span>'
-                if is_drop
-                else '<span class="trace-tag ok">🎯 发送</span>'
+            expected_drop = is_drop and (
+                str(frame.get("reason") or "") in EXPECTED_DROP_REASONS
             )
-            frame_style = (
-                ' style="border-color:#7f2a35;background:rgba(61,29,36,.35)"'
-                if is_drop
-                else ""
-            )
+            if expected_drop:
+                action_tag = '<span class="trace-tag">ℹ️ 抑制（预期）</span>'
+                frame_style = ""
+            elif is_drop:
+                action_tag = '<span class="trace-tag bad">⛔ 丢弃</span>'
+                frame_style = (
+                    ' style="border-color:#7f2a35;background:rgba(61,29,36,.35)"'
+                )
+            else:
+                action_tag = '<span class="trace-tag ok">🎯 发送</span>'
+                frame_style = ""
             reason_raw = str(frame.get("reason") or "-")
             reason_cn = PRESENTER_DROP_REASON_CN.get(reason_raw, reason_raw)
             decision_tags = (
@@ -5793,17 +6621,50 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
                 source_tag = '<span class="trace-tag ok">f31 状态进度</span>'
             elif data.get("source"):
                 source_tag = f'<span class="trace-tag">source {esc(data.get("source"))}</span>'
+            if frame.get("is_tool"):
+                body_html = (
+                    f'<div class="trace-frame-body">'
+                    f'<span class="trace-tag">toolCallId {esc(data.get("toolCallId") or "-")}</span>'
+                    f'<span class="trace-tag">toolKind {esc(data.get("toolKind") or "-")}</span>'
+                    f'<span class="trace-tag">status {esc(data.get("status") or "-")}</span>'
+                    f'<span class="trace-tag">toolCallChunkCount {esc(data.get("toolCallChunkCount") if data.get("toolCallChunkCount") is not None else "-")}</span>'
+                    f'</div>'
+                )
+                extra_tags = (
+                    f'<span class="trace-tag">toolCallId {esc(data.get("toolCallId") or "-")}</span>'
+                    f'<span class="trace-tag">toolKind {esc(data.get("toolKind") or "-")}</span>'
+                    f'<span class="trace-tag">status {esc(data.get("status") or "-")}</span>'
+                )
+            elif frame.get("is_image"):
+                body_html = (
+                    f'<div class="trace-frame-body">'
+                    f'<span class="trace-tag">imageKey {esc(data.get("imageKey") or "-")}</span>'
+                    f'<span class="trace-tag">mimeType {esc(data.get("mimeType") or "-")}</span>'
+                    f'<span class="trace-tag">byteSize {esc(data.get("byteSize") if data.get("byteSize") is not None else "-")}</span>'
+                    f'<span class="trace-tag">renderMode {esc(data.get("renderMode") or "-")}</span>'
+                    f'<span class="trace-tag">imageChunkCount {esc(data.get("imageChunkCount") if data.get("imageChunkCount") is not None else "-")}</span>'
+                    f'</div>'
+                )
+                extra_tags = (
+                    f'<span class="trace-tag">imageKey {esc(data.get("imageKey") or "-")}</span>'
+                    f'<span class="trace-tag">renderMode {esc(data.get("renderMode") or "-")}</span>'
+                )
+            else:
+                body_html = (
+                    f'<div class="trace-frame-body"><b>本次发出去的确切增量原文：</b>'
+                    f'<pre class="trace-text exact-text">{esc(data.get("text") or "")}</pre></div>'
+                )
+                extra_tags = ""
             frames_html_parts.append(
                 f'<div class="trace-frame"><div class="trace-frame-head">{time_html}'
                 f'<span class="trace-tag">🟩 发给 T3 #{esc(frame.get("seq"))}</span>'
                 f'<span class="trace-tag">{esc(frame.get("kind"))}</span>'
-                f'{id_tag}{source_tag}'
+                f'{id_tag}{source_tag}{extra_tags}'
                 f'<span class="trace-tag">增量 {esc(data.get("deltaLen"))} 字</span>'
                 f'<span class="trace-tag">累计 {esc(data.get("cumulativeLen"))} 字</span>'
                 f'<span class="trace-tag">延迟 {esc(frame.get("latency_ms"))}ms</span>'
                 f'<span class="muted">{esc(frame.get("summary"))}</span></div>'
-                f'<div class="trace-frame-body"><b>本次发出去的确切增量原文：</b>'
-                f'<pre class="trace-text exact-text">{esc(data.get("text") or "")}</pre></div></div>'
+                f'{body_html}</div>'
             )
         elif frame_type == "turn_end":
             end_data = frame.get("data") or {}
@@ -5815,6 +6676,14 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
             if end_data.get("presenterDropCount") is not None:
                 end_tags += (
                     f'<span class="trace-tag">呈现器丢弃 {esc(end_data.get("presenterDropCount"))}</span>'
+                )
+            if end_data.get("toolCallCount") is not None:
+                end_tags += (
+                    f'<span class="trace-tag">工具调用 {esc(end_data.get("toolCallCount"))}</span>'
+                )
+            if end_data.get("dbImageCount") is not None:
+                end_tags += (
+                    f'<span class="trace-tag">图片 {esc(end_data.get("emittedImageCount"))}/{esc(end_data.get("dbImageCount"))}</span>'
                 )
             if end_data.get("finalRemyStatusLines") is not None:
                 end_tags += (
@@ -5899,8 +6768,11 @@ def render_report_html(turn: dict[str, Any]) -> str:
     sent_items = [
         ("agent_thought_chunk", f"{sent.get('agent_thought_chunks', 0)} 块 / {sent.get('agent_thought_chars', 0)} 字"),
         ("agent_message_chunk", f"{sent.get('agent_message_chunks', 0)} 块 / {sent.get('agent_message_chars', 0)} 字"),
+        ("tool_call / tool_call_update", f"{sent.get('tool_calls', 0)} 个 / {sent.get('tool_call_chunks', 0)} 次"),
+        ("生成图片", f"DB {sent.get('db_images', 0)} 张 / 已发 {sent.get('emitted_images', 0)} 张 / {sent.get('image_chunks', 0)} 块"),
         ("状态进度块 (f31)", f"{sent.get('status_chunks', 0)} 块 / {sent.get('status_chars', 0)} 字"),
-        ("呈现器丢弃", f"{sent.get('presenter_drops', 0)} 次"),
+        ("f31 状态抑制", f"{sent.get('suppressed_status_drops', 0)} 条"),
+        ("呈现器丢弃（非预期）", f"{sent.get('presenter_drops', 0)} 次"),
         (buffer_label, f"{sent.get('holdback_flush_count', 0)} 次 / {sent.get('holdback_flush_chars', 0)} 字"),
         ("session/request_permission", f"{sent.get('session_request_permission_count', 0)} 次"),
         ("stopReason", f"{sent.get('stop_reason_cn', '-')}（{sent.get('stop_reason', '-')}）"),
@@ -5968,6 +6840,8 @@ def render_report_html(turn: dict[str, Any]) -> str:
 <div class="card kpi"><div class="label">最长静默</div><div class="value">{esc(fmt_duration(turn.get('maxSilentGapMs')))}</div></div>
 <div class="card kpi"><div class="label">正文 / 思考</div><div class="value">{esc(turn.get('answer_chars'))} / {esc(turn.get('thought_chars'))} 字</div></div>
 <div class="card kpi"><div class="label">状态块 / 呈现器丢弃</div><div class="value">{esc(turn.get('status_chunks', 0))} / {esc(turn.get('presenter_drops', 0))}</div></div>
+<div class="card kpi"><div class="label">工具调用 / 图片（DB→已发）</div><div class="value">{esc(turn.get('tool_calls', 0))} / {esc(turn.get('db_images', 0))} → {esc(turn.get('emitted_images', 0))}</div></div>
+<div class="card kpi"><div class="label">f31 状态抑制</div><div class="value">{esc(turn.get('suppressed_status_drops', 0))}</div></div>
 <div class="card kpi"><div class="label">轮询次数</div><div class="value">{esc(turn.get('obs_count'))}</div></div>
 <div class="card kpi"><div class="label">停止原因</div><div class="value">{esc(turn.get('stop_reason_cn'))}</div></div>
 </div>
@@ -6147,12 +7021,15 @@ function renderTurnCard(t) {
   const testTag = t.isTestTraffic ? '<span class="tag test">测试</span>' : '';
   const layerTag = t.has_layers ? '<span class="tag blue">分层日志</span>' : '';
   const statusTag = t.status_chunks ? '<span class="tag blue">状态 ' + esc(t.status_chunks) + '</span>' : '';
+  const toolTag = t.tool_calls ? '<span class="tag blue">工具 ' + esc(t.tool_calls) + '</span>' : '';
+  const imageTag = t.emitted_images || t.db_images ? '<span class="tag blue">图片 ' + esc(t.emitted_images || 0) + '/' + esc(t.db_images || 0) + '</span>' : '';
+  const suppressedTag = t.suppressed_status_drops ? '<span class="tag">f31 抑制 ' + esc(t.suppressed_status_drops) + '</span>' : '';
   const dropTag = t.presenter_drops ? '<span class="tag warn">丢弃 ' + esc(t.presenter_drops) + '</span>' : '';
   return '<div class="turn-card ' + (t.id === state.selected ? 'active' : '') + '" data-id="' + esc(t.id) + '">'
     + '<div class="turn-head"><span class="turn-title">' + esc(no) + '</span><span class="turn-time">' + esc(time) + '</span>' + testTag + layerTag + '</div>'
     + '<div class="turn-meta">' + sessionBadge + (t.duration_cn ? '<span class="muted">耗时 ' + esc(t.duration_cn) + '</span>' : '') + '</div>'
     + '<div class="turn-prompt">' + prompt + '</div>'
-    + '<div class="turn-badges">' + badges + statusTag + dropTag + '</div>'
+    + '<div class="turn-badges">' + badges + statusTag + toolTag + imageTag + suppressedTag + dropTag + '</div>'
     + '</div>';
 }
 function renderSidebar() {
@@ -6180,6 +7057,8 @@ function renderKpis(d) {
     + '<div class="card kpi"><div class="label">最长静默</div><div class="value">' + esc(fmtMs(d.maxSilentGapMs)) + (d.maxSilentGapActIncreased ? ' ↑' : '') + '</div></div>'
     + '<div class="card kpi"><div class="label">正文 / 思考</div><div class="value">' + esc(d.answer_chars) + ' / ' + esc(d.thought_chars) + ' 字</div></div>'
     + '<div class="card kpi"><div class="label">状态块 / 呈现器丢弃</div><div class="value">' + esc(d.status_chunks || 0) + ' / ' + esc(d.presenter_drops || 0) + '</div></div>'
+    + '<div class="card kpi"><div class="label">工具调用 / 图片（DB→已发）</div><div class="value">' + esc(d.tool_calls || 0) + ' / ' + esc(d.db_images || 0) + ' → ' + esc(d.emitted_images || 0) + '</div></div>'
+    + '<div class="card kpi"><div class="label">f31 状态抑制</div><div class="value">' + esc(d.suppressed_status_drops || 0) + '</div></div>'
     + '<div class="card kpi"><div class="label">轮询次数</div><div class="value">' + esc(d.obs_count) + '</div></div>'
     + '<div class="card kpi"><div class="label">停止原因</div><div class="value">' + esc(d.stop_reason_cn) + '</div></div>'
     + '</div>';
@@ -6215,8 +7094,11 @@ function renderColumns(d) {
   const sentRows = [
     ['agent_thought_chunk', s.agent_thought_chunks + ' 块 / ' + s.agent_thought_chars + ' 字'],
     ['agent_message_chunk', s.agent_message_chunks + ' 块 / ' + s.agent_message_chars + ' 字'],
+    ['tool_call / tool_call_update', (s.tool_calls || 0) + ' 个 / ' + (s.tool_call_chunks || 0) + ' 次'],
+    ['生成图片', 'DB ' + (s.db_images || 0) + ' 张 / 已发 ' + (s.emitted_images || 0) + ' 张 / ' + (s.image_chunks || 0) + ' 块'],
     ['状态进度块 (f31)', (s.status_chunks || 0) + ' 块 / ' + (s.status_chars || 0) + ' 字'],
-    ['呈现器丢弃', (s.presenter_drops || 0) + ' 次'],
+    ['f31 状态抑制', (s.suppressed_status_drops || 0) + ' 条'],
+    ['呈现器丢弃（非预期）', (s.presenter_drops || 0) + ' 次'],
     ['尾部暂留释放', (s.holdback_flush_count || 0) + ' 次 / ' + (s.holdback_flush_chars || 0) + ' 字'],
     ['session/request_permission', s.session_request_permission_count + ' 次'],
     ['stopReason', s.stop_reason_cn + '（' + s.stop_reason + '）']
@@ -6341,15 +7223,22 @@ function renderSectionA(t) {
       : (orderDrift ? '<span class="status-pill warn">⚠️ 思考顺序漂移</span>' : ''));
   const dropCount = Number(c.presenter_drop_count || 0);
   const statusCount = Number(c.status_chunk_count || 0);
+  const toolCount = Number(c.tool_call_count || 0);
+  const dbImageCount = Number(c.db_image_count || 0);
+  const emittedImageCount = Number(c.emitted_image_count || 0);
+  const suppressedDropCount = Number(c.suppressed_status_drop_count || 0);
   const dropPill = dropCount > 0 ? '<span class="status-pill warn">呈现器丢弃 ' + esc(dropCount) + ' 次</span>' : '';
   const statusPill = statusCount > 0 ? '<span class="status-pill info">状态块 ' + esc(statusCount) + ' 个</span>' : '';
+  const toolPill = toolCount > 0 ? '<span class="status-pill info">工具调用 ' + esc(toolCount) + ' 个</span>' : '';
+  const imagePill = (dbImageCount > 0 || emittedImageCount > 0) ? '<span class="status-pill info">图片 ' + esc(emittedImageCount) + '/' + esc(dbImageCount) + ' 张</span>' : '';
+  const suppressedPill = suppressedDropCount > 0 ? '<span class="status-pill info">f31 抑制 ' + esc(suppressedDropCount) + ' 条</span>' : '';
   const adapter = t.summary && t.summary.client_adapter ? '<span class="status-pill">适配器 ' + esc(t.summary.client_adapter) + '</span>' : '';
   return '<div class="split-pane">'
     + '<section class="pane pane-db"><div class="pane-head"><div class="pane-title">📥 从 Gemini 数据库 (DB) 抓取的数据</div><div class="pane-pills">' + dbStatusPill(c) + adapter + '</div></div>'
     + '<div class="pane-sub"><div class="sub-title">思考摘要（DB 读到 ' + esc(dbThoughtItems.length) + ' 条）</div>' + thoughtsHtml + '</div>'
     + '<div class="pane-sub"><div class="sub-title">回复正文（DB 读到 ' + esc(dbAnswer.length) + ' 字）</div><pre class="trace-text">' + dbAnswerHtml + '</pre></div>'
     + '</section>'
-    + '<section class="pane pane-t3"><div class="pane-head"><div class="pane-title">📤 T3 Code 实际收到的数据</div><div class="pane-pills">' + thoughtFlagPill + '<span class="status-pill info">共发出 ' + esc(c.thought_chunk_count || 0) + ' 个思考增量 / ' + esc(c.answer_chunk_count || 0) + ' 个正文增量</span>' + statusPill + dropPill + '</div></div>'
+    + '<section class="pane pane-t3"><div class="pane-head"><div class="pane-title">📤 T3 Code 实际收到的数据</div><div class="pane-pills">' + thoughtFlagPill + '<span class="status-pill info">共发出 ' + esc(c.thought_chunk_count || 0) + ' 个思考增量 / ' + esc(c.answer_chunk_count || 0) + ' 个正文增量</span>' + statusPill + toolPill + imagePill + suppressedPill + dropPill + '</div></div>'
     + '<div class="pane-sub"><div class="sub-title">T3 收到的思考内容（拼接结果）</div>' + gluedHtml + driftHtml + '<pre class="trace-text">' + rightThoughts + '</pre></div>'
     + '<div class="pane-sub"><div class="sub-title">T3 收到的回复正文（拼接结果）</div><pre class="trace-text">' + rightAnswer + '</pre>' + heldHtml + '</div>'
     + '</section>'
@@ -6359,9 +7248,11 @@ function stepMatchesFilter(step, filter) {
   if (filter === 'all') return true;
   if (filter === 'answer') return (step.streams || []).indexOf('answer') >= 0;
   if (filter === 'thought') return (step.streams || []).indexOf('thought') >= 0;
+  if (filter === 'tool') return (step.streams || []).indexOf('toolCall') >= 0;
+  if (filter === 'image') return (step.streams || []).indexOf('image') >= 0;
   if (filter === 'anomaly') return !!step.is_anomaly || !!step.has_holdback || !!step.has_diff
     || !!step.has_drop || step.kind === 'engine_event'
-    || (step.presenter_decisions || []).some(x => x.action === 'drop')
+    || (step.presenter_decisions || []).some(x => x.action === 'drop' && x.expected_drop !== true)
     || (step.decisions || []).some(x => ['holdback','candidate_hold','glitch_ignored','reflow'].indexOf(x.kind) >= 0)
     || (step.sends || []).some(x => (x.data && x.data.reflowed) || x.is_diff);
   return true;
@@ -6458,10 +7349,21 @@ function renderStepRow(step) {
   });
   (step.presenter_decisions || []).forEach(pd => {
     const isDrop = pd.action === 'drop';
-    const streamLabel = {thought:'思考', status:'状态', answer:'正文'}[pd.stream] || pd.stream || '-';
-    const reasonLabel = {late_thought_after_answer:'正文已发后才到达的思考', late_status_after_answer:'正文已发后才到达的状态', duplicate_cross_source:'与另一来源（f21/f31）步骤文案重复', duplicate_status:'重复状态', empty_status:'空状态'}[pd.reason] || pd.reason || '-';
-    let head = '<span class="' + (isDrop ? 'step-tag bad' : 'step-tag ok') + '">'
-      + (isDrop ? '⛔ 呈现器丢弃 ' : '🎯 呈现器发送 ') + esc(streamLabel) + '块</span>'
+    const expectedDrop = isDrop && pd.expected_drop === true;
+    const streamLabel = {thought:'思考', status:'状态', answer:'正文', toolCall:'工具调用', image:'图片'}[pd.stream] || pd.stream || '-';
+    const reasonLabel = {
+      late_thought_after_answer:'正文已发后才到达的思考',
+      late_status_after_answer:'正文已发后才到达的状态',
+      duplicate_cross_source:'与另一来源（f21/f31）步骤文案重复',
+      duplicate_status:'重复状态',
+      empty_status:'空状态',
+      duplicate_thought:'重复思考',
+      suppressed_f31_status:'f31 状态进度已抑制（仅保留 f21 思考）',
+      undeliverable_image:'图片无法投递',
+      unsupported_image:'客户端不支持图片'
+    }[pd.reason] || pd.reason || '-';
+    let head = '<span class="' + (expectedDrop ? 'step-tag' : (isDrop ? 'step-tag bad' : 'step-tag ok')) + '">'
+      + (expectedDrop ? 'ℹ️ 呈现器抑制 ' : (isDrop ? '⛔ 呈现器丢弃 ' : '🎯 呈现器发送 ')) + esc(streamLabel) + '块</span>'
       + '<span class="muted">client=' + esc(pd.client || '-') + ' source=' + esc(pd.source || '-') + '</span>'
       + '<span class="muted">id=' + esc(pd.message_id || '-') + '</span>';
     if (isDrop) head += '<span class="muted">原因：' + esc(reasonLabel) + '</span>';
@@ -6469,7 +7371,7 @@ function renderStepRow(step) {
     if (pd.reflowed) head += '<span class="step-tag bad">reflow</span>';
     const text = String(pd.text || '');
     const body = text ? '<pre class="exact-text">' + esc(visText(text)) + '</pre>' : '';
-    rightParts.push('<div class="send-item"' + (isDrop ? ' style="border-color:#7f2a35;background:#2a1318"' : '') + '><div class="send-head">' + head + '</div>' + body + '</div>');
+    rightParts.push('<div class="send-item"' + (isDrop && !expectedDrop ? ' style="border-color:#7f2a35;background:#2a1318"' : '') + '><div class="send-head">' + head + '</div>' + body + '</div>');
   });
   (step.sends || []).forEach((send, idx) => {
     const data = send.data || {};
@@ -6477,16 +7379,26 @@ function renderStepRow(step) {
     const text = String(data.text || '');
     const num = (data.seq === null || data.seq === undefined) ? (idx + 1) : data.seq;
     const isStatus = kind === 'agent_thought_chunk' && data.source === 'f31';
-    const label = kind === 'agent_thought_chunk' ? (isStatus ? '状态增量 (f31)' : '思考增量') : (kind === 'agent_message_chunk' ? '正文增量' : (kind || '增量'));
+    const isTool = kind === 'tool_call' || kind === 'tool_call_update';
+    const isImage = kind === 'agent_message_chunk' && data.source === 'image';
+    const label = isTool ? ('工具调用 ' + kind) : (isImage ? '图片块' : (kind === 'agent_thought_chunk' ? (isStatus ? '状态增量 (f31)' : '思考增量') : (kind === 'agent_message_chunk' ? '正文增量' : (kind || '增量'))));
     let head = '<span class="send-badge">【' + esc(label) + ' #' + esc(num) + '】</span>';
     const msgId = data.messageId || send.message_id || '';
     if (kind === 'agent_thought_chunk' && msgId) head += '<span class="id-badge">id:' + esc(msgId) + '</span>';
     if (data.source && !isStatus) head += '<span class="step-tag">' + esc(data.source) + '</span>';
+    if (isTool) {
+      head += '<span class="id-badge">id:' + esc(data.toolCallId || '-') + '</span>';
+      head += '<span class="muted">kind=' + esc(data.toolKind || '-') + ' status=' + esc(data.status || '-') + ' chunks=' + esc(data.toolCallChunkCount ?? '-') + '</span>';
+    }
+    if (isImage) {
+      head += '<span class="muted">key=' + esc(data.imageKey || '-') + ' mime=' + esc(data.mimeType || '-') + ' bytes=' + esc(data.byteSize ?? '-') + ' mode=' + esc(data.renderMode || '-') + ' chunks=' + esc(data.imageChunkCount ?? '-') + '</span>';
+    }
     if (send.latency_ms !== null && send.latency_ms !== undefined) head += '<span class="muted">+' + esc(send.latency_ms) + 'ms</span>';
     if (data.cumulativeLen !== null && data.cumulativeLen !== undefined) head += '<span class="muted">累计 ' + esc(data.cumulativeLen) + ' 字</span>';
     if (data.reflowed) head += '<span class="step-tag bad">⚠️ 触发整段重发 (reflow)</span>';
     if (send.cumulative_matches === false) head += '<span class="step-tag bad">⚠️ 累计长度不一致</span>';
-    rightParts.push('<div class="send-item"><div class="send-head">' + head + '</div><pre class="exact-text">' + esc(visText(text)) + '</pre></div>');
+    const sendBody = (isTool || isImage) ? '' : ('<pre class="exact-text">' + esc(visText(text)) + '</pre>');
+    rightParts.push('<div class="send-item"><div class="send-head">' + head + '</div>' + sendBody + '</div>');
   });
   const changedDb = obs && (
     (obs.answer_diff && obs.answer_diff.kind && obs.answer_diff.kind !== 'unchanged') ||
@@ -6508,7 +7420,7 @@ function renderStepRow(step) {
 }
 function renderSectionB(t) {
   const steps = t.paired_steps || [];
-  const filters = [['all','全部步骤'],['answer','只看正文增量'],['thought','只看思考增量'],['anomaly','只看异常与暂存']];
+  const filters = [['all','全部步骤'],['answer','只看正文增量'],['thought','只看思考增量'],['tool','只看工具调用'],['image','只看图片'],['anomaly','只看异常与暂存']];
   const buttons = filters.map(([key, label]) => '<button class="filter-pill ' + (state.stepFilter === key ? 'active' : '') + '" data-step-filter="' + key + '" type="button">' + label + '</button>').join('');
   const shown = steps.filter(s => stepMatchesFilter(s, state.stepFilter));
   const rows = shown.length ? shown.map(renderStepRow).join('') : '<div class="muted" style="padding:14px">当前筛选条件下没有步骤</div>';
@@ -6541,6 +7453,9 @@ function renderCompareView(d) {
     + ' · 正文一致性 ' + ((t.comparison || {}).answer_exact_match === true ? '✅ 一致' : ((t.comparison || {}).answer_exact_match === false ? '❌ 不一致' : '⏳ 进行中'))
     + ' · 零重排校验 ' + (Number((t.comparison || {}).reflow_count || 0) === 0 ? '✅ 零重排' : '❌ ' + esc((t.comparison || {}).reflow_count) + ' 次')
     + ' · 状态块 ' + esc((t.comparison || {}).status_chunk_count || 0)
+    + ' · 工具调用 ' + esc((t.comparison || {}).tool_call_count || 0)
+    + ' · 图片 ' + esc((t.comparison || {}).emitted_image_count || 0) + '/' + esc((t.comparison || {}).db_image_count || 0)
+    + ' · f31 抑制 ' + esc((t.comparison || {}).suppressed_status_drop_count || 0)
     + ' · 呈现器丢弃 ' + esc((t.comparison || {}).presenter_drop_count || 0) + ' 次'
     + ' · 完成信号 ' + esc((t.comparison || {}).final_completion_signal || '-')
     + ' · 投递 ' + esc((t.comparison || {}).final_delivery_status || '-') + '</div>';
@@ -6587,6 +7502,7 @@ function renderVerdict(d) {
   if (c.post_answer_thought === true || (t.anomalies || []).some(a => a.code === 'post_answer_thought')) return '<span class="verdict bad">❌ 思考拆段</span>';
   if (c.thoughts_glued === true) return '<span class="verdict bad">❌ 发现差异（思考条目黏连无换行）</span>';
   if ((t.anomalies || []).some(a => a.code === 'status_chunks_glued' || a.code === 'thought_chunks_glued')) return '<span class="verdict bad">❌ 发现差异（思考/状态块黏连无换行）</span>';
+  if ((t.anomalies || []).some(a => a.code === 'image_base64_leak' || a.code === 'image_not_emitted')) return '<span class="verdict bad">❌ 图片转发异常</span>';
   if (Number(c.reflow_count || 0) > 0) return '<span class="verdict bad">❌ 正文发生重发 (reflow ×' + esc(c.reflow_count) + ')</span>';
   if (c.answer_exact_match === false) return '<span class="verdict bad">❌ 发现差异（DB ' + esc(c.db_answer_len) + '字 vs T3 ' + esc(c.client_answer_len) + '字）</span>';
   if (c.thought_order_drift === true && c.thoughts_complete !== false && c.thoughts_exact_match !== true) return '<span class="verdict warn">⚠️ 内容完整（思考顺序漂移）</span>';
@@ -7079,10 +7995,10 @@ def run_self_tests() -> int:
         "2026-12-20T01:00:00.300Z +00300ms [engine] turnId=layered1 obsSeq=2 phase_change from=waiting to=streaming reason=first_chunk",
         "2026-12-20T01:00:00.400Z +00400ms [engine] turnId=layered1 obsSeq=2 diff_decision kind=hold stream=answer shared=0 prevEmitted=0 curLen=6 emittedLen=0 authLen=6 held=6 flushedChars=0 reason=holdback reflow=0",
         "2026-12-20T01:00:00.500Z +00500ms [presenter] turnId=layered1 obsSeq=2 presenter_emit stream=thought client=t3 messageId=thought-t1-layered1-1 textLen=9 totalLen=9 chunkIdx=1 reflowed=0 source=f21",
-        "2026-12-20T01:00:00.600Z +00600ms [presenter] turnId=layered1 obsSeq=2 presenter_emit stream=status client=t3 messageId=thought-t1-layered1-2 textLen=20 totalLen=20 chunkIdx=1 reflowed=0 source=f31",
+        "2026-12-20T01:00:00.600Z +00600ms [presenter] turnId=layered1 obsSeq=2 presenter_drop stream=status client=t3 reason=suppressed_f31_status textLen=20 source=f31 messageId=thought-t1-layered1-2",
         "2026-12-20T01:00:00.700Z +00700ms [presenter] turnId=layered1 obsSeq=2 presenter_drop stream=thought client=t3 reason=late_thought_after_answer textLen=4 source=f21 messageId=thought-t1-layered1-1",
         "2026-12-20T01:00:00.800Z +00800ms [acp] turnId=layered1 obsSeq=2 acp_send kind=agent_thought_chunk messageId=thought-t1-layered1-1 textLen=9 cumulativeLen=9 reflowed=0 source=f21",
-        "2026-12-20T01:00:00.850Z +00850ms [acp] turnId=layered1 obsSeq=2 acp_send kind=agent_thought_chunk messageId=thought-t1-layered1-2 textLen=20 cumulativeLen=20 reflowed=0 source=f31",
+        "2026-12-20T01:00:00.850Z +00850ms [engine] turnId=layered1 obsSeq=2 tool_call toolCallIdLen=18 toolCallIdSuffix=abc123 kind=search status=in_progress tools=1",
         "2026-12-20T01:00:00.900Z +00900ms [acp] turnId=layered1 obsSeq=2 acp_send kind=agent_message_chunk messageId=msg-1 textLen=6 cumulativeLen=6 reflowed=0 source=-",
         "2026-12-20T01:00:01.000Z +01000ms [acp] turnId=layered1 obsSeq=2 permission_req method=session/request_permission kind=execute optionCount=2",
         "2026-12-20T01:00:01.100Z +01100ms [acp] turnId=layered1 obsSeq=2 permission_res outcome=selected decision=allow kind=execute optionCount=2 elapsedMs=100",
@@ -7091,7 +8007,7 @@ def run_self_tests() -> int:
         "2026-12-20T01:00:01.400Z +01400ms [ax] turnId=- obsSeq=0 rename applied chat=chat-layer source=prompt titleLen=10",
         "2026-12-20T01:00:01.500Z +01500ms [engine] turnId=layered1 obsSeq=2 confirm_read fromDB=1 comp=complete answerLen=6 emittedLen=6 authLen=6 reflowed=0",
         "2026-12-20T01:00:01.600Z +01600ms [engine] turnId=layered1 obsSeq=2 reconcile_pending emittedLen=6 authLen=6",
-        "2026-12-20T01:00:01.700Z +01700ms [engine] turnId=layered1 obsSeq=2 end stopReason=end_turn because=db-complete elapsedMs=1700 polls=4 answerChunks=1 thoughtChunks=1 statusChunks=1 reflows=0 emittedLen=6 authLen=6 thoughtLen=9 src=db",
+        "2026-12-20T01:00:01.700Z +01700ms [engine] turnId=layered1 obsSeq=2 end stopReason=end_turn because=db-complete elapsedMs=1700 polls=4 answerChunks=1 thoughtChunks=1 statusChunks=0 toolCalls=1 images=0 reflows=0 emittedLen=6 authLen=6 thoughtLen=9 src=db",
     ]
 
     for index, sample in enumerate(layered_lines):
@@ -7204,12 +8120,20 @@ def run_self_tests() -> int:
         "turn_ended and finish engine events translated",
     )
     check(
-        "状态块 1" in translate_event(parse_line(layered_lines[20], 21), False),
-        "layered end statusChunks translated",
+        "状态块 0" in translate_event(parse_line(layered_lines[20], 21), False)
+        and "工具调用 1" in translate_event(parse_line(layered_lines[20], 21), False),
+        "layered end statusChunks/toolCalls translated",
     )
     check(
-        "f31" in translate_event(parse_line(layered_lines[8], 9), False),
-        "layered f31 status emit source translated",
+        "f31" in translate_event(parse_line(layered_lines[8], 9), False)
+        and "呈现器抑制" in translate_event(parse_line(layered_lines[8], 9), False)
+        and "⚠️" not in translate_event(parse_line(layered_lines[8], 9), False),
+        "layered f31 status suppression translated as expected info",
+    )
+    check(
+        "工具调用" in translate_event(parse_line(layered_lines[11], 12), False)
+        and "…abc123" in translate_event(parse_line(layered_lines[11], 12), False),
+        "layered engine tool_call translated",
     )
 
     # Helpers / protocol / archive / timezone formatting.
@@ -7345,8 +8269,7 @@ def run_self_tests() -> int:
             "2026-12-20T09:09:20.893Z +12400ms [acp] turnId=layered1 obsSeq=3 acp_send kind=agent_thought_chunk messageId=thought-t1-layered1-1 textLen=35 cumulativeLen=35 reflowed=0 source=f21",
             "2026-12-20T09:09:33.493Z +25000ms [db] turnId=layered1 obsSeq=4 db_change changed=1 src=db pk=300 opt=3 idx=2 rows=1 act=4 stop=1 comp=streaming signal=streaming deliv=delivered(index:2) goal=running answerLen=0 emittedLen=0 authLen=0 held=0 thLen=80 remyLines=2 remyChars=30 consent=0 elicit=0 wait=0 err=0 v=2:2,10:2,16:2,32:1,37:0",
             "2026-12-20T09:09:45.593Z +37100ms [db] turnId=layered1 obsSeq=5 db_change changed=1 src=db pk=300 opt=4 idx=2 rows=1 act=5 stop=1 comp=streaming signal=streaming deliv=delivered(index:2) goal=running answerLen=0 emittedLen=0 authLen=0 held=0 thLen=80 remyLines=2 remyChars=30 consent=0 elicit=0 wait=0 err=0 v=2:2,10:2,16:2,32:1,37:0",
-            "2026-12-20T09:09:45.643Z +37150ms [presenter] turnId=layered1 obsSeq=5 presenter_emit stream=status client=t3 messageId=thought-t1-layered1-2 textLen=20 totalLen=20 chunkIdx=1 reflowed=0 source=f31",
-            "2026-12-20T09:09:45.693Z +37200ms [acp] turnId=layered1 obsSeq=5 acp_send kind=agent_thought_chunk messageId=thought-t1-layered1-2 textLen=20 cumulativeLen=20 reflowed=0 source=f31",
+            "2026-12-20T09:09:45.643Z +37150ms [presenter] turnId=layered1 obsSeq=5 presenter_drop stream=status client=t3 reason=suppressed_f31_status textLen=20 source=f31 messageId=thought-t1-layered1-2",
             "2026-12-20T09:09:47.493Z +39000ms [db] turnId=layered1 obsSeq=6 db_change changed=1 src=db pk=300 opt=5 idx=2 rows=1 act=5 stop=1 comp=streaming signal=streaming deliv=delivered(index:2) goal=running answerLen=6 emittedLen=0 authLen=6 held=6 thLen=80 remyLines=2 remyChars=30 consent=0 elicit=0 wait=0 err=0 v=2:2,10:2,16:2,32:1,37:0",
             "2026-12-20T09:09:47.543Z +39050ms [engine] turnId=layered1 obsSeq=6 diff_decision kind=holdback_flush stream=answer shared=0 prevEmitted=0 curLen=6 emittedLen=6 authLen=6 held=0 flushedChars=6 reason=calm reflow=0",
             "2026-12-20T09:09:47.593Z +39100ms [presenter] turnId=layered1 obsSeq=6 presenter_emit stream=answer client=t3 messageId=msg-1 textLen=6 totalLen=6 chunkIdx=1 reflowed=0 source=-",
@@ -7360,7 +8283,7 @@ def run_self_tests() -> int:
             "2026-12-20T09:09:48.293Z +39800ms [ax] turnId=- obsSeq=0 rename applied chat=c_layer_real source=t3 titleLen=33",
             "2026-12-20T09:09:48.393Z +39900ms [engine] turnId=layered1 obsSeq=6 confirm_read fromDB=1 comp=complete answerLen=6 emittedLen=6 authLen=6 reflowed=0",
             "2026-12-20T09:09:48.493Z +40000ms [engine] turnId=layered1 obsSeq=6 reconcile_pending emittedLen=6 authLen=6",
-            "2026-12-20T09:09:51.622Z +43129ms [engine] turnId=layered1 obsSeq=6 end stopReason=end_turn because=db-complete elapsedMs=43129 polls=156 answerChunks=1 thoughtChunks=1 statusChunks=1 reflows=1 emittedLen=6 authLen=8 thoughtLen=80 src=db",
+            "2026-12-20T09:09:51.622Z +43129ms [engine] turnId=layered1 obsSeq=6 end stopReason=end_turn because=db-complete elapsedMs=43129 polls=156 answerChunks=1 thoughtChunks=1 statusChunks=0 toolCalls=0 images=0 reflows=1 emittedLen=6 authLen=8 thoughtLen=80 src=db",
         ]
         real_path = turns_dir / "20261220-090908-493-layered1.log"
         real_path.write_text("\n".join(real_lines) + "\n", encoding="utf-8")
@@ -7434,9 +8357,10 @@ def run_self_tests() -> int:
             and real_turn["layers"] == ["acp", "ax", "db", "engine", "presenter"]
             and real_turn["obs_count"] == 6
             and real_turn["thought_chunks"] == 1
-            and real_turn["status_chunks"] == 1
+            and real_turn["status_chunks"] == 0
             and real_turn["answer_chunks"] == 1
             and real_turn["presenter_drops"] == 1
+            and real_turn["suppressed_status_drops"] == 1
             and real_turn["remy_lines"] == 2
             and real_turn["ax_observe_count"] == 1
             and len(real_turn["phase_changes"]) == 1
@@ -7512,11 +8436,11 @@ def run_self_tests() -> int:
                 for d in real_turn["diagnostics"]
             )
             and any(
-                d["title"] == "收到状态进度块"
+                d["title"] == "已抑制 1 条 f31 状态进度"
                 and "f31" in d["detail"]
                 for d in real_turn["diagnostics"]
             ),
-            "layered diagnostics surface drops and status chunks",
+            "layered diagnostics surface unexpected drops and f31 suppression",
         )
         check(
             not any(
@@ -7568,7 +8492,10 @@ def run_self_tests() -> int:
             "[presenter]" in layered_cli_text
             and "obs#6" in layered_cli_text
             and "阶段切换" in layered_cli_text
-            and "状态块 1 块" in layered_cli_text
+            and "状态块 0 块" in layered_cli_text
+            and "f31 状态抑制 1 条" in layered_cli_text
+            and "工具调用 0 个" in layered_cli_text
+            and "图片 0 张 / 0 块" in layered_cli_text
             and "因果链" in layered_cli_text
             and "[db] → [engine] → [presenter] → [acp]" in layered_cli_text,
             "print_turn_report shows layers, obsSeq, causal chain, phase transitions, status chunks",
@@ -7578,7 +8505,10 @@ def run_self_tests() -> int:
             "[presenter]" in layered_turn_html
             and "obs#6" in layered_turn_html
             and "状态进度块 (f31)" in layered_turn_html
-            and "呈现器丢弃" in layered_turn_html
+            and "呈现器丢弃（非预期）" in layered_turn_html
+            and "f31 状态抑制" in layered_turn_html
+            and "tool_call / tool_call_update" in layered_turn_html
+            and "生成图片" in layered_turn_html
             and "Remy 状态行" in layered_turn_html
             and "因果链" in layered_turn_html,
             "render_report_html shows layered badges, causal chain, status chunks, drops and Remy lines",
@@ -7654,6 +8584,8 @@ def run_self_tests() -> int:
             elicitations: bool = False,
             browser_wait: bool = False,
             remy_complete: bool = False,
+            tool_calls: int = 0,
+            generated_images: int = 0,
         ) -> dict[str, Any]:
             thoughts = thoughts or []
             remy = remy or []
@@ -7689,6 +8621,8 @@ def run_self_tests() -> int:
                 "thoughtField21Count": f21,
                 "remyStatusLines": remy,
                 "remyStatusCount": len(remy),
+                "toolCallCount": tool_calls,
+                "generatedImageCount": generated_images,
                 "goalStatus": goal,
                 "hasElicitationsBlock": elicitations,
                 "browserWaitingForUser": browser_wait,
@@ -7735,6 +8669,11 @@ def run_self_tests() -> int:
             elicitations: bool = False,
             browser_wait: bool = False,
             remy_complete: bool = False,
+            tool_calls: int = 0,
+            tool_call_chunks: int = 0,
+            db_images: int = 0,
+            emitted_images: int = 0,
+            image_chunks: int = 0,
         ) -> dict[str, Any]:
             end: dict[str, Any] = {
                 "v": 1,
@@ -7761,6 +8700,11 @@ def run_self_tests() -> int:
                 "finalClientStatus": final_status,
                 "statusChunkCount": status_chunks,
                 "presenterDropCount": drops,
+                "toolCallCount": tool_calls,
+                "toolCallChunkCount": tool_call_chunks,
+                "dbImageCount": db_images,
+                "emittedImageCount": emitted_images,
+                "imageChunkCount": image_chunks,
                 "finalGoalStatus": goal,
                 "finalHasElicitationsBlock": elicitations,
                 "finalBrowserWaitingForUser": browser_wait,
@@ -7783,6 +8727,8 @@ def run_self_tests() -> int:
                 f21=2,
                 remy=["正在检索", "整理结果"],
                 goal="running",
+                tool_calls=1,
+                generated_images=1,
             ),
             {
                 "v": 1, "type": "engine_event", "ts": make_stamp(real_base, 150),
@@ -7800,10 +8746,11 @@ def run_self_tests() -> int:
             {
                 "v": 1, "type": "presenter_decision", "ts": make_stamp(real_base, 170),
                 "elapsedMs": 170, "turnId": "layered1", "seq": 2, "obsSeq": 1,
-                "client": "t3", "stream": "status", "action": "emit", "reason": "emit",
+                "client": "t3", "stream": "status", "action": "drop",
+                "reason": "suppressed_f31_status",
                 "source": "f31", "messageId": "thought-t1-layered1-3",
-                "text": "Status: Searching", "textLen": 17,
-                "cumulativeLen": 17, "reflowed": False,
+                "text": "Searching", "textLen": 9,
+                "cumulativeLen": 0, "reflowed": False,
             },
             {
                 "v": 1, "type": "presenter_decision", "ts": make_stamp(real_base, 180),
@@ -7811,15 +8758,31 @@ def run_self_tests() -> int:
                 "client": "t3", "stream": "thought", "action": "drop",
                 "reason": "late_thought_after_answer", "source": "f21",
                 "messageId": "thought-t1-layered1-1", "text": "late", "textLen": 4,
-                "cumulativeLen": 17, "reflowed": False,
+                "cumulativeLen": 18, "reflowed": False,
             },
             {
                 "v": 1, "type": "presenter_decision", "ts": make_stamp(real_base, 190),
                 "elapsedMs": 190, "turnId": "layered1", "seq": 4, "obsSeq": 1,
-                "client": "t3", "stream": "status", "action": "drop",
-                "reason": "duplicate_status", "source": "f31",
-                "messageId": "thought-t1-layered1-3", "text": "Status: Searching",
-                "textLen": 17, "cumulativeLen": 17, "reflowed": False,
+                "client": "t3", "stream": "toolCall", "action": "emit",
+                "reason": "tool_call", "source": "f31_tool",
+                "messageId": "call_01_search", "text": "",
+                "textLen": 12, "cumulativeLen": 0, "reflowed": False,
+            },
+            {
+                "v": 1, "type": "presenter_decision", "ts": make_stamp(real_base, 195),
+                "elapsedMs": 195, "turnId": "layered1", "seq": 5, "obsSeq": 1,
+                "client": "t3", "stream": "toolCall", "action": "emit",
+                "reason": "tool_call_update", "source": "f31_tool",
+                "messageId": "call_01_search", "text": "",
+                "textLen": 12, "cumulativeLen": 0, "reflowed": False,
+            },
+            {
+                "v": 1, "type": "presenter_decision", "ts": make_stamp(real_base, 198),
+                "elapsedMs": 198, "turnId": "layered1", "seq": 6, "obsSeq": 1,
+                "client": "t3", "stream": "image", "action": "emit",
+                "reason": "markdown_file", "source": "image",
+                "messageId": "msg-1", "text": "",
+                "textLen": 42, "cumulativeLen": 48, "reflowed": False,
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 1100),
@@ -7838,13 +8801,34 @@ def run_self_tests() -> int:
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 1120),
                 "elapsedMs": 1120, "turnId": "layered1", "seq": 3,
-                "kind": "agent_thought_chunk", "text": "Status: Searching",
-                "deltaLen": 17, "cumulativeLen": 17, "reflowed": False,
-                "obsSeq": 1, "messageId": "thought-t1-layered1-3", "source": "f31",
+                "kind": "tool_call", "text": "",
+                "deltaLen": 0, "cumulativeLen": 0, "reflowed": False,
+                "obsSeq": 1, "messageId": None, "source": "f31_tool",
+                "toolCallId": "call_01_search", "toolKind": "search",
+                "status": "in_progress", "toolCallChunkCount": 1,
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 1125),
+                "elapsedMs": 1125, "turnId": "layered1", "seq": 4,
+                "kind": "tool_call_update", "text": "",
+                "deltaLen": 0, "cumulativeLen": 0, "reflowed": False,
+                "obsSeq": 1, "messageId": None, "source": "f31_tool",
+                "toolCallId": "call_01_search", "toolKind": "search",
+                "status": "completed", "toolCallChunkCount": 2,
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 1128),
+                "elapsedMs": 1128, "turnId": "layered1", "seq": 5,
+                "kind": "agent_message_chunk", "text": "",
+                "deltaLen": 42, "cumulativeLen": 0, "reflowed": False,
+                "obsSeq": 1, "messageId": None, "source": "image",
+                "mimeType": "image/png", "byteSize": 2048,
+                "imageKey": "abcdef0123456789",
+                "renderMode": "markdown_file", "imageChunkCount": 1,
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(real_base, 1130),
-                "elapsedMs": 1130, "turnId": "layered1", "seq": 4,
+                "elapsedMs": 1130, "turnId": "layered1", "seq": 6,
                 "kind": "agent_message_chunk", "text": "Answer",
                 "deltaLen": 6, "cumulativeLen": 6, "reflowed": False,
                 "obsSeq": 1, "messageId": "msg-1", "source": None,
@@ -7887,9 +8871,13 @@ def run_self_tests() -> int:
                 activity=1,
                 operations=1,
                 drift=False,
-                status_chunks=1,
+                status_chunks=0,
                 drops=2,
-                final_status="Status: Searching",
+                tool_calls=1,
+                tool_call_chunks=2,
+                db_images=1,
+                emitted_images=1,
+                image_chunks=1,
                 remy=["正在检索", "整理结果"],
                 goal="done",
                 remy_complete=True,
@@ -7946,19 +8934,28 @@ def run_self_tests() -> int:
             "trace acp send latency from obsSeq",
         )
         check(real_trace["summary"]["observation_count"] == 1, "trace observation count")
-        check(real_trace["summary"]["acp_send_count"] == 4, "trace acp send count")
+        check(real_trace["summary"]["acp_send_count"] == 6, "trace acp send count")
         check(real_trace["anomalies"] == [], f"trace clean exact trace has no anomalies: {real_trace['anomalies']}")
         check(
-            real_trace["acp_sends"][3]["client_answer_after"] == "Answer"
+            real_trace["acp_sends"][5]["client_answer_after"] == "Answer"
             and real_trace["acp_sends"][1]["client_thoughts_after"] == "Thought A\n\nThought B"
-            and real_trace["acp_sends"][2]["client_status_after"] == "Status: Searching",
-            "trace running client-assembled text separates f21 thoughts and f31 status",
+            and real_trace["acp_sends"][2]["is_tool"] is True
+            and real_trace["acp_sends"][2]["tool_call_id"] == "call_01_search"
+            and real_trace["acp_sends"][2]["status"] == "in_progress"
+            and real_trace["acp_sends"][3]["status"] == "completed"
+            and real_trace["acp_sends"][4]["is_image"] is True
+            and real_trace["acp_sends"][4]["image_key"] == "abcdef0123456789"
+            and real_trace["acp_sends"][4]["render_mode"] == "markdown_file"
+            and real_trace["acp_sends"][4]["client_answer_after"] == ""
+            and real_trace["acp_sends"][5]["client_answer_after"] == "Answer",
+            "trace running client-assembled text separates f21 thoughts, tools and images",
         )
         check(
             real_trace["acp_sends"][0]["message_id"] == "thought-t1-layered1-1"
             and real_trace["acp_sends"][0]["source"] == "f21"
-            and real_trace["acp_sends"][2]["source"] == "f31"
-            and real_trace["acp_sends"][3]["source"] is None,
+            and real_trace["acp_sends"][2]["source"] == "f31_tool"
+            and real_trace["acp_sends"][4]["source"] == "image"
+            and real_trace["acp_sends"][5]["source"] is None,
             "trace parses acp_send messageId and source",
         )
         check(
@@ -7977,17 +8974,18 @@ def run_self_tests() -> int:
         check(
             "f21=2" in real_export
             and "id:thought-t1-layered1-1" in real_export
-            and "id:thought-t1-layered1-3" in real_export
-            and "f31 状态进度" in real_export
+            and "toolCallId call_01_search" in real_export
+            and "imageKey abcdef0123456789" in real_export
+            and "suppressed_f31_status" in real_export
+            and "ℹ️ 抑制（预期）" in real_export
             and "因果链" in real_export
             and "⚙️ 引擎事件" in real_export
             and "呈现器决策" in real_export
             and "⛔ 丢弃" in real_export
             and "late_thought_after_answer" in real_export
-            and "duplicate_status" in real_export
             and "回合结束" in real_export
             and "Remy 状态 2 行" in real_export,
-            "trace HTML export shows f21/f31, messageId, causal chain, engine events, presenter drops and Remy",
+            "trace HTML export shows f21 thoughts, tool/image metadata, suppressed f31, causal chain and Remy",
         )
         check(
             "轻量 AX" not in real_export
@@ -8016,19 +9014,25 @@ def run_self_tests() -> int:
         lt_comparison = real_trace["comparison"]
         check(
             lt_summary["client_adapter"] == "t3"
-            and lt_summary["status_chunk_count"] == 1
-            and lt_summary["statusChunkCount"] == 1
-            and lt_summary["presenter_drop_count"] == 2
-            and lt_summary["presenterDrops"] == 2
-            and lt_summary["final_client_status"] == "Status: Searching"
-            and lt_summary["finalClientStatus"] == "Status: Searching"
+            and lt_summary["status_chunk_count"] == 0
+            and lt_summary["statusChunkCount"] == 0
+            and lt_summary["suppressed_status_drop_count"] == 1
+            and lt_summary["presenter_drop_count"] == 1
+            and lt_summary["presenterDrops"] == 1
+            and lt_summary["tool_call_count"] == 1
+            and lt_summary["tool_call_chunk_count"] == 2
+            and lt_summary["db_image_count"] == 1
+            and lt_summary["emitted_image_count"] == 1
+            and lt_summary["image_chunk_count"] == 1
+            and lt_summary["final_client_status"] == ""
+            and lt_summary["finalClientStatus"] == ""
             and lt_summary["final_remy_status_lines"] == 2
             and lt_summary["finalRemyStatusLines"] == 2
             and lt_summary["final_goal_status"] == "done"
             and lt_summary["engine_event_count"] == 5
             and len(lt_summary["engineEvents"]) == 5
-            and lt_summary["presenter_decision_count"] == 4
-            and len(lt_summary["presenterDecisions"]) == 4,
+            and lt_summary["presenter_decision_count"] == 6
+            and len(lt_summary["presenterDecisions"]) == 6,
             "layered trace summary exposes new schema fields",
         )
         check(
@@ -8039,13 +9043,19 @@ def run_self_tests() -> int:
             and lt_comparison["thought_order_drift"] is False
             and lt_comparison["thoughts_glued"] is False
             and lt_comparison["post_answer_thought"] is False
-            and lt_comparison["status_chunk_count"] == 1
-            and lt_comparison["presenter_drop_count"] == 2
+            and lt_comparison["status_chunk_count"] == 0
+            and lt_comparison["suppressed_status_drop_count"] == 1
+            and lt_comparison["presenter_drop_count"] == 1
+            and lt_comparison["tool_call_count"] == 1
+            and lt_comparison["tool_call_chunk_count"] == 2
+            and lt_comparison["db_image_count"] == 1
+            and lt_comparison["emitted_image_count"] == 1
+            and lt_comparison["image_chunk_count"] == 1
             and lt_comparison["final_remy_status_lines"] == 2
             and lt_comparison["final_remy_task_complete"] is True
             and lt_comparison["engine_event_count"] == 5
-            and lt_comparison["presenter_decision_count"] == 4,
-            "layered trace comparison exposes f21/f31 separation and status/drop counts",
+            and lt_comparison["presenter_decision_count"] == 6,
+            "layered trace comparison exposes f21-only thoughts, tool/image and suppressed/drop counts",
         )
         check(
             real_trace["turn_begin"]
@@ -8081,12 +9091,13 @@ def run_self_tests() -> int:
         )
         check(
             real_steps[0]["seq"] == 1
-            and len(real_steps[0]["sends"]) == 4
-            and len(real_steps[0]["presenter_decisions"]) == 4
+            and len(real_steps[0]["sends"]) == 6
+            and len(real_steps[0]["presenter_decisions"]) == 6
             and real_steps[0]["has_drop"] is True
+            and real_steps[0]["has_expected_drop"] is True
             and {d["action"] for d in real_steps[0]["presenter_decisions"]} == {"emit", "drop"}
             and {s["kind"] for s in real_steps[0]["sends"]}
-            == {"agent_thought_chunk", "agent_message_chunk"},
+            == {"agent_thought_chunk", "agent_message_chunk", "tool_call", "tool_call_update"},
             "paired_steps attaches presenter decisions and obsSeq-matching sends",
         )
         check(
@@ -8117,7 +9128,9 @@ def run_self_tests() -> int:
                 for item in real_trace["engine_events"]
             )
             and any(
-                item["action"] == "drop" and item["reason"] == "duplicate_status"
+                item["action"] == "drop"
+                and item["reason"] == "suppressed_f31_status"
+                and item["expected_drop"] is True
                 for item in real_trace["presenter_decisions"]
             ),
             "layered trace exposes engine_events and presenter_decisions details",
@@ -8131,16 +9144,31 @@ def run_self_tests() -> int:
             ),
             "layered trace frames include presenter_decision drop",
         )
+        check(
+            not any(
+                frame["type"] == "presenter_decision"
+                and frame["reason"] == "suppressed_f31_status"
+                and frame["is_diff"] is True
+                for frame in real_trace["frames"]
+            ),
+            "suppressed_f31_status frame is not flagged as anomaly",
+        )
         lt_meta = read_trace_meta(real_trace_path)
         check(
             lt_meta["client_adapter"] == "t3"
-            and lt_meta["status_chunk_count"] == 1
+            and lt_meta["status_chunk_count"] == 0
+            and lt_meta["suppressed_status_drop_count"] == 1
             and lt_meta["presenter_drop_count"] == 2
-            and lt_meta["final_client_status"] == "Status: Searching"
+            and lt_meta["unexpected_drop_count"] == 1
+            and lt_meta["tool_call_count"] == 1
+            and lt_meta["tool_call_chunk_count"] == 2
+            and lt_meta["db_image_count"] == 1
+            and lt_meta["emitted_image_count"] == 1
+            and lt_meta["image_chunk_count"] == 1
             and lt_meta["final_remy_status_lines"] == 2
             and lt_meta["final_goal_status"] == "done"
             and lt_meta["engine_event_count"] == 5
-            and lt_meta["presenter_decision_count"] == 4,
+            and lt_meta["presenter_decision_count"] == 6,
             "read_trace_meta exposes layered trace metadata",
         )
         lt_cli = io.StringIO()
@@ -8151,8 +9179,11 @@ def run_self_tests() -> int:
             "客户端适配 : t3" in lt_cli_text
             and "⚙️ 引擎事件" in lt_cli_text
             and "⛔ 呈现器丢弃" in lt_cli_text
-            and "状态 1" in lt_cli_text
-            and "呈现器丢弃 2 次" in lt_cli_text
+            and "状态 0" in lt_cli_text
+            and "工具 1（2 次）" in lt_cli_text
+            and "图片 1/1 张" in lt_cli_text
+            and "呈现器丢弃 1 次" in lt_cli_text
+            and "f31 状态抑制 1 条" in lt_cli_text
             and "因果链" in lt_cli_text
             and "零重排校验 : ✅ 零重排" in lt_cli_text,
             "print_trace_report shows adapter, engine events, drops, status counts and zero-reflow check",
@@ -8704,11 +9735,13 @@ def run_self_tests() -> int:
                 "obsSeq": 1, "messageId": "thought-t1-steps1-2", "source": "f21",
             },
             {
-                "v": 1, "type": "acp_send", "ts": make_stamp(step_base, 1250),
-                "elapsedMs": 1250, "turnId": "steps1", "seq": 4,
-                "kind": "agent_thought_chunk", "text": "Status: Reading sources",
-                "deltaLen": 23, "cumulativeLen": 23, "reflowed": False,
-                "obsSeq": 1, "messageId": "thought-t1-steps1-3", "source": "f31",
+                "v": 1, "type": "presenter_decision", "ts": make_stamp(step_base, 1250),
+                "elapsedMs": 1250, "turnId": "steps1", "seq": 4, "obsSeq": 1,
+                "client": "t3", "stream": "status", "action": "drop",
+                "reason": "suppressed_f31_status", "source": "f31",
+                "messageId": "thought-t1-steps1-3",
+                "text": "Reading sources", "textLen": 15,
+                "cumulativeLen": 0, "reflowed": False,
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(step_base, 1300),
@@ -8733,8 +9766,8 @@ def run_self_tests() -> int:
                 activity=1,
                 operations=1,
                 drift=False,
-                status_chunks=1,
-                final_status="Status: Reading sources",
+                status_chunks=0,
+                drops=1,
             ),
         ]
         step_path = write_trace("20261220-133000-000-steps1.jsonl", step_events)
@@ -8750,26 +9783,29 @@ def run_self_tests() -> int:
             f"{step_trace['anomalies']}",
         )
         check(
-            [item["message_id"] for item in step_trace["acp_sends"][:4]]
+            [item["message_id"] for item in step_trace["acp_sends"][:3]]
             == [
                 "thought-t1-steps1-1",
                 "thought-t1-steps1-1",
                 "thought-t1-steps1-2",
-                "thought-t1-steps1-3",
             ]
             and step_trace["acp_sends"][2]["client_thoughts_after"]
             == "Planning the work more\n\nChecking files"
-            and step_trace["acp_sends"][3]["client_status_after"]
-            == "Status: Reading sources"
             and step_trace["acp_sends"][2]["cumulative_matches"] is True
-            and step_trace["acp_sends"][3]["cumulative_matches"] is True,
+            and step_trace["comparison"]["status_chunk_count"] == 0
+            and step_trace["comparison"]["suppressed_status_drop_count"] == 1
+            and not any(
+                item.get("kind") == "agent_thought_chunk"
+                and str(item.get("text") or "").startswith("Status:")
+                for item in step_trace["acp_sends"]
+            ),
             "per-step assembly appends same messageId and separates distinct steps",
         )
 
-        # f31 before f21: status cumulative must not inflate f21 cumulativeLen
+        # f31 status is suppressed; f21 thought + tool calls keep separate cumulative lengths
         cum_base = datetime(2026, 12, 20, 13, 35, 0, tzinfo=timezone.utc)
         cum_events = [
-            trace_begin(cum_base, "cum1", preview="f31 先于 f21 的累计"),
+            trace_begin(cum_base, "cum1", preview="f31 抑制 + f21 累计"),
             obs_event(
                 cum_base, "cum1", 1, 1000,
                 answer="Answer",
@@ -8777,11 +9813,12 @@ def run_self_tests() -> int:
                 completion_signal="complete", activity=1, operations=1, f21=1,
             ),
             {
-                "v": 1, "type": "acp_send", "ts": make_stamp(cum_base, 1100),
-                "elapsedMs": 1100, "turnId": "cum1", "seq": 1,
-                "kind": "agent_thought_chunk", "text": "Status: Working",
-                "deltaLen": 15, "cumulativeLen": 15, "reflowed": False,
-                "obsSeq": 1, "messageId": "thought-t1-cum1-1", "source": "f31",
+                "v": 1, "type": "presenter_decision", "ts": make_stamp(cum_base, 1050),
+                "elapsedMs": 1050, "turnId": "cum1", "seq": 1, "obsSeq": 1,
+                "client": "t3", "stream": "status", "action": "drop",
+                "reason": "suppressed_f31_status", "source": "f31",
+                "messageId": "thought-t1-cum1-1",
+                "text": "Working", "textLen": 7, "cumulativeLen": 0, "reflowed": False,
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(cum_base, 1150),
@@ -8789,6 +9826,15 @@ def run_self_tests() -> int:
                 "kind": "agent_thought_chunk", "text": "Planning",
                 "deltaLen": 8, "cumulativeLen": 8, "reflowed": False,
                 "obsSeq": 1, "messageId": "thought-t1-cum1-2", "source": "f21",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(cum_base, 1170),
+                "elapsedMs": 1170, "turnId": "cum1", "seq": 3,
+                "kind": "tool_call", "text": "",
+                "deltaLen": 0, "cumulativeLen": 0, "reflowed": False,
+                "obsSeq": 1, "messageId": None, "source": "f31_tool",
+                "toolCallId": "call_cum_1", "toolKind": "search",
+                "status": "in_progress", "toolCallChunkCount": 1,
             },
             trace_end(
                 cum_base, "cum1", 2000,
@@ -8803,8 +9849,10 @@ def run_self_tests() -> int:
                 activity=1,
                 operations=1,
                 drift=False,
-                status_chunks=1,
-                final_status="Status: Working",
+                status_chunks=0,
+                drops=1,
+                tool_calls=1,
+                tool_call_chunks=1,
             ),
         ]
         cum_path = write_trace("20261220-133500-000-cum1.jsonl", cum_events)
@@ -8814,8 +9862,11 @@ def run_self_tests() -> int:
         check(
             len(cum_trace["acp_sends"]) >= 2
             and cum_trace["acp_sends"][0]["cumulative_matches"] is True
-            and cum_trace["acp_sends"][1]["cumulative_matches"] is True,
-            "f31 status before f21 thought keeps separate cumulative lengths",
+            and cum_trace["acp_sends"][1]["cumulative_matches"] is True
+            and cum_trace["comparison"]["status_chunk_count"] == 0
+            and cum_trace["comparison"]["suppressed_status_drop_count"] == 1
+            and cum_trace["comparison"]["tool_call_count"] == 1,
+            "suppressed f31 status keeps f21 thought and tool call cumulative lengths separate",
         )
 
         # duplicate_cross_source f21 drop is expected T3 behavior, not a sync error
@@ -8831,10 +9882,11 @@ def run_self_tests() -> int:
             {
                 "v": 1, "type": "presenter_decision", "ts": make_stamp(cross_base, 1010),
                 "elapsedMs": 1010, "turnId": "cross1", "seq": 1, "obsSeq": 1,
-                "client": "t3", "stream": "status", "action": "emit", "reason": "emit",
-                "source": "f31", "messageId": "thought-t1-cross1-1",
-                "text": "Status: Checking files", "textLen": 21,
-                "cumulativeLen": 21, "reflowed": False,
+                "client": "t3", "stream": "status", "action": "drop",
+                "reason": "suppressed_f31_status", "source": "f31",
+                "messageId": "thought-t1-cross1-1",
+                "text": "Checking files", "textLen": 14,
+                "cumulativeLen": 0, "reflowed": False,
             },
             {
                 "v": 1, "type": "presenter_decision", "ts": make_stamp(cross_base, 1020),
@@ -8842,25 +9894,18 @@ def run_self_tests() -> int:
                 "client": "t3", "stream": "thought", "action": "drop",
                 "reason": "duplicate_cross_source", "source": "f21",
                 "messageId": "thought-t1-cross1-1", "text": "Checking files",
-                "textLen": 14, "cumulativeLen": 21, "reflowed": False,
+                "textLen": 14, "cumulativeLen": 14, "reflowed": False,
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(cross_base, 1100),
                 "elapsedMs": 1100, "turnId": "cross1", "seq": 1,
-                "kind": "agent_thought_chunk", "text": "Status: Checking files",
-                "deltaLen": 21, "cumulativeLen": 21, "reflowed": False,
-                "obsSeq": 1, "messageId": "thought-t1-cross1-1", "source": "f31",
-            },
-            {
-                "v": 1, "type": "acp_send", "ts": make_stamp(cross_base, 1110),
-                "elapsedMs": 1110, "turnId": "cross1", "seq": 2,
                 "kind": "agent_thought_chunk", "text": "Planning the work",
                 "deltaLen": 16, "cumulativeLen": 16, "reflowed": False,
                 "obsSeq": 1, "messageId": "thought-t1-cross1-2", "source": "f21",
             },
             {
                 "v": 1, "type": "acp_send", "ts": make_stamp(cross_base, 1120),
-                "elapsedMs": 1120, "turnId": "cross1", "seq": 3,
+                "elapsedMs": 1120, "turnId": "cross1", "seq": 2,
                 "kind": "agent_message_chunk", "text": "Answer",
                 "deltaLen": 6, "cumulativeLen": 6, "reflowed": False,
                 "obsSeq": 1, "messageId": "msg-t1-cross1", "source": None,
@@ -8878,8 +9923,7 @@ def run_self_tests() -> int:
                 activity=1,
                 operations=1,
                 drift=False,
-                drops=1,
-                final_status="Status: Checking files",
+                drops=2,
             ),
         ]
         cross_path = write_trace("20261220-134000-000-cross1.jsonl", cross_events)
@@ -8911,6 +9955,192 @@ def run_self_tests() -> int:
             "与另一来源（f21/f31）步骤文案重复" in cross_export
             and "duplicate_cross_source" in cross_export,
             "duplicate_cross_source translated in HTML export",
+        )
+
+        # --- Generated image render modes + pure-image turn ---
+        image_base = datetime(2026, 12, 20, 13, 45, 0, tzinfo=timezone.utc)
+        image_events = [
+            trace_begin(image_base, "img1", preview="纯图片回合"),
+            obs_event(
+                image_base, "img1", 1, 1000,
+                answer="",
+                thoughts=[],
+                completion_signal="complete", activity=1, operations=1,
+                generated_images=3,
+            ),
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(image_base, 1100),
+                "elapsedMs": 1100, "turnId": "img1", "seq": 1,
+                "kind": "agent_message_chunk", "text": "",
+                "deltaLen": 48, "cumulativeLen": 0, "reflowed": False,
+                "obsSeq": 1, "messageId": None, "source": "image",
+                "mimeType": None, "byteSize": 0,
+                "imageKey": "url:abcdef0123456789",
+                "renderMode": "markdown_url", "imageChunkCount": 1,
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(image_base, 1110),
+                "elapsedMs": 1110, "turnId": "img1", "seq": 2,
+                "kind": "agent_message_chunk", "text": "",
+                "deltaLen": 42, "cumulativeLen": 0, "reflowed": False,
+                "obsSeq": 1, "messageId": None, "source": "image",
+                "mimeType": "image/jpeg", "byteSize": 4096,
+                "imageKey": "{{SECRET_cm6vf2na}}",
+                "renderMode": "markdown_file", "imageChunkCount": 2,
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(image_base, 1120),
+                "elapsedMs": 1120, "turnId": "img1", "seq": 3,
+                "kind": "agent_message_chunk", "text": "",
+                "deltaLen": 4096, "cumulativeLen": 0, "reflowed": False,
+                "obsSeq": 1, "messageId": None, "source": "image",
+                "mimeType": "image/webp", "byteSize": 4096,
+                "imageKey": "{{SECRET_z2cv05e1}}",
+                "renderMode": "acp_image_block", "imageChunkCount": 3,
+            },
+            trace_end(
+                image_base, "img1", 2000,
+                db_answer="",
+                client_answer="",
+                db_thoughts=[],
+                client_thoughts="",
+                thought_chunks=0,
+                answer_chunks=0,
+                reflow_count=0,
+                completion_signal="complete",
+                activity=1,
+                operations=1,
+                drift=False,
+                db_images=3,
+                emitted_images=3,
+                image_chunks=3,
+            ),
+        ]
+        image_path = write_trace("20261220-134500-000-img1.jsonl", image_events)
+        image_trace = analyze_trace(
+            image_path, "20261220-134500-000-img1", log_dir=log_dir, trace_dir=trace_dir
+        )
+        image_codes = [item["code"] for item in image_trace["anomalies"]]
+        check(
+            image_trace["comparison"]["answer_exact_match"] is True
+            and image_trace["comparison"]["answer_chunk_count"] == 0
+            and image_trace["comparison"]["db_image_count"] == 3
+            and image_trace["comparison"]["emitted_image_count"] == 3
+            and image_trace["comparison"]["image_chunk_count"] == 3
+            and [send["render_mode"] for send in image_trace["acp_sends"]]
+            == ["markdown_url", "markdown_file", "acp_image_block"]
+            and all(send["client_answer_after"] == "" for send in image_trace["acp_sends"])
+            and image_trace["anomalies"] == [],
+            f"pure-image turn with empty markdown stays clean: codes={image_codes} "
+            f"exact={image_trace['comparison']['answer_exact_match']}",
+        )
+        image_export = render_trace_report_html(image_trace)
+        image_cli = io.StringIO()
+        with contextlib.redirect_stdout(image_cli):
+            print_trace_report(image_trace)
+        image_cli_text = image_cli.getvalue()
+        check(
+            "markdown_url" in image_export
+            and "acp_image_block" in image_export
+            and "acp_image_block" in image_cli_text
+            and "markdown_url" in image_cli_text
+            and "data:image/" not in image_export
+            and "data:image/" not in image_cli_text
+            and "A" * 200 not in image_export
+            and "A" * 200 not in image_cli_text,
+            "image render modes appear as metadata in HTML/CLI without raw payloads",
+        )
+
+        # --- Image base64 leak + dbImageCount without emission ---
+        image_leak_base = datetime(2026, 12, 20, 13, 46, 0, tzinfo=timezone.utc)
+        image_leak_events = [
+            trace_begin(image_leak_base, "imgl1", preview="图片泄漏"),
+            obs_event(
+                image_leak_base, "imgl1", 1, 1000,
+                answer="", thoughts=[], completion_signal="complete",
+                activity=1, operations=1, generated_images=1,
+            ),
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(image_leak_base, 1100),
+                "elapsedMs": 1100, "turnId": "imgl1", "seq": 1,
+                "kind": "agent_message_chunk", "text": "data:image/png;base64," + "A" * 300,
+                "deltaLen": 322, "cumulativeLen": 0, "reflowed": False,
+                "obsSeq": 1, "messageId": None, "source": "image",
+                "mimeType": "image/png", "byteSize": 300,
+                "imageKey": "{{SECRET_k3r6v1me}}",
+                "renderMode": "acp_image_block", "imageChunkCount": 1,
+            },
+            trace_end(
+                image_leak_base, "imgl1", 2000,
+                db_answer="", client_answer="", db_thoughts=[],
+                client_thoughts="", thought_chunks=0, answer_chunks=0,
+                reflow_count=0, completion_signal="complete",
+                activity=1, operations=1, drift=False,
+                db_images=1, emitted_images=1, image_chunks=1,
+            ),
+        ]
+        image_leak_path = write_trace(
+            "20261220-134600-000-imgl1.jsonl", image_leak_events
+        )
+        image_leak_trace = analyze_trace(
+            image_leak_path,
+            "20261220-134600-000-imgl1",
+            log_dir=log_dir,
+            trace_dir=trace_dir,
+        )
+        image_leak_codes = [item["code"] for item in image_leak_trace["anomalies"]]
+        check(
+            "image_base64_leak" in image_leak_codes
+            and any(
+                item["code"] == "image_base64_leak"
+                and item["severity"] == "error"
+                for item in image_leak_trace["anomalies"]
+            )
+            and bool(image_leak_trace["comparison"]["image_leaks"]),
+            f"base64 image payload flagged as error: {image_leak_codes}",
+        )
+        unemitted_base = datetime(2026, 12, 20, 13, 47, 0, tzinfo=timezone.utc)
+        unemitted_events = [
+            trace_begin(unemitted_base, "imgn1", preview="图片未发送"),
+            obs_event(
+                unemitted_base, "imgn1", 1, 1000,
+                answer="Answer", thoughts=[], completion_signal="complete",
+                activity=1, operations=1, generated_images=1,
+            ),
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(unemitted_base, 1100),
+                "elapsedMs": 1100, "turnId": "imgn1", "seq": 1,
+                "kind": "agent_message_chunk", "text": "Answer",
+                "deltaLen": 6, "cumulativeLen": 6, "reflowed": False,
+                "obsSeq": 1, "messageId": "msg-1", "source": None,
+            },
+            trace_end(
+                unemitted_base, "imgn1", 2000,
+                db_answer="Answer", client_answer="Answer",
+                db_thoughts=[], client_thoughts="", thought_chunks=0,
+                answer_chunks=1, reflow_count=0, completion_signal="complete",
+                activity=1, operations=1, drift=False,
+                db_images=1, emitted_images=0, image_chunks=0,
+            ),
+        ]
+        unemitted_path = write_trace(
+            "20261220-134700-000-imgn1.jsonl", unemitted_events
+        )
+        unemitted_trace = analyze_trace(
+            unemitted_path,
+            "20261220-134700-000-imgn1",
+            log_dir=log_dir,
+            trace_dir=trace_dir,
+        )
+        unemitted_codes = [item["code"] for item in unemitted_trace["anomalies"]]
+        check(
+            "image_not_emitted" in unemitted_codes
+            and any(
+                item["code"] == "image_not_emitted"
+                and item["severity"] == "error"
+                for item in unemitted_trace["anomalies"]
+            ),
+            f"dbImageCount>0 with emittedImageCount==0 flagged: {unemitted_codes}",
         )
 
         # --- Reflow storm ---
@@ -9351,6 +10581,8 @@ def run_self_tests() -> int:
                 and "[db] → [engine] → [presenter] → [acp]" in index_text
                 and "零重排校验" in index_text
                 and "状态增量 (f31)" in index_text
+                and "工具调用" in index_text
+                and "生成图片" in index_text
                 and "step.kind === 'engine_event'" in index_text
                 and "presenter_decisions" in index_text,
                 "HTTP UI exposes 4-layer causal chain, zero-reflow check and engine/presenter hooks",
@@ -9383,8 +10615,13 @@ def run_self_tests() -> int:
                 and real_summary_early["db_answer_len"] == 6
                 and real_summary_early["client_answer_len"] == 6
                 and real_summary_early["has_layers"] is True
-                and real_summary_early["status_chunks"] == 1
-                and real_summary_early["presenter_drops"] == 2
+                and real_summary_early["status_chunks"] == 0
+                and real_summary_early["presenter_drops"] == 1
+                and real_summary_early["suppressed_status_drops"] == 1
+                and real_summary_early["tool_calls"] == 1
+                and real_summary_early["tool_call_chunks"] == 2
+                and real_summary_early["db_images"] == 1
+                and real_summary_early["emitted_images"] == 1
                 and real_summary_early["remy_lines"] == 2
                 and real_summary_early["client_adapter"] == "t3",
                 "HTTP /api/turns exposes layered fields and DB/T3 answer lengths",
