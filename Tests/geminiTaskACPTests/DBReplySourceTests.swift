@@ -178,6 +178,108 @@ private final class SplitThought2045Driver: AgentDriver {
     }
 }
 
+private func encodeLongRemyCompletionProtoForTurn(blockCount: Int, toolCallCount: Int) -> Data {
+    var states: [Data] = [
+        ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .running)
+    ]
+    for index in 0..<toolCallCount {
+        states.append(ChatMessageProto.encodeRemyProcessingStateForTesting(
+            detailedToolCalls: [
+                DecodedToolCall(
+                    toolCallId: "call-\(index)",
+                    name: "tool_\(index)",
+                    explanation: "Tool call \(index)"
+                )
+            ]
+        ))
+    }
+    while states.count < blockCount - 2 {
+        states.append(ChatMessageProto.encodeRemyProcessingStateForTesting(
+            summary: "progress \(states.count)"
+        ))
+    }
+    states.append(ChatMessageProto.encodeRemyProcessingStateForTesting(isTaskComplete: true))
+    states.append(ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .done))
+    return ChatMessageProto.encodeForTesting(
+        messageUUID: "m612",
+        text: "pk612 equivalent long remy answer",
+        chatUUID: "c_f31_hang",
+        completenessState: .complete,
+        remyProcessingStates: states
+    )
+}
+
+private final class LongRemyCompletionDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.05
+    let fastPollInterval: TimeInterval = 0.05
+    private let decoded: DecodedChatMessage
+
+    init(decoded: DecodedChatMessage) {
+        self.decoded = decoded
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        return existingChatUUID.isEmpty ? "c_f31_hang" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        let snapshot = DBReplySnapshot(
+            markdown: decoded.text,
+            pk: 612,
+            opt: 2,
+            messageIndex: 1,
+            byteSize: decoded.text.count,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: decoded.activityBlockCount,
+            thoughtField19Count: decoded.thoughtField19Count,
+            thoughtField21Count: decoded.thoughtField21Count,
+            topLevelVarints: decoded.topLevelVarints,
+            keyVersion: 1,
+            cipherBytes: decoded.text.count,
+            plainBytes: decoded.text.count,
+            thoughtText: decoded.thoughtText,
+            completionSignal: decoded.completionSignal,
+            completenessLabel: decoded.completenessState.label,
+            waitingForUser: decoded.waitingForUserFromDB,
+            hasToolConsentBlock: decoded.hasToolConsentBlock,
+            hasElicitationsBlock: decoded.hasElicitationsBlock,
+            goalStatusLabel: decoded.latestGoalStatus.label,
+            remyStatusLines: decoded.remyStatusLines,
+            remyToolCalls: decoded.remyToolCalls,
+            goalStatus: decoded.latestGoalStatus,
+            browserWaitingForUser: decoded.browserWaitingForUser,
+            remyTaskComplete: decoded.remyTaskComplete,
+            remyDisplayTruncated: decoded.remyDisplayTruncated,
+            toolCallsDisplayTruncated: decoded.toolCallsDisplayTruncated,
+            topLevelFieldsTruncated: decoded.topLevelFieldsTruncated
+        )
+        var state = TurnReplyState()
+        return DBTurnCoordinator.observation(
+            state: &state,
+            result: .decrypted(snapshot),
+            approval: nil,
+            baselineByteSize: 0,
+            log: { _ in }
+        )
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        _ = chatUUID
+        _ = expected
+        _ = allow
+        return .success
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+}
+
 private final class Phase2TurnDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.05
     let fastPollInterval: TimeInterval = 0.05
@@ -458,6 +560,8 @@ final class DBReplySourceTests {
         testPureImageCoordinatorObservation()
         try testBackfilledErrorBeforeUserRowIsIgnoredUntilRealTurnArrives()
         try testMismatchedPairUUIDAndStaleTimestampRejected()
+        try testTurnExecutorFinishesLongRemyF31Completion()
+        try testCombinePassthroughDisplayTruncationFlags()
     }
 
     func testPhase2RuntimeConfig() {
@@ -2070,6 +2174,59 @@ final class DBReplySourceTests {
         }
     }
 
+    func testTurnExecutorFinishesLongRemyF31Completion() throws {
+        let proto = encodeLongRemyCompletionProtoForTurn(blockCount: 1262, toolCallCount: 200)
+        let decoded = try ChatMessageProto.decode(proto)
+        XCTAssertEqual(decoded.activityBlockCount, 1262)
+        XCTAssertEqual(decoded.latestGoalStatus, .done)
+        XCTAssertTrue(decoded.remyTaskComplete)
+        XCTAssertEqual(decoded.completionSignal, .complete)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-f31-hang-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("t3home/scratch/2026-12-21-f31-hang")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("t3home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "20",
+            "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.15",
+        ]) {
+            let driver = LongRemyCompletionDriver(decoded: decoded)
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "hello"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 20)
+            XCTAssertTrue(finished != nil, "TurnExecutor hung on 1262 f31 completion snapshot")
+            XCTAssertNil(finished?["error"])
+            let result = finished?["result"] as? [String: Any]
+            XCTAssertEqual(result?["stopReason"] as? String, "end_turn")
+            let log = (try? String(contentsOfFile: root.appendingPathComponent("last-turn.log").path, encoding: .utf8)) ?? ""
+            XCTAssertTrue(log.contains("stopReason=end_turn"), log)
+            XCTAssertTrue(log.contains("goal=done") || log.contains("because=db-complete") || log.contains("because=db-settled"), log)
+        }
+    }
+
     private struct Fixture {
         var dir: URL
         var path: String
@@ -2279,6 +2436,74 @@ final class DBReplySourceTests {
             keystore: keystore
         )
         return Fixture(dir: dir, path: path, store: store, keystore: keystore, decryptor: decryptor, key: testKey)
+    }
+
+    func testCombinePassthroughDisplayTruncationFlags() throws {
+        let row1 = makeCachedRow(pk: 1, remyDisplayTruncated: true)
+        let row2 = makeCachedRow(
+            pk: 2,
+            toolCallsDisplayTruncated: true,
+            topLevelFieldsTruncated: true
+        )
+        let snapshot = ChatMessageDecryptor.combine([row1, row2])
+        XCTAssertTrue(snapshot.remyDisplayTruncated)
+        XCTAssertTrue(snapshot.toolCallsDisplayTruncated)
+        XCTAssertTrue(snapshot.topLevelFieldsTruncated)
+        XCTAssertTrue(snapshot.diagnosticSummary.contains("truncR=1"))
+        XCTAssertTrue(snapshot.diagnosticSummary.contains("truncT=1"))
+        XCTAssertTrue(snapshot.diagnosticSummary.contains("truncF=1"))
+
+        let clean = ChatMessageDecryptor.combine([makeCachedRow(pk: 3)])
+        XCTAssertFalse(clean.remyDisplayTruncated)
+        XCTAssertFalse(clean.toolCallsDisplayTruncated)
+        XCTAssertFalse(clean.topLevelFieldsTruncated)
+        XCTAssertTrue(clean.diagnosticSummary.contains("truncR=0"))
+        XCTAssertTrue(clean.diagnosticSummary.contains("truncT=0"))
+        XCTAssertTrue(clean.diagnosticSummary.contains("truncF=0"))
+    }
+
+    private func makeCachedRow(
+        pk: Int64,
+        remyDisplayTruncated: Bool = false,
+        toolCallsDisplayTruncated: Bool = false,
+        topLevelFieldsTruncated: Bool = false
+    ) -> CachedDecodedRow {
+        CachedDecodedRow(
+            chatUUID: "c_combine",
+            pk: pk,
+            opt: 1,
+            messageIndex: Int(pk),
+            byteSize: 10,
+            hasTaskArtifacts: false,
+            text: "answer-\(pk)",
+            normalizedText: "answer-\(pk)",
+            activityBlockCount: 1,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 10,
+            plainBytes: 10,
+            thoughtLines: [],
+            completionSignal: .complete,
+            completenessLabel: "complete",
+            segmentLabel: "final",
+            wasStopped: false,
+            abortReasonLabel: "unspecified",
+            deliveryStatusLabel: "unspecified",
+            deliveryStatusCode: nil,
+            hasDeliveryFailure: false,
+            deliveryFailureRetryable: false,
+            hasNonUserAbort: false,
+            waitingForUser: false,
+            hasToolConsentBlock: false,
+            hasElicitationsBlock: false,
+            goalStatusLabel: "done",
+            modelName: "Neon",
+            remyDisplayTruncated: remyDisplayTruncated,
+            toolCallsDisplayTruncated: toolCallsDisplayTruncated,
+            topLevelFieldsTruncated: topLevelFieldsTruncated
+        )
     }
 
     private func createEmptyStore(at path: String) throws {
