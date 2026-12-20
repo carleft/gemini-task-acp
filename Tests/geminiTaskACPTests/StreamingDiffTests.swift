@@ -17,6 +17,16 @@ final class StreamingDiffTests {
         test2147LineBufferedTableAndBoldRewrite()
         testNormalizedStreamingZeroReflow()
         testThoughtPushDeltasMatchChunks()
+        testAutoClosedFenceAndBoundaryDriftZeroReflow()
+        testMidStreamSubstitutionTailAnchorResync()
+        testRepeatedMidStreamEditsFiveTimesZeroDuplication()
+        try testTurnEnginePresenterAndTraceResyncEndToEnd()
+        testRepeatedBoilerplateWithTrailingNewlineEditPicksCloserMatch()
+        testLowEntropyTableSeparatorAnchorRejected()
+        testNonWhitespaceTailRewriteDoesNotResyncGlue()
+        testAheadOfTargetResyncHoldbackNoGlitchThenCommitFinal()
+        testChineseMidStreamSubstitutionResyncAndShortTextReflowBoundary()
+        testCompletedLinesPrefixUnstableTailDelimiters()
     }
 
     func testThoughtPushDeltasMatchChunks() {
@@ -639,5 +649,396 @@ final class StreamingDiffTests {
         XCTAssertEqual(delivered, finalNormalized)
         XCTAssertEqual(engine.emitted, finalNormalized)
         XCTAssertEqual(engine.authoritative, finalNormalized)
+    }
+
+    func testAutoClosedFenceAndBoundaryDriftZeroReflow() {
+        // Part A: Gemini auto-closes an active fenced code block with trailing \n```\n or \n\n```\n.
+        // Previously completedLinesPrefix committed through the line before ```, leaving held=5;
+        // when that line grew (replacing \n with more text), shared == prevEmitted - 1 triggered reflow.
+        let fenceFrames = [
+            "Intro paragraph explaining the fix.\n\n```swift\nlet alpha = 1\n```\n",
+            "Intro paragraph explaining the fix.\n\n```swift\nlet alpha = 10\n```\n",
+            "Intro paragraph explaining the fix.\n\n```swift\nlet alpha = 10\nlet beta = 2\n```\n",
+            "Intro paragraph explaining the fix.\n\n```swift\nlet alpha = 10\nlet beta = 20\n\n```\n",
+            "Intro paragraph explaining the fix.\n\n```swift\nlet alpha = 10\nlet beta = 20\nlet gamma = 30\n```\n",
+        ]
+        let fenceFinal = "Intro paragraph explaining the fix.\n\n```swift\nlet alpha = 10\nlet beta = 20\nlet gamma = 30\n```\n\nDone."
+        var fenceEngine = StreamingDiffEngine()
+        var fenceDelivered = ""
+        var fenceReflows = 0
+        for (i, text) in fenceFrames.enumerated() {
+            let update = fenceEngine.push(StreamSample(
+                text: text,
+                stopVisible: true,
+                byteSize: text.utf8.count,
+                now: Double(i) * 0.2,
+                isStreaming: true
+            ))
+            fenceDelivered += update.delta
+            if update.reflowed { fenceReflows += 1 }
+            XCTAssertFalse(update.reflowed, "auto-closed fence frame \(i) must not reflow")
+        }
+        let fenceFinish = fenceEngine.push(StreamSample(
+            text: fenceFinal,
+            stopVisible: false,
+            byteSize: fenceFinal.utf8.count,
+            now: 2.0,
+            isStreaming: false
+        ))
+        fenceDelivered += fenceFinish.delta
+        if fenceFinish.reflowed { fenceReflows += 1 }
+        XCTAssertEqual(fenceReflows, 0)
+        XCTAssertEqual(fenceDelivered, fenceFinal)
+        XCTAssertEqual(fenceEngine.emitted, fenceFinal)
+
+        // Part B: Direct boundary 1-char drift (shared == prevEmitted - 1, like obsSeq=2749 / 5344).
+        var driftEngine = StreamingDiffEngine()
+        var driftDelivered = ""
+        var driftReflows = 0
+        var driftResyncs = 0
+        let base = "Section 1: Overview of the streaming architecture and why append-only ACP chunks must not duplicate.\nSection 2: Detailed analysis of line buffering behavior"
+        let firstSnapshot = base + "\nNext line in progress"
+        let u1 = driftEngine.push(StreamSample(text: firstSnapshot, stopVisible: true, byteSize: 200, now: 0.0, isStreaming: true))
+        driftDelivered += u1.delta
+        XCTAssertEqual(driftEngine.emitted, base + "\n")
+
+        // Now the boundary newline at prevEmitted - 1 changes to " — updated" + new lines.
+        let drifted = base + " — updated\nSection 3: Verified tail-anchor resync emits only the new suffix.\nMore"
+        let u2 = driftEngine.push(StreamSample(text: drifted, stopVisible: true, byteSize: 300, now: 0.2, isStreaming: true))
+        driftDelivered += u2.delta
+        if u2.reflowed { driftReflows += 1 }
+        if u2.resynced { driftResyncs += 1 }
+
+        let u3 = driftEngine.push(StreamSample(text: drifted + "\nFinal line.", stopVisible: false, byteSize: 320, now: 0.5, isStreaming: false))
+        driftDelivered += u3.delta
+        if u3.reflowed { driftReflows += 1 }
+        if u3.resynced { driftResyncs += 1 }
+
+        XCTAssertEqual(u2.previousEmittedCount, (base + "\n").count)
+        XCTAssertEqual(u3.previousEmittedCount, (base + "\n").count)
+        XCTAssertEqual(driftReflows, 0)
+        XCTAssertTrue(driftResyncs >= 1)
+        XCTAssertEqual(occurrences(of: "Section 1: Overview", in: driftDelivered), 1)
+        XCTAssertEqual(occurrences(of: "Section 2: Detailed analysis", in: driftDelivered), 1)
+        XCTAssertEqual(occurrences(of: "Section 3: Verified tail-anchor resync", in: driftDelivered), 1)
+        XCTAssertEqual(
+            driftDelivered,
+            base + "\n — updated\nSection 3: Verified tail-anchor resync emits only the new suffix.\nMore\nFinal line."
+        )
+    }
+
+    func testMidStreamSubstitutionTailAnchorResync() {
+        // Part A: Mid-stream in-place substitution (Gemini.app -> [invalid URL]) at ~char 244 while
+        // 1,500+ subsequent chars remain intact, including brief shrink below prevEmitted (like 4db0703d).
+        let prefix = String(repeating: "A", count: 230) + " checking "
+        let body = (1...25).map { "Line \($0): Deterministic streaming diff state keeps output strictly append-only without duplicating earlier paragraphs.\n" }.joined()
+        let initialText = prefix + "Gemini.app" + " status:\n" + body + "Partial tail"
+
+        var engine = StreamingDiffEngine()
+        var delivered = ""
+        var reflowCount = 0
+        var resyncCount = 0
+
+        let u1 = engine.push(StreamSample(text: initialText, stopVisible: true, byteSize: initialText.utf8.count, now: 0.0, isStreaming: true))
+        delivered += u1.delta
+        XCTAssertGreaterThan(engine.emitted.count, 1500)
+
+        // Simulate brief shrink + mid-stream safety-filter substitution (e.g., "Gemini.app" -> "[x]" shorter, or "[invalid URL]").
+        let shrunk = prefix + "[x]" + " status:\n" + body
+        let u2 = engine.push(StreamSample(text: shrunk, stopVisible: true, byteSize: shrunk.utf8.count, now: 0.2, isStreaming: true))
+        delivered += u2.delta
+        if u2.reflowed { reflowCount += 1 }
+        if u2.resynced { resyncCount += 1 }
+        // No full-reply reflow; delta should be empty because shrunk has no new text past anchor.
+        XCTAssertEqual(u2.delta, "")
+
+        // Next frame replaces with "[invalid URL]" and appends genuinely new lines.
+        let expanded = prefix + "[invalid URL]" + " status:\n" + body + "Line 26: Brand new content after substitution.\nTrailing"
+        let u3 = engine.push(StreamSample(text: expanded, stopVisible: true, byteSize: expanded.utf8.count, now: 0.4, isStreaming: true))
+        delivered += u3.delta
+        if u3.reflowed { reflowCount += 1 }
+        if u3.resynced { resyncCount += 1 }
+
+        let finalText = prefix + "[invalid URL]" + " status:\n" + body + "Line 26: Brand new content after substitution.\nLine 27: Complete."
+        let u4 = engine.push(StreamSample(text: finalText, stopVisible: false, byteSize: finalText.utf8.count, now: 0.8, isStreaming: false))
+        delivered += u4.delta
+        if u4.reflowed { reflowCount += 1 }
+        if u4.resynced { resyncCount += 1 }
+
+        XCTAssertEqual(reflowCount, 0)
+        XCTAssertTrue(resyncCount >= 1)
+        XCTAssertEqual(occurrences(of: "Line 1: Deterministic streaming diff", in: delivered), 1)
+        XCTAssertEqual(occurrences(of: "Line 25: Deterministic streaming diff", in: delivered), 1)
+        XCTAssertEqual(occurrences(of: "Line 26: Brand new content after substitution.", in: delivered), 1)
+        XCTAssertTrue(delivered.hasSuffix("Line 27: Complete."))
+
+        // Part B: Repeated earlier boilerplate must anchor near expectedEnd, not the earlier occurrence.
+        let repeatedChunk = "Repeated boilerplate paragraph that appears both early and late in the response.\n"
+        let middleUnique = "UNIQUE_MIDDLE_SECTION_SHOULD_APPEAR_ONCE\n" + String(repeating: "Middle filler line with details.\n", count: 12)
+        let repInitial = "Header Gemini.app intro\n" + repeatedChunk + middleUnique + repeatedChunk + "Pending"
+        var repEngine = StreamingDiffEngine()
+        var repDelivered = ""
+        let r1 = repEngine.push(StreamSample(text: repInitial, stopVisible: true, byteSize: repInitial.utf8.count, now: 0.0, isStreaming: true))
+        repDelivered += r1.delta
+
+        let repFinal = "Header [invalid URL] intro\n" + repeatedChunk + middleUnique + repeatedChunk + "Tail after second boilerplate."
+        let r2 = repEngine.push(StreamSample(text: repFinal, stopVisible: true, byteSize: repFinal.utf8.count, now: 0.2, isStreaming: true))
+        repDelivered += r2.delta
+        let r3 = repEngine.push(StreamSample(text: repFinal, stopVisible: false, byteSize: repFinal.utf8.count, now: 0.5, isStreaming: false))
+        repDelivered += r3.delta
+        XCTAssertFalse(r2.reflowed)
+        XCTAssertFalse(r3.reflowed)
+        XCTAssertEqual(occurrences(of: "UNIQUE_MIDDLE_SECTION_SHOULD_APPEAR_ONCE", in: repDelivered), 1)
+        XCTAssertTrue(repDelivered.hasSuffix("Tail after second boilerplate."))
+    }
+
+    func testRepeatedMidStreamEditsFiveTimesZeroDuplication() {
+        // Simulates 5 separate mid-stream edits across a ~6KB response (like a24dd347).
+        var sections: [String] = []
+        for i in 1...6 {
+            let filler = String(repeating: "Detailed technical explanation for part \(i) of the response covering state transitions.\n", count: 10)
+            sections.append("## Section \(i) (Gemini.app ref \(i))\n" + filler)
+        }
+
+        var engine = StreamingDiffEngine()
+        var delivered = ""
+        var reflowCount = 0
+        var resyncCount = 0
+        var t: TimeInterval = 0
+
+        var current = sections[0] + "typing..."
+        func step(_ text: String, streaming: Bool = true) {
+            t += 0.2
+            let u = engine.push(StreamSample(text: text, stopVisible: streaming, byteSize: text.utf8.count, now: t, isStreaming: streaming))
+            delivered += u.delta
+            if u.reflowed { reflowCount += 1 }
+            if u.resynced { resyncCount += 1 }
+        }
+
+        step(current)
+        for i in 1..<6 {
+            // Edit an earlier section's "Gemini.app" -> "[invalid URL]" while appending section i+1.
+            sections[i - 1] = sections[i - 1].replacingOccurrences(of: "Gemini.app", with: "[invalid URL]")
+            current = sections[0...i].joined() + "typing..."
+            step(current)
+            // Second poll confirms persistence past 1-poll candidate_hold and triggers resync.
+            step(current + " more")
+        }
+        let finalText = sections.joined() + "All six sections completed cleanly."
+        step(finalText, streaming: false)
+
+        XCTAssertEqual(reflowCount, 0)
+        XCTAssertTrue(resyncCount >= 5)
+        for i in 1...6 {
+            XCTAssertEqual(occurrences(of: "## Section \(i) (", in: delivered), 1, "Section \(i) duplicated")
+        }
+        XCTAssertTrue(delivered.hasSuffix("All six sections completed cleanly."))
+        // Delivered length should stay right around finalText.count (no 2x-5x stacking).
+        XCTAssertTrue(delivered.count < finalText.count + 128)
+    }
+
+    func testTurnEnginePresenterAndTraceResyncEndToEnd() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("resync-e2e-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let trace = TurnTrace(logDir: root.path, env: ["GEMINI_TASK_ACP_TRACE_CONTENT": "1"])
+        trace.begin(sessionId: "sess-resync", chatUUID: "c_resync", prompt: "check resync", turnId: "resync01")
+
+        let engine = TurnEngine(thoughtPrefix: "thought-resync", dbSettle: 0, dbCompleteSettle: 0)
+        let presenter = T3CodeTurnPresenter(turnTag: "resync")
+        var delivered = ""
+        var reflowCount = 0
+
+        let sectionA = "Part A: Checking Gemini.app integration details.\n" + String(repeating: "Stable analysis line explaining ACP append-only stream semantics.\n", count: 12)
+        let frame1 = TurnObservation(markdown: sectionA + "working", stopVisible: true, byteSize: sectionA.utf8.count + 7)
+        let editedA = sectionA.replacingOccurrences(of: "Gemini.app", with: "[invalid URL]")
+        let frame2 = TurnObservation(markdown: editedA + "Part B: Appended after mid-stream edit.\nworking", stopVisible: true, byteSize: editedA.utf8.count + 48)
+        let frame2b = TurnObservation(markdown: editedA + "Part B: Appended after mid-stream edit.\nworking more", stopVisible: true, byteSize: editedA.utf8.count + 53)
+        let finalMarkdown = editedA + "Part B: Appended after mid-stream edit.\nPart C: Final line."
+        let frame3 = TurnObservation(markdown: finalMarkdown, stopVisible: false, byteSize: finalMarkdown.utf8.count)
+
+        var seq = 0
+        var now: TimeInterval = 0
+        var resyncPrevEmitted = -1
+        for frame in [frame1, frame2, frame2b] {
+            seq += 1
+            now += 0.5
+            let out = engine.process(TurnEngineInput(observation: frame, obsSeq: seq, now: now))
+            if out.update.reflowed { reflowCount += 1 }
+            if out.update.resynced { resyncPrevEmitted = out.update.previousEmittedCount }
+            if out.update.resynced || out.update.reflowed || !out.update.heldTail.isEmpty {
+                trace.recordDiffDecision(stream: "answer", update: out.update, obsSeq: seq)
+            }
+            let presented = presenter.present(out.events, obsSeq: seq)
+            for ev in presented.events {
+                if case .answer(let text, _, _, _) = ev { delivered += text }
+            }
+        }
+        seq += 1
+        now += 0.5
+        let finished = engine.finish(TurnEngineInput(observation: frame3, obsSeq: seq, now: now, commitFinal: true))
+        if finished.update.reflowed { reflowCount += 1 }
+        let presentedFinal = presenter.present(finished.events, obsSeq: seq)
+        for ev in presentedFinal.events {
+            if case .answer(let text, _, _, _) = ev { delivered += text }
+        }
+        trace.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
+
+        XCTAssertEqual(reflowCount, 0)
+        XCTAssertEqual(resyncPrevEmitted, sectionA.count)
+        XCTAssertEqual(occurrences(of: "Part A: Checking", in: delivered), 1)
+        XCTAssertEqual(occurrences(of: "Part B: Appended after mid-stream edit.", in: delivered), 1)
+        XCTAssertEqual(delivered, sectionA + "Part B: Appended after mid-stream edit.\nPart C: Final line.")
+
+        let traceRaw = try String(contentsOf: root.appendingPathComponent("last-trace.jsonl"), encoding: .utf8)
+        let traceEvents = traceRaw.split(separator: "\n").compactMap { line -> [String: Any]? in
+            try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+        }
+        let diffKinds = traceEvents.filter { ($0["type"] as? String) == "diff_decision" }.compactMap { $0["kind"] as? String }
+        XCTAssertTrue(diffKinds.contains("resync"), "expected resync diff_decision in trace, got \(diffKinds)")
+        XCTAssertFalse(diffKinds.contains("reflow"), "unexpected reflow diff_decision in trace: \(diffKinds)")
+    }
+
+    func testRepeatedBoilerplateWithTrailingNewlineEditPicksCloserMatch() {
+        // Repeated 64-char boilerplate earlier in text + 1-char trailing newline edit:
+        // trim=0 matches the earlier boilerplate (with trailing \n), while trim=1 matches the real tail near emitted.count.
+        let boilerplate = "Standard disclaimer block for deterministic ACP streaming output"
+        XCTAssertEqual(boilerplate.count, 64)
+        let middle = "UNIQUE_MIDDLE_BLOCK_MUST_NOT_DUPLICATE\n" + String(repeating: "Mid line detail.\n", count: 8)
+        let emitted = "Intro line.\n" + boilerplate + "\n" + middle + boilerplate + "\n"
+        let text = "Intro line.\n" + boilerplate + "\n" + middle + boilerplate + " — revised\nClosing line."
+
+        let anchorEnd = StreamingDiffEngine.findTailAnchorEnd(emitted: emitted, in: text)
+        XCTAssertEqual(anchorEnd, emitted.count - 1)
+
+        var engine = StreamingDiffEngine()
+        var delivered = ""
+        let u1 = engine.push(StreamSample(text: emitted + "typing", stopVisible: true, byteSize: emitted.utf8.count + 6, now: 0.0, isStreaming: true))
+        delivered += u1.delta
+        XCTAssertEqual(engine.emitted, emitted)
+
+        let u2 = engine.push(StreamSample(text: text, stopVisible: true, byteSize: text.utf8.count, now: 0.2, isStreaming: true))
+        delivered += u2.delta
+        let u3 = engine.push(StreamSample(text: text, stopVisible: false, byteSize: text.utf8.count, now: 0.4, isStreaming: false))
+        delivered += u3.delta
+        XCTAssertFalse(u2.reflowed)
+        XCTAssertFalse(u3.reflowed)
+        XCTAssertTrue(u3.resynced)
+        XCTAssertEqual(occurrences(of: "UNIQUE_MIDDLE_BLOCK_MUST_NOT_DUPLICATE", in: delivered), 1)
+        XCTAssertTrue(delivered.hasSuffix(" — revised\nClosing line."))
+    }
+
+    func testLowEntropyTableSeparatorAnchorRejected() {
+        let sep = "| --- | --- | --- | --- | --- | --- |"
+        let emitted = "Header A\n" + sep + "\n" + String(repeating: "Row content alpha beta gamma.\n", count: 14) + sep
+        let text = "Header B rewritten\n" + sep + "\n" + String(repeating: "Completely replaced section text.\n", count: 14) + "New conclusion."
+        XCTAssertNil(StreamingDiffEngine.findTailAnchorEnd(emitted: emitted, in: text))
+    }
+
+    func testNonWhitespaceTailRewriteDoesNotResyncGlue() {
+        let sharedPrefix = String(repeating: "Stable prefix content for streaming diff verification. ", count: 2)
+        let oldTail = "old_non_ws_tail_1234" // 20 non-whitespace chars
+        let newTail = "new_non_ws_tail_9876"
+        let emitted = sharedPrefix + oldTail
+        let text = sharedPrefix + newTail
+        XCTAssertTrue(emitted.count >= 64)
+        XCTAssertEqual(emitted.count - sharedPrefix.count, 20)
+        XCTAssertNil(StreamingDiffEngine.findTailAnchorEnd(emitted: emitted, in: text))
+
+        var engine = StreamingDiffEngine(lineBuffered: false)
+        _ = engine.push(StreamSample(text: emitted, stopVisible: true, byteSize: emitted.utf8.count, now: 0.0, isStreaming: true))
+        _ = engine.push(StreamSample(text: text, stopVisible: true, byteSize: text.utf8.count, now: 0.2, isStreaming: true))
+        let confirmed = engine.push(StreamSample(text: text, stopVisible: false, byteSize: text.utf8.count, now: 0.4, isStreaming: false))
+        XCTAssertFalse(confirmed.resynced)
+        XCTAssertTrue(confirmed.reflowed)
+        XCTAssertFalse((emitted + confirmed.delta).contains(oldTail + newTail))
+    }
+
+    func testAheadOfTargetResyncHoldbackNoGlitchThenCommitFinal() {
+        // Trigger a resync where anchorEnd > target.count (emitted advances past completedLinesPrefix),
+        // then verify a subsequent streaming poll is treated as normal holdback (ignoredGlitch == false, delta == "")
+        // and commitFinal: true flushes the exact suffix cleanly.
+        let prefix = "Header Gemini.app check\n"
+        let body = String(repeating: "Line with stable anchor words for ahead-of-target holdback.\n", count: 3)
+        let initial = prefix + body + "pending"
+        var engine = StreamingDiffEngine()
+        var delivered = ""
+        let u1 = engine.push(StreamSample(text: initial, stopVisible: true, byteSize: initial.utf8.count, now: 0.0, isStreaming: true))
+        delivered += u1.delta
+        XCTAssertEqual(engine.emitted, prefix + body)
+
+        // Mid-stream edit turns "Gemini.app" -> "[invalid URL]" and removes the trailing newline after body
+        // so completedLinesPrefix(editedNoTrailingNL) ends BEFORE anchorEnd.
+        let bodyNoTrailingNL = String(body.dropLast())
+        let editedNoTrailingNL = "Header [invalid URL] check\n" + bodyNoTrailingNL + " continued"
+        let u2 = engine.push(StreamSample(text: editedNoTrailingNL, stopVisible: true, byteSize: editedNoTrailingNL.utf8.count, now: 0.2, isStreaming: true))
+        XCTAssertTrue(u2.holding)
+        let u3 = engine.push(StreamSample(text: editedNoTrailingNL + " more", stopVisible: true, byteSize: editedNoTrailingNL.utf8.count + 5, now: 0.4, isStreaming: true))
+        delivered += u3.delta
+        XCTAssertTrue(u3.resynced)
+        XCTAssertEqual(u3.delta, "")
+        XCTAssertFalse(u3.ignoredGlitch)
+        XCTAssertEqual(engine.emitted, "Header [invalid URL] check\n" + bodyNoTrailingNL)
+
+        // Subsequent streaming poll while still on that same unfinished line: target < emitted, text.hasPrefix(emitted).
+        let u4 = engine.push(StreamSample(text: editedNoTrailingNL + " more tokens", stopVisible: true, byteSize: editedNoTrailingNL.utf8.count + 12, now: 0.6, isStreaming: true))
+        XCTAssertFalse(u4.ignoredGlitch, "ahead-of-target resync holdback must not trigger glitch")
+        XCTAssertEqual(u4.delta, "")
+        XCTAssertGreaterThan(u4.heldChars, 0)
+
+        // Final commit flushes the exact remaining suffix cleanly.
+        let finalText = editedNoTrailingNL + " more tokens."
+        let u5 = engine.push(StreamSample(text: finalText, stopVisible: false, byteSize: finalText.utf8.count, now: 0.8, isStreaming: false), commitFinal: true)
+        delivered += u5.delta
+        XCTAssertFalse(u5.ignoredGlitch)
+        XCTAssertFalse(u5.reflowed)
+        XCTAssertEqual(u5.delta, " continued more tokens.")
+        XCTAssertEqual(engine.emitted, finalText)
+        XCTAssertTrue(delivered.hasSuffix(" continued more tokens."))
+    }
+
+    func testChineseMidStreamSubstitutionResyncAndShortTextReflowBoundary() {
+        // Multi-byte Chinese mid-stream substitution + tail-anchor resync.
+        let zhPrefix = "状态报告：正在检查 Gemini.app 的本地连接情况。\n"
+        let zhBody = String(repeating: "中文流式增量校验行：确保前文不会被重复推送到客户端。\n", count: 4)
+        var zhEngine = StreamingDiffEngine()
+        var zhDelivered = ""
+        let z1 = zhEngine.push(StreamSample(text: zhPrefix + zhBody + "输入中", stopVisible: true, byteSize: 400, now: 0.0, isStreaming: true))
+        zhDelivered += z1.delta
+        let zhEdited = zhPrefix.replacingOccurrences(of: "Gemini.app", with: "[invalid URL]") + zhBody + "新增中文段落。\n输入中"
+        _ = zhEngine.push(StreamSample(text: zhEdited, stopVisible: true, byteSize: 430, now: 0.2, isStreaming: true))
+        let z3 = zhEngine.push(StreamSample(text: zhEdited + "！", stopVisible: true, byteSize: 433, now: 0.4, isStreaming: true))
+        zhDelivered += z3.delta
+        XCTAssertTrue(z3.resynced)
+        XCTAssertFalse(z3.reflowed)
+        XCTAssertEqual(occurrences(of: "中文流式增量校验行", in: zhDelivered), 4)
+        XCTAssertTrue(zhDelivered.contains("新增中文段落。")) 
+
+        // Short-text boundary: emitted.count < 24 must still reflow (not resync).
+        var shortEngine = StreamingDiffEngine(lineBuffered: false)
+        _ = shortEngine.push(StreamSample(text: "short reply A", stopVisible: true, byteSize: 13, now: 0.0))
+        _ = shortEngine.push(StreamSample(text: "short reply B", stopVisible: true, byteSize: 13, now: 0.2))
+        let shortConfirmed = shortEngine.push(StreamSample(text: "short reply B", stopVisible: false, byteSize: 13, now: 0.4))
+        XCTAssertFalse(shortConfirmed.resynced)
+        XCTAssertTrue(shortConfirmed.reflowed)
+    }
+
+    func testCompletedLinesPrefixUnstableTailDelimiters() {
+        XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("line1\nline2\n   ```\n"), "line1\n")
+        XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("line1\nline2\n~~~\n"), "line1\n")
+        XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("line1\nline2\n$$\n"), "line1\n")
+        XCTAssertEqual(StreamingDiffEngine.completedLinesPrefix("line1\nline2\n\\]\n"), "line1\n")
+    }
+
+    private func occurrences(of needle: String, in haystack: String) -> Int {
+        guard !needle.isEmpty else { return 0 }
+        var count = 0
+        var searchRange = haystack.startIndex..<haystack.endIndex
+        while let range = haystack.range(of: needle, range: searchRange) {
+            count += 1
+            searchRange = range.upperBound..<haystack.endIndex
+        }
+        return count
     }
 }

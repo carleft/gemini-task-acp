@@ -241,6 +241,7 @@ final class TurnLog {
         if line.contains(" cancel ") { return true }
         if line.contains("diff_decision kind=hold") { return true }
         if line.contains("diff_decision kind=reflow") { return true }
+        if line.contains("diff_decision kind=resync") { return true }
         if line.contains("presenter_drop") { return true }
         if line.contains("permission_res") { return true }
         if line.contains("confirm_read") { return true }

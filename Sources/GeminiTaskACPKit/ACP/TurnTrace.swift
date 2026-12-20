@@ -708,6 +708,7 @@ final class TurnTrace {
 
     static func diffKind(_ update: StreamUpdate) -> String? {
         if update.reflowed { return "reflow" }
+        if update.resynced { return "resync" }
         if update.holding { return "candidate_hold" }
         if update.ignoredGlitch { return "glitch_ignored" }
         if update.holdbackFlushed > 0 { return "flush_tail" }
@@ -722,6 +723,8 @@ final class TurnTrace {
         case "candidate_hold":
             return "shared=\(update.sharedPrefixCount)"
         case "reflow":
+            return "shared=\(update.sharedPrefixCount)"
+        case "resync":
             return "shared=\(update.sharedPrefixCount)"
         case "glitch_ignored":
             return "emittedLen=\(update.emitted.count) authLen=\(update.authoritative.count)"

@@ -1900,6 +1900,8 @@ extension AcpSessionServer {
             kind = "glitch"
         } else if update.reflowed {
             kind = "reflow"
+        } else if update.resynced {
+            kind = "resync"
         } else if update.holdbackFlushed > 0 {
             kind = "holdback_flush"
         } else if update.heldChars > 0 {
@@ -1913,7 +1915,7 @@ extension AcpSessionServer {
             turnId: turnId,
             obsSeq: obsSeq,
             event: "diff_decision",
-            fields: "kind=\(kind) stream=answer shared=\(update.sharedPrefixCount) prevEmitted=\(max(0, update.emitted.count - update.delta.count)) curLen=\(sample.markdown.count) emittedLen=\(update.emitted.count) authLen=\(update.authoritative.count) held=\(update.heldChars) flushedChars=\(update.holdbackFlushed) reason=\(reason) reflow=\(update.reflowed ? 1 : 0)"
+            fields: "kind=\(kind) stream=answer shared=\(update.sharedPrefixCount) prevEmitted=\(update.previousEmittedCount) curLen=\(sample.markdown.count) emittedLen=\(update.emitted.count) authLen=\(update.authoritative.count) held=\(update.heldChars) flushedChars=\(update.holdbackFlushed) reason=\(reason) reflow=\(update.reflowed ? 1 : 0)"
         )
     }
 

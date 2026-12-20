@@ -564,7 +564,7 @@ final class TurnEngine {
     }
 
     private func emitDiff(_ update: StreamUpdate, into events: inout [TurnEvent]) {
-        if update.holding || update.ignoredGlitch || update.reflowed || update.holdbackFlushed > 0 || update.heldChars > 0 {
+        if update.holding || update.ignoredGlitch || update.reflowed || update.resynced || update.holdbackFlushed > 0 || update.heldChars > 0 {
             events.append(.diffDecision(update))
         }
     }

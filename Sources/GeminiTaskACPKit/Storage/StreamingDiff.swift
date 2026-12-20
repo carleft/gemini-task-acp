@@ -20,6 +20,8 @@ struct StreamUpdate: Equatable {
     var ignoredGlitch: Bool
     /// The visible body replaced the pushed text and the replacement was delivered.
     var reflowed: Bool = false
+    /// A non-prefix rewrite was absorbed via tail-anchor resync without duplicating prior text.
+    var resynced: Bool = false
     /// A non-prefix rewrite is being held for one poll.
     var holding: Bool = false
     /// Characters currently withheld (`authoritative` minus `emitted`).
@@ -30,6 +32,8 @@ struct StreamUpdate: Equatable {
     var holdbackFlushReason: String = ""
     /// Shared prefix length between the previously emitted body and the current sample.
     var sharedPrefixCount: Int = 0
+    /// Length of `emitted` before this push was applied.
+    var previousEmittedCount: Int = 0
     /// Exact withheld suffix when `emitted` is a prefix of `authoritative`; otherwise empty.
     var heldTail: String {
         if emitted.count < authoritative.count && authoritative.hasPrefix(emitted) {
@@ -252,11 +256,39 @@ struct StreamingDiffEngine: Equatable {
         guard !text.isEmpty else { return "" }
         let body = text.hasSuffix("\n") ? text.dropLast() : text[...]
         guard let lastNewline = body.lastIndex(of: "\n") else { return "" }
-        var prefix = String(body[...lastNewline])
+        let lastLine = body[body.index(after: lastNewline)...]
+        var prefix: String
+        if isUnstableTailLine(lastLine) {
+            var beforeTail = body[..<lastNewline]
+            while beforeTail.hasSuffix("\n") {
+                beforeTail = beforeTail.dropLast()
+            }
+            guard let previousNewline = beforeTail.lastIndex(of: "\n") else { return "" }
+            prefix = String(beforeTail[...previousNewline])
+        } else {
+            prefix = String(body[...lastNewline])
+        }
         while prefix.hasSuffix("\n\n") {
             prefix.removeLast()
         }
         return prefix
+    }
+
+    /// True when the trailing line is a synthetic closing delimiter (such as
+    /// Gemini's auto-closed fenced code block ` ``` ` or display math `$$`), a
+    /// partial fence prefix, or whitespace-only indentation. Holding back the
+    /// line immediately before it prevents 1-char boundary divergence when
+    /// Gemini appends tokens inside the open block.
+    private static func isUnstableTailLine(_ line: Substring) -> Bool {
+        guard !line.isEmpty else { return false }
+        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        if trimmed.isEmpty { return true }
+        let stripped = trimmed.reversed().drop(while: { $0 == " " || $0 == "\t" }).reversed()
+        if stripped.allSatisfy({ $0 == "`" }) || stripped.allSatisfy({ $0 == "~" }) {
+            return true
+        }
+        let token = String(stripped)
+        return token == "$" || token == "$$" || token == "\\]"
     }
 
     /// `commitFinal` is the confirmation read before `end_turn`. A non-prefix body
@@ -278,7 +310,8 @@ struct StreamingDiffEngine: Equatable {
                 finished: false,
                 ignoredGlitch: true,
                 heldChars: previousHeld,
-                sharedPrefixCount: 0
+                sharedPrefixCount: 0,
+                previousEmittedCount: previousEmitted.count
             )
         }
 
@@ -287,6 +320,7 @@ struct StreamingDiffEngine: Equatable {
         var glitch = false
         var holding = false
         var reflowed = false
+        var resynced = false
         var delta = ""
 
         if target.hasPrefix(emitted) {
@@ -295,19 +329,40 @@ struct StreamingDiffEngine: Equatable {
             authoritative = text
             reflowCandidate = ""
         } else if emitted.hasPrefix(target) {
-            glitch = true
-            if text.count >= authoritative.count {
+            if text.hasPrefix(emitted) {
+                // Normal line-buffered holdback after an ahead-of-target resync.
                 authoritative = text
+                reflowCandidate = ""
+                delta = ""
+            } else {
+                glitch = true
+                if text.count >= authoritative.count {
+                    authoritative = text
+                }
+                delta = ""
             }
-            delta = ""
         } else {
             let persisted = !reflowCandidate.isEmpty && (target == reflowCandidate || target.hasPrefix(reflowCandidate))
             if commitFinal || persisted {
-                delta = emitted.isEmpty ? target : "\n\n" + target
-                emitted = target
-                authoritative = text
-                reflowed = true
-                reflowCandidate = ""
+                if let anchorEnd = Self.findTailAnchorEnd(emitted: emitted, in: text) {
+                    if anchorEnd <= target.count {
+                        delta = String(target.dropFirst(anchorEnd))
+                        emitted = target
+                    } else {
+                        delta = ""
+                        emitted = String(text.prefix(anchorEnd))
+                    }
+                    authoritative = text
+                    resynced = true
+                    reflowed = false
+                    reflowCandidate = ""
+                } else {
+                    delta = emitted.isEmpty ? target : "\n\n" + target
+                    emitted = target
+                    authoritative = text
+                    reflowed = true
+                    reflowCandidate = ""
+                }
             } else {
                 holding = true
                 reflowCandidate = target
@@ -315,12 +370,12 @@ struct StreamingDiffEngine: Equatable {
             }
         }
 
-        let changed = !holding && !glitch && (emitted != previousEmitted || authoritative != previousAuthoritative)
+        let changed = !holding && !glitch && (emitted != previousEmitted || authoritative != previousAuthoritative || resynced)
 
         let heldChars = max(0, authoritative.count - emitted.count)
         var holdbackFlushed = 0
         var holdbackFlushReason = ""
-        if previousHeld > 0 && heldChars == 0 && !holding && !glitch && !reflowed {
+        if previousHeld > 0 && heldChars == 0 && !holding && !glitch && !reflowed && !resynced {
             holdbackFlushed = previousHeld
             if commitFinal {
                 holdbackFlushReason = "commit"
@@ -357,12 +412,123 @@ struct StreamingDiffEngine: Equatable {
             finished: finished,
             ignoredGlitch: glitch,
             reflowed: reflowed,
+            resynced: resynced,
             holding: holding,
             heldChars: heldChars,
             holdbackFlushed: holdbackFlushed,
             holdbackFlushReason: holdbackFlushReason,
-            sharedPrefixCount: sharedPrefixCount
+            sharedPrefixCount: sharedPrefixCount,
+            previousEmittedCount: previousEmitted.count
         )
+    }
+
+    private static let tailAnchorLengths = [64, 48, 32, 24]
+    private static let minTailAnchorLength = 24
+    private static let maxTailAnchorTrim = 8
+    private static let minPrefixResyncEmittedLength = 64
+    private static let lowEntropyAnchorDelimiters: Set<Character> = Set("|-:*#`~_=")
+
+    private static func isLowEntropyAnchor(_ anchor: String) -> Bool {
+        anchor.allSatisfy { ch in
+            ch.isWhitespace || ch.isNewline || lowEntropyAnchorDelimiters.contains(ch)
+        }
+    }
+
+    /// Locates where the already-emitted tail lands inside `text` after an
+    /// earlier mid-stream substitution or boundary edit so append-only ACP
+    /// clients can resume from the anchor without duplicating prior text.
+    static func findTailAnchorEnd(emitted: String, in text: String) -> Int? {
+        let emittedCount = emitted.count
+        guard emittedCount >= minTailAnchorLength, !text.isEmpty else { return nil }
+        let shared = sharedPrefixCount(emitted, text)
+        let maxDrift = max(256, abs(text.count - emittedCount) + 128)
+        let maxAllowedTrim = min(maxTailAnchorTrim, emittedCount - minTailAnchorLength)
+        var trailingWhitespace = 0
+        var idx = emitted.endIndex
+        while trailingWhitespace < maxAllowedTrim && idx > emitted.startIndex {
+            let prev = emitted.index(before: idx)
+            let ch = emitted[prev]
+            if ch.isWhitespace || ch.isNewline {
+                trailingWhitespace += 1
+                idx = prev
+            } else {
+                break
+            }
+        }
+
+        var bestCandidate: (end: Int, distance: Int, anchorLen: Int, trim: Int)?
+        for trim in 0...trailingWhitespace {
+            let expectedEnd = emittedCount - trim
+            for anchorLen in tailAnchorLengths where expectedEnd >= anchorLen {
+                let startIdx = emitted.index(emitted.startIndex, offsetBy: expectedEnd - anchorLen)
+                let endIdx = emitted.index(startIdx, offsetBy: anchorLen)
+                let anchor = String(emitted[startIdx..<endIdx])
+                if isLowEntropyAnchor(anchor) {
+                    continue
+                }
+                if let matchEnd = bestAnchorEnd(
+                    anchor,
+                    in: text,
+                    minEnd: shared,
+                    expectedEnd: expectedEnd,
+                    maxDrift: maxDrift
+                ) {
+                    let distance = abs(matchEnd - expectedEnd)
+                    let isBetter: Bool
+                    if let current = bestCandidate {
+                        if distance != current.distance {
+                            isBetter = distance < current.distance
+                        } else if matchEnd != current.end {
+                            isBetter = matchEnd > current.end
+                        } else if anchorLen != current.anchorLen {
+                            isBetter = anchorLen > current.anchorLen
+                        } else {
+                            isBetter = trim < current.trim
+                        }
+                    } else {
+                        isBetter = true
+                    }
+                    if isBetter {
+                        bestCandidate = (end: matchEnd, distance: distance, anchorLen: anchorLen, trim: trim)
+                    }
+                }
+            }
+        }
+        if let best = bestCandidate {
+            return best.end
+        }
+        if emittedCount >= minPrefixResyncEmittedLength,
+           shared >= minTailAnchorLength,
+           emitted.dropFirst(shared).allSatisfy({ $0.isWhitespace || $0.isNewline }) {
+            return shared
+        }
+        return nil
+    }
+
+    private static func bestAnchorEnd(
+        _ anchor: String,
+        in text: String,
+        minEnd: Int,
+        expectedEnd: Int,
+        maxDrift: Int
+    ) -> Int? {
+        var searchStart = text.startIndex
+        var bestEnd: Int?
+        var bestDistance = Int.max
+        while searchStart < text.endIndex,
+              let range = text.range(of: anchor, range: searchStart..<text.endIndex) {
+            let matchEnd = text.distance(from: text.startIndex, to: range.upperBound)
+            if matchEnd >= minEnd {
+                let distance = abs(matchEnd - expectedEnd)
+                if distance <= maxDrift,
+                   distance < bestDistance || (distance == bestDistance && matchEnd > (bestEnd ?? -1)) {
+                    bestDistance = distance
+                    bestEnd = matchEnd
+                }
+            }
+            searchStart = text.index(after: range.lowerBound)
+        }
+        return bestEnd
     }
 
     private static func sharedPrefixCount(_ left: String, _ right: String) -> Int {
