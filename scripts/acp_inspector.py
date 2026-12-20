@@ -686,7 +686,15 @@ def obs_summary(obs: dict[str, Any]) -> str:
     if obs.get("consent") not in (None, "", "0"):
         parts.append(f"授权块 {obs.get('consent')}")
     if obs.get("elicit") not in (None, "", "0"):
-        parts.append(f"追问块 {obs.get('elicit')}")
+        parts.append(f"追问/表单块 elicit={obs.get('elicit')}")
+    if obs.get("f52") not in (None, "", "0"):
+        parts.append(f"后续建议 f52={obs.get('f52')}")
+    if obs.get("f61") not in (None, "", "0"):
+        parts.append(f"HTML 文档产物 f61={obs.get('f61')}")
+    if obs.get("sources") not in (None, "", "0"):
+        parts.append(f"引用来源 {obs.get('sources')}")
+    if obs.get("unkF19") not in (None, "", "0", "-", "none"):
+        parts.append(f"⚠️ 未知 f19 块 {obs.get('unkF19')}")
     if obs.get("opt") not in (None, "", "-"):
         parts.append(f"opt={obs.get('opt')}")
     if obs.get("pk") not in (None, "", "-"):
@@ -953,6 +961,22 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
         if not show_titles and " title=" in rest:
             rest = redact_title_in_text(rest)
         return f"标题事件：{rest}"
+    if kind == "unhandled_prompt_blocks":
+        has_data = fields.get("hasDataCount", fields.get("hasData", "0"))
+        has_uri = fields.get("hasURICount", fields.get("hasUri", "0"))
+        return (
+            f"未支持输入内容块：{fields.get('count', '-')} 个，"
+            f"类型 {fields.get('types', '-')}，"
+            f"mime={fields.get('mimeTypes', '-')}，"
+            f"含 data={has_data} / uri={has_uri}"
+        )
+    if kind == "prompt_attachments":
+        return (
+            f"输入图片附件：{fields.get('count', '-')} 张"
+            f"（临时文件 {fields.get('tempCount', '0')} 张），"
+            f"总大小 {fields.get('totalBytes', '-')} 字节，"
+            f"mime={fields.get('mimeTypes', '-')}"
+        )
     if kind == "reconcile_pending":
         return (
             f"等待尾部对账：已发 {fields.get('emittedLen', '-')} / "
@@ -980,6 +1004,10 @@ def fold_key(obs: dict[str, Any]) -> tuple[Any, ...]:
         "pendingCard",
         "consent",
         "elicit",
+        "f52",
+        "f61",
+        "sources",
+        "unkF19",
         "v",
         "opt",
         "changed",
@@ -8215,6 +8243,36 @@ def run_self_tests() -> int:
         "2026-12-20T01:00:01.600Z +01600ms [engine] turnId=layered1 obsSeq=2 reconcile_pending emittedLen=6 authLen=6",
         "2026-12-20T01:00:01.700Z +01700ms [engine] turnId=layered1 obsSeq=2 end stopReason=end_turn because=db-complete elapsedMs=1700 polls=4 answerChunks=1 thoughtChunks=1 statusChunks=0 toolCalls=1 images=0 reflows=0 emittedLen=6 authLen=6 thoughtLen=9 src=db",
     ]
+
+    f19_guard_line = parse_line(
+        "2026-12-20T01:00:01.660Z +01660ms [db] turnId=layered1 obsSeq=3 db_change changed=1 src=db pk=301 opt=2 idx=2 rows=1 act=1 stop=0 comp=complete signal=complete deliv=delivered(index:2) goal=done answerLen=12 emittedLen=12 authLen=12 held=0 thLen=0 consent=0 elicit=1 f52=1 f61=1 sources=3 unkF19=99 wait=0 err=0",
+        99,
+    )
+    check(f19_guard_line is not None, "db_change with f52/f61/sources/unkF19 parsed")
+    f19_guard_text = translate_event(f19_guard_line)
+    check("追问/表单块 elicit=1" in f19_guard_text, f"elicit rendered: {f19_guard_text}")
+    check("后续建议 f52=1" in f19_guard_text, f"f52 rendered: {f19_guard_text}")
+    none_evt = translate_event(
+        {"kind": "db_change", "fields": {"unkF19": "none", "elicit": "0", "f52": "0"}, "rest": ""}
+    )
+    check("未知 f19 块" not in none_evt, f"unkF19=none suppressed: {none_evt}")
+    check("f61=1" in f19_guard_text and "HTML 文档产物" in f19_guard_text, f"f61 rendered: {f19_guard_text}")
+    check("引用来源 3" in f19_guard_text, f"sources rendered: {f19_guard_text}")
+    check("未知 f19 块 99" in f19_guard_text, f"unkF19 rendered: {f19_guard_text}")
+    unhandled_evt = parse_line(
+        "2026-12-20T01:00:01.620Z +01620ms [acp] turnId=- obsSeq=0 unhandled_prompt_blocks count=2 types=audio,video mimeTypes=audio/wav,video/mp4 hasDataCount=1 hasURICount=1",
+        100,
+    )
+    attach_evt = parse_line(
+        "2026-12-20T01:00:01.640Z +01640ms [acp] turnId=- obsSeq=0 prompt_attachments count=2 tempCount=1 totalBytes=2048 mimeTypes=image/png,image/jpeg",
+        101,
+    )
+    check(unhandled_evt is not None and "audio,video" in translate_event(unhandled_evt), "unhandled_prompt_blocks rendered")
+    check(attach_evt is not None and "输入图片附件：2 张" in translate_event(attach_evt), "prompt_attachments rendered")
+    check(fold_key({"f52": "1"}) != fold_key({"f52": "0"}), "fold_key distinguishes f52")
+    check(fold_key({"unkF19": "99"}) != fold_key({}), "fold_key distinguishes unkF19")
+    check(fold_key({"f61": "1"}) != fold_key({}), "fold_key distinguishes f61")
+    check(fold_key({"sources": "3"}) != fold_key({}), "fold_key distinguishes sources")
 
     for index, sample in enumerate(layered_lines):
         parsed = parse_line(sample, index + 1)
