@@ -51,7 +51,14 @@ extension AcpSessionServer {
         case cancelled
     }
 
-    func runTurn(record: SessionRecord, text: String, control: TurnControl, adapter: ClientAdapter? = nil) -> TurnOutcome {
+    func runTurn(
+        record: SessionRecord,
+        text: String,
+        control: TurnControl,
+        adapter: ClientAdapter? = nil,
+        attachments: [PromptAttachment] = [],
+        unhandledPromptBlocks: [UnhandledPromptBlock] = []
+    ) -> TurnOutcome {
         lock.lock()
         runningSessionId = record.sessionId
         lock.unlock()
@@ -74,6 +81,7 @@ extension AcpSessionServer {
                 }
             }
         }
+        defer { cleanupTemporaryAttachments(attachments) }
         if control.isCancelled() { return .stop("cancelled") }
         var stored = record
         let firstTurn = stored.chatUUID.isEmpty
@@ -97,6 +105,12 @@ extension AcpSessionServer {
             dbCompleteSettle: dbCompleteSettle,
             startedAt: turnStart
         )
+        logPromptIngress(
+            turnId: turnId,
+            attachments: attachments,
+            unhandledPromptBlocks: unhandledPromptBlocks,
+            trace: nil
+        )
         var obsSeq = 0
         var polls = 0
         var answerChunks = 0
@@ -113,7 +127,8 @@ extension AcpSessionServer {
                 existingChatUUID: stored.chatUUID,
                 mountDir: scratchFirstTurn ? "" : (firstTurn ? (stored.mountDir ?? "") : ""),
                 model: stored.model,
-                prompt: prompt
+                prompt: prompt,
+                attachments: attachments
             )
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
             turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=1")
@@ -130,6 +145,13 @@ extension AcpSessionServer {
                 turnId: turnId,
                 startedAt: turnStart,
                 clientAdapter: selected.id
+            )
+            logPromptIngress(
+                turnId: turnId,
+                attachments: attachments,
+                unhandledPromptBlocks: unhandledPromptBlocks,
+                trace: trace,
+                writeTurnLog: false
             )
             logEnd(
                 trace: trace,
@@ -154,6 +176,13 @@ extension AcpSessionServer {
             turnId: turnId,
             startedAt: turnStart,
             clientAdapter: selected.id
+        )
+        logPromptIngress(
+            turnId: turnId,
+            attachments: attachments,
+            unhandledPromptBlocks: unhandledPromptBlocks,
+            trace: trace,
+            writeTurnLog: false
         )
         if control.isCancelled() {
             _ = driver.stopConversation(chatUUID: chatUUID)
@@ -411,6 +440,39 @@ extension AcpSessionServer {
                 statusChunks: &statusChunks,
                 reflows: &reflows
             )
+            if sample.waitingForInput && !sample.browserWaitingForUser && engine.phase == .waitingUser && output.readyToFinish {
+                let blockedOutput = engine.finish(TurnEngineInput(
+                    observation: sample,
+                    obsSeq: obsSeq,
+                    now: now,
+                    commitFinal: true
+                ))
+                dispatch(
+                    output: blockedOutput,
+                    presenter: presenter,
+                    sessionId: stored.sessionId,
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    sample: sample,
+                    trace: trace,
+                    chatUUID: chatUUID,
+                    imageExport: imageExport,
+                    control: control,
+                    answerChunks: &answerChunks,
+                    thoughtChunks: &thoughtChunks,
+                    statusChunks: &statusChunks,
+                    reflows: &reflows
+                )
+                if blockedOutput.needsReconcile {
+                    driver.waitForNextPoll(timeout: pollTimeout(for: sample))
+                    continue
+                }
+                return ended(
+                    &stored, prompt: text, because: "waitingForUser", sample: sample, engine: engine, trace: trace,
+                    turnId: turnId, obsSeq: obsSeq, polls: polls, answerChunks: answerChunks,
+                    thoughtChunks: thoughtChunks, statusChunks: statusChunks, reflows: reflows
+                )
+            }
             if sample.blocksFinish {
                 driver.waitForNextPoll(timeout: pollTimeout(for: sample))
                 continue
@@ -565,6 +627,10 @@ extension AcpSessionServer {
                     || finalSample.remyStatusLines != sample.remyStatusLines
                     || finalSample.remyToolCalls != sample.remyToolCalls
                     || finalSample.generatedImages != sample.generatedImages
+                    || finalSample.followUpSuggestions != sample.followUpSuggestions
+                    || finalSample.documentArtifacts != sample.documentArtifacts
+                    || finalSample.webSources != sample.webSources
+                    || finalSample.unhandledMessageTreeFields != sample.unhandledMessageTreeFields
                 if changed || !finalOutput.readyToFinish {
                     driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
                     continue
@@ -1014,6 +1080,23 @@ extension AcpSessionServer {
                     event: "acp_send",
                     fields: "kind=\(isUpdate ? "tool_call_update" : "tool_call") toolCallIdLen=\(toolCallId.count) toolCallIdSuffix=\(suffix) toolKind=\(kind) status=\(status) source=f31_tool"
                 )
+            case .richMedia(let text, let messageId, let source, let cumulative):
+                emit(sessionId: sessionId, kind: "agent_message_chunk", text: text, messageId: messageId)
+                trace.recordAcpSend(
+                    kind: "agent_message_chunk",
+                    text: text,
+                    messageId: messageId,
+                    source: source.rawValue,
+                    obsSeq: obsSeq,
+                    cumulativeLen: cumulative
+                )
+                turnLog.layer(
+                    "acp",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "acp_send",
+                    fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(cumulative) reflowed=0 source=\(source.rawValue)"
+                )
             case .image(let markdownText, let imageDataBase64, let mimeType, let renderMode, let imageKey, let byteSize, let messageId, _):
                 if let imageDataBase64, let mimeType, renderMode == "acp_image_block" {
                     emitImageBlock(sessionId: sessionId, dataBase64: imageDataBase64, mimeType: mimeType, messageId: messageId)
@@ -1412,6 +1495,10 @@ extension AcpSessionServer {
         fingerprintParts.append(sample.hasElicitationsBlock ? "1" : "0")
         fingerprintParts.append(sample.waitingForInput ? "1" : "0")
         fingerprintParts.append(sample.error == nil ? "0" : "1")
+        fingerprintParts.append(String(sample.followUpSuggestions?.items.count ?? 0))
+        fingerprintParts.append(String(sample.documentArtifacts.count))
+        fingerprintParts.append(String(sample.webSources.count))
+        fingerprintParts.append(Self.unhandledFieldToken(sample.unhandledMessageTreeFields))
         let fingerprint = fingerprintParts.joined(separator: "|")
         let changed = fingerprint != lastFingerprint
         if !first && !changed && sample.error == nil { return }
@@ -1421,7 +1508,7 @@ extension AcpSessionServer {
             turnId: turnId,
             obsSeq: obsSeq,
             event: "db_change",
-            fields: "changed=\(changed || first ? 1 : 0) src=\(source) pk=\(pk) opt=\(opt) idx=\(idx) rows=\(rows) act=\(sample.activityBlockCount) stop=\(sample.stopVisible ? 1 : 0) comp=\(sample.dbCompletion.label) signal=\(TurnTrace.completionSignal(sample)) deliv=\(deliv) goal=\(sample.goalStatus.label) answerLen=\(sample.markdown.count) thLen=\(sample.thoughtText.count) remyLines=\(sample.remyStatusLines.count) remyChars=\(remyChars) tools=\(sample.remyToolCalls.count) images=\(sample.generatedImages.count) actionCards=\(sample.actionCards.count) pendingCard=\(sample.pendingActionCard == nil ? 0 : 1) consent=\(sample.hasToolConsentBlock ? 1 : 0) elicit=\(sample.hasElicitationsBlock ? 1 : 0) wait=\(sample.waitingForInput ? 1 : 0) err=\(sample.error == nil ? 0 : 1)"
+            fields: "changed=\(changed || first ? 1 : 0) src=\(source) pk=\(pk) opt=\(opt) idx=\(idx) rows=\(rows) act=\(sample.activityBlockCount) stop=\(sample.stopVisible ? 1 : 0) comp=\(sample.dbCompletion.label) signal=\(TurnTrace.completionSignal(sample)) deliv=\(deliv) goal=\(sample.goalStatus.label) answerLen=\(sample.markdown.count) thLen=\(sample.thoughtText.count) remyLines=\(sample.remyStatusLines.count) remyChars=\(remyChars) tools=\(sample.remyToolCalls.count) images=\(sample.generatedImages.count) actionCards=\(sample.actionCards.count) pendingCard=\(sample.pendingActionCard == nil ? 0 : 1) consent=\(sample.hasToolConsentBlock ? 1 : 0) elicit=\(sample.hasElicitationsBlock ? 1 : 0) wait=\(sample.waitingForInput ? 1 : 0) err=\(sample.error == nil ? 0 : 1) f52=\(sample.followUpSuggestions?.items.count ?? 0) f61=\(sample.documentArtifacts.count) sources=\(sample.webSources.count) unkF19=\(Self.unhandledFieldToken(sample.unhandledMessageTreeFields))"
         )
     }
 
@@ -1495,6 +1582,60 @@ extension AcpSessionServer {
             fields: "stopReason=\(stopReason) because=\(because) elapsedMs=\(trace.elapsedMs()) polls=\(polls) answerChunks=\(answerChunks) thoughtChunks=\(thoughtChunks) statusChunks=\(statusChunks) toolCalls=\(sample?.remyToolCalls.count ?? 0) images=\(sample?.generatedImages.count ?? 0) reflows=\(reflows) emittedLen=\(emittedLen) authLen=\(authLen) thoughtLen=\(thoughtLen) src=\(src)"
         )
         trace.recordTurnEnd(stopReason: stopReason, because: because, sample: sample)
+    }
+
+    private func cleanupTemporaryAttachments(_ attachments: [PromptAttachment]) {
+        PromptInputImageStore.shared.cleanup(attachments)
+    }
+
+    private func logPromptIngress(
+        turnId: String,
+        attachments: [PromptAttachment],
+        unhandledPromptBlocks: [UnhandledPromptBlock],
+        trace: TurnTrace?,
+        writeTurnLog: Bool = true
+    ) {
+        if !unhandledPromptBlocks.isEmpty {
+            let types = unhandledPromptBlocks.map { sanitizeLogToken($0.type) }.joined(separator: ",")
+            let hasDataCount = unhandledPromptBlocks.filter(\.hasData).count
+            let hasURICount = unhandledPromptBlocks.filter(\.hasURI).count
+            let mimeTypes = unhandledPromptBlocks
+                .compactMap(\.mimeType)
+                .map { sanitizeLogToken($0) }
+                .filter { !$0.isEmpty }
+                .joined(separator: ",")
+            let fields = "count=\(unhandledPromptBlocks.count) types=\(types.isEmpty ? "-" : types) mimeTypes=\(mimeTypes.isEmpty ? "-" : mimeTypes) hasDataCount=\(hasDataCount) hasURICount=\(hasURICount)"
+            if writeTurnLog {
+                turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "unhandled_prompt_blocks", fields: fields)
+            }
+            trace?.recordEngineEvent(event: "unhandled_prompt_blocks", obsSeq: 0, reason: fields)
+        }
+        if !attachments.isEmpty {
+            let mimeTypes = attachments.map { sanitizeLogToken($0.mimeType) }.joined(separator: ",")
+            let totalBytes = attachments.reduce(0) { $0 + max(0, $1.byteCount) }
+            let tempCount = attachments.filter(\.isTemporary).count
+            let fields = "count=\(attachments.count) mimeTypes=\(mimeTypes.isEmpty ? "-" : mimeTypes) totalBytes=\(totalBytes) tempCount=\(tempCount)"
+            if writeTurnLog {
+                turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "prompt_attachments", fields: fields)
+            }
+            trace?.recordEngineEvent(event: "prompt_attachments", obsSeq: 0, reason: fields)
+        }
+    }
+
+    private func sanitizeLogToken(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = ""
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) || scalar == "/" || scalar == "." || scalar == "-" || scalar == "_" {
+                cleaned.unicodeScalars.append(scalar)
+            }
+            if cleaned.count >= 64 { break }
+        }
+        return cleaned
+    }
+
+    private static func unhandledFieldToken(_ fields: [UnhandledMessageTreeField]) -> String {
+        DecodedMediaSupport.unhandledFieldToken(fields)
     }
 
     private func diagnosticValue(_ diagnostic: String?, key: String) -> String {

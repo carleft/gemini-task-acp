@@ -16,7 +16,7 @@ final class ToolCallImageTests {
         testPureImageTurnFinishesWithoutEmptySettled()
         try testT3AndGenericImageRenderingAndMediaPermissions()
         try testTraceAndLogRedactImagePayloads()
-        testPromptCapabilitiesImageRemainsFalse()
+        testPromptCapabilitiesImageEnabled()
         testTurnEndGateMediaOutputSkipsEmptyWait()
         try testImageThenTextMarkdownSpacingPreservesAnswerExactMatch()
         try testInvalidPreferredURLFallsBackToHTTPS()
@@ -1003,11 +1003,11 @@ final class ToolCallImageTests {
         XCTAssertFalse(logText.contains(secretURL), logText)
     }
 
-    func testPromptCapabilitiesImageRemainsFalse() {
+    func testPromptCapabilitiesImageEnabled() {
         let result = AcpCodec.initializeResult(requestedVersion: 1)
         let capabilities = result["agentCapabilities"] as? [String: Any]
         let prompt = capabilities?["promptCapabilities"] as? [String: Any]
-        XCTAssertEqual(prompt?["image"] as? Bool, false)
+        XCTAssertEqual(prompt?["image"] as? Bool, true)
     }
 
     func testTurnEndGateMediaOutputSkipsEmptyWait() {

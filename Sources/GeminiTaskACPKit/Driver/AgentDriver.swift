@@ -44,6 +44,42 @@ struct TurnObservation: Equatable {
     /// Action / consent cards from `f19.f1.f24`.
     var actionCards: [DecodedActionCard] = []
     var pendingActionCard: DecodedActionCard? = nil
+    var followUpSuggestions: DecodedFollowUpSuggestions? = nil
+    var documentArtifacts: [DecodedDocumentArtifact] = []
+    var webSources: [DecodedWebSource] = []
+    var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+}
+
+public struct PromptAttachment: Equatable, Sendable {
+    public let fileURL: URL
+    public let mimeType: String
+    public let displayName: String
+    public let byteCount: Int
+    public let isTemporary: Bool
+
+    public init(fileURL: URL, mimeType: String, displayName: String, byteCount: Int, isTemporary: Bool) {
+        self.fileURL = fileURL
+        self.mimeType = mimeType
+        self.displayName = displayName
+        self.byteCount = byteCount
+        self.isTemporary = isTemporary
+    }
+}
+
+public struct UnhandledPromptBlock: Equatable, Sendable {
+    public let type: String
+    public let mimeType: String?
+    public let hasData: Bool
+    public let hasURI: Bool
+    public let byteHint: Int?
+
+    public init(type: String, mimeType: String? = nil, hasData: Bool = false, hasURI: Bool = false, byteHint: Int? = nil) {
+        self.type = type
+        self.mimeType = mimeType
+        self.hasData = hasData
+        self.hasURI = hasURI
+        self.byteHint = byteHint
+    }
 }
 
 /// Bytes copied from Gemini.app via the sanctioned AX `Copy image` action.
@@ -86,6 +122,7 @@ protocol AgentDriver: AnyObject {
     /// Last live model list discovered from Gemini. Does not interact with UI.
     func availableModels() -> [String]
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String, attachments: [PromptAttachment]) throws -> String
     func observation(chatUUID: String) -> TurnObservation
     func waitForNextPoll(timeout: TimeInterval)
     func endObservation()
@@ -125,6 +162,24 @@ protocol AgentDriver: AnyObject {
 }
 
 extension AgentDriver {
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment]
+    ) throws -> String {
+        if !attachments.isEmpty {
+            throw DriverError(message: "prompt attachments are not supported by this driver")
+        }
+        return try submit(
+            existingChatUUID: existingChatUUID,
+            mountDir: mountDir,
+            model: model,
+            prompt: prompt
+        )
+    }
+
     var fastPollInterval: TimeInterval { pollInterval }
     var supportsAXImageExport: Bool { false }
     func availableModels() -> [String] { [] }

@@ -177,6 +177,10 @@ final class TurnTrace {
         payload["remyTaskComplete"] = sample.remyTaskComplete
         payload["actionCards"] = sample.actionCards.count
         payload["pendingActionCard"] = sample.pendingActionCard == nil ? 0 : 1
+        payload["f52"] = sample.followUpSuggestions?.items.count ?? 0
+        payload["f61"] = sample.documentArtifacts.count
+        payload["sources"] = sample.webSources.count
+        payload["unkF19"] = Self.unhandledFieldToken(sample.unhandledMessageTreeFields)
         dbImageCount = max(dbImageCount, sample.generatedImages.count)
         maxToolCallCount = max(maxToolCallCount, sample.remyToolCalls.count)
         writeLocked(payload)
@@ -279,10 +283,10 @@ final class TurnTrace {
         gate.lock()
         defer { gate.unlock() }
         if kind == "agent_message_chunk" {
-            if source != "image" {
+            if Self.isAnswerBodySource(source) {
                 clientAnswer += text
                 answerChunkCount += 1
-            } else {
+            } else if source == "image" {
                 imageChunkCount += 1
                 emittedImageCount += 1
             }
@@ -441,6 +445,10 @@ final class TurnTrace {
         payload["finalHasElicitationsBlock"] = observed?.hasElicitationsBlock ?? false
         payload["finalBrowserWaitingForUser"] = observed?.browserWaitingForUser ?? false
         payload["finalRemyTaskComplete"] = observed?.remyTaskComplete ?? false
+        payload["finalF52"] = observed?.followUpSuggestions?.items.count ?? 0
+        payload["finalF61"] = observed?.documentArtifacts.count ?? 0
+        payload["finalSources"] = observed?.webSources.count ?? 0
+        payload["finalUnkF19"] = Self.unhandledFieldToken(observed?.unhandledMessageTreeFields ?? [])
         writeLocked(payload)
         closeFiles()
         enabled = false
@@ -625,6 +633,20 @@ final class TurnTrace {
         let parts = stem.split(separator: "-", omittingEmptySubsequences: false)
         guard parts.count >= 4 else { return false }
         return parts[0].count == 8 && parts[1].count == 6 && parts[2].count == 3
+    }
+
+    static func isAnswerBodySource(_ source: String?) -> Bool {
+        guard let source, !source.isEmpty else { return true }
+        switch source {
+        case "image", "f52", "f61", "sources", "unknownF19", "richMedia":
+            return false
+        default:
+            return true
+        }
+    }
+
+    static func unhandledFieldToken(_ fields: [UnhandledMessageTreeField]) -> String {
+        DecodedMediaSupport.unhandledFieldToken(fields)
     }
 
     static func observationSource(_ sample: TurnObservation) -> String {
@@ -864,6 +886,13 @@ private struct ObservationFingerprint: Equatable {
     var remyTaskComplete: Bool
     var actionCardCount: Int
     var pendingActionCard: Int
+    var followUpCount: Int
+    var artifactCount: Int
+    var webSourceCount: Int
+    var unhandledF19: String
+    var followUpDedupKey: String
+    var artifactFingerprint: String
+    var webSourceFingerprint: String
 
     init(_ sample: TurnObservation) {
         source = TurnTrace.observationSource(sample)
@@ -904,6 +933,13 @@ private struct ObservationFingerprint: Equatable {
         remyTaskComplete = sample.remyTaskComplete
         actionCardCount = sample.actionCards.count
         pendingActionCard = sample.pendingActionCard == nil ? 0 : 1
+        followUpCount = sample.followUpSuggestions?.items.count ?? 0
+        artifactCount = sample.documentArtifacts.count
+        webSourceCount = sample.webSources.count
+        unhandledF19 = TurnTrace.unhandledFieldToken(sample.unhandledMessageTreeFields)
+        followUpDedupKey = sample.followUpSuggestions?.dedupKey ?? ""
+        artifactFingerprint = sample.documentArtifacts.map(\.dedupKey).joined(separator: ",")
+        webSourceFingerprint = sample.webSources.map(\.dedupKey).joined(separator: ",")
     }
 }
 

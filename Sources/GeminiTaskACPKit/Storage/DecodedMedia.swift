@@ -234,7 +234,117 @@ public struct DecodedGeneratedImage: Equatable, Sendable {
         if dedupKey.count <= 20 { return dedupKey }
         return String(dedupKey.prefix(20))
     }
+}
 
+/// One follow-up suggestion chip decoded from `f19.f1.f52`.
+public struct DecodedSuggestionItem: Equatable, Sendable {
+    public var label: String
+    public var prompt: String
+    public var description: String
+
+    public init(label: String = "", prompt: String = "", description: String = "") {
+        self.label = label
+        self.prompt = prompt
+        self.description = description
+    }
+}
+
+/// Follow-up suggestion chips / elicitation options from `f19.f1.f52`.
+public struct DecodedFollowUpSuggestions: Equatable, Sendable {
+    public var header: String
+    public var items: [DecodedSuggestionItem]
+    public var isMultiSelect: Bool
+    public var dedupKey: String
+
+    public init(
+        header: String = "",
+        items: [DecodedSuggestionItem] = [],
+        isMultiSelect: Bool = false,
+        dedupKey: String = ""
+    ) {
+        self.header = header
+        self.items = items
+        self.isMultiSelect = isMultiSelect
+        self.dedupKey = dedupKey
+    }
+
+    public var isEmpty: Bool {
+        header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && items.isEmpty
+    }
+}
+
+/// Canvas / interactive HTML / document artifact from `f19.f1.f61`.
+public struct DecodedDocumentArtifact: Equatable, Sendable {
+    public var artifactID: String
+    public var title: String
+    public var category: String
+    public var inlineContent: String
+    public var contentByteCount: Int
+    public var isHTML: Bool
+    public var statusCode: UInt64?
+    public var hasJSONData: Bool
+    public var dedupKey: String
+
+    public init(
+        artifactID: String = "",
+        title: String = "",
+        category: String = "",
+        inlineContent: String = "",
+        contentByteCount: Int = 0,
+        isHTML: Bool = false,
+        statusCode: UInt64? = nil,
+        hasJSONData: Bool = false,
+        dedupKey: String = ""
+    ) {
+        self.artifactID = artifactID
+        self.title = title
+        self.category = category
+        self.inlineContent = inlineContent
+        self.contentByteCount = contentByteCount
+        self.isHTML = isHTML
+        self.statusCode = statusCode
+        self.hasJSONData = hasJSONData
+        self.dedupKey = dedupKey
+    }
+}
+
+/// One web / source citation from top-level `f22` or `f21.f7.f3.f6`.
+public struct DecodedWebSource: Equatable, Sendable {
+    public var title: String
+    public var url: String
+    public var siteName: String
+    public var domain: String
+    public var dedupKey: String
+
+    public init(
+        title: String = "",
+        url: String = "",
+        siteName: String = "",
+        domain: String = "",
+        dedupKey: String = ""
+    ) {
+        self.title = title
+        self.url = url
+        self.siteName = siteName
+        self.domain = domain
+        self.dedupKey = dedupKey
+    }
+}
+
+/// Metadata-only record of an unhandled `f19.f1` field. Never stores plaintext or bytes.
+public struct UnhandledMessageTreeField: Equatable, Hashable, Sendable {
+    public let fieldNumber: UInt64
+    public let wireType: UInt64
+    public let byteSize: Int
+
+    public init(fieldNumber: UInt64, wireType: UInt64, byteSize: Int) {
+        self.fieldNumber = fieldNumber
+        self.wireType = wireType
+        self.byteSize = byteSize
+    }
+}
+
+extension DecodedGeneratedImage {
     /// Replaces URL-only image metadata with locally materialized bytes.
     public func withMaterializedData(
         _ data: Data,
@@ -266,6 +376,14 @@ enum DecodedMediaSupport {
     static let maxToolCallsPerRow = 128
     static let maxAltChars = 500
     static let maxMediaFiles = 50
+    static let maxArtifactBytes = 8 * 1024 * 1024
+    static let maxArtifactFiles = 50
+    static let maxFollowUpItems = 32
+    static let maxDocumentArtifacts = 8
+    static let maxWebSources = 64
+    static let maxUnhandledMessageTreeFields = 32
+    static let inlineArtifactRenderLimit = 16_384
+    static let maxRenderedWebSources = 12
 
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -310,6 +428,221 @@ enum DecodedMediaSupport {
         components.user = nil
         components.password = nil
         return components.string ?? trimmed
+    }
+
+    /// Accepts `http://` or `https://` citation URLs. Strips `#:~:text=` fragments.
+    static func validatedWebURL(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        trimmed = stripTextFragment(trimmed)
+        guard var components = URLComponents(string: trimmed) else { return nil }
+        let scheme = components.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else { return nil }
+        guard let host = components.host, !host.isEmpty else { return nil }
+        guard components.user == nil, components.password == nil else { return nil }
+        components.user = nil
+        components.password = nil
+        return components.string ?? trimmed
+    }
+
+    static func stripTextFragment(_ raw: String) -> String {
+        guard let range = raw.range(of: "#:~:text=", options: .caseInsensitive) else { return raw }
+        return String(raw[..<range.lowerBound])
+    }
+
+    /// Normalize a citation URL for answer-markdown dedup.
+    static func normalizedWebURL(_ raw: String) -> String {
+        var value = stripTextFragment(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        let trailing = CharacterSet(charactersIn: ").,;!?]")
+        while let last = value.unicodeScalars.last, trailing.contains(last) {
+            value.removeLast()
+        }
+        while value.hasSuffix("/") {
+            value.removeLast()
+        }
+        guard var components = URLComponents(string: value) else {
+            return value.lowercased()
+        }
+        if let scheme = components.scheme {
+            components.scheme = scheme.lowercased()
+        }
+        if let host = components.host {
+            components.host = host.lowercased()
+        }
+        var normalized = components.string ?? value
+        while normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    static func unhandledFieldToken(_ fields: [UnhandledMessageTreeField]) -> String {
+        let nums = fields.map(\.fieldNumber).sorted()
+        if nums.isEmpty { return "none" }
+        return nums.map(String.init).joined(separator: ",")
+    }
+
+    private static func asciiLower(_ scalar: UnicodeScalar) -> UnicodeScalar {
+        if scalar.value >= 0x41 && scalar.value <= 0x5A {
+            return UnicodeScalar(scalar.value + 32)!
+        }
+        return scalar
+    }
+
+    private static func matchesHTTPPrefix(_ scalars: [UnicodeScalar], at index: Int) -> Int? {
+        guard index + 4 <= scalars.count else { return nil }
+        guard asciiLower(scalars[index]) == "h",
+              asciiLower(scalars[index + 1]) == "t",
+              asciiLower(scalars[index + 2]) == "t",
+              asciiLower(scalars[index + 3]) == "p" else {
+            return nil
+        }
+        var cursor = index + 4
+        if cursor < scalars.count, asciiLower(scalars[cursor]) == "s" {
+            cursor += 1
+        }
+        guard cursor + 2 < scalars.count,
+              scalars[cursor] == ":",
+              scalars[cursor + 1] == "/",
+              scalars[cursor + 2] == "/" else {
+            return nil
+        }
+        return cursor + 3
+    }
+
+    static func urlsInMarkdown(_ markdown: String) -> Set<String> {
+        var found: Set<String> = []
+        let scalars = Array(markdown.unicodeScalars)
+        var index = 0
+        while index < scalars.count {
+            guard let bodyStart = matchesHTTPPrefix(scalars, at: index) else {
+                index += 1
+                continue
+            }
+            var end = bodyStart
+            var parenDepth = 0
+            while end < scalars.count {
+                let scalar = scalars[end]
+                if scalar == " " || scalar == "\n" || scalar == "\r" || scalar == "\t"
+                    || scalar == "<" || scalar == ">" || scalar == "\"" || scalar == "'" || scalar == "]" {
+                    break
+                }
+                if scalar == "(" {
+                    parenDepth += 1
+                    end += 1
+                    continue
+                }
+                if scalar == ")" {
+                    if parenDepth == 0 { break }
+                    parenDepth -= 1
+                    end += 1
+                    continue
+                }
+                end += 1
+            }
+            let raw = String(String.UnicodeScalarView(scalars[index..<end]))
+            let normalized = normalizedWebURL(raw)
+            if !normalized.isEmpty {
+                found.insert(normalized)
+            }
+            index = max(index + 1, end)
+        }
+        return found
+    }
+
+    static func looksLikeHTML(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowered = trimmed.lowercased()
+        if lowered.hasPrefix("<!doctype html") || lowered.hasPrefix("<html") {
+            return true
+        }
+        if lowered.contains("<body"), lowered.contains("</body>") { return true }
+        if lowered.contains("<head"), lowered.contains("</head>") { return true }
+        return false
+    }
+
+    static func escapeMarkdownLinkTitle(_ title: String) -> String {
+        title
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "[", with: "\\[")
+            .replacingOccurrences(of: "]", with: "\\]")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+    }
+
+    static func escapeMarkdownLinkURL(_ url: String) -> String {
+        url.replacingOccurrences(of: ")", with: "%29")
+    }
+
+    static func documentArtifactDedupKey(artifactID: String, title: String, inlineContent: String) -> String {
+        let id = artifactID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !id.isEmpty { return id }
+        return title + ":" + sha256Hex16(Data(inlineContent.utf8))
+    }
+
+    static func followUpDedupKey(_ suggestions: DecodedFollowUpSuggestions) -> String {
+        var seed = suggestions.header + "\u{1f}" + (suggestions.isMultiSelect ? "1" : "0")
+        for item in suggestions.items {
+            seed += "\u{1f}" + item.label + "\u{1e}" + item.prompt + "\u{1e}" + item.description
+        }
+        return "f52:" + sha256Hex16(Data(seed.utf8))
+    }
+
+    static func mergeUnhandledFields(
+        _ existing: [UnhandledMessageTreeField],
+        _ incoming: [UnhandledMessageTreeField]
+    ) -> [UnhandledMessageTreeField] {
+        var byNumber: [UInt64: UnhandledMessageTreeField] = [:]
+        for field in existing + incoming {
+            if byNumber[field.fieldNumber] == nil {
+                byNumber[field.fieldNumber] = field
+            }
+        }
+        return byNumber.keys.sorted().compactMap { byNumber[$0] }.prefix(maxUnhandledMessageTreeFields).map { $0 }
+    }
+
+    static func mergeDocumentArtifacts(
+        _ existing: [DecodedDocumentArtifact],
+        _ incoming: [DecodedDocumentArtifact]
+    ) -> [DecodedDocumentArtifact] {
+        var order: [String] = []
+        var byKey: [String: DecodedDocumentArtifact] = [:]
+        for artifact in existing + incoming {
+            let key = artifact.dedupKey.isEmpty
+                ? documentArtifactDedupKey(
+                    artifactID: artifact.artifactID,
+                    title: artifact.title,
+                    inlineContent: artifact.inlineContent
+                )
+                : artifact.dedupKey
+            if byKey[key] != nil {
+                byKey[key] = artifact
+            } else if order.count < maxDocumentArtifacts {
+                order.append(key)
+                byKey[key] = artifact
+            }
+        }
+        return order.compactMap { byKey[$0] }
+    }
+
+    static func mergeWebSources(
+        _ existing: [DecodedWebSource],
+        _ incoming: [DecodedWebSource]
+    ) -> [DecodedWebSource] {
+        var output: [DecodedWebSource] = []
+        var seenKeys: Set<String> = []
+        var seenURLs: Set<String> = []
+        for source in existing + incoming {
+            guard output.count < maxWebSources else { break }
+            let urlKey = normalizedWebURL(source.url)
+            guard !urlKey.isEmpty else { continue }
+            let dedup = source.dedupKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !dedup.isEmpty, !seenKeys.insert(dedup).inserted { continue }
+            if !seenURLs.insert(urlKey).inserted { continue }
+            output.append(source)
+        }
+        return output
     }
 
     static func detectImageMagic(_ data: Data) -> String? {

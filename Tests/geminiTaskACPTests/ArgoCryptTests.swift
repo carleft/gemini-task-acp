@@ -791,8 +791,32 @@ final class ArgoCryptTests {
         ))
         XCTAssertFalse(elicitation.hasToolConsentBlock)
         XCTAssertTrue(elicitation.hasElicitationsBlock)
-        XCTAssertTrue(elicitation.waitingForUserFromDB)
-        XCTAssertEqual(elicitation.completionSignal, .streaming)
+        XCTAssertFalse(elicitation.waitingForUserFromDB)
+        XCTAssertEqual(elicitation.completionSignal, .complete)
+
+        let blockedElicitation = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            completenessState: .complete,
+            messageTree: ChatMessageProto.encodeMessageTreeForTesting(hasElicitationsBlock: true),
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .blocked)
+            ]
+        ))
+        XCTAssertTrue(blockedElicitation.hasElicitationsBlock)
+        XCTAssertTrue(blockedElicitation.waitingForUserFromDB)
+        XCTAssertEqual(blockedElicitation.completionSignal, .streaming)
+
+        let unansweredElicitation = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "",
+            chatUUID: "c",
+            completenessState: .partial,
+            messageTree: ChatMessageProto.encodeMessageTreeForTesting(hasElicitationsBlock: true)
+        ))
+        XCTAssertTrue(unansweredElicitation.hasElicitationsBlock)
+        XCTAssertTrue(unansweredElicitation.waitingForUserFromDB)
 
         let both = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
             messageUUID: "m",
@@ -805,7 +829,7 @@ final class ArgoCryptTests {
         ))
         XCTAssertTrue(both.hasToolConsentBlock)
         XCTAssertTrue(both.hasElicitationsBlock)
-        XCTAssertTrue(both.waitingForUserFromDB)
+        XCTAssertFalse(both.waitingForUserFromDB)
 
         let emptyTree = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
             messageUUID: "m",

@@ -25,6 +25,10 @@ enum TurnEvent: Equatable {
     case activityStatus(lines: [String], goalStatus: RemyGoalStatus)
     case toolCall(call: DecodedToolCall, isUpdate: Bool, status: String, obsSeq: Int)
     case imageGenerated(image: DecodedGeneratedImage, obsSeq: Int)
+    case followUpSuggestions(DecodedFollowUpSuggestions)
+    case documentArtifacts([DecodedDocumentArtifact])
+    case webSources(sources: [DecodedWebSource], answerMarkdown: String)
+    case unknownF19Note(fields: [UnhandledMessageTreeField])
     case answerDelta(text: String, reflowed: Bool, update: StreamUpdate)
     case diffDecision(StreamUpdate)
     case permissionRequired(ApprovalRequest)
@@ -72,6 +76,13 @@ final class TurnEngine {
     private(set) var hasEmittedImages = false
     private var lastMediaFingerprint = ""
     private var mediaCalmSince: TimeInterval = -1
+    private var lastFollowUp: DecodedFollowUpSuggestions?
+    private var lastArtifacts: [DecodedDocumentArtifact] = []
+    private var lastSources: [DecodedWebSource] = []
+    private var lastUnhandled: [UnhandledMessageTreeField] = []
+    private var lastAnswerMarkdown = ""
+    private var emittedFollowUp = false
+    private var emittedFinalRichMedia = false
 
     private struct TrackedToolCall: Equatable {
         var call: DecodedToolCall
@@ -107,6 +118,7 @@ final class TurnEngine {
         var events: [TurnEvent] = []
         let sample = input.observation
         lastObsSeq = input.obsSeq
+        rememberRichMedia(sample)
         emitThoughts(sample, into: &events)
         emitStatus(sample, into: &events)
         emitToolCalls(sample, obsSeq: input.obsSeq, into: &events)
@@ -139,6 +151,9 @@ final class TurnEngine {
             events.append(.phaseChanged(from: phase, to: next, reason: phaseReason(sample: sample, interrupt: input.interrupt, next: next)))
             phase = next
         }
+        if next == .waitingUser {
+            emitFollowUpIfNeeded(into: &events)
+        }
 
         let reconcile = needsReconcile(update)
         let ready = readyToFinish(sample, update: update, now: input.now)
@@ -165,6 +180,8 @@ final class TurnEngine {
         }
         if output.canFinish {
             completeOpenToolCalls(status: "completed", obsSeq: input.obsSeq, into: &output.events)
+            emitFollowUpIfNeeded(into: &output.events)
+            emitFinalRichMediaIfNeeded(into: &output.events)
             let previousPhase = phase
             let reason = output.because
             if previousPhase != .complete {
@@ -219,6 +236,8 @@ final class TurnEngine {
     ) -> TurnEngineOutput {
         var events: [TurnEvent] = []
         completeOpenToolCalls(status: toolStatus, obsSeq: lastObsSeq, into: &events)
+        emitFollowUpIfNeeded(into: &events)
+        emitFinalRichMediaIfNeeded(into: &events)
         if previousPhase != phase {
             events.append(.phaseChanged(from: previousPhase, to: phase, reason: reason))
         }
@@ -321,6 +340,45 @@ final class TurnEngine {
         }
     }
 
+    private func rememberRichMedia(_ sample: TurnObservation) {
+        if let suggestions = sample.followUpSuggestions, !suggestions.isEmpty {
+            lastFollowUp = suggestions
+        }
+        if !sample.documentArtifacts.isEmpty {
+            lastArtifacts = sample.documentArtifacts
+        }
+        if !sample.webSources.isEmpty {
+            lastSources = sample.webSources
+        }
+        if !sample.unhandledMessageTreeFields.isEmpty {
+            lastUnhandled = sample.unhandledMessageTreeFields
+        }
+        let trimmed = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            lastAnswerMarkdown = sample.markdown
+        }
+    }
+
+    private func emitFollowUpIfNeeded(into events: inout [TurnEvent]) {
+        guard !emittedFollowUp, let suggestions = lastFollowUp, !suggestions.isEmpty else { return }
+        emittedFollowUp = true
+        events.append(.followUpSuggestions(suggestions))
+    }
+
+    private func emitFinalRichMediaIfNeeded(into events: inout [TurnEvent]) {
+        guard !emittedFinalRichMedia else { return }
+        emittedFinalRichMedia = true
+        if !lastArtifacts.isEmpty {
+            events.append(.documentArtifacts(lastArtifacts))
+        }
+        if !lastSources.isEmpty {
+            events.append(.webSources(sources: lastSources, answerMarkdown: lastAnswerMarkdown))
+        }
+        if !lastUnhandled.isEmpty {
+            events.append(.unknownF19Note(fields: lastUnhandled))
+        }
+    }
+
     private func emitImages(_ sample: TurnObservation, obsSeq: Int, into events: inout [TurnEvent]) {
         for image in sample.generatedImages {
             if emittedImageKeys.contains(image.dedupKey) { continue }
@@ -396,6 +454,15 @@ final class TurnEngine {
 
     private func readyToFinish(_ sample: TurnObservation, update: StreamUpdate, now: TimeInterval) -> Bool {
         if needsReconcile(update) { return false }
+        if sample.waitingForInput
+            && !sample.browserWaitingForUser
+            && sample.hasElicitationsBlock
+            && !sample.hasToolConsentBlock
+            && sample.approval == nil,
+            let suggestions = sample.followUpSuggestions,
+            !suggestions.isEmpty {
+            return true
+        }
         let empty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasMedia = !sample.generatedImages.isEmpty || hasEmittedImages
         if empty && hasMedia {
@@ -476,6 +543,13 @@ final class TurnEngine {
     }
 
     private func finishBecause(_ sample: TurnObservation) -> String {
+        if sample.waitingForInput
+            && !sample.browserWaitingForUser
+            && sample.hasElicitationsBlock
+            && !sample.hasToolConsentBlock
+            && sample.approval == nil {
+            return "waitingForUser"
+        }
         let emptyMarkdown = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasMedia = !sample.generatedImages.isEmpty || hasEmittedImages
         if emptyMarkdown && !hasMedia {

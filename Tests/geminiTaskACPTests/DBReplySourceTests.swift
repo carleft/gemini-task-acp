@@ -709,7 +709,38 @@ final class DBReplySourceTests {
             completenessState: .complete,
             messageTree: ChatMessageProto.encodeMessageTreeForTesting(hasElicitationsBlock: true)
         )
-        let waitingRead = fixture.decryptor.readLatestReply(chatUUID: "c_wait", afterIndex: nil, excludingPK: nil)
+        let completedFollowUpRead = fixture.decryptor.readLatestReply(chatUUID: "c_wait", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let completedFollowUpSnap) = completedFollowUpRead else {
+            TestLog.fail("expected completed follow-up decrypt, got \(completedFollowUpRead)")
+            return
+        }
+        XCTAssertFalse(completedFollowUpSnap.waitingForUser)
+        XCTAssertTrue(completedFollowUpSnap.hasElicitationsBlock)
+        XCTAssertEqual(completedFollowUpSnap.completionSignal, .complete)
+        var completedFollowUpState = TurnReplyState()
+        let completedFollowUpObs = DBTurnCoordinator.observation(
+            state: &completedFollowUpState,
+            result: .decrypted(completedFollowUpSnap),
+            approval: nil,
+            baselineByteSize: completedFollowUpSnap.byteSize,
+            log: { _ in }
+        )
+        XCTAssertFalse(completedFollowUpObs.waitingForInput)
+        XCTAssertEqual(completedFollowUpObs.dbCompletion, .complete)
+
+        try fixture.insertAssistant(
+            pk: 122,
+            opt: 1,
+            chatUUID: "c_wait_blocked",
+            index: 1,
+            text: "Need a decision",
+            completenessState: .complete,
+            messageTree: ChatMessageProto.encodeMessageTreeForTesting(hasElicitationsBlock: true),
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .blocked)
+            ]
+        )
+        let waitingRead = fixture.decryptor.readLatestReply(chatUUID: "c_wait_blocked", afterIndex: nil, excludingPK: nil)
         guard case .decrypted(let waitingSnap) = waitingRead else {
             TestLog.fail("expected waiting decrypt, got \(waitingRead)")
             return

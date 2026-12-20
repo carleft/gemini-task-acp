@@ -20,6 +20,13 @@ final class MockAgentDriver: AgentDriver {
     private(set) var observationError: String?
     private(set) var renames: [(chatUUID: String, title: String)] = []
     private(set) var submissions: [(mountDir: String, prompt: String)] = []
+    private(set) var submittedAttachments: [[PromptAttachment]] = []
+
+    func recordedSubmittedAttachments() -> [[PromptAttachment]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return submittedAttachments
+    }
     private(set) var prewarms: [(mountDir: String, model: String)] = []
     private(set) var sessionPreparations: [(existingChatUUID: String, mountDir: String, model: String)] = []
     private var mockModels: [String] = ["Neon", "Hydrogen"]
@@ -60,7 +67,30 @@ final class MockAgentDriver: AgentDriver {
         lock.unlock()
     }
 
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment]
+    ) throws -> String {
+        lock.lock()
+        submittedAttachments.append(attachments)
+        lock.unlock()
+        return try submitCore(existingChatUUID: existingChatUUID, mountDir: mountDir, prompt: prompt)
+    }
+
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        try submit(
+            existingChatUUID: existingChatUUID,
+            mountDir: mountDir,
+            model: model,
+            prompt: prompt,
+            attachments: []
+        )
+    }
+
+    private func submitCore(existingChatUUID: String, mountDir: String, prompt: String) throws -> String {
         lock.lock()
         defer { lock.unlock() }
         submissions.append((mountDir: mountDir, prompt: prompt))

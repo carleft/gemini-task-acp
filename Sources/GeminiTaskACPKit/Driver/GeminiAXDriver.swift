@@ -130,7 +130,25 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
-        try sync { try submitImpl(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model, prompt: prompt) }
+        try submit(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model, prompt: prompt, attachments: [])
+    }
+
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment]
+    ) throws -> String {
+        try sync {
+            try submitImpl(
+                existingChatUUID: existingChatUUID,
+                mountDir: mountDir,
+                model: model,
+                prompt: prompt,
+                attachments: attachments
+            )
+        }
     }
 
     func observation(chatUUID: String) -> TurnObservation {
@@ -258,9 +276,15 @@ final class LiveGeminiAXDriver: AgentDriver {
         return try queue.sync(execute: body)
     }
 
-    func submitImpl(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+    func submitImpl(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment] = []
+    ) throws -> String {
         let startedAt = CFAbsoluteTimeGetCurrent()
-        StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mount=\(mountDir)")
+        StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mount=\(mountDir) attachments=\(attachments.count)")
         let context = try requireApp()
         if signInScreenVisible(application: context.application, window: context.window) {
             throw DriverError(message: Self.signInMessage)
@@ -312,8 +336,40 @@ final class LiveGeminiAXDriver: AgentDriver {
             )
 
             let tSendStart = CFAbsoluteTimeGetCurrent()
+            var attachedRoots: [AXUIElement] = []
+            var attachedBaseline = 0
+            var attachmentChipBaseline = 0
+            if !attachments.isEmpty {
+                if let (_, window) = cachedWindow(for: context.app),
+                   let composer = cachedComposer(in: window) {
+                    attachedRoots = composerAttachmentRoots(from: composer)
+                    attachedBaseline = countAttachmentChips(in: attachedRoots)
+                }
+                try attachImages(app: context.app, application: context.application, attachments: attachments)
+                if !attachedRoots.isEmpty {
+                    attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
+                }
+            }
             StderrLog.write("sending prompt")
-            try writeAndSend(app: context.app, application: context.application, prompt: prompt)
+            do {
+                try writeAndSend(
+                    app: context.app,
+                    application: context.application,
+                    prompt: prompt,
+                    hasAttachments: !attachments.isEmpty,
+                    attachmentRoots: attachedRoots,
+                    attachmentChipBaseline: attachmentChipBaseline
+                )
+            } catch {
+                if !attachments.isEmpty, !attachedRoots.isEmpty {
+                    bestEffortRemoveAddedChips(
+                        in: attachedRoots,
+                        baselineAtStart: attachedBaseline,
+                        count: attachments.count
+                    )
+                }
+                throw error
+            }
             let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
 
             let tUUIDStart = CFAbsoluteTimeGetCurrent()
@@ -352,7 +408,39 @@ final class LiveGeminiAXDriver: AgentDriver {
         armBaseline(chatUUID: existingChatUUID)
         let baseMs = Int(((CFAbsoluteTimeGetCurrent() - tBaseStart) * 1000).rounded())
         let tSendStart = CFAbsoluteTimeGetCurrent()
-        try writeAndSend(app: context.app, application: context.application, prompt: prompt)
+        var attachedRoots: [AXUIElement] = []
+        var attachedBaseline = 0
+        var attachmentChipBaseline = 0
+        if !attachments.isEmpty {
+            if let (_, window) = cachedWindow(for: context.app),
+               let composer = cachedComposer(in: window) {
+                attachedRoots = composerAttachmentRoots(from: composer)
+                attachedBaseline = countAttachmentChips(in: attachedRoots)
+            }
+            try attachImages(app: context.app, application: context.application, attachments: attachments)
+            if !attachedRoots.isEmpty {
+                attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
+            }
+        }
+        do {
+            try writeAndSend(
+                app: context.app,
+                application: context.application,
+                prompt: prompt,
+                hasAttachments: !attachments.isEmpty,
+                attachmentRoots: attachedRoots,
+                attachmentChipBaseline: attachmentChipBaseline
+            )
+        } catch {
+            if !attachments.isEmpty, !attachedRoots.isEmpty {
+                bestEffortRemoveAddedChips(
+                    in: attachedRoots,
+                    baselineAtStart: attachedBaseline,
+                    count: attachments.count
+                )
+            }
+            throw error
+        }
         let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
         commitBaseline(chatUUID: existingChatUUID)
         cache.backupChecksRemaining = 2
@@ -809,13 +897,34 @@ final class LiveGeminiAXDriver: AgentDriver {
         throw DriverError(message: "发送后没有看到新的 ZCHATUUID。为避免重复发送，没有再点一次发送。")
     }
 
-    func writeAndSend(app: NSRunningApplication, application: AXUIElement, prompt: String) throws {
+    func writeAndSend(
+        app: NSRunningApplication,
+        application: AXUIElement,
+        prompt: String,
+        hasAttachments: Bool = false,
+        attachmentRoots: [AXUIElement] = [],
+        attachmentChipBaseline: Int = 0
+    ) throws {
         try preservingFocus("writeAndSend", settleMs: 40) {
-            try writeAndSendImpl(app: app, application: application, prompt: prompt)
+            try writeAndSendImpl(
+                app: app,
+                application: application,
+                prompt: prompt,
+                hasAttachments: hasAttachments,
+                attachmentRoots: attachmentRoots,
+                attachmentChipBaseline: attachmentChipBaseline
+            )
         }
     }
 
-    func writeAndSendImpl(app: NSRunningApplication, application: AXUIElement, prompt: String) throws {
+    func writeAndSendImpl(
+        app: NSRunningApplication,
+        application: AXUIElement,
+        prompt: String,
+        hasAttachments: Bool = false,
+        attachmentRoots: [AXUIElement] = [],
+        attachmentChipBaseline: Int = 0
+    ) throws {
         guard let (_, window) = cachedWindow(for: app) else {
             throw DriverError(message: "没有找到任务输入框")
         }
@@ -825,25 +934,39 @@ final class LiveGeminiAXDriver: AgentDriver {
         guard let composer = cachedComposer(in: window) else {
             throw DriverError(message: "没有找到任务输入框")
         }
-        var wrote = false
-        for _ in 0..<2 {
-            let error = axSet(composer, kAXValueAttribute, prompt as CFTypeRef)
-            if error == .success {
-                let confirmed = waitUntil(0.35, intervalUs: 15_000) {
-                    !axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasText {
+            var wrote = false
+            for _ in 0..<2 {
+                let error = axSet(composer, kAXValueAttribute, prompt as CFTypeRef)
+                if error == .success {
+                    let confirmed = waitUntil(0.35, intervalUs: 15_000) {
+                        !axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                    if confirmed {
+                        wrote = true
+                        break
+                    }
                 }
-                if confirmed {
-                    wrote = true
-                    break
-                }
+                usleep(40_000)
             }
-            usleep(40_000)
+            guard wrote else { throw DriverError(message: "写入任务输入框失败") }
+        } else if hasAttachments {
+            guard axSet(composer, kAXValueAttribute, "" as CFTypeRef) == .success else {
+                throw DriverError(message: "清空任务输入框失败")
+            }
+            let cleared = waitUntil(0.35, intervalUs: 15_000) {
+                axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            guard cleared else { throw DriverError(message: "任务输入框仍包含草稿文本") }
+        } else {
+            throw DriverError(message: "提示词和图片附件均为空")
         }
-        guard wrote else { throw DriverError(message: "写入任务输入框失败") }
         var sendButton: AXUIElement?
         let content = cachedContentContainer(in: window)
         let composerRoot = cache.composerContainer.flatMap { axIsValid($0) ? $0 : nil } ?? content
-        guard waitUntil(3, intervalUs: 20_000, {
+        let sendWaitTimeout: TimeInterval = hasAttachments ? ImageInputSupport.sendEnableTimeoutSeconds : 3
+        guard waitUntil(sendWaitTimeout, intervalUs: 20_000, {
             if let existing = sendButton, axIsValid(existing) {
                 return axBool(existing, kAXEnabledAttribute) ?? false
             }
@@ -863,10 +986,17 @@ final class LiveGeminiAXDriver: AgentDriver {
                 dismissedBackup = true
                 return false
             }
-            if axIsValid(composer) {
+            if !hasText && hasAttachments {
+                if !attachmentRoots.isEmpty {
+                    let chips = self.countAttachmentChips(in: attachmentRoots)
+                    if chips == 0 || chips < attachmentChipBaseline { return true }
+                }
+                return false
+            }
+            if hasText && axIsValid(composer) {
                 return axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
-            return true
+            return false
         }
         if !dismissedBackup {
             _ = dismissBackupFast(in: content)
