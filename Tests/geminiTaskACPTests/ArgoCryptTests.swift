@@ -928,7 +928,7 @@ final class ArgoCryptTests {
         XCTAssertEqual(decoded.thoughtLines, [])
         XCTAssertEqual(decoded.thinkingLines, [])
         XCTAssertEqual(decoded.remyToolCalls.count, 3)
-        XCTAssertEqual(decoded.remyToolCalls[0].displayTitle, "Listed project files")
+        XCTAssertEqual(decoded.remyToolCalls[0].displayTitle, "verbose explanation")
         XCTAssertEqual(decoded.remyToolCalls[1].displayTitle, "only explanation")
         XCTAssertEqual(decoded.remyToolCalls[2].displayTitle, "fallback explanation")
         XCTAssertEqual(decoded.remyStatusLines, [
@@ -1077,8 +1077,16 @@ final class ArgoCryptTests {
 
     func testDecodedToolCallDisplayTitlePrecedence() {
         XCTAssertEqual(
-            DecodedToolCall(name: "tool_name", summary: "Winning summary", explanation: "解释").displayTitle,
-            "Winning summary"
+            DecodedToolCall(
+                name: "Searching for folders",
+                summary: "Searched files",
+                explanation: "搜索本机包含Magpie的文件夹"
+            ).displayTitle,
+            "搜索本机包含Magpie的文件夹"
+        )
+        XCTAssertEqual(
+            DecodedToolCall(name: "tool_name", summary: "Fallback summary", explanation: "").displayTitle,
+            "Fallback summary"
         )
         XCTAssertEqual(
             DecodedToolCall(name: "Viewing file", explanation: "查看目录").displayTitle,

@@ -54,9 +54,9 @@ public struct DecodedToolCall: Equatable, Sendable {
         )
     }
 
-    /// Prefer summary, then explanation, then generic tool name.
+    /// Prefer explanation, then summary, then generic tool name.
     public var displayTitle: String {
-        for candidate in [summary, explanation, name] {
+        for candidate in [explanation, summary, name] {
             if let value = DecodedMediaSupport.sanitizedDisplayLine(candidate) {
                 return value
             }
@@ -444,6 +444,80 @@ enum DecodedMediaSupport {
 
     static func toolCallFallbackKey(for call: DecodedToolCall) -> String {
         "fb:\(sha256Hex16(Data(toolCallFallbackSeed(for: call).utf8)))"
+    }
+
+    static func toolCallFallbackID(for call: DecodedToolCall) -> String {
+        "fallback:\(sha256Hex16(Data(toolCallFallbackSeed(for: call).utf8)))"
+    }
+
+    enum SharedExecResolution: Equatable {
+        case dropStub
+        case fallback(disambiguator: String)
+    }
+
+    /// Stable seed for empty-`f10` calls sharing `f9`, excluding volatile fields like
+    /// `explanation`, `summary`, and `sourceURLs` unless explicitly disambiguating a same-name sibling.
+    static func sharedExecFallbackSeed(for call: DecodedToolCall, disambiguator: String = "") -> String {
+        let execution = call.toolExecutionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = call.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let permNS = call.permissionNamespace?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let permName = call.permissionName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let typeStr = call.toolCallType == 0 ? "" : String(call.toolCallType)
+        let disamb = sanitizedDisplayLine(disambiguator) ?? ""
+        if name.isEmpty && permNS.isEmpty && permName.isEmpty && call.toolCallType == 0 {
+            let action = sanitizedDisplayLine(call.action) ?? ""
+            let fallbackText = !action.isEmpty
+                ? action
+                : (sanitizedDisplayLine(call.explanation) ?? sanitizedDisplayLine(call.summary) ?? "")
+            return [execution, fallbackText, disamb].joined(separator: "\u{1f}")
+        }
+        return [execution, name, permNS, permName, typeStr, disamb].joined(separator: "\u{1f}")
+    }
+
+    static func sharedExecFallbackID(for call: DecodedToolCall, disambiguator: String = "") -> String {
+        "fallback:\(sha256Hex16(Data(sharedExecFallbackSeed(for: call, disambiguator: disambiguator).utf8)))"
+    }
+
+    /// Classifies an empty-`f10` tool call sharing `f9` with existing owner(s) as either an
+    /// ambiguous/bare duplicate stub (drop) or a distinct call routed to a stable `fallback:` ID.
+    static func resolveSharedExecEmptyCall(
+        _ call: DecodedToolCall,
+        existingOwners: [DecodedToolCall]
+    ) -> SharedExecResolution {
+        let name = call.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explanation = sanitizedDisplayLine(call.explanation) ?? ""
+        let summary = sanitizedDisplayLine(call.summary) ?? ""
+        let action = sanitizedDisplayLine(call.action) ?? ""
+        if name.isEmpty && explanation.isEmpty && summary.isEmpty && action.isEmpty {
+            return .dropStub
+        }
+        let matchesOwnerText = existingOwners.contains { owner in
+            let ownerExplanation = sanitizedDisplayLine(owner.explanation) ?? ""
+            let ownerSummary = sanitizedDisplayLine(owner.summary) ?? ""
+            return (!explanation.isEmpty && ownerExplanation == explanation)
+                || (!summary.isEmpty && ownerSummary == summary)
+        }
+        if !name.isEmpty, existingOwners.contains(where: { owner in
+            let ownerName = owner.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !ownerName.isEmpty && ownerName.caseInsensitiveCompare(name) == .orderedSame
+        }) {
+            if (explanation.isEmpty && summary.isEmpty) || matchesOwnerText {
+                return .dropStub
+            }
+            let disambiguator = !explanation.isEmpty ? explanation : summary
+            return .fallback(disambiguator: disambiguator)
+        }
+        if name.isEmpty && matchesOwnerText {
+            return .dropStub
+        }
+        return .fallback(disambiguator: "")
+    }
+
+    static func isAmbiguousSharedExecStub(
+        _ call: DecodedToolCall,
+        existingOwners: [DecodedToolCall]
+    ) -> Bool {
+        resolveSharedExecEmptyCall(call, existingOwners: existingOwners) == .dropStub
     }
 
     static func compatibleToolCallNames(_ left: String, _ right: String) -> Bool {
@@ -947,6 +1021,7 @@ enum DecodedMediaSupport {
         var byID: [String: DecodedToolCall] = [:]
         var callAliases: [String: String] = [:]
         var provisionalExec: [String: String] = [:]
+        var provisionalFallbackExec: [String: [String]] = [:]
         var concreteExecOwners: [String: [String]] = [:]
         var fallbackAliases: [String: String] = [:]
         let cap: Int
@@ -962,31 +1037,52 @@ enum DecodedMediaSupport {
 
             if !toolID.isEmpty {
                 if let canon = callAliases["call:\(toolID)"] {
-                    mergeInto(canon, call)
+                    mergeInto(canon, call, preserveFallbackID: canon.hasPrefix("fallback:"))
                     return
                 }
-                if let execKey,
-                   let provCanon = provisionalExec[execKey],
-                   let existing = byID[provCanon],
-                   existing.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   DecodedMediaSupport.compatibleToolCallNames(existing.name, call.name) {
-                    mergeInto(provCanon, call)
-                    callAliases["call:\(toolID)"] = provCanon
-                    provisionalExec.removeValue(forKey: execKey)
-                    recordConcreteOwner(execKey: execKey, canon: provCanon)
+                if toolID.hasPrefix("fallback:") {
+                    let canon = toolID
+                    callAliases["call:\(toolID)"] = canon
+                    if let execKey {
+                        recordProvisionalFallback(execKey: execKey, canon: canon)
+                    }
+                    upsert(canon, call, rewriteToolCallID: true)
                     return
+                }
+                if let execKey {
+                    if let provCanon = provisionalExec[execKey],
+                       let existing = byID[provCanon],
+                       existing.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       DecodedMediaSupport.compatibleToolCallNames(existing.name, call.name) {
+                        mergeInto(provCanon, call)
+                        callAliases["call:\(toolID)"] = provCanon
+                        provisionalExec.removeValue(forKey: execKey)
+                        recordConcreteOwner(execKey: execKey, canon: provCanon)
+                        return
+                    }
+                    if var fbList = provisionalFallbackExec[execKey],
+                       let matchIndex = fbList.firstIndex(where: { fbCanon in
+                           guard let existing = byID[fbCanon] else { return false }
+                           return DecodedMediaSupport.compatibleToolCallNames(existing.name, call.name)
+                       }) {
+                        let fbCanon = fbList.remove(at: matchIndex)
+                        if fbList.isEmpty {
+                            provisionalFallbackExec.removeValue(forKey: execKey)
+                        } else {
+                            provisionalFallbackExec[execKey] = fbList
+                        }
+                        mergeInto(fbCanon, call, preserveFallbackID: true)
+                        callAliases["call:\(toolID)"] = fbCanon
+                        recordConcreteOwner(execKey: execKey, canon: fbCanon)
+                        return
+                    }
                 }
                 let canon = toolID
                 callAliases["call:\(toolID)"] = canon
                 if let execKey {
                     recordConcreteOwner(execKey: execKey, canon: canon)
                 }
-                if let existing = byID[canon] {
-                    byID[canon] = existing.merging(call)
-                } else if order.count < cap {
-                    order.append(canon)
-                    byID[canon] = call
-                }
+                upsert(canon, call, rewriteToolCallID: false)
                 return
             }
 
@@ -1002,21 +1098,40 @@ enum DecodedMediaSupport {
                    let owner = owners.first,
                    let existing = byID[owner],
                    DecodedMediaSupport.compatibleToolCallNames(existing.name, call.name) {
-                    mergeInto(owner, call)
+                    mergeInto(owner, call, preserveFallbackID: owner.hasPrefix("fallback:"))
                     return
                 }
-                if owners.count > 1 {
+                if owners.isEmpty,
+                   provisionalExec[execKey] == nil,
+                   (provisionalFallbackExec[execKey]?.isEmpty ?? true),
+                   byID[execution] == nil {
+                    let canon = execution
+                    provisionalExec[execKey] = canon
+                    upsert(canon, call, rewriteToolCallID: false)
                     return
                 }
-                let canon = execution
-                provisionalExec[execKey] = canon
-                if let existing = byID[canon] {
-                    byID[canon] = existing.merging(call)
-                } else if order.count < cap {
-                    order.append(canon)
-                    byID[canon] = call
+                let existingOwners: [DecodedToolCall]
+                if !owners.isEmpty {
+                    existingOwners = owners.compactMap { byID[$0] }
+                } else if let provCanon = provisionalExec[execKey], let provCall = byID[provCanon] {
+                    existingOwners = [provCall]
+                } else if let execCall = byID[execution] {
+                    existingOwners = [execCall]
+                } else {
+                    existingOwners = []
                 }
-                return
+                switch DecodedMediaSupport.resolveSharedExecEmptyCall(call, existingOwners: existingOwners) {
+                case .dropStub:
+                    return
+                case .fallback(let disambiguator):
+                    let canon = DecodedMediaSupport.sharedExecFallbackID(for: call, disambiguator: disambiguator)
+                    callAliases["call:\(canon)"] = canon
+                    if !(concreteExecOwners[execKey]?.contains(canon) ?? false) {
+                        recordProvisionalFallback(execKey: execKey, canon: canon)
+                    }
+                    upsert(canon, call, rewriteToolCallID: true)
+                    return
+                }
             }
 
             let fb = DecodedMediaSupport.toolCallFallbackKey(for: call)
@@ -1026,17 +1141,41 @@ enum DecodedMediaSupport {
             }
             let canon = call.stableID
             fallbackAliases[fb] = canon
+            upsert(canon, call, rewriteToolCallID: false)
+        }
+
+        private mutating func mergeInto(_ canon: String, _ call: DecodedToolCall, preserveFallbackID: Bool = false) {
+            guard let existing = byID[canon] else { return }
+            var merged = existing.merging(call)
+            if preserveFallbackID {
+                merged.toolCallId = canon
+            }
+            byID[canon] = merged
+        }
+
+        private mutating func upsert(_ canon: String, _ call: DecodedToolCall, rewriteToolCallID: Bool) {
             if let existing = byID[canon] {
-                byID[canon] = existing.merging(call)
+                var merged = existing.merging(call)
+                if rewriteToolCallID {
+                    merged.toolCallId = canon
+                }
+                byID[canon] = merged
             } else if order.count < cap {
                 order.append(canon)
-                byID[canon] = call
+                var stored = call
+                if rewriteToolCallID {
+                    stored.toolCallId = canon
+                }
+                byID[canon] = stored
             }
         }
 
-        private mutating func mergeInto(_ canon: String, _ call: DecodedToolCall) {
-            guard let existing = byID[canon] else { return }
-            byID[canon] = existing.merging(call)
+        private mutating func recordProvisionalFallback(execKey: String, canon: String) {
+            var list = provisionalFallbackExec[execKey, default: []]
+            if !list.contains(canon) {
+                list.append(canon)
+            }
+            provisionalFallbackExec[execKey] = list
         }
 
         private mutating func recordConcreteOwner(execKey: String, canon: String) {

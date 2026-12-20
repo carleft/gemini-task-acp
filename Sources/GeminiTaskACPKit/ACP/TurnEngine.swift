@@ -72,6 +72,7 @@ final class TurnEngine {
     private var toolCallOrder: [String] = []
     private var toolCallAliases: [String: String] = [:]
     private var toolCallProvisionalExec: [String: String] = [:]
+    private var toolCallProvisionalFallbackExec: [String: [String]] = [:]
     private var concreteExecOwners: [String: [String]] = [:]
     private var emittedImageKeys: Set<String> = []
     private var emittedImageURLKeys: Set<String> = []
@@ -121,9 +122,9 @@ final class TurnEngine {
         let sample = input.observation
         lastObsSeq = input.obsSeq
         rememberRichMedia(sample)
+        emitToolCalls(sample, obsSeq: input.obsSeq, into: &events)
         emitThoughts(sample, into: &events)
         emitStatus(sample, into: &events)
-        emitToolCalls(sample, obsSeq: input.obsSeq, into: &events)
         if let approval = sample.approval {
             if lastApprovalIdentity != approval.identity {
                 lastApprovalIdentity = approval.identity
@@ -284,7 +285,7 @@ final class TurnEngine {
             guard let id = canonicalToolCallID(for: call) else { continue }
             if var tracked = trackedToolCalls[id] {
                 let merged = wireToolCall(tracked.call.merging(call), canonicalID: id)
-                if tracked.open && Self.toolCallChanged(tracked.call, call) {
+                if tracked.open && Self.toolCallChanged(tracked.call, merged) {
                     tracked.call = merged
                     trackedToolCalls[id] = tracked
                     events.append(.toolCall(call: merged, isUpdate: true, status: "in_progress", obsSeq: obsSeq))
@@ -303,9 +304,15 @@ final class TurnEngine {
 
     private func wireToolCall(_ call: DecodedToolCall, canonicalID: String) -> DecodedToolCall {
         var wired = call
-        guard !canonicalID.hasPrefix("fallback:"), !canonicalID.isEmpty else { return wired }
+        guard !canonicalID.isEmpty else { return wired }
         let toolID = call.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
         let execution = call.toolExecutionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if canonicalID.hasPrefix("fallback:") {
+            if !execution.isEmpty {
+                wired.toolCallId = canonicalID
+            }
+            return wired
+        }
         if !toolID.isEmpty {
             wired.toolCallId = canonicalID
         } else if execution.isEmpty || canonicalID != execution {
@@ -323,17 +330,42 @@ final class TurnEngine {
             if let canon = toolCallAliases["call:\(toolID)"] {
                 return canon
             }
-            if let execKey,
-               let provCanon = toolCallProvisionalExec[execKey],
-               let tracked = trackedToolCalls[provCanon] {
-                let storedCallID = tracked.call.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
-                if storedCallID.isEmpty,
-                   tracked.open,
-                   DecodedMediaSupport.compatibleToolCallNames(tracked.call.name, call.name) {
-                    toolCallAliases["call:\(toolID)"] = provCanon
-                    toolCallProvisionalExec.removeValue(forKey: execKey)
-                    recordConcreteExecOwner(execKey: execKey, canon: provCanon)
-                    return provCanon
+            if toolID.hasPrefix("fallback:") {
+                let canon = toolID
+                toolCallAliases["call:\(toolID)"] = canon
+                if let execKey {
+                    recordProvisionalFallbackExec(execKey: execKey, canon: canon)
+                }
+                return canon
+            }
+            if let execKey {
+                if let provCanon = toolCallProvisionalExec[execKey],
+                   let tracked = trackedToolCalls[provCanon] {
+                    let storedCallID = tracked.call.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if storedCallID.isEmpty,
+                       tracked.open,
+                       DecodedMediaSupport.compatibleToolCallNames(tracked.call.name, call.name) {
+                        toolCallAliases["call:\(toolID)"] = provCanon
+                        toolCallProvisionalExec.removeValue(forKey: execKey)
+                        recordConcreteExecOwner(execKey: execKey, canon: provCanon)
+                        return provCanon
+                    }
+                }
+                if var fbList = toolCallProvisionalFallbackExec[execKey],
+                   let matchIndex = fbList.firstIndex(where: { fbCanon in
+                       guard let tracked = trackedToolCalls[fbCanon] else { return false }
+                       return tracked.open
+                           && DecodedMediaSupport.compatibleToolCallNames(tracked.call.name, call.name)
+                   }) {
+                    let fbCanon = fbList.remove(at: matchIndex)
+                    if fbList.isEmpty {
+                        toolCallProvisionalFallbackExec.removeValue(forKey: execKey)
+                    } else {
+                        toolCallProvisionalFallbackExec[execKey] = fbList
+                    }
+                    toolCallAliases["call:\(toolID)"] = fbCanon
+                    recordConcreteExecOwner(execKey: execKey, canon: fbCanon)
+                    return fbCanon
                 }
             }
             let canon = toolID
@@ -359,12 +391,35 @@ final class TurnEngine {
                DecodedMediaSupport.compatibleToolCallNames(tracked.call.name, call.name) {
                 return owner
             }
-            if owners.count > 1 {
-                return nil
+            if owners.isEmpty,
+               toolCallProvisionalExec[execKey] == nil,
+               (toolCallProvisionalFallbackExec[execKey]?.isEmpty ?? true),
+               trackedToolCalls[execution] == nil {
+                let canon = execution
+                toolCallProvisionalExec[execKey] = canon
+                return canon
             }
-            let canon = execution
-            toolCallProvisionalExec[execKey] = canon
-            return canon
+            let existingOwners: [DecodedToolCall]
+            if !owners.isEmpty {
+                existingOwners = owners.compactMap { trackedToolCalls[$0]?.call }
+            } else if let provCanon = toolCallProvisionalExec[execKey], let provCall = trackedToolCalls[provCanon]?.call {
+                existingOwners = [provCall]
+            } else if let execCall = trackedToolCalls[execution]?.call {
+                existingOwners = [execCall]
+            } else {
+                existingOwners = []
+            }
+            switch DecodedMediaSupport.resolveSharedExecEmptyCall(call, existingOwners: existingOwners) {
+            case .dropStub:
+                return nil
+            case .fallback(let disambiguator):
+                let canon = DecodedMediaSupport.sharedExecFallbackID(for: call, disambiguator: disambiguator)
+                toolCallAliases["call:\(canon)"] = canon
+                if !(concreteExecOwners[execKey]?.contains(canon) ?? false) {
+                    recordProvisionalFallbackExec(execKey: execKey, canon: canon)
+                }
+                return canon
+            }
         }
 
         let fb = DecodedMediaSupport.toolCallFallbackKey(for: call)
@@ -374,6 +429,14 @@ final class TurnEngine {
         let canon = call.stableID
         toolCallAliases[fb] = canon
         return canon
+    }
+
+    private func recordProvisionalFallbackExec(execKey: String, canon: String) {
+        var list = toolCallProvisionalFallbackExec[execKey, default: []]
+        if !list.contains(canon) {
+            list.append(canon)
+        }
+        toolCallProvisionalFallbackExec[execKey] = list
     }
 
     private func recordConcreteExecOwner(execKey: String, canon: String) {
@@ -446,13 +509,13 @@ final class TurnEngine {
         }
     }
 
-    private static func toolCallChanged(_ previous: DecodedToolCall, _ current: DecodedToolCall) -> Bool {
-        let merged = previous.merging(current)
+    private static func toolCallChanged(_ previous: DecodedToolCall, _ merged: DecodedToolCall) -> Bool {
         let prevID = previous.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
         let mergedID = merged.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
         return previous.displayTitle != merged.displayTitle
-            || previous.name != current.name
+            || previous.name != merged.name
             || prevID != mergedID
+            || previous.summary != merged.summary
             || previous.explanation != merged.explanation
             || previous.action != merged.action
             || previous.sourceURLs != merged.sourceURLs
