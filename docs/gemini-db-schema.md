@@ -450,13 +450,14 @@ Fields absent: `f6`–`f8`, `f11`, `f12`, `f14`–`f24`, `f27`–`f38`, `f40+`.
 | `f31` | 2 | 632 (0–13/msg) | RemyProcessingState (§3.7), 30–679 bytes each; 810 blocks / 59 rows in the 71-assistant snapshot | Tool calls, goal status, progress, task-complete |
 | `f32` | 0 | 57 | always 2 | Completeness state (`2 = complete`) |
 | `f41` | 0 | 52 | `0` normally, `3` observed on stopped error backfill (`pk=473`) | Abort reason (`0 = unspecified`; absent in 5 rows) |
+| `f38` | 2 | 1 (96-assistant scan, `pk=508`) | Repeated Canvas artifact payload (`18,243 B`): `f1` metadata (`f1` artifact ID/filename, `f2=1`, `f13` language/extension hint), `f3.f1.f5` raw source (`f1` payload, `f2` lang), `f4`/`f15` fenced Markdown copies, `f6` title, `f7` Canvas URL, `f8` flags | Full Canvas / SVG / code artifact paired with `f19.f1.f62` stub |
 | `f46` | 2 | 51 | `{f1: 41, f2: 41, f3: 41}` | Constant metadata triple |
 | `f47` | 2 | 57 | text/token, 4–10 chars | Model display name (e.g. the UI label shown in the composer) |
 
-**Historical server backfill & turn-binding rule (live verified `pk=469`/`pk=470`/`pk=472`/`pk=473` in `c_e521462d90371866`):**
-When switching back into a chat whose previous turn was cancelled, Gemini's history refresh can insert an older server-side assistant row (e.g. `pk=469`, `"Gemini can't respond right now. Try again later.\n"`, `f13.f1` from 57 minutes earlier, `f26.f1 = r_1f3dd3e9c931aad6`) **after** `armBaseline` and **before** the new user prompt row (`pk=470`, `ZISUSERTURN=1`) is persisted; later syncs can even re-insert it (`pk=473`, `idx=11 < 12`). Readers must bind assistant rows to the current turn with three DB-only guards: (1) wait for a new `ZISUSERTURN=1` row after `(baselineUserIndex, baselineUserPK)` and require assistant `(ZMESSAGEINDEX, Z_PK) > (user.ZMESSAGEINDEX, user.Z_PK)`; (2) when both `user.ZMESSAGEUUID` and assistant `f26.f1` are non-empty, require `f26.f1 == user.ZMESSAGEUUID`; (3) reject candidate user or assistant rows whose proto `f13.f1` timestamp is older than `turnStartedAt - 60s`.
+**Historical server backfill & turn-binding rule (live verified `pk=469`/`pk=470`/`pk=472`/`pk=473` in `c_<example_chat_id>`):**
+When switching back into a chat whose previous turn was cancelled, Gemini's history refresh can insert an older server-side assistant row (e.g. `pk=469`, `"Gemini can't respond right now. Try again later.\n"`, `f13.f1` from 57 minutes earlier, `f26.f1 = r_<example_msg_id>`) **after** `armBaseline` and **before** the new user prompt row (`pk=470`, `ZISUSERTURN=1`) is persisted; later syncs can even re-insert it (`pk=473`, `idx=11 < 12`). Readers must bind assistant rows to the current turn with three DB-only guards: (1) wait for a new `ZISUSERTURN=1` row after `(baselineUserIndex, baselineUserPK)` and require assistant `(ZMESSAGEINDEX, Z_PK) > (user.ZMESSAGEINDEX, user.Z_PK)`; (2) when both `user.ZMESSAGEUUID` and assistant `f26.f1` are non-empty, require `f26.f1 == user.ZMESSAGEUUID`; (3) reject candidate user or assistant rows whose proto `f13.f1` timestamp is older than `turnStartedAt - 60s`.
 
-Fields absent from all 57 rows: `f4`, `f6`–`f8`, `f11`, `f12`, `f14`–`f18`, `f20`, `f23`, `f24`, `f30`, `f33`–`f40`, `f42`–`f45`, `f48+`. In particular, **`f16` (segment type) was never present** on assistant rows in this snapshot; streaming state was carried by `f32` and `f31`.
+Fields absent from all 57 rows in the 71-assistant snapshot: `f4`, `f6`–`f8`, `f11`, `f12`, `f14`–`f18`, `f20`, `f23`, `f24`, `f30`, `f33`–`f37`, `f39`–`f40`, `f42`–`f45`, `f48+`. Top-level **`f38` (Canvas payload)** was not in that 57-row set but appears in the 96-assistant scan (`pk=508`; see §3.5 / Canvas table). In particular, **`f16` (segment type) was never present** on assistant rows in this snapshot; streaming state was carried by `f32` and `f31`.
 
 ### 3.5 MessageTree f19 block taxonomy
 
@@ -479,6 +480,7 @@ Fields absent from all 57 rows: `f4`, `f6`–`f8`, `f11`, `f12`, `f14`–`f18`, 
 | `f38` | — | `video_generation_block` | Video generation block (schema-known, not counted in snapshot) |
 | `f52` | 5 / 5 | `{f1: repeated {f1: {f1: label}, f2: prompt}, f3: {f1: header}}` | **Follow-up suggestion chips** (`f3.f1` header + repeated `f1 {f1.f1 label, f2 prompt}`) on completed responses (`pk=400, 374, 370`); **non-blocking** on completed turns, NOT consent cards |
 | `f61` | 3 / 3 | `{f1: title, f2: {f1: HTML, f2: big, f3: 200, f5: 0, f6: 0, f7: 1, f8: artifact_id}, f3: JSON, f4: {f1: category}}`, 181,795 B | **Interactive HTML document/canvas artifact** (`f1` title, `f2.f1` HTML, `f2.f8` artifact_id, `f3` JSON, `f4.f1` category; not raster bytes) |
+| `f62` | 1 / 1 (96-assistant scan, `pk=508`) | `{f1: artifact_id_or_filename (43 chars), f2: title, f3: 1}`, 60 B | **Canvas artifact stub** paired 1:1 with top-level `f38` payload (`f1` matches `f38.f1.f1`) |
 
 #### Top-level `f22` grounding sources & `f21.f7.f3.f6` search-step fallback
 
@@ -489,7 +491,7 @@ Fields absent from all 57 rows: `f4`, `f6`–`f8`, `f11`, `f12`, `f14`–`f18`, 
 
 | Category | Fields | Handling |
 | --- | --- | --- |
-| `handledMessageTreeFields` | `2, 13, 21, 24, 52, 61` | Explicitly decoded (`2` Images, `13` legacy tool consent, `21` ImageGenerationBlock, `24` action/consent card, `52` follow-up suggestion chips, `61` HTML document artifact) |
+| `handledMessageTreeFields` | `2, 13, 21, 24, 52, 61, 62` | Explicitly decoded (`2` Images, `13` legacy tool consent, `21` ImageGenerationBlock, `24` action/consent card, `52` follow-up suggestion chips, `61` HTML document artifact, `62` Canvas artifact stub merged with top-level `f38`) |
 | `knownIgnoredMessageTreeFields` | `1, 3, 4, 5, 6, 10, 31, 33` | Empirically verified mirrors or UI chrome safe to ignore without warning (`1` status line, `3` rich paragraph, `4` bullet list, `5` code block mirror, `6` nested mirror, `10` cited prose mirror, `31` `robin_button.eml` Sources chrome, `33` thinking mirror) |
 | `unhandledMessageTreeFields` | any other field number (e.g. **`f18`** YouTube Elements / questionnaire widget, `f38` video block) | Recorded as unknown-block guard metadata (field number only, never raw body) and surfaced in trace tokens (`unkF19`; `none` when empty) |
 
@@ -560,6 +562,39 @@ Confirmed live in `ChatInfo2.store` on active blocked (`pk=468`) and completed (
 
 `f19.f1.f24` present **AND** `f31.f5.f1 = 2` (`goal = blocked`) **AND** `!remyTaskComplete` (`f31.f14 != 1`) **AND** `!wasStopped` (`f29 != 1`). Because `f154.f10 = 1` persists on completed rows (`pk=62`), `f154.f10` must NOT be treated as an active/pending flag.
 
+#### `BlockNode.f62` & Top-level `f38` — Canvas / SVG artifact (live `pk=508`)
+
+Empirically observed across a 96-assistant-row scan of `ChatInfo2.store` (1 row, `pk=508`, `22,265 B` ciphertext; `pk=293, 296, 299` carry `f19.f1.f61` instead). No real identifiers or content are shown below.
+
+**`f19.f1.f62` (stub, 60 B):**
+
+| Field | Wire | Shape | Meaning |
+| --- | --- | --- | --- |
+| `f1` | 2 | string (43 chars, `<conv>_<hash>_<slug>.<ext>`) | Artifact ID / filename; equals `f38.f1.f1` |
+| `f2` | 2 | string | Display title |
+| `f3` | 0 | varint (`1`) | Status / version flag |
+
+**Top-level `f38` (repeated Canvas artifact payload, 18,243 B):**
+
+| Path | Wire | Shape | Meaning |
+| --- | --- | --- | --- |
+| `f38.f1.f1` | 2 | string (43 chars) | Artifact ID / filename (merge key matching `f19.f1.f62.f1`) |
+| `f38.f1.f2` | 0 | varint (`1`) | Status flag |
+| `f38.f1.f6` / `f7` / `f9` | 0 | varint (`0`) | Flags |
+| `f38.f1.f13` | 2 | string (3 chars, e.g. `svg`) | Language / file-extension hint (must be allowlisted before disk write) |
+| `f38.f1.f14` | 0 | varint (`1`) | Flag |
+| `f38.f2` | 0 | varint (`1`) | Status / type varint |
+| `f38.f3.f1.f5.f1` | 2 | string (5,985 B) | **Raw source payload** (e.g. `<svg ...>...</svg>`, no Markdown fences; preferred) |
+| `f38.f3.f1.f5.f2` | 2 | string (3 chars, e.g. `svg`) | Raw language / extension hint |
+| `f38.f4` | 2 | string (5,997 B) | Fenced Markdown copy (fallback only; outer ```` ``` ```` fence must be stripped) |
+| `f38.f5` | 0 | varint (`0`) | Flag |
+| `f38.f6` | 2 | string | Display title |
+| `f38.f7` | 2 | string (136 chars, `https://gemini.google.com/app/...`) | External Canvas URL (`canvas-id=...&full-screen=true...`) |
+| `f38.f8` | 2 | sub-message (23 B) | Action/capability flags (`f1`–`f7=1`, `f9=0`, `f12=0x07`, `f13=1`, `f14=1`) |
+| `f38.f15` | 2 | string (5,995 B) | Duplicate fenced Markdown copy (secondary fallback only) |
+
+Decoding rule: merge `f19.f1.f62` and top-level `f38` by `artifactID` (never emit both a stub card and a full card), prefer raw `f38.f3.f1.f5.f1`, strictly validate extensions against an explicit lowercase ASCII allowlist, and always persist `.svg` (like `.html`) to `~/.config/gemini-task-acp/artifacts/` with `0600` permissions and LRU pruning.
+
 #### `BlockNode.f52` & `BlockNode.f4` clarifications (live rows)
 
 - **`f19.f1.f52`** (verified on `pk=400, 374, 370`): post-answer follow-up suggestion chips on completed responses (`f3.f1` header + repeated `f1` `{f1.f1 label, f2 prompt}`), **NOT** blocking folder/command consent cards.
@@ -605,7 +640,7 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 
 | Field | Name | Notes |
 | --- | --- | --- |
-| 1 | `explanation` | String; often populated in live rows |
+| 1 | `explanation` | String; localized human-readable step title shown in Gemini.app (often Chinese); preferred for display when `f2` is empty |
 | 2 | `summary` | String; often empty in live rows |
 | 3 | `action` | String |
 | 4 | `tool_call_type` | `0 UNSPECIFIED`, `1 REGULAR_TOOL_CALL`, `2 SKILL_LOADING_CALL`, `3 SKILL_ENABLE_CALL` |
@@ -613,14 +648,14 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 | 6 | `favicon_uri` | String |
 | 7 | `active_plan_task_index` | Varint |
 | 8 | `permission_id` | `{f1: {f1: namespace (e.g. "client", "image_gen"), f2: name (e.g. "connect_folders", "generate_image")}}` |
-| 9 | `tool_execution_id` | 32-char token |
-| 10 | `tool_call_id` | 23–25-char token |
+| 9 | `tool_execution_id` | 32-char token; **row/batch-scoped** — every `f31.f1` in the same assistant row often shares the **same** `f9` while `f10` differs per call |
+| 10 | `tool_call_id` | 23–25-char token; **unique per tool call** within a row (use this for stable identity; do not merge on `f9` alone) |
 | 11 | `source_urls` | Repeated string |
 | 12 | `phase_id` | String |
 
 `ChatMessageProto.decodeRemyProcessingState` decodes:
 
-- `f1` -> structured `DecodedToolCall` (merged by stable id; surfaced as ACP `tool_call` / `tool_call_update`).
+- `f1` -> structured `DecodedToolCall` (merged by `tool_call_id` f10; provisional f9 only when f10 is empty; surfaced as ACP `tool_call` / `tool_call_update`).
 - `f4` / `f6` / `f10` -> `remyStatusLines` (trace/phase-only; suppressed from `agent_thought_chunk` with `suppressed_f31_status`).
 - `f5` -> `latestGoalStatus`; `f12` -> `latestBrowserActuationState` / `browserWaitingForUser`; `f14` -> `remyTaskComplete`.
 
@@ -673,18 +708,20 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 | Assistant `f19` block `f13` / `f52` | Presence flags | `hasToolConsentBlock` (legacy `f13`, unseen live), `hasElicitationsBlock` (`f52` confirmed live as post-answer follow-up suggestion chips) |
 | Assistant `f19.f2` (`Images`) / `f19.f21` (`ImageGenerationBlock`) | `DecodedGeneratedImage` | Generated/referenced images; `f19.f2` skips `ICON`/`TINTED_ICON` (`5`/`6`) and `error_code != 0`, preferring validated `full_size_url` over `url`; `f21.f1` carries `f10` (`im_...`) and `f11.f1` (`image_generation_content/...`) |
 | Assistant `f21` | `thinkingLines` | `f7.f3` step lines emitted as ACP thoughts; `f5` step lines from live planning; `f1`/`f2`/`f4` live status lines parsed internally (not emitted as separate ACP chunks) |
-| Assistant `f31.f1` | `DecodedToolCall` | Structured tool call -> ACP `tool_call` / `tool_call_update` (merged by stable id) |
+| Assistant `f31.f1` | `DecodedToolCall` | Structured tool call -> ACP `tool_call` / `tool_call_update` (merged by `tool_call_id` f10; provisional f9 only when f10 is empty) |
 | Assistant `f31.f4` / `f6` / `f10` | `remyStatusLines` | Trace/phase-only status lines; suppressed from `agent_thought_chunk` with `suppressed_f31_status` |
 | Assistant `f31.f5` | `latestGoalStatus` | Goal status (`0` / `1` / `2` / `4`) |
 | Assistant `f31.f12` | `latestBrowserActuationState`, `browserWaitingForUser` | Browser actuation state; waiting states 2/7/8/9/10 |
 | Assistant `f31.f14` | `remyTaskComplete` | Task-complete flag |
+
+| Assistant `f19` block `f62` + top-level `f38` | `documentArtifacts` (`DecodedDocumentArtifact`) | Canvas stub (`f19.f1.f62`) merged by `artifactID` with repeated top-level `f38` (raw `f3.f1.f5.f1` preferred over fenced `f4`/`f15`); `.svg` persisted via `DocumentArtifactStore` with allowlisted extensions and LRU prune (distinct from `BlockNode.f38` `video_generation_block`) |
 
 **Observed but not decoded**
 
 - **ChatInfo proto:** `f1`, `f3`, `f5`, `f9`, `f11`, `f12`, `f13`, `f16`, `f17`, `f18`, `f19`, `f20`, `f22` (only `f10` is decoded).
 - **User message:** `f4` (attachment/context envelope), `f25` (context pointers), `f26` (self reference), `f39` (flag).
 - **Assistant message:** `f22` (model/agent metadata and context image attachment references), `f25` (context pointers), `f26` (previous/self UUIDs), `f27` (capability flags), `f46` (constant triple).
-- **Nested `f19` blocks:** `f1`, `f3`, `f4` (bullet lists), `f5`, `f6`, `f10`, `f18`, `f31`, `f33`, `f38`, `f61` (decoded: `f2`/`f21` images, `f24` action card; presence checks for `f13`/`f52`).
+- **Nested `f19` blocks:** `f1`, `f3`, `f4` (bullet lists), `f5`, `f6`, `f10`, `f18`, `f31`, `f33`, `f38` (decoded: `f2`/`f21` images, `f24` action card, `f61` HTML canvas, `f62` Canvas stub merged with top-level `f38`; presence checks for `f13`/`f52`).
 - **`f21`:** `f3`/`f7.f3` sub-steps are only partially read (`f1`/`f2`/`f4` live lines, `f7.f3` steps).
 - **`f31`:** `f2` (`accessed_workspace_files`), `f3` (`plan_tasks`), `f7` (`all_tools_used`), `f8` (`skill_status_update`), `f9` (`goal_title`), `f11` (`subagent_updates`), `f13` (`vm_command_execution_metadata`), `f15` (`response_segment_metadata`) are not decoded.
 
