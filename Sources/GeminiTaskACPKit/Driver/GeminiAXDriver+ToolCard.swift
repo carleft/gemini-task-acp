@@ -11,122 +11,56 @@ extension LiveGeminiAXDriver {
         var anchor: AXUIElement
     }
 
-    struct LightweightControlSnapshot {
-        var rowCount: Int
-        var tailRowElements: [AXUIElement]
-        var approval: ApprovalRequest?
-        var waitingForInput: Bool
-    }
-
-    static let waitingControlMaxDepth = 14
-
-    private static let controlRowScanAttributes: CFArray = [
-        kAXRoleAttribute,
-        kAXChildrenAttribute,
-    ] as CFArray
-
-    private static let waitingScanAttributes: CFArray = [
-        kAXRoleAttribute,
-        kAXTitleAttribute,
-        kAXDescriptionAttribute,
-        kAXValueAttribute,
-        kAXChildrenAttribute,
-    ] as CFArray
-
-    /// AX control-plane sample for DB-backed turns: stop/approval/waiting plus
-    /// the tail rows `resolveToolImpl` needs. Never reads foreground alpha or
-    /// parses message text.
-    func lightweightControlSnapshot(
-        in window: AXUIElement,
-        content: AXUIElement,
-        tailLimit: Int
-    ) -> LightweightControlSnapshot {
-        var rows: [AXUIElement] = []
-        collectControlRows(content, depth: 0, into: &rows)
-        let selected = MessageExtractor.tailIndices(ys: rows.map { axPositionY($0) }, limit: tailLimit)
-        let tailRows = selected.map { rows[$0] }
-        let approval = findSheetToolCard(in: window)?.request
-            ?? findToolCard(inRows: tailRows)?.request
-        let waiting = tailRows.contains { containsWaitingText($0) }
-        return LightweightControlSnapshot(
-            rowCount: rows.count,
-            tailRowElements: tailRows,
-            approval: approval,
-            waitingForInput: waiting
-        )
-    }
-
-    private func collectControlRows(_ element: AXUIElement, depth: Int, into rows: inout [AXUIElement]) {
-        if depth > 30 { return }
-        guard let values = axCopyMultiple(element, attributes: Self.controlRowScanAttributes),
-              values.count == 2 else { return }
-        let role = values[0] as? String ?? ""
-        if role == "AXRow" {
-            rows.append(element)
-            return
-        }
-        if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return }
-        let children = values[1] as? [AXUIElement] ?? []
-        for child in children {
-            collectControlRows(child, depth: depth + 1, into: &rows)
-        }
-    }
-
-    /// Lightweight waiting-label scan. Unlike `MessageExtractor`, this only
-    /// reads static title/description/value strings and never asks for
-    /// `AXForegroundColor` alpha.
-    func containsWaitingText(_ element: AXUIElement, depth: Int = 0) -> Bool {
-        if depth > Self.waitingControlMaxDepth { return false }
-        guard let values = axCopyMultiple(element, attributes: Self.waitingScanAttributes),
-              values.count == 5 else { return false }
-        let role = values[0] as? String ?? ""
-        if role == "AXMenu" || role == "AXMenuBar" || role == "AXOutline" || role == "AXButton" {
-            return false
-        }
-        if role == "AXStaticText" || role == "AXHeading" || role == "AXGroup" || role == "AXTextArea" {
-            for value in values[1...3] {
-                if let text = value as? String, GeminiUICatalog.isWaiting(text) { return true }
+    func resolveToolImpl(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        preservingFocus("resolveToolImpl", settleMs: 40) {
+            guard let app = GeminiAX.runningApplication() else { return .failure("no-app") }
+            guard let (application, window) = cachedWindow(for: app) else { return .failure("no-window") }
+            if let chatUUID, !activeChatMatchesForExport(chatUUID, in: window) {
+                return .failure("chat-mismatch")
             }
-        }
-        let children = values[4] as? [AXUIElement] ?? []
-        for child in children {
-            if containsWaitingText(child, depth: depth + 1) { return true }
-        }
-        return false
-    }
-
-    /// Pure counterpart of `containsWaitingText` for synthetic trees.
-    static func detectWaitingInNode(_ node: MessageNode, depth: Int = 0) -> Bool {
-        if depth > waitingControlMaxDepth { return false }
-        if node.role == "AXMenu" || node.role == "AXMenuBar" || node.role == "AXOutline" || node.role == "AXButton" {
-            return false
-        }
-        if node.role == "AXStaticText" || node.role == "AXHeading" || node.role == "AXGroup" || node.role == "AXTextArea" {
-            for text in [node.title, node.description, node.value] {
-                if GeminiUICatalog.isWaiting(text) { return true }
+            let sidebar = cachedSidebarContainer(in: window)
+            let content = cachedContentContainer(in: window)
+            let overlaySkip = ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
+            let contentSkip = ToolCardTraversal.contentScanSkip(content: content, sidebar: sidebar)
+            var sheetFound: [ToolCard] = []
+            var contentFound: [ToolCard] = []
+            var overlayFound: [ToolCard] = []
+            if let sheet = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
+                collectCards(sheet, depth: 0, skip: overlaySkip, expected: expected, into: &sheetFound)
             }
+            if sheetFound.isEmpty {
+                collectCards(content, depth: 0, skip: contentSkip, expected: expected, into: &contentFound)
+                if !axSame(content, window) {
+                    collectWindowOverlayCards(
+                        window,
+                        sidebar: sidebar,
+                        skip: overlaySkip,
+                        expected: expected,
+                        into: &overlayFound
+                    )
+                }
+            }
+            let found = sheetFound + contentFound + overlayFound
+            guard let card = selectToolCard(from: found, expected: expected) else {
+                let detail = "card-not-found:s\(sheetFound.count)/c\(contentFound.count)/o\(overlayFound.count)"
+                return .failure(detail)
+            }
+            let button = allow ? card.allow : card.deny
+            guard let button else { return .failure("missing-button") }
+            guard axPress(button) == .success else { return .failure("ax-press-failed") }
+            pressDecisionSheet(application: application, allow: allow, expected: expected)
+            return .success
         }
-        for child in node.children {
-            if detectWaitingInNode(child, depth: depth + 1) { return true }
-        }
-        return false
     }
 
-    func resolveToolImpl(allow: Bool) -> Bool {
-        guard let app = GeminiAX.runningApplication() else { return false }
-        guard let (application, window) = cachedWindow(for: app) else { return false }
-        let card = findSheetToolCard(in: window)
-            ?? findToolCard(inRows: cache.lastTailRows)
-            ?? findToolCard(in: window)
-        guard let card else { return false }
-        let button = allow ? card.allow : card.deny
-        guard let button else { return false }
-        guard axPress(button) == .success else { return false }
-        pressDecisionSheet(application: application, allow: allow)
-        return true
-    }
     /// A folder Allow can open a second AXSheet. Apply the same decision when that sheet shows up.
-    func pressDecisionSheet(application: AXUIElement, allow: Bool) {
+    func pressDecisionSheet(application: AXUIElement, allow: Bool, expected: ApprovalRequest? = nil) {
+        preservingFocus("pressDecisionSheet", settleMs: 40) {
+            pressDecisionSheetImpl(application: application, allow: allow, expected: expected)
+        }
+    }
+
+    private func pressDecisionSheetImpl(application: AXUIElement, allow: Bool, expected: ApprovalRequest?) {
         let deadline = Date().addingTimeInterval(1.0)
         var quiet = 0
         while Date() < deadline && quiet < 8 {
@@ -137,85 +71,233 @@ extension LiveGeminiAXDriver {
                 continue
             }
             guard let button = axFind(sheet, maxDepth: 6, where: { element in
-                guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
-                let id = axString(element, "AXIdentifier")
-                let title = axString(element, kAXTitleAttribute)
-                let description = axString(element, kAXDescriptionAttribute)
-                return allow
-                    ? ToolConfirmation.isAllow(id: id, title: title, description: description)
-                    : ToolConfirmation.isDeny(id: id, title: title, description: description)
+                buttonMatchesAllowDeny(element, allow: allow, expected: expected)
             }) else { return }
             _ = axPress(button)
             return
         }
     }
-    func findSheetToolCard(in window: AXUIElement) -> ToolCard? {
+
+    func findSheetToolCard(in window: AXUIElement, expected: ApprovalRequest? = nil) -> ToolCard? {
         guard let sheet = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) else {
             return nil
         }
+        let skip = overlaySkipElements(in: window)
         var found: [ToolCard] = []
-        collectCards(sheet, depth: 0, into: &found)
-        return found.last
+        collectCards(sheet, depth: 0, skip: skip, expected: expected, into: &found)
+        return selectToolCard(from: found, expected: expected)
     }
-    func findToolCard(inRows rows: [AXUIElement]) -> ToolCard? {
+
+    func findToolCard(inRows rows: [AXUIElement], expected: ApprovalRequest? = nil) -> ToolCard? {
         guard !rows.isEmpty else { return nil }
         var found: [ToolCard] = []
         for row in rows {
-            collectCards(row, depth: 0, into: &found)
+            collectCards(row, depth: 0, skip: [], expected: expected, into: &found)
         }
-        return found.max { lhs, rhs in
-            (axPositionY(lhs.anchor) ?? 0) < (axPositionY(rhs.anchor) ?? 0)
-        }
+        return selectToolCard(from: found, expected: expected)
     }
-    func findToolCard(in window: AXUIElement) -> ToolCard? {
-        let root = cachedContentContainer(in: window)
+
+    func findToolCard(in window: AXUIElement, expected: ApprovalRequest? = nil) -> ToolCard? {
+        let content = cachedContentContainer(in: window)
+        let sidebar = cachedSidebarContainer(in: window)
+        let overlaySkip = ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
+        let contentSkip = ToolCardTraversal.contentScanSkip(content: content, sidebar: sidebar)
         var found: [ToolCard] = []
-        collectCards(root, depth: 0, into: &found)
-        return found.max { lhs, rhs in
-            (axPositionY(lhs.anchor) ?? 0) < (axPositionY(rhs.anchor) ?? 0)
+        collectCards(content, depth: 0, skip: contentSkip, expected: expected, into: &found)
+        if !axSame(content, window) {
+            collectWindowOverlayCards(
+                window,
+                sidebar: sidebar,
+                skip: overlaySkip,
+                expected: expected,
+                into: &found
+            )
+        }
+        return selectToolCard(from: found, expected: expected)
+    }
+
+    private func overlaySkipElements(in window: AXUIElement) -> [AXUIElement] {
+        let content = cachedContentContainer(in: window)
+        let sidebar = cachedSidebarContainer(in: window)
+        return ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
+    }
+
+    /// Window-level overlays outside the content pane, excluding the sidebar outline.
+    private func collectWindowOverlayCards(
+        _ window: AXUIElement,
+        sidebar: AXUIElement?,
+        skip: [AXUIElement],
+        expected: ApprovalRequest?,
+        into found: inout [ToolCard]
+    ) {
+        for child in axChildren(window) {
+            if skip.contains(where: { axSame(child, $0) }) { continue }
+            let role = axString(child, kAXRoleAttribute)
+            if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { continue }
+            if role == "AXDialog" || role == "AXPopover" || role == "AXSheet" || role == "AXGroup" {
+                collectCards(child, depth: 0, skip: skip, expected: expected, into: &found)
+            }
         }
     }
-    func collectCards(_ element: AXUIElement, depth: Int, into found: inout [ToolCard]) {
+
+    func collectCards(
+        _ element: AXUIElement,
+        depth: Int,
+        skip: [AXUIElement] = [],
+        expected: ApprovalRequest? = nil,
+        into found: inout [ToolCard]
+    ) {
         if depth > 24 { return }
+        for skipped in skip where axSame(element, skipped) { return }
         let role = axString(element, kAXRoleAttribute)
         if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return }
         var nested = false
         for child in axChildren(element) {
             let before = found.count
-            collectCards(child, depth: depth + 1, into: &found)
+            collectCards(child, depth: depth + 1, skip: skip, expected: expected, into: &found)
             if found.count > before { nested = true }
         }
         if nested { return }
-        guard let card = card(from: element) else { return }
+        guard let card = card(from: element, expected: expected) else { return }
         found.append(card)
     }
-    func card(from element: AXUIElement) -> ToolCard? {
+
+    func card(from element: AXUIElement, expected: ApprovalRequest? = nil) -> ToolCard? {
         let role = axString(element, kAXRoleAttribute)
-        guard role == "AXGroup" || role == "AXSheet" else { return nil }
+        guard role == "AXGroup" || role == "AXSheet" || role == "AXDialog" || role == "AXPopover" else {
+            return nil
+        }
         var buttons: [AXUIElement] = []
         axFindAll(element, maxDepth: 6, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
         var allow: AXUIElement?
         var deny: AXUIElement?
         for button in buttons {
-            let identifier = axString(button, "AXIdentifier")
-            let label = axString(button, kAXTitleAttribute)
-            let description = axString(button, kAXDescriptionAttribute)
-            if ToolConfirmation.isAllow(id: identifier, title: label, description: description) {
+            if buttonMatchesAllowDeny(button, allow: true, expected: expected) {
                 allow = button
-            } else if ToolConfirmation.isDeny(id: identifier, title: label, description: description) {
+            } else if buttonMatchesAllowDeny(button, allow: false, expected: expected) {
                 deny = button
             }
         }
         guard allow != nil, deny != nil else { return nil }
-        guard let request = ToolConfirmation.parseApproval(approvalText(element, depth: 0)) else { return nil }
+        let text = GeminiUICatalog.stripUnicodeBidiFormatting(approvalText(element, depth: 0))
+        let request = ToolConfirmation.parseApproval(text) ?? overlayConsentRequest(text)
+        guard let request else { return nil }
         return ToolCard(request: request, allow: allow, deny: deny, anchor: element)
     }
+
+    private func buttonMatchesAllowDeny(
+        _ button: AXUIElement,
+        allow: Bool,
+        expected: ApprovalRequest?
+    ) -> Bool {
+        let identifier = axString(button, "AXIdentifier")
+        let title = axString(button, kAXTitleAttribute)
+        let description = axString(button, kAXDescriptionAttribute)
+        let help = axString(button, "AXHelp")
+        let strippedTitle = GeminiUICatalog.stripButtonShortcut(title)
+        let strippedDescription = GeminiUICatalog.stripButtonShortcut(description)
+        let strippedHelp = GeminiUICatalog.stripButtonShortcut(help)
+        if allow, let label = expected?.allowLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            if strippedTitle == label || strippedDescription == label || strippedHelp == label {
+                return true
+            }
+        }
+        if !allow, let label = expected?.denyLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            if strippedTitle == label || strippedDescription == label || strippedHelp == label {
+                return true
+            }
+        }
+        return allow
+            ? ToolConfirmation.isAllow(id: identifier, title: title, description: description)
+            : ToolConfirmation.isDeny(id: identifier, title: title, description: description)
+    }
+
+    private func selectToolCard(from found: [ToolCard], expected: ApprovalRequest?) -> ToolCard? {
+        guard !found.isEmpty else { return nil }
+        let candidates: [ToolCard]
+        if let expected {
+            let matches = found.filter { requestMatchesExpected($0.request, expected: expected) }
+            if matches.isEmpty { return nil }
+            candidates = matches
+        } else {
+            candidates = found
+        }
+        return candidates.max { lhs, rhs in
+            (axPositionY(lhs.anchor) ?? 0) < (axPositionY(rhs.anchor) ?? 0)
+        }
+    }
+
+    private func requestMatchesExpected(_ request: ApprovalRequest, expected: ApprovalRequest) -> Bool {
+        func norm(_ text: String) -> String {
+            GeminiUICatalog.stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let expectedTitle = norm(expected.title)
+        let requestTitle = norm(request.title)
+        if !expectedTitle.isEmpty, requestTitle.contains(expectedTitle) || expectedTitle.contains(requestTitle) {
+            return true
+        }
+        let target = norm(expected.target)
+        let requestTarget = norm(request.target)
+        if !target.isEmpty {
+            if requestTarget == target || requestTarget.contains(target) || target.contains(requestTarget) {
+                return true
+            }
+            let base = (target as NSString).lastPathComponent
+            if !base.isEmpty, requestTarget.contains(base) || requestTitle.contains(base) {
+                return true
+            }
+        }
+        if expected.kind == "folder", ToolConfirmation.isFolderPrompt(request.title) {
+            return true
+        }
+        if expected.kind == "command" || expected.kind == "execute",
+           request.kind == "execute" || request.kind == "command" {
+            return true
+        }
+        return request.dedupKey == expected.dedupKey
+    }
+
+    /// Click-only fallback when AX text is a localized consent card the catalog parser misses.
+    private func overlayConsentRequest(_ text: String) -> ApprovalRequest? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lines = trimmed.split(whereSeparator: \.isNewline).map(String.init)
+        let firstLine = lines.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let foldedFirst = firstLine.lowercased()
+        let looksLikeFolder = GeminiUICatalog.isFolderPrompt(trimmed)
+            || firstLine.contains("关联文件夹")
+            || foldedFirst.hasPrefix("allow access to")
+        let looksLikeCommand = firstLine.contains("运行命令")
+            || foldedFirst.hasPrefix("run command")
+        guard looksLikeFolder || looksLikeCommand else { return nil }
+        if looksLikeFolder {
+            let target = GeminiUICatalog.folderTarget(trimmed) ?? "folders"
+            return ApprovalRequest(
+                kind: "folder",
+                title: firstLine.isEmpty ? trimmed : firstLine,
+                target: target,
+                identity: "folder:\(target)"
+            )
+        }
+        return ApprovalRequest(
+            kind: "execute",
+            title: firstLine.isEmpty ? trimmed : firstLine,
+            target: "command",
+            identity: "execute:command"
+        )
+    }
+
     func approvalText(_ element: AXUIElement, depth: Int) -> String {
         if depth > 6 { return "" }
         let role = axString(element, kAXRoleAttribute)
         if role == "AXButton" || role == "AXLink" || role == "AXMenu" || role == "AXOutline" { return "" }
         var lines: [String] = []
-        for raw in [axString(element, kAXTitleAttribute), axString(element, kAXDescriptionAttribute), axString(element, kAXValueAttribute)] {
+        for raw in [
+            axString(element, kAXTitleAttribute),
+            axString(element, kAXDescriptionAttribute),
+            axString(element, kAXValueAttribute),
+            axString(element, "AXHelp"),
+        ] {
             let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty && !lines.contains(text) { lines.append(text) }
         }

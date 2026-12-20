@@ -22,6 +22,8 @@ struct DBReplySnapshot: Equatable {
     var wasStopped: Bool = false
     var abortReasonLabel: String = "unspecified"
     var deliveryStatusLabel: String = "unspecified"
+    /// Numeric delivery-status oneof: `1` pending, `2` delivered, `3` failed.
+    var deliveryStatusCode: Int? = nil
     var hasDeliveryFailure: Bool = false
     var deliveryFailureRetryable: Bool = false
     var hasNonUserAbort: Bool = false
@@ -30,11 +32,43 @@ struct DBReplySnapshot: Equatable {
     var hasElicitationsBlock: Bool = false
     var goalStatusLabel: String = "unspecified"
     var modelName: String = ""
+    /// Concatenated `f31` status strings in row order. Verbatim; never UI-truncated.
+    var remyStatusLines: [String] = []
+    /// Merged `f31.f1` tool calls in insertion order.
+    var remyToolCalls: [DecodedToolCall] = []
+    /// Deduplicated generated images from `f19.f2` / `f19.f21`.
+    var generatedImages: [DecodedGeneratedImage] = []
+    var goalStatus: RemyGoalStatus = .unspecified
+    var browserWaitingForUser: Bool = false
+    var remyTaskComplete: Bool = false
+    var chatUUID: String = ""
+    var messageUUID: String = ""
+    var actionCards: [DecodedActionCard] = []
+    var followUpSuggestions: DecodedFollowUpSuggestions? = nil
+    var documentArtifacts: [DecodedDocumentArtifact] = []
+    var webSources: [DecodedWebSource] = []
+    var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+    var protoTimestamp: UInt64? = nil
+    var turnPairUserUUID: String = ""
+
+    /// Non-nil only while the latest action card is waiting on a user decision.
+    var pendingActionCard: DecodedActionCard? {
+        guard !actionCards.isEmpty else { return nil }
+        let blocked = goalStatus == .blocked || hasToolConsentBlock
+        guard blocked, !remyTaskComplete, !wasStopped else { return nil }
+        return actionCards.last
+    }
 
     /// Character count of combined thought text. Metadata only.
     var thoughtChars: Int { thoughtText.count }
+    /// Character count of concatenated `f31` status strings. Metadata only.
+    var remyChars: Int { remyStatusLines.reduce(0) { $0 + $1.count } }
 
-    /// Compact metadata-only summary. Never includes reply text, thought text, or delivery error text.
+    var unhandledFieldToken: String {
+        DecodedMediaSupport.unhandledFieldToken(unhandledMessageTreeFields)
+    }
+
+    /// Compact metadata-only summary. Never includes reply text, thought text, status text, or delivery error text.
     var diagnosticSummary: String {
         let varintsSummary: String
         if topLevelVarints.isEmpty {
@@ -44,15 +78,21 @@ struct DBReplySnapshot: Equatable {
                 "\(key):\(topLevelVarints[key] ?? 0)"
             }.joined(separator: ",")
         }
-        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) v=\(varintsSummary)"
+        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) toolCalls=\(remyToolCalls.count) images=\(generatedImages.count) actionCards=\(actionCards.count) pendingCard=\(pendingActionCard == nil ? 0 : 1) taskComplete=\(remyTaskComplete ? 1 : 0) f52=\(followUpSuggestions?.items.count ?? 0) f61=\(documentArtifacts.count) sources=\(webSources.count) unkF19=\(unhandledFieldToken) v=\(varintsSummary)"
     }
 }
 
 enum DBReplyReadResult: Equatable {
-    case noNewRow
+    case noNewRow(userRowConfirmed: Bool = false)
     case decrypted(DBReplySnapshot)
     case transientError(String)
     case hardFailure(String)
+}
+
+enum RawProtoDecryptResult {
+    case decrypted(row: EncryptedAssistantRow, keyVersion: UInt32, plaintext: Data)
+    case notFound
+    case failure(String)
 }
 
 struct DecryptCheckReport: Equatable {
@@ -164,6 +204,8 @@ private struct CachedDecodedRow {
     var byteSize: Int
     var hasTaskArtifacts: Bool
     var text: String
+    /// Paragraph-normalized field-3 markdown; computed once per decode / cache entry.
+    var normalizedText: String
     var activityBlockCount: Int
     var thoughtField19Count: Int
     var thoughtField21Count: Int
@@ -178,6 +220,7 @@ private struct CachedDecodedRow {
     var wasStopped: Bool
     var abortReasonLabel: String
     var deliveryStatusLabel: String
+    var deliveryStatusCode: Int?
     var hasDeliveryFailure: Bool
     var deliveryFailureRetryable: Bool
     var hasNonUserAbort: Bool
@@ -186,6 +229,21 @@ private struct CachedDecodedRow {
     var hasElicitationsBlock: Bool
     var goalStatusLabel: String
     var modelName: String
+    var remyStatusLines: [String] = []
+    var remyToolCalls: [DecodedToolCall] = []
+    var generatedImages: [DecodedGeneratedImage] = []
+    var goalStatus: RemyGoalStatus = .unspecified
+    var browserWaitingForUser: Bool = false
+    var remyTaskComplete: Bool = false
+    var messageUUID: String = ""
+    var actionCards: [DecodedActionCard] = []
+    var followUpSuggestions: DecodedFollowUpSuggestions? = nil
+    var documentArtifacts: [DecodedDocumentArtifact] = []
+    var webSources: [DecodedWebSource] = []
+    var webSourcesFromFallbackOnly: Bool = false
+    var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+    var protoTimestamp: UInt64? = nil
+    var turnPairUserUUID: String = ""
 }
 
 private struct CachedDecryptEntry {
@@ -200,24 +258,25 @@ final class ChatMessageDecryptor {
     private let chatStore: PersistentChatStore
     private let keystore: KeyProviding
     private let aliasProvider: () -> String?
-    private let dbThoughtsEnabled: Bool
     private let lock = NSLock()
     private var cache: [Int64: CachedDecryptEntry] = [:]
     private var cacheOrder: [Int64] = []
     private var cachedStoreGeneration: UInt64 = 0
     private static let maxCombinedThoughtLines = 256
     private static let maxThoughtLineChars = ChatMessageProto.maxThoughtLineChars
+    /// Rows whose proto creation timestamp (`f13.f1`) is older than `turnStartedAt` by more than
+    /// this tolerance are historical server backfills (e.g. a prior cancelled turn syncing in when
+    /// switching chats), never the response to a prompt just submitted.
+    static let staleBackfillToleranceSeconds: TimeInterval = 60
 
     init(
         chatStore: PersistentChatStore,
         keystore: KeyProviding,
-        aliasProvider: @escaping () -> String? = { nil },
-        dbThoughtsEnabled: Bool = RuntimeConfig.dbThoughtsEnabled()
+        aliasProvider: @escaping () -> String? = { nil }
     ) {
         self.chatStore = chatStore
         self.keystore = keystore
         self.aliasProvider = aliasProvider
-        self.dbThoughtsEnabled = dbThoughtsEnabled
     }
 
     func release(chatUUID: String) {
@@ -245,16 +304,50 @@ final class ChatMessageDecryptor {
         return cache.count
     }
 
-    func readLatestReply(chatUUID: String, afterIndex: Int?, excludingPK: Int64?) -> DBReplyReadResult {
+    func readLatestReply(
+        chatUUID: String,
+        afterIndex: Int?,
+        excludingPK: Int64?,
+        afterUserIndex: Int? = nil,
+        excludingUserPK: Int64? = nil,
+        requireNewUserRow: Bool = false,
+        turnStartedAt: TimeInterval? = nil
+    ) -> DBReplyReadResult {
         do {
-            guard let batch = try chatStore.withReader({ reader in
+            guard let batch = try chatStore.withReader({ reader -> (
+                userMetas: [MessageMeta],
+                userRows: [Int64: EncryptedAssistantRow],
+                assistantMetas: [AssistantMessageMeta],
+                assistantRows: [Int64: EncryptedAssistantRow]
+            ) in
+                let userMetas: [MessageMeta]
+                var userRows: [Int64: EncryptedAssistantRow] = [:]
+                if requireNewUserRow {
+                    userMetas = try reader.userRowsMeta(
+                        chatUUID: chatUUID,
+                        afterIndex: afterUserIndex,
+                        excludingPK: excludingUserPK
+                    )
+                    if userMetas.isEmpty {
+                        return ([], [:], [], [:])
+                    }
+                    userRows.reserveCapacity(userMetas.count)
+                    for meta in userMetas {
+                        if let encrypted = try reader.encryptedRow(pk: meta.pk) {
+                            userRows[meta.pk] = encrypted
+                        }
+                    }
+                } else {
+                    userMetas = []
+                }
+
                 let metas = try reader.assistantRowsMeta(
                     chatUUID: chatUUID,
                     afterIndex: afterIndex,
                     excludingPK: excludingPK
                 )
                 if metas.isEmpty {
-                    return ([AssistantMessageMeta](), [Int64: EncryptedAssistantRow]())
+                    return (userMetas, userRows, [], [:])
                 }
                 var rows: [Int64: EncryptedAssistantRow] = [:]
                 rows.reserveCapacity(metas.count)
@@ -263,34 +356,93 @@ final class ChatMessageDecryptor {
                         rows[meta.pk] = encrypted
                     }
                 }
-                return (metas, rows)
+                return (userMetas, userRows, metas, rows)
             }) else {
                 return .hardFailure("chat store unavailable")
             }
             invalidateCacheIfStoreChanged()
-            let (metas, encryptedRows) = batch
+            let (userMetas, userRows, allAssistantMetas, encryptedRows) = batch
+
+            var matchedUserMeta: MessageMeta?
+            var matchedUserUUID: String?
+            if requireNewUserRow {
+                guard !userMetas.isEmpty else {
+                    return .noNewRow()
+                }
+                for meta in userMetas.reversed() {
+                    let decoded: CachedDecodedRow
+                    if let cached = cachedRow(pk: meta.pk, opt: meta.opt) {
+                        decoded = cached
+                    } else if let encrypted = userRows[meta.pk] {
+                        decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
+                        storeCache(decoded)
+                    } else {
+                        return .transientError("user row not yet readable")
+                    }
+                    if Self.isStaleBackfill(protoTimestamp: decoded.protoTimestamp, turnStartedAt: turnStartedAt) {
+                        continue
+                    }
+                    matchedUserMeta = meta
+                    let candidateUUID = !decoded.messageUUID.isEmpty ? decoded.messageUUID : meta.messageUUID
+                    matchedUserUUID = candidateUUID.isEmpty ? nil : candidateUUID
+                    break
+                }
+                guard matchedUserMeta != nil else {
+                    return .noNewRow()
+                }
+            }
+
+            let metas: [AssistantMessageMeta]
+            if let userMeta = matchedUserMeta {
+                metas = allAssistantMetas.filter { meta in
+                    meta.messageIndex > userMeta.messageIndex
+                        || (meta.messageIndex == userMeta.messageIndex && meta.pk > userMeta.pk)
+                }
+            } else {
+                metas = allAssistantMetas
+            }
             if metas.isEmpty {
-                return .noNewRow
+                return .noNewRow(userRowConfirmed: matchedUserMeta != nil)
             }
 
             var decodedRows: [CachedDecodedRow] = []
             decodedRows.reserveCapacity(metas.count)
             for meta in metas {
+                let decoded: CachedDecodedRow
                 if let cached = cachedRow(pk: meta.pk, opt: meta.opt) {
-                    decodedRows.append(cached)
+                    decoded = cached
+                } else {
+                    guard let encrypted = encryptedRows[meta.pk] else {
+                        return .transientError("assistant row not yet readable")
+                    }
+                    decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
+                    storeCache(decoded)
+                }
+                if let expectedUserUUID = matchedUserUUID,
+                   !expectedUserUUID.isEmpty,
+                   !decoded.turnPairUserUUID.isEmpty,
+                   decoded.turnPairUserUUID != expectedUserUUID {
                     continue
                 }
-                guard let encrypted = encryptedRows[meta.pk] else {
-                    return .transientError("assistant row not yet readable")
+                if Self.isStaleBackfill(protoTimestamp: decoded.protoTimestamp, turnStartedAt: turnStartedAt) {
+                    continue
                 }
-                let decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
-                storeCache(decoded)
                 decodedRows.append(decoded)
+            }
+            if decodedRows.isEmpty {
+                return .noNewRow(userRowConfirmed: matchedUserMeta != nil)
             }
             return .decrypted(combine(decodedRows))
         } catch {
             return classify(error)
         }
+    }
+
+    static func isStaleBackfill(protoTimestamp: UInt64?, turnStartedAt: TimeInterval?) -> Bool {
+        guard let turnStartedAt, let ts = protoTimestamp, ts > 0 else {
+            return false
+        }
+        return TimeInterval(ts) < turnStartedAt - staleBackfillToleranceSeconds
     }
 
     /// Latest assistant row for diagnostics. Does not join earlier turns.
@@ -302,7 +454,7 @@ final class ChatMessageDecryptor {
                 return .hardFailure("chat store unavailable")
             }
             guard let encrypted = wrapped else {
-                return .noNewRow
+                return .noNewRow()
             }
             invalidateCacheIfStoreChanged()
             if let cached = cachedRow(pk: encrypted.pk, opt: encrypted.opt) {
@@ -316,15 +468,41 @@ final class ChatMessageDecryptor {
         }
     }
 
+    /// Decrypt a single row by `Z_PK` (user or assistant) without mutating the row cache.
+    func decryptRawProto(pk: Int64) -> RawProtoDecryptResult {
+        do {
+            guard let wrapped = try chatStore.withReader({ reader in
+                try reader.encryptedRow(pk: pk)
+            }) else {
+                return .failure("chat store unavailable")
+            }
+            guard let row = wrapped else {
+                return .notFound
+            }
+            let opened = try ArgoCrypt.decrypt(row.encryptedBytes) { keyID, version in
+                try self.keystore.key(keyID: keyID, version: version, allowReload: true)
+            }
+            return .decrypted(row: row, keyVersion: opened.preamble.keyVersion, plaintext: opened.plaintext)
+        } catch {
+            switch classify(error) {
+            case .transientError(let reason), .hardFailure(let reason):
+                return .failure(reason)
+            case .noNewRow:
+                return .notFound
+            case .decrypted:
+                return .failure("unexpected state")
+            }
+        }
+    }
+
     func checkDecrypt(
         chatUUID: String? = nil,
-        mode: ReplySourceMode,
         allowInteraction: Bool = true
     ) -> DecryptCheckReport {
         let storePath = chatStore.currentPath()
         var report = DecryptCheckReport(
             ok: false,
-            mode: mode.rawValue,
+            mode: "db",
             alias: aliasProvider(),
             storePath: storePath,
             keystoreState: keystore.status().state,
@@ -405,6 +583,7 @@ final class ChatMessageDecryptor {
             byteSize: row.byteSize,
             hasTaskArtifacts: row.hasTaskArtifacts,
             text: decoded.text,
+            normalizedText: MarkdownParagraphNormalizer.normalize(decoded.text),
             activityBlockCount: decoded.activityBlockCount,
             thoughtField19Count: decoded.thoughtField19Count,
             thoughtField21Count: decoded.thoughtField21Count,
@@ -412,13 +591,15 @@ final class ChatMessageDecryptor {
             keyVersion: opened.preamble.keyVersion,
             cipherBytes: row.encryptedBytes.count,
             plainBytes: opened.plaintext.count,
-            thoughtLines: dbThoughtsEnabled ? decoded.thoughtLines : [],
+            // ACP thoughts are f21 thinking only; f31 Remy status stays in remyStatusLines.
+            thoughtLines: decoded.thoughtLines,
             completionSignal: decoded.completionSignal,
             completenessLabel: decoded.completenessState.label,
             segmentLabel: decoded.segmentType.label,
             wasStopped: decoded.wasStopped,
             abortReasonLabel: decoded.abortReason.label,
             deliveryStatusLabel: decoded.deliveryStatus.label,
+            deliveryStatusCode: Self.deliveryStatusCode(decoded.deliveryStatus),
             hasDeliveryFailure: decoded.hasDeliveryFailure,
             deliveryFailureRetryable: decoded.deliveryFailureRetryable,
             hasNonUserAbort: decoded.hasNonUserAbort,
@@ -426,22 +607,85 @@ final class ChatMessageDecryptor {
             hasToolConsentBlock: decoded.hasToolConsentBlock,
             hasElicitationsBlock: decoded.hasElicitationsBlock,
             goalStatusLabel: decoded.latestGoalStatus.label,
-            modelName: decoded.modelName
+            modelName: decoded.modelName,
+            remyStatusLines: decoded.remyStatusLines,
+            remyToolCalls: decoded.remyToolCalls,
+            generatedImages: preserveFirstSeenImageMetadata(
+                pk: row.pk,
+                images: DecodedMediaSupport.stampSlotKeys(decoded.generatedImages, pk: row.pk)
+            ),
+            goalStatus: decoded.latestGoalStatus,
+            browserWaitingForUser: decoded.browserWaitingForUser,
+            remyTaskComplete: decoded.remyTaskComplete,
+            messageUUID: decoded.messageUUID.isEmpty ? row.messageUUID : decoded.messageUUID,
+            actionCards: decoded.actionCards,
+            followUpSuggestions: decoded.followUpSuggestions,
+            documentArtifacts: decoded.documentArtifacts,
+            webSources: decoded.webSources,
+            webSourcesFromFallbackOnly: decoded.webSourcesFromFallbackOnly,
+            unhandledMessageTreeFields: decoded.unhandledMessageTreeFields,
+            protoTimestamp: decoded.timestamp,
+            turnPairUserUUID: decoded.turnPairUserUUID
         )
     }
 
     private func combine(_ rows: [CachedDecodedRow]) -> DBReplySnapshot {
         let latest = rows[rows.count - 1]
+        // Per-row normalization (cached on decode) prevents an unclosed fence in one row
+        // from suppressing breaks in subsequent rows when rows are joined.
         let markdown = rows
-            .map(\.text)
+            .map(\.normalizedText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n")
-        let thoughtText = dbThoughtsEnabled ? combinedThoughtText(rows) : ""
+        let thoughtText = combinedThoughtText(rows)
+        var remyStatusLines: [String] = []
+        var remyToolCalls: [DecodedToolCall] = []
+        var generatedImages: [DecodedGeneratedImage] = []
+        var followUpSuggestions: DecodedFollowUpSuggestions? = nil
+        var documentArtifacts: [DecodedDocumentArtifact] = []
+        var webSources: [DecodedWebSource] = []
+        var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+        let anyAuthoritativeWebSources = rows.contains {
+            !$0.webSourcesFromFallbackOnly && !$0.webSources.isEmpty
+        }
+        for row in rows {
+            remyStatusLines.append(contentsOf: row.remyStatusLines)
+            remyToolCalls = DecodedMediaSupport.mergeToolCalls(
+                remyToolCalls,
+                row.remyToolCalls,
+                cap: DecodedMediaSupport.maxToolCallsPerRow
+            )
+            generatedImages = DecodedMediaSupport.mergeImages(generatedImages, row.generatedImages)
+            if let suggestions = row.followUpSuggestions, !suggestions.isEmpty {
+                followUpSuggestions = suggestions
+            }
+            documentArtifacts = DecodedMediaSupport.mergeDocumentArtifacts(
+                documentArtifacts,
+                row.documentArtifacts
+            )
+            if !row.webSources.isEmpty,
+               !(anyAuthoritativeWebSources && row.webSourcesFromFallbackOnly) {
+                webSources = DecodedMediaSupport.mergeWebSources(webSources, row.webSources)
+            }
+            unhandledMessageTreeFields = DecodedMediaSupport.mergeUnhandledFields(
+                unhandledMessageTreeFields,
+                row.unhandledMessageTreeFields
+            )
+        }
+        var goalStatus: RemyGoalStatus = .unspecified
+        for row in rows where row.goalStatus != .unspecified {
+            goalStatus = row.goalStatus
+        }
         let anyStreaming = rows.contains { $0.completionSignal == .streaming }
-        let anyWaiting = rows.contains(where: \.waitingForUser)
         let anyConsent = rows.contains(where: \.hasToolConsentBlock)
+        let combinedWaiting = Self.combinedWaitingForUser(
+            markdown: markdown,
+            rows: rows,
+            latest: latest,
+            goalStatus: goalStatus
+        )
         let completionSignal: DBCompletionSignal
-        if anyStreaming || anyWaiting || anyConsent {
+        if anyStreaming || combinedWaiting || anyConsent {
             completionSignal = .streaming
         } else if latest.completionSignal == .complete {
             completionSignal = .complete
@@ -472,15 +716,234 @@ final class ChatMessageDecryptor {
             wasStopped: latest.wasStopped,
             abortReasonLabel: latest.abortReasonLabel,
             deliveryStatusLabel: latest.deliveryStatusLabel,
+            deliveryStatusCode: latest.deliveryStatusCode,
             hasDeliveryFailure: rows.contains(where: \.hasDeliveryFailure),
             deliveryFailureRetryable: rows.last(where: \.hasDeliveryFailure)?.deliveryFailureRetryable ?? false,
             hasNonUserAbort: rows.contains(where: \.hasNonUserAbort),
-            waitingForUser: rows.contains(where: \.waitingForUser),
+            waitingForUser: combinedWaiting,
             hasToolConsentBlock: rows.contains(where: \.hasToolConsentBlock),
             hasElicitationsBlock: rows.contains(where: \.hasElicitationsBlock),
-            goalStatusLabel: latest.goalStatusLabel,
-            modelName: latest.modelName
+            goalStatusLabel: goalStatus.label,
+            modelName: latest.modelName,
+            remyStatusLines: remyStatusLines,
+            remyToolCalls: remyToolCalls,
+            generatedImages: generatedImages,
+            goalStatus: goalStatus,
+            browserWaitingForUser: latest.browserWaitingForUser,
+            remyTaskComplete: latest.remyTaskComplete,
+            chatUUID: latest.chatUUID,
+            messageUUID: latest.messageUUID,
+            actionCards: latest.actionCards,
+            followUpSuggestions: followUpSuggestions ?? latest.followUpSuggestions,
+            documentArtifacts: documentArtifacts,
+            webSources: webSources,
+            unhandledMessageTreeFields: unhandledMessageTreeFields,
+            protoTimestamp: latest.protoTimestamp,
+            turnPairUserUUID: latest.turnPairUserUUID
         )
+    }
+
+    private static func combinedWaitingForUser(
+        markdown: String,
+        rows: [CachedDecodedRow],
+        latest: CachedDecodedRow,
+        goalStatus: RemyGoalStatus
+    ) -> Bool {
+        if latest.browserWaitingForUser { return true }
+        if rows.contains(where: \.hasToolConsentBlock) { return true }
+        let hasElicit = rows.contains(where: \.hasElicitationsBlock)
+        guard hasElicit, !latest.remyTaskComplete, !latest.wasStopped else { return false }
+        if goalStatus == .blocked || latest.goalStatus == .blocked { return true }
+        let unanswered = markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let incomplete = latest.completionSignal != .complete
+        return unanswered && incomplete
+    }
+
+    /// Locates one generated image in conversation order using the `(pk, opt)` decode cache.
+    /// Fails closed (`nil`) when any assistant row in the chat cannot be decrypted.
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        guard let layout = conversationImageLayout(chatUUID: chatUUID) else { return nil }
+        guard let turn = layout.turns.first(where: { $0.pk == messagePK }) else { return nil }
+        let needle = imageSlotKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return nil }
+        guard let imageIndex = turn.images.firstIndex(where: { image in
+            image.slotKey == needle || image.dedupKey == needle || image.localSlotKey == needle
+        }) else {
+            return nil
+        }
+        return DBImageAddress(
+            chatUUID: chatUUID,
+            messagePK: messagePK,
+            messageUUID: turn.messageUUID,
+            messageIndex: turn.messageIndex,
+            assistantTurnOrdinal: turn.ordinal,
+            totalAssistantTurnsInChat: layout.turns.count,
+            imageIndexInMessage: imageIndex,
+            messageImageCount: turn.images.count,
+            conversationImageIndex: turn.conversationImageOffset + imageIndex,
+            totalConversationImages: layout.totalImages
+        )
+    }
+
+    /// Counts generated images on assistant rows in `chatUUID`.
+    /// When `upToInclusivePK` is set, only rows with `Z_PK <= upToInclusivePK` are counted.
+    /// Fails closed when any required assistant row cannot be decrypted.
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        guard let layout = conversationImageLayout(chatUUID: chatUUID) else { return nil }
+        guard let upToInclusivePK else { return layout.totalImages }
+        let baselineIndex = layout.turns.first(where: { $0.pk == upToInclusivePK })?.messageIndex
+        return layout.turns
+            .filter { turn in
+                if let baselineIndex {
+                    return turn.messageIndex < baselineIndex
+                        || (turn.messageIndex == baselineIndex && turn.pk <= upToInclusivePK)
+                }
+                return turn.pk <= upToInclusivePK
+            }
+            .reduce(0) { $0 + $1.images.count }
+    }
+
+    private struct ConversationImageTurn {
+        var pk: Int64
+        var ordinal: Int
+        var messageIndex: Int
+        var messageUUID: String
+        var images: [DecodedGeneratedImage]
+        var conversationImageOffset: Int
+    }
+
+    private struct ConversationImageLayout {
+        var turns: [ConversationImageTurn]
+        var totalImages: Int
+    }
+
+    private func conversationImageLayout(chatUUID: String) -> ConversationImageLayout? {
+        guard !chatUUID.isEmpty else { return nil }
+        do {
+            guard let metas = try chatStore.withReader({ reader in
+                try reader.allMessageMetas(chatUUID: chatUUID)
+            }) else {
+                return nil
+            }
+            invalidateCacheIfStoreChanged()
+            let assistant = collapsedAssistantMetas(metas.filter { !$0.isUser })
+            var encryptedRows: [Int64: EncryptedAssistantRow]?
+            do {
+                try chatStore.withReader { reader in
+                    var map: [Int64: EncryptedAssistantRow] = [:]
+                    for meta in assistant {
+                        guard let row = try reader.encryptedAssistantRow(pk: meta.pk) else {
+                            encryptedRows = nil
+                            return
+                        }
+                        map[meta.pk] = row
+                    }
+                    encryptedRows = map
+                }
+            } catch {
+                return nil
+            }
+            guard let encryptedRows else { return nil }
+            var turns: [ConversationImageTurn] = []
+            var offset = 0
+            for (ordinal, meta) in assistant.enumerated() {
+                guard let encrypted = encryptedRows[meta.pk],
+                      let row = decodedAssistantRow(
+                          meta: meta,
+                          chatUUID: chatUUID,
+                          encrypted: encrypted
+                      ) else {
+                    return nil
+                }
+                turns.append(
+                    ConversationImageTurn(
+                        pk: meta.pk,
+                        ordinal: ordinal,
+                        messageIndex: meta.messageIndex,
+                        messageUUID: row.messageUUID.isEmpty ? meta.messageUUID : row.messageUUID,
+                        images: row.generatedImages,
+                        conversationImageOffset: offset
+                    )
+                )
+                offset += row.generatedImages.count
+            }
+            return ConversationImageLayout(turns: turns, totalImages: offset)
+        } catch {
+            return nil
+        }
+    }
+
+    private func collapsedAssistantMetas(_ rows: [MessageMeta]) -> [MessageMeta] {
+        var bestByKey: [String: MessageMeta] = [:]
+        for meta in rows {
+            let uuid = meta.messageUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = uuid.isEmpty ? "idx:\(meta.messageIndex)" : "uuid:\(uuid)"
+            if let existing = bestByKey[key] {
+                if meta.pk > existing.pk || (meta.pk == existing.pk && meta.opt > existing.opt) {
+                    bestByKey[key] = meta
+                }
+            } else {
+                bestByKey[key] = meta
+            }
+        }
+        return bestByKey.values.sorted {
+            $0.messageIndex != $1.messageIndex
+                ? $0.messageIndex < $1.messageIndex
+                : $0.pk < $1.pk
+        }
+    }
+
+    private func decodedAssistantRow(meta: MessageMeta, chatUUID: String) -> CachedDecodedRow? {
+        if let cached = cachedRow(pk: meta.pk, opt: meta.opt) {
+            return cached
+        }
+        do {
+            guard let wrapped = try chatStore.withReader({ reader in
+                try reader.encryptedAssistantRow(pk: meta.pk)
+            }), let encrypted = wrapped else {
+                return nil
+            }
+            return decodedAssistantRow(meta: meta, chatUUID: chatUUID, encrypted: encrypted)
+        } catch {
+            return nil
+        }
+    }
+
+    private func decodedAssistantRow(
+        meta: MessageMeta,
+        chatUUID: String,
+        encrypted: EncryptedAssistantRow
+    ) -> CachedDecodedRow? {
+        if let cached = cachedRow(pk: meta.pk, opt: meta.opt) {
+            return cached
+        }
+        do {
+            let decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
+            storeCache(decoded)
+            return decoded
+        } catch {
+            return nil
+        }
+    }
+
+    static func deliveryStatusCode(_ status: ChatMessageDeliveryStatus) -> Int? {
+        switch status {
+        case .unspecified:
+            return nil
+        case .pending:
+            return 1
+        case .delivered:
+            return 2
+        case .failed:
+            return 3
+        }
+    }
+
+    static func unknownVarintsSummary(_ varints: [UInt64: UInt64]) -> String? {
+        if varints.isEmpty { return nil }
+        return varints.keys.sorted().map { key in
+            "\(key):\(varints[key] ?? 0)"
+        }.joined(separator: ",")
     }
 
     private func combinedThoughtText(_ rows: [CachedDecodedRow]) -> String {
@@ -518,6 +981,36 @@ final class ChatMessageDecryptor {
         defer { lock.unlock() }
         guard let entry = cache[pk], entry.opt == opt else { return nil }
         return entry.row
+    }
+
+    /// Keep the first non-empty alt / inline bytes / dimensions for a slot across row re-flushes.
+    private func preserveFirstSeenImageMetadata(
+        pk: Int64,
+        images: [DecodedGeneratedImage]
+    ) -> [DecodedGeneratedImage] {
+        lock.lock()
+        let previous = cache[pk]?.row.generatedImages ?? []
+        lock.unlock()
+        guard !previous.isEmpty else { return images }
+        var previousBySlot: [String: DecodedGeneratedImage] = [:]
+        for image in previous {
+            if let slot = image.slotKey, !slot.isEmpty {
+                previousBySlot[slot] = image
+            }
+        }
+        return images.map { image in
+            guard let slot = image.slotKey, let earlier = previousBySlot[slot] else { return image }
+            var merged = DecodedMediaSupport.mergeImageMetadata(earlier, image)
+            merged.url = image.url ?? merged.url
+            merged.urlKey = image.urlKey ?? merged.urlKey
+            merged.dedupKey = image.dedupKey
+            merged.slotKey = image.slotKey
+            merged.localSlotKey = image.localSlotKey ?? merged.localSlotKey
+            merged.blockOrdinal = image.blockOrdinal ?? merged.blockOrdinal
+            merged.itemIndex = image.itemIndex ?? merged.itemIndex
+            merged.blockSource = image.blockSource
+            return merged
+        }
     }
 
     private func storeCache(_ row: CachedDecodedRow) {
@@ -561,143 +1054,186 @@ final class ChatMessageDecryptor {
     }
 }
 
-struct TurnReplyState: Equatable {
-    var emittedFromDB = false
-    var lockedToAX = false
-    var lastDBSnapshot: DBReplySnapshot?
-    var lastTransientLogAt: TimeInterval = 0
-    var loggedFallback = false
-    var transientSince: TimeInterval?
-    var noNewRowStoppedSince: TimeInterval?
+/// What was already in `ChatInfo2.store` before this prompt was sent.
+struct TurnBaseline: Equatable {
+    /// Latest assistant `ZBYTESIZE` already in the store before this prompt.
+    var assistantByteSize: Int
+    /// Latest assistant `ZMESSAGEINDEX` already in the store before this prompt.
+    var dbAssistantIndex: Int? = nil
+    /// Latest assistant `Z_PK` already in the store before this prompt.
+    var dbAssistantPK: Int64? = nil
+    /// Latest user (`ZISUSERTURN=1`) `ZMESSAGEINDEX` already in the store before this prompt.
+    var dbUserIndex: Int? = nil
+    /// Latest user (`ZISUSERTURN=1`) `Z_PK` already in the store before this prompt.
+    var dbUserPK: Int64? = nil
+    /// When true, `readLatestReply` waits for a new user row after `(dbUserIndex, dbUserPK)`
+    /// and binds assistant rows to that turn, ignoring historical server backfills.
+    var requireNewUserRow: Bool = false
+    /// Unix epoch seconds right before prompt submission, used to reject stale backfills (`f13.f1`).
+    var turnStartedAt: TimeInterval? = nil
+    /// When false, DB follow-up must not query with a nil / unknown cursor.
+    var dbBaselineValid: Bool = true
+
+    static let empty = TurnBaseline(
+        assistantByteSize: 0
+    )
 }
 
-/// Mid-turn source lock for DB replies. AX remains the approval/stop source.
+struct TurnReplyState: Equatable {
+    var emittedFromDB = false
+    var lastDBSnapshot: DBReplySnapshot?
+    var lastTransientLogAt: TimeInterval = 0
+    var transientSince: TimeInterval?
+    /// Stage-1 clock: first pending observation, or the turn start if provided.
+    var noNewRowWaitStartedAt: TimeInterval?
+    /// True once this turn's user row has been observed in the bound chat.
+    var userRowConfirmed = false
+    /// Stage-2 clock: when the user row was first confirmed.
+    var userRowConfirmedAt: TimeInterval?
+}
+
+/// Pure-DB turn observation. Streaming, thoughts, waiting, and completion all
+/// come from the decrypted chat-store row.
 enum DBTurnCoordinator {
-    static let defaultTransientGrace: TimeInterval = 15
-    static let defaultNoNewRowFallbackGrace: TimeInterval = 2.0
+    static let defaultTransientGrace: TimeInterval = 3.0
+    static let defaultNoUserRowTimeout: TimeInterval = 18.0
+    static let defaultNoAssistantRowTimeout: TimeInterval = 120.0
     static let deliveryFailureError = "Gemini 消息发送/返回失败"
+    static let noUserRowTimeoutError =
+        "Timed out waiting for new user message in Gemini DB (no-user-row-timeout; chat may be misbound or send failed)"
+    static let noAssistantRowTimeoutError =
+        "Timed out waiting for first assistant response row in Gemini DB (no-assistant-row-timeout)"
+
+    static func resolvedNoUserRowTimeout(
+        override: TimeInterval? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> TimeInterval {
+        if let override, override > 0 { return override }
+        return envTimeout("GEMINI_TASK_ACP_NO_USER_ROW_TIMEOUT", environment: environment)
+            ?? defaultNoUserRowTimeout
+    }
+
+    static func resolvedNoAssistantRowTimeout(
+        override: TimeInterval? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> TimeInterval {
+        if let override, override > 0 { return override }
+        return envTimeout("GEMINI_TASK_ACP_NO_ASSISTANT_ROW_TIMEOUT", environment: environment)
+            ?? defaultNoAssistantRowTimeout
+    }
+
+    private static func envTimeout(_ key: String, environment: [String: String]) -> TimeInterval? {
+        guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let seconds = TimeInterval(raw),
+              seconds > 0 else { return nil }
+        return seconds
+    }
 
     static func observation(
-        mode: ReplySourceMode,
         state: inout TurnReplyState,
         result: DBReplyReadResult,
-        thoughtText: String,
-        stopVisible: Bool,
-        approval: ApprovalRequest?,
-        waitingForInput: Bool,
-        metaByteSize: Int,
-        baselineByteSize: Int,
-        axFallback: TurnObservation,
+        approval: ApprovalRequest? = nil,
+        baselineByteSize: Int = 0,
         now: TimeInterval = CFAbsoluteTimeGetCurrent(),
         transientGrace: TimeInterval = defaultTransientGrace,
-        noNewRowFallbackGrace: TimeInterval = defaultNoNewRowFallbackGrace,
-        dbThoughtsEnabled: Bool = true,
+        userRowConfirmed: Bool = false,
+        turnStartedAt: TimeInterval? = nil,
+        noUserRowTimeout: TimeInterval? = nil,
+        noAssistantRowTimeout: TimeInterval? = nil,
         log: (String) -> Void = { StderrLog.write($0) }
     ) -> TurnObservation {
-        if mode == .ax || state.lockedToAX {
-            var ax = axFallback
-            ax.replyFromDB = false
-            ax.dbDiagnostic = nil
-            ax.dbCompletion = .unknown
-            return ax
-        }
-
-        let lightweightAX = axFallback.lightweightAX
-        let waitingByteSize = baselineByteSize > 0 ? baselineByteSize : metaByteSize
-
         switch result {
         case .decrypted(let snapshot):
             state.transientSince = nil
-            state.noNewRowStoppedSince = nil
-            if !snapshot.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            state.userRowConfirmed = true
+            if state.userRowConfirmedAt == nil {
+                state.userRowConfirmedAt = now
+            }
+            let markdownEmpty = snapshot.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !markdownEmpty || !snapshot.generatedImages.isEmpty {
                 state.emittedFromDB = true
             }
             state.lastDBSnapshot = snapshot
-            let markdownEmpty = snapshot.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let stopVisible = snapshot.completionSignal == .streaming
             let surfacedError: String?
             if snapshot.hasDeliveryFailure && snapshot.deliveryFailureRetryable {
                 surfacedError = nil
             } else if ((snapshot.hasDeliveryFailure && !snapshot.deliveryFailureRetryable) || snapshot.hasNonUserAbort)
                 && markdownEmpty
+                && snapshot.generatedImages.isEmpty
                 && !stopVisible {
                 surfacedError = deliveryFailureError
             } else {
                 surfacedError = nil
             }
+            var resolvedApproval = approval
+            if resolvedApproval == nil, let card = snapshot.pendingActionCard {
+                resolvedApproval = ApprovalRequest.fromDBActionCard(
+                    card,
+                    pk: snapshot.pk,
+                    toolCalls: snapshot.remyToolCalls
+                )
+            }
             return dbObservation(
                 snapshot: snapshot,
-                axThoughtText: thoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled,
-                stopVisible: stopVisible,
-                approval: approval,
-                axWaitingForInput: waitingForInput,
-                blocksFinish: false,
+                approval: resolvedApproval,
+                blocksFinish: resolvedApproval != nil,
                 error: surfacedError,
-                diagnostic: snapshot.diagnosticSummary,
-                lightweightAX: lightweightAX
+                diagnostic: snapshot.diagnosticSummary
             )
 
-        case .noNewRow:
+        case .noNewRow(let readUserConfirmed):
             state.transientSince = nil
             if state.emittedFromDB, let held = state.lastDBSnapshot {
-                state.noNewRowStoppedSince = nil
                 return dbObservation(
                     snapshot: held,
-                    axThoughtText: thoughtText,
-                    dbThoughtsEnabled: dbThoughtsEnabled,
-                    stopVisible: stopVisible,
-                    approval: approval,
-                    axWaitingForInput: waitingForInput,
+                    approval: holdPreservingApproval(approval, snapshot: held),
+                    stopVisible: true,
                     blocksFinish: true,
                     error: nil,
-                    diagnostic: held.diagnosticSummary,
-                    lightweightAX: lightweightAX
+                    diagnostic: held.diagnosticSummary
                 )
             }
-            if stopVisible {
-                state.noNewRowStoppedSince = nil
+            if readUserConfirmed || userRowConfirmed {
+                state.userRowConfirmed = true
+                if state.userRowConfirmedAt == nil {
+                    state.userRowConfirmedAt = now
+                }
+            }
+            if state.noNewRowWaitStartedAt == nil {
+                state.noNewRowWaitStartedAt = now
+            }
+            let userTimeout = resolvedNoUserRowTimeout(override: noUserRowTimeout)
+            let assistantTimeout = resolvedNoAssistantRowTimeout(override: noAssistantRowTimeout)
+            if state.userRowConfirmed {
+                let confirmedAt = state.userRowConfirmedAt ?? now
+                if now - confirmedAt >= assistantTimeout {
+                    return timeoutObservation(
+                        approval: approval,
+                        byteSize: baselineByteSize,
+                        error: noAssistantRowTimeoutError,
+                        diagnostic: "no-assistant-row-timeout"
+                    )
+                }
                 return pendingObservation(
-                    thoughtText: thoughtText,
-                    stopVisible: stopVisible,
                     approval: approval,
-                    waitingForInput: waitingForInput,
-                    byteSize: waitingByteSize,
-                    blocksFinish: true,
-                    diagnostic: "no-new-row",
-                    lightweightAX: lightweightAX
+                    byteSize: baselineByteSize,
+                    diagnostic: "awaiting-assistant-row"
                 )
             }
-            if mode == .auto,
-               !state.emittedFromDB,
-               !axFallback.blocksFinish,
-               !axFallback.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if state.noNewRowStoppedSince == nil {
-                    state.noNewRowStoppedSince = now
-                }
-                if let since = state.noNewRowStoppedSince, now - since >= noNewRowFallbackGrace {
-                    state.lockedToAX = true
-                    if !state.loggedFallback {
-                        state.loggedFallback = true
-                        log("reply source falling back to ax: db no-new-row timeout")
-                    }
-                    var ax = axFallback
-                    ax.replyFromDB = false
-                    ax.dbDiagnostic = nil
-                    ax.dbCompletion = .unknown
-                    return ax
-                }
-            } else {
-                state.noNewRowStoppedSince = nil
+            let startedAt = state.noNewRowWaitStartedAt ?? now
+            if now - startedAt >= userTimeout {
+                return timeoutObservation(
+                    approval: approval,
+                    byteSize: baselineByteSize,
+                    error: noUserRowTimeoutError,
+                    diagnostic: "no-user-row-timeout"
+                )
             }
             return pendingObservation(
-                thoughtText: thoughtText,
-                stopVisible: stopVisible,
                 approval: approval,
-                waitingForInput: waitingForInput,
-                byteSize: waitingByteSize,
-                blocksFinish: stopVisible,
-                diagnostic: "no-new-row",
-                lightweightAX: lightweightAX
+                byteSize: baselineByteSize,
+                diagnostic: "no-user-row"
             )
 
         case .transientError(let reason):
@@ -705,29 +1241,12 @@ enum DBTurnCoordinator {
                 state.transientSince = now
             }
             if let since = state.transientSince, now - since >= transientGrace {
-                if mode == .auto && !state.emittedFromDB {
-                    state.lockedToAX = true
-                    if !state.loggedFallback {
-                        state.loggedFallback = true
-                        log("reply source falling back to ax: \(reason)")
-                    }
-                    var ax = axFallback
-                    ax.replyFromDB = false
-                    ax.dbDiagnostic = nil
-                    ax.dbCompletion = .unknown
-                    return ax
-                }
                 return heldOrPending(
                     snapshot: state.lastDBSnapshot,
-                    axThoughtText: thoughtText,
-                    dbThoughtsEnabled: dbThoughtsEnabled,
-                    stopVisible: stopVisible,
                     approval: approval,
-                    axWaitingForInput: waitingForInput,
-                    fallbackByteSize: waitingByteSize,
+                    fallbackByteSize: baselineByteSize,
                     error: "DB 回复暂不可用: \(reason)",
-                    diagnostic: "transient-timeout",
-                    lightweightAX: lightweightAX
+                    diagnostic: "transient-timeout"
                 )
             }
             if now - state.lastTransientLogAt >= 2 {
@@ -736,154 +1255,154 @@ enum DBTurnCoordinator {
             }
             return heldOrPending(
                 snapshot: state.lastDBSnapshot,
-                axThoughtText: thoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled,
-                stopVisible: stopVisible,
                 approval: approval,
-                axWaitingForInput: waitingForInput,
-                fallbackByteSize: waitingByteSize,
+                fallbackByteSize: baselineByteSize,
                 error: nil,
-                diagnostic: "transient-error",
-                lightweightAX: lightweightAX
+                diagnostic: "transient-error"
             )
 
         case .hardFailure(let reason):
-            if mode == .auto && !state.emittedFromDB {
-                state.lockedToAX = true
-                if !state.loggedFallback {
-                    state.loggedFallback = true
-                    log("reply source falling back to ax: \(reason)")
-                }
-                var ax = axFallback
-                ax.replyFromDB = false
-                ax.dbDiagnostic = nil
-                ax.dbCompletion = .unknown
-                return ax
-            }
-            let error = (mode == .auto && state.emittedFromDB)
-                ? "DB 解密中断: \(reason)"
-                : "DB 回复读取失败: \(reason)"
             return heldOrPending(
                 snapshot: state.lastDBSnapshot,
-                axThoughtText: thoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled,
-                stopVisible: stopVisible,
                 approval: approval,
-                axWaitingForInput: waitingForInput,
-                fallbackByteSize: state.lastDBSnapshot?.byteSize ?? metaByteSize,
-                error: error,
-                diagnostic: "hard-failure",
-                lightweightAX: lightweightAX
+                fallbackByteSize: state.lastDBSnapshot?.byteSize ?? baselineByteSize,
+                error: "DB 回复读取失败: \(reason)",
+                diagnostic: "hard-failure"
             )
         }
     }
 
-    private static func resolvedThoughtText(
-        snapshot: DBReplySnapshot?,
-        axThoughtText: String,
-        dbThoughtsEnabled: Bool
-    ) -> String {
-        if dbThoughtsEnabled, let snapshot, !snapshot.thoughtText.isEmpty {
-            return snapshot.thoughtText
-        }
-        return axThoughtText
+    private static func holdPreservingApproval(
+        _ approval: ApprovalRequest?,
+        snapshot: DBReplySnapshot
+    ) -> ApprovalRequest? {
+        if let approval { return approval }
+        guard let card = snapshot.pendingActionCard else { return nil }
+        return ApprovalRequest.fromDBActionCard(
+            card,
+            pk: snapshot.pk,
+            toolCalls: snapshot.remyToolCalls
+        )
+    }
+
+    private static func thoughtLines(_ text: String) -> [String] {
+        text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
     }
 
     private static func dbObservation(
         snapshot: DBReplySnapshot,
-        axThoughtText: String,
-        dbThoughtsEnabled: Bool,
-        stopVisible: Bool,
         approval: ApprovalRequest?,
-        axWaitingForInput: Bool,
+        stopVisible: Bool? = nil,
         blocksFinish: Bool,
         error: String?,
-        diagnostic: String,
-        lightweightAX: Bool = false
+        diagnostic: String
     ) -> TurnObservation {
-        TurnObservation(
-            thoughtText: resolvedThoughtText(
-                snapshot: snapshot,
-                axThoughtText: axThoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled
-            ),
+        let streaming = stopVisible ?? (snapshot.completionSignal == .streaming)
+        return TurnObservation(
+            thoughtText: snapshot.thoughtText,
             markdown: snapshot.markdown,
-            hasCopyResponse: false,
-            stopVisible: stopVisible,
+            stopVisible: streaming,
             byteSize: snapshot.byteSize,
             approval: approval,
-            waitingForInput: axWaitingForInput || snapshot.waitingForUser,
+            waitingForInput: snapshot.waitingForUser,
             blocksFinish: blocksFinish,
             error: error,
             replyFromDB: true,
             dbDiagnostic: diagnostic,
             dbCompletion: snapshot.completionSignal,
-            lightweightAX: lightweightAX
+            thoughts: thoughtLines(snapshot.thoughtText),
+            deliveryStatus: snapshot.deliveryStatusCode,
+            wasStopped: snapshot.wasStopped,
+            abortReason: snapshot.abortReasonLabel == "unspecified" ? nil : snapshot.abortReasonLabel,
+            activityBlockCount: snapshot.activityBlockCount,
+            operationCount: snapshot.thoughtField19Count,
+            hasToolConsentBlock: snapshot.hasToolConsentBlock,
+            hasTaskArtifacts: snapshot.hasTaskArtifacts,
+            rowCount: snapshot.rowCount,
+            latestRowPK: snapshot.pk,
+            unknownVarints: ChatMessageDecryptor.unknownVarintsSummary(snapshot.topLevelVarints),
+            thoughtField21Count: snapshot.thoughtField21Count,
+            remyStatusLines: snapshot.remyStatusLines,
+            remyToolCalls: snapshot.remyToolCalls,
+            generatedImages: snapshot.generatedImages,
+            goalStatus: snapshot.goalStatus,
+            hasElicitationsBlock: snapshot.hasElicitationsBlock,
+            browserWaitingForUser: snapshot.browserWaitingForUser,
+            remyTaskComplete: snapshot.remyTaskComplete,
+            actionCards: snapshot.actionCards,
+            pendingActionCard: snapshot.pendingActionCard,
+            followUpSuggestions: snapshot.followUpSuggestions,
+            documentArtifacts: snapshot.documentArtifacts,
+            webSources: snapshot.webSources,
+            unhandledMessageTreeFields: snapshot.unhandledMessageTreeFields
+        )
+    }
+
+    private static func timeoutObservation(
+        approval: ApprovalRequest?,
+        byteSize: Int,
+        error: String,
+        diagnostic: String
+    ) -> TurnObservation {
+        TurnObservation(
+            thoughtText: "",
+            markdown: "",
+            stopVisible: false,
+            byteSize: byteSize,
+            approval: approval,
+            waitingForInput: false,
+            blocksFinish: false,
+            error: error,
+            replyFromDB: true,
+            dbDiagnostic: diagnostic,
+            dbCompletion: .streaming
         )
     }
 
     private static func pendingObservation(
-        thoughtText: String,
-        stopVisible: Bool,
         approval: ApprovalRequest?,
-        waitingForInput: Bool,
         byteSize: Int,
-        blocksFinish: Bool,
-        diagnostic: String,
-        lightweightAX: Bool = false
+        diagnostic: String
     ) -> TurnObservation {
         TurnObservation(
-            thoughtText: thoughtText,
+            thoughtText: "",
             markdown: "",
-            hasCopyResponse: false,
-            stopVisible: stopVisible,
+            stopVisible: true,
             byteSize: byteSize,
             approval: approval,
-            waitingForInput: waitingForInput,
-            blocksFinish: blocksFinish,
+            waitingForInput: false,
+            blocksFinish: true,
             error: nil,
             replyFromDB: true,
             dbDiagnostic: diagnostic,
-            dbCompletion: .unknown,
-            lightweightAX: lightweightAX
+            dbCompletion: .streaming
         )
     }
 
     private static func heldOrPending(
         snapshot: DBReplySnapshot?,
-        axThoughtText: String,
-        dbThoughtsEnabled: Bool,
-        stopVisible: Bool,
         approval: ApprovalRequest?,
-        axWaitingForInput: Bool,
         fallbackByteSize: Int,
         error: String?,
-        diagnostic: String,
-        lightweightAX: Bool = false
+        diagnostic: String
     ) -> TurnObservation {
         if let snapshot {
             return dbObservation(
                 snapshot: snapshot,
-                axThoughtText: axThoughtText,
-                dbThoughtsEnabled: dbThoughtsEnabled,
-                stopVisible: stopVisible,
-                approval: approval,
-                axWaitingForInput: axWaitingForInput,
+                approval: holdPreservingApproval(approval, snapshot: snapshot),
+                stopVisible: true,
                 blocksFinish: true,
                 error: error,
-                diagnostic: diagnostic,
-                lightweightAX: lightweightAX
+                diagnostic: diagnostic
             )
         }
         var pending = pendingObservation(
-            thoughtText: axThoughtText,
-            stopVisible: stopVisible,
             approval: approval,
-            waitingForInput: axWaitingForInput,
             byteSize: fallbackByteSize,
-            blocksFinish: true,
-            diagnostic: diagnostic,
-            lightweightAX: lightweightAX
+            diagnostic: diagnostic
         )
         pending.error = error
         return pending

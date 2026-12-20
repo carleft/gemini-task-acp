@@ -17,6 +17,7 @@ protocol ClientAdapter: AnyObject {
     func extractPromptSummary(_ prompt: String, limit: Int) -> String
     func isPromptEnvelope(_ text: String) -> Bool
     func makeExternalTitleSource(environment: [String: String], homeDirectory: String) -> ExternalTitleSource?
+    func makeTurnPresenter(turnTag: String) -> TurnPresenter
 }
 
 /// Default adapter for Zed, JetBrains, Neovim, and other non-T3 ACP clients.
@@ -62,6 +63,10 @@ final class GenericClientAdapter: ClientAdapter {
         _ = environment
         _ = homeDirectory
         return nil
+    }
+
+    func makeTurnPresenter(turnTag: String) -> TurnPresenter {
+        GenericTurnPresenter(turnTag: turnTag)
     }
 
     static func isTruthy(_ raw: String?) -> Bool {

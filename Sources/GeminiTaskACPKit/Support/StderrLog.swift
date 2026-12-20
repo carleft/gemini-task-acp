@@ -10,6 +10,10 @@ enum StderrLog {
     /// One lock covers a whole line so concurrent chunks cannot interleave on stderr.
     private static let lock = NSLock()
 
+    static func layer(_ layer: String, turnId: String, obsSeq: Int, event: String, fields: String = "") {
+        write(TurnLog.layerLine(layer: layer, turnId: turnId, obsSeq: obsSeq, event: event, fields: fields))
+    }
+
     static func write(_ message: String, prefixed: Bool = true) {
         _ = ignoreSIGPIPE
         let text = prefixed ? "\(Product.name): \(message)\n" : "\(message)\n"

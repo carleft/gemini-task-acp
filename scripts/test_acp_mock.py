@@ -4,6 +4,7 @@
 import json
 import os
 import plistlib
+import re
 import select
 import sqlite3
 import subprocess
@@ -23,6 +24,32 @@ class ProtocolError(AssertionError):
 def check(condition, detail):
     if not condition:
         raise ProtocolError(detail)
+
+
+LAYERED_TURN_LOG_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \+\d+ms "
+    r"\[(db|engine|presenter|acp|ax)\] "
+    r"turnId=(\S+) obsSeq=(\d+) ([a-z_]+)(?: (.*))?$"
+)
+
+
+def parse_layered_turn_log(turn_log):
+    entries = []
+    for line in turn_log.splitlines():
+        if not line.strip():
+            continue
+        match = LAYERED_TURN_LOG_RE.match(line)
+        check(match is not None, f"non-layered TurnLog line: {line!r}")
+        layer, turn_id, obs_seq, event, fields = match.groups()
+        entries.append({
+            "raw": line,
+            "layer": layer,
+            "turnId": turn_id,
+            "obsSeq": int(obs_seq),
+            "event": event,
+            "fields": fields or "",
+        })
+    return entries
 
 
 class Server:
@@ -133,17 +160,58 @@ def assert_chunks(updates, require_thought=False):
     check(updates, updates)
     kinds = set()
     answer_ids = set()
+    tool_kinds = ("search", "fetch", "read", "edit", "delete", "move", "execute", "other")
+    tool_statuses = ("pending", "in_progress", "completed", "cancelled", "failed")
     for message in updates:
         update = message["params"]["update"]
-        kinds.add(update["sessionUpdate"])
-        check(update["sessionUpdate"] in ("agent_message_chunk", "agent_thought_chunk"), message)
+        session_update = update["sessionUpdate"]
+        kinds.add(session_update)
+        check(
+            session_update
+            in (
+                "agent_message_chunk",
+                "agent_thought_chunk",
+                "tool_call",
+                "tool_call_update",
+            ),
+            message,
+        )
+        if session_update in ("tool_call", "tool_call_update"):
+            check(isinstance(update.get("toolCallId"), str) and update["toolCallId"], message)
+            check(isinstance(update.get("title"), str) and update["title"], message)
+            check(update.get("kind") in tool_kinds, message)
+            check(update.get("status") in tool_statuses, message)
+            check("messageId" not in update, message)
+            content = update.get("content")
+            if content is not None:
+                check(isinstance(content, list), message)
+                for item in content:
+                    check(isinstance(item, dict), message)
+                    check(item.get("type") == "content", message)
+                    inner = item.get("content") or {}
+                    check(inner.get("type") == "text", message)
+                    check(isinstance(inner.get("text"), str), message)
+            continue
         check(isinstance(update.get("messageId"), str) and update["messageId"], message)
-        if update["sessionUpdate"] == "agent_message_chunk":
+        content = update.get("content")
+        check(isinstance(content, dict), message)
+        if content.get("type") == "image":
+            check(session_update == "agent_message_chunk", message)
+            check(isinstance(content.get("data"), str) and content["data"], message)
+            check(
+                isinstance(content.get("mimeType"), str)
+                and content["mimeType"].startswith("image/"),
+                message,
+            )
+            continue
+        check(content.get("type") == "text", message)
+        check(isinstance(content.get("text"), str) and content["text"], message)
+        if session_update == "agent_thought_chunk":
+            check(not content["text"].startswith("Status:"), message)
+        if session_update == "agent_message_chunk":
             answer_ids.add(update["messageId"])
-        check(update["content"]["type"] == "text", message)
-        check(isinstance(update["content"]["text"], str) and update["content"]["text"], message)
     check("agent_message_chunk" in kinds, updates)
-    check(len(answer_ids) == 1, answer_ids)
+    check(len(answer_ids) <= 1, answer_ids)
     if require_thought:
         check("agent_thought_chunk" in kinds, updates)
 
@@ -153,6 +221,7 @@ def message_ids(updates, kind):
         message["params"]["update"]["messageId"]
         for message in updates
         if message["params"]["update"]["sessionUpdate"] == kind
+        and isinstance(message["params"]["update"].get("messageId"), str)
     }
 
 
@@ -171,12 +240,57 @@ def thought_messages(updates):
     return grouped
 
 
+def is_per_step_thought_id(message_id):
+    return bool(re.fullmatch(r"thought-t\d+-[A-Za-z0-9]+-\d+", message_id))
+
+
+def assert_t3_per_step_thought_ids(updates, expected_steps=None):
+    chunks = [
+        message["params"]["update"]
+        for message in updates
+        if message["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+    ]
+    check(len(chunks) >= 1, chunks)
+    check(
+        all(is_per_step_thought_id(update["messageId"]) for update in chunks),
+        chunks,
+    )
+    check(
+        all(not update["content"]["text"].startswith("\n") for update in chunks),
+        chunks,
+    )
+    check(
+        all("\n\n" not in update["content"]["text"] for update in chunks),
+        chunks,
+    )
+    check(
+        all(not update["content"]["text"].startswith("Status:") for update in chunks),
+        chunks,
+    )
+    ids = [update["messageId"] for update in chunks]
+    contiguous = []
+    for mid in ids:
+        if not contiguous or contiguous[-1] != mid:
+            contiguous.append(mid)
+    check(len(contiguous) == len(set(contiguous)), chunks)
+    first_seen = []
+    for mid in ids:
+        if mid not in first_seen:
+            first_seen.append(mid)
+    steps = [int(message_id.rsplit("-", 1)[-1]) for message_id in first_seen]
+    check(steps == list(range(1, len(steps) + 1)), chunks)
+    if expected_steps is not None:
+        check(len(chunks) == expected_steps, chunks)
+
+
 def chunk_text(updates, kind):
     parts = []
     for message in updates:
         update = message["params"]["update"]
         if update["sessionUpdate"] == kind:
-            parts.append(update["content"]["text"])
+            content = update.get("content")
+            if isinstance(content, dict) and isinstance(content.get("text"), str):
+                parts.append(content["text"])
     return "".join(parts)
 
 
@@ -322,11 +436,34 @@ def run_protocol(server, authorized):
     assert_chunks(updates, require_thought=True)
     check(finished["result"]["stopReason"] == "end_turn", finished)
     thoughts = thought_messages(updates)
-    check(len(thoughts) >= 2, thoughts)
-    check(len({mid for mid, _ in thoughts}) == len(thoughts), thoughts)
-    check(any("Thinking it through" in text for _, text in thoughts), thoughts)
-    check(any("Listing your T3 files..." in text for _, text in thoughts), thoughts)
-    check(all(not text.startswith("\n") for _, text in thoughts), thoughts)
+    thought_chunks = [
+        message["params"]["update"]
+        for message in updates
+        if message["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+    ]
+    check(len(thought_chunks) >= 2, thought_chunks)
+    check(
+        all(update["messageId"].startswith("thought-t") for update in thought_chunks),
+        thought_chunks,
+    )
+    # run_protocol has no clientInfo, so the generic presenter keeps one
+    # unified messageId and separates steps with "\n\n" inside the chunk.
+    check(
+        len({update["messageId"] for update in thought_chunks}) == 1,
+        thought_chunks,
+    )
+    check(len(thoughts) == 1, thoughts)
+    thought_text = thoughts[0][1]
+    check(
+        "Thinking it through" in thought_text,
+        thoughts,
+    )
+    check(
+        "Listing your T3 files..." in thought_text,
+        thoughts,
+    )
+    check(not thought_text.startswith("\n"), thoughts)
+    check("\n\nListing your T3 files..." in thought_text, thoughts)
 
     server.send({
         "id": 8,
@@ -389,9 +526,25 @@ def run_protocol(server, authorized):
     check(allow_count["n"] == 1, folder_updates)
     message_text = chunk_text(folder_updates, "agent_message_chunk")
     folder_thoughts = thought_messages(folder_updates)
-    check(len(folder_thoughts) >= 2, folder_thoughts)
-    check(len({mid for mid, _ in folder_thoughts}) == len(folder_thoughts), folder_thoughts)
-    check(any("Locating your ai folder" in text for _, text in folder_thoughts), folder_thoughts)
+    folder_thought_chunks = [
+        message["params"]["update"]
+        for message in folder_updates
+        if message["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+    ]
+    check(len(folder_thought_chunks) >= 2, folder_thought_chunks)
+    check(
+        all(update["messageId"].startswith("thought-t") for update in folder_thought_chunks),
+        folder_thought_chunks,
+    )
+    check(
+        len({update["messageId"] for update in folder_thought_chunks}) == 1,
+        folder_thought_chunks,
+    )
+    check(len(folder_thoughts) == 1, folder_thoughts)
+    check(
+        "Locating your ai folder" in folder_thoughts[0][1],
+        folder_thoughts,
+    )
     check("gemini-task-acp" in message_text, folder_updates)
     check("Locating" not in message_text, folder_updates)
     check("Allow access" not in message_text, folder_updates)
@@ -415,11 +568,68 @@ def run_protocol(server, authorized):
     check(os.path.isfile(server.log_path), server.log_path)
     with open(server.log_path, encoding="utf-8") as handle:
         turn_log = handle.read()
-    check("session/prompt" in turn_log, turn_log)
-    check("session/request_permission" in turn_log, turn_log)
-    check("outcome" in turn_log, turn_log)
-    check("click decision=reject" in turn_log, turn_log)
-    check("stopReason=end_turn" in turn_log, turn_log)
+    entries = parse_layered_turn_log(turn_log)
+    layers = {entry["layer"] for entry in entries}
+    check(layers == {"db", "engine", "presenter", "acp", "ax"}, layers)
+    check(
+        any(
+            entry["layer"] == "engine"
+            and entry["event"] == "begin"
+            and entry["obsSeq"] == 0
+            and "session/prompt" in entry["fields"]
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        any(
+            entry["layer"] == "acp"
+            and entry["event"] == "permission_req"
+            and "session/request_permission" in entry["fields"]
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        any(
+            entry["layer"] == "acp"
+            and entry["event"] == "permission_res"
+            and "outcome=selected" in entry["fields"]
+            and "decision=reject" in entry["fields"]
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        any(
+            entry["layer"] == "ax"
+            and entry["event"] == "click"
+            and "decision=reject" in entry["fields"]
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        any(
+            entry["layer"] == "engine"
+            and entry["event"] == "end"
+            and "stopReason=end_turn" in entry["fields"]
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        any(
+            entry["layer"] == "presenter"
+            and entry["event"] in ("presenter_emit", "presenter_drop")
+            for entry in entries
+        ),
+        entries,
+    )
+    check(
+        all(entry["turnId"] != "-" for entry in entries if entry["layer"] != "ax"),
+        entries,
+    )
     check("stdout" not in turn_log, turn_log)
 
 
@@ -431,7 +641,9 @@ def load_session(server, session_id):
 
 
 def rename_applied_lines(server):
-    return [line for line in list(server.stderr) if "rename applied" in line]
+    return [
+        line for line in list(server.stderr) if "rename applied" in line
+    ]
 
 
 def wait_for_renames(server, count):
@@ -494,25 +706,30 @@ def prompt_turn(server, session_id, request_id, text):
     finished, updates = collect_turn(server, request_id)
     check(finished["result"]["stopReason"] == "end_turn", finished)
     assert_chunks(updates, require_thought=True)
+    return updates
 
 
 def run_title_prefix(server, authorized):
     initialize(server, 1, 1, {"name": "T3 Code"})
     created = server.request("session/new", {"cwd": authorized, "mcpServers": []}, 2)
     session_id = created["result"]["sessionId"]
-    prompt_turn(
+    first_updates = prompt_turn(
         server,
         session_id,
         3,
         "Gemini Model Identification\n<user_request>\n给会话加标题\n</user_request>\n",
     )
+    assert_t3_per_step_thought_ids(first_updates)
     row = wait_for_exact_title(server, session_id, "[T3] 给会话加标题")
     applied = wait_for_renames(server, 1)
     check(len(applied) == 1, applied or server.stderr)
+    check("[ax] turnId=- obsSeq=0 rename applied" in applied[0], applied)
     check("source=prompt" in applied[0], applied)
+    check("titleLen=" in applied[0], applied)
     check("Listing projects" not in row["title"], row)
 
-    prompt_turn(server, session_id, 4, "<user_request>第二轮不要改名</user_request>")
+    second_updates = prompt_turn(server, session_id, 4, "<user_request>第二轮不要改名</user_request>")
+    assert_t3_per_step_thought_ids(second_updates)
     time.sleep(0.4)
     check(rename_applied_lines(server) == applied, rename_applied_lines(server))
     later = load_session(server, session_id)
@@ -525,8 +742,11 @@ def run_title_prefix(server, authorized):
     wait_for_exact_title(server, session_id, "[T3] 协议标题")
     protocol_lines = wait_for_renames(server, 2)
     check(len(protocol_lines) == 2, protocol_lines)
+    check("[ax] turnId=- obsSeq=0 rename applied" in protocol_lines[-1], protocol_lines)
     check("source=protocol" in protocol_lines[-1], protocol_lines)
-    prompt_turn(server, session_id, 6, "<user_request>第三轮仍不改名</user_request>")
+    check("titleLen=" in protocol_lines[-1], protocol_lines)
+    third_updates = prompt_turn(server, session_id, 6, "<user_request>第三轮仍不改名</user_request>")
+    assert_t3_per_step_thought_ids(third_updates)
     time.sleep(0.4)
     check(rename_applied_lines(server) == protocol_lines, rename_applied_lines(server))
     kept = load_session(server, session_id)
@@ -550,20 +770,24 @@ def run_t3_title_sync(server, authorized, database, thread_id):
         2,
     )
     session_id = created["result"]["sessionId"]
-    prompt_turn(
+    first_updates = prompt_turn(
         server,
         session_id,
         3,
         "<user_request>这是用户原话不应该被用</user_request>",
     )
+    assert_t3_per_step_thought_ids(first_updates)
     first = wait_for_exact_title(server, session_id, "[T3] 查询当前模型身份")
     applied = wait_for_renames(server, 1)
     check(len(applied) == 1, applied or server.stderr)
+    check("[ax] turnId=- obsSeq=0 rename applied" in applied[0], applied)
     check("source=t3" in applied[0], applied)
+    check("titleLen=" in applied[0], applied)
     check(first["t3ThreadID"] == thread_id, first)
     check("不应该被用" not in first["title"], first)
 
-    prompt_turn(server, session_id, 4, "<user_request>第二轮标题没变</user_request>")
+    second_updates = prompt_turn(server, session_id, 4, "<user_request>第二轮标题没变</user_request>")
+    assert_t3_per_step_thought_ids(second_updates)
     time.sleep(0.4)
     check(rename_applied_lines(server) == applied, rename_applied_lines(server))
     second = load_session(server, session_id)
@@ -575,10 +799,12 @@ def run_t3_title_sync(server, authorized, database, thread_id):
     immediate = wait_for_exact_title(server, session_id, "[T3] 用户改了线程名")
     renamed = wait_for_renames(server, 2)
     check(len(renamed) == 2, renamed)
+    check("[ax] turnId=- obsSeq=0 rename applied" in renamed[-1], renamed)
     check("source=t3" in renamed[-1], renamed)
     check(immediate["turnCount"] == 2, immediate)
 
-    prompt_turn(server, session_id, 5, "<user_request>第三轮标题保持不变</user_request>")
+    third_updates = prompt_turn(server, session_id, 5, "<user_request>第三轮标题保持不变</user_request>")
+    assert_t3_per_step_thought_ids(third_updates)
     time.sleep(0.4)
     check(rename_applied_lines(server) == renamed, rename_applied_lines(server))
     third = load_session(server, session_id)

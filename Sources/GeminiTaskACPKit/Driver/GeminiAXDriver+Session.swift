@@ -15,7 +15,7 @@ extension LiveGeminiAXDriver {
         report.alias = location.alias
         report.aliasSource = location.aliasSource
         report.storePath = location.path
-        report.replySourceMode = replySourceMode.rawValue
+        report.replySourceMode = "db"
         report.connectedFolders = FolderAuthResolver.connectedFolders()
         if !report.accessibilityTrusted {
             report.notes.append("辅助功能未授权，AX 读写会失败。")
@@ -86,14 +86,12 @@ extension LiveGeminiAXDriver {
             return cachedPreparation()
         }
         let t0 = CFAbsoluteTimeGetCurrent()
-        var switched = false
         var activeWindow = window
         let mode: String
         do {
             if !existingChatUUID.isEmpty {
                 mode = "existing:\(existingChatUUID)"
                 try focusImpl(existingChatUUID)
-                switched = true
                 _ = waitUntil(2.0, intervalUs: 25_000) {
                     guard let win = GeminiAX.mainWindow(in: application) else { return false }
                     self.updateCachedWindow(win)
@@ -105,26 +103,38 @@ extension LiveGeminiAXDriver {
                 if isPrewarmReusable(window: window) {
                     try ensureTaskFolderMatch(window: window, mountDir: mountDir)
                 } else {
+                    let before = currentNewChatStoreSnapshot()
                     try startNewTask(application: application, window: window, mountDir: mountDir)
-                    switched = true
+                    if let before {
+                        cache.prewarmBeforeSnapshot = before
+                        cache.prewarmedChatUUID = detectPrewarmedChatUUID(before: before) ?? ""
+                    } else {
+                        cache.clearPrewarmBinding()
+                    }
                 }
                 cache.prewarmedAt = CFAbsoluteTimeGetCurrent()
                 cache.prewarmedMountDir = mountDir
                 cache.prewarmedModel = model
+                cache.prewarmedLatestUUID = latestChatUUIDFromStore()
+                if cache.prewarmedChatUUID.isEmpty, let before = cache.prewarmBeforeSnapshot {
+                    cache.prewarmedChatUUID = detectPrewarmedChatUUID(before: before) ?? ""
+                }
                 activeWindow = cache.window ?? GeminiAX.mainWindow(in: application) ?? window
             }
         } catch {
             if existingChatUUID.isEmpty {
                 cache.prewarmedAt = 0
+                cache.clearPrewarmBinding()
             }
             StderrLog.write("prepare skipped mode=\(mode) error=\(error)")
             return cachedPreparation()
         }
+        let forceProbe = cache.cachedAvailableModels.isEmpty
         let result = probeModelsImpl(
             application: application,
             window: activeWindow,
             preferredModel: model,
-            forceProbe: switched
+            forceProbe: forceProbe
         )
         let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
         StderrLog.write("prepare ready (\(ms)ms mode=\(mode) mount=\(mountDir) models=\(result.availableModels) current=\(result.currentModel ?? "-"))")
@@ -132,17 +142,44 @@ extension LiveGeminiAXDriver {
     }
     func isPrewarmReusable(window: AXUIElement) -> Bool {
         guard cache.prewarmedAt > 0, CFAbsoluteTimeGetCurrent() - cache.prewarmedAt < 30 else { return false }
-        let content = cachedContentContainer(in: window)
-        let snap = MessageExtractor.liveTailSnapshot(in: window, content: content, tailLimit: 1, checkStop: false)
-        guard snap.snapshot.rowCount == 0 else { return false }
-        return inTaskMode(window)
+        guard inTaskMode(window) else { return false }
+        return latestChatUUIDFromStore() == cache.prewarmedLatestUUID
+    }
+
+    func latestChatUUIDFromStore() -> String {
+        ((try? chatStore.withReader { try $0.latestChatUUID() }) ?? nil) ?? ""
+    }
+
+    func currentNewChatStoreSnapshot() -> NewChatStoreSnapshot? {
+        try? chatStore.withReader { try $0.newChatStoreSnapshot() }
+    }
+
+    /// UUID of the blank chat `startNewTask` just opened, if the store has flushed it.
+    func detectPrewarmedChatUUID(before: NewChatStoreSnapshot) -> String? {
+        let detected: String = ((try? chatStore.withReader { reader -> String in
+            let created = try reader.chats(afterRowID: before.maxChatRowID)
+            if let newest = created.first(where: { !before.allChatUUIDs.contains($0.chatUUID) }) {
+                return newest.chatUUID
+            }
+            if let latest = try reader.latestChatUUID(), !latest.isEmpty,
+               !before.allChatUUIDs.contains(latest) {
+                return latest
+            }
+            let emptyNow = try reader.emptyChatUUIDs()
+            let freshEmpty = emptyNow.subtracting(before.emptyChatUUIDs)
+            if freshEmpty.count == 1, let only = freshEmpty.first { return only }
+            return ""
+        }) ?? nil) ?? ""
+        return detected.isEmpty ? nil : detected
     }
     func ensureTaskFolderMatch(window: AXUIElement, mountDir: String) throws {
-        if !mountDir.isEmpty && canReuseFolderChip(window, mountDir: mountDir) { return }
-        if let remove = removeFolderButton(window) {
-            _ = axPress(remove)
-            _ = waitUntil(1.5, intervalUs: 20_000) {
-                self.folderButton(window) != nil
+        preservingFocus("ensureTaskFolderMatch", settleMs: 60) {
+            if !mountDir.isEmpty && canReuseFolderChip(window, mountDir: mountDir) { return }
+            if let remove = removeFolderButton(window) {
+                _ = axPress(remove)
+                _ = waitUntil(1.5, intervalUs: 20_000) {
+                    self.folderButton(window) != nil
+                }
             }
         }
     }
@@ -190,22 +227,26 @@ extension LiveGeminiAXDriver {
         )
     }
     func startNewTask(application: AXUIElement, window: AXUIElement, mountDir: String) throws {
+        try preservingFocus("startNewTask", settleMs: 60) {
+            try startNewTaskImpl(application: application, window: window, mountDir: mountDir)
+        }
+    }
+
+    private func startNewTaskImpl(application: AXUIElement, window: AXUIElement, mountDir: String) throws {
         if signInScreenVisible(application: application, window: window) {
             throw DriverError(message: Self.signInMessage)
         }
         var triggered = false
-        if let menuBar = axAttr(application, kAXMenuBarAttribute) {
+        if let button = axFind(window, maxDepth: 12, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+            return GeminiUICatalog.isNewChatLabel(axString(element, kAXDescriptionAttribute))
+        }), axPress(button) == .success {
+            triggered = true
+        }
+        if !triggered, let menuBar = axAttr(application, kAXMenuBarAttribute) {
             let bar = menuBar as! AXUIElement
             if let item = axFind(bar, maxDepth: 4, where: { GeminiUICatalog.isNewChatLabel(axString($0, kAXTitleAttribute)) }),
                axPress(item) == .success {
-                triggered = true
-            }
-        }
-        if !triggered {
-            if let button = axFind(window, maxDepth: 12, where: { element in
-                guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
-                return GeminiUICatalog.isNewChatLabel(axString(element, kAXDescriptionAttribute))
-            }), axPress(button) == .success {
                 triggered = true
             }
         }
@@ -326,7 +367,10 @@ extension LiveGeminiAXDriver {
         var discovered = [start]
         var seen = start
         for _ in 0..<8 {
-            guard axPress(next) == .success else { break }
+            let pressed = preservingFocus("probeModels") {
+                axPress(next) == .success
+            }
+            guard pressed else { break }
             cache.cachedModelName = nil
             var updated = seen
             let changed = waitUntil(1.2, intervalUs: 25_000) {
@@ -370,6 +414,10 @@ extension LiveGeminiAXDriver {
         return SessionPreparationResult(availableModels: discovered, currentModel: finalModel)
     }
     func selectModelIfNeeded(application: AXUIElement, window: AXUIElement, target: String) throws {
+        try selectModelIfNeededImpl(application: application, window: window, target: target)
+    }
+
+    private func selectModelIfNeededImpl(application: AXUIElement, window: AXUIElement, target: String) throws {
         guard shouldDriveModelPicker(target) else { return }
         let current = readModelName(window: window) ?? ""
         if modelMatches(current, target) { return }
@@ -381,7 +429,9 @@ extension LiveGeminiAXDriver {
         }
         var seen = current
         for _ in 0..<8 {
-            _ = axPress(next)
+            preservingFocus("selectModelIfNeeded", settleMs: 60) {
+                _ = axPress(next)
+            }
             cache.cachedModelName = nil
             var updated = seen
             _ = waitUntil(1.2, intervalUs: 25_000) {

@@ -583,12 +583,12 @@ final class TitleSyncTests {
                 existingChatUUID.isEmpty ? "chat-close-1" : existingChatUUID
             }
             func observation(chatUUID: String) -> TurnObservation {
-                TurnObservation(markdown: "done", hasCopyResponse: true, stopVisible: false, byteSize: 4)
+                TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
             }
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
             }
-            func resolveToolCard(allow: Bool) -> Bool { true }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func renameConversation(chatUUID: String, title: String) -> Bool {
                 lock.lock()
@@ -727,13 +727,13 @@ final class TitleSyncTests {
                 return existingChatUUID.isEmpty ? "chat-stream-1" : existingChatUUID
             }
             func observation(chatUUID: String) -> TurnObservation {
-                TurnObservation(markdown: "streaming...", stopVisible: true, byteSize: 12)
+                TurnObservation(markdown: "streaming...", stopVisible: true, byteSize: 12, replyFromDB: true, dbCompletion: .streaming)
             }
             func endObservation() {}
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
             }
-            func resolveToolCard(allow: Bool) -> Bool { true }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func renameConversation(chatUUID: String, title: String) -> Bool {
                 lock.lock()
@@ -843,12 +843,12 @@ final class TitleSyncTests {
                 existingChatUUID.isEmpty ? "chat-aba" : existingChatUUID
             }
             func observation(chatUUID: String) -> TurnObservation {
-                TurnObservation(markdown: "done", hasCopyResponse: true, stopVisible: false, byteSize: 4)
+                TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
             }
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
             }
-            func resolveToolCard(allow: Bool) -> Bool { true }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func renameConversation(chatUUID: String, title: String) -> Bool {
                 lock.lock()
@@ -936,16 +936,28 @@ final class TitleSyncTests {
         XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
 
         func writeTitle(_ title: String) {
-            var db: OpaquePointer?
-            XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
-            defer { sqlite3_close(db) }
-            let sql = """
-            CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL);
-            INSERT INTO orchestration_v2_projection_threads (thread_id, title)
-            VALUES ('thread-hold', '\(title)')
-            ON CONFLICT(thread_id) DO UPDATE SET title = excluded.title;
-            """
-            XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+            var lastCode: Int32 = SQLITE_ERROR
+            for _ in 0..<8 {
+                var db: OpaquePointer?
+                let openCode = sqlite3_open(dbURL.path, &db)
+                if openCode != SQLITE_OK {
+                    lastCode = openCode
+                    sqlite3_close(db)
+                    usleep(20_000)
+                    continue
+                }
+                let sql = """
+                CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL);
+                INSERT INTO orchestration_v2_projection_threads (thread_id, title)
+                VALUES ('thread-hold', '\(title)')
+                ON CONFLICT(thread_id) DO UPDATE SET title = excluded.title;
+                """
+                lastCode = sqlite3_exec(db, sql, nil, nil, nil)
+                sqlite3_close(db)
+                if lastCode == SQLITE_OK { return }
+                usleep(20_000)
+            }
+            XCTAssertEqual(lastCode, SQLITE_OK)
         }
 
         final class HoldDriver: AgentDriver {
@@ -976,12 +988,12 @@ final class TitleSyncTests {
                     sawObservation.signal()
                     _ = releaseObservation.wait(timeout: .now() + 5)
                 }
-                return TurnObservation(markdown: "partial", stopVisible: true, byteSize: 7)
+                return TurnObservation(markdown: "partial", stopVisible: true, byteSize: 7, replyFromDB: true, dbCompletion: .streaming)
             }
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
             }
-            func resolveToolCard(allow: Bool) -> Bool { true }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func renameConversation(chatUUID: String, title: String) -> Bool { true }
             func renameFailure() -> String { "" }
@@ -1073,14 +1085,14 @@ final class TitleSyncTests {
                 if first {
                     sawObservation.signal()
                     _ = releaseObservation.wait(timeout: .now() + 5)
-                    return TurnObservation(markdown: "partial", stopVisible: true, byteSize: 7)
+                    return TurnObservation(markdown: "partial", stopVisible: true, byteSize: 7, replyFromDB: true, dbCompletion: .streaming)
                 }
-                return TurnObservation(markdown: "done", hasCopyResponse: true, stopVisible: false, byteSize: 4)
+                return TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
             }
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
             }
-            func resolveToolCard(allow: Bool) -> Bool { true }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func renameConversation(chatUUID: String, title: String) -> Bool {
                 sawRename.signal()

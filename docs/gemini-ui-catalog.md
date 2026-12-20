@@ -1,19 +1,479 @@
 # Gemini.app UI catalog
 
-Scanned read-only from Gemini **1.156.8.1774** (`/Applications/Gemini.app/Contents/Info.plist`).
+Encyclopedia reference for the locally installed Gemini macOS client. Live AX values below were read from a running, signed-in `Gemini.app` without sending prompts, renaming chats, or changing settings. User content is replaced with placeholders such as `<chat-title>` and `sidebar.conversation.<uuid>`.
 
-`Contents/Resources` has **no** `.loctable` or `.xcstrings`. The strings live in binary plists:
+## Table of contents
 
-- `/Applications/Gemini.app/Contents/Resources/en.lproj/App.strings` (4858 keys)
-- `/Applications/Gemini.app/Contents/Resources/en.lproj/Shared.strings` (2041 keys)
-- `/Applications/Gemini.app/Contents/Resources/zh_CN.lproj/App.strings`
-- `/Applications/Gemini.app/Contents/Resources/zh_CN.lproj/Shared.strings`
+1. [Version and environment baseline](#1-version-and-environment-baseline)
+2. [Window and top-level layout](#2-window-and-top-level-layout)
+3. [Menu bar and global keyboard shortcuts](#3-menu-bar-and-global-keyboard-shortcuts)
+4. [Sidebar AX structure and conversation targeting](#4-sidebar-ax-structure-and-conversation-targeting)
+5. [Main content area](#5-main-content-area)
+6. [Interactive cards, approval popovers, status copy, and noise filters](#6-interactive-cards-approval-popovers-status-copy-and-noise-filters)
+    - [6.6 Generated image cards](#66-generated-image-cards)
+    - [6.7 Input image attachment](#67-input-image-attachment-pure-background-r2-exp)
+7. [Engineering quick reference](#7-engineering-quick-reference)
 
-`AppShortcuts.strings` is shortcuts only and is not part of the task cards. Keys below are the Task-mode, approval, status, and noise set. `%@`, `%1$@`, and `{count, plural, ...}` are format placeholders. Runtime matching is `GeminiUICatalog.swift`. Button labels match the whole label, so `Allow access to AI?` is a card title and not an Allow button.
+---
 
-Accessibility identifiers are not in these plists. The ones below were read from Gemini's AX tree.
+## 1. Version and environment baseline
 
-## Approval and confirmation cards
+Scanned read-only from `/Applications/Gemini.app/Contents/Info.plist`.
+
+| Field | Previous catalog | This scan | Change |
+| --- | --- | --- | --- |
+| `CFBundleShortVersionString` | `1.156.8.1774` | **`1.159.4.1815`** | version bump |
+| `CFBundleVersion` | `1.156.8.1774` | **`1.159.4.1815`** | version bump |
+| `CFBundleIdentifier` | `com.google.GeminiMacOS` | `com.google.GeminiMacOS` | unchanged |
+| `LSMinimumSystemVersion` | not recorded | **`15.0`** | macOS 15+ |
+| `CFBundleDisplayName` | Gemini | Gemini | unchanged |
+| URL schemes | — | `googlegemini`, `comgooglegemini` | — |
+
+`Contents/Resources` still has **no** `.loctable` or `.xcstrings`. Strings live in binary plists:
+
+| File | Previous keys | Current keys |
+| --- | --- | --- |
+| `en.lproj/App.strings` | 4858 | **4931** |
+| `en.lproj/Shared.strings` | 2041 | **2102** |
+| `zh_CN.lproj/App.strings` | (same family) | **4931** |
+| `zh_CN.lproj/Shared.strings` | (same family) | **2102** |
+
+The bundle ships ~100 `.lproj` folders. `AppShortcuts.strings` is Shortcuts-app copy only.
+
+Live process notes from this scan:
+
+- Accessibility was trusted (`AXIsProcessTrusted == true`). Read-only `AXUIElementCopyAttributeValue` / `AXMenuBar` traversal did not require focusing Gemini.
+- `AXApplication.AXPreferredLanguage` was `en`, so the live menu bar and most AX descriptions were English even when macOS was `zh-Hans-CN`.
+- `AXEnhancedUserInterface` was `0`. The first idle snapshot exposed a flatter “Your Gemini” tree; after a sidebar collapse/restore the same window exposed the richer omnichat tree (`tab_stop_model_selector`, `copy-button`, `AXTableRow` timeline). Both identifier families are documented in §5 and §7.
+
+Structural changes versus 1.156.8:
+
+- Sidebar is the Shared Sidenav v2 layout: Search, Agent, New chat, Library / Images / Scheduled / Customize / Videos, Notebooks, All + task filter, conversation rows, Account and settings.
+- Conversation search is a dedicated sheet (`janus.sidebarSearchSheet`), not an inline sidebar text field.
+- Date-grouped History headers (`Today` / `Yesterday` / `Previous 7 Days`) were **not** present in the live outline. `DATE_TODAY` / `DATE_YESTERDAY` still exist in `App.strings`.
+- Composer mode is readable from the placeholder (`Ask Gemini` vs `What’s next?`). `chat-input-mode-assign` was **not** in the live tree.
+- Idle composer did not expose `send_button` or `stop_button`.
+
+Runtime matching for cards and noise remains `GeminiUICatalog.swift`. Button labels match the whole label, so `Allow access to AI?` is a card title and not an Allow button.
+
+---
+
+## 2. Window and top-level layout
+
+### 2.1 Window types
+
+| Kind | `AXRole` | `AXSubrole` | `AXIdentifier` | How it appears |
+| --- | --- | --- | --- | --- |
+| Main chat window | `AXWindow` | `AXStandardWindow` | *(empty)* | Title pattern `Gemini — <chat-title>`. `AXMain` may be true even when Gemini is not frontmost. |
+| Conversation search sheet | `AXWindow` | `AXStandardWindow` | `janus.sidebarSearchSheet` | ~440×554. Opened by `sidebar_header_search` or **Chats → Search**. |
+| Presence / island overlays | `AXWindow` | `AXSystemDialog` | *(empty)* | Small untitled dialogs (~92×69, ~166×118). Hosting views were empty in this scan. |
+| Signed-out / auth | `AXWindow` | `AXStandardWindow` | *(empty)* | Title `Gemini Sign In` / `登录 Gemini`. No composer. See §6.5. |
+| Access-denied | `AXWindow` | — | — | Strings `LOGIN_ACCESS_DENIED_*`. Not live in this scan. |
+| Open panel / folder picker | `AXWindow` | system panel | `open-panel` | Driver skips this identifier when choosing the main window. Not live in this scan. |
+| Settings | in-app surface | — | — | **Gemini → Settings…** (`⌘,`). Not opened in this scan. |
+| Mini Chat | separate window | — | — | **File → Open Mini Chat**, **View → Toggle Mini Chat**. Not live in this scan. |
+
+`AXApplication` children in the signed-in idle state: the main window, optional system dialogs, and `AXMenuBar`.
+
+### 2.2 Main window skeleton — sidebar expanded
+
+Observed geometry: window ~734×923; sidebar pane ~243×907; `AXSplitter` width 0 with `AXValue` 251.
+
+```
+AXWindow  sub=AXStandardWindow  title="Gemini — <chat-title>"
+└─ AXGroup  sub=AXHostingView
+   └─ AXSplitGroup
+      ├─ AXGroup  sub=AXHostingView          ← sidebar pane (~243 pt wide)
+      │  ├─ AXButton  id=sidebar_header_search   desc=Search
+      │  ├─ AXButton  id=sidebar_toggle          desc=Toggle Sidebar
+      │  ├─ AXButton  desc=Gemini
+      │  ├─ AXButton  desc=Agent                 AXSelected when Agent surface is current
+      │  ├─ AXButton  desc=New chat
+      │  ├─ AXScrollArea
+      │  │  ├─ AXOutline  desc=Sidebar
+      │  │  │  ├─ AXRow/AXCell  Library, Images, Scheduled, Customize, Videos
+      │  │  │  ├─ AXRow  Notebooks (AXValue collapsed|expanded) + newNotebookButton
+      │  │  │  ├─ AXRow  All (AXValue expanded) + sidebar.taskFilterMenu
+      │  │  │  ├─ AXRow  AXButton id=sidebar.conversation.<uuid>
+      │  │  │  └─ AXColumn id=ListColumn
+      │  │  └─ AXScrollBar  AXVerticalOrientation  AXValue 0.0–1.0
+      │  └─ AXMenuButton  desc=Account and settings
+      ├─ AXSplitter
+      └─ AXGroup  sub=AXHostingView          ← content pane
+         ├─ AXUnknown  id=chat.turnNavigationScrubber
+         ├─ AXButton   id=chat.scrollToBottomButton
+         ├─ AXScrollArea
+         │  └─ AXTextArea  desc=Ask Gemini | What’s next? | Assign a task
+         ├─ AXButton  desc=Attach
+         ├─ AXButton  desc=Remove  help=Remove this selection     ← folder chip, Task
+         ├─ AXButton  <folder-chip>
+         ├─ AXButton  desc=Share screen                          ← Task chip
+         ├─ AXButton  id=tab_stop_model_selector
+         ├─ AXButton  id=mic_button
+         ├─ AXScrollArea  message timeline
+         │  ├─ AXRow sub=AXTableRow   user / assistant turns
+         │  └─ AXColumn id=content
+         └─ AXUnknown × n   (idle composer chrome; often childless)
+AXToolbar
+├─ AXButton id=more_button
+└─ AXButton id=omnichatOverviewButton
+AXButton sub=AXCloseButton | AXMinimizeButton | AXFullScreenButton
+```
+
+### 2.3 Main window skeleton — sidebar collapsed
+
+Observed after pressing `sidebar_toggle`. Split group kept a single content child spanning the full window width (~734 pt). Outline, search button, and conversation rows disappeared. The toggle moved into the toolbar.
+
+```
+AXWindow  sub=AXStandardWindow
+└─ AXGroup  sub=AXHostingView
+   └─ AXSplitGroup
+      └─ AXGroup  sub=AXHostingView          ← full-width content (~734 pt)
+         ├─ composer, chips, model selector, mic
+         └─ message AXScrollArea / AXTableRow timeline
+AXToolbar
+├─ AXGroup
+│  └─ AXButton id=sidebar_toggle             ← now in the toolbar, 44×44
+├─ AXButton id=more_button
+└─ AXButton id=omnichatOverviewButton
+```
+
+Restore path used in this scan: press `sidebar_toggle` again. After restore the split returned to sidebar ~243 pt + outline.
+
+### 2.4 Predicates: expanded vs collapsed
+
+Use these in order. Any one expanded signal is enough; collapsed is the conjunction of the negatives.
+
+| State | Reliable predicates |
+| --- | --- |
+| **Expanded** | `AXOutline` with `AXDescription == "Sidebar"` exists; **or** `sidebar_header_search` exists; **or** any `sidebar.conversation.<uuid>` exists; **or** `AXSplitGroup` has two pane children and the first pane width is ~200–280 pt. |
+| **Collapsed** | no `AXOutline`; **and** no `sidebar_header_search`; **and** zero `sidebar.conversation.*`; **and** `sidebar_toggle` parent chain includes `AXToolbar`; **and** `AXSplitGroup` has one pane child whose width ≈ window width. |
+
+`sidebar_toggle` itself stays `AXButton`, identifier `sidebar_toggle`, description `Toggle Sidebar` / `打开/关闭边栏` in both states. Location is the discriminator, not the identifier.
+
+---
+
+## 3. Menu bar and global keyboard shortcuts
+
+Traversed `AXApplication.AXMenuBar` on 1.159.4.1815. Live titles were English (`AXPreferredLanguage = en`). Chinese equivalents come from `zh_CN` `App.strings`. Separator items are omitted.
+
+Modifier decoding: `AXMenuItemCmdModifiers` bit 0 = Shift, bit 1 = Option, bit 2 = Control, bit 3 = Command **not** applied. Default is Command + `AXMenuItemCmdChar`. `AXMenuItemCmdVirtualKey` is listed when the character is empty or non-printing.
+
+`AXEnabled` is the value observed while Gemini was in the background on an idle Agent conversation. Many Edit/Window items enable only when Gemini is key.
+
+### 3.1 Actionable Gemini menus
+
+| Path | English | 简体中文 | Shortcut | Enabled (idle, background) | Engineering purpose |
+| --- | --- | --- | --- | --- | --- |
+| Gemini → About Gemini | About Gemini | — | — | true | About panel |
+| Gemini → Settings… | Settings… | 设置… | `⌘,` | true | Preferences / settings |
+| Gemini → Check for Updates… | Check for Updates… | 检查更新… | — | true | Updater |
+| Gemini → Hide Gemini | Hide Gemini | — | `⌘H` | true | Hide app |
+| Gemini → Quit Gemini | Quit Gemini | 退出 Gemini | `⌘Q` | true | Quit |
+| **File → Agent** | Agent | — | **`⇧⌘X`** | true | Open / switch to Agent surface |
+| **File → New Chat** | New Chat | 发起新对话 | **`⇧⌘O`** | true | New conversation |
+| File → Open Mini Chat | Open Mini Chat | 打开迷你对话 | `⌥Space` (`vk=49`, mods=10) | true | Mini chat window |
+| File → Open App | Open App | 打开应用 | `⌥⇧Space` (`vk=49`, mods=11) | true | Main app window |
+| File → Close | Close | — | `⌘W` | **false** (background) | Close window |
+| File → Close All | Close All | — | `⌥⌘W` | true | Close all windows |
+| Edit → Next Model | Next Model | 下一个模型 | **`⇧⌘]`** | true | Cycle model forward |
+| Edit → Previous Model | Previous Model | 上一个模型 | **`⇧⌘[`** | true | Cycle model backward |
+| Edit → Find… | Find… | 查找… | `⌘F` | true | Find **in the current chat** |
+| Edit → Find Next | Find Next | 查找下一项 | `⌘G` | true | Next in-chat match |
+| Edit → Find Previous | Find Previous | 查找上一项 | `⇧⌘G` | true | Previous in-chat match |
+| **View → Toggle Sidebar** | Toggle Sidebar | 打开/关闭边栏 | **`⌃⌘S`** | true | Expand / collapse sidebar |
+| View → Toggle Mini Chat | Toggle Mini Chat | 打开/关闭迷你对话 | `⌘\` | true | Mini chat |
+| **View → Switch to Chat** | Switch to Chat | 切换到对话 | **`⌘.`** | **false** on Agent surface | Switch Agent/Task → Chat |
+| View → Reload | Reload | 重新加载 | `⌘R` | true | Reload chats |
+| View → Toggle Antigravity | Toggle Antigravity | 开启/关闭 Antigravity | `⇧⌘A` | true | Code / Antigravity mode |
+| View → Make Text Bigger / Normal / Smaller | … | 将文字调大 / 正常 / 调小 | `⌘+` / `⌘0` / `⌘-` | true | Zoom |
+| **Chats → Search** | Search | 搜索 | **`⇧⌘F`** | true | Conversation search sheet |
+| Chats → View All Chats | View All Chats | 查看所有对话 | — | true | Full chat list |
+| Chats → Recent | Recent | 近期对话 | — | false | Section header |
+| Chats → `<chat-title>` | recent titles | — | `⌘1` … `⌘9` | true | Jump to recent chat |
+| Window → Minimize | Minimize | — | `⌘M` | false (background) | Miniaturize |
+| Help → Gemini Help | Gemini Help | Gemini 帮助 | — | true | Help |
+| Help → Send Feedback | Send Feedback | 发送反馈 | `⇧⌘I` | true | Feedback |
+| Help → Log out… | Log out… | 退出… | — | true | Sign out |
+
+`View → Switch to Task` (`MENU_SWITCH_TO_TASK`, 切换到任务) is in the strings table. The live View menu showed **Switch to Chat** disabled, which matches an Agent/Task surface.
+
+There is **no** menu item for Stop Generation, Rename, Delete, Pin, or Connect Folder. Those live on composer chrome, conversation `AXShowMenu`, and the folder chip / Attach menus.
+
+### 3.2 Standard macOS menus (abbreviated)
+
+Apple, Edit clipboard, Window tiling, and Help legal items follow system conventions. Do not record Recent Items contents or the logout item that embeds the macOS account name.
+
+| Path | Shortcut | Notes |
+| --- | --- | --- |
+| Edit → Undo / Redo | `⌘Z` / `⇧⌘Z` | disabled when idle in background |
+| Edit → Cut / Copy / Paste / Select All | `⌘X` `⌘C` `⌘V` `⌘A` | disabled when idle in background |
+| Edit → Paste and Match Style | `⇧⌘V` | enabled |
+| Window → Minimize All | `⌥⌘M` | enabled |
+| Window → Move & Resize | Control-arrow family | mostly disabled while backgrounded |
+
+### 3.3 Highlighted automation entry points
+
+| Goal | First choice | Fallback |
+| --- | --- | --- |
+| New Chat | `File → New Chat` `⇧⌘O` | sidebar `New chat` |
+| Agent / Task surface | `File → Agent` `⇧⌘X` | sidebar `Agent` |
+| Chat surface | `View → Switch to Chat` `⌘.` | composer placeholder `Ask Gemini` |
+| Next / previous model | `Edit → Next Model` `⇧⌘]` / `Previous Model` `⇧⌘[` | `tab_stop_model_selector` |
+| Toggle sidebar | `View → Toggle Sidebar` `⌃⌘S` | `sidebar_toggle` |
+| Search conversations | `Chats → Search` `⇧⌘F` | `sidebar_header_search` |
+| Find in current chat | `Edit → Find…` `⌘F` | — |
+| Stop generation | composer `stop_button` when present | label `Stop` / `停止` / `Stop response` |
+| Rename / Pin / Delete | conversation `AXShowMenu` | strings in §4.6 |
+| Connect folder | composer folder chip / Attach | `CHAT_INPUT_CONNECTED_FOLDER` = Folders / 文件夹 |
+
+---
+
+## 4. Sidebar AX structure and conversation targeting
+
+### 4.1 `sidebar_toggle`
+
+| Attribute | Expanded | Collapsed |
+| --- | --- | --- |
+| `AXRole` | `AXButton` | `AXButton` |
+| `AXIdentifier` | `sidebar_toggle` | `sidebar_toggle` |
+| `AXDescription` | `Toggle Sidebar` | `Toggle Sidebar` |
+| `AXHelp` | `Toggle Sidebar (⌃⌘S)` | `Toggle Sidebar (⌃⌘S)` |
+| Actions | `AXPress` | `AXPress` |
+| Parent | sidebar `AXGroup` / `AXHostingView` | `AXToolbar` group |
+| Size | 44×44 | 44×44 |
+
+Header neighbor when expanded: `sidebar_header_search` immediately to the left of the toggle.
+
+### 4.2 Search and filter controls
+
+Conversation search is **not** an inline `AXTextField` inside the sidebar. Three entry points exist:
+
+| Entry | AX path | Identifier | Role | Mechanics |
+| --- | --- | --- | --- | --- |
+| Sidebar header button | Main → sidebar pane → header | `sidebar_header_search` | `AXButton` | `AXDescription=Search`, `AXHelp=Search chats (⇧⌘F)`. `AXPress` opens the sheet. |
+| Menu | `Chats → Search` | `menuAction:` | `AXMenuItem` | Shortcut `⇧⌘F`. Same sheet. |
+| In-chat find | `Edit → Find…` | `menuAction:` | `AXMenuItem` | Shortcut `⌘F`. Finds inside the open transcript, not the chat list. |
+
+Search sheet (live):
+
+```
+AXWindow  sub=AXStandardWindow  id=janus.sidebarSearchSheet
+└─ AXGroup  sub=AXHostingView
+   └─ AXGroup  id=gemini_search_view
+      ├─ AXTextField  id=gemini_search_text_field   placeholder=Search
+      ├─ AXButton     id=gemini_search_close_button  desc=Close
+      ├─ AXHeading    desc=Recent
+      └─ AXScrollArea
+         └─ AXButton  id=gemini_search_row_c_<id>   desc=<chat-title>
+```
+
+Dismiss with `gemini_search_close_button` (`AXPress`) or `AXCancel` on the sheet. Do not type into the field during a read-only probe.
+
+Task-state filter (sidebar, expanded only):
+
+| Attribute | Value |
+| --- | --- |
+| `AXIdentifier` | `sidebar.taskFilterMenu` |
+| `AXRole` | `AXButton` |
+| `AXDescription` | `Filter chats by task state, All` (suffix tracks the current filter) |
+| `AXHelp` | `Opens a menu` |
+| Neighbor | section button `All` with `AXValue=expanded` |
+
+Filter labels from strings: `All` / `全部`, `In progress` / `进行中`, `Needs attention` / `需要注意`, `Ready` / `准备就绪`. `AXPress` succeeded in this scan; the popup menu did not remain in the AX tree long enough to enumerate items.
+
+### 4.3 Outline hierarchy (expanded)
+
+Live `AXOutline` (`AXDescription=Sidebar`, `AXRoleDescription=list`):
+
+| Order | Row content | AX notes |
+| --- | --- | --- |
+| 0 | empty / spacer hosting view | height ~0–19 |
+| 1 | `Library` | `SIDEBAR_MY_STUFF_TITLE` |
+| 2 | `Images` | help `Explore image generation templates` |
+| 3 | `Scheduled` | `SIDEBAR_SCHEDULED_TITLE` |
+| 4 | `Customize` | `JANUS_SIDEBAR_CUSTOMIZE_TITLE` |
+| 5 | `Videos` | help `Explore video generation templates` |
+| 6 | `Notebooks` + `newNotebookButton` | section `AXValue` `collapsed` / `expanded` |
+| 7 | `All` + `sidebar.taskFilterMenu` | section `AXValue` `expanded` |
+| 8… | `sidebar.conversation.<uuid>` | pinned rows use description `<chat-title>, Pinned` |
+| last | trailing empty rows | virtualization padding |
+
+`AXRows` ≈ 63, `AXVisibleRows` ≈ 22, conversation buttons ≈ 52. About **16** conversation buttons had a non-zero frame in the viewport; off-screen buttons reported `0×0`.
+
+Pinned / Tasks / date headers:
+
+- Pinned state is on the **row button description** (`SIDEBAR_PINNED_CHAT_FORMAT` = `%@, Pinned` / `%@，已固定`), not a separate `Pinned` section header in this scan.
+- `SIDEBAR_TASKS_TITLE` (`Tasks` / `任务`) and `SIDEBAR_RECENT_TASKS_SECTION_TITLE` exist in strings. The live outline used `All` + task filter rather than a `Tasks` header.
+- `DATE_TODAY` / `DATE_YESTERDAY` exist; live outline had **no** Today / Yesterday / Previous 7 Days headers.
+
+Footer: `AXMenuButton` `Account and settings` (`SIDEBAR_USER_PROFILE_A11Y_LABEL`).
+
+Above the outline, outside the scroll area: `Gemini`, `Agent` (`AXSelected=true` on the Agent surface), `New chat`.
+
+### 4.4 Conversation row `sidebar.conversation.<id>`
+
+| Attribute | Observed |
+| --- | --- |
+| `AXRole` | `AXButton` |
+| `AXIdentifier` | `sidebar.conversation.<ZCHATUUID>` |
+| `AXTitle` | empty |
+| `AXDescription` | `<chat-title>` or `<chat-title>, Pinned` |
+| `AXRoleDescription` | same as the chat title (treat as user content) |
+| `AXValue` | empty / unused for selection |
+| `AXSelected` | **not in the attribute list** on the flatter idle snapshot; **`true` on the current row button** after the richer tree appeared |
+| Parent `AXCell.AXSelected` | `false` |
+| Parent `AXRow.AXSelected` | `false` |
+| `AXOutline.AXSelectedRows` | **count 0** even when a conversation button reported selected |
+| Actions | `AXPress`, `AXShowMenu` |
+
+**Selection rule for 1.159.4:** prefer `AXSelected` on the `AXButton` whose identifier is `sidebar.conversation.<uuid>`. Do not require `AXRow.AXSelected` or `AXOutline.AXSelectedRows`. Keep the older row/cell walk as a fallback for builds that still publish selection on the parent. Window title `Gemini — <chat-title>` confirms the open chat but is not a stable identifier.
+
+Off-screen rows remain in `AXChildren` with frame `0×0`. Hit-testing and `AXPress` should use a button whose frame width is > 1, or scroll first.
+
+### 4.5 Virtualized list and scrollbar
+
+| Property | Sidebar list | Message timeline |
+| --- | --- | --- |
+| Container | `AXScrollArea` → `AXOutline` | `AXScrollArea` → `AXTableRow`s + `AXColumn id=content` |
+| Vertical bar | `AXScrollBar` `AXVerticalOrientation` | same |
+| `AXValue` range | `0.0` … `1.0` (idle top = `0`) | `0.0` … `1.0` (bottom ≈ `0.99`) |
+| `AXMinValue` / `AXMaxValue` | not published | not published |
+| Viewport | ~16 conversation buttons with non-zero frames; ~22 visible outline rows | last assistant footer buttons become 44×44 when on-screen; earlier turns report `0×0` |
+| Lazy load | off-screen conversation buttons stay in the tree at `0×0`; scrolling changes which frames are non-zero | same pattern for turn rows |
+| Driver step | existing driver uses `0.18` page steps and restores the original `AXValue` | `chat.scrollToBottomButton` when not at bottom |
+
+Setting `AXValue` on the sidebar bar is a write. A read-only probe should only **read** the value.
+
+### 4.6 Context menu / overflow
+
+Conversation buttons advertise `AXShowMenu`. In this scan `AXShowMenu` returned success after Gemini was activated, but no durable `AXMenu` stayed in the tree. Item titles from strings (do not invoke them in a read-only probe):
+
+| Key | English | 简体中文 / note |
+| --- | --- | --- |
+| `SIDEBAR_ROW_ACTIONS_CHATS_RENAME_TITLE` | Rename | Rename (zh Shared same) |
+| `SIDEBAR_ROW_ACTIONS_CHATS_PIN_TITLE` | Pin | Pin |
+| `SIDEBAR_ROW_ACTIONS_CHATS_UNPIN_TITLE` | Unpin | Unpin |
+| `SIDEBAR_ROW_ACTIONS_CHATS_DELETE_TITLE` | Delete | Delete |
+| `SIDEBAR_ROW_ACTIONS_CHATS_MARK_AS_READ_TITLE` | Mark as read | Mark as read |
+| `SIDEBAR_ROW_ACTIONS_CHATS_MARK_AS_UNREAD_TITLE` | Mark as unread | Mark as unread |
+| `RENAME_CONVERSATION_ALERT_TITLE` | Rename this chat | 重命名此对话 |
+| `RENAME_CONVERSATION_ALERT_CONFIRM_BUTTON_TITLE` | Confirm | 确认 |
+
+There is no persistent `...` overflow button on the conversation row in the live tree. `AXShowMenu` is the overflow path.
+
+---
+
+## 5. Main content area
+
+### 5.1 Top toolbar
+
+| Element | Identifier | Role | Live description | Notes |
+| --- | --- | --- | --- | --- |
+| Window title | — | `AXWindow.AXTitle` | `Gemini — <chat-title>` | User content; do not log. |
+| More | `more_button` | `AXButton` | `More actions` | Toolbar, always present in the richer tree. |
+| Overview | `omnichatOverviewButton` | `AXButton` | `Overview panel` | `OMNICHAT_OVERVIEW_PANEL_LABEL` |
+| Turn scrubber | `chat.turnNavigationScrubber` | `AXUnknown` | `Chat turn navigation, N turns` | Count is session-specific. |
+| Scroll to bottom | `chat.scrollToBottomButton` | `AXButton` | `Scroll to bottom` | Shown when the timeline is not pinned to the latest turn. |
+| Model | `tab_stop_model_selector` | `AXButton` | `<model>, Choose model` | Live example: `Neon, Choose model`. Help `Next model (⇧⌘])`. |
+| Presence spark | `your_gemini_presence_spark` | `AXButton` | `Gemini` | Seen on the flatter idle snapshot; `AXValue=Resting`. |
+| Task pill | `your_gemini_current_task_pill_accessibility` | `AXButton` | `Agent` / `Working on it` | 1×1 in that snapshot; help `Opens what Gemini is working on.` |
+
+The AppKit `AXToolbar` itself has no title text. Chat title lives on the window.
+
+### 5.2 Message scroll area
+
+Richer omnichat tree (current):
+
+```
+AXScrollArea
+└─ AXGroup
+   ├─ AXRow sub=AXTableRow          ← user turn
+   │  └─ AXCell
+   │     └─ AXGroup sub=AXHostingView
+   │        └─ AXHeading  id=userMessage.expandButton
+   │           desc=<user-prompt>  help=Show more, Show more
+   ├─ AXRow sub=AXTableRow          ← assistant turn
+   │  └─ AXCell
+   │     └─ AXGroup sub=AXHostingView
+   │        ├─ AXButton  AXValue=Collapsed|Expanded     ← thinking / fold
+   │        ├─ AXStaticText  desc=<markdown> value=<plain>
+   │        ├─ AXGroup desc=<answer markdown>
+   │        │  ├─ AXTextArea                            ← answer / code body
+   │        │  ├─ AXUnknown sub=AXTextAttachment
+   │        │  └─ AXButton id=copy-button desc=Copy table
+   │        ├─ AXButton id=code-widget-…                ← fenced code
+   │        └─ AXGroup  footer
+   │           ├─ AXButton id=thumb-up-unselected    desc=Good response
+   │           ├─ AXButton id=thumb-down-unselected  desc=Bad response
+   │           ├─ AXButton desc=Regenerate           ← last turn
+   │           ├─ AXButton id=copy-button desc=Copy response
+   │           └─ AXButton desc=More actions
+   ├─ AXRow  footer / disclaimer / backup banner
+   │  ├─ AXLink title=View backups
+   │  └─ AXGroup desc=Gemini is AI and can make mistakes.
+   └─ AXColumn id=content
+```
+
+User vs assistant:
+
+- User turns are short `AXTableRow`s whose heading is the prompt. Long prompts expose `userMessage.expandButton` with help `Show more`.
+- Assistant turns are tall rows. Answer text is on `AXGroup.AXDescription` and/or sibling `AXStaticText` (`AXValue` plain, `AXDescription` may keep Markdown markers).
+- Thinking / tool folds are `AXButton` with `AXValue` `Collapsed` / `Expanded` (and localized `已收起` / `已展开`). Live scan saw `Collapsed` only.
+
+Code blocks:
+
+- Identifier family `code-widget-…` (sometimes concatenated with download/copy ids).
+- Fenced Markdown is `AXDescription`, not the short `AXValue`.
+- `copy-button` with description `Copy table` copies a table; `Copy response` copies the turn.
+- Flatter snapshot used `code-widget-copy-button` / `code-widget-download-button`.
+
+Footer actions (richer tree): `thumb-up-unselected`, `thumb-down-unselected`, `copy-button`, `Regenerate`, `More actions`. The flatter snapshot used `your_gemini_reply_reaction_thumbs_up` / `your_gemini_reply_reaction_thumbs_down`.
+
+Citations are `AXLink` / `AXTextLink`. Treat link titles as user or third-party content.
+
+Off-screen footer buttons keep identifiers but report frame `0×0`. Scroll the timeline before pressing them.
+
+### 5.3 Composer (input area)
+
+| Control | Identifier | Role | Live / string predicate |
+| --- | --- | --- | --- |
+| Prompt field | *(none)* | `AXTextArea` inside `AXScrollArea` | Chat: `AXDescription` `Ask Gemini` / `问问 Gemini`. Agent/Task: `What’s next?` / `接下来做什么？`. Task strings also include `Assign a task` / `分配任务`. Help: `Enter your prompt for Gemini. Type @ for connectors, skills and more.` |
+| Placeholder static text | — | `AXStaticText` | Same placeholder string when the field is empty. |
+| Attach | *(none)* | `AXButton` | `AXDescription=Attach`, help `Add files, screenshots, or photos` |
+| Mic | `mic_button` | `AXButton` | `Voice input`, help `Use microphone (⌘D)` |
+| Send | `send_button` | `AXButton` | **Not present** while the composer was empty. Strings: `Send`. |
+| Stop | `stop_button` | `AXButton` | **Not present** while idle. Strings: `Stop` / `停止`, `Stop response` / `停止回答`. |
+| Model | `tab_stop_model_selector` | `AXButton` | `AXDescription` matches `%@, Choose model` / `%@，选择模型`. |
+| Folder chip | *(none)* | `AXButton` | Chip description is the folder basename. |
+| Remove folder | *(none)* | `AXButton` | `AXDescription=Remove`, `AXHelp=Remove this selection` / `移除此选择`. |
+| Share screen | *(none)* | `AXButton` | `Share screen` / `共享屏幕`. |
+| Mode toggle | `chat-input-mode-assign` | — | **Not in the live 1.159.4 tree.** |
+
+**Chat vs Task / Agent predicate (1.159.4):**
+
+1. Composer `AXTextArea.AXDescription` contains `What’s next?` / `接下来做什么？` / `Assign a task` / `分配任务` → Task/Agent.
+2. Composer description is `Ask Gemini` / `问问 Gemini` → Chat.
+3. Folder chip (`Remove this selection`) or `Share screen` chip present → Task/Agent.
+4. Sidebar `Agent` button `AXSelected == true` → Agent surface.
+5. Legacy: `chat-input-mode-assign` if a future or older build exposes it.
+6. Menu: `View → Switch to Chat` enabled ⇒ currently Task; disabled ⇒ already Chat.
+
+Connected-folder backup banner (noise, §6.4) appears above the composer after folder work. Link title `View backups` / `查看备份`.
+
+`AXUnknown` nodes sit in the composer band. On the flatter snapshot they had no children and hid send/model controls. Prefer identifiers from the richer tree; if those are missing, fall back to menu actions in §3.3.
+
+---
+
+## 6. Interactive cards, approval popovers, status copy, and noise filters
+
+All keys below were re-read from 1.159.4 `App.strings` / `Shared.strings`. Existing catalog keys are still present. `%@`, `%1$@`, and `{count, plural, ...}` are format placeholders.
+
+Chinese response-action copy changed in this build: `复制回复` → `复制回答`, `好评` → `答得好`, `差评` → `答得不好`, `更多` → `更多操作`. Backup banners gained a trailing `%@` (the `View backups` link).
+
+### 6.1 Approval and confirmation cards
+
+> **Detection vs actuation (DB-first):** Consent detection and structured card payload come **100% from `ChatInfo2.store`** (`f19.f1.f24` `action_card_content` + `f31.f5.f1 = 2` `goal = blocked` + `!remyTaskComplete` + `!wasStopped`). AX is used **only as a pure-background click actuator** after the user decides — matching localized and shortcut-suffixed button labels (e.g. `Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`) in addition to the base labels and `tab_stop_*` identifiers below.
 
 | Key | English | 简体中文 | Kind | Allow | Deny |
 | --- | --- | --- | --- | --- | --- |
@@ -22,11 +482,16 @@ Accessibility identifiers are not in these plists. The ones below were read from
 | `InlineConfirmationFolderAccessDisclaimerFormat` | Allow Gemini to see and control %@ to complete your task? | 要允许 Gemini 为完成任务而查看和控制“%@”吗？ | folder | Allow | Cancel |
 | `CONNECTED_FOLDERS_ADD_FOLDER_TITLE` | Allow Gemini to access files in %@? | 要允许 Gemini 访问“%@”中的文件吗？ | folder | `CONNECTED_FOLDERS_ALLOW_BUTTON` Allow / 允许 | `CONNECTED_FOLDERS_CANCEL_BUTTON` Cancel / 取消 |
 | `CONNECTED_FOLDERS_ADD_FOLDER_MESSAGE` | By allowing, Gemini will be able to work on tasks with this folder, including sharing the content of this folder with third parties. | 如果你选择允许，Gemini 将能够处理与此文件夹相关的任务，包括与第三方共享此文件夹的内容。 | folder | Allow | Cancel |
+| `CONNECTED_FOLDERS_ADD_SYSTEM_FOLDER_TITLE` | Allow Gemini to access files in an important System folder? | 要允许 Gemini 访问重要系统文件夹中的文件吗？ | folder | Allow | Cancel |
 | `PERMISSION_MODAL_FILES_AND_FOLDERS_TITLE` | Allow access to folders | 允许访问文件夹 | folder | Continue / 继续 | Not now / 以后再说 |
 | `MENTIONS_CONVERGENCE_CONNECT_FOLDERS_TITLE` | Connect folders | 关联文件夹 | folder | — | — |
+| `InlineConfirmationSearchFoldersTitle` | Search your folders? | Search your folders? | folder | Allow | Cancel |
+| `InlineConfirmationSearchFoldersBody` | Allow Gemini to search file and folder names on your Mac to find relevant folders? | *(same English in zh_CN)* | folder | Allow | Cancel |
+| `FOLDER_DROP_SWITCH_TO_TASK_SINGLE_TITLE` | Allow Gemini to access files in %@? | 要允许 Gemini 访问“%@”中的文件吗？ | folder | Allow | Cancel |
 | `InlineConfirmationRunCommandTitle` | Run Command | 运行命令 | execute | Allow once / 允许一次 | Cancel |
 | `MCPConfirmationRunToolTitleFormat` | Run %@? | 要运行“%@”吗？ | execute | Allow | Cancel / Skip |
 | `InlineConfirmationGuardianAgentQuestion` | Let Gemini take this action to complete your task? | 要让 Gemini 执行此操作来完成任务吗？ | execute | Allow | Cancel |
+| `InlineConfirmationToolAuthorizationTitleFormat` | Allow Gemini to use %@? | 要允许 Gemini 使用“%@”吗？ | execute | Allow | Cancel |
 | `DESKTOP_TOOL_RUN_COMMAND` | Running command | 运行命令 | status, not a card | — | — |
 | `DESKTOP_TOOL_WRITE_FILE` | Writing file | 写入文件 | status | — | — |
 | `DESKTOP_TOOL_READ_FILE` | Reading file | 正在读取文件 | status | — | — |
@@ -42,6 +507,8 @@ Accessibility identifiers are not in these plists. The ones below were read from
 | `ALWAYS_ALLOW_NETWORK_ACCESS_DISCLAIMER_SHEET_TITLE` | Always allow Gemini to use network access? | 允许 Gemini 在此对话中访问网络吗？ | network / `execute` | Allow | Cancel |
 | `MessagesConfirmationSendTitle` | Send message via Messages? | 要通过“信息”应用发送消息吗？ | message | Allow | Cancel |
 | `MessagesConfirmationSendBody` | Allow Gemini to send this message using Apple Messages? | 要允许 Gemini 使用 Apple 的“信息”应用发送此消息吗？ | message | Allow | Cancel |
+| `MessagesConfirmationUseMessagesBody` | Allow Gemini to use Apple Messages on your machine? | 要允许 Gemini 在设备上使用 Apple 的“信息”应用吗？ | message | Allow | Cancel |
+| `MessagesConfirmationUseToolTitleFormat` | Use %@? | 要使用“%@”吗？ | message | Allow | Cancel |
 | `InlineConfirmationComputerControlTitle` | Computer Control | 电脑控制 | computer | Allow for this chat / Allow once / Always allow | Deny / Don’t allow |
 | `ComputerUsePermissionDisclaimer` | Gemini may observe and control your screen to complete actions on your behalf. | Gemini 可能会查看并控制你的屏幕，以代表你完成操作。 | computer | Allow once / Always allow | Deny / Don’t allow |
 | `InlineConfirmationTCCSystemPermissionsTitle` | Let Gemini work with your Mac to complete this task | 让 Gemini 与 Mac 协作完成此任务 | computer | Continue | Not now |
@@ -55,10 +522,14 @@ Accessibility identifiers are not in these plists. The ones below were read from
 | `GEMINI_SHARED_SKIP` | Skip | 跳过 | button | — | Skip |
 | `CUSTOMIZE_ACTION_PERMISSION_DENY` | Don’t allow | 不允许 | button | — | Don’t allow |
 | `OxygenElicitationConfirmationConfirmButton` | Confirm | 确认 | button | Confirm | `OxygenElicitationConfirmationCancelButton` Cancel / 取消 |
+| `VegaBrowserStopTaskConfirmationTitle` | Stop task? | 要停止任务吗？ | browser | — | — |
+| `VegaTaskDeleteConfirmationTitle` | Delete this scheduled task? | 要删除此定时任务吗？ | task | — | — |
 
-Other `DESKTOP_TOOL_*` values are progress labels, not cards: Connecting folders / 正在关联文件夹, Finding folders / 正在查找文件夹, Listing directory / 列出目录, Running Python / 正在运行 Python, Replacing file content / 替换文件内容, Grepping, Viewing file / 查看文件.
+`DESKTOP_TOOL_*` progress labels (not cards): Checking command status / 检查命令状态, Connecting folders / 正在关联文件夹, Downloading from Drive / 正在从云端硬盘下载, Running MCP tool / 正在运行 MCP 工具, Exporting from Drive / 正在从云端硬盘导出, Finding by name / 按名称查找, Finding folders / 正在查找文件夹, Grepping / Grep 搜索, Installing skill / 正在安装 skill, Listing directory / 列出目录, Listing MCP servers / 正在列出 MCP 服务器, Listing skills / 列出技能, Looking up skills / 查找技能, Managing background tasks / 管理后台任务, Replacing files content / 替换文件内容, Saving skill / 正在保存 skill, Reading file / 正在读取文件, Replacing file content / 替换文件内容, Running command / 运行命令, Running Python / 正在运行 Python, Scheduling a timer / 预设定时器, Sending command input / 发送命令输入, Starting MCP server / 正在启动 MCP 服务器, Uploading to Drive / 正在上传到云端硬盘, Viewing file / 查看文件, Writing file / 写入文件.
 
-## Turn status that must not end the turn
+Card decision identifiers seen on older builds: `tab_stop_Allow` / `tab_stop_Cancel` / `tab_stop_Skip`. Chinese builds use `tab_stop_允许`, `tab_stop_取消`, `tab_stop_跳过`, `tab_stop_拒绝`. When acting as a pure-background click actuator, match both bare labels and shortcut-suffixed labels (`Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`). No approval card was on screen during this scan.
+
+### 6.2 Turn status that must not end the turn
 
 An exact match blocks `end_turn`. A sentence that only mentions the words does not.
 
@@ -71,6 +542,7 @@ An exact match blocks `end_turn`. A sentence that only mentions the words does n
 | `VegaTaskStatusNeedsInput` | Needs input | 需要输入内容 |
 | `SIDEBAR_TASK_BADGE_NEEDS_ATTENTION` | Needs attention | 需要注意 |
 | `SIDEBAR_TASK_BADGE_IN_PROGRESS` | In progress | 进行中 |
+| `SIDEBAR_TASK_BADGE_READY` | Ready | 准备就绪 |
 | `PROCESSING_TIMELINE_THINKING_HEADER` | Thinking it through | 正在深入思考 |
 | `AGENT_DYNAMIC_ISLAND_THINKING_IT_THROUGH` | Thinking it through | 正在深入思考 |
 | `REMY_PROGRESS_HEADER_TITLE` | Thinking it through | 正在深入思考 |
@@ -81,10 +553,49 @@ An exact match blocks `end_turn`. A sentence that only mentions the words does n
 | `REMY_ACTUATION_BANNER_WAITING_FOR_USER_TITLE` | Gemini needs your help with this step | Gemini 需要你协助完成此步骤 |
 | `STREAM_TO_CURSOR_STATUS_WAITING_FOR_RESPONSE` | Waiting for Gemini response | 正在等待 Gemini 回答 |
 | `PROCESSING_TIMELINE_STOP_BUTTON` | Stop | 停止 |
+| `CHAT_INPUT_STOP_RESPONSE` | Stop response | 停止回答 |
 
 `In progress` / `进行中` is a sidebar badge. It is not, by itself, a reason to hold the turn. `Waiting for input`, `Needs input`, and `Needs attention` are.
 
-## Noise kept out of the answer
+### 6.3 Control identifiers seen in the AX tree
+
+These are not localization keys.
+
+| AXIdentifier | Role | Meaning |
+| --- | --- | --- |
+| `sidebar_toggle` | AXButton | Expand / collapse sidebar. |
+| `sidebar_header_search` | AXButton | Open conversation search sheet. |
+| `sidebar.taskFilterMenu` | AXButton | Task-state filter menu. |
+| `sidebar.conversation.<ZCHATUUID>` | AXButton | Sidebar row. Suffix is `ZCHATUUID`. |
+| `newNotebookButton` | AXButton | New notebook. |
+| `janus.sidebarSearchSheet` | AXWindow | Search sheet. |
+| `gemini_search_view` | AXGroup | Search sheet root. |
+| `gemini_search_text_field` | AXTextField | Search query field. |
+| `gemini_search_close_button` | AXButton | Close search sheet. |
+| `gemini_search_row_c_<id>` | AXButton | Search result row. |
+| `tab_stop_model_selector` | AXButton | Model picker. Description `<model>, Choose model`. |
+| `mic_button` | AXButton | Voice input. |
+| `send_button` | AXButton | Send. Absent while composer empty. |
+| `stop_button` | AXButton | Generation running. Label `Stop` / `停止`. Absent while idle. |
+| `copy-button` | AXButton | `Copy response` or `Copy table`. |
+| `thumb-up-unselected` / `thumb-down-unselected` | AXButton | Good / Bad response. |
+| `your_gemini_reply_reaction_thumbs_up` / `_down` | AXButton | Same actions on the flatter snapshot. |
+| `more_button` | AXButton | Toolbar more actions. |
+| `omnichatOverviewButton` | AXButton | Overview panel. |
+| `chat.scrollToBottomButton` | AXButton | Jump timeline to latest turn. |
+| `chat.turnNavigationScrubber` | AXUnknown | Turn scrubber. |
+| `code-widget-…` | AXButton | Code block. Fenced Markdown is `AXDescription`. |
+| `code-widget-copy-button` / `code-widget-download-button` | AXButton | Code chrome on the flatter snapshot. |
+| `userMessage.expandButton` | AXHeading | Long user prompt; help `Show more`. |
+| `content` | AXColumn | Message table column. |
+| `ListColumn` | AXColumn | Sidebar outline column. |
+| `ImageGenerationCell.ImageView` | AXButton | Generated image; flatter snapshot. |
+| `tab_stop_rich_image_card_*` | AXButton | Generated image card on 1.159.4. See §6.6. |
+| `rich_image_card_*` | AXButton | Fallback generated-image card identifier. |
+| `your_gemini_presence_spark` | AXButton | Presence; flatter snapshot. |
+| `tab_stop_Allow` / `Cancel` / `Skip` | AXButton | Card decisions (older / card UI). |
+
+### 6.4 Noise kept out of the answer
 
 | Key | English | 简体中文 |
 | --- | --- | --- |
@@ -92,24 +603,28 @@ An exact match blocks `end_turn`. A sentence that only mentions the words does n
 | `FACTUALITY_DISCLAIMER_NON_EEA_O18_WITHOUT_LINK_V3` | Gemini is AI and can make mistakes. | Gemini 是一款 AI 工具，其回答未必正确无误。 |
 | `GENERAL_DISCLAIMER_MESSAGE_VIEW_MESSAGE_U18_DEFAULT` | Gemini isn’t human and can make mistakes, so double-check it. | Gemini 并非真人，其回答未必正确无误，请注意核查。 |
 | `FACTUALITY_DISCLAIMER_NON_EEA_U18_WITHOUT_LINK_V3` | Gemini isn’t human. It can make mistakes, so double check it. | Gemini 不是真人。它的回答未必正确无误，请注意核查。 |
-| `CHAT_FOOTER_BACKUP_BANNER_TEXT_FORMAT` | Files in your connected folders are backed up for this task. Backups are available for up to 24 hours or until you send your next prompt. | 已为本次任务备份关联文件夹中的文件。备份最多保留 24 小时，但发送下一条提示词后将不再可用。 |
-| `CHAT_FOOTER_ON_DEMAND_BACKUP_BANNER_TEXT_FORMAT` | Files in connected folders and apps are backed up for this task. | 已为本次任务备份关联文件夹和应用中的文件。 |
+| `CHAT_FOOTER_BACKUP_BANNER_TEXT_FORMAT` | Files in your connected folders are backed up for this task. Backups are available for up to 24 hours or until you send your next prompt. %@ | 已为本次任务备份关联文件夹中的文件。备份最多保留 24 小时，但发送下一条提示词后将不再可用。%@ |
+| `CHAT_FOOTER_ON_DEMAND_BACKUP_BANNER_TEXT_FORMAT` | Files in connected folders and apps are backed up for this task. You can access these backups for 24 hours, or until you send your next prompt. %@ | 已为本次任务备份关联文件夹和应用中的文件。你可在 24 小时内访问这些备份，但发送下一条提示词后将无法再访问。%@ |
 | `CHAT_FOOTER_BACKUP_BANNER_TEXT_LINK` | View backups | 查看备份 |
-| `RESPONSE_ACTIONS_COPY` | Copy response | 复制回复 |
-| `RESPONSE_ACTIONS_LIKE` | Good response | 好评 |
-| `RESPONSE_ACTIONS_DISLIKE` | Bad response | 差评 |
+| `RESPONSE_ACTIONS_COPY` | Copy response | 复制回答 |
+| `RESPONSE_ACTIONS_LIKE` | Good response | 答得好 |
+| `RESPONSE_ACTIONS_DISLIKE` | Bad response | 答得不好 |
 | `RESPONSE_ACTIONS_RETRY` | Regenerate | 重新生成 |
-| `RESPONSE_ACTIONS_MORE` | More actions | 更多 |
+| `RESPONSE_ACTIONS_MORE` | More actions | 更多操作 |
 | `RESPONSE_ACTIONS_COLLAPSE` / `EXPAND` | Collapse / Expand | Collapse / Expand |
 | `THINKING_BUBBLE_COLLAPSED` | collapsed | 已收起 |
 | `THINKING_BUBBLE_EXPANDED` | expanded | 已展开 |
 | `COLLAPSIBLE_BLOCK_COLLAPSED_STATE` | Collapsed | 已收起 |
 | `COLLAPSIBLE_BLOCK_EXPANDED_STATE` | Expanded | 已展开 |
 | `RESPONSE_ACTIONS_SEE_THINKING_STEPS` | See thinking steps | 查看思考步骤 |
+| `TABLE_COPY_BUTTON` | Copy table | 复制表格 |
+| `USER_MESSAGE_VIEW_SHOW_MORE` | Show more | 展开 |
 
-## Signed-out screen
+Answer text is the `AXGroup` `AXDescription` when that string is real Markdown. When the description is empty, the same words are on the sibling `AXStaticText` (`AXValue` keeps the characters, `AXDescription` keeps `**` markers). Fold controls are `AXButton` values `Collapsed` / `Expanded` / `已收起` / `已展开`.
 
-Observed read-only on a logged-out Gemini.app window (`probe-ax --outline`):
+### 6.5 Signed-out screen
+
+Previously observed read-only on a logged-out Gemini.app window. Strings still match 1.159.4. This scan was signed in, so the live window was the main chat, not the auth screen.
 
 | Item | English | 简体中文 |
 | --- | --- | --- |
@@ -117,22 +632,132 @@ Observed read-only on a logged-out Gemini.app window (`probe-ax --outline`):
 | Heading (`LOGIN_WELCOME_MESSAGE`) | `Welcome to Gemini` | `欢迎使用 Gemini` |
 | Button (`LOGIN_BUTTON_TITLE`) | `Sign in` | `登录` |
 | Button (`CREATE_ACCOUNT_LINK_TITLE`) | `Create account` | `创建账号` |
+| Access denied (`LOGIN_ACCESS_DENIED_TITLE`) | `Gemini isn’t available for this account` | `此账号无法使用 Gemini` |
 
-There is no composer (`AXTextArea`) on this screen. `LiveGeminiAXDriver` checks for it before
-creating a task, so dispatch fails fast with `Gemini.app 尚未登录…` instead of the generic
-`新建对话后没有进入可输入状态`. `doctor` reports `登录: 未登录` and `ready: false`.
+There is no composer (`AXTextArea`) on the signed-out screen. `LiveGeminiAXDriver` checks for it before creating a task, so dispatch fails fast with `Gemini.app 尚未登录…` instead of the generic `新建对话后没有进入可输入状态`. `doctor` reports `登录: 未登录` and `ready: false`.
 
-## Control identifiers seen in the AX tree
+### 6.6 Generated image cards
 
-These are not localization keys.
+Live 1.159.4 generated-image chrome. Identifiers and action names only; no prompt text, chat ids, or image bytes.
 
-| AXIdentifier | Role | Meaning |
+| Item | Value |
+| --- | --- |
+| Card | `AXButton`, `AXIdentifier` prefix `tab_stop_rich_image_card_` (example shape `tab_stop_rich_image_card_0`) |
+| Fallback id | prefix `rich_image_card_` |
+| `AXDescription` | image prompt / description placeholder `<image-prompt>` |
+| Related ids | `rich_image_*`, `image_gen_overlay_*` |
+
+`AXActionNames` on the card are SwiftUI custom actions with literal newline separators. `AXUIElementCopyActionDescription` returns the localized label. Observed English names:
+
+| Raw action shape | `AXUIElementCopyActionDescription` |
+| --- | --- |
+| `Name:Copy image\nTarget:0x0\nSelector:(null)` | `Copy image` |
+| `Name:Download image\nTarget:0x0\nSelector:(null)` | `Download image` |
+| `Name:Share image\nTarget:0x0\nSelector:(null)` | `Share image` |
+| `Name:Animate image\nTarget:0x0\nSelector:(null)` | `Animate image` |
+| `Name:Edit image\nTarget:0x0\nSelector:(null)` | `Edit image` |
+
+The card exposes 9 custom actions in total; the remaining names follow the same `Name:…\nTarget:0x0\nSelector:(null)` pattern. Chinese UI uses `复制图片` for the copy action.
+
+#### DB-addressed localization strategy
+
+Image cards are located deterministically from the database, never guessed from screen coordinates:
+
+1. **Compute `DBImageAddress` from `ChatInfo2.store`:** `chatUUID`, `assistantTurnOrdinal`, `imageIndexInMessage`, `conversationImageIndex`, and `totalConversationImages`.
+2. **Verify active chat in sidebar:** confirm `sidebar.conversation.<chatUUID>` is selected before touching any card in the content pane.
+3. **Scope to the chat `AXScrollArea` in pure AX tree order:** collect `tab_stop_rich_image_card_*` (fallback `rich_image_card_*`) strictly in AX tree traversal order. **Never** sort or filter by `AXButton.frame.maxY` because off-screen virtualized buttons collapse to `(0, 1080, 0, 0)`.
+4. **Fail closed if AX lags DB:** if the AX card count has not caught up to the DB total (`totalConversationImages` / target index), abort and defer instead of copying the wrong image.
+5. **Pure-background actuation:** use AX strictly to invoke `Name:Copy image` on the resolved card while Gemini.app stays in the background.
+
+#### Background copy (no activation)
+
+Measured live with a zero-activation probe while another app stayed frontmost; Gemini.app never became frontmost during or after the copy:
+
+| Observation | Result |
+| --- | --- |
+| `AXUIElementPerformAction(card, "Name:Copy image\nTarget:0x0\nSelector:(null)")` | `kAXErrorSuccess` with Gemini.app in the background |
+| Cached image | full-resolution TIFF on `NSPasteboard.general` in ~105 ms |
+| First uncached image | Gemini runs `DownloadGeneratedImage` first; the pasteboard changes after ~6–13 s |
+| Window focus | unchanged; `frontmostApplication` is the same non-Gemini app before and after |
+
+`AXUIElementPerformAction(card, rawCopyImageAction)` is the sanctioned way to place the full-resolution image on `NSPasteboard.general`, and it works in pure background. The driver performs it once, retries once after ~200 ms only when the call itself returns non-`.success` and the pasteboard still has not changed, and then polls `NSPasteboard.changeCount` for the whole remaining export deadline (default 15 s) so the first uncached RPC completes without activating Gemini.app. Neither the retry nor the poll activates anything; the only focus interaction is a defensive `preservingFocus` wrapper around the short action call. The user pasteboard is snapshotted before the copy and restored only when the snapshot was complete (`isComplete`) and this export was its sole writer. If another app writes the pasteboard (`changeCount > snapshot + 1`), the export aborts early without overwriting the user's clipboard.
+
+### 6.7 Input image attachment (pure background, R2-Exp)
+
+Measured live on `Gemini.app` `1.159.4` while keeping `isActive=false` and another app frontmost:
+
+| Method | Background behavior | Verdict |
 | --- | --- | --- |
-| `stop_button` | AXButton | Generation still running. Label `Stop` / `停止`. |
-| `copy-button` | AXButton | `Copy response` on the assistant row. |
-| `thumb-up-unselected` / `thumb-down-unselected` | AXButton | Good / Bad response. |
-| `tab_stop_Allow` / `tab_stop_Cancel` / `tab_stop_Skip` | AXButton | Card decisions. Chinese builds use `tab_stop_允许`, `tab_stop_取消`, `tab_stop_跳过`, `tab_stop_拒绝`. |
-| `code-widget-…` | AXButton | Code block. The fenced Markdown is `AXDescription`, not the short `AXValue`. |
-| `sidebar.conversation.<ZCHATUUID>` | AXButton | Sidebar row. The suffix is `ZCHATUUID`. |
+| **A.** Menu bar `Edit -> Paste` (`paste:`) | `AXEnabled=false` in background | Rejected |
+| **B.** Menu bar `Edit -> Paste and Match Style` (`menuAction:`) | No-op in background | Rejected |
+| **C.** `CGEvent` `Cmd+V` via `postToPid` | Ignored in background | Rejected |
+| **D.** `Attach -> Files` | Opens `open-panel` without focus steal, but `Cmd+Shift+G` fails in background | Rejected |
+| **E.** Composer `AXTextArea` **`AXShowMenu`** → floating `AXMenu` → `AXPress` **`Paste`** (`AXIdentifier == "_NS:29"`, fallback title `"Paste"` / `"粘贴"`) | **403–458 ms**, zero focus steal (`isActive=false`, frontmost unchanged); works for `public.file-url` (preserves exact filename in `AXHelp`), `public.png`, `public.tiff`, and multi-image sequences | **Adopted** |
 
-Answer text is the `AXGroup` `AXDescription` when that string is real Markdown. When the description is empty, the same words are on the sibling `AXStaticText` (`AXValue` keeps the characters, `AXDescription` keeps `**` markers). Fold controls are `AXButton` values `Collapsed` / `Expanded` / `已收起` / `已展开`.
+Key hierarchy & timing details for Method E:
+
+- **Composer container hops:** active chat exposes the composer `AXHostingView` at **`hop 2`** above the composer `AXTextArea`; `"New chat"` Task mode inserts an `AXScrollArea` at `hop 2`, placing `AXHostingView` at **`hop 3`**. Image input scans up to `hop 3` while skipping `AXMenu` / `AXMenuItem` / `AXMenuBar` / `AXRow` / `AXOutline`.
+- **`AXShowMenu` blocks until dismissed:** dispatch `AXShowMenu` asynchronously on a background queue (same pattern as `connectFolderMenu`), poll `AXApplication` for the floating `AXMenu`, match `AXIdentifier == "_NS:29"` or title `"Paste"` / `"粘贴"`, and `AXPress` it (calling `AXCancel` on menu if Paste is missing or disabled).
+- **Attachment strip & chip selectors:** the attachment strip lives inside an `AXScrollArea` above the composer. Active uploads show `AXBusyIndicator`; settled chips are `AXButton`s with `AXDescription` matching `"Preview attachment"` / `"预览附件"` or a custom action matching `"Remove attachment"` / `"移除附件"`.
+- **Upload gating & image-only send:** wait for zero `AXBusyIndicator`s after pasting all attachments (up to 12 s). For image-only submissions (`prompt` empty), wait for `send_button` `AXEnabled == true` (up to 10 s) and press `send_button`.
+- **Clipboard safety:** reuse `ImageExportSupport.clipboardLock`, `snapshotPasteboard`, `shouldRestorePasteboard`, and `restorePasteboard`. Restore only when `isComplete`, `NSPasteboard.general.changeCount == lastExpectedChangeCount` (sole writer), and no foreign pasteboard write occurred. Abort before `clearContents()` if `changeCount` changed unexpectedly.
+- **Focus:** `kAXFocusedAttribute` write on the composer is **not** used (omitted); `AXShowMenu` does not require keyboard focus.
+- **Chip scan:** prefer composer's direct container (`hop 2`) before `hop 3` when counting attachment chips.
+
+---
+
+## 7. Engineering quick reference
+
+### 7.1 Stable selectors vs locale-dependent labels
+
+| Target | Stable selector | Locale-dependent fallback | Notes |
+| --- | --- | --- | --- |
+| Main window | `AXSubrole=AXStandardWindow` and identifier ≠ `open-panel` and ≠ `janus.sidebarSearchSheet` | title prefix `Gemini` | Skip search sheet and open panel. |
+| Sidebar expanded | `AXOutline` desc `Sidebar` **or** `sidebar_header_search` | — | See §2.4. |
+| Sidebar collapsed | no outline **and** `sidebar_toggle` under `AXToolbar` | — | See §2.4. |
+| Toggle sidebar | `sidebar_toggle` | `Toggle Sidebar` / `打开/关闭边栏`; menu `⌃⌘S` | Identifier survives collapse. |
+| Search chats | `sidebar_header_search` or sheet ids | `Search` / `搜索`; menu `⇧⌘F` | `⌘F` is in-chat find. |
+| Conversation | `sidebar.conversation.<uuid>` | — | UUID is the stable key. |
+| Current conversation | button `AXSelected` | window title | `AXSelectedRows` was empty. |
+| New chat | menu `⇧⌘O` | `New chat` / `发起新对话` | |
+| Agent surface | menu `⇧⌘X`; sidebar `Agent` `AXSelected` | `Agent` | |
+| Chat vs Task | composer placeholder | `Ask Gemini` vs `What’s next?` | `chat-input-mode-assign` absent live. |
+| Model | `tab_stop_model_selector` | `<model>, Choose model`; menu `⇧⌘]` / `⇧⌘[` | |
+| Composer | lowest `AXTextArea` whose description matches §5.3 | help mentions Gemini / `@` | Ignore code `AXTextArea`s. |
+| Send / Stop | `send_button` / `stop_button` | `Send` / `Stop` / `Stop response` | Absent when idle. |
+| Copy answer | `copy-button` + `Copy response` | `复制回答` | `Copy table` is a different button with the same id. |
+| Folder attached | help `Remove this selection` | `移除此选择` | Chip label is the folder name. |
+| Approval allow/deny | `tab_stop_*` ids | exact Allow/Cancel labels | Whole-label match. |
+
+### 7.2 What disappears or degrades
+
+| Condition | Effect |
+| --- | --- |
+| Sidebar collapsed | Outline, `sidebar_header_search`, conversation rows, task filter, and sidebar scroll bar vanish. `sidebar_toggle` moves to the toolbar. |
+| Window in background | Read-only AX still works. `AXShowMenu` may fail with `kAXErrorCannotComplete` until the app is active. Many Edit/Window menu items report `AXEnabled=false`. |
+| Window minimized | Same as background, plus content frames may be empty. |
+| Virtualized row off-screen | Element stays in the tree; frame becomes `0×0`. Pressing it is unreliable. |
+| Composer empty / idle | `send_button` and `stop_button` absent. |
+| Flatter AX snapshot | Model selector, `copy-button`, and table rows may be missing; alternate `your_gemini_*` ids appear; composer `AXUnknown` nodes are childless. |
+| Search sheet open | A second `AXStandardWindow` (`janus.sidebarSearchSheet`) becomes `AXMain`. Main-window pickers must skip that identifier. |
+| Signed out | No composer; auth buttons only. |
+
+### 7.3 Fallback priority for automation
+
+Focus-safe order: read first, act only when the identifier is missing, restore any temporary UI state.
+
+1. **Bundle + process.** `com.google.GeminiMacOS`, `AXIsProcessTrusted`. If AX is unavailable, stop and report; do not bypass TCC.
+2. **Main window.** Standard window, not `open-panel`, not `janus.sidebarSearchSheet`, height above the minimum.
+3. **Signed-in check.** Composer `AXTextArea` present; otherwise treat as signed-out.
+4. **Sidebar state.** §2.4 predicates. If a conversation row is required and the sidebar is collapsed, expand with `sidebar_toggle` or `⌃⌘S`, then restore the original expanded/collapsed state.
+5. **Target chat.** `sidebar.conversation.<uuid>`. If the frame is `0×0`, scroll the sidebar bar, then restore the original `AXValue`.
+6. **Mode.** Composer placeholder + folder/screen chips. Use `File → Agent` / `View → Switch to Chat` only when the surface must change.
+7. **Model.** Read `tab_stop_model_selector` description; cycle with `Next Model` / `Previous Model` if needed.
+8. **Write prompt.** Set composer value; send with `send_button` or Return. Do not send during a documentation probe.
+9. **Wait.** `stop_button` present ⇒ still generating. Exact waiting/needs-input strings ⇒ hold the turn. Disclaimer and backup banners are noise.
+10. **Read answer.** Assistant `AXTableRow` / `AXGroup` description, skipping noise in §6.4.
+11. **Cards.** Detection & payload come 100% from DB (`f19.f1.f24` + `f31.f5.f1 = 2`); after user decision, AX acts purely as a background click actuator matching `tab_stop_*` or localized/shortcut-suffixed labels (`Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`).
+12. **Locale labels.** Use only after identifiers fail. Prefer English and 简体中文 pairs from this catalog.
+13. **Menus.** Prefer menu actions for New Chat, model cycle, sidebar, and search when chrome identifiers are missing.
+
+Never use conversation titles, window-title suffixes, or message text as selectors.

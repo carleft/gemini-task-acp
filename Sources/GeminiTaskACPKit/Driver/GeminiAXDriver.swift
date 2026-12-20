@@ -6,34 +6,29 @@ import Foundation
 final class LiveGeminiAXDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.20
     let fastPollInterval: TimeInterval = 0.10
+    var supportsAXImageExport: Bool { true }
     static let signInMessage = "Gemini.app 尚未登录。请先打开 Gemini 并登录，再重试。"
     static let modelProbeTTL: TimeInterval = 5
-    let tailRowLimit = 4
     let queue = DispatchQueue(label: "gemini-task-acp.ax")
     let marker = DispatchSpecificKey<Bool>()
-    let replySourceMode: ReplySourceMode
-    let dbThoughtsEnabled: Bool
     let keystore: KeyProviding
     let chatStore: PersistentChatStore
     let decryptor: ChatMessageDecryptor
-    let eventMonitor = AXEventMonitor()
+    let sessions: SessionStore?
+    let eventMonitor = WALEventSignal()
     lazy var walWatcher = WALWatcher { [weak self] in
         self?.eventMonitor.signal()
     }
     var watchedStorePath = ""
     var baselines: [String: TurnBaseline] = [:]
-    var baselineRows: [String: AXUIElement] = [:]
-    var followUps: [String: FollowUpGate] = [:]
     var turnReplyStates: [String: TurnReplyState] = [:]
-    var submittedPrompts: [String: [String]] = [:]
     var sessionRecency: [String] = []
     static let maxCachedSessions = 64
     var armedBaseline: TurnBaseline?
-    var armedBaselineRow: AXUIElement?
     var renameError = ""
     var lastObservedGeneration: UInt64 = 0
-    var promptEnvelope: (String) -> Bool = MessageExtractor.defaultPromptEnvelope
     var cache = AXCache()
+    var lastImageExportDiagnostics = ""
 
     struct AXCache {
         var pid: pid_t = 0
@@ -53,14 +48,14 @@ final class LiveGeminiAXDriver: AgentDriver {
         var cachedAvailableModelsAt: TimeInterval = 0
         var selectedChatUUID = ""
         var selectedSidebarButton: AXUIElement?
-        var lastRowCount = -1
-        var lastTailRows: [AXUIElement] = []
-        var didInitialScroll = false
         var backupChecksRemaining = 0
         var warnedHidden = false
         var prewarmedAt: TimeInterval = 0
         var prewarmedMountDir = ""
         var prewarmedModel = ""
+        var prewarmedLatestUUID = ""
+        var prewarmedChatUUID = ""
+        var prewarmBeforeSnapshot: NewChatStoreSnapshot?
         var lastObserveLogAt: TimeInterval = 0
 
         mutating func clearWindowRefs() {
@@ -75,10 +70,10 @@ final class LiveGeminiAXDriver: AgentDriver {
             modelButton = nil
             selectedChatUUID = ""
             selectedSidebarButton = nil
-            lastRowCount = -1
-            lastTailRows = []
-            didInitialScroll = false
             prewarmedAt = 0
+            prewarmedLatestUUID = ""
+            prewarmedChatUUID = ""
+            prewarmBeforeSnapshot = nil
         }
 
         mutating func clearConversationRefs() {
@@ -89,50 +84,34 @@ final class LiveGeminiAXDriver: AgentDriver {
             stopButton = nil
             modelButton = nil
             cachedModelName = nil
-            lastRowCount = -1
-            lastTailRows = []
-            didInitialScroll = false
             backupChecksRemaining = 2
             warnedHidden = false
             prewarmedAt = 0
+            prewarmedLatestUUID = ""
+            prewarmedChatUUID = ""
+            prewarmBeforeSnapshot = nil
+        }
+
+        mutating func clearPrewarmBinding() {
+            prewarmedChatUUID = ""
+            prewarmBeforeSnapshot = nil
         }
     }
 
     init(
-        replySourceMode: ReplySourceMode = RuntimeConfig.replySource(),
         keystore: KeyProviding = ArgoKeystore(allowInteraction: RuntimeConfig.keychainInteractionAllowed()),
         chatStore: PersistentChatStore = PersistentChatStore(),
-        dbThoughtsEnabled: Bool = RuntimeConfig.dbThoughtsEnabled()
+        sessions: SessionStore? = nil
     ) {
-        self.replySourceMode = replySourceMode
-        self.dbThoughtsEnabled = dbThoughtsEnabled
         self.keystore = keystore
         self.chatStore = chatStore
+        self.sessions = sessions
         self.decryptor = ChatMessageDecryptor(
             chatStore: chatStore,
             keystore: keystore,
-            aliasProvider: { AccountResolver.resolveStore().alias },
-            dbThoughtsEnabled: dbThoughtsEnabled
+            aliasProvider: { AccountResolver.resolveStore().alias }
         )
         queue.setSpecific(key: marker, value: true)
-    }
-
-    /// Lightweight AX is only safe once DB thoughts can replace the AX thought scrape.
-    static func shouldUseLightweightAX(
-        mode: ReplySourceMode,
-        dbThoughtsEnabled: Bool,
-        baselineValid: Bool,
-        emittedFromDB: Bool
-    ) -> Bool {
-        guard dbThoughtsEnabled, baselineValid else { return false }
-        switch mode {
-        case .db:
-            return true
-        case .auto:
-            return emittedFromDB
-        case .ax:
-            return false
-        }
     }
 
     deinit {
@@ -162,7 +141,25 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
-        try sync { try submitImpl(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model, prompt: prompt) }
+        try submit(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model, prompt: prompt, attachments: [])
+    }
+
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment]
+    ) throws -> String {
+        try sync {
+            try submitImpl(
+                existingChatUUID: existingChatUUID,
+                mountDir: mountDir,
+                model: model,
+                prompt: prompt,
+                attachments: attachments
+            )
+        }
     }
 
     func observation(chatUUID: String) -> TurnObservation {
@@ -178,7 +175,6 @@ final class LiveGeminiAXDriver: AgentDriver {
         sync {
             cache.stopButton = nil
             cache.warnedHidden = false
-            eventMonitor.detach()
         }
     }
 
@@ -192,12 +188,8 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
     }
 
-    func resolveToolCard(allow: Bool) -> Bool {
-        sync { resolveToolImpl(allow: allow) }
-    }
-
-    func setPromptEnvelopeMatcher(_ matcher: @escaping (String) -> Bool) {
-        sync { promptEnvelope = matcher }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        sync { resolveToolImpl(chatUUID: chatUUID, allow: allow, expected: expected) }
     }
 
     func stopConversation(chatUUID: String) -> Bool {
@@ -206,32 +198,84 @@ final class LiveGeminiAXDriver: AgentDriver {
             if !chatUUID.isEmpty {
                 _ = try? focusImpl(chatUUID)
             }
-            return stopImpl()
+            return preservingFocus("stopConversation") { stopImpl() }
         }
     }
 
     func renameConversation(chatUUID: String, title: String) -> Bool {
-        sync { renameImpl(chatUUID: chatUUID, title: title) }
+        sync {
+            preservingFocus("renameConversation", settleMs: 60) {
+                renameImpl(chatUUID: chatUUID, title: title)
+            }
+        }
     }
 
     func renameFailure() -> String {
         sync { renameError }
     }
 
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        exportGeneratedImage(
+            chatUUID: chatUUID,
+            image: image,
+            excludedCardIdentifiers: excludedCardIdentifiers,
+            address: nil,
+            minConversationImageIndex: 0,
+            shouldCancel: shouldCancel
+        )
+    }
+
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        sync {
+            exportGeneratedImageImpl(
+                chatUUID: chatUUID,
+                image: image,
+                excludedCardIdentifiers: excludedCardIdentifiers,
+                address: address,
+                minConversationImageIndex: minConversationImageIndex,
+                shouldCancel: shouldCancel
+            )
+        }
+    }
+
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        sync { decryptor.computeImageAddress(chatUUID: chatUUID, messagePK: messagePK, imageSlotKey: imageSlotKey) }
+    }
+
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        sync { decryptor.conversationImageCount(chatUUID: chatUUID, upToInclusivePK: upToInclusivePK) }
+    }
+
+    func turnBaselineAssistantPK(chatUUID: String) -> Int64? {
+        sync { baselines[chatUUID]?.dbAssistantPK }
+    }
+
+    func lastImageExportLogFields() -> String {
+        sync { lastImageExportDiagnostics }
+    }
+
     func releaseSession(chatUUID: String) {
         guard !chatUUID.isEmpty else { return }
         sync {
             baselines.removeValue(forKey: chatUUID)
-            baselineRows.removeValue(forKey: chatUUID)
-            followUps.removeValue(forKey: chatUUID)
             turnReplyStates.removeValue(forKey: chatUUID)
             decryptor.release(chatUUID: chatUUID)
-            submittedPrompts.removeValue(forKey: chatUUID)
             sessionRecency.removeAll { $0 == chatUUID }
             if cache.selectedChatUUID == chatUUID {
                 cache.selectedChatUUID = ""
                 cache.selectedSidebarButton = nil
-                cache.lastTailRows = []
             }
         }
     }
@@ -243,9 +287,15 @@ final class LiveGeminiAXDriver: AgentDriver {
         return try queue.sync(execute: body)
     }
 
-    func submitImpl(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+    func submitImpl(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment] = []
+    ) throws -> String {
         let startedAt = CFAbsoluteTimeGetCurrent()
-        StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mount=\(mountDir)")
+        StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mount=\(mountDir) attachments=\(attachments.count)")
         let context = try requireApp()
         if signInScreenVisible(application: context.application, window: context.window) {
             throw DriverError(message: Self.signInMessage)
@@ -253,14 +303,28 @@ final class LiveGeminiAXDriver: AgentDriver {
         ensureWALWatch()
 
         if existingChatUUID.isEmpty {
-            let beforeStore = snapshotStoreBeforeNewChat()
-            let tNewTaskStart = CFAbsoluteTimeGetCurrent()
+            defer {
+                cache.prewarmedAt = 0
+                cache.clearPrewarmBinding()
+            }
             let reusedPrewarm = isPrewarmReusable(window: context.window)
+                && cache.prewarmBeforeSnapshot != nil
+            let beforeStore: StoreSnapshot
+            let prewarmedPlaceholderUUID: String?
+            if reusedPrewarm, let cached = cache.prewarmBeforeSnapshot {
+                beforeStore = try snapshotStoreBeforeNewChat(binding: cached)
+                prewarmedPlaceholderUUID = cache.prewarmedChatUUID.isEmpty ? nil : cache.prewarmedChatUUID
+            } else {
+                beforeStore = try snapshotStoreBeforeNewChat()
+                prewarmedPlaceholderUUID = nil
+            }
+            let tNewTaskStart = CFAbsoluteTimeGetCurrent()
             if reusedPrewarm {
                 StderrLog.write("reusing prewarmed blank task")
                 cache.prewarmedAt = 0
                 try ensureTaskFolderMatch(window: context.window, mountDir: mountDir)
             } else {
+                cache.clearPrewarmBinding()
                 try startNewTask(application: context.application, window: context.window, mountDir: mountDir)
             }
             let newTaskMs = Int(((CFAbsoluteTimeGetCurrent() - tNewTaskStart) * 1000).rounded())
@@ -288,22 +352,58 @@ final class LiveGeminiAXDriver: AgentDriver {
             try selectModelIfNeeded(application: context.application, window: window, target: model)
             let modelMs = Int(((CFAbsoluteTimeGetCurrent() - tModelStart) * 1000).rounded())
 
-            // Brand new task starts empty — no need to scroll or snapshot prior rows.
-            armedBaseline = .empty
-            armedBaselineRow = nil
+            // Brand new task starts empty — no prior assistant/user row to exclude,
+            // but still bind replies to the new user row and reject stale backfills.
+            armedBaseline = TurnBaseline(
+                assistantByteSize: 0,
+                requireNewUserRow: true,
+                turnStartedAt: Date().timeIntervalSince1970
+            )
 
             let tSendStart = CFAbsoluteTimeGetCurrent()
+            var attachedRoots: [AXUIElement] = []
+            var attachedBaseline = 0
+            var attachmentChipBaseline = 0
+            if !attachments.isEmpty {
+                if let (_, window) = cachedWindow(for: context.app),
+                   let composer = cachedComposer(in: window) {
+                    attachedRoots = composerAttachmentRoots(from: composer)
+                    attachedBaseline = countAttachmentChips(in: attachedRoots)
+                }
+                try attachImages(app: context.app, application: context.application, attachments: attachments)
+                if !attachedRoots.isEmpty {
+                    attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
+                }
+            }
             StderrLog.write("sending prompt")
-            try writeAndSend(app: context.app, application: context.application, prompt: prompt)
+            do {
+                try writeAndSend(
+                    app: context.app,
+                    application: context.application,
+                    prompt: prompt,
+                    hasAttachments: !attachments.isEmpty,
+                    attachmentRoots: attachedRoots,
+                    attachmentChipBaseline: attachmentChipBaseline
+                )
+            } catch {
+                if !attachments.isEmpty, !attachedRoots.isEmpty {
+                    bestEffortRemoveAddedChips(
+                        in: attachedRoots,
+                        baselineAtStart: attachedBaseline,
+                        count: attachments.count
+                    )
+                }
+                throw error
+            }
             let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
 
             let tUUIDStart = CFAbsoluteTimeGetCurrent()
             StderrLog.write("prompt sent, waiting for chat id")
             let captured = try captureChatUUID(
-                beforeRowID: beforeStore.maxRowID,
-                beforeIDs: beforeStore.recentIDs,
+                before: beforeStore.bindingSnapshot,
+                prewarmedPlaceholderUUID: prewarmedPlaceholderUUID,
                 previousLatest: beforeStore.latestUUID,
-                previousCount: beforeStore.latestCount
+                turnStartedAt: Date()
             )
             let uuidMs = Int(((CFAbsoluteTimeGetCurrent() - tUUIDStart) * 1000).rounded())
             if let reused = beforeStore.latestUUID,
@@ -312,7 +412,6 @@ final class LiveGeminiAXDriver: AgentDriver {
                 applyReusedExistingChatBaseline(chatUUID: captured, preSend: beforeStore)
             }
             commitBaseline(chatUUID: captured)
-            recordSubmittedPrompt(prompt, chatUUID: captured)
             cache.clearConversationRefs()
             cache.selectedChatUUID = captured
             cache.selectedSidebarButton = nil
@@ -322,278 +421,68 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
 
         let tFocusStart = CFAbsoluteTimeGetCurrent()
-        try focusImpl(existingChatUUID)
+        if !isSelectedChat(existingChatUUID, in: context.window) {
+            try focusImpl(existingChatUUID)
+        }
         let focusMs = Int(((CFAbsoluteTimeGetCurrent() - tFocusStart) * 1000).rounded())
         let focused = try refreshedWindow(context.app, context.application)
         let tModelStart = CFAbsoluteTimeGetCurrent()
         try selectModelIfNeeded(application: context.application, window: focused, target: model)
         let modelMs = Int(((CFAbsoluteTimeGetCurrent() - tModelStart) * 1000).rounded())
         let tBaseStart = CFAbsoluteTimeGetCurrent()
-        armBaseline(app: context.app, application: context.application, chatUUID: existingChatUUID)
+        armBaseline(chatUUID: existingChatUUID)
         let baseMs = Int(((CFAbsoluteTimeGetCurrent() - tBaseStart) * 1000).rounded())
         let tSendStart = CFAbsoluteTimeGetCurrent()
-        try writeAndSend(app: context.app, application: context.application, prompt: prompt)
+        var attachedRoots: [AXUIElement] = []
+        var attachedBaseline = 0
+        var attachmentChipBaseline = 0
+        if !attachments.isEmpty {
+            if let (_, window) = cachedWindow(for: context.app),
+               let composer = cachedComposer(in: window) {
+                attachedRoots = composerAttachmentRoots(from: composer)
+                attachedBaseline = countAttachmentChips(in: attachedRoots)
+            }
+            try attachImages(app: context.app, application: context.application, attachments: attachments)
+            if !attachedRoots.isEmpty {
+                attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
+            }
+        }
+        do {
+            try writeAndSend(
+                app: context.app,
+                application: context.application,
+                prompt: prompt,
+                hasAttachments: !attachments.isEmpty,
+                attachmentRoots: attachedRoots,
+                attachmentChipBaseline: attachmentChipBaseline
+            )
+        } catch {
+            if !attachments.isEmpty, !attachedRoots.isEmpty {
+                bestEffortRemoveAddedChips(
+                    in: attachedRoots,
+                    baselineAtStart: attachedBaseline,
+                    count: attachments.count
+                )
+            }
+            throw error
+        }
         let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
         commitBaseline(chatUUID: existingChatUUID)
-        recordSubmittedPrompt(prompt, chatUUID: existingChatUUID)
         cache.backupChecksRemaining = 2
-        cache.didInitialScroll = false
         let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
         StderrLog.write("followup sent timing total=\(totalMs)ms focus=\(focusMs)ms model=\(modelMs)ms baseline=\(baseMs)ms send=\(sendMs)ms")
         return existingChatUUID
     }
 
     func observationImpl(chatUUID: String) -> TurnObservation {
-        let obsStart = CFAbsoluteTimeGetCurrent()
         lastObservedGeneration = eventMonitor.currentGeneration()
         ensureWALWatch()
-        guard AXIsProcessTrusted(), let app = GeminiAX.runningApplication() else {
-            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "Gemini 不可用")
+        guard GeminiAX.runningApplication() != nil else {
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "Gemini.app 没有在运行")
         }
-        guard var (application, visible) = cachedWindow(for: app) else {
-            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "没有主窗口")
-        }
-        if (app.isHidden || axBool(visible, kAXMinimizedAttribute) == true) && !cache.warnedHidden {
-            cache.warnedHidden = true
-            StderrLog.write("warning: Gemini window is hidden or minimized; AX updates may stall")
-        }
-        if !chatUUID.isEmpty && !isSelectedChat(chatUUID, in: visible) {
-            _ = try? focusImpl(chatUUID)
-            guard let refreshed = cachedWindow(for: app) else {
-                return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "没有主窗口")
-            }
-            application = refreshed.application
-            visible = refreshed.window
-        }
-        let content = cachedContentContainer(in: visible)
-        if cache.backupChecksRemaining > 0 {
-            cache.backupChecksRemaining -= 1
-            _ = dismissBackupFast(in: content)
-        }
-
-        let baseline = baselines[chatUUID] ?? .empty
-        let replyState = turnReplyStates[chatUUID] ?? TurnReplyState()
-        if Self.shouldUseLightweightAX(
-            mode: replySourceMode,
-            dbThoughtsEnabled: dbThoughtsEnabled,
-            baselineValid: baseline.dbBaselineValid,
-            emittedFromDB: replyState.emittedFromDB
-        ) {
-            return observationLightweight(
-                chatUUID: chatUUID,
-                app: app,
-                application: application,
-                visible: visible,
-                content: content,
-                obsStart: obsStart
-            )
-        }
-
-        if !cache.didInitialScroll {
-            if scrollContentToBottomFast(window: visible, content: content) {
-                usleep(40_000)
-            }
-            cache.didInitialScroll = true
-        }
-
-        let ignoredPrompts = submittedPrompts[chatUUID] ?? []
-        let envelope = promptEnvelope
-        var live = MessageExtractor.liveTailSnapshot(
-            in: visible,
-            content: content,
-            tailLimit: tailRowLimit,
-            checkStop: false,
-            ignoredPrompts: ignoredPrompts,
-            promptEnvelope: envelope
-        )
-        if cache.lastRowCount >= 0 && live.snapshot.rowCount != cache.lastRowCount {
-            if scrollContentToBottomFast(window: visible, content: content) {
-                usleep(40_000)
-                live = MessageExtractor.liveTailSnapshot(
-                    in: visible,
-                    content: content,
-                    tailLimit: tailRowLimit,
-                    checkStop: false,
-                    ignoredPrompts: ignoredPrompts,
-                    promptEnvelope: envelope
-                )
-            }
-        }
-        cache.lastRowCount = live.snapshot.rowCount
-        cache.lastTailRows = live.tailRowElements
-
-        let snap = live.snapshot
-        let stopElement = findStopFast(in: visible, content: content)
-        let stopVisible = stopElement != nil
-        let meta = assistantMeta(chatUUID)
-        let baselineRow = baselineRows[chatUUID]
-        let isNewRow: Bool = {
-            guard let latest = live.latestRowElement, let prior = baselineRow else { return false }
-            return !axSame(latest, prior)
-        }()
-        var gate = followUps[chatUUID] ?? FollowUpGate()
-        let view = gate.observe(baseline: baseline, sample: FollowUpSample(
-            answerText: snap.turn.answerText,
-            thoughtText: snap.turn.thoughtText,
-            rowCount: snap.rowCount,
-            assistantIndex: meta.index,
-            assistantByteSize: meta.byteSize,
-            stopVisible: stopVisible,
-            hasCopyResponse: snap.turn.hasCopyResponse,
-            copyRowCount: snap.copyRowCount,
-            isNewRow: isNewRow
-        ))
-        if !chatUUID.isEmpty {
-            followUps[chatUUID] = gate
-            touchSession(chatUUID)
-        }
-        let approval = snap.approval ?? findSheetToolCard(in: visible)?.request
-
-        let scrollArea = cachedScrollBar(in: visible, content: content).area
-        eventMonitor.updateTargets(
-            pid: app.processIdentifier,
-            application: application,
-            window: visible,
-            scrollArea: scrollArea,
-            stopButton: stopElement
-        )
-
-        let obsMs = Int(((CFAbsoluteTimeGetCurrent() - obsStart) * 1000).rounded())
-        let now = CFAbsoluteTimeGetCurrent()
-        if now - cache.lastObserveLogAt >= 2 {
-            cache.lastObserveLogAt = now
-            StderrLog.write("observe ms=\(obsMs) rows=\(snap.rowCount) parsed=\(live.parsedRowCount) stop=\(stopVisible) copy=\(snap.turn.hasCopyResponse)")
-        }
-
-        let axObservation = TurnObservation(
-            thoughtText: view.thoughtText,
-            markdown: view.markdown,
-            hasCopyResponse: snap.turn.hasCopyResponse,
-            stopVisible: stopVisible,
-            byteSize: meta.byteSize,
-            approval: approval,
-            waitingForInput: snap.turn.waitingForInput,
-            blocksFinish: view.blocksFinish,
-            error: nil,
-            replyFromDB: false,
-            dbDiagnostic: nil
-        )
-        return dbAwareObservation(
-            chatUUID: chatUUID,
-            axObservation: axObservation,
-            thoughtText: view.thoughtText,
-            stopVisible: stopVisible,
-            approval: approval,
-            waitingForInput: snap.turn.waitingForInput,
-            metaByteSize: meta.byteSize
-        )
-    }
-
-    /// DB-backed control plane: skip Markdown/fold AX parsing and feed only stop/approval/waiting.
-    private func observationLightweight(
-        chatUUID: String,
-        app: NSRunningApplication,
-        application: AXUIElement,
-        visible: AXUIElement,
-        content: AXUIElement,
-        obsStart: TimeInterval
-    ) -> TurnObservation {
-        let previousConsent = turnReplyStates[chatUUID]?.lastDBSnapshot?.hasToolConsentBlock == true
-        if !cache.didInitialScroll || previousConsent {
-            if scrollContentToBottomFast(window: visible, content: content) {
-                usleep(40_000)
-            }
-            cache.didInitialScroll = true
-        }
-
-        var control = lightweightControlSnapshot(
-            in: visible,
-            content: content,
-            tailLimit: tailRowLimit
-        )
-        if cache.lastRowCount >= 0 && control.rowCount != cache.lastRowCount {
-            if scrollContentToBottomFast(window: visible, content: content) {
-                usleep(40_000)
-            }
-            control = lightweightControlSnapshot(
-                in: visible,
-                content: content,
-                tailLimit: tailRowLimit
-            )
-        }
-        cache.lastRowCount = control.rowCount
-        cache.lastTailRows = control.tailRowElements
-
-        let stopElement = findStopFast(in: visible, content: content)
-        let stopVisible = stopElement != nil
-        let meta = assistantMeta(chatUUID)
+        let observation = dbAwareObservation(chatUUID: chatUUID)
         if !chatUUID.isEmpty {
             touchSession(chatUUID)
-        }
-
-        let scrollArea = cachedScrollBar(in: visible, content: content).area
-        eventMonitor.updateTargets(
-            pid: app.processIdentifier,
-            application: application,
-            window: visible,
-            scrollArea: scrollArea,
-            stopButton: stopElement
-        )
-
-        let obsMs = Int(((CFAbsoluteTimeGetCurrent() - obsStart) * 1000).rounded())
-        let now = CFAbsoluteTimeGetCurrent()
-        if now - cache.lastObserveLogAt >= 2 {
-            cache.lastObserveLogAt = now
-            StderrLog.write("observe ms=\(obsMs) rows=\(control.rowCount) parsed=0 stop=\(stopVisible) copy=false lightweight=1")
-        }
-
-        var approval = control.approval
-        if approval == nil && previousConsent {
-            approval = findToolCard(in: visible)?.request
-        }
-
-        let axObservation = TurnObservation(
-            thoughtText: "",
-            markdown: "",
-            hasCopyResponse: false,
-            stopVisible: stopVisible,
-            byteSize: meta.byteSize,
-            approval: approval,
-            waitingForInput: control.waitingForInput,
-            blocksFinish: false,
-            error: nil,
-            replyFromDB: false,
-            dbDiagnostic: nil,
-            lightweightAX: true
-        )
-        let observation = dbAwareObservation(
-            chatUUID: chatUUID,
-            axObservation: axObservation,
-            thoughtText: "",
-            stopVisible: stopVisible,
-            approval: approval,
-            waitingForInput: control.waitingForInput,
-            metaByteSize: meta.byteSize
-        )
-        if observation.approval == nil {
-            let currentConsent = turnReplyStates[chatUUID]?.lastDBSnapshot?.hasToolConsentBlock == true
-            if previousConsent || currentConsent, let fallback = findToolCard(in: visible)?.request {
-                return TurnObservation(
-                    thoughtText: observation.thoughtText,
-                    markdown: observation.markdown,
-                    hasCopyResponse: observation.hasCopyResponse,
-                    stopVisible: observation.stopVisible,
-                    byteSize: observation.byteSize,
-                    approval: fallback,
-                    waitingForInput: observation.waitingForInput,
-                    blocksFinish: observation.blocksFinish,
-                    error: observation.error,
-                    replyFromDB: observation.replyFromDB,
-                    dbDiagnostic: observation.dbDiagnostic,
-                    dbCompletion: observation.dbCompletion,
-                    lightweightAX: observation.lightweightAX
-                )
-            }
         }
         return observation
     }
@@ -602,7 +491,7 @@ final class LiveGeminiAXDriver: AgentDriver {
         chatUUID: String? = nil,
         allowInteraction: Bool = RuntimeConfig.keychainInteractionAllowed()
     ) -> DecryptCheckReport {
-        decryptor.checkDecrypt(chatUUID: chatUUID, mode: replySourceMode, allowInteraction: allowInteraction)
+        decryptor.checkDecrypt(chatUUID: chatUUID, allowInteraction: allowInteraction)
     }
 
     func ensureWALWatch() {
@@ -613,68 +502,52 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
     }
 
-    func dbAwareObservation(
-        chatUUID: String,
-        axObservation: TurnObservation,
-        thoughtText: String,
-        stopVisible: Bool,
-        approval: ApprovalRequest?,
-        waitingForInput: Bool,
-        metaByteSize: Int
-    ) -> TurnObservation {
+    func dbAwareObservation(chatUUID: String) -> TurnObservation {
         var state = turnReplyStates[chatUUID] ?? TurnReplyState()
-        if replySourceMode == .ax || state.lockedToAX {
+        let baseline = baselines[chatUUID] ?? .empty
+        if !baseline.dbBaselineValid {
+            let err = TurnObservation(
+                markdown: "",
+                stopVisible: true,
+                byteSize: baseline.assistantByteSize,
+                blocksFinish: true,
+                error: "DB 基线无效，无法安全读取会话历史",
+                replyFromDB: true,
+                dbDiagnostic: "invalid-baseline",
+                dbCompletion: .streaming
+            )
             if !chatUUID.isEmpty {
                 turnReplyStates[chatUUID] = state
             }
-            return axObservation
-        }
-        let baseline = baselines[chatUUID] ?? .empty
-        if !baseline.dbBaselineValid {
-            if replySourceMode == .auto && !state.lockedToAX {
-                state.lockedToAX = true
-                if !chatUUID.isEmpty {
-                    turnReplyStates[chatUUID] = state
-                }
-                return axObservation
-            }
-            if replySourceMode == .db {
-                let err = TurnObservation(
-                    thoughtText: thoughtText,
-                    markdown: "",
-                    hasCopyResponse: axObservation.hasCopyResponse,
-                    stopVisible: stopVisible,
-                    byteSize: baseline.assistantByteSize,
-                    approval: approval,
-                    waitingForInput: waitingForInput,
-                    blocksFinish: true,
-                    error: "DB 基线无效，无法安全读取会话历史",
-                    replyFromDB: true,
-                    dbDiagnostic: "invalid-baseline"
-                )
-                if !chatUUID.isEmpty {
-                    turnReplyStates[chatUUID] = state
-                }
-                return err
-            }
+            return err
         }
         let result = decryptor.readLatestReply(
             chatUUID: chatUUID,
             afterIndex: baseline.dbAssistantIndex,
-            excludingPK: baseline.dbAssistantPK
+            excludingPK: baseline.dbAssistantPK,
+            afterUserIndex: baseline.dbUserIndex,
+            excludingUserPK: baseline.dbUserPK,
+            requireNewUserRow: baseline.requireNewUserRow,
+            turnStartedAt: baseline.turnStartedAt
         )
+        let readUserRowConfirmed: Bool
+        if case .noNewRow(let confirmed) = result {
+            readUserRowConfirmed = confirmed
+        } else {
+            readUserRowConfirmed = false
+        }
+        let userRowConfirmed = state.userRowConfirmed
+            || readUserRowConfirmed
+            || confirmedUserRow(chatUUID: chatUUID, baseline: baseline)
+        let turnStartedAtAbsolute = baseline.turnStartedAt.map {
+            $0 - Date.timeIntervalBetween1970AndReferenceDate
+        }
         let observation = DBTurnCoordinator.observation(
-            mode: replySourceMode,
             state: &state,
             result: result,
-            thoughtText: thoughtText,
-            stopVisible: stopVisible,
-            approval: approval,
-            waitingForInput: waitingForInput,
-            metaByteSize: metaByteSize,
             baselineByteSize: baseline.assistantByteSize,
-            axFallback: axObservation,
-            dbThoughtsEnabled: dbThoughtsEnabled
+            userRowConfirmed: userRowConfirmed,
+            turnStartedAt: turnStartedAtAbsolute
         )
         if !chatUUID.isEmpty {
             turnReplyStates[chatUUID] = state
@@ -682,126 +555,95 @@ final class LiveGeminiAXDriver: AgentDriver {
         return observation
     }
 
-    /// Scroll the message list to the tail, then record the last assistant reply and the store cursor.
-    func armBaseline(app: NSRunningApplication, application: AXUIElement, chatUUID: String) {
-        guard let (_, window) = cachedWindow(for: app) else {
-            armedBaseline = .empty
-            armedBaselineRow = nil
-            return
-        }
-        let content = cachedContentContainer(in: window)
-        if scrollContentToBottomFast(window: window, content: content) {
-            usleep(40_000)
-        }
-        let skipAXSnapshot = replySourceMode == .db && dbThoughtsEnabled
-        let live: LiveMessageSnapshot?
-        if skipAXSnapshot {
-            live = nil
-        } else {
-            live = MessageExtractor.liveTailSnapshot(
-                in: window,
-                content: content,
-                tailLimit: tailRowLimit,
-                checkStop: false,
-                ignoredPrompts: submittedPrompts[chatUUID] ?? [],
-                promptEnvelope: promptEnvelope
-            )
-        }
-        let snap = live?.snapshot
+    /// Record the last assistant and user store cursors. Zero AX calls and zero scrolling.
+    func armBaseline(chatUUID: String) {
         let meta = assistantMeta(chatUUID)
         let prior = baselines[chatUUID]
         var dbIndex: Int?
         var dbPK: Int64?
+        var dbUserIndex: Int?
+        var dbUserPK: Int64?
         var dbValid = true
-        switch latestAssistantDBMeta(chatUUID) {
-        case .success(let dbMeta):
-            dbIndex = dbMeta?.messageIndex
-            dbPK = dbMeta?.pk
+        switch latestTurnDBMetas(chatUUID) {
+        case .success(let pair):
+            dbIndex = pair.assistant?.messageIndex
+            dbPK = pair.assistant?.pk
+            dbUserIndex = pair.user?.messageIndex
+            dbUserPK = pair.user?.pk
         case .failure:
             if let prior, prior.dbBaselineValid {
                 dbIndex = prior.dbAssistantIndex
                 dbPK = prior.dbAssistantPK
+                dbUserIndex = prior.dbUserIndex
+                dbUserPK = prior.dbUserPK
                 dbValid = true
             } else {
                 dbValid = false
             }
         }
         let baseline = TurnBaseline(
-            answerText: (replySourceMode == .db || skipAXSnapshot) ? "" : (snap?.turn.answerText ?? ""),
-            thoughtText: skipAXSnapshot ? "" : (snap?.turn.thoughtText ?? ""),
-            rowCount: snap?.rowCount ?? 0,
-            assistantIndex: meta.index,
             assistantByteSize: meta.byteSize,
-            copyRowCount: snap?.copyRowCount ?? 0,
             dbAssistantIndex: dbIndex,
             dbAssistantPK: dbPK,
+            dbUserIndex: dbUserIndex,
+            dbUserPK: dbUserPK,
+            requireNewUserRow: true,
+            turnStartedAt: Date().timeIntervalSince1970,
             dbBaselineValid: dbValid
         )
         armedBaseline = baseline
-        armedBaselineRow = live?.latestRowElement
-        cache.lastRowCount = snap?.rowCount ?? cache.lastRowCount
-        StderrLog.write("baseline rows=\(baseline.rowCount) copy=\(baseline.copyRowCount) answer=\(baseline.answerText.count) index=\(baseline.assistantIndex) bytes=\(baseline.assistantByteSize) dbIndex=\(baseline.dbAssistantIndex.map(String.init) ?? "-") dbPK=\(baseline.dbAssistantPK.map(String.init) ?? "-")")
+        StderrLog.write("baseline bytes=\(baseline.assistantByteSize) dbIndex=\(baseline.dbAssistantIndex.map(String.init) ?? "-") dbPK=\(baseline.dbAssistantPK.map(String.init) ?? "-") userIndex=\(baseline.dbUserIndex.map(String.init) ?? "-") userPK=\(baseline.dbUserPK.map(String.init) ?? "-")")
     }
 
-    func latestAssistantDBMeta(_ chatUUID: String) -> Result<AssistantMessageMeta?, Error> {
-        guard !chatUUID.isEmpty else { return .success(nil) }
+    func latestTurnDBMetas(_ chatUUID: String) -> Result<(assistant: AssistantMessageMeta?, user: MessageMeta?), Error> {
+        guard !chatUUID.isEmpty else { return .success((nil, nil)) }
         do {
-            guard let meta = try chatStore.withReader({
-                try $0.latestAssistantMeta(chatUUID: chatUUID)
+            guard let pair = try chatStore.withReader({ reader -> (AssistantMessageMeta?, MessageMeta?) in
+                let assistant = try reader.latestAssistantMeta(chatUUID: chatUUID)
+                let user = try reader.latestUserMeta(chatUUID: chatUUID)
+                return (assistant, user)
             }) else {
                 return .failure(StoreError.open("chat store unavailable"))
             }
-            return .success(meta)
+            return .success(pair)
         } catch {
             return .failure(error)
         }
     }
 
+    func latestAssistantDBMeta(_ chatUUID: String) -> Result<AssistantMessageMeta?, Error> {
+        latestTurnDBMetas(chatUUID).map(\.assistant)
+    }
+
     func applyReusedExistingChatBaseline(chatUUID: String, preSend: StoreSnapshot) {
         var baseline = armedBaseline ?? .empty
-        guard preSend.latestAssistantMetaValid, preSend.latestUUID == chatUUID else {
+        guard preSend.latestAssistantMetaValid, preSend.latestUserMetaValid, preSend.latestUUID == chatUUID else {
             baseline.dbBaselineValid = false
             armedBaseline = baseline
             return
         }
         baseline.dbAssistantIndex = preSend.latestAssistantMeta?.messageIndex
         baseline.dbAssistantPK = preSend.latestAssistantMeta?.pk
+        baseline.dbUserIndex = preSend.latestUserMeta?.messageIndex
+        baseline.dbUserPK = preSend.latestUserMeta?.pk
+        baseline.requireNewUserRow = true
+        baseline.turnStartedAt = baseline.turnStartedAt ?? Date().timeIntervalSince1970
         baseline.dbBaselineValid = true
         armedBaseline = baseline
-    }
-
-    func recordSubmittedPrompt(_ prompt: String, chatUUID: String) {
-        guard !chatUUID.isEmpty else { return }
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        var list = submittedPrompts[chatUUID] ?? []
-        if list.last != trimmed {
-            list.append(trimmed)
-            if list.count > 16 {
-                list.removeFirst(list.count - 16)
-            }
-            submittedPrompts[chatUUID] = list
-            touchSession(chatUUID)
-        }
     }
 
     func commitBaseline(chatUUID: String) {
         decryptor.release(chatUUID: chatUUID)
         baselines[chatUUID] = armedBaseline ?? .empty
-        if let row = armedBaselineRow {
-            baselineRows[chatUUID] = row
-        } else {
-            baselineRows.removeValue(forKey: chatUUID)
-        }
-        followUps[chatUUID] = FollowUpGate()
-        turnReplyStates[chatUUID] = TurnReplyState()
+        var replyState = TurnReplyState()
+        replyState.noNewRowWaitStartedAt = CFAbsoluteTimeGetCurrent()
+        turnReplyStates[chatUUID] = replyState
         touchSession(chatUUID)
         armedBaseline = nil
-        armedBaselineRow = nil
     }
 
     /// Keeps per-conversation caches bounded so long-running processes never retain
-    /// unbounded `AXUIElement` references.
+    /// unbounded decrypt/baseline state.
     func touchSession(_ chatUUID: String) {
         guard !chatUUID.isEmpty else { return }
         sessionRecency.removeAll { $0 == chatUUID }
@@ -810,20 +652,10 @@ final class LiveGeminiAXDriver: AgentDriver {
         guard overflow > 0 else { return }
         for key in sessionRecency.prefix(overflow) {
             baselines.removeValue(forKey: key)
-            baselineRows.removeValue(forKey: key)
-            followUps.removeValue(forKey: key)
             turnReplyStates.removeValue(forKey: key)
             decryptor.release(chatUUID: key)
-            submittedPrompts.removeValue(forKey: key)
         }
         sessionRecency.removeFirst(overflow)
-    }
-
-    /// The message list is the tall scroll area in the content pane. `1.0` loads the newest rows.
-    func scrollContentToBottomFast(window: AXUIElement, content: AXUIElement) -> Bool {
-        guard let bar = cachedScrollBar(in: window, content: content).bar else { return false }
-        guard MessageExtractor.contentNeedsTailScroll(axDouble(bar, kAXValueAttribute)) else { return false }
-        return axSet(bar, kAXValueAttribute, NSNumber(value: 1.0) as CFTypeRef) == .success
     }
 
     func stopImpl() -> Bool {
@@ -926,8 +758,17 @@ final class LiveGeminiAXDriver: AgentDriver {
            axIsValid(area), axIsValid(bar) {
             return (area, bar)
         }
+        let sidebar = cachedSidebarContainer(in: window)
         var areas: [AXUIElement] = []
-        axFindAll(content, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXScrollArea" }, into: &areas)
+        axFindAll(content, maxDepth: 8, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXScrollArea" else { return false }
+            if let sidebar, axSame(element, sidebar) || axHasAncestor(element, matching: sidebar) {
+                return false
+            }
+            var outline: [AXUIElement] = []
+            axFindAll(element, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXOutline" }, into: &outline)
+            return outline.isEmpty
+        }, into: &areas)
         guard let area = areas.max(by: { (axFrame($0)?.height ?? 0) < (axFrame($1)?.height ?? 0) }),
               (axFrame(area)?.height ?? 0) >= 120 else {
             cache.messageScrollArea = nil
@@ -987,16 +828,30 @@ final class LiveGeminiAXDriver: AgentDriver {
         var latestCount: Int
         var latestAssistantMeta: AssistantMessageMeta?
         var latestAssistantMetaValid: Bool
+        var latestUserMeta: MessageMeta? = nil
+        var latestUserMetaValid: Bool = true
+        var maxMessagePK: Int64 = 0
+        var emptyChatUUIDs: Set<String> = []
+
+        var bindingSnapshot: NewChatStoreSnapshot {
+            NewChatStoreSnapshot(
+                maxChatRowID: maxRowID,
+                allChatUUIDs: recentIDs,
+                maxMessagePK: maxMessagePK,
+                emptyChatUUIDs: emptyChatUUIDs
+            )
+        }
     }
 
-    func snapshotStoreBeforeNewChat() -> StoreSnapshot {
-        let result: StoreSnapshot? = try? chatStore.withReader { reader in
-            let maxID = (try? reader.maxChatRowID()) ?? 0
-            let recent = Set(((try? reader.recentChats(limit: 200)) ?? []).map(\.chatUUID))
+    func snapshotStoreBeforeNewChat(binding: NewChatStoreSnapshot? = nil) throws -> StoreSnapshot {
+        guard let snapshot = try chatStore.withReader({ reader -> StoreSnapshot in
+            let captured = try binding ?? reader.newChatStoreSnapshot()
             let latest = try? reader.latestChatUUID()
             let count = latest.flatMap { id in try? reader.messageCount(chatUUID: id) } ?? 0
             var assistantMeta: AssistantMessageMeta?
             var assistantMetaValid = true
+            var userMeta: MessageMeta?
+            var userMetaValid = true
             if let latest, !latest.isEmpty {
                 do {
                     assistantMeta = try reader.latestAssistantMeta(chatUUID: latest)
@@ -1004,24 +859,49 @@ final class LiveGeminiAXDriver: AgentDriver {
                 } catch {
                     assistantMetaValid = false
                 }
+                do {
+                    userMeta = try reader.latestUserMeta(chatUUID: latest)
+                    userMetaValid = true
+                } catch {
+                    userMetaValid = false
+                }
             }
             return StoreSnapshot(
-                maxRowID: maxID,
-                recentIDs: recent,
+                maxRowID: captured.maxChatRowID,
+                recentIDs: captured.allChatUUIDs,
                 latestUUID: latest,
                 latestCount: count,
                 latestAssistantMeta: assistantMeta,
-                latestAssistantMetaValid: assistantMetaValid
+                latestAssistantMetaValid: assistantMetaValid,
+                latestUserMeta: userMeta,
+                latestUserMetaValid: userMetaValid,
+                maxMessagePK: captured.maxMessagePK,
+                emptyChatUUIDs: captured.emptyChatUUIDs
             )
+        }) else {
+            throw DriverError(message: "无法读取 Gemini 会话数据库快照。")
         }
-        return result ?? StoreSnapshot(
-            maxRowID: 0,
-            recentIDs: [],
-            latestUUID: nil,
-            latestCount: 0,
-            latestAssistantMeta: nil,
-            latestAssistantMetaValid: false
-        )
+        return snapshot
+    }
+
+    func confirmedUserRow(chatUUID: String, baseline: TurnBaseline) -> Bool {
+        guard !chatUUID.isEmpty else { return false }
+        let afterPK = baseline.dbUserPK ?? 0
+        let minCreated: Double?
+        if let started = baseline.turnStartedAt {
+            minCreated = Date(timeIntervalSince1970: started).timeIntervalSinceReferenceDate
+                - NewChatBindingSupport.backfillToleranceSeconds
+        } else {
+            minCreated = nil
+        }
+        let found: Bool = (try? chatStore.withReader { reader in
+            let rows = try reader.newUserMessageChats(
+                afterMessagePK: afterPK,
+                minCreatedTimestamp: minCreated
+            )
+            return rows.contains(where: { $0.chatUUID == chatUUID })
+        }) ?? false
+        return found
     }
 
     func assistantMeta(_ chatUUID: String) -> (index: Int, byteSize: Int) {
@@ -1036,54 +916,232 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func captureChatUUID(
-        beforeRowID: Int64,
-        beforeIDs: Set<String>,
+        before: NewChatStoreSnapshot,
+        prewarmedPlaceholderUUID: String?,
         previousLatest: String?,
-        previousCount: Int
+        turnStartedAt: Date
     ) throws -> String {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let deadline = startedAt + 8
         var lastSidebarCheck = startedAt
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
         while CFAbsoluteTimeGetCurrent() < deadline {
             let gen = eventMonitor.currentGeneration()
-            if beforeRowID > 0,
-               let fresh: String = (try? chatStore.withReader { try $0.latestChatUUID(afterRowID: beforeRowID) }) ?? nil,
-               !fresh.isEmpty {
-                return fresh
-            }
-            if let latest: String = (try? chatStore.withReader { try $0.latestChatUUID() }) ?? nil,
-               !latest.isEmpty,
-               !beforeIDs.contains(latest) {
-                return latest
-            }
             let now = CFAbsoluteTimeGetCurrent()
-            if now - startedAt >= 0.45 && now - lastSidebarCheck >= 0.25 {
+            let elapsed = now - startedAt
+            let remaining = deadline - now
+            let allowPriority2 = elapsed >= 0.45
+            let allowPriority2WithoutMessages = remaining <= 0.6
+            let allowSidebarFallback = elapsed >= 0.45 && now - lastSidebarCheck >= 0.25
+            if allowSidebarFallback {
                 lastSidebarCheck = now
-                if let app = GeminiAX.runningApplication(), let (_, window) = cachedWindow(for: app) {
-                    let sidebar = cachedSidebarContainer(in: window)
-                    for identifier in sidebarConversationIDs(in: window, sidebar: sidebar) where !beforeIDs.contains(identifier) {
-                        let matched: Bool = (try? chatStore.withReader { reader in
-                            let rows = try reader.chats(matching: identifier)
-                            return rows.contains(where: { $0.chatUUID == identifier })
-                        }) ?? false
-                        if matched { return identifier }
-                    }
-                }
             }
-            let remaining = deadline - CFAbsoluteTimeGetCurrent()
+            if let chosen = selectCapturedChatUUID(
+                before: before,
+                prewarmedPlaceholderUUID: prewarmedPlaceholderUUID,
+                minCreatedTimestamp: minCreated,
+                allowPriority2: allowPriority2,
+                allowPriority2WithoutMessages: allowPriority2WithoutMessages,
+                allowSidebarFallback: allowSidebarFallback,
+                allowAmbiguousFallback: false,
+                performSidebarAX: true,
+                deadline: deadline
+            ) {
+                return chosen
+            }
             if remaining <= 0 { break }
             eventMonitor.wait(after: gen, timeout: min(0.05, remaining), coalesce: 0.005)
         }
-        if let previousLatest {
-            let count: Int = (try? chatStore.withReader { try $0.messageCount(chatUUID: previousLatest) }) ?? 0
-            if count > previousCount {
+        if let chosen = selectCapturedChatUUID(
+            before: before,
+            prewarmedPlaceholderUUID: prewarmedPlaceholderUUID,
+            minCreatedTimestamp: minCreated,
+            allowPriority2: true,
+            allowPriority2WithoutMessages: true,
+            allowSidebarFallback: true,
+            allowAmbiguousFallback: true,
+            performSidebarAX: false,
+            deadline: deadline
+        ) {
+            return chosen
+        }
+        if let previousLatest,
+           previousLatest == prewarmedPlaceholderUUID
+            || before.emptyChatUUIDs.contains(previousLatest) {
+            let recentUser: Bool = (try? chatStore.withReader { reader in
+                try reader.newUserMessageChats(
+                    afterMessagePK: before.maxMessagePK,
+                    minCreatedTimestamp: minCreated
+                ).contains(where: { $0.chatUUID == previousLatest })
+            }) ?? false
+            if recentUser {
                 return previousLatest
             }
         }
         throw DriverError(message: "发送后没有看到新的 ZCHATUUID。为避免重复发送，没有再点一次发送。")
     }
 
-    func writeAndSend(app: NSRunningApplication, application: AXUIElement, prompt: String) throws {
+    func selectCapturedChatUUID(
+        before: NewChatStoreSnapshot,
+        prewarmedPlaceholderUUID: String?,
+        minCreatedTimestamp: Double,
+        allowPriority2: Bool,
+        allowPriority2WithoutMessages: Bool,
+        allowSidebarFallback: Bool,
+        allowAmbiguousFallback: Bool,
+        performSidebarAX: Bool,
+        deadline: CFAbsoluteTime
+    ) -> String? {
+        let loaded: (
+            messages: [NewUserMessageCandidate],
+            rows: [NewChatRowCandidate]
+        )? = try? chatStore.withReader { reader in
+            (
+                try reader.newUserMessageChats(
+                    afterMessagePK: before.maxMessagePK,
+                    minCreatedTimestamp: minCreatedTimestamp
+                ),
+                try reader.chats(afterRowID: before.maxChatRowID)
+            )
+        }
+        let messages = loaded?.messages ?? []
+        let rows = loaded?.rows ?? []
+        let messageChatUUIDs = Set(messages.map(\.chatUUID))
+        let bindingCandidateUUIDs: Set<String> = {
+            var ids = messageChatUUIDs
+            for row in rows where row.chatRowID > before.maxChatRowID {
+                ids.insert(row.chatUUID)
+            }
+            return ids
+        }()
+        let axPlan = NewChatBindingSupport.captureAXRequirement(
+            before: before,
+            newUserMessages: messages,
+            newChatRows: rows,
+            prewarmedPlaceholderUUID: prewarmedPlaceholderUUID,
+            allowPriority2: allowPriority2,
+            allowPriority2WithoutMessages: allowPriority2WithoutMessages,
+            allowSidebarFallback: allowSidebarFallback
+        )
+
+        func dbOnly(selectedSidebarUUID: String?) -> String? {
+            NewChatBindingSupport.selectNewChatUUID(
+                before: before,
+                newUserMessages: messages,
+                newChatRows: rows,
+                sidebar: [],
+                prewarmedPlaceholderUUID: prewarmedPlaceholderUUID,
+                selectedSidebarUUID: selectedSidebarUUID,
+                allowPriority2: allowPriority2,
+                allowPriority2WithoutMessages: allowPriority2WithoutMessages,
+                allowSidebarFallback: false,
+                allowAmbiguousFallback: allowAmbiguousFallback
+            )
+        }
+
+        if axPlan == .none {
+            return dbOnly(selectedSidebarUUID: nil)
+        }
+
+        if !performSidebarAX {
+            return dbOnly(selectedSidebarUUID: nil)
+        }
+
+        guard let app = GeminiAX.runningApplication(),
+              let (_, window) = cachedWindow(for: app) else {
+            return nil
+        }
+        let container = cachedSidebarContainer(in: window)
+
+        switch axPlan {
+        case .none:
+            return dbOnly(selectedSidebarUUID: nil)
+
+        case .selectedUUIDOnly:
+            var selectedSidebarUUID = selectedSidebarChatUUID(
+                in: window,
+                sidebar: container,
+                deadline: deadline
+            )
+            if let rawSelected = selectedSidebarUUID, !bindingCandidateUUIDs.contains(rawSelected),
+               let map = try? chatStore.withReader({ try $0.sidebarChatMetas(matching: [rawSelected]) }),
+               let resolved = map[rawSelected]?.chatUUID, !resolved.isEmpty {
+                selectedSidebarUUID = resolved
+            }
+            return dbOnly(selectedSidebarUUID: selectedSidebarUUID)
+
+        case .fullSidebarScan:
+            guard allowSidebarFallback else { return nil }
+            let snapshot = collectSidebarButtonSnapshot(in: window, sidebar: container, deadline: deadline)
+            let identifiers = snapshot.conversationIDs
+            let metas: [String: ChatStoreReader.SidebarChatMeta]
+            do {
+                guard let loaded = try chatStore.withReader({ try $0.sidebarChatMetas(matching: identifiers) })
+                else { return nil }
+                metas = loaded
+            } catch {
+                return nil
+            }
+            var bindingRows: [NewChatBindingSupport.SidebarBindingRow] = []
+            bindingRows.reserveCapacity(snapshot.entries.count)
+            for entry in snapshot.entries {
+                let suffix = GeminiAX.sidebarSuffix(entry.identifier)
+                guard !suffix.isEmpty else { continue }
+                let meta = metas[suffix] ?? metas[entry.identifier]
+                let chatUUID = meta?.chatUUID ?? suffix
+                bindingRows.append(NewChatBindingSupport.SidebarBindingRow(
+                    identifier: suffix,
+                    chatUUID: chatUUID,
+                    isSelected: entry.isSelected,
+                    chatRowID: meta?.rowID,
+                    messageCount: meta?.messageCount ?? 0,
+                    hasRecentUserMessage: messageChatUUIDs.contains(chatUUID)
+                ))
+            }
+            let built = NewChatBindingSupport.sidebarCandidates(from: bindingRows)
+            return NewChatBindingSupport.selectNewChatUUID(
+                before: before,
+                newUserMessages: messages,
+                newChatRows: rows,
+                sidebar: built.candidates,
+                prewarmedPlaceholderUUID: prewarmedPlaceholderUUID,
+                selectedSidebarUUID: built.selectedChatUUID,
+                allowPriority2: allowPriority2,
+                allowPriority2WithoutMessages: allowPriority2WithoutMessages,
+                allowSidebarFallback: true,
+                allowAmbiguousFallback: allowAmbiguousFallback
+            )
+        }
+    }
+
+    func writeAndSend(
+        app: NSRunningApplication,
+        application: AXUIElement,
+        prompt: String,
+        hasAttachments: Bool = false,
+        attachmentRoots: [AXUIElement] = [],
+        attachmentChipBaseline: Int = 0
+    ) throws {
+        try preservingFocus("writeAndSend", settleMs: 40) {
+            try writeAndSendImpl(
+                app: app,
+                application: application,
+                prompt: prompt,
+                hasAttachments: hasAttachments,
+                attachmentRoots: attachmentRoots,
+                attachmentChipBaseline: attachmentChipBaseline
+            )
+        }
+    }
+
+    func writeAndSendImpl(
+        app: NSRunningApplication,
+        application: AXUIElement,
+        prompt: String,
+        hasAttachments: Bool = false,
+        attachmentRoots: [AXUIElement] = [],
+        attachmentChipBaseline: Int = 0
+    ) throws {
         guard let (_, window) = cachedWindow(for: app) else {
             throw DriverError(message: "没有找到任务输入框")
         }
@@ -1093,25 +1151,39 @@ final class LiveGeminiAXDriver: AgentDriver {
         guard let composer = cachedComposer(in: window) else {
             throw DriverError(message: "没有找到任务输入框")
         }
-        var wrote = false
-        for _ in 0..<2 {
-            let error = axSet(composer, kAXValueAttribute, prompt as CFTypeRef)
-            if error == .success {
-                let confirmed = waitUntil(0.35, intervalUs: 15_000) {
-                    !axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasText {
+            var wrote = false
+            for _ in 0..<2 {
+                let error = axSet(composer, kAXValueAttribute, prompt as CFTypeRef)
+                if error == .success {
+                    let confirmed = waitUntil(0.35, intervalUs: 15_000) {
+                        !axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                    if confirmed {
+                        wrote = true
+                        break
+                    }
                 }
-                if confirmed {
-                    wrote = true
-                    break
-                }
+                usleep(40_000)
             }
-            usleep(40_000)
+            guard wrote else { throw DriverError(message: "写入任务输入框失败") }
+        } else if hasAttachments {
+            guard axSet(composer, kAXValueAttribute, "" as CFTypeRef) == .success else {
+                throw DriverError(message: "清空任务输入框失败")
+            }
+            let cleared = waitUntil(0.35, intervalUs: 15_000) {
+                axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            guard cleared else { throw DriverError(message: "任务输入框仍包含草稿文本") }
+        } else {
+            throw DriverError(message: "提示词和图片附件均为空")
         }
-        guard wrote else { throw DriverError(message: "写入任务输入框失败") }
         var sendButton: AXUIElement?
         let content = cachedContentContainer(in: window)
         let composerRoot = cache.composerContainer.flatMap { axIsValid($0) ? $0 : nil } ?? content
-        guard waitUntil(3, intervalUs: 20_000, {
+        let sendWaitTimeout: TimeInterval = hasAttachments ? ImageInputSupport.sendEnableTimeoutSeconds : 3
+        guard waitUntil(sendWaitTimeout, intervalUs: 20_000, {
             if let existing = sendButton, axIsValid(existing) {
                 return axBool(existing, kAXEnabledAttribute) ?? false
             }
@@ -1131,10 +1203,17 @@ final class LiveGeminiAXDriver: AgentDriver {
                 dismissedBackup = true
                 return false
             }
-            if axIsValid(composer) {
+            if !hasText && hasAttachments {
+                if !attachmentRoots.isEmpty {
+                    let chips = self.countAttachmentChips(in: attachmentRoots)
+                    if chips == 0 || chips < attachmentChipBaseline { return true }
+                }
+                return false
+            }
+            if hasText && axIsValid(composer) {
                 return axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
-            return true
+            return false
         }
         if !dismissedBackup {
             _ = dismissBackupFast(in: content)

@@ -163,6 +163,33 @@ final class SessionStore {
         return sessions[sessionId]
     }
 
+    /// Known sidebar title for a chat id, if a session already stored one.
+    func title(matchingChatUUID chatUUID: String) -> String? {
+        let needle = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        var best: SessionRecord?
+        for record in sessions.values {
+            guard SidebarLocate.idsMatch(record.chatUUID, needle) else { continue }
+            guard let current = best else {
+                best = record
+                continue
+            }
+            if record.updatedAt > current.updatedAt {
+                best = record
+            } else if record.updatedAt == current.updatedAt && record.sessionId < current.sessionId {
+                best = record
+            }
+        }
+        guard let match = best else { return nil }
+        for candidate in [match.lastSyncedTitle, match.title] {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
+    }
+
     func all() -> [SessionRecord] {
         lock.lock()
         defer { lock.unlock() }
