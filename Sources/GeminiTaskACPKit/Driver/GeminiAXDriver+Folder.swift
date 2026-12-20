@@ -6,8 +6,6 @@ import Foundation
 extension LiveGeminiAXDriver {
     struct DesktopSnapshot {
         var geminiState: String
-        var previousApp: NSRunningApplication?
-        var previousFocus: AXUIElement?
     }
 
     static func isUniqueAuthorizedMount(_ mountDir: String, folders: [String]) -> Bool {
@@ -90,16 +88,7 @@ extension LiveGeminiAXDriver {
         } else {
             state = "behind"
         }
-        var previous: NSRunningApplication?
-        var focus: AXUIElement?
-        if let front, front.processIdentifier != app.processIdentifier, front.bundleIdentifier != GeminiAX.bundleID, !front.isTerminated {
-            previous = front
-            let element = AXUIElementCreateApplication(front.processIdentifier)
-            if let focused = axAttr(element, kAXFocusedUIElementAttribute) {
-                focus = (focused as! AXUIElement)
-            }
-        }
-        return DesktopSnapshot(geminiState: state, previousApp: previous, previousFocus: focus)
+        return DesktopSnapshot(geminiState: state)
     }
     func restoreDesktop(_ snapshot: DesktopSnapshot, app: NSRunningApplication, application: AXUIElement) {
         let geminiFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier

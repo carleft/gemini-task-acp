@@ -342,7 +342,10 @@ final class LiveGeminiAXDriver: AgentDriver {
         guard AXIsProcessTrusted(), let app = GeminiAX.runningApplication() else { return nil }
         guard let (_, window) = cachedWindow(for: app) else { return nil }
         let content = cachedContentContainer(in: window)
-        if scrollContentToBottomFast(window: window, content: content) {
+        let scrolled = preservingFocus("approvalForConsentBlock") {
+            scrollContentToBottomFast(window: window, content: content)
+        }
+        if scrolled {
             usleep(40_000)
         }
         return findSheetToolCard(in: window)?.request ?? findToolCard(in: window)?.request

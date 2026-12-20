@@ -20,6 +20,7 @@ final class FocusGuardTests {
             }
             if !relative.hasSuffix("FocusGuard.swift") {
                 XCTAssertFalse(source.contains(".activate("), "\(relative) contains raw .activate(")
+                XCTAssertFalse(source.contains("activatePIDHandler"), "\(relative) contains activatePIDHandler")
             }
         }
     }
