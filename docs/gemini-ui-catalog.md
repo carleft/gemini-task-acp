@@ -472,6 +472,8 @@ Chinese response-action copy changed in this build: `复制回复` → `复制�
 
 ### 6.1 Approval and confirmation cards
 
+> **Detection vs actuation (DB-first):** Consent detection and structured card payload come **100% from `ChatInfo2.store`** (`f19.f1.f24` `action_card_content` + `f31.f5.f1 = 2` `goal = blocked` + `!remyTaskComplete` + `!wasStopped`). AX is used **only as a pure-background click actuator** after the user decides — matching localized and shortcut-suffixed button labels (e.g. `Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`) in addition to the base labels and `tab_stop_*` identifiers below.
+
 | Key | English | 简体中文 | Kind | Allow | Deny |
 | --- | --- | --- | --- | --- | --- |
 | `InlineConfirmationAllowAccessToFolderTitleFormat` | Allow access to %@? | 要授予对“%@”的访问权限吗？ | folder / `read` | Allow / 允许 | Cancel / 取消 |
@@ -524,7 +526,7 @@ Chinese response-action copy changed in this build: `复制回复` → `复制�
 
 `DESKTOP_TOOL_*` progress labels (not cards): Checking command status / 检查命令状态, Connecting folders / 正在关联文件夹, Downloading from Drive / 正在从云端硬盘下载, Running MCP tool / 正在运行 MCP 工具, Exporting from Drive / 正在从云端硬盘导出, Finding by name / 按名称查找, Finding folders / 正在查找文件夹, Grepping / Grep 搜索, Installing skill / 正在安装 skill, Listing directory / 列出目录, Listing MCP servers / 正在列出 MCP 服务器, Listing skills / 列出技能, Looking up skills / 查找技能, Managing background tasks / 管理后台任务, Replacing files content / 替换文件内容, Saving skill / 正在保存 skill, Reading file / 正在读取文件, Replacing file content / 替换文件内容, Running command / 运行命令, Running Python / 正在运行 Python, Scheduling a timer / 预设定时器, Sending command input / 发送命令输入, Starting MCP server / 正在启动 MCP 服务器, Uploading to Drive / 正在上传到云端硬盘, Viewing file / 查看文件, Writing file / 写入文件.
 
-Card decision identifiers seen on older builds: `tab_stop_Allow` / `tab_stop_Cancel` / `tab_stop_Skip`. Chinese builds use `tab_stop_允许`, `tab_stop_取消`, `tab_stop_跳过`, `tab_stop_拒绝`. No approval card was on screen during this scan.
+Card decision identifiers seen on older builds: `tab_stop_Allow` / `tab_stop_Cancel` / `tab_stop_Skip`. Chinese builds use `tab_stop_允许`, `tab_stop_取消`, `tab_stop_跳过`, `tab_stop_拒绝`. When acting as a pure-background click actuator, match both bare labels and shortcut-suffixed labels (`Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`). No approval card was on screen during this scan.
 
 ### 6.2 Turn status that must not end the turn
 
@@ -656,6 +658,16 @@ Live 1.159.4 generated-image chrome. Identifiers and action names only; no promp
 
 The card exposes 9 custom actions in total; the remaining names follow the same `Name:…\nTarget:0x0\nSelector:(null)` pattern. Chinese UI uses `复制图片` for the copy action.
 
+#### DB-addressed localization strategy
+
+Image cards are located deterministically from the database, never guessed from screen coordinates:
+
+1. **Compute `DBImageAddress` from `ChatInfo2.store`:** `chatUUID`, `assistantTurnOrdinal`, `imageIndexInMessage`, `conversationImageIndex`, and `totalConversationImages`.
+2. **Verify active chat in sidebar:** confirm `sidebar.conversation.<chatUUID>` is selected before touching any card in the content pane.
+3. **Scope to the chat `AXScrollArea` in pure AX tree order:** collect `tab_stop_rich_image_card_*` (fallback `rich_image_card_*`) strictly in AX tree traversal order. **Never** sort or filter by `AXButton.frame.maxY` because off-screen virtualized buttons collapse to `(0, 1080, 0, 0)`.
+4. **Fail closed if AX lags DB:** if the AX card count has not caught up to the DB total (`totalConversationImages` / target index), abort and defer instead of copying the wrong image.
+5. **Pure-background actuation:** use AX strictly to invoke `Name:Copy image` on the resolved card while Gemini.app stays in the background.
+
 #### Background copy (no activation)
 
 Measured live with a zero-activation probe while another app stayed frontmost; Gemini.app never became frontmost during or after the copy:
@@ -721,7 +733,7 @@ Focus-safe order: read first, act only when the identifier is missing, restore a
 8. **Write prompt.** Set composer value; send with `send_button` or Return. Do not send during a documentation probe.
 9. **Wait.** `stop_button` present ⇒ still generating. Exact waiting/needs-input strings ⇒ hold the turn. Disclaimer and backup banners are noise.
 10. **Read answer.** Assistant `AXTableRow` / `AXGroup` description, skipping noise in §6.4.
-11. **Cards.** Match titles in §6.1; press allow/deny by `tab_stop_*` or exact button label.
+11. **Cards.** Detection & payload come 100% from DB (`f19.f1.f24` + `f31.f5.f1 = 2`); after user decision, AX acts purely as a background click actuator matching `tab_stop_*` or localized/shortcut-suffixed labels (`Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`).
 12. **Locale labels.** Use only after identifiers fail. Prefer English and 简体中文 pairs from this catalog.
 13. **Menus.** Prefer menu actions for New Chat, model cycle, sidebar, and search when chrome identifiers are missing.
 

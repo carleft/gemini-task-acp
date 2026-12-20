@@ -387,6 +387,14 @@ IMAGE_RENDER_MODE_CN = {
     "acp_image_block": "ACP 图片块",
 }
 
+IMAGE_SELECTION_CN = {
+    "db_row": "按DB行定位",
+    "db_conv_idx": "按会话图序定位",
+    "miss": "未挂载延后",
+    "chat_mismatch": "会话未匹配",
+    "no_address": "无DB地址",
+}
+
 ENGINE_EVENT_CN = {
     "phase_change": "阶段切换",
     "flush": "刷新尾部",
@@ -671,6 +679,10 @@ def obs_summary(obs: dict[str, Any]) -> str:
         parts.append("等待用户输入")
     if obs.get("card") not in (None, "", "-"):
         parts.append(f"审批卡 {obs.get('card')}")
+    if obs.get("actionCards") not in (None, "", "0", 0):
+        parts.append(f"动作卡 {obs.get('actionCards')}")
+    if str(obs.get("pendingCard")) == "1":
+        parts.append("⚠️ 待审批卡片")
     if obs.get("consent") not in (None, "", "0"):
         parts.append(f"授权块 {obs.get('consent')}")
     if obs.get("elicit") not in (None, "", "0"):
@@ -820,6 +832,18 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
             "cancelled": "已取消",
         }.get(result, result)
         extra = ""
+        selection = str(fields.get("selection", "") or "")
+        if selection:
+            selection_cn = IMAGE_SELECTION_CN.get(selection, selection)
+            extra += f"，定位 {selection_cn}（{selection}）"
+        if fields.get("cards") not in (None, ""):
+            extra += f"，AX 卡片 {fields.get('cards')}"
+        if fields.get("dbTotal") not in (None, ""):
+            extra += f"，DB 总图 {fields.get('dbTotal')}"
+        if fields.get("targetIdx") not in (None, ""):
+            extra += f"，目标索引 {fields.get('targetIdx')}"
+        if fields.get("minIdx") not in (None, ""):
+            extra += f"，最小索引 {fields.get('minIdx')}"
         if fields.get("mimeType"):
             extra += f"，mimeType={fields.get('mimeType')}"
         if fields.get("byteSize") is not None:
@@ -952,6 +976,8 @@ def fold_key(obs: dict[str, Any]) -> tuple[Any, ...]:
         "thLen",
         "wait",
         "card",
+        "actionCards",
+        "pendingCard",
         "consent",
         "elicit",
         "v",
@@ -1885,6 +1911,8 @@ def analyze_turn(
         "deliv": deliv_cn(last_obs.get("deliv", "-")),
         "wait": "是" if str(last_obs.get("wait")) == "1" else "否",
         "card": str(last_obs.get("card", "-") or "-"),
+        "action_cards": str(last_obs.get("actionCards", "0") or "0"),
+        "pending_card": "是" if str(last_obs.get("pendingCard")) == "1" else "否",
         "consent": str(last_obs.get("consent", "0") or "0"),
         "elicit": str(last_obs.get("elicit", "0") or "0"),
         "remy_lines": remy_lines,
@@ -1894,11 +1922,15 @@ def analyze_turn(
         "proto_text": proto_text,
         "undecoded_fields": undecoded_display,
     }
+    pending_card_summary = (
+        "；⚠️ 待审批卡片" if read_info["pending_card"] == "是" else ""
+    )
     read_info["summary"] = (
         f"来源 {read_info['mode']}；pk={pk}；opt {opt_range}；rows={rows}；"
         f"act {read_info['act_progression']}；完整度 {read_info['comp']}；"
         f"目标 {read_info['goal']}；投递 {read_info['deliv']}；"
         f"Remy 状态 {remy_lines} 行；工具 {read_tools} 个；图片 {db_images} 张；"
+        f"动作卡 {read_info['action_cards']}{pending_card_summary}；"
         f"等待输入 {read_info['wait']}；"
         f"审批卡 {read_info['card']}；未解码字段 "
         f"{('、'.join(undecoded_display) if undecoded_display else '无')}"
@@ -5455,6 +5487,8 @@ def build_trace_only_turn(
             "remy_lines": int(summary.get("final_remy_status_lines") or 0),
             "wait": "否",
             "card": "-",
+            "action_cards": "0",
+            "pending_card": "否",
             "consent": "0",
             "elicit": "0",
             "proto_decoded": [],
@@ -6921,6 +6955,8 @@ def render_report_html(turn: dict[str, Any]) -> str:
         ("Remy 状态行", read.get("remy_lines")),
         ("等待输入", read.get("wait")),
         ("审批卡", read.get("card")),
+        ("动作卡", read.get("action_cards", "0")),
+        ("待审批卡片", "⚠️ 是" if read.get("pending_card") == "是" else "否"),
         ("未解码字段", "、".join(read.get("undecoded_fields", [])) or "无"),
     ]
     read_html = "".join(f"<li><b>{esc(k)}：</b>{esc(v)}</li>" for k, v in read_items)
@@ -8573,6 +8609,71 @@ def run_self_tests() -> int:
             and "成功" in translate_event(image_export_deferred_false, False),
             "image_export false deferred/retry omitted",
         )
+        db_change_pending = parse_line(
+            "2026-12-20T02:01:00.000Z +00000ms [db] turnId=card1 obsSeq=1 "
+            "db_change changed=1 src=db pk=468 opt=3 idx=2 rows=1 act=2 stop=1 "
+            "comp=streaming signal=streaming deliv=delivered(index:2) goal=blocked "
+            "answerLen=0 emittedLen=0 authLen=0 held=0 thLen=0 actionCards=1 pendingCard=1 "
+            "consent=0 elicit=0 wait=1 err=0",
+            1,
+        )
+        db_change_done = parse_line(
+            "2026-12-20T02:01:05.000Z +05000ms [db] turnId=card1 obsSeq=2 "
+            "db_change changed=1 src=db pk=62 opt=9 idx=2 rows=1 act=2 stop=0 "
+            "comp=complete signal=complete deliv=delivered(index:2) goal=done "
+            "answerLen=10 emittedLen=10 authLen=10 held=0 thLen=0 actionCards=1 pendingCard=0 "
+            "consent=0 elicit=0 wait=0 err=0",
+            2,
+        )
+        check(
+            db_change_pending is not None
+            and db_change_pending["obs"]["actionCards"] == "1"
+            and db_change_pending["obs"]["pendingCard"] == "1"
+            and "动作卡 1" in translate_event(db_change_pending, False)
+            and "待审批卡片" in translate_event(db_change_pending, False),
+            "db_change actionCards & pendingCard=1 highlighted",
+        )
+        check(
+            db_change_done is not None
+            and db_change_done["obs"]["actionCards"] == "1"
+            and db_change_done["obs"]["pendingCard"] == "0"
+            and "动作卡 1" in translate_event(db_change_done, False)
+            and "待审批卡片" not in translate_event(db_change_done, False),
+            "db_change actionCards=1 pendingCard=0 not highlighted",
+        )
+        check(
+            fold_key(db_change_pending["obs"]) != fold_key(db_change_done["obs"])
+            and fold_key({"actionCards": "1", "pendingCard": "1"})
+            != fold_key({"actionCards": "1", "pendingCard": "0"})
+            and fold_key({"actionCards": "0", "pendingCard": "0"})
+            != fold_key({"actionCards": "1", "pendingCard": "0"}),
+            "fold_key tracks actionCards and pendingCard",
+        )
+        selection_expectations = [
+            ("db_row", "按DB行定位"),
+            ("db_conv_idx", "按会话图序定位"),
+            ("miss", "未挂载延后"),
+            ("chat_mismatch", "会话未匹配"),
+            ("no_address", "无DB地址"),
+        ]
+        for mode, label in selection_expectations:
+            ev = parse_line(
+                "2026-12-20T02:02:00.000Z +00000ms [ax] turnId=imgsel1 obsSeq=1 "
+                f"image_export result={'ok' if mode in ('db_row', 'db_conv_idx') else 'miss'} "
+                f"selection={mode} cards=2 dbTotal=3 targetIdx=1 minIdx=0 ms=42",
+                1,
+            )
+            translated = translate_event(ev, False) if ev else ""
+            check(
+                ev is not None
+                and label in translated
+                and f"（{mode}）" in translated
+                and "AX 卡片 2" in translated
+                and "DB 总图 3" in translated
+                and "目标索引 1" in translated
+                and "最小索引 0" in translated,
+                f"image_export selection={mode} translated",
+            )
         layered_cancel_turn = analyze_turn(
             layered_cancel_path, "cancel1", t3_logs=False
         )
