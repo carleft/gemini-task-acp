@@ -355,11 +355,12 @@ PRESENTER_DROP_REASON_CN = {
     "empty_status": "空状态",
     "duplicate_thought": "重复思考",
     "suppressed_f31_status": "f31 状态进度已抑制（仅保留 f21 思考）",
+    "duplicate_image_content": "同回合已发送相同图片内容（按内容哈希去重）",
     "undeliverable_image": "图片无法投递",
     "unsupported_image": "客户端不支持图片",
 }
 
-EXPECTED_DROP_REASONS = ("suppressed_f31_status",)
+EXPECTED_DROP_REASONS = ("suppressed_f31_status", "duplicate_image_content")
 
 TOOL_KIND_CN = {
     "search": "搜索",
@@ -765,16 +766,23 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
         stream_cn = PRESENTER_STREAM_CN.get(stream, stream or "未知")
         reason = str(fields.get("reason", ""))
         reason_cn = PRESENTER_DROP_REASON_CN.get(reason, reason or "未知")
+        image_key_suffix = (
+            f"，imageKey={fields.get('imageKey')}"
+            if fields.get("imageKey")
+            else ""
+        )
         if reason in EXPECTED_DROP_REASONS:
             return (
                 f"呈现器抑制{stream_cn}块（原因：{reason_cn}）："
                 f"{fields.get('textLen', '-')} 字，来源 {fields.get('source', '-')}，"
                 f"客户端 {fields.get('client', '-')}，id={fields.get('messageId', '-')}"
+                f"{image_key_suffix}"
             )
         return (
             f"⚠️ 呈现器丢弃{stream_cn}块（原因：{reason_cn}）："
             f"{fields.get('textLen', '-')} 字，来源 {fields.get('source', '-')}，"
             f"客户端 {fields.get('client', '-')}，id={fields.get('messageId', '-')}"
+            f"{image_key_suffix}"
         )
     if kind == "acp_send":
         send_kind = str(fields.get("kind", ""))
@@ -806,7 +814,11 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
         )
     if kind == "image_export":
         result = str(fields.get("result", "-"))
-        result_cn = {"ok": "成功", "miss": "未命中"}.get(result, result)
+        result_cn = {
+            "ok": "成功",
+            "miss": "未命中",
+            "cancelled": "已取消",
+        }.get(result, result)
         extra = ""
         if fields.get("mimeType"):
             extra += f"，mimeType={fields.get('mimeType')}"
@@ -814,6 +826,10 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
             extra += f"，大小 {fields.get('byteSize')} 字节"
         if fields.get("ms") is not None:
             extra += f"，耗时 {fmt_duration(as_int(fields.get('ms'), 0))}"
+        if fields.get("deferred") is not None and _as_bool(fields.get("deferred")):
+            extra += "，延后导出（deferred）"
+        if fields.get("retry") is not None and _as_bool(fields.get("retry")):
+            extra += "，重试（retry）"
         return f"AX 图片导出：{result_cn}（{result}）{extra}"
     if kind == "observe":
         return (
@@ -957,6 +973,11 @@ def build_timeline(
     while index < len(events):
         event = events[index]
         if event.get("kind") not in OBSERVATION_KINDS:
+            is_expected_drop = (
+                event.get("kind") == "presenter_drop"
+                and str((event.get("fields") or {}).get("reason", ""))
+                in EXPECTED_DROP_REASONS
+            )
             timeline.append(
                 {
                     "type": "event",
@@ -968,6 +989,7 @@ def build_timeline(
                     "layer": event.get("layer", ""),
                     "turn_id": event.get("turn_id", ""),
                     "obs_seq": event.get("obs_seq"),
+                    "expected_drop": is_expected_drop,
                 }
             )
             index += 1
@@ -1250,6 +1272,14 @@ def build_diagnostics(turn: dict[str, Any]) -> list[dict[str, str]]:
                 "severity": "info",
                 "title": f"已抑制 {turn.get('suppressed_status_drops')} 条 f31 状态进度",
                 "detail": "f31 状态行按策略丢弃，仅转发 f21 思考，属于预期行为。",
+            }
+        )
+    if turn.get("duplicate_image_drops"):
+        diagnostics.append(
+            {
+                "severity": "info",
+                "title": f"已按内容哈希去重 {turn.get('duplicate_image_drops')} 张同回合重复图片",
+                "detail": "相同图片内容在同回合只发送一次，重复块按预期抑制，不计入异常。",
             }
         )
     if turn.get("tool_calls"):
@@ -1576,6 +1606,12 @@ def analyze_turn(
         event
         for event in presenter_drop_events
         if str(event.get("fields", {}).get("reason", "")) in EXPECTED_DROP_REASONS
+        and str(event.get("fields", {}).get("reason", "")) != "duplicate_image_content"
+    ]
+    duplicate_image_drop_events = [
+        event
+        for event in presenter_drop_events
+        if str(event.get("fields", {}).get("reason", "")) == "duplicate_image_content"
     ]
     unexpected_drop_events = [
         event
@@ -1879,6 +1915,7 @@ def analyze_turn(
         "emitted_images": emitted_images,
         "db_images": db_images,
         "suppressed_status_drops": len(suppressed_drop_events),
+        "duplicate_image_drops": len(duplicate_image_drop_events),
         "status_chunks": status_chunk_count,
         "status_chars": status_chars,
         "presenter_drops": len(unexpected_drop_events),
@@ -1896,6 +1933,7 @@ def analyze_turn(
         f"图片 {emitted_images} 张 / {image_chunks} 块；"
         f"状态块 {status_chunk_count} 块 / {status_chars} 字；"
         f"f31 状态抑制 {len(suppressed_drop_events)} 条；"
+        f"同回合重复图片抑制 {len(duplicate_image_drop_events)} 张；"
         f"呈现器丢弃 {len(unexpected_drop_events)} 次；"
         f"尾部暂留释放 {len(flush_events)} 次 / {flush_chars} 字；"
         f"session/request_permission {len(permission_events)} 次；"
@@ -1911,6 +1949,11 @@ def analyze_turn(
         dropped.append(
             f"f31 状态进度：已按策略抑制 {len(suppressed_drop_events)} 条"
             "（仅保留 f21 思考，属于预期行为）。"
+        )
+    if duplicate_image_drop_events:
+        dropped.append(
+            f"重复图片内容：已按内容哈希去重抑制 {len(duplicate_image_drop_events)} 张"
+            "（同回合已发送相同图片内容，属于预期行为）。"
         )
     if undecoded_display:
         dropped.append(
@@ -1995,6 +2038,11 @@ def analyze_turn(
         "suppressed_status_drop_details": [
             translate_event(event, show_titles) for event in suppressed_drop_events
         ],
+        "duplicate_image_drops": len(duplicate_image_drop_events),
+        "duplicate_image_drop_details": [
+            translate_event(event, show_titles)
+            for event in duplicate_image_drop_events
+        ],
         "tool_calls": tool_call_count,
         "tool_call_chunks": tool_call_chunks,
         "image_chunks": image_chunks,
@@ -2065,6 +2113,7 @@ def summarize_turn(turn: dict[str, Any]) -> dict[str, Any]:
         "status_chunks": turn.get("status_chunks", 0),
         "presenter_drops": turn.get("presenter_drops", 0),
         "suppressed_status_drops": turn.get("suppressed_status_drops", 0),
+        "duplicate_image_drops": turn.get("duplicate_image_drops", 0),
         "tool_calls": turn.get("tool_calls", 0),
         "tool_call_chunks": turn.get("tool_call_chunks", 0),
         "image_chunks": turn.get("image_chunks", 0),
@@ -2166,6 +2215,10 @@ def list_turn_summaries(
             summary["suppressed_status_drops"] = max(
                 int(summary.get("suppressed_status_drops") or 0),
                 int(meta.get("suppressed_status_drop_count") or 0),
+            )
+            summary["duplicate_image_drops"] = max(
+                int(summary.get("duplicate_image_drops") or 0),
+                int(meta.get("duplicate_image_drop_count") or 0),
             )
             summary["tool_calls"] = max(
                 int(summary.get("tool_calls") or 0),
@@ -2540,7 +2593,8 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
     assembled_image_chunks = 0
     assembled_image_keys: list[str] = []
     presenter_drops = 0
-    suppressed_drops = 0
+    suppressed_status_drops = 0
+    duplicate_image_drops = 0
     unexpected_drops = 0
     presenter_decisions = 0
     engine_events = 0
@@ -2590,8 +2644,11 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
             presenter_decisions += 1
             if str(ev.get("action") or "") == "drop":
                 presenter_drops += 1
-                if str(ev.get("reason") or "") in EXPECTED_DROP_REASONS:
-                    suppressed_drops += 1
+                reason = str(ev.get("reason") or "")
+                if reason == "duplicate_image_content":
+                    duplicate_image_drops += 1
+                elif reason in EXPECTED_DROP_REASONS:
+                    suppressed_status_drops += 1
                 else:
                     unexpected_drops += 1
                 if str(ev.get("stream") or "") == "thought":
@@ -2610,7 +2667,8 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
     meta["engine_event_count"] = engine_events
     meta["presenter_decision_count"] = presenter_decisions
     meta["presenter_drop_count"] = presenter_drops
-    meta["suppressed_status_drop_count"] = suppressed_drops
+    meta["suppressed_status_drop_count"] = suppressed_status_drops
+    meta["duplicate_image_drop_count"] = duplicate_image_drops
     meta["unexpected_drop_count"] = unexpected_drops
     meta["image_leaks"] = detect_base64_leaks(events)
     meta["post_answer_thought"] = bool(find_post_answer_thoughts(acp_send_events))
@@ -2665,7 +2723,10 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
             end.get("presenterDropCount"), presenter_drops
         ) or presenter_drops
         meta["unexpected_drop_count"] = max(
-            0, meta["presenter_drop_count"] - suppressed_drops
+            0,
+            meta["presenter_drop_count"]
+            - suppressed_status_drops
+            - duplicate_image_drops,
         )
         end_tool_calls = as_int(end.get("toolCallCount"))
         if end_tool_calls is not None:
@@ -2752,7 +2813,8 @@ def read_trace_meta(path: Path) -> dict[str, Any]:
         )
         meta["image_chunk_count"] = assembled_image_chunks
         meta["presenter_drop_count"] = presenter_drops
-        meta["suppressed_status_drop_count"] = suppressed_drops
+        meta["suppressed_status_drop_count"] = suppressed_status_drops
+        meta["duplicate_image_drop_count"] = duplicate_image_drops
         meta["unexpected_drop_count"] = unexpected_drops
     with _TRACE_META_LOCK:
         _TRACE_META_CACHE[key] = (sig, dict(meta))
@@ -3131,6 +3193,7 @@ def detect_trace_anomalies(
     turn_end: dict[str, Any] | None,
     client_adapter: str = "",
     dropped_thought_lines: list[str] | None = None,
+    duplicate_image_drops: int = 0,
 ) -> list[dict[str, str]]:
     anomalies: list[dict[str, str]] = []
     final = bool(comparison.get("final"))
@@ -3578,7 +3641,19 @@ def detect_trace_anomalies(
             }
         )
 
-    # suppressed_f31_status is expected behavior, never an anomaly.
+    # suppressed_f31_status / duplicate_image_content are expected behavior, never anomalies.
+    if duplicate_image_drops > 0:
+        anomalies.append(
+            {
+                "severity": "info",
+                "code": "images_duplicate_content_dropped",
+                "title": f"已按内容哈希去重 {duplicate_image_drops} 张同回合重复图片",
+                "detail": (
+                    "呈现器已物化图片字节并检测到与同回合已发送图片内容相同，"
+                    "因此抑制了重复图片块；属于预期行为，不计入异常。"
+                ),
+            }
+        )
     image_leaks = comparison.get("image_leaks") or []
     if image_leaks:
         anomalies.append(
@@ -3595,19 +3670,29 @@ def detect_trace_anomalies(
         )
     db_image_count = int(comparison.get("db_image_count") or 0)
     emitted_image_count = int(comparison.get("emitted_image_count") or 0)
+    explained_image_drops = min(
+        duplicate_image_drops,
+        max(0, db_image_count - emitted_image_count),
+    )
+    unexplained_image_gap = max(
+        0, db_image_count - emitted_image_count - explained_image_drops
+    )
     if db_image_count > 0 and emitted_image_count == 0:
-        anomalies.append(
-            {
-                "severity": "error",
-                "code": "image_not_emitted",
-                "title": "生成图片未转发给客户端",
-                "detail": (
-                    f"DB 读到 {db_image_count} 张生成图片，"
-                    "但 T3 未收到任何图片块（emittedImageCount=0）。"
-                ),
-            }
-        )
-    elif db_image_count > emitted_image_count:
+        if duplicate_image_drops > 0 and unexplained_image_gap == 0:
+            pass
+        else:
+            anomalies.append(
+                {
+                    "severity": "error",
+                    "code": "image_not_emitted",
+                    "title": "生成图片未转发给客户端",
+                    "detail": (
+                        f"DB 读到 {db_image_count} 张生成图片，"
+                        "但 T3 未收到任何图片块（emittedImageCount=0）。"
+                    ),
+                }
+            )
+    elif unexplained_image_gap > 0:
         anomalies.append(
             {
                 "severity": "warn",
@@ -3615,7 +3700,13 @@ def detect_trace_anomalies(
                 "title": "生成图片数量不一致",
                 "detail": (
                     f"DB 读到 {db_image_count} 张生成图片，"
-                    f"但仅发出 {emitted_image_count} 张。"
+                    f"但仅发出 {emitted_image_count} 张"
+                    + (
+                        f"（其中 {explained_image_drops} 张已按内容哈希去重抑制）"
+                        if explained_image_drops
+                        else ""
+                    )
+                    + "。"
                 ),
             }
         )
@@ -4160,20 +4251,27 @@ def analyze_trace(
                 text_len = len(text)
             cumulative_len = as_int(ev.get("cumulativeLen"))
             reflowed = _as_bool(ev.get("reflowed"))
+            image_key_raw = ev.get("imageKey")
+            image_key = (
+                str(image_key_raw)
+                if isinstance(image_key_raw, str) and image_key_raw
+                else None
+            )
             stream_cn = PRESENTER_STREAM_CN.get(stream, stream or "未知")
             reason_cn = PRESENTER_DROP_REASON_CN.get(reason, reason or "未知")
             expected_drop = action == "drop" and reason in EXPECTED_DROP_REASONS
+            key_suffix = f"，imageKey={image_key}" if image_key else ""
             if expected_drop:
                 summary_text = (
                     f"呈现器抑制{stream_cn}块（原因：{reason_cn}）："
                     f"{text_len} 字，来源 {source or '-'}，客户端 {client or '-'}，"
-                    f"id={message_id or '-'}（预期行为）"
+                    f"id={message_id or '-'}{key_suffix}（预期行为）"
                 )
             elif action == "drop":
                 summary_text = (
                     f"⚠️ 呈现器丢弃{stream_cn}块（原因：{reason_cn}）："
                     f"{text_len} 字，来源 {source or '-'}，客户端 {client or '-'}，"
-                    f"id={message_id or '-'}"
+                    f"id={message_id or '-'}{key_suffix}"
                 )
             else:
                 summary_text = (
@@ -4183,7 +4281,7 @@ def analyze_trace(
                         if cumulative_len is not None
                         else ""
                     )
-                    + f"，id={message_id or '-'}，来源 {source or '-'}"
+                    + f"，id={message_id or '-'}，来源 {source or '-'}{key_suffix}"
                     + (f"，重排={'是' if reflowed else '否'}" if reflowed else "")
                 )
             frame = frame_common(ev, elapsed)
@@ -4202,6 +4300,7 @@ def analyze_trace(
                     "text_len": text_len,
                     "cumulative_len": cumulative_len,
                     "reflowed": reflowed,
+                    "image_key": image_key,
                     "data": ev,
                     "summary": summary_text,
                     "streams": [
@@ -4210,6 +4309,7 @@ def analyze_trace(
                         else "control"
                     ],
                     "is_diff": action == "drop" and not expected_drop,
+                    "expected_drop": expected_drop,
                 }
             )
             frames.append(frame)
@@ -4230,6 +4330,7 @@ def analyze_trace(
                     "text_len": text_len,
                     "cumulative_len": cumulative_len,
                     "reflowed": reflowed,
+                    "image_key": image_key,
                     "expected_drop": expected_drop,
                 }
             )
@@ -4512,11 +4613,23 @@ def analyze_trace(
                 for item in presenter_decisions
                 if item.get("action") == "drop"
                 and item.get("reason") in EXPECTED_DROP_REASONS
+                and item.get("reason") != "duplicate_image_content"
+            )
+            computed_duplicate_image_drop_count = sum(
+                1
+                for item in presenter_decisions
+                if item.get("action") == "drop"
+                and item.get("reason") == "duplicate_image_content"
             )
             end_status_chunks = as_int(ev.get("statusChunkCount"))
             end_drop_count = as_int(ev.get("presenterDropCount"))
             if end_drop_count is not None:
-                end_drop_count = max(0, end_drop_count - computed_suppressed_drop_count)
+                end_drop_count = max(
+                    0,
+                    end_drop_count
+                    - computed_suppressed_drop_count
+                    - computed_duplicate_image_drop_count,
+                )
             final_client_status = str(ev.get("finalClientStatus") or client_status)
             final_remy_raw = ev.get("finalRemyStatusLines")
             if final_remy_raw is None:
@@ -4558,6 +4671,7 @@ def analyze_trace(
                 f"呈现器丢弃 "
                 f"{end_drop_count if end_drop_count is not None else computed_drop_count}"
                 f"，f31 状态抑制 {computed_suppressed_drop_count}"
+                f"，图片去重 {computed_duplicate_image_drop_count}"
             )
             frame = frame_common(ev, elapsed)
             frame.update(
@@ -4605,6 +4719,7 @@ def analyze_trace(
                     else computed_drop_count
                 ),
                 "suppressedStatusDropCount": computed_suppressed_drop_count,
+                "duplicateImageDropCount": computed_duplicate_image_drop_count,
                 "toolCallCount": as_int(ev.get("toolCallCount")),
                 "toolCallChunkCount": as_int(ev.get("toolCallChunkCount")),
                 "dbImageCount": as_int(ev.get("dbImageCount")),
@@ -4658,6 +4773,13 @@ def analyze_trace(
         for item in presenter_decisions
         if item.get("action") == "drop"
         and item.get("reason") in EXPECTED_DROP_REASONS
+        and item.get("reason") != "duplicate_image_content"
+    )
+    computed_duplicate_image_drops = sum(
+        1
+        for item in presenter_decisions
+        if item.get("action") == "drop"
+        and item.get("reason") == "duplicate_image_content"
     )
     computed_unexpected_drops = sum(
         1
@@ -4891,6 +5013,7 @@ def analyze_trace(
         "presenter_drop_count": presenter_drop_count,
         "presenterDrops": presenter_drop_count,
         "suppressed_status_drop_count": suppressed_status_drop_count,
+        "duplicate_image_drop_count": computed_duplicate_image_drops,
         "tool_call_count": tool_call_count,
         "tool_call_chunk_count": tool_call_chunk_count,
         "db_image_count": db_image_count,
@@ -4928,6 +5051,7 @@ def analyze_trace(
         turn_end_info,
         client_adapter=client_adapter,
         dropped_thought_lines=dropped_thought_lines,
+        duplicate_image_drops=computed_duplicate_image_drops,
     )
     paired_steps = build_paired_steps(frames)
     turn_id = str(begin.get("turnId") or "")
@@ -4958,6 +5082,7 @@ def analyze_trace(
         "presenter_drop_count": presenter_drop_count,
         "presenterDrops": presenter_drop_count,
         "suppressed_status_drop_count": suppressed_status_drop_count,
+        "duplicate_image_drop_count": computed_duplicate_image_drops,
         "tool_call_count": tool_call_count,
         "tool_call_chunk_count": tool_call_chunk_count,
         "db_image_count": db_image_count,
@@ -5137,6 +5262,9 @@ def summarize_trace_only(entry: dict[str, Any]) -> dict[str, Any]:
         "suppressed_status_drops": int(
             meta.get("suppressed_status_drop_count") or 0
         ),
+        "duplicate_image_drops": int(
+            meta.get("duplicate_image_drop_count") or 0
+        ),
         "tool_calls": int(meta.get("tool_call_count") or 0),
         "tool_call_chunks": int(meta.get("tool_call_chunk_count") or 0),
         "db_images": int(meta.get("db_image_count") or 0),
@@ -5203,6 +5331,9 @@ def attach_trace_to_turn(
     )
     turn["suppressed_status_drops"] = int(
         trace["comparison"].get("suppressed_status_drop_count") or 0
+    )
+    turn["duplicate_image_drops"] = int(
+        trace["comparison"].get("duplicate_image_drop_count") or 0
     )
     turn["tool_calls"] = int(
         trace["comparison"].get("tool_call_count") or 0
@@ -5291,6 +5422,9 @@ def build_trace_only_turn(
         "suppressed_status_drops": int(
             summary.get("suppressed_status_drop_count") or 0
         ),
+        "duplicate_image_drops": int(
+            summary.get("duplicate_image_drop_count") or 0
+        ),
         "tool_calls": int(summary.get("tool_call_count") or 0),
         "tool_call_chunks": int(summary.get("tool_call_chunk_count") or 0),
         "db_images": int(summary.get("db_image_count") or 0),
@@ -5338,6 +5472,9 @@ def build_trace_only_turn(
             "presenter_drops": int(summary.get("presenter_drop_count") or 0),
             "suppressed_status_drops": int(
                 summary.get("suppressed_status_drop_count") or 0
+            ),
+            "duplicate_image_drops": int(
+                summary.get("duplicate_image_drop_count") or 0
             ),
             "tool_calls": int(summary.get("tool_call_count") or 0),
             "tool_call_chunks": int(summary.get("tool_call_chunk_count") or 0),
@@ -5718,7 +5855,8 @@ def print_trace_report(trace: dict[str, Any]) -> None:
         f"图片 {comparison.get('emitted_image_count', 0)}/{comparison.get('db_image_count', 0)} 张，"
         f"重排 {comparison.get('reflow_count', 0)} 次，"
         f"呈现器丢弃 {comparison.get('presenter_drop_count', 0)} 次，"
-        f"f31 状态抑制 {comparison.get('suppressed_status_drop_count', 0)} 条"
+        f"f31 状态抑制 {comparison.get('suppressed_status_drop_count', 0)} 条，"
+        f"图片去重 {comparison.get('duplicate_image_drop_count', 0)} 张"
     )
     reflow_n = int(comparison.get("reflow_count") or 0)
     print(
@@ -6128,6 +6266,10 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
             reason = str(event.get("reason") or "")
             source = event.get("source")
             text = str(event.get("text") or "")
+            event_image_key = str(event.get("imageKey") or "")
+            image_key_note = (
+                f" imageKey={event_image_key}" if event_image_key else ""
+            )
             if action == "drop" and reason in EXPECTED_DROP_REASONS:
                 reason_cn = PRESENTER_DROP_REASON_CN.get(reason, reason or "未知")
                 print(
@@ -6136,6 +6278,7 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
                     f"obsSeq={event.get('obsSeq')} client={event.get('client')} "
                     f"reason={reason}（{reason_cn}）textLen={event.get('textLen')} "
                     f"source={source or '-'} id={event.get('messageId') or '-'}"
+                    f"{image_key_note}"
                 )
             elif action == "drop":
                 reason_cn = PRESENTER_DROP_REASON_CN.get(reason, reason or "未知")
@@ -6145,6 +6288,7 @@ def follow_trace(path: Path, show_titles: bool = False) -> None:
                     f"obsSeq={event.get('obsSeq')} client={event.get('client')} "
                     f"reason={reason}（{reason_cn}）textLen={event.get('textLen')} "
                     f"source={source or '-'} id={event.get('messageId') or '-'}"
+                    f"{image_key_note}"
                 )
             else:
                 print(
@@ -6391,7 +6535,7 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
         f'<div class="card kpi"><div class="label">DB 最终字数 / T3 收到字数</div><div class="value">{esc(comparison.get("db_answer_len", 0))} / {esc(comparison.get("client_answer_len", 0))} 字</div></div>'
         f'<div class="card kpi"><div class="label">发送正文包 / 思考包 / 状态块</div><div class="value">{esc(comparison.get("answer_chunk_count", 0))} / {esc(comparison.get("thought_chunk_count", 0))} / {esc(comparison.get("status_chunk_count", 0))}</div></div>'
         f'<div class="card kpi"><div class="label">工具调用 / 图片（DB→已发）</div><div class="value">{esc(comparison.get("tool_call_count", 0))}（{esc(comparison.get("tool_call_chunk_count", 0))} 次） / {esc(comparison.get("db_image_count", 0))} → {esc(comparison.get("emitted_image_count", 0))}</div></div>'
-        f'<div class="card kpi"><div class="label">重排次数 / 呈现器丢弃 / f31 抑制</div><div class="value">{esc(comparison.get("reflow_count", 0))} / {esc(comparison.get("presenter_drop_count", 0))} / {esc(comparison.get("suppressed_status_drop_count", 0))}</div></div>'
+        f'<div class="card kpi"><div class="label">重排次数 / 呈现器丢弃 / f31 抑制 / 图片去重</div><div class="value">{esc(comparison.get("reflow_count", 0))} / {esc(comparison.get("presenter_drop_count", 0))} / {esc(comparison.get("suppressed_status_drop_count", 0))} / {esc(comparison.get("duplicate_image_drop_count", 0))}</div></div>'
         f'<div class="card kpi"><div class="label">客户端适配器</div><div class="value">{esc(summary.get("client_adapter") or "-")}</div></div>'
         f'<div class="card kpi"><div class="label">最终状态块 / Remy 状态行</div><div class="value">{esc(len(str(comparison.get("final_client_status") or "")))} 字 / {esc(comparison.get("final_remy_status_lines", 0))} 行</div></div>'
         f'<div class="card kpi"><div class="label">目标 / 追问块 / 等待用户</div><div class="value">{esc(comparison.get("final_goal_status") or "-")} / {esc(comparison.get("final_has_elicitations_block"))} / {esc(comparison.get("final_browser_waiting_for_user"))}</div></div>'
@@ -6594,12 +6738,18 @@ def render_trace_report_html(trace: dict[str, Any]) -> str:
                 frame_style = ""
             reason_raw = str(frame.get("reason") or "-")
             reason_cn = PRESENTER_DROP_REASON_CN.get(reason_raw, reason_raw)
+            image_key_tag = (
+                f'<span class="trace-tag">imageKey {esc(frame.get("image_key"))}</span>'
+                if frame.get("image_key")
+                else ""
+            )
             decision_tags = (
                 f'<span class="trace-tag">stream {esc(frame.get("stream") or "-")}</span>'
                 f'<span class="trace-tag">client {esc(frame.get("client") or "-")}</span>'
                 f'<span class="trace-tag">reason {esc(reason_raw)}（{esc(reason_cn)}）</span>'
                 f'<span class="trace-tag">source {esc(frame.get("source") or "-")}</span>'
                 f'<span class="trace-tag">id:{esc(frame.get("message_id") or "-")}</span>'
+                f'{image_key_tag}'
                 f'<span class="trace-tag">增量 {esc(frame.get("text_len"))} 字</span>'
                 f'<span class="trace-tag">累计 {esc(frame.get("cumulative_len"))} 字</span>'
             )
@@ -6783,6 +6933,7 @@ def render_report_html(turn: dict[str, Any]) -> str:
         ("生成图片", f"DB {sent.get('db_images', 0)} 张 / 已发 {sent.get('emitted_images', 0)} 张 / {sent.get('image_chunks', 0)} 块"),
         ("状态进度块 (f31)", f"{sent.get('status_chunks', 0)} 块 / {sent.get('status_chars', 0)} 字"),
         ("f31 状态抑制", f"{sent.get('suppressed_status_drops', 0)} 条"),
+        ("同回合重复图片去重", f"{sent.get('duplicate_image_drops', 0)} 张"),
         ("呈现器丢弃（非预期）", f"{sent.get('presenter_drops', 0)} 次"),
         (buffer_label, f"{sent.get('holdback_flush_count', 0)} 次 / {sent.get('holdback_flush_chars', 0)} 字"),
         ("session/request_permission", f"{sent.get('session_request_permission_count', 0)} 次"),
@@ -6853,6 +7004,7 @@ def render_report_html(turn: dict[str, Any]) -> str:
 <div class="card kpi"><div class="label">状态块 / 呈现器丢弃</div><div class="value">{esc(turn.get('status_chunks', 0))} / {esc(turn.get('presenter_drops', 0))}</div></div>
 <div class="card kpi"><div class="label">工具调用 / 图片（DB→已发）</div><div class="value">{esc(turn.get('tool_calls', 0))} / {esc(turn.get('db_images', 0))} → {esc(turn.get('emitted_images', 0))}</div></div>
 <div class="card kpi"><div class="label">f31 状态抑制</div><div class="value">{esc(turn.get('suppressed_status_drops', 0))}</div></div>
+<div class="card kpi"><div class="label">同回合重复图片去重</div><div class="value">{esc(turn.get('duplicate_image_drops', 0))}</div></div>
 <div class="card kpi"><div class="label">轮询次数</div><div class="value">{esc(turn.get('obs_count'))}</div></div>
 <div class="card kpi"><div class="label">停止原因</div><div class="value">{esc(turn.get('stop_reason_cn'))}</div></div>
 </div>
@@ -7035,12 +7187,13 @@ function renderTurnCard(t) {
   const toolTag = t.tool_calls ? '<span class="tag blue">工具 ' + esc(t.tool_calls) + '</span>' : '';
   const imageTag = t.emitted_images || t.db_images ? '<span class="tag blue">图片 ' + esc(t.emitted_images || 0) + '/' + esc(t.db_images || 0) + '</span>' : '';
   const suppressedTag = t.suppressed_status_drops ? '<span class="tag">f31 抑制 ' + esc(t.suppressed_status_drops) + '</span>' : '';
+  const duplicateImageTag = t.duplicate_image_drops ? '<span class="tag">图片去重 ' + esc(t.duplicate_image_drops) + '</span>' : '';
   const dropTag = t.presenter_drops ? '<span class="tag warn">丢弃 ' + esc(t.presenter_drops) + '</span>' : '';
   return '<div class="turn-card ' + (t.id === state.selected ? 'active' : '') + '" data-id="' + esc(t.id) + '">'
     + '<div class="turn-head"><span class="turn-title">' + esc(no) + '</span><span class="turn-time">' + esc(time) + '</span>' + testTag + layerTag + '</div>'
     + '<div class="turn-meta">' + sessionBadge + (t.duration_cn ? '<span class="muted">耗时 ' + esc(t.duration_cn) + '</span>' : '') + '</div>'
     + '<div class="turn-prompt">' + prompt + '</div>'
-    + '<div class="turn-badges">' + badges + statusTag + toolTag + imageTag + suppressedTag + dropTag + '</div>'
+    + '<div class="turn-badges">' + badges + statusTag + toolTag + imageTag + suppressedTag + duplicateImageTag + dropTag + '</div>'
     + '</div>';
 }
 function renderSidebar() {
@@ -7070,6 +7223,7 @@ function renderKpis(d) {
     + '<div class="card kpi"><div class="label">状态块 / 呈现器丢弃</div><div class="value">' + esc(d.status_chunks || 0) + ' / ' + esc(d.presenter_drops || 0) + '</div></div>'
     + '<div class="card kpi"><div class="label">工具调用 / 图片（DB→已发）</div><div class="value">' + esc(d.tool_calls || 0) + ' / ' + esc(d.db_images || 0) + ' → ' + esc(d.emitted_images || 0) + '</div></div>'
     + '<div class="card kpi"><div class="label">f31 状态抑制</div><div class="value">' + esc(d.suppressed_status_drops || 0) + '</div></div>'
+    + '<div class="card kpi"><div class="label">同回合重复图片去重</div><div class="value">' + esc(d.duplicate_image_drops || 0) + '</div></div>'
     + '<div class="card kpi"><div class="label">轮询次数</div><div class="value">' + esc(d.obs_count) + '</div></div>'
     + '<div class="card kpi"><div class="label">停止原因</div><div class="value">' + esc(d.stop_reason_cn) + '</div></div>'
     + '</div>';
@@ -7109,6 +7263,7 @@ function renderColumns(d) {
     ['生成图片', 'DB ' + (s.db_images || 0) + ' 张 / 已发 ' + (s.emitted_images || 0) + ' 张 / ' + (s.image_chunks || 0) + ' 块'],
     ['状态进度块 (f31)', (s.status_chunks || 0) + ' 块 / ' + (s.status_chars || 0) + ' 字'],
     ['f31 状态抑制', (s.suppressed_status_drops || 0) + ' 条'],
+    ['同回合重复图片去重', (s.duplicate_image_drops || 0) + ' 张'],
     ['呈现器丢弃（非预期）', (s.presenter_drops || 0) + ' 次'],
     ['尾部暂留释放', (s.holdback_flush_count || 0) + ' 次 / ' + (s.holdback_flush_chars || 0) + ' 字'],
     ['session/request_permission', s.session_request_permission_count + ' 次'],
@@ -7143,7 +7298,7 @@ function renderTimeline(d) {
     const badge = e.type === 'heartbeat' ? '<span class="badge">' + esc(e.count) + ' 次心跳</span>' : '<span class="badge">' + esc(e.kind || 'event') + '</span>';
     const layer = e.layer ? '<span class="badge">[' + esc(e.layer) + ']</span>' : '';
     const obsBadge = (e.obs_seq !== null && e.obs_seq !== undefined) ? '<span class="badge">obs#' + esc(e.obs_seq) + '</span>' : '';
-    const dropStyle = e.kind === 'presenter_drop' ? ' style="border-color:#7f2a35;background:rgba(61,29,36,.45)"' : '';
+    const dropStyle = e.kind === 'presenter_drop' && e.expected_drop !== true ? ' style="border-color:#7f2a35;background:rgba(61,29,36,.45)"' : '';
     const wall = e.iso ? ('<span class="t">' + esc(fmtLocalTime(e.iso)) + '</span>') : '';
     return '<details class="timeline-item" ' + (state.rawOpen ? 'open' : '') + dropStyle + '><summary>' + wall + '<span class="t">' + esc(fmtElapsed(e.elapsed_ms)) + '</span>' + layer + obsBadge + badge + '<span>' + esc(e.summary) + '</span></summary><pre class="raw">' + esc(raw) + '</pre></details>';
   }).join('');
@@ -7238,18 +7393,20 @@ function renderSectionA(t) {
   const dbImageCount = Number(c.db_image_count || 0);
   const emittedImageCount = Number(c.emitted_image_count || 0);
   const suppressedDropCount = Number(c.suppressed_status_drop_count || 0);
+  const duplicateImageDropCount = Number(c.duplicate_image_drop_count || 0);
   const dropPill = dropCount > 0 ? '<span class="status-pill warn">呈现器丢弃 ' + esc(dropCount) + ' 次</span>' : '';
   const statusPill = statusCount > 0 ? '<span class="status-pill info">状态块 ' + esc(statusCount) + ' 个</span>' : '';
   const toolPill = toolCount > 0 ? '<span class="status-pill info">工具调用 ' + esc(toolCount) + ' 个</span>' : '';
   const imagePill = (dbImageCount > 0 || emittedImageCount > 0) ? '<span class="status-pill info">图片 ' + esc(emittedImageCount) + '/' + esc(dbImageCount) + ' 张</span>' : '';
   const suppressedPill = suppressedDropCount > 0 ? '<span class="status-pill info">f31 抑制 ' + esc(suppressedDropCount) + ' 条</span>' : '';
+  const duplicateImagePill = duplicateImageDropCount > 0 ? '<span class="status-pill info">图片去重 ' + esc(duplicateImageDropCount) + ' 张</span>' : '';
   const adapter = t.summary && t.summary.client_adapter ? '<span class="status-pill">适配器 ' + esc(t.summary.client_adapter) + '</span>' : '';
   return '<div class="split-pane">'
     + '<section class="pane pane-db"><div class="pane-head"><div class="pane-title">📥 从 Gemini 数据库 (DB) 抓取的数据</div><div class="pane-pills">' + dbStatusPill(c) + adapter + '</div></div>'
     + '<div class="pane-sub"><div class="sub-title">思考摘要（DB 读到 ' + esc(dbThoughtItems.length) + ' 条）</div>' + thoughtsHtml + '</div>'
     + '<div class="pane-sub"><div class="sub-title">回复正文（DB 读到 ' + esc(dbAnswer.length) + ' 字）</div><pre class="trace-text">' + dbAnswerHtml + '</pre></div>'
     + '</section>'
-    + '<section class="pane pane-t3"><div class="pane-head"><div class="pane-title">📤 T3 Code 实际收到的数据</div><div class="pane-pills">' + thoughtFlagPill + '<span class="status-pill info">共发出 ' + esc(c.thought_chunk_count || 0) + ' 个思考增量 / ' + esc(c.answer_chunk_count || 0) + ' 个正文增量</span>' + statusPill + toolPill + imagePill + suppressedPill + dropPill + '</div></div>'
+    + '<section class="pane pane-t3"><div class="pane-head"><div class="pane-title">📤 T3 Code 实际收到的数据</div><div class="pane-pills">' + thoughtFlagPill + '<span class="status-pill info">共发出 ' + esc(c.thought_chunk_count || 0) + ' 个思考增量 / ' + esc(c.answer_chunk_count || 0) + ' 个正文增量</span>' + statusPill + toolPill + imagePill + suppressedPill + duplicateImagePill + dropPill + '</div></div>'
     + '<div class="pane-sub"><div class="sub-title">T3 收到的思考内容（拼接结果）</div>' + gluedHtml + driftHtml + '<pre class="trace-text">' + rightThoughts + '</pre></div>'
     + '<div class="pane-sub"><div class="sub-title">T3 收到的回复正文（拼接结果）</div><pre class="trace-text">' + rightAnswer + '</pre>' + heldHtml + '</div>'
     + '</section>'
@@ -7370,13 +7527,15 @@ function renderStepRow(step) {
       empty_status:'空状态',
       duplicate_thought:'重复思考',
       suppressed_f31_status:'f31 状态进度已抑制（仅保留 f21 思考）',
+      duplicate_image_content:'同回合已发送相同图片内容（按内容哈希去重）',
       undeliverable_image:'图片无法投递',
       unsupported_image:'客户端不支持图片'
     }[pd.reason] || pd.reason || '-';
     let head = '<span class="' + (expectedDrop ? 'step-tag' : (isDrop ? 'step-tag bad' : 'step-tag ok')) + '">'
       + (expectedDrop ? 'ℹ️ 呈现器抑制 ' : (isDrop ? '⛔ 呈现器丢弃 ' : '🎯 呈现器发送 ')) + esc(streamLabel) + '块</span>'
       + '<span class="muted">client=' + esc(pd.client || '-') + ' source=' + esc(pd.source || '-') + '</span>'
-      + '<span class="muted">id=' + esc(pd.message_id || '-') + '</span>';
+      + '<span class="muted">id=' + esc(pd.message_id || '-') + '</span>'
+      + (pd.image_key ? '<span class="muted">imageKey=' + esc(pd.image_key) + '</span>' : '');
     if (isDrop) head += '<span class="muted">原因：' + esc(reasonLabel) + '</span>';
     else if (pd.cumulative_len !== null && pd.cumulative_len !== undefined) head += '<span class="muted">累计 ' + esc(pd.cumulative_len) + ' 字</span>';
     if (pd.reflowed) head += '<span class="step-tag bad">reflow</span>';
@@ -8372,6 +8531,47 @@ def run_self_tests() -> int:
             and "未命中" in translate_event(image_export_miss, False)
             and "未知事件" not in translate_event(image_export_miss, False),
             "image_export miss translated",
+        )
+        image_export_deferred = parse_line(
+            "2026-12-20T02:00:02.000Z +00000ms [ax] turnId=imgexp1 obsSeq=5 "
+            "image_export result=miss ms=420 deferred=true",
+            1,
+        )
+        image_export_retry = parse_line(
+            "2026-12-20T02:00:03.000Z +00000ms [ax] turnId=imgexp1 obsSeq=6 "
+            "image_export result=ok mimeType=image/webp byteSize=777 ms=55 retry=true",
+            1,
+        )
+        check(
+            image_export_deferred is not None
+            and image_export_deferred["fields"].get("deferred") == "true"
+            and "AX 图片导出" in translate_event(image_export_deferred, False)
+            and "未命中" in translate_event(image_export_deferred, False)
+            and "延后导出（deferred）" in translate_event(image_export_deferred, False)
+            and "未知事件" not in translate_event(image_export_deferred, False),
+            "image_export deferred translated",
+        )
+        check(
+            image_export_retry is not None
+            and image_export_retry["fields"].get("retry") == "true"
+            and "AX 图片导出" in translate_event(image_export_retry, False)
+            and "成功" in translate_event(image_export_retry, False)
+            and "重试（retry）" in translate_event(image_export_retry, False)
+            and "image/webp" in translate_event(image_export_retry, False)
+            and "777" in translate_event(image_export_retry, False),
+            "image_export retry translated",
+        )
+        image_export_deferred_false = parse_line(
+            "2026-12-20T02:00:04.000Z +00000ms [ax] turnId=imgexp1 obsSeq=7 "
+            "image_export result=ok mimeType=image/png byteSize=10 ms=9 deferred=false retry=false",
+            1,
+        )
+        check(
+            image_export_deferred_false is not None
+            and "延后导出" not in translate_event(image_export_deferred_false, False)
+            and "重试" not in translate_event(image_export_deferred_false, False)
+            and "成功" in translate_event(image_export_deferred_false, False),
+            "image_export false deferred/retry omitted",
         )
         layered_cancel_turn = analyze_turn(
             layered_cancel_path, "cancel1", t3_logs=False
@@ -10132,6 +10332,161 @@ def run_self_tests() -> int:
             )
             and bool(image_leak_trace["comparison"]["image_leaks"]),
             f"base64 image payload flagged as error: {image_leak_codes}",
+        )
+        # --- Row-scoped slot imageKey + duplicate_image_content drop ---
+        slot_base = datetime(2026, 12, 20, 13, 46, 30, tzinfo=timezone.utc)
+        slot_events = [
+            trace_begin(slot_base, "slotimg1", preview="槽位图片去重"),
+            obs_event(
+                slot_base, "slotimg1", 1, 1000,
+                answer="Caption", thoughts=[], completion_signal="complete",
+                activity=1, operations=1, generated_images=2,
+            ),
+            {
+                "v": 1, "type": "presenter_decision", "ts": make_stamp(slot_base, 1050),
+                "elapsedMs": 1050, "turnId": "slotimg1", "seq": 1, "obsSeq": 1,
+                "client": "t3", "stream": "image", "action": "emit",
+                "reason": "markdown_file", "source": "image",
+                "messageId": "msg-img", "text": "", "textLen": 40,
+                "cumulativeLen": 0, "reflowed": False,
+                "imageKey": "slot:pk418:f19.f21:0:0",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(slot_base, 1100),
+                "elapsedMs": 1100, "turnId": "slotimg1", "seq": 1,
+                "kind": "agent_message_chunk", "text": "",
+                "deltaLen": 40, "cumulativeLen": 0, "reflowed": False,
+                "obsSeq": 1, "messageId": None, "source": "image",
+                "mimeType": "image/png", "byteSize": 2048,
+                "imageKey": "slot:pk418:f19.f21:0:0",
+                "renderMode": "markdown_file", "imageChunkCount": 1,
+            },
+            {
+                "v": 1, "type": "presenter_decision", "ts": make_stamp(slot_base, 1150),
+                "elapsedMs": 1150, "turnId": "slotimg1", "seq": 2, "obsSeq": 1,
+                "client": "t3", "stream": "image", "action": "drop",
+                "reason": "duplicate_image_content", "source": "image",
+                "messageId": "msg-img", "text": "", "textLen": 0,
+                "cumulativeLen": 0, "reflowed": False,
+                "imageKey": "slot:pk418:f19.f21:0:1",
+            },
+            {
+                "v": 1, "type": "acp_send", "ts": make_stamp(slot_base, 1160),
+                "elapsedMs": 1160, "turnId": "slotimg1", "seq": 2,
+                "kind": "agent_message_chunk", "text": "Caption",
+                "deltaLen": 7, "cumulativeLen": 7, "reflowed": False,
+                "obsSeq": 1, "messageId": "msg-cap", "source": None,
+            },
+            trace_end(
+                slot_base, "slotimg1", 2000,
+                db_answer="Caption", client_answer="Caption",
+                db_thoughts=[], client_thoughts="", thought_chunks=0,
+                answer_chunks=1, reflow_count=0, completion_signal="complete",
+                activity=1, operations=1, drift=False,
+                drops=1, db_images=2, emitted_images=1, image_chunks=1,
+            ),
+        ]
+        slot_path = write_trace(
+            "20261220-134630-000-slotimg1.jsonl", slot_events
+        )
+        slot_trace = analyze_trace(
+            slot_path,
+            "20261220-134630-000-slotimg1",
+            log_dir=log_dir,
+            trace_dir=trace_dir,
+        )
+        slot_comparison = slot_trace["comparison"]
+        slot_codes = [item["code"] for item in slot_trace["anomalies"]]
+        slot_export = render_trace_report_html(slot_trace)
+        slot_cli = io.StringIO()
+        with contextlib.redirect_stdout(slot_cli):
+            print_trace_report(slot_trace)
+        slot_cli_text = slot_cli.getvalue()
+        check(
+            slot_trace["acp_sends"][0]["image_key"] == "slot:pk418:f19.f21:0:0"
+            and slot_trace["acp_sends"][0]["render_mode"] == "markdown_file"
+            and slot_comparison["emitted_image_count"] == 1
+            and slot_comparison["db_image_count"] == 2
+            and slot_comparison["image_leaks"] == []
+            and "image_base64_leak" not in slot_codes
+            and "image_count_mismatch" not in slot_codes
+            and "image_not_emitted" not in slot_codes,
+            f"slot imageKey accepted without leak or image gap anomaly: codes={slot_codes}",
+        )
+        check(
+            slot_comparison["presenter_drop_count"] == 0
+            and slot_comparison["duplicate_image_drop_count"] == 1
+            and slot_comparison["suppressed_status_drop_count"] == 0
+            and slot_trace["summary"]["duplicate_image_drop_count"] == 1
+            and slot_trace["summary"]["presenter_drop_count"] == 0,
+            f"duplicate_image_content excluded from unexpected drop counts: "
+            f"comparison={slot_comparison.get('presenter_drop_count')}/"
+            f"{slot_comparison.get('duplicate_image_drop_count')}",
+        )
+        slot_decision = next(
+            item
+            for item in slot_trace["presenter_decisions"]
+            if item.get("reason") == "duplicate_image_content"
+        )
+        slot_frame = next(
+            frame
+            for frame in slot_trace["frames"]
+            if frame.get("type") == "presenter_decision"
+            and frame.get("reason") == "duplicate_image_content"
+        )
+        slot_step = next(
+            step
+            for step in slot_trace["paired_steps"]
+            if any(
+                pd.get("reason") == "duplicate_image_content"
+                for pd in step.get("presenter_decisions", [])
+            )
+        )
+        check(
+            slot_decision["expected_drop"] is True
+            and slot_decision["image_key"] == "slot:pk418:f19.f21:0:1"
+            and slot_frame["is_diff"] is False
+            and slot_frame["expected_drop"] is True
+            and slot_frame["image_key"] == "slot:pk418:f19.f21:0:1"
+            and slot_step["has_drop"] is False
+            and slot_step["has_expected_drop"] is True
+            and slot_step["is_anomaly"] is False,
+            "duplicate_image_content is expected/info in decisions, frames and paired steps",
+        )
+        check(
+            any(
+                item["code"] == "images_duplicate_content_dropped"
+                and item["severity"] == "info"
+                for item in slot_trace["anomalies"]
+            )
+            and not any(
+                item["severity"] in ("warn", "error")
+                for item in slot_trace["anomalies"]
+            ),
+            f"duplicate image drop emits info-only anomaly: {slot_trace['anomalies']}",
+        )
+        check(
+            "同回合已发送相同图片内容（按内容哈希去重）" in slot_export
+            and "slot:pk418:f19.f21:0:0" in slot_export
+            and "slot:pk418:f19.f21:0:1" in slot_export
+            and "ℹ️ 抑制（预期）" in slot_export
+            and 'class="diag-item info"' in slot_export
+            and 'class="diag-item warn"' not in slot_export
+            and 'class="diag-item error"' not in slot_export
+            and "同回合已发送相同图片内容（按内容哈希去重）" in slot_cli_text
+            and "slot:pk418:f19.f21:0:0" in slot_cli_text
+            and "ℹ️ 呈现器抑制" in slot_cli_text
+            and "⛔ 呈现器丢弃" not in slot_cli_text,
+            "slot imageKey and duplicate_image_content render as info in HTML/CLI",
+        )
+        slot_meta = read_trace_meta(slot_path)
+        check(
+            slot_meta["presenter_drop_count"] == 1
+            and slot_meta["duplicate_image_drop_count"] == 1
+            and slot_meta["suppressed_status_drop_count"] == 0
+            and slot_meta["unexpected_drop_count"] == 0
+            and slot_meta["image_leaks"] == [],
+            f"trace meta counts duplicate_image_content as expected: {slot_meta.get('unexpected_drop_count')}",
         )
         unemitted_base = datetime(2026, 12, 20, 13, 47, 0, tzinfo=timezone.utc)
         unemitted_events = [

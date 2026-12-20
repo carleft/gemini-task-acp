@@ -178,6 +178,7 @@ class TurnLogMeta:
     status_chunks: Optional[int] = None
     presenter_drops: int = 0
     suppressed_status_drops: int = 0
+    duplicate_image_drops: int = 0
     unexpected_drops: int = 0
     tools: Optional[int] = None
     images: Optional[int] = None
@@ -201,6 +202,7 @@ class TurnLogMeta:
             f"reflows={self.reflows} thoughtLen={self.thought_len} "
             f"statusChunks={self.status_chunks} presenterDrops={self.presenter_drops} "
             f"suppressedStatusDrops={self.suppressed_status_drops} "
+            f"duplicateImageDrops={self.duplicate_image_drops} "
             f"unexpectedDrops={self.unexpected_drops} tools={self.tools} images={self.images} "
             f"toolCallChunks={self.tool_call_chunks} imageChunks={self.image_chunks} "
             f"remyLines={self.remy_lines} clientAdapter={self.client_adapter} "
@@ -220,6 +222,7 @@ class TurnLogMeta:
             "statusChunks": self.status_chunks,
             "presenterDrops": self.presenter_drops,
             "suppressedStatusDrops": self.suppressed_status_drops,
+            "duplicateImageDrops": self.duplicate_image_drops,
             "unexpectedDrops": self.unexpected_drops,
             "tools": self.tools,
             "images": self.images,
@@ -286,7 +289,14 @@ def parse_turn_log(text: str, path: Path, run_dir: Path) -> TurnLogMeta:
     meta.suppressed_status_drops = sum(
         1 for reason in drop_reasons if reason == "suppressed_f31_status"
     )
-    meta.unexpected_drops = meta.presenter_drops - meta.suppressed_status_drops
+    meta.duplicate_image_drops = sum(
+        1 for reason in drop_reasons if reason == "duplicate_image_content"
+    )
+    meta.unexpected_drops = (
+        meta.presenter_drops
+        - meta.suppressed_status_drops
+        - meta.duplicate_image_drops
+    )
     meta.tool_call_chunks = sum(
         1
         for line in lines
@@ -660,6 +670,7 @@ class TraceVerification:
     status_chunk_count: int = 0
     presenter_drop_count: int = 0
     suppressed_status_drop_count: int = 0
+    duplicate_image_drop_count: int = 0
     unexpected_drop_count: int = 0
     tool_call_count: int = 0
     tool_call_chunk_count: int = 0
@@ -707,6 +718,7 @@ class TraceVerification:
             "traceStatusChunkCount": self.status_chunk_count,
             "tracePresenterDropCount": self.presenter_drop_count,
             "traceSuppressedStatusDropCount": self.suppressed_status_drop_count,
+            "traceDuplicateImageDropCount": self.duplicate_image_drop_count,
             "traceUnexpectedDropCount": self.unexpected_drop_count,
             "traceToolCallCount": self.tool_call_count,
             "traceToolCallChunkCount": self.tool_call_chunk_count,
@@ -828,8 +840,15 @@ def verify_turn_trace(
         for ev in drop_decisions
         if str(ev.get("reason") or "") == "suppressed_f31_status"
     )
+    result.duplicate_image_drop_count = sum(
+        1
+        for ev in drop_decisions
+        if str(ev.get("reason") or "") == "duplicate_image_content"
+    )
     result.unexpected_drop_count = (
-        result.presenter_drop_count - result.suppressed_status_drop_count
+        result.presenter_drop_count
+        - result.suppressed_status_drop_count
+        - result.duplicate_image_drop_count
     )
     result.image_leaks = detect_trace_base64_leaks(events)
     if result.image_leaks:
@@ -1146,12 +1165,23 @@ def verify_turn_trace(
         result.image_chunk_count = max(
             result.image_chunk_count, explicit_image_chunks
         )
+    explained_image_drops = min(
+        result.duplicate_image_drop_count,
+        max(0, result.db_image_count - result.emitted_image_count),
+    )
+    unexplained_image_gap = max(
+        0,
+        result.db_image_count - result.emitted_image_count - explained_image_drops,
+    )
     if result.db_image_count > 0 and result.emitted_image_count == 0:
-        result.errors.append(
-            "image_not_emitted: dbImageCount="
-            f"{result.db_image_count} but emittedImageCount=0"
-        )
-    elif result.db_image_count > result.emitted_image_count:
+        if not (
+            result.duplicate_image_drop_count > 0 and unexplained_image_gap == 0
+        ):
+            result.errors.append(
+                "image_not_emitted: dbImageCount="
+                f"{result.db_image_count} but emittedImageCount=0"
+            )
+    elif unexplained_image_gap > 0:
         result.errors.append(
             "image_count_mismatch: dbImageCount="
             f"{result.db_image_count} emittedImageCount={result.emitted_image_count}"
@@ -2454,12 +2484,17 @@ def verify_turn_trace_for(
         else "no raw image base64 in trace",
     )
     if verification.db_image_count > 0:
+        images_explained = verification.emitted_image_count > 0 or (
+            verification.db_image_count - verification.emitted_image_count
+            <= verification.duplicate_image_drop_count
+        )
         rec.check(
             f"{label}.trace_images_emitted",
-            verification.emitted_image_count > 0,
+            images_explained,
             f"dbImageCount={verification.db_image_count} "
             f"emittedImageCount={verification.emitted_image_count} "
-            f"imageChunkCount={verification.image_chunk_count}",
+            f"imageChunkCount={verification.image_chunk_count} "
+            f"duplicateImageDrops={verification.duplicate_image_drop_count}",
         )
     else:
         rec.soft(
@@ -2483,6 +2518,13 @@ def verify_turn_trace_for(
         verification.unexpected_drop_count >= 0
         and not any("suppressed_f31_status" in error for error in verification.errors),
         f"suppressedStatusDrops={verification.suppressed_status_drop_count} "
+        f"unexpectedDrops={verification.unexpected_drop_count}",
+    )
+    rec.check(
+        f"{label}.trace_duplicate_image_drops_clean",
+        verification.unexpected_drop_count >= 0
+        and not any("duplicate_image_content" in error for error in verification.errors),
+        f"duplicateImageDrops={verification.duplicate_image_drop_count} "
         f"unexpectedDrops={verification.unexpected_drop_count}",
     )
     return verification
@@ -3948,6 +3990,35 @@ def run_self_test(args: argparse.Namespace) -> int:
             and layered_log_meta.src == "db",
             layered_log_meta.one_line(),
         )
+        duplicate_image_log_sample = (
+            "2026-12-20T08:00:00.000Z +00000ms [engine] turnId=dupi1 obsSeq=0 begin "
+            "session/prompt sessionId=sess_1 chatUUID=chat-1 promptLen=12 replySource=db "
+            "buffering=line dbSettle=2 dbCompleteSettle=0.15\n"
+            "2026-12-20T08:00:00.120Z +00120ms [acp] turnId=dupi1 obsSeq=1 acp_send "
+            "kind=agent_message_chunk messageId=msg-img textLen=0 mimeType=image/png "
+            "byteSize=2048 imageKey=slot:pk418:f19.f21:0:0 renderMode=markdown_file source=image\n"
+            "2026-12-20T08:00:00.130Z +00130ms [presenter] turnId=dupi1 obsSeq=1 "
+            "presenter_drop stream=image client=t3 reason=duplicate_image_content textLen=0 "
+            "source=image messageId=msg-img imageKey=slot:pk418:f19.f21:0:1\n"
+            "2026-12-20T08:00:00.220Z +00220ms [engine] turnId=dupi1 obsSeq=1 end "
+            "stopReason=end_turn because=db-complete elapsedMs=220 polls=2 answerChunks=0 "
+            "thoughtChunks=0 statusChunks=0 toolCalls=0 images=2 reflows=0 emittedLen=0 "
+            "authLen=0 thoughtLen=0 src=db\n"
+        )
+        duplicate_image_log_meta = parse_turn_log(
+            duplicate_image_log_sample, Path("dupi.log"), Path("/tmp")
+        )
+        check(
+            "parser_layered_turnlog_duplicate_image_content",
+            duplicate_image_log_meta.has_layers is True
+            and duplicate_image_log_meta.presenter_drops == 1
+            and duplicate_image_log_meta.suppressed_status_drops == 0
+            and duplicate_image_log_meta.duplicate_image_drops == 1
+            and duplicate_image_log_meta.unexpected_drops == 0
+            and duplicate_image_log_meta.image_chunks == 1
+            and not duplicate_image_log_meta.image_leaks,
+            duplicate_image_log_meta.one_line(),
+        )
         layered_cancel_sample = (
             "2026-12-20T08:00:00.000Z +00000ms [engine] turnId=cancel01 obsSeq=0 begin "
             "session/prompt sessionId=sess_1 chatUUID=chat-1 promptLen=8 replySource=db "
@@ -4203,7 +4274,7 @@ def run_self_test(args: argparse.Namespace) -> int:
                             "cumulativeLen": 0,
                             "mimeType": send.get("mimeType", "image/png"),
                             "byteSize": send.get("byteSize", 1024),
-                            "imageKey": send.get("imageKey", "imgkey0123456789"),
+                            "imageKey": send.get("imageKey", "slot:pk418:f19.f21:0:0"),
                             "renderMode": send.get(
                                 "renderMode", "markdown_file"
                             ),
@@ -4994,6 +5065,115 @@ def run_self_test(args: argparse.Namespace) -> int:
             and url_only_image_trace.final_client_status == "",
             f"ok={url_only_image_trace.ok} errors={url_only_image_trace.errors}",
         )
+        slot_image_trace = verify_turn_trace(
+            write_unit_trace(
+                "slot-image-duplicate-content",
+                db_answer="Caption",
+                client_answer="Caption",
+                db_thoughts=[],
+                client_thoughts="",
+                thought_chunks=0,
+                acp_sends=[
+                    {
+                        "kind": "agent_message_chunk",
+                        "source": "image",
+                        "mimeType": "image/png",
+                        "byteSize": 2048,
+                        "imageKey": "slot:pk418:f19.f21:0:0",
+                        "renderMode": "markdown_file",
+                        "textLen": 40,
+                    },
+                    {
+                        "kind": "agent_message_chunk",
+                        "text": "Caption",
+                        "messageId": "msg-slot-image",
+                    },
+                ],
+                extra_events=[
+                    {
+                        "type": "presenter_decision",
+                        "seq": 99,
+                        "obsSeq": 1,
+                        "client": "t3",
+                        "stream": "image",
+                        "action": "drop",
+                        "reason": "duplicate_image_content",
+                        "source": "image",
+                        "messageId": "msg-slot-image",
+                        "imageKey": "slot:pk418:f19.f21:0:1",
+                        "text": "",
+                        "textLen": 0,
+                        "cumulativeLen": 0,
+                        "reflowed": False,
+                    },
+                ],
+                end_extra={
+                    "presenterDropCount": 1,
+                    "dbImageCount": 2,
+                    "emittedImageCount": 1,
+                    "imageChunkCount": 1,
+                },
+            )
+        )
+        check(
+            "trace_verify_slot_image_key_and_duplicate_content_drop",
+            slot_image_trace.ok
+            and slot_image_trace.answer_exact_match is True
+            and slot_image_trace.presenter_drop_count == 1
+            and slot_image_trace.duplicate_image_drop_count == 1
+            and slot_image_trace.suppressed_status_drop_count == 0
+            and slot_image_trace.unexpected_drop_count == 0
+            and slot_image_trace.db_image_count == 2
+            and slot_image_trace.emitted_image_count == 1
+            and slot_image_trace.image_chunk_count == 1
+            and not slot_image_trace.image_leaks,
+            f"ok={slot_image_trace.ok} errors={slot_image_trace.errors} "
+            f"drops={slot_image_trace.presenter_drop_count} "
+            f"dup={slot_image_trace.duplicate_image_drop_count} "
+            f"unexpected={slot_image_trace.unexpected_drop_count}",
+        )
+        slot_image_unexplained_trace = verify_turn_trace(
+            write_unit_trace(
+                "slot-image-unexplained-gap",
+                db_answer="Caption",
+                client_answer="Caption",
+                db_thoughts=[],
+                client_thoughts="",
+                thought_chunks=0,
+                acp_sends=[
+                    {
+                        "kind": "agent_message_chunk",
+                        "source": "image",
+                        "mimeType": "image/png",
+                        "byteSize": 2048,
+                        "imageKey": "slot:pk418:f19.f21:0:0",
+                        "renderMode": "markdown_file",
+                        "textLen": 40,
+                    },
+                    {
+                        "kind": "agent_message_chunk",
+                        "text": "Caption",
+                        "messageId": "msg-slot-image",
+                    },
+                ],
+                end_extra={
+                    "presenterDropCount": 0,
+                    "dbImageCount": 2,
+                    "emittedImageCount": 1,
+                    "imageChunkCount": 1,
+                },
+            )
+        )
+        check(
+            "trace_verify_slot_image_unexplained_gap_still_fails",
+            not slot_image_unexplained_trace.ok
+            and any(
+                "image_count_mismatch" in error
+                for error in slot_image_unexplained_trace.errors
+            ),
+            f"ok={slot_image_unexplained_trace.ok} "
+            f"errors={slot_image_unexplained_trace.errors}",
+        )
         image_not_emitted_trace = verify_turn_trace(
             write_unit_trace(
                 "image-not-emitted",
@@ -5314,6 +5494,7 @@ class MockTurnTrace:
         self.thought_chunks = 0
         self.presenter_drops = 0
         self.suppressed_status_drops = 0
+        self.duplicate_image_drops = 0
         self.unexpected_drops = 0
         self.tool_call_ids: list[str] = []
         self.tool_call_chunks = 0
@@ -5545,43 +5726,53 @@ class MockTurnTrace:
         message_id: str,
         reason: str,
         source: str = "f21",
+        *,
+        stream: Optional[str] = None,
+        image_key: Optional[str] = None,
     ) -> None:
         """Record a presenter drop (e.g. duplicate_cross_source / late after answer)."""
         self.presenter_drops += 1
         if reason == "suppressed_f31_status":
             self.suppressed_status_drops += 1
+        elif reason == "duplicate_image_content":
+            self.duplicate_image_drops += 1
         else:
             self.unexpected_drops += 1
         if not self.enabled:
             return
         self.presenter_seq += 1
+        effective_stream = stream or ("status" if source == "f31" else "thought")
+        decision: dict[str, Any] = {
+            "seq": self.presenter_seq,
+            "obsSeq": self.obs_seq,
+            "client": "t3",
+            "stream": effective_stream,
+            "action": "drop",
+            "reason": reason,
+            "source": source,
+            "messageId": message_id,
+            "text": text,
+            "textLen": len(text),
+            "cumulativeLen": len(self.client_thoughts),
+            "reflowed": False,
+        }
+        if image_key:
+            decision["imageKey"] = image_key
         self.events.append(
             self._event(
                 "presenter_decision",
-                {
-                    "seq": self.presenter_seq,
-                    "obsSeq": self.obs_seq,
-                    "client": "t3",
-                    "stream": "status" if source == "f31" else "thought",
-                    "action": "drop",
-                    "reason": reason,
-                    "source": source,
-                    "messageId": message_id,
-                    "text": text,
-                    "textLen": len(text),
-                    "cumulativeLen": len(self.client_thoughts),
-                    "reflowed": False,
-                },
+                decision,
             )
         )
         if self.turn_log is not None:
+            image_key_suffix = f" imageKey={image_key}" if image_key else ""
             self.turn_log.layer(
                 "presenter",
                 self.obs_seq,
                 "presenter_drop",
-                f"stream={'status' if source == 'f31' else 'thought'} client=t3 "
+                f"stream={effective_stream} client=t3 "
                 f"reason={reason} textLen={len(text)} source={source} "
-                f"messageId={message_id}",
+                f"messageId={message_id}{image_key_suffix}",
             )
 
     def tool_call_send(
