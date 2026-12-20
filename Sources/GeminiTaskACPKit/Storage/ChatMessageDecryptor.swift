@@ -44,6 +44,8 @@ struct DBReplySnapshot: Equatable {
     var chatUUID: String = ""
     var messageUUID: String = ""
     var actionCards: [DecodedActionCard] = []
+    var protoTimestamp: UInt64? = nil
+    var turnPairUserUUID: String = ""
 
     /// Non-nil only while the latest action card is waiting on a user decision.
     var pendingActionCard: DecodedActionCard? {
@@ -227,6 +229,8 @@ private struct CachedDecodedRow {
     var remyTaskComplete: Bool = false
     var messageUUID: String = ""
     var actionCards: [DecodedActionCard] = []
+    var protoTimestamp: UInt64? = nil
+    var turnPairUserUUID: String = ""
 }
 
 private struct CachedDecryptEntry {
@@ -247,6 +251,10 @@ final class ChatMessageDecryptor {
     private var cachedStoreGeneration: UInt64 = 0
     private static let maxCombinedThoughtLines = 256
     private static let maxThoughtLineChars = ChatMessageProto.maxThoughtLineChars
+    /// Rows whose proto creation timestamp (`f13.f1`) is older than `turnStartedAt` by more than
+    /// this tolerance are historical server backfills (e.g. a prior cancelled turn syncing in when
+    /// switching chats), never the response to a prompt just submitted.
+    static let staleBackfillToleranceSeconds: TimeInterval = 60
 
     init(
         chatStore: PersistentChatStore,
@@ -283,16 +291,50 @@ final class ChatMessageDecryptor {
         return cache.count
     }
 
-    func readLatestReply(chatUUID: String, afterIndex: Int?, excludingPK: Int64?) -> DBReplyReadResult {
+    func readLatestReply(
+        chatUUID: String,
+        afterIndex: Int?,
+        excludingPK: Int64?,
+        afterUserIndex: Int? = nil,
+        excludingUserPK: Int64? = nil,
+        requireNewUserRow: Bool = false,
+        turnStartedAt: TimeInterval? = nil
+    ) -> DBReplyReadResult {
         do {
-            guard let batch = try chatStore.withReader({ reader in
+            guard let batch = try chatStore.withReader({ reader -> (
+                userMetas: [MessageMeta],
+                userRows: [Int64: EncryptedAssistantRow],
+                assistantMetas: [AssistantMessageMeta],
+                assistantRows: [Int64: EncryptedAssistantRow]
+            ) in
+                let userMetas: [MessageMeta]
+                var userRows: [Int64: EncryptedAssistantRow] = [:]
+                if requireNewUserRow {
+                    userMetas = try reader.userRowsMeta(
+                        chatUUID: chatUUID,
+                        afterIndex: afterUserIndex,
+                        excludingPK: excludingUserPK
+                    )
+                    if userMetas.isEmpty {
+                        return ([], [:], [], [:])
+                    }
+                    userRows.reserveCapacity(userMetas.count)
+                    for meta in userMetas {
+                        if let encrypted = try reader.encryptedRow(pk: meta.pk) {
+                            userRows[meta.pk] = encrypted
+                        }
+                    }
+                } else {
+                    userMetas = []
+                }
+
                 let metas = try reader.assistantRowsMeta(
                     chatUUID: chatUUID,
                     afterIndex: afterIndex,
                     excludingPK: excludingPK
                 )
                 if metas.isEmpty {
-                    return ([AssistantMessageMeta](), [Int64: EncryptedAssistantRow]())
+                    return (userMetas, userRows, [], [:])
                 }
                 var rows: [Int64: EncryptedAssistantRow] = [:]
                 rows.reserveCapacity(metas.count)
@@ -301,12 +343,51 @@ final class ChatMessageDecryptor {
                         rows[meta.pk] = encrypted
                     }
                 }
-                return (metas, rows)
+                return (userMetas, userRows, metas, rows)
             }) else {
                 return .hardFailure("chat store unavailable")
             }
             invalidateCacheIfStoreChanged()
-            let (metas, encryptedRows) = batch
+            let (userMetas, userRows, allAssistantMetas, encryptedRows) = batch
+
+            var matchedUserMeta: MessageMeta?
+            var matchedUserUUID: String?
+            if requireNewUserRow {
+                guard !userMetas.isEmpty else {
+                    return .noNewRow
+                }
+                for meta in userMetas.reversed() {
+                    let decoded: CachedDecodedRow
+                    if let cached = cachedRow(pk: meta.pk, opt: meta.opt) {
+                        decoded = cached
+                    } else if let encrypted = userRows[meta.pk] {
+                        decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
+                        storeCache(decoded)
+                    } else {
+                        return .transientError("user row not yet readable")
+                    }
+                    if Self.isStaleBackfill(protoTimestamp: decoded.protoTimestamp, turnStartedAt: turnStartedAt) {
+                        continue
+                    }
+                    matchedUserMeta = meta
+                    let candidateUUID = !decoded.messageUUID.isEmpty ? decoded.messageUUID : meta.messageUUID
+                    matchedUserUUID = candidateUUID.isEmpty ? nil : candidateUUID
+                    break
+                }
+                guard matchedUserMeta != nil else {
+                    return .noNewRow
+                }
+            }
+
+            let metas: [AssistantMessageMeta]
+            if let userMeta = matchedUserMeta {
+                metas = allAssistantMetas.filter { meta in
+                    meta.messageIndex > userMeta.messageIndex
+                        || (meta.messageIndex == userMeta.messageIndex && meta.pk > userMeta.pk)
+                }
+            } else {
+                metas = allAssistantMetas
+            }
             if metas.isEmpty {
                 return .noNewRow
             }
@@ -314,21 +395,41 @@ final class ChatMessageDecryptor {
             var decodedRows: [CachedDecodedRow] = []
             decodedRows.reserveCapacity(metas.count)
             for meta in metas {
+                let decoded: CachedDecodedRow
                 if let cached = cachedRow(pk: meta.pk, opt: meta.opt) {
-                    decodedRows.append(cached)
+                    decoded = cached
+                } else {
+                    guard let encrypted = encryptedRows[meta.pk] else {
+                        return .transientError("assistant row not yet readable")
+                    }
+                    decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
+                    storeCache(decoded)
+                }
+                if let expectedUserUUID = matchedUserUUID,
+                   !expectedUserUUID.isEmpty,
+                   !decoded.turnPairUserUUID.isEmpty,
+                   decoded.turnPairUserUUID != expectedUserUUID {
                     continue
                 }
-                guard let encrypted = encryptedRows[meta.pk] else {
-                    return .transientError("assistant row not yet readable")
+                if Self.isStaleBackfill(protoTimestamp: decoded.protoTimestamp, turnStartedAt: turnStartedAt) {
+                    continue
                 }
-                let decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
-                storeCache(decoded)
                 decodedRows.append(decoded)
+            }
+            if decodedRows.isEmpty {
+                return .noNewRow
             }
             return .decrypted(combine(decodedRows))
         } catch {
             return classify(error)
         }
+    }
+
+    static func isStaleBackfill(protoTimestamp: UInt64?, turnStartedAt: TimeInterval?) -> Bool {
+        guard let turnStartedAt, let ts = protoTimestamp, ts > 0 else {
+            return false
+        }
+        return TimeInterval(ts) < turnStartedAt - staleBackfillToleranceSeconds
     }
 
     /// Latest assistant row for diagnostics. Does not join earlier turns.
@@ -504,7 +605,9 @@ final class ChatMessageDecryptor {
             browserWaitingForUser: decoded.browserWaitingForUser,
             remyTaskComplete: decoded.remyTaskComplete,
             messageUUID: decoded.messageUUID.isEmpty ? row.messageUUID : decoded.messageUUID,
-            actionCards: decoded.actionCards
+            actionCards: decoded.actionCards,
+            protoTimestamp: decoded.timestamp,
+            turnPairUserUUID: decoded.turnPairUserUUID
         )
     }
 
@@ -585,7 +688,9 @@ final class ChatMessageDecryptor {
             remyTaskComplete: latest.remyTaskComplete,
             chatUUID: latest.chatUUID,
             messageUUID: latest.messageUUID,
-            actionCards: latest.actionCards
+            actionCards: latest.actionCards,
+            protoTimestamp: latest.protoTimestamp,
+            turnPairUserUUID: latest.turnPairUserUUID
         )
     }
 
@@ -892,6 +997,15 @@ struct TurnBaseline: Equatable {
     var dbAssistantIndex: Int? = nil
     /// Latest assistant `Z_PK` already in the store before this prompt.
     var dbAssistantPK: Int64? = nil
+    /// Latest user (`ZISUSERTURN=1`) `ZMESSAGEINDEX` already in the store before this prompt.
+    var dbUserIndex: Int? = nil
+    /// Latest user (`ZISUSERTURN=1`) `Z_PK` already in the store before this prompt.
+    var dbUserPK: Int64? = nil
+    /// When true, `readLatestReply` waits for a new user row after `(dbUserIndex, dbUserPK)`
+    /// and binds assistant rows to that turn, ignoring historical server backfills.
+    var requireNewUserRow: Bool = false
+    /// Unix epoch seconds right before prompt submission, used to reject stale backfills (`f13.f1`).
+    var turnStartedAt: TimeInterval? = nil
     /// When false, DB follow-up must not query with a nil / unknown cursor.
     var dbBaselineValid: Bool = true
 

@@ -219,7 +219,9 @@ enum ProbeDBCommand {
                     lines.append("  ... (truncated at \(maxLines) lines)")
                 }
             } else if let decoded = try? ChatMessageProto.decode(plaintext) {
-                lines.append("decoded: textChars=\(decoded.text.count) act=\(decoded.activityBlockCount) t19=\(decoded.thoughtField19Count) t21=\(decoded.thoughtField21Count) comp=\(decoded.completenessState.label) seg=\(decoded.segmentType.label) stopped=\(decoded.wasStopped ? 1 : 0) abort=\(decoded.abortReason.label) deliv=\(decoded.deliveryStatus.label) wait=\(decoded.waitingForUserFromDB ? 1 : 0) consent=\(decoded.hasToolConsentBlock ? 1 : 0) elicit=\(decoded.hasElicitationsBlock ? 1 : 0) goal=\(decoded.latestGoalStatus.label) taskComplete=\(decoded.remyTaskComplete ? 1 : 0) images=\(decoded.generatedImages.count) toolCalls=\(decoded.remyToolCalls.count) actionCards=\(decoded.actionCards.count) pendingCard=\(decoded.pendingActionCard == nil ? 0 : 1)")
+                let pairUser = decoded.turnPairUserUUID.isEmpty ? "-" : decoded.turnPairUserUUID
+                let tsText = decoded.timestamp.map(String.init) ?? "-"
+                lines.append("decoded: textChars=\(decoded.text.count) act=\(decoded.activityBlockCount) t19=\(decoded.thoughtField19Count) t21=\(decoded.thoughtField21Count) comp=\(decoded.completenessState.label) seg=\(decoded.segmentType.label) stopped=\(decoded.wasStopped ? 1 : 0) abort=\(decoded.abortReason.label) deliv=\(decoded.deliveryStatus.label) wait=\(decoded.waitingForUserFromDB ? 1 : 0) consent=\(decoded.hasToolConsentBlock ? 1 : 0) elicit=\(decoded.hasElicitationsBlock ? 1 : 0) goal=\(decoded.latestGoalStatus.label) taskComplete=\(decoded.remyTaskComplete ? 1 : 0) images=\(decoded.generatedImages.count) toolCalls=\(decoded.remyToolCalls.count) actionCards=\(decoded.actionCards.count) pendingCard=\(decoded.pendingActionCard == nil ? 0 : 1) pairUser=\(pairUser) ts=\(tsText)")
             }
             FileHandle.standardOutput.write(Data((lines.joined(separator: "\n") + "\n").utf8))
             return 0
