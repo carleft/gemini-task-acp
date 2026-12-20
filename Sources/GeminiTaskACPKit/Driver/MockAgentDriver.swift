@@ -15,10 +15,7 @@ final class MockAgentDriver: AgentDriver {
     private var bytes = 0
     private var streaming = false
     private var phase = 0
-    private var sidebarTitle = "Listing projects"
-    private var renameError = ""
     private(set) var observationError: String?
-    private(set) var renames: [(chatUUID: String, title: String)] = []
     private(set) var submissions: [(mountDir: String, prompt: String)] = []
     private(set) var submittedAttachments: [[PromptAttachment]] = []
 
@@ -266,33 +263,6 @@ final class MockAgentDriver: AgentDriver {
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return stopGeneration()
-    }
-
-    func conversationTitle(chatUUID: String) -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !chatUUID.isEmpty else { return "" }
-        return sidebarTitle
-    }
-
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !chatUUID.isEmpty, !trimmed.isEmpty else {
-            renameError = "标题或会话 id 为空"
-            return false
-        }
-        renameError = ""
-        renames.append((chatUUID: chatUUID, title: trimmed))
-        sidebarTitle = trimmed
-        return true
-    }
-
-    func renameFailure() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return renameError
     }
 
     func recordedSubmissions() -> [(mountDir: String, prompt: String)] {

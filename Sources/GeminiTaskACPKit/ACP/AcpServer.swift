@@ -23,35 +23,22 @@ final class AcpSessionServer {
     private var clientName = ""
     private var active: [String: TurnControl] = [:]
     private var activeTurnCount = 0
-    var submitInFlightCount = 0
-    var approvalActiveCount = 0
     var runningSessionId: String?
     /// Chat ids learned during an in-flight turn, including a first submit that has not been stored yet.
     var turnChatUUIDs: [String: String] = [:]
     /// Sessions whose `releaseSession` must wait until the active turn leaves `runTurn`.
     var releaseAfterTurn: Set<String> = []
-    let titles: TitleCoordinator
     var turnLog = TurnLog()
-    var adapter: ClientAdapter = GenericClientAdapter()
+    private var adapter: ClientAdapter = GenericClientAdapter()
 
     init(driver: AgentDriver, sessions: SessionStore, mock: Bool, transport: AcpTransport = JsonRpcTransport()) {
         self.driver = driver
         self.sessions = sessions
         self.mock = mock
         self.transport = transport
-        self.titles = TitleCoordinator(sessions: sessions, driver: driver, mock: mock)
-        self.titles.bind(
-            isRenameBlocked: { [weak self] in self?.isRenameBlocked() ?? false },
-            note: { [weak self] line in self?.note(line) }
-        )
-    }
-
-    deinit {
-        titles.stop()
     }
 
     func serve() -> Int32 {
-        defer { titles.stop() }
         PromptInputImageStore.shared.sweepStaleTempFiles()
         let mode = mock ? " --mock" : ""
         StderrLog.write("\(Product.cliVersionLine) ACP v1\(mode)")
@@ -153,7 +140,7 @@ final class AcpSessionServer {
         }
         let cwd = FolderAuthResolver.canonical(raw)
         maybeUpgradeAdapter(params: params, prompt: "")
-        let folderless = titles.isFolderlessSession(cwd)
+        let folderless = isFolderlessSession(cwd)
         let mount = folderless ? nil : FolderAuthResolver.bestMount(cwd: cwd, folders: FolderAuthResolver.connectedFolders())
         let requested = (params["model"] as? String) ?? (params["modelId"] as? String) ?? ""
         let prepared = prepareSessionIfIdle(
@@ -176,11 +163,7 @@ final class AcpSessionServer {
             title: "",
             createdAt: now,
             updatedAt: now,
-            turnCount: 0,
-            clientMetadata: titles.captureMetadata(
-                environment: ProcessInfo.processInfo.environment,
-                params: params
-            )
+            turnCount: 0
         )
         sessions.upsert(record)
         transport.respond(id: id, result: sessionResult(record, includeID: true, discovered: prepared.availableModels))
@@ -226,7 +209,6 @@ final class AcpSessionServer {
         }
         maybeUpgradeAdapter(params: params, prompt: "")
         record.updatedAt = Date().timeIntervalSince1970
-        mergeCapturedMetadata(&record, params: params, allowEnvironmentThreadID: false)
         let resumeMount = record.chatUUID.isEmpty ? (record.mountDir ?? "") : ""
         let prepared = prepareSessionIfIdle(
             existingChatUUID: record.chatUUID,
@@ -241,7 +223,6 @@ final class AcpSessionServer {
             )
         }
         sessions.upsert(record)
-        titles.sessionResumed(sessionId)
         transport.respond(id: id, result: sessionResult(record, includeID: false, discovered: prepared.availableModels))
     }
 
@@ -360,10 +341,10 @@ final class AcpSessionServer {
             }
         }
         maybeUpgradeAdapter(params: params, prompt: text)
-        let turnAdapter = adapter
+        let turnAdapter = currentAdapter()
         var ready = record
         if ready.chatUUID.isEmpty {
-            if titles.isFolderlessSession(ready.cwd) {
+            if isFolderlessSession(ready.cwd) {
                 ready.mountDir = nil
             } else {
                 guard let mount = FolderAuthResolver.bestMount(cwd: ready.cwd, folders: FolderAuthResolver.connectedFolders()) else {
@@ -461,10 +442,6 @@ final class AcpSessionServer {
         } else {
             transport.respondError(id: id, code: -32603, message: outcome.failure ?? "回合失败")
         }
-        if titles.isClosed(sessionId) { return }
-        guard let record = sessions.get(sessionId), !record.chatUUID.isEmpty else { return }
-        let prompt = outcome.renamePrompt ?? record.titleSeed
-        titles.schedulePostTurnSync(sessionId: sessionId, prompt: prompt)
     }
 
     private func setSessionTitle(id: Any, params: [String: Any]) {
@@ -476,12 +453,16 @@ final class AcpSessionServer {
             transport.respondError(id: id, code: -32602, message: "session/set_title 需要 title")
             return
         }
-        switch titles.handleExplicitTitle(sessionId: sessionId, rawTitle: raw) {
-        case .rename(let title):
-            transport.respond(id: id, result: ["title": title])
-        case .skip(let current):
-            transport.respond(id: id, result: ["title": current])
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            transport.respondError(id: id, code: -32602, message: "session/set_title 需要 title")
+            return
         }
+        sessions.mutate(sessionId) { record in
+            record.title = trimmed
+            record.updatedAt = Date().timeIntervalSince1970
+        }
+        transport.respond(id: id, result: ["title": trimmed])
     }
 
     private func hasActiveTurns() -> Bool {
@@ -490,74 +471,64 @@ final class AcpSessionServer {
         return activeTurnCount > 0
     }
 
-    private func isRenameBlocked() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return submitInFlightCount > 0 || approvalActiveCount > 0
-    }
-
     private func rememberClient(_ params: [String: Any]) {
         let info = params["clientInfo"] as? [String: Any] ?? [:]
         let title = info["title"] as? String ?? ""
         let name = info["name"] as? String ?? ""
-        clientTitle = title
-        clientName = name
-        titles.updateClient(title: title, name: name)
         let environment = ProcessInfo.processInfo.environment
         let forced = ClientAdapterRegistry.explicitOverride(environment: environment) != nil
         let pinned = ClientAdapterRegistry.isExplicitNonT3(title: title, name: name)
-        adapterOverrideLocked = forced || pinned
-        applyAdapter(
-            ClientAdapterRegistry.select(clientTitle: title, clientName: name, environment: environment)
+        let selected = ClientAdapterRegistry.select(
+            clientTitle: title,
+            clientName: name,
+            environment: environment
         )
+        lock.lock()
+        clientTitle = title
+        clientName = name
+        adapterOverrideLocked = forced || pinned
+        adapter = selected
+        lock.unlock()
     }
 
     private func maybeUpgradeAdapter(params: [String: Any], prompt: String) {
         let environment = ProcessInfo.processInfo.environment
+        lock.lock()
+        let currentID = adapter.id
+        let overrideLocked = adapterOverrideLocked
+        let title = clientTitle
+        let name = clientName
+        lock.unlock()
         guard let upgraded = ClientAdapterRegistry.upgradeIfNeeded(
-            currentID: titles.adapterID,
+            currentID: currentID,
             environment: environment,
             params: params,
             prompt: prompt,
-            overrideLocked: adapterOverrideLocked,
-            clientTitle: clientTitle,
-            clientName: clientName
+            overrideLocked: overrideLocked,
+            clientTitle: title,
+            clientName: name
         ) else { return }
         applyAdapter(upgraded)
     }
 
-    /// Fills client ids captured for this process. Never replaces an id the session already has.
-    /// Resume passes `allowEnvironmentThreadID: false` so a historical session is not
-    /// bound to whatever `T3CODE_THREAD_ID` this process inherited.
-    private func mergeCapturedMetadata(
-        _ record: inout SessionRecord,
-        params: [String: Any],
-        allowEnvironmentThreadID: Bool = true
-    ) {
-        var environment = ProcessInfo.processInfo.environment
-        if !allowEnvironmentThreadID {
-            environment.removeValue(forKey: TitleSync.threadEnvironmentKey)
-        }
-        let captured = titles.captureMetadata(
-            environment: environment,
-            params: params
-        )
-        for (key, value) in captured where !value.isEmpty {
-            if (record.clientMetadata[key] ?? "").isEmpty {
-                record.clientMetadata[key] = value
-            }
-        }
-    }
-
     private func applyAdapter(_ adapter: ClientAdapter) {
+        lock.lock()
         self.adapter = adapter
-        titles.configure(adapter: adapter)
+        lock.unlock()
     }
 
-    private func note(_ line: String) {
-        let formatted = TurnLog.layerLine(layer: "ax", turnId: "-", obsSeq: 0, event: line, fields: "")
-        turnLog.event(formatted, dedupe: false)
-        StderrLog.write(formatted)
+    func currentAdapter() -> ClientAdapter {
+        lock.lock()
+        defer { lock.unlock() }
+        return adapter
+    }
+
+    func isFolderlessSession(_ cwd: String) -> Bool {
+        currentAdapter().isFolderlessSession(
+            cwd: cwd,
+            environment: ProcessInfo.processInfo.environment,
+            home: NSHomeDirectory()
+        )
     }
 
     private func cancel(_ params: [String: Any]) {
@@ -580,7 +551,6 @@ final class AcpSessionServer {
     private func closeSession(_ params: [String: Any]) {
         guard let sessionId = params["sessionId"] as? String else { return }
         cancel(params)
-        titles.sessionClosed(sessionId)
         lock.lock()
         let turnActive = active[sessionId] != nil
         if turnActive {
@@ -595,10 +565,5 @@ final class AcpSessionServer {
                 driver.releaseSession(chatUUID: chatUUID)
             }
         }
-    }
-
-    /// Test hook: whether title-sync bookkeeping remains for `sessionId`.
-    func hasTitleSyncState(_ sessionId: String) -> Bool {
-        titles.hasTitleSyncState(sessionId)
     }
 }

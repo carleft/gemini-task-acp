@@ -130,8 +130,6 @@ protocol AgentDriver: AnyObject {
     func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult
     func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult
     func stopConversation(chatUUID: String) -> Bool
-    func renameConversation(chatUUID: String, title: String) -> Bool
-    func renameFailure() -> String
     /// Drops per-conversation AX/baseline state once a session is closed.
     func releaseSession(chatUUID: String)
     /// Copies a generated image out of Gemini.app through the AX `Copy image` action.

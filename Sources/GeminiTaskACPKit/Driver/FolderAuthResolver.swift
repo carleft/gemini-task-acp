@@ -119,7 +119,7 @@ enum FolderAuthResolver {
     /// T3 Code's "no project" (scratch) sessions get a temporary cwd under
     /// `<T3CODE_HOME>/scratch/<date>-<slug>`. Only that subtree is scratch:
     /// real workspaces elsewhere under `~/.t3` still need folder authorization.
-    /// The check itself lives on `T3CodeClientAdapter` so this type does not depend on title sync.
+    /// The check itself lives on `T3CodeClientAdapter`.
     static func isT3ScratchDirectory(
         _ cwd: String,
         home: String = NSHomeDirectory(),

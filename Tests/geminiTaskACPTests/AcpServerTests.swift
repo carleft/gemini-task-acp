@@ -19,6 +19,9 @@ final class AcpServerTests {
         try testStoreMaxRowIDAndAfterRowID()
         try testEventMonitorAndWALWatcherWakeup()
         try testWALWatcherReentrantDeinitDoesNotDeadlock()
+        try testSessionCloseReleasesDriver()
+        try testCloseDuringTurnDefersRelease()
+        try testLocalSetTitleUpdatesSessionRecord()
     }
 
     func testTurnTimeoutIsOptionalAndConfigurable() throws {
@@ -517,5 +520,274 @@ final class AcpServerTests {
         handle.write(Data("trigger".utf8))
         try handle.close()
         XCTAssertEqual(done.wait(timeout: .now() + 1.5), .success)
+    }
+
+    func testSessionCloseReleasesDriver() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("close-release-\(UUID().uuidString)")
+        let t3Home = root.appendingPathComponent("t3home")
+        let scratchCwd = t3Home.appendingPathComponent("scratch/2026-12-20-close")
+        try FileManager.default.createDirectory(at: scratchCwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class CloseTrackingDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let lock = NSLock()
+            private var released: [String] = []
+
+            func releasedSessions() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return released
+            }
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-close-1" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
+            }
+            func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
+                SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func releaseSession(chatUUID: String) {
+                lock.lock()
+                released.append(chatUUID)
+                lock.unlock()
+            }
+        }
+
+        withEnvironment([
+            "T3CODE_HOME": t3Home.path,
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_PREWARM": "0",
+        ]) {
+            let driver = CloseTrackingDriver()
+            let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": scratchCwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "hello"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 3.0)
+            XCTAssertEqual((finished?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/close",
+                "params": ["sessionId": sessionId],
+            ])
+            XCTAssertNil(transport.response(id: 4)?["error"])
+            XCTAssertEqual(driver.releasedSessions(), ["chat-close-1"])
+        }
+    }
+
+    func testCloseDuringTurnDefersRelease() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("close-during-turn-\(UUID().uuidString)")
+        let t3Home = root.appendingPathComponent("t3home")
+        let scratchCwd = t3Home.appendingPathComponent("scratch/2026-12-20-hold")
+        try FileManager.default.createDirectory(at: scratchCwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class HoldDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let lock = NSLock()
+            private var observed = false
+            private var released: [String] = []
+            let sawObservation = DispatchSemaphore(value: 0)
+            let releaseObservation = DispatchSemaphore(value: 0)
+
+            func releasedSessions() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return released
+            }
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-hold-1" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                lock.lock()
+                let first = !observed
+                observed = true
+                lock.unlock()
+                if first {
+                    sawObservation.signal()
+                    _ = releaseObservation.wait(timeout: .now() + 5)
+                }
+                return TurnObservation(markdown: "partial", stopVisible: true, byteSize: 7, replyFromDB: true, dbCompletion: .streaming)
+            }
+            func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
+                SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func releaseSession(chatUUID: String) {
+                lock.lock()
+                released.append(chatUUID)
+                lock.unlock()
+            }
+        }
+
+        withEnvironment([
+            "T3CODE_HOME": t3Home.path,
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_PREWARM": "0",
+        ]) {
+            let driver = HoldDriver()
+            let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": scratchCwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "hello"]]],
+            ])
+            XCTAssertEqual(driver.sawObservation.wait(timeout: .now() + 3), .success)
+            server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sessionId]])
+            XCTAssertNil(transport.response(id: 4)?["error"])
+            XCTAssertEqual(driver.releasedSessions(), [])
+            driver.releaseObservation.signal()
+            _ = transport.waitForResponse(id: 3, timeout: 3)
+            let releasedDeadline = Date().addingTimeInterval(2)
+            while Date() < releasedDeadline && driver.releasedSessions().isEmpty {
+                usleep(20_000)
+            }
+            XCTAssertEqual(driver.releasedSessions(), ["chat-hold-1"])
+        }
+    }
+
+    func testLocalSetTitleUpdatesSessionRecord() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("local-set-title-\(UUID().uuidString)")
+        let t3Home = root.appendingPathComponent("t3home")
+        let scratchCwd = t3Home.appendingPathComponent("scratch/2026-12-20-title")
+        try FileManager.default.createDirectory(at: scratchCwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class HoldDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let lock = NSLock()
+            private var observed = false
+            let sawObservation = DispatchSemaphore(value: 0)
+            let releaseObservation = DispatchSemaphore(value: 0)
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-title-1" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                lock.lock()
+                let first = !observed
+                observed = true
+                lock.unlock()
+                if first {
+                    sawObservation.signal()
+                    _ = releaseObservation.wait(timeout: .now() + 5)
+                    return TurnObservation(markdown: "partial", stopVisible: true, byteSize: 7, replyFromDB: true, dbCompletion: .streaming)
+                }
+                return TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
+            }
+            func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
+                SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        withEnvironment([
+            "T3CODE_HOME": t3Home.path,
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_PREWARM": "0",
+        ]) {
+            let driver = HoldDriver()
+            let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+            server.handle([
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+            ])
+            server.handle([
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": ["cwd": scratchCwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+
+            server.handle([
+                "jsonrpc": "2.0", "id": 3, "method": "session/set_title",
+                "params": ["sessionId": "missing", "title": "x"],
+            ])
+            XCTAssertEqual((transport.response(id: 3)?["error"] as? [String: Any])?["code"] as? Int, -32002)
+
+            server.handle([
+                "jsonrpc": "2.0", "id": 4, "method": "session/set_title",
+                "params": ["sessionId": sessionId, "title": "   "],
+            ])
+            XCTAssertEqual((transport.response(id: 4)?["error"] as? [String: Any])?["code"] as? Int, -32602)
+
+            server.handle([
+                "jsonrpc": "2.0", "id": 5, "method": "session/set_title",
+                "params": ["sessionId": sessionId, "title": "  本地标题  "],
+            ])
+            XCTAssertEqual((transport.response(id: 5)?["result"] as? [String: Any])?["title"] as? String, "本地标题")
+            XCTAssertEqual(store.get(sessionId)?.title, "本地标题")
+
+            server.handle([
+                "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "hello"]]],
+            ])
+            XCTAssertEqual(driver.sawObservation.wait(timeout: .now() + 3), .success)
+            server.handle([
+                "jsonrpc": "2.0", "id": 7, "method": "session/set_title",
+                "params": ["sessionId": sessionId, "title": "回合中标题"],
+            ])
+            XCTAssertEqual((transport.response(id: 7)?["result"] as? [String: Any])?["title"] as? String, "回合中标题")
+            driver.releaseObservation.signal()
+            let finished = transport.waitForResponse(id: 6, timeout: 3)
+            XCTAssertEqual((finished?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+            XCTAssertEqual(store.get(sessionId)?.title, "回合中标题")
+
+            server.handle(["jsonrpc": "2.0", "id": 8, "method": "session/list", "params": [:]])
+            let sessions = (transport.response(id: 8)?["result"] as? [String: Any])?["sessions"] as? [[String: Any]] ?? []
+            XCTAssertEqual(sessions.first?["title"] as? String, "回合中标题")
+        }
     }
 }

@@ -3226,12 +3226,6 @@ private final class ImageExportTurnDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 private final class SlowCancelImageExportDriver: AgentDriver {
@@ -3301,12 +3295,6 @@ private final class SlowCancelImageExportDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 private final class RotatingURLImageDriver: AgentDriver {
@@ -3395,12 +3383,6 @@ private final class RotatingURLImageDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 private final class FailedThenFallbackImageDriver: AgentDriver {
@@ -3464,12 +3446,6 @@ private final class FailedThenFallbackImageDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 private final class PhasedImageExportDriver: AgentDriver {
@@ -3565,12 +3541,6 @@ private final class PhasedImageExportDriver: AgentDriver {
         _ = chatUUID
         return true
     }
-    func renameConversation(chatUUID: String, title: String) -> Bool {
-        _ = chatUUID
-        _ = title
-        return true
-    }
-    func renameFailure() -> String { "" }
 }
 
 private final class ImageAddressKeystore: KeyProviding {

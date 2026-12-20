@@ -34,14 +34,13 @@ extension AcpSessionServer {
     struct TurnOutcome {
         var stopReason: String?
         var failure: String?
-        var renamePrompt: String?
 
-        static func stop(_ reason: String, renamePrompt: String? = nil) -> TurnOutcome {
-            TurnOutcome(stopReason: reason, failure: nil, renamePrompt: renamePrompt)
+        static func stop(_ reason: String) -> TurnOutcome {
+            TurnOutcome(stopReason: reason, failure: nil)
         }
 
         static func failure(_ message: String) -> TurnOutcome {
-            TurnOutcome(stopReason: nil, failure: message, renamePrompt: nil)
+            TurnOutcome(stopReason: nil, failure: message)
         }
     }
 
@@ -86,12 +85,16 @@ extension AcpSessionServer {
         if control.isCancelled() { return .stop("cancelled") }
         var stored = record
         let firstTurn = stored.chatUUID.isEmpty
-        let scratchFirstTurn = firstTurn && titles.isFolderlessSession(stored.cwd)
+        let selected = adapter ?? currentAdapter()
+        let scratchFirstTurn = firstTurn && selected.isFolderlessSession(
+            cwd: stored.cwd,
+            environment: ProcessInfo.processInfo.environment,
+            home: NSHomeDirectory()
+        )
         let prompt = firstTurn && !scratchFirstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(text)" : text
         let environment = ProcessInfo.processInfo.environment
         let turnId = String(UUID().uuidString.prefix(8)).lowercased()
         let replySource = "db"
-        let selected = adapter ?? self.adapter
         let trace = TurnTrace()
         let turnStart = Date()
         let dbSettle = RuntimeConfig.dbSettleInterval(environment: environment)
@@ -122,8 +125,6 @@ extension AcpSessionServer {
         let chatUUID: String
         let sendStarted = Date()
         do {
-            beginSubmit()
-            defer { endSubmit() }
             chatUUID = try driver.submit(
                 existingChatUUID: stored.chatUUID,
                 mountDir: scratchFirstTurn ? "" : (firstTurn ? (stored.mountDir ?? "") : ""),
@@ -199,20 +200,10 @@ extension AcpSessionServer {
         stored.chatUUID = chatUUID
         stored.turnCount += 1
         stored.updatedAt = now
-        if stored.titleSeed.isEmpty {
-            stored.titleSeed = titles.promptSummary(text)
-        }
-        if stored.title.isEmpty {
-            stored.title = stored.titleSeed
-        }
-        if stored.titlePrefix.isEmpty {
-            let remembered = titles.rememberedPrefix(record: stored, prompt: text)
-            if !remembered.isEmpty {
-                stored.titlePrefix = remembered
-            }
+        if stored.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            stored.title = selected.extractPromptSummary(text, limit: 24)
         }
         sessions.upsert(stored)
-        titles.checkExternalTitleAsync(sessionId: stored.sessionId)
 
         let turnTag = "t\(stored.turnCount)-\(turnId)"
         let engine = TurnEngine(
@@ -368,8 +359,6 @@ extension AcpSessionServer {
                 let pollNow = Date().timeIntervalSince1970
                 var skipDriverPollWait = false
                 if permissions.claim(approval) {
-                    beginApproval()
-                    defer { endApproval() }
                     switch requestPermission(sessionId: stored.sessionId, approval: approval, turnId: turnId, obsSeq: obsSeq, trace: trace) {
                     case .allow:
                         if let failure = applyPermissionClick(
@@ -482,8 +471,6 @@ extension AcpSessionServer {
                         }
                         skipDriverPollWait = true
                     case .retryClick(let allow):
-                        beginApproval()
-                        defer { endApproval() }
                         let resolve = clickToolCard(
                             driver: driver,
                             chatUUID: chatUUID,
@@ -628,7 +615,7 @@ extension AcpSessionServer {
                     continue
                 }
                 return ended(
-                    &stored, prompt: text, because: "waitingForUser", sample: sample, engine: engine, trace: trace,
+                    &stored, because: "waitingForUser", sample: sample, engine: engine, trace: trace,
                     turnId: turnId, obsSeq: obsSeq, polls: polls, answerChunks: answerChunks,
                     thoughtChunks: thoughtChunks, statusChunks: statusChunks, reflows: reflows
                 )
@@ -776,7 +763,7 @@ extension AcpSessionServer {
                     }
                     logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
                     return ended(
-                        &stored, prompt: text, because: "reflow", sample: finalSample, engine: engine, trace: trace,
+                        &stored, because: "reflow", sample: finalSample, engine: engine, trace: trace,
                         turnId: turnId, obsSeq: obsSeq, polls: polls, answerChunks: answerChunks,
                         thoughtChunks: thoughtChunks, statusChunks: statusChunks, reflows: reflows
                     )
@@ -826,7 +813,7 @@ extension AcpSessionServer {
                 }
                 logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
                 return ended(
-                    &stored, prompt: text, because: finalOutput.because, sample: finalSample, engine: engine, trace: trace,
+                    &stored, because: finalOutput.because, sample: finalSample, engine: engine, trace: trace,
                     turnId: turnId, obsSeq: obsSeq, polls: polls, answerChunks: answerChunks,
                     thoughtChunks: thoughtChunks, statusChunks: statusChunks, reflows: reflows
                 )
@@ -866,7 +853,6 @@ extension AcpSessionServer {
     }
     func ended(
         _ stored: inout SessionRecord,
-        prompt: String,
         because: String,
         sample: TurnObservation,
         engine: TurnEngine,
@@ -886,41 +872,13 @@ extension AcpSessionServer {
             sample: sample, engine: engine, polls: polls, answerChunks: answerChunks,
             thoughtChunks: thoughtChunks, statusChunks: statusChunks, reflows: reflows
         )
-        return .stop("end_turn", renamePrompt: prompt)
+        return .stop("end_turn")
     }
     func pollTimeout(for sample: TurnObservation) -> TimeInterval {
         if sample.stopVisible || !sample.markdown.isEmpty || !sample.generatedImages.isEmpty {
             return driver.fastPollInterval
         }
         return driver.pollInterval
-    }
-    func beginSubmit() {
-        lock.lock()
-        submitInFlightCount += 1
-        lock.unlock()
-    }
-    func endSubmit() {
-        lock.lock()
-        submitInFlightCount = max(0, submitInFlightCount - 1)
-        let unblocked = submitInFlightCount == 0 && approvalActiveCount == 0
-        lock.unlock()
-        if unblocked {
-            titles.renameMayProceed()
-        }
-    }
-    func beginApproval() {
-        lock.lock()
-        approvalActiveCount += 1
-        lock.unlock()
-    }
-    func endApproval() {
-        lock.lock()
-        approvalActiveCount = max(0, approvalActiveCount - 1)
-        let unblocked = submitInFlightCount == 0 && approvalActiveCount == 0
-        lock.unlock()
-        if unblocked {
-            titles.renameMayProceed()
-        }
     }
     func requestPermission(
         sessionId: String,
