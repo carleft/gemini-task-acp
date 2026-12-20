@@ -867,7 +867,7 @@ def verify_turn_trace(
         kind = str(ev.get("kind") or "")
         if held:
             unreleased_answer_tail = held
-        elif kind in ("flush_tail", "reflow"):
+        elif kind in ("flush_tail", "reflow", "resync"):
             unreleased_answer_tail = ""
     result.held_tail_at_end = unreleased_answer_tail
 

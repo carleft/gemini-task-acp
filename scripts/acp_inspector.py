@@ -349,6 +349,7 @@ DIFF_KIND_CN = {
     "hold": "暂缓发送",
     "glitch": "忽略异常回退",
     "reflow": "正文重排",
+    "resync": "尾部锚点重同步",
     "holdback_flush": "刷新尾部保留",
 }
 
@@ -782,6 +783,12 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
         if diff_kind == "reflow":
             return (
                 f"{label}：共享前缀 {fields.get('shared', '-')} 字，"
+                f"当前长度 {fields.get('curLen', '-')} 字"
+            )
+        if diff_kind == "resync":
+            return (
+                f"{label}：共享前缀 {fields.get('shared', '-')} 字，"
+                f"已发 {fields.get('prevEmitted', '-')} -> {fields.get('emittedLen', '-')} 字，"
                 f"当前长度 {fields.get('curLen', '-')} 字"
             )
         if diff_kind == "hold":
@@ -2408,6 +2415,7 @@ DIFF_DECISION_CN = {
     "holdback": "暂存尾部 holdback",
     "candidate_hold": "等待确认（候选扣留）",
     "reflow": "触发重排 reflow",
+    "resync": "尾部锚点重同步 resync",
     "glitch_ignored": "忽略抖动",
     "flush_tail": "释放尾部 flush_tail",
 }
@@ -3436,14 +3444,28 @@ def detect_trace_anomalies(
                     "内容存在改写或重排，详见下方并排对比。"
                 )
             if mismatch:
-                anomalies.append(
-                    {
-                        "severity": "error",
-                        "code": "answer_mismatch",
-                        "title": "正文不一致",
-                        "detail": detail,
-                    }
+                has_resync = any(
+                    str(d.get("kind") or "") == "resync"
+                    for d in (diff_decisions or [])
                 )
+                if reflow_count == 0 and has_resync:
+                    anomalies.append(
+                        {
+                            "severity": "warn",
+                            "code": "answer_mismatch",
+                            "title": "正文存在中途改写（已通过 resync 保留前文）",
+                            "detail": detail + " 追加式 resync 在中途改写后保留了客户端已显示的前文，未触发整段重排。",
+                        }
+                    )
+                else:
+                    anomalies.append(
+                        {
+                            "severity": "error",
+                            "code": "answer_mismatch",
+                            "title": "正文不一致",
+                            "detail": detail,
+                        }
+                    )
         if not comparison.get("thoughts_glued") and comparison.get(
             "thought_order_drift"
         ) and comparison.get(
@@ -3511,7 +3533,7 @@ def detect_trace_anomalies(
                     pending[stream] = {"start": elapsed, "held": held, "kind": kind}
                 else:
                     pending[stream]["held"] = held
-            elif kind in ("flush_tail", "reflow") or not held:
+            elif kind in ("flush_tail", "reflow", "resync") or not held:
                 if stream in pending:
                     delay = max(0, elapsed - int(pending[stream]["start"]))
                     if delay > 3000:
@@ -4197,7 +4219,7 @@ def analyze_trace(
             if held_tail:
                 unreleased_held_tail = held_tail
                 unreleased_held_tail_stream = stream
-            elif kind in ("flush_tail", "reflow"):
+            elif kind in ("flush_tail", "reflow", "resync"):
                 if stream == unreleased_held_tail_stream:
                     unreleased_held_tail = ""
                     unreleased_held_tail_stream = ""
@@ -11647,6 +11669,48 @@ def run_self_tests() -> int:
             "CLI --trace-clear",
         )
         check(not cli_trace_path.exists(), "CLI --trace-clear removes trace files")
+
+    # --- Tail-anchor resync log translation, holdback clearing, and downgraded answer_mismatch ---
+    resync_log_evt = parse_line(
+        "2026-12-20T01:00:01.200Z +01200ms [engine] turnId=resync1 obsSeq=5 diff_decision kind=resync stream=answer shared=244 prevEmitted=1520 curLen=1580 emittedLen=1560 authLen=1580 held=20 flushedChars=0 reason=resync reflow=0",
+        5,
+    )
+    check(resync_log_evt is not None, "resync diff_decision line parsed")
+    resync_log_text = translate_event(resync_log_evt, False) if resync_log_evt else ""
+    check("尾部锚点重同步" in resync_log_text, f"resync log translated: {resync_log_text}")
+
+    resync_frames = [
+        {"type": "diff_decision", "stream": "answer", "kind": "holdback", "held_tail": "pending tail", "elapsed_ms": 100},
+        {"type": "diff_decision", "stream": "answer", "kind": "resync", "held_tail": "", "elapsed_ms": 300},
+    ]
+    resync_comparison = {
+        "final": True,
+        "answer_exact_match": False,
+        "db_answer": "Header [invalid URL] body tail",
+        "client_answer": "Header Gemini.app body tail",
+        "db_answer_len": 30,
+        "client_answer_len": 27,
+        "reflow_count": 0,
+    }
+    resync_anomalies = detect_trace_anomalies(
+        frames=resync_frames,
+        comparison=resync_comparison,
+        observations=[],
+        diff_decisions=[{"kind": "holdback", "stream": "answer"}, {"kind": "resync", "stream": "answer"}],
+        acp_sends=[],
+        turn_end={"stop_reason": "end_turn"},
+    )
+    resync_codes = {a["code"]: a for a in resync_anomalies}
+    check("held_tail_unreleased" not in resync_codes, f"resync clears pending holdback: {resync_anomalies}")
+    check("answer_mismatch" in resync_codes, f"resync answer_mismatch present: {resync_anomalies}")
+    check(
+        resync_codes["answer_mismatch"]["severity"] == "warn",
+        f"resync downgrades answer_mismatch to warn: {resync_codes['answer_mismatch']}",
+    )
+    check(
+        "resync" in resync_codes["answer_mismatch"]["detail"],
+        f"resync note in detail: {resync_codes['answer_mismatch']}",
+    )
 
     print(f"自检通过（{passed} 项断言）")
     return 0
