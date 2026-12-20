@@ -25,31 +25,36 @@ die() {
 
 print_setup_guide() {
   cat <<'EOF'
-Local self-signed codesign setup (one-time)
+Local codesign setup (one-time)
 
-Why: Unsigned or ad-hoc signed binaries get a Designated Requirement (DR) that
-pins cdhash. Each rebuild changes cdhash, so macOS treats the binary as new and
-re-prompts Keychain ACL. A stable self-signed certificate makes the DR reference
-your certificate subject instead, so rebuilds do not re-trigger prompts.
+Why: macOS Keychain enforces TWO independent ACL checks on "Gemini Safe Storage":
+  1. Application Designated Requirement (entry 0): satisfied by a stable
+     certificate-subject DR (no cdhash).
+  2. Keychain Partition ID (entry 3): macOS assigns `teamid:<TEAMID>` ONLY to
+     Apple-issued signing certificates with a real TeamIdentifier (including a
+     FREE Apple ID Personal Team "Apple Development" certificate from Xcode).
+     Self-signed certificates have `TeamIdentifier=not set`, so macOS falls back
+     to `cdhash:<binary-hash>` for partition_id and re-prompts Keychain on EVERY
+     rebuild even when entry 0 says (OK).
 
-Steps:
-  1. Open Keychain Access (Applications → Utilities → Keychain Access).
-  2. Menu: Keychain Access → Certificate Assistant → Create a Certificate…
-  3. Name: gemini-task-acp-local (or match GEMINI_TASK_ACP_CODESIGN_IDENTITY).
-  4. Identity Type: Self Signed Root
-  5. Certificate Type: Code Signing
-  6. Click Create, then Done (defaults are fine).
-  7. Optional: double-click the cert → Trust → When using this certificate: Always Trust
-     (only needed if verify/sign fails due to trust; local dev often works without this).
+Recommended (true zero-prompt across rebuilds — free Apple ID works):
+  1. Open Xcode → Settings → Accounts → sign in with your Apple ID.
+  2. Click "Manage Certificates..." → "+" → "Apple Development".
+  3. Find the exact identity name:
+       security find-identity -v -p codesigning
+     (looks like: "Apple Development: Your Name (XXXXXXXXXX)")
+  4. Build & sign with that identity:
+       export GEMINI_TASK_ACP_CODESIGN_IDENTITY="Apple Development: Your Name (XXXXXXXXXX)"
+       make
+  5. Click "Always Allow" ONCE on the first Keychain prompt. Subsequent rebuilds
+     keep the same `teamid:<TEAMID>` partition_id and will not re-prompt.
 
-Use with make:
-  export GEMINI_TASK_ACP_CODESIGN_IDENTITY=gemini-task-acp-local
-  make
+Fallback (self-signed cert — fixes DR only; still re-prompts due to partition_id):
+  1. Keychain Access → Certificate Assistant → Create a Certificate…
+  2. Name: gemini-task-acp-local, Identity Type: Self Signed Root,
+     Certificate Type: Code Signing.
 
-Or:
-  make CODESIGN_IDENTITY=gemini-task-acp-local
-
-Check signature / DR:
+Check signature, DR, and TeamIdentifier:
   scripts/codesign-local.sh --check
 EOF
 }
@@ -81,14 +86,19 @@ dr_uses_cdhash() {
 
 report_dr() {
   local path="$1"
-  local dr
+  local dr dv
   dr="$(codesign -d -r - "$path" 2>&1)" || die "could not read Designated Requirement for $path"
+  dv="$(codesign -dv "$path" 2>&1 || true)"
   echo "$dr"
   if dr_uses_cdhash "$dr"; then
     echo "codesign-local: warning: Designated Requirement still references cdhash (Keychain may re-prompt on rebuild)." >&2
-    echo "codesign-local: hint: use a named self-signed Code Signing certificate; run --setup-guide" >&2
+    echo "codesign-local: hint: use an Apple Development certificate; run --setup-guide" >&2
+  elif echo "$dv" | grep -q "TeamIdentifier=not set"; then
+    echo "codesign-local: DR is certificate-subject based, BUT TeamIdentifier=not set (self-signed cert)." >&2
+    echo "codesign-local: warning: macOS Keychain partition_id still falls back to cdhash without a TeamIdentifier, so rebuilds will still re-prompt Keychain." >&2
+    echo "codesign-local: hint: use a free Xcode 'Apple Development' cert for a stable teamid partition; run --setup-guide" >&2
   else
-    echo "codesign-local: DR appears certificate-subject based (stable across rebuilds)."
+    echo "codesign-local: DR and TeamIdentifier are stable across rebuilds (teamid partition_id)."
   fi
 }
 
