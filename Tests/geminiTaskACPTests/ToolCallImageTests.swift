@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 final class ToolCallImageTests {
@@ -24,6 +25,424 @@ final class ToolCallImageTests {
         try testGeneratedImageMediaStoreRejectsSymlinkDirectory()
         testMarkdownImageEscapeAltCollapsesNewlines()
         try testTracePresenterSourceAndImageCounts()
+        testFindCopyImageActionMatchesLocalizedAndMultilineNames()
+        testSelectCardPrefersAltTextAndHonorsExclusions()
+        try testNormalizePasteboardImageConvertsAndRejects()
+        try testTurnExecutorMaterializesURLOnlyImageForT3AndGeneric()
+        try testTurnExecutorFallsBackToMarkdownURLWhenExportMisses()
+        try testTurnExecutorPassesExcludedCardIdentifiersAcrossImages()
+        testShouldRestorePasteboardDecisionMatrix()
+        testSelectCardOrdersByFrameMaxYAndDisambiguatesIDs()
+        testWithMaterializedDataPrefersExportedDimensions()
+        testNormalizedFromTIFFRepresentationsFallbacks()
+        try testAxExportDisabledSkipsExportWithoutMissLog()
+        try testTurnExecutorSkipsImageExportWhenCancelled()
+        testExportGeneratedImageHonorsShouldCancelAtEntry()
+    }
+
+    func testFindCopyImageActionMatchesLocalizedAndMultilineNames() {
+        let raw = "Name:Copy image\nTarget:0x0\nSelector:(null)"
+        XCTAssertEqual(
+            ImageExportSupport.findCopyImageAction(actionNames: ["AXPress", raw]),
+            raw
+        )
+        XCTAssertEqual(
+            ImageExportSupport.findCopyImageAction(
+                actionNames: ["AXCustom"],
+                descriptions: ["Copy image"]
+            ),
+            "AXCustom"
+        )
+        XCTAssertEqual(
+            ImageExportSupport.findCopyImageAction(
+                actionNames: ["Name:复制图片\nTarget:0x0\nSelector:(null)"]
+            ),
+            "Name:复制图片\nTarget:0x0\nSelector:(null)"
+        )
+        XCTAssertEqual(
+            ImageExportSupport.findCopyImageAction(
+                actionNames: ["AXCustom"],
+                descriptions: ["复制图片"]
+            ),
+            "AXCustom"
+        )
+        XCTAssertNil(
+            ImageExportSupport.findCopyImageAction(
+                actionNames: ["Name:Download image\nTarget:0x0\nSelector:(null)", "AXPress"],
+                descriptions: ["Download image", "Press"]
+            )
+        )
+    }
+
+    func testSelectCardPrefersAltTextAndHonorsExclusions() {
+        let cards = [
+            ImageExportSupport.ImageCardCandidate(
+                identifier: "tab_stop_rich_image_card_0",
+                description: "A red cube on a table",
+                parentHeader: "turn",
+                frame: nil,
+                hasCopyImageAction: true
+            ),
+            ImageExportSupport.ImageCardCandidate(
+                identifier: "tab_stop_rich_image_card_1",
+                description: "A blue sphere in space",
+                parentHeader: "turn",
+                frame: nil,
+                hasCopyImageAction: true
+            ),
+            ImageExportSupport.ImageCardCandidate(
+                identifier: "tab_stop_rich_image_card_2",
+                description: "A blue sphere in space with stars",
+                parentHeader: "turn",
+                frame: nil,
+                hasCopyImageAction: true
+            ),
+            ImageExportSupport.ImageCardCandidate(
+                identifier: "rich_image_card_skip",
+                description: "ignored",
+                parentHeader: "",
+                frame: nil,
+                hasCopyImageAction: false
+            ),
+        ]
+        let exact = DecodedGeneratedImage(
+            dedupKey: "url:exact",
+            url: "https://img.example/a.png",
+            altText: "A blue sphere in space",
+            blockSource: "f19.f21"
+        )
+        XCTAssertEqual(
+            ImageExportSupport.selectCard(candidates: cards, image: exact, excludedCardIdentifiers: [])?.identifier,
+            "tab_stop_rich_image_card_1"
+        )
+        let fuzzy = DecodedGeneratedImage(
+            dedupKey: "url:fuzzy",
+            url: "https://img.example/b.png",
+            altText: "blue sphere in space",
+            blockSource: "f19.f21"
+        )
+        XCTAssertEqual(
+            ImageExportSupport.selectCard(candidates: cards, image: fuzzy, excludedCardIdentifiers: [])?.identifier,
+            "tab_stop_rich_image_card_2"
+        )
+        XCTAssertEqual(
+            ImageExportSupport.selectCard(
+                candidates: cards,
+                image: exact,
+                excludedCardIdentifiers: ["tab_stop_rich_image_card_1"]
+            )?.identifier,
+            "tab_stop_rich_image_card_2"
+        )
+        let emptyAlt = DecodedGeneratedImage(
+            dedupKey: "url:empty",
+            url: "https://img.example/c.png",
+            altText: "  ",
+            blockSource: "f19.f21"
+        )
+        XCTAssertEqual(
+            ImageExportSupport.selectCard(candidates: cards, image: emptyAlt, excludedCardIdentifiers: [])?.identifier,
+            "tab_stop_rich_image_card_2"
+        )
+        XCTAssertEqual(
+            ImageExportSupport.selectCard(
+                candidates: cards,
+                image: emptyAlt,
+                excludedCardIdentifiers: ["tab_stop_rich_image_card_2"]
+            )?.identifier,
+            "tab_stop_rich_image_card_1"
+        )
+    }
+
+    func testNormalizePasteboardImageConvertsAndRejects() throws {
+        let png = Self.tinyPNG()
+        let pngOut = ImageExportSupport.normalizePasteboardImage(representations: [("public.png", png)])
+        XCTAssertEqual(pngOut?.mimeType, "image/png")
+        XCTAssertEqual(pngOut?.data, png)
+
+        let jpeg = Self.tinyJPEG()
+        let jpegOut = ImageExportSupport.normalizePasteboardImage(representations: [
+            ("public.jpeg", jpeg),
+            ("public.png", png),
+        ])
+        XCTAssertEqual(jpegOut?.mimeType, "image/png")
+        XCTAssertEqual(jpegOut?.data, png)
+        let jpegOnly = ImageExportSupport.normalizePasteboardImage(representations: [("public.jpeg", jpeg)])
+        XCTAssertEqual(jpegOnly?.mimeType, "image/jpeg")
+        XCTAssertEqual(jpegOnly?.data, jpeg)
+
+        let tiff = try Self.tinyTIFF()
+        let tiffOut = ImageExportSupport.normalizePasteboardImage(representations: [("public.tiff", tiff)])
+        XCTAssertEqual(tiffOut?.mimeType, "image/png")
+        XCTAssertEqual(DecodedMediaSupport.detectImageMagic(tiffOut?.data ?? Data()), "image/png")
+        XCTAssertGreaterThan(tiffOut?.widthPx ?? 0, 0)
+        XCTAssertGreaterThan(tiffOut?.heightPx ?? 0, 0)
+
+        var huge = png
+        huge.append(Data(count: DecodedMediaSupport.maxImageBytes))
+        XCTAssertNil(ImageExportSupport.normalizePasteboardImage(representations: [("public.png", huge)]))
+        XCTAssertNil(ImageExportSupport.normalizePasteboardImage(representations: [("public.png", Data([0x00, 0x01, 0x02, 0x03]))]))
+    }
+
+    func testTurnExecutorMaterializesURLOnlyImageForT3AndGeneric() throws {
+        let png = Self.tinyPNG()
+        let secretURL = "https://lh3.googleusercontent.com/gg-dl/SECRET_IMAGE_TOKEN"
+        let prompt = "draw-secret-prompt-text"
+        let image = DecodedGeneratedImage(
+            dedupKey: "url:materialize",
+            url: secretURL,
+            altText: "cube",
+            blockSource: "f19.f21"
+        )
+
+        let t3Root = try makeImageTurnTempDir("img-export-t3")
+        defer { try? FileManager.default.removeItem(at: t3Root) }
+        let mediaDir = t3Root.appendingPathComponent("media").path
+        GeneratedImageMediaStore.directoryOverride = mediaDir
+        defer { GeneratedImageMediaStore.directoryOverride = nil }
+        let t3Driver = ImageExportTurnDriver(images: [image], export: .png(png, card: "tab_stop_rich_image_card_0"))
+        let t3 = try runImageTurn(root: t3Root, prompt: prompt, driver: t3Driver, t3: true)
+        XCTAssertTrue(t3.finished, t3.log)
+        XCTAssertTrue(t3.emitted.contains("file://"), t3.emitted)
+        XCTAssertTrue(t3.log.contains("image_export result=ok"), t3.log)
+        XCTAssertTrue(t3.log.contains("renderMode=markdown_file"), t3.log)
+        XCTAssertTrue(t3.log.contains("mimeType=image/png"), t3.log)
+        XCTAssertTrue(t3.log.contains("byteSize=\(png.count)"), t3.log)
+        XCTAssertFalse(t3.log.contains(secretURL), t3.log)
+        XCTAssertFalse(t3.log.contains(prompt), t3.log)
+        XCTAssertFalse(t3.log.contains(png.base64EncodedString()), t3.log)
+        XCTAssertFalse(t3.emitted.contains(secretURL), t3.emitted)
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: mediaDir)) ?? []
+        XCTAssertFalse(files.isEmpty)
+
+        let genericRoot = try makeImageTurnTempDir("img-export-generic")
+        defer { try? FileManager.default.removeItem(at: genericRoot) }
+        let genericDriver = ImageExportTurnDriver(images: [image], export: .png(png, card: "tab_stop_rich_image_card_0"))
+        let generic = try runImageTurn(root: genericRoot, prompt: prompt, driver: genericDriver, t3: false)
+        XCTAssertTrue(generic.finished, generic.log)
+        XCTAssertTrue(generic.log.contains("renderMode=acp_image_block"), generic.log)
+        XCTAssertTrue(generic.log.contains("image_export result=ok"), generic.log)
+        XCTAssertTrue(generic.imageBlocks.contains { block in
+            (block["type"] as? String) == "image"
+                && (block["mimeType"] as? String) == "image/png"
+                && ((block["data"] as? String)?.isEmpty == false)
+        }, "\(generic.imageBlocks)")
+        XCTAssertFalse(generic.log.contains(png.base64EncodedString()), generic.log)
+        XCTAssertFalse(generic.log.contains(secretURL), generic.log)
+        XCTAssertFalse(generic.log.contains(prompt), generic.log)
+    }
+
+    func testTurnExecutorFallsBackToMarkdownURLWhenExportMisses() throws {
+        let secretURL = "https://lh3.googleusercontent.com/gg-dl/MISS_TOKEN"
+        let image = DecodedGeneratedImage(
+            dedupKey: "url:miss",
+            url: secretURL,
+            altText: "cube",
+            blockSource: "f19.f21"
+        )
+        let root = try makeImageTurnTempDir("img-export-miss")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = ImageExportTurnDriver(images: [image], export: .miss)
+        let result = try runImageTurn(root: root, prompt: "draw-miss", driver: driver, t3: true)
+        XCTAssertTrue(result.finished, result.log)
+        XCTAssertTrue(result.log.contains("image_export result=miss"), result.log)
+        XCTAssertTrue(result.log.contains("renderMode=markdown_url"), result.log)
+        XCTAssertTrue(result.emitted.contains("https://lh3.googleusercontent.com/gg-dl/MISS_TOKEN"), result.emitted)
+        XCTAssertFalse(result.log.contains(secretURL), result.log)
+    }
+
+    func testShouldRestorePasteboardDecisionMatrix() {
+        let complete = ImageExportSupport.PasteboardSnapshot(
+            items: [[NSPasteboard.PasteboardType.string: Data("a".utf8)]],
+            isComplete: true
+        )
+        let incomplete = ImageExportSupport.PasteboardSnapshot(items: [], isComplete: false)
+        XCTAssertTrue(ImageExportSupport.shouldRestorePasteboard(
+            snapshot: complete, mutatedByCopyChangeCount: 5, currentChangeCount: 5))
+        XCTAssertFalse(ImageExportSupport.shouldRestorePasteboard(
+            snapshot: incomplete, mutatedByCopyChangeCount: 5, currentChangeCount: 5))
+        XCTAssertFalse(ImageExportSupport.shouldRestorePasteboard(
+            snapshot: complete, mutatedByCopyChangeCount: nil, currentChangeCount: 5))
+        XCTAssertFalse(ImageExportSupport.shouldRestorePasteboard(
+            snapshot: complete, mutatedByCopyChangeCount: 5, currentChangeCount: 6))
+    }
+
+    func testSelectCardOrdersByFrameMaxYAndDisambiguatesIDs() {
+        var seen = Set<String>()
+        XCTAssertEqual(
+            ImageExportSupport.disambiguateCardIdentifier("rich_image_card_1", index: 0, seen: &seen),
+            "rich_image_card_1"
+        )
+        XCTAssertEqual(
+            ImageExportSupport.disambiguateCardIdentifier("rich_image_card_1", index: 3, seen: &seen),
+            "rich_image_card_1#3"
+        )
+        let cards = [
+            ImageExportSupport.ImageCardCandidate(
+                identifier: "top",
+                description: "shared alt",
+                parentHeader: "",
+                frame: CGRect(x: 0, y: 0, width: 10, height: 10),
+                hasCopyImageAction: true
+            ),
+            ImageExportSupport.ImageCardCandidate(
+                identifier: "bottom",
+                description: "other",
+                parentHeader: "",
+                frame: CGRect(x: 0, y: 100, width: 10, height: 10),
+                hasCopyImageAction: true
+            ),
+        ]
+        let emptyAlt = DecodedGeneratedImage(dedupKey: "url:frame", url: "https://img.example/f.png", blockSource: "f19.f21")
+        XCTAssertEqual(
+            ImageExportSupport.selectCard(candidates: cards, image: emptyAlt, excludedCardIdentifiers: [])?.identifier,
+            "bottom"
+        )
+    }
+
+    func testWithMaterializedDataPrefersExportedDimensions() {
+        let base = DecodedGeneratedImage(
+            dedupKey: "url:dim",
+            url: "https://img.example/d.png",
+            altText: "alt",
+            widthPx: 10,
+            heightPx: 12,
+            blockSource: "f19.f21"
+        )
+        let enriched = base.withMaterializedData(Data([0x01, 0x02]), mimeType: "image/png", widthPx: 400, heightPx: 300)
+        XCTAssertEqual(enriched.dedupKey, "url:dim")
+        XCTAssertEqual(enriched.url, "https://img.example/d.png")
+        XCTAssertEqual(enriched.altText, "alt")
+        XCTAssertEqual(enriched.blockSource, "f19.f21")
+        XCTAssertEqual(enriched.widthPx, 400)
+        XCTAssertEqual(enriched.heightPx, 300)
+    }
+
+    func testNormalizedFromTIFFRepresentationsFallbacks() {
+        let smallPNG = Self.tinyPNG()
+        XCTAssertEqual(
+            ImageExportSupport.normalizedFromTIFFRepresentations(png: smallPNG, jpeg: nil)?.mimeType,
+            "image/png"
+        )
+        var largePNG = Self.tinyPNG()
+        let paddedSize = ImageExportSupport.pngSoftLimit + 4_096
+        largePNG.append(Data(count: paddedSize - largePNG.count))
+        XCTAssertEqual(
+            ImageExportSupport.normalizedFromTIFFRepresentations(png: largePNG, jpeg: Data([0x00]))?.mimeType,
+            "image/png"
+        )
+        let jpeg = Self.tinyJPEG()
+        XCTAssertEqual(
+            ImageExportSupport.normalizedFromTIFFRepresentations(png: largePNG, jpeg: jpeg)?.mimeType,
+            "image/jpeg"
+        )
+        var hugePNG = Self.tinyPNG()
+        let overMax = DecodedMediaSupport.maxImageBytes + 4_096
+        hugePNG.append(Data(count: overMax - hugePNG.count))
+        XCTAssertEqual(
+            ImageExportSupport.normalizedFromTIFFRepresentations(png: hugePNG, jpeg: jpeg)?.mimeType,
+            "image/jpeg"
+        )
+    }
+
+    func testExportGeneratedImageHonorsShouldCancelAtEntry() {
+        let png = Self.tinyPNG()
+        let image = DecodedGeneratedImage(dedupKey: "url:cancel-entry", url: "https://img.example/c.png", blockSource: "f19.f21")
+        let driver = ImageExportTurnDriver(images: [image], export: .png(png, card: "tab_stop_rich_image_card_0"))
+        XCTAssertNil(driver.exportGeneratedImage(
+            chatUUID: "c",
+            image: image,
+            excludedCardIdentifiers: [],
+            shouldCancel: { true }
+        ))
+    }
+
+    func testTurnExecutorSkipsImageExportWhenCancelled() throws {
+        let png = Self.tinyPNG()
+        let image = DecodedGeneratedImage(
+            dedupKey: "url:cancel-mid",
+            url: "https://img.example/m.png",
+            blockSource: "f19.f21"
+        )
+        let root = try makeImageTurnTempDir("img-export-cancel")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("home/scratch"),
+            withIntermediateDirectories: true
+        )
+        let driver = SlowCancelImageExportDriver(images: [image], payload: png)
+        let env = [
+            "T3CODE_HOME": root.appendingPathComponent("home").path,
+            "GEMINI_TASK_ACP_LOG_DIR": root.path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "8",
+        ]
+        withEnvironment(env) {
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]]])
+            server.handle([
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": ["cwd": root.appendingPathComponent("home/scratch").path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            DispatchQueue.global().async {
+                server.handle([
+                    "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                    "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "draw-cancel"]]],
+                ])
+            }
+            while !driver.exportStarted {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            driver.cancelExport = true
+            server.handle(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionId]])
+            XCTAssertTrue(transport.waitForResponse(id: 3, timeout: 8) != nil)
+            let log = (try? String(contentsOfFile: root.appendingPathComponent("last-turn.log").path, encoding: .utf8)) ?? ""
+            XCTAssertFalse(log.contains("image_export result=ok"), log)
+            XCTAssertFalse(log.contains("image_export result=miss"), log)
+        }
+    }
+
+    func testAxExportDisabledSkipsExportWithoutMissLog() throws {
+        let secretURL = "https://lh3.googleusercontent.com/gg-dl/DISABLED"
+        let image = DecodedGeneratedImage(dedupKey: "url:disabled", url: secretURL, blockSource: "f19.f21")
+        let root = try makeImageTurnTempDir("img-export-disabled")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = ImageExportTurnDriver(images: [image], export: .miss)
+        let result = try runImageTurn(
+            root: root,
+            prompt: "draw-disabled",
+            driver: driver,
+            t3: true,
+            environmentOverrides: ["GEMINI_TASK_ACP_IMAGE_AX_EXPORT": "0"]
+        )
+        XCTAssertTrue(result.finished, result.log)
+        XCTAssertFalse(result.log.contains("image_export"), result.log)
+        XCTAssertTrue(driver.exportCalls.isEmpty)
+    }
+
+    func testTurnExecutorPassesExcludedCardIdentifiersAcrossImages() throws {
+        let png = Self.tinyPNG()
+        let images = [
+            DecodedGeneratedImage(dedupKey: "url:one", url: "https://img.example/1.png", altText: "one", blockSource: "f19.f21"),
+            DecodedGeneratedImage(dedupKey: "url:two", url: "https://img.example/2.png", altText: "two", blockSource: "f19.f21"),
+        ]
+        let root = try makeImageTurnTempDir("img-export-multi")
+        defer { try? FileManager.default.removeItem(at: root) }
+        GeneratedImageMediaStore.directoryOverride = root.appendingPathComponent("media").path
+        defer { GeneratedImageMediaStore.directoryOverride = nil }
+        let driver = ImageExportTurnDriver(images: images, export: .png(png, card: "tab_stop_rich_image_card_0"))
+        let result = try runImageTurn(root: root, prompt: "draw-two", driver: driver, t3: true)
+        XCTAssertTrue(result.finished, result.log)
+        XCTAssertEqual(driver.exportCalls.count, 2)
+        XCTAssertTrue(driver.exportCalls[0].excluded.isEmpty)
+        XCTAssertEqual(driver.exportCalls[1].excluded, ["tab_stop_rich_image_card_0"])
+        XCTAssertEqual(driver.exportCalls[1].cardReturned, "tab_stop_rich_image_card_1")
     }
 
     func testF31ToolCallsStayOutOfRemyStatusLines() throws {
@@ -605,6 +1024,82 @@ final class ToolCallImageTests {
         XCTAssertTrue(trace.contains("\"messageId\":\"msg-counts1\"") || trace.contains("\"messageId\": \"msg-counts1\""), trace)
     }
 
+    private struct ImageTurnResult {
+        var finished: Bool
+        var emitted: String
+        var log: String
+        var imageBlocks: [[String: Any]]
+    }
+
+    private func runImageTurn(
+        root: URL,
+        prompt: String,
+        driver: AgentDriver,
+        t3: Bool,
+        environmentOverrides: [String: String] = [:]
+    ) throws -> ImageTurnResult {
+        let cwd = root.appendingPathComponent("home/scratch/img")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        var result = ImageTurnResult(finished: false, emitted: "", log: "", imageBlocks: [])
+        var env = [
+            "T3CODE_HOME": root.appendingPathComponent("home").path,
+            "GEMINI_TASK_ACP_LOG_DIR": root.path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "8",
+        ]
+        if !t3 {
+            env["GEMINI_TASK_ACP_ALLOW_FOLDERLESS"] = "1"
+        }
+        for (key, value) in environmentOverrides {
+            env[key] = value
+        }
+        withEnvironment(env) {
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            var initParams: [String: Any] = ["protocolVersion": 1]
+            if t3 {
+                initParams["clientInfo"] = ["name": "T3 Code"]
+            } else {
+                initParams["clientInfo"] = ["name": "zed", "title": "Zed"]
+            }
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initParams])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": prompt]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 8)
+            result.finished = finished != nil && finished?["error"] == nil
+            result.emitted = transport.recordedMessageText()
+            result.log = (try? String(contentsOfFile: root.appendingPathComponent("last-turn.log").path, encoding: .utf8)) ?? ""
+            result.imageBlocks = transport.recordedUpdates().compactMap { item in
+                let params = item["params"] as? [String: Any]
+                let update = params?["update"] as? [String: Any]
+                return update?["content"] as? [String: Any]
+            }.filter { ($0["type"] as? String) == "image" }
+        }
+        return result
+    }
+
+    private func makeImageTurnTempDir(_ name: String) throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
     private static func tinyPNG() -> Data {
         Data([
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
@@ -618,4 +1113,225 @@ final class ToolCallImageTests {
             0x44, 0xAE, 0x42, 0x60, 0x82,
         ])
     }
+
+    private static func tinyJPEG() -> Data {
+        Data([
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
+            0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43,
+            0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08, 0x07, 0x07, 0x07, 0x09,
+            0x09, 0x08, 0x0A, 0x0C, 0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
+            0x13, 0x0F, 0x14, 0x1D, 0x1A, 0x1F, 0x1E, 0x1D, 0x1A, 0x1C, 0x1C, 0x20,
+            0x24, 0x2E, 0x27, 0x20, 0x22, 0x2C, 0x23, 0x1C, 0x1C, 0x28, 0x37, 0x29,
+            0x2C, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1F, 0x27, 0x39, 0x3D, 0x38, 0x32,
+            0x3C, 0x2E, 0x33, 0x34, 0x32, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01,
+            0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x08, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+            0x7F, 0xFF, 0xD9,
+        ])
+    }
+
+    private static func tinyTIFF() throws -> Data {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 2,
+            pixelsHigh: 2,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 8,
+            bitsPerPixel: 32
+        ) else {
+            throw NSError(domain: "tinyTIFF", code: 1)
+        }
+        if let pixels = rep.bitmapData {
+            for i in 0..<(2 * 2 * 4) {
+                pixels[i] = i % 2 == 0 ? 255 : 0
+            }
+        }
+        guard let tiff = rep.tiffRepresentation else {
+            throw NSError(domain: "tinyTIFF", code: 2)
+        }
+        return tiff
+    }
+}
+
+private final class ImageExportTurnDriver: AgentDriver {
+    enum ExportMode {
+        case png(Data, card: String)
+        case miss
+    }
+
+    struct ExportCall {
+        var excluded: Set<String>
+        var cardReturned: String?
+    }
+
+    let pollInterval: TimeInterval = 0.04
+    let fastPollInterval: TimeInterval = 0.04
+    private let lock = NSLock()
+    private var startedAt = Date()
+    private let images: [DecodedGeneratedImage]
+    private let export: ExportMode
+    private(set) var exportCalls: [ExportCall] = []
+
+    init(images: [DecodedGeneratedImage], export: ExportMode) {
+        self.images = images
+        self.export = export
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        startedAt = Date()
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_imgexport" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        let elapsed = Date().timeIntervalSince(startedAt)
+        lock.unlock()
+        var sample = TurnObservation(
+            markdown: "",
+            stopVisible: elapsed < 0.12,
+            byteSize: 1,
+            replyFromDB: true,
+            dbCompletion: elapsed < 0.12 ? .streaming : .complete
+        )
+        sample.generatedImages = images
+        return sample
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        _ = chatUUID
+        _ = image
+        if shouldCancel() { return nil }
+        switch export {
+        case .miss:
+            lock.lock()
+            exportCalls.append(ExportCall(excluded: excludedCardIdentifiers, cardReturned: nil))
+            lock.unlock()
+            return nil
+        case .png(let data, let card):
+            let index = excludedCardIdentifiers.count
+            let identifier: String
+            if card.hasPrefix("tab_stop_rich_image_card_") {
+                identifier = "tab_stop_rich_image_card_\(index)"
+            } else {
+                identifier = card
+            }
+            lock.lock()
+            exportCalls.append(ExportCall(excluded: excludedCardIdentifiers, cardReturned: identifier))
+            lock.unlock()
+            return ExportedGeneratedImage(
+                data: data,
+                mimeType: "image/png",
+                cardIdentifier: identifier,
+                widthPx: 1,
+                heightPx: 1,
+                elapsedMs: 4
+            )
+        }
+    }
+    func resolveToolCard(allow: Bool) -> Bool {
+        _ = allow
+        return true
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+    func renameFailure() -> String { "" }
+}
+
+private final class SlowCancelImageExportDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.04
+    let fastPollInterval: TimeInterval = 0.04
+    private let lock = NSLock()
+    private var startedAt = Date()
+    private let images: [DecodedGeneratedImage]
+    private let payload: Data
+    var cancelExport = false
+    private(set) var exportStarted = false
+
+    init(images: [DecodedGeneratedImage], payload: Data) {
+        self.images = images
+        self.payload = payload
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        startedAt = Date()
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_slowcancel" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        let elapsed = Date().timeIntervalSince(startedAt)
+        lock.unlock()
+        var sample = TurnObservation(
+            markdown: "",
+            stopVisible: elapsed < 4.0,
+            byteSize: 1,
+            replyFromDB: true,
+            dbCompletion: elapsed < 4.0 ? .streaming : .complete
+        )
+        sample.generatedImages = images
+        return sample
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        _ = chatUUID
+        _ = image
+        _ = excludedCardIdentifiers
+        lock.lock()
+        exportStarted = true
+        lock.unlock()
+        while true {
+            if shouldCancel() || cancelExport { return nil }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
+    func resolveToolCard(allow: Bool) -> Bool {
+        _ = allow
+        return true
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+    func renameFailure() -> String { "" }
 }

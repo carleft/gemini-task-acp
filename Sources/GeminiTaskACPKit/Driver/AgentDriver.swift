@@ -43,6 +43,32 @@ struct TurnObservation: Equatable {
     var remyTaskComplete: Bool = false
 }
 
+/// Bytes copied from Gemini.app via the sanctioned AX `Copy image` action.
+public struct ExportedGeneratedImage: Equatable, Sendable {
+    public var data: Data
+    public var mimeType: String
+    public var cardIdentifier: String?
+    public var widthPx: Int?
+    public var heightPx: Int?
+    public var elapsedMs: Int
+
+    public init(
+        data: Data,
+        mimeType: String,
+        cardIdentifier: String? = nil,
+        widthPx: Int? = nil,
+        heightPx: Int? = nil,
+        elapsedMs: Int
+    ) {
+        self.data = data
+        self.mimeType = mimeType
+        self.cardIdentifier = cardIdentifier
+        self.widthPx = widthPx
+        self.heightPx = heightPx
+        self.elapsedMs = elapsedMs
+    }
+}
+
 struct SessionPreparationResult: Equatable {
     var availableModels: [String] = []
     var currentModel: String? = nil
@@ -68,6 +94,13 @@ protocol AgentDriver: AnyObject {
     func renameFailure() -> String
     /// Drops per-conversation AX/baseline state once a session is closed.
     func releaseSession(chatUUID: String)
+    /// Copies a generated image out of Gemini.app through the AX `Copy image` action.
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage?
 }
 
 extension AgentDriver {
@@ -87,6 +120,18 @@ extension AgentDriver {
     }
     func releaseSession(chatUUID: String) {
         _ = chatUUID
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        _ = chatUUID
+        _ = image
+        _ = excludedCardIdentifiers
+        _ = shouldCancel
+        return nil
     }
 }
 

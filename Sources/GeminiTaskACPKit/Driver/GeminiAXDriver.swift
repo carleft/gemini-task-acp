@@ -183,6 +183,22 @@ final class LiveGeminiAXDriver: AgentDriver {
         sync { renameError }
     }
 
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        sync {
+            exportGeneratedImageImpl(
+                chatUUID: chatUUID,
+                image: image,
+                excludedCardIdentifiers: excludedCardIdentifiers,
+                shouldCancel: shouldCancel
+            )
+        }
+    }
+
     func releaseSession(chatUUID: String) {
         guard !chatUUID.isEmpty else { return }
         sync {

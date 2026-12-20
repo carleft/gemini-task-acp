@@ -1,5 +1,11 @@
 import Foundation
 
+/// Per-turn AX image export bookkeeping. Card ids stay out of logs.
+final class ImageExportTurnState {
+    var exportedCardIDs: Set<String> = []
+    var cache: [String: ExportedGeneratedImage] = [:]
+}
+
 final class TurnControl {
     private let lock = NSLock()
     private var cancelled = false
@@ -178,6 +184,7 @@ extension AcpSessionServer {
             dbCompleteSettle: dbCompleteSettle
         )
         let presenter = selected.makeTurnPresenter(turnTag: turnTag)
+        let imageExport = ImageExportTurnState()
         var permissions = PermissionGate()
         var lastLog = Date.distantPast
         let turnTimeout = RuntimeConfig.turnTimeout(environment: environment)
@@ -198,6 +205,9 @@ extension AcpSessionServer {
                     obsSeq: obsSeq,
                     sample: lastSample,
                     trace: trace,
+                    chatUUID: chatUUID,
+                    imageExport: imageExport,
+                    control: control,
                     answerChunks: &answerChunks,
                     thoughtChunks: &thoughtChunks,
                     statusChunks: &statusChunks,
@@ -261,6 +271,9 @@ extension AcpSessionServer {
                         obsSeq: obsSeq,
                         sample: sample,
                         trace: trace,
+                        chatUUID: chatUUID,
+                        imageExport: imageExport,
+                        control: control,
                         answerChunks: &answerChunks,
                         thoughtChunks: &thoughtChunks,
                         statusChunks: &statusChunks,
@@ -293,6 +306,9 @@ extension AcpSessionServer {
                     obsSeq: obsSeq,
                     sample: sample,
                     trace: trace,
+                    chatUUID: chatUUID,
+                    imageExport: imageExport,
+                    control: control,
                     answerChunks: &answerChunks,
                     thoughtChunks: &thoughtChunks,
                     statusChunks: &statusChunks,
@@ -320,6 +336,9 @@ extension AcpSessionServer {
                             obsSeq: obsSeq,
                             sample: sample,
                             trace: trace,
+                            chatUUID: chatUUID,
+                            imageExport: imageExport,
+                            control: control,
                             answerChunks: &answerChunks,
                             thoughtChunks: &thoughtChunks,
                             statusChunks: &statusChunks,
@@ -353,6 +372,9 @@ extension AcpSessionServer {
                 obsSeq: obsSeq,
                 sample: sample,
                 trace: trace,
+                chatUUID: chatUUID,
+                imageExport: imageExport,
+                control: control,
                 answerChunks: &answerChunks,
                 thoughtChunks: &thoughtChunks,
                 statusChunks: &statusChunks,
@@ -413,6 +435,9 @@ extension AcpSessionServer {
                     obsSeq: obsSeq,
                     sample: finalSample,
                     trace: trace,
+                    chatUUID: chatUUID,
+                    imageExport: imageExport,
+                    control: control,
                     answerChunks: &answerChunks,
                     thoughtChunks: &thoughtChunks,
                     statusChunks: &statusChunks,
@@ -433,6 +458,9 @@ extension AcpSessionServer {
                         obsSeq: obsSeq,
                         sample: finalSample,
                         trace: trace,
+                        chatUUID: chatUUID,
+                        imageExport: imageExport,
+                        control: control,
                         answerChunks: &answerChunks,
                         thoughtChunks: &thoughtChunks,
                         statusChunks: &statusChunks,
@@ -477,6 +505,9 @@ extension AcpSessionServer {
                                 obsSeq: obsSeq,
                                 sample: finalSample,
                                 trace: trace,
+                                chatUUID: chatUUID,
+                                imageExport: imageExport,
+                                control: control,
                                 answerChunks: &answerChunks,
                                 thoughtChunks: &thoughtChunks,
                                 statusChunks: &statusChunks,
@@ -520,6 +551,9 @@ extension AcpSessionServer {
                             obsSeq: obsSeq,
                             sample: finalSample,
                             trace: trace,
+                            chatUUID: chatUUID,
+                            imageExport: imageExport,
+                            control: control,
                             answerChunks: &answerChunks,
                             thoughtChunks: &thoughtChunks,
                             statusChunks: &statusChunks,
@@ -551,6 +585,9 @@ extension AcpSessionServer {
             obsSeq: obsSeq,
             sample: lastSample,
             trace: trace,
+            chatUUID: chatUUID,
+            imageExport: imageExport,
+            control: control,
             answerChunks: &answerChunks,
             thoughtChunks: &thoughtChunks,
             statusChunks: &statusChunks,
@@ -729,11 +766,23 @@ extension AcpSessionServer {
         obsSeq: Int,
         sample: TurnObservation,
         trace: TurnTrace,
+        chatUUID: String,
+        imageExport: ImageExportTurnState,
+        control: TurnControl,
         answerChunks: inout Int,
         thoughtChunks: inout Int,
         statusChunks: inout Int,
         reflows: inout Int
     ) {
+        var output = output
+        output.events = materializeGeneratedImages(
+            events: output.events,
+            chatUUID: chatUUID,
+            turnId: turnId,
+            obsSeq: obsSeq,
+            imageExport: imageExport,
+            control: control
+        )
         for event in output.events {
             switch event {
             case .phaseChanged(let from, let to, let reason):
@@ -923,6 +972,72 @@ extension AcpSessionServer {
             case .permissionRequest:
                 break
             }
+        }
+    }
+
+    private func materializeGeneratedImages(
+        events: [TurnEvent],
+        chatUUID: String,
+        turnId: String,
+        obsSeq: Int,
+        imageExport: ImageExportTurnState,
+        control: TurnControl
+    ) -> [TurnEvent] {
+        let axExportEnabled = ImageExportSupport.axExportEnabled()
+        return events.map { event in
+            guard case .imageGenerated(let image, let eventSeq) = event else { return event }
+            if image.data != nil {
+                return event
+            }
+            if let cached = imageExport.cache[image.dedupKey] {
+                let enriched = image.withMaterializedData(
+                    cached.data,
+                    mimeType: cached.mimeType,
+                    widthPx: cached.widthPx,
+                    heightPx: cached.heightPx
+                )
+                return .imageGenerated(image: enriched, obsSeq: eventSeq)
+            }
+            guard axExportEnabled else {
+                return event
+            }
+            if control.isCancelled() {
+                return event
+            }
+            let started = Date()
+            let exported = driver.exportGeneratedImage(
+                chatUUID: chatUUID,
+                image: image,
+                excludedCardIdentifiers: imageExport.exportedCardIDs,
+                shouldCancel: { control.isCancelled() }
+            )
+            let elapsed = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
+            if control.isCancelled() {
+                return event
+            }
+            if let exported {
+                if let card = exported.cardIdentifier, !card.isEmpty {
+                    imageExport.exportedCardIDs.insert(card)
+                }
+                imageExport.cache[image.dedupKey] = exported
+                let ms = exported.elapsedMs > 0 ? exported.elapsedMs : elapsed
+                let fields = "result=ok mimeType=\(exported.mimeType) byteSize=\(exported.data.count) ms=\(ms)"
+                StderrLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "image_export", fields: fields)
+                turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "image_export", fields: fields)
+                let enriched = image.withMaterializedData(
+                    exported.data,
+                    mimeType: exported.mimeType,
+                    widthPx: exported.widthPx,
+                    heightPx: exported.heightPx
+                )
+                return .imageGenerated(image: enriched, obsSeq: eventSeq)
+            }
+            if control.isCancelled() {
+                return event
+            }
+            StderrLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "image_export", fields: "result=miss ms=\(elapsed)")
+            turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "image_export", fields: "result=miss ms=\(elapsed)")
+            return event
         }
     }
 
