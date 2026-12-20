@@ -175,6 +175,8 @@ final class TurnTrace {
         payload["hasElicitationsBlock"] = sample.hasElicitationsBlock
         payload["browserWaitingForUser"] = sample.browserWaitingForUser
         payload["remyTaskComplete"] = sample.remyTaskComplete
+        payload["actionCards"] = sample.actionCards.count
+        payload["pendingActionCard"] = sample.pendingActionCard == nil ? 0 : 1
         dbImageCount = max(dbImageCount, sample.generatedImages.count)
         maxToolCallCount = max(maxToolCallCount, sample.remyToolCalls.count)
         writeLocked(payload)
@@ -860,6 +862,8 @@ private struct ObservationFingerprint: Equatable {
     var hasElicitationsBlock: Bool
     var browserWaitingForUser: Bool
     var remyTaskComplete: Bool
+    var actionCardCount: Int
+    var pendingActionCard: Int
 
     init(_ sample: TurnObservation) {
         source = TurnTrace.observationSource(sample)
@@ -898,6 +902,8 @@ private struct ObservationFingerprint: Equatable {
         hasElicitationsBlock = sample.hasElicitationsBlock
         browserWaitingForUser = sample.browserWaitingForUser
         remyTaskComplete = sample.remyTaskComplete
+        actionCardCount = sample.actionCards.count
+        pendingActionCard = sample.pendingActionCard == nil ? 0 : 1
     }
 }
 

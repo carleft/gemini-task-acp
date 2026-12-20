@@ -5,6 +5,7 @@ final class ImageExportTurnState {
     var exportedCardIDs: Set<String> = []
     var cache: [String: ExportedGeneratedImage] = [:]
     var pending: [PendingImageExport] = []
+    var turnStartConversationImageCount: Int? = nil
 }
 
 struct PendingImageExport {
@@ -191,6 +192,18 @@ extension AcpSessionServer {
         )
         let presenter = selected.makeTurnPresenter(turnTag: turnTag)
         let imageExport = ImageExportTurnState()
+        let baselinePK = driver.turnBaselineAssistantPK(chatUUID: chatUUID)
+        let baselineCount = driver.conversationImageCount(
+            chatUUID: chatUUID,
+            upToInclusivePK: baselinePK
+        )
+        if baselinePK != nil {
+            imageExport.turnStartConversationImageCount = baselineCount
+        } else if !firstTurn {
+            imageExport.turnStartConversationImageCount = baselineCount ?? 0
+        } else {
+            imageExport.turnStartConversationImageCount = 0
+        }
         var permissions = PermissionGate()
         var lastLog = Date.distantPast
         let turnTimeout = RuntimeConfig.turnTimeout(environment: environment)
@@ -325,10 +338,22 @@ extension AcpSessionServer {
                     defer { endApproval() }
                     switch requestPermission(sessionId: stored.sessionId, approval: approval, turnId: turnId, obsSeq: obsSeq, trace: trace) {
                     case .allow:
-                        let clicked = driver.resolveToolCard(allow: true)
+                        let clicked = clickToolCard(
+                            driver: driver,
+                            chatUUID: chatUUID,
+                            allow: true,
+                            approval: approval,
+                            control: control
+                        )
                         turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "click", fields: "decision=allow result=\(clicked)")
                     case .reject:
-                        let clicked = driver.resolveToolCard(allow: false)
+                        let clicked = clickToolCard(
+                            driver: driver,
+                            chatUUID: chatUUID,
+                            allow: false,
+                            approval: approval,
+                            control: control
+                        )
                         turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "click", fields: "decision=reject result=\(clicked)")
                     case .cancelled:
                         _ = driver.stopConversation(chatUUID: chatUUID)
@@ -679,6 +704,13 @@ extension AcpSessionServer {
         trace: TurnTrace? = nil
     ) -> PermissionChoice {
         let callID = "call-" + String(UUID().uuidString.prefix(8)).lowercased()
+        var rawInput = approval.rawInput
+        let body = approval.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !body.isEmpty,
+           body != approval.title.trimmingCharacters(in: .whitespacesAndNewlines),
+           body != approval.target.trimmingCharacters(in: .whitespacesAndNewlines) {
+            rawInput["description"] = body
+        }
         let params: [String: Any] = [
             "sessionId": sessionId,
             "toolCall": [
@@ -686,7 +718,7 @@ extension AcpSessionServer {
                 "title": approval.title,
                 "kind": approval.acpKind,
                 "status": "pending",
-                "rawInput": approval.rawInput,
+                "rawInput": rawInput,
             ],
             "options": [
                 ["optionId": "allow-once", "name": "Allow once", "kind": "allow_once"],
@@ -762,6 +794,26 @@ extension AcpSessionServer {
         case .none:
             return .cancelled
         }
+    }
+
+    private func clickToolCard(
+        driver: AgentDriver,
+        chatUUID: String,
+        allow: Bool,
+        approval: ApprovalRequest,
+        control: TurnControl
+    ) -> Bool {
+        for attempt in 0..<3 {
+            if control.isCancelled() { return false }
+            if driver.resolveToolCard(chatUUID: chatUUID, allow: allow, expected: approval) {
+                return true
+            }
+            if attempt < 2 {
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+        }
+        StderrLog.write("ax: resolveToolCard failed after 3 attempts kind=\(approval.kind)")
+        return false
     }
 
     private func dispatch(
@@ -1056,6 +1108,7 @@ extension AcpSessionServer {
                     turnId: turnId,
                     obsSeq: obsSeq,
                     imageExport: imageExport,
+                    sample: sample,
                     control: control,
                     axExportEnabled: axExportEnabled,
                     allowDefer: false,
@@ -1085,6 +1138,7 @@ extension AcpSessionServer {
                 turnId: turnId,
                 obsSeq: obsSeq,
                 imageExport: imageExport,
+                sample: sample,
                 control: control,
                 axExportEnabled: axExportEnabled,
                 allowDefer: canDefer && !turnSettled,
@@ -1108,6 +1162,7 @@ extension AcpSessionServer {
         turnId: String,
         obsSeq: Int,
         imageExport: ImageExportTurnState,
+        sample: TurnObservation,
         control: TurnControl,
         axExportEnabled: Bool,
         allowDefer: Bool,
@@ -1135,15 +1190,40 @@ extension AcpSessionServer {
             return nil
         }
         let started = Date()
+        let slotKey = image.slotKey ?? image.dedupKey
+        let messagePK = image.slotKey.flatMap(Self.pkFromSlotKey) ?? sample.latestRowPK ?? 0
+        let address: DBImageAddress?
+        if messagePK > 0 {
+            address = driver.computeImageAddress(
+                chatUUID: chatUUID,
+                messagePK: messagePK,
+                imageSlotKey: slotKey
+            )
+        } else {
+            address = nil
+        }
+        guard let minIdx = imageExport.turnStartConversationImageCount else {
+            var fields = "result=deferred_baseline ms=0 slot=\(slotKey)"
+            if isRetry { fields += " retry=true" }
+            logImageExport(turnId: turnId, obsSeq: obsSeq, fields: fields)
+            return nil
+        }
         let exported = driver.exportGeneratedImage(
             chatUUID: chatUUID,
             image: image,
             excludedCardIdentifiers: imageExport.exportedCardIDs,
+            address: address,
+            minConversationImageIndex: minIdx,
             shouldCancel: { control.isCancelled() }
         )
         let elapsed = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
+        let selectionFields = imageExportSelectionFields(
+            driver: driver,
+            address: address,
+            minIdx: minIdx
+        )
         if control.isCancelled() {
-            var fields = "result=cancelled ms=\(elapsed)"
+            var fields = "result=cancelled ms=\(elapsed) \(selectionFields)"
             if isRetry { fields += " retry=true" }
             logImageExport(turnId: turnId, obsSeq: obsSeq, fields: fields)
             return nil
@@ -1154,7 +1234,7 @@ extension AcpSessionServer {
             }
             imageExport.cache[image.dedupKey] = exported
             let ms = exported.elapsedMs > 0 ? exported.elapsedMs : elapsed
-            var fields = "result=ok mimeType=\(exported.mimeType) byteSize=\(exported.data.count) ms=\(ms)"
+            var fields = "result=ok mimeType=\(exported.mimeType) byteSize=\(exported.data.count) ms=\(ms) \(selectionFields)"
             if isRetry { fields += " retry=true" }
             logImageExport(turnId: turnId, obsSeq: obsSeq, fields: fields)
             let enriched = image.withMaterializedData(
@@ -1165,7 +1245,7 @@ extension AcpSessionServer {
             )
             return .imageGenerated(image: enriched, obsSeq: eventSeq)
         }
-        var missFields = "result=miss ms=\(elapsed)"
+        var missFields = "result=miss ms=\(elapsed) \(selectionFields)"
         if allowDefer {
             missFields += " deferred=true"
         } else if isRetry {
@@ -1179,6 +1259,27 @@ extension AcpSessionServer {
             return nil
         }
         return .imageGenerated(image: image, obsSeq: eventSeq)
+    }
+
+    private func imageExportSelectionFields(
+        driver: AgentDriver,
+        address: DBImageAddress?,
+        minIdx: Int
+    ) -> String {
+        let reported = driver.lastImageExportLogFields()
+        if !reported.isEmpty { return reported }
+        guard let address else {
+            return "selection=no_address cards=0 dbTotal=0 targetIdx=-1 minIdx=\(minIdx)"
+        }
+        return "selection=miss cards=0 dbTotal=\(address.totalConversationImages) targetIdx=\(address.conversationImageIndex) minIdx=\(minIdx)"
+    }
+
+    private static func pkFromSlotKey(_ slotKey: String) -> Int64? {
+        // slot:pk418:f19.f21:0:0
+        guard slotKey.hasPrefix("slot:pk") else { return nil }
+        let rest = slotKey.dropFirst("slot:pk".count)
+        let digits = rest.prefix(while: { $0.isNumber })
+        return Int64(digits)
     }
 
     func needsReconcile(_ update: StreamUpdate) -> Bool {
@@ -1293,24 +1394,25 @@ extension AcpSessionServer {
         let rows = sample.rowCount > 0 ? String(sample.rowCount) : diagnosticValue(diagnostic, key: "rows")
         let deliv = sample.deliveryStatus.map(String.init) ?? diagnosticValue(diagnostic, key: "deliv")
         let remyChars = sample.remyStatusLines.reduce(0) { $0 + $1.count }
-        let fingerprint = [
-            source, pk, opt, idx, rows,
-            String(sample.activityBlockCount),
-            sample.stopVisible ? "1" : "0",
-            sample.dbCompletion.label,
-            deliv,
-            sample.goalStatus.label,
-            String(sample.markdown.count),
-            String(sample.thoughtText.count),
-            String(sample.remyStatusLines.count),
-            String(remyChars),
-            String(sample.remyToolCalls.count),
-            String(sample.generatedImages.count),
-            sample.hasToolConsentBlock ? "1" : "0",
-            sample.hasElicitationsBlock ? "1" : "0",
-            sample.waitingForInput ? "1" : "0",
-            sample.error == nil ? "0" : "1",
-        ].joined(separator: "|")
+        var fingerprintParts: [String] = [source, pk, opt, idx, rows]
+        fingerprintParts.append(String(sample.activityBlockCount))
+        fingerprintParts.append(sample.stopVisible ? "1" : "0")
+        fingerprintParts.append(sample.dbCompletion.label)
+        fingerprintParts.append(deliv)
+        fingerprintParts.append(sample.goalStatus.label)
+        fingerprintParts.append(String(sample.markdown.count))
+        fingerprintParts.append(String(sample.thoughtText.count))
+        fingerprintParts.append(String(sample.remyStatusLines.count))
+        fingerprintParts.append(String(remyChars))
+        fingerprintParts.append(String(sample.remyToolCalls.count))
+        fingerprintParts.append(String(sample.generatedImages.count))
+        fingerprintParts.append(String(sample.actionCards.count))
+        fingerprintParts.append(sample.pendingActionCard == nil ? "0" : "1")
+        fingerprintParts.append(sample.hasToolConsentBlock ? "1" : "0")
+        fingerprintParts.append(sample.hasElicitationsBlock ? "1" : "0")
+        fingerprintParts.append(sample.waitingForInput ? "1" : "0")
+        fingerprintParts.append(sample.error == nil ? "0" : "1")
+        let fingerprint = fingerprintParts.joined(separator: "|")
         let changed = fingerprint != lastFingerprint
         if !first && !changed && sample.error == nil { return }
         lastFingerprint = fingerprint
@@ -1319,7 +1421,7 @@ extension AcpSessionServer {
             turnId: turnId,
             obsSeq: obsSeq,
             event: "db_change",
-            fields: "changed=\(changed || first ? 1 : 0) src=\(source) pk=\(pk) opt=\(opt) idx=\(idx) rows=\(rows) act=\(sample.activityBlockCount) stop=\(sample.stopVisible ? 1 : 0) comp=\(sample.dbCompletion.label) signal=\(TurnTrace.completionSignal(sample)) deliv=\(deliv) goal=\(sample.goalStatus.label) answerLen=\(sample.markdown.count) thLen=\(sample.thoughtText.count) remyLines=\(sample.remyStatusLines.count) remyChars=\(remyChars) tools=\(sample.remyToolCalls.count) images=\(sample.generatedImages.count) consent=\(sample.hasToolConsentBlock ? 1 : 0) elicit=\(sample.hasElicitationsBlock ? 1 : 0) wait=\(sample.waitingForInput ? 1 : 0) err=\(sample.error == nil ? 0 : 1)"
+            fields: "changed=\(changed || first ? 1 : 0) src=\(source) pk=\(pk) opt=\(opt) idx=\(idx) rows=\(rows) act=\(sample.activityBlockCount) stop=\(sample.stopVisible ? 1 : 0) comp=\(sample.dbCompletion.label) signal=\(TurnTrace.completionSignal(sample)) deliv=\(deliv) goal=\(sample.goalStatus.label) answerLen=\(sample.markdown.count) thLen=\(sample.thoughtText.count) remyLines=\(sample.remyStatusLines.count) remyChars=\(remyChars) tools=\(sample.remyToolCalls.count) images=\(sample.generatedImages.count) actionCards=\(sample.actionCards.count) pendingCard=\(sample.pendingActionCard == nil ? 0 : 1) consent=\(sample.hasToolConsentBlock ? 1 : 0) elicit=\(sample.hasElicitationsBlock ? 1 : 0) wait=\(sample.waitingForInput ? 1 : 0) err=\(sample.error == nil ? 0 : 1)"
         )
     }
 

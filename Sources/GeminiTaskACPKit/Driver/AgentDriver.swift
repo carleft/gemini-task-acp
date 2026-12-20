@@ -41,6 +41,9 @@ struct TurnObservation: Equatable {
     var hasElicitationsBlock: Bool = false
     var browserWaitingForUser: Bool = false
     var remyTaskComplete: Bool = false
+    /// Action / consent cards from `f19.f1.f24`.
+    var actionCards: [DecodedActionCard] = []
+    var pendingActionCard: DecodedActionCard? = nil
 }
 
 /// Bytes copied from Gemini.app via the sanctioned AX `Copy image` action.
@@ -88,7 +91,7 @@ protocol AgentDriver: AnyObject {
     func endObservation()
     /// Moves Gemini into working state (existing chat or New Chat + Task mode) and probes available models.
     func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult
-    func resolveToolCard(allow: Bool) -> Bool
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool
     func stopConversation(chatUUID: String) -> Bool
     func renameConversation(chatUUID: String, title: String) -> Bool
     func renameFailure() -> String
@@ -101,8 +104,24 @@ protocol AgentDriver: AnyObject {
         excludedCardIdentifiers: Set<String>,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage?
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage?
     /// Live Gemini AX can materialize URL-only generated images. Mocks default to false.
     var supportsAXImageExport: Bool { get }
+    /// DB address of one generated image. Mocks default to `nil`.
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress?
+    /// Generated-image count across assistant rows. Mocks default to `0`.
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int?
+    /// Latest assistant `Z_PK` recorded as this turn's baseline. Mocks default to `nil`.
+    func turnBaselineAssistantPK(chatUUID: String) -> Int64?
+    /// Last AX image-export selection diagnostics for `image_export` logs.
+    func lastImageExportLogFields() -> String
 }
 
 extension AgentDriver {
@@ -135,6 +154,42 @@ extension AgentDriver {
         _ = excludedCardIdentifiers
         _ = shouldCancel
         return nil
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        _ = address
+        _ = minConversationImageIndex
+        return exportGeneratedImage(
+            chatUUID: chatUUID,
+            image: image,
+            excludedCardIdentifiers: excludedCardIdentifiers,
+            shouldCancel: shouldCancel
+        )
+    }
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        _ = chatUUID
+        _ = messagePK
+        _ = imageSlotKey
+        return nil
+    }
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        _ = chatUUID
+        _ = upToInclusivePK
+        return 0
+    }
+    func turnBaselineAssistantPK(chatUUID: String) -> Int64? {
+        _ = chatUUID
+        return nil
+    }
+    func lastImageExportLogFields() -> String { "" }
+    func resolveToolCard(allow: Bool) -> Bool {
+        resolveToolCard(chatUUID: nil, allow: allow, expected: nil)
     }
 }
 

@@ -48,6 +48,16 @@ struct AssistantMessageMeta: Equatable {
     var hasTaskArtifacts: Bool
 }
 
+struct MessageMeta: Equatable {
+    var pk: Int64
+    var opt: Int
+    var isUser: Bool
+    var messageIndex: Int
+    var byteSize: Int
+    var messageUUID: String
+    var hasTaskArtifacts: Bool
+}
+
 struct EncryptedAssistantRow: Equatable {
     var pk: Int64
     var opt: Int
@@ -56,6 +66,8 @@ struct EncryptedAssistantRow: Equatable {
     var messageUUID: String
     var hasTaskArtifacts: Bool
     var encryptedBytes: Data
+    var chatUUID: String = ""
+    var isUser: Bool = false
 }
 
 enum StoreError: Error, Equatable, CustomStringConvertible {
@@ -401,6 +413,69 @@ final class ChatStoreReader {
             ))
         }
         return rows.reversed()
+    }
+
+    func allMessageMetas(chatUUID: String) throws -> [MessageMeta] {
+        let sql = """
+        SELECT Z_PK, IFNULL(Z_OPT, 0), IFNULL(ZISUSERTURN, 0), IFNULL(ZMESSAGEINDEX, 0),
+               IFNULL(ZBYTESIZE, 0), IFNULL(ZMESSAGEUUID, ''), IFNULL(ZHASTASKARTIFACTS, 0)
+        FROM ZCHATMESSAGESTOREDMODEL
+        WHERE ZCHATUUID = ?1
+          AND ZENCRYPTEDPROTOBYTES IS NOT NULL AND length(ZENCRYPTEDPROTOBYTES) > 0
+        ORDER BY ZMESSAGEINDEX ASC, Z_PK ASC
+        """
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite.bind(chatUUID, to: statement, at: 1)
+        var rows: [MessageMeta] = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else {
+                throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+            }
+            rows.append(MessageMeta(
+                pk: sqlite.columnInt64(statement, 0),
+                opt: sqlite.columnInt(statement, 1),
+                isUser: sqlite.columnInt(statement, 2) != 0,
+                messageIndex: sqlite.columnInt(statement, 3),
+                byteSize: sqlite.columnInt(statement, 4),
+                messageUUID: sqlite.columnText(statement, 5),
+                hasTaskArtifacts: sqlite.columnInt(statement, 6) != 0
+            ))
+        }
+        return rows
+    }
+
+    func encryptedRow(pk: Int64) throws -> EncryptedAssistantRow? {
+        let sql = """
+        SELECT Z_PK, IFNULL(Z_OPT, 0), IFNULL(ZMESSAGEINDEX, 0), IFNULL(ZBYTESIZE, 0),
+               IFNULL(ZMESSAGEUUID, ''), IFNULL(ZHASTASKARTIFACTS, 0), ZENCRYPTEDPROTOBYTES,
+               IFNULL(ZCHATUUID, ''), IFNULL(ZISUSERTURN, 0)
+        FROM ZCHATMESSAGESTOREDMODEL
+        WHERE Z_PK = ?1
+        LIMIT 1
+        """
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite.bindInt64(pk, to: statement, at: 1)
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW else {
+            throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+        }
+        guard let blob = sqlite.columnBlob(statement, 6), !blob.isEmpty else { return nil }
+        return EncryptedAssistantRow(
+            pk: sqlite.columnInt64(statement, 0),
+            opt: sqlite.columnInt(statement, 1),
+            messageIndex: sqlite.columnInt(statement, 2),
+            byteSize: sqlite.columnInt(statement, 3),
+            messageUUID: sqlite.columnText(statement, 4),
+            hasTaskArtifacts: sqlite.columnInt(statement, 5) != 0,
+            encryptedBytes: blob,
+            chatUUID: sqlite.columnText(statement, 7),
+            isUser: sqlite.columnInt(statement, 8) != 0
+        )
     }
 
     func encryptedAssistantRow(pk: Int64) throws -> EncryptedAssistantRow? {

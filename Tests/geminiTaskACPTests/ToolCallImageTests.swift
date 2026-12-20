@@ -1,5 +1,7 @@
 import AppKit
+import CryptoKit
 import Foundation
+import SQLite3
 
 final class ToolCallImageTests {
     func runAll() throws {
@@ -26,13 +28,17 @@ final class ToolCallImageTests {
         testMarkdownImageEscapeAltCollapsesNewlines()
         try testTracePresenterSourceAndImageCounts()
         testFindCopyImageActionMatchesLocalizedAndMultilineNames()
-        testSelectCardPrefersAltTextAndHonorsExclusions()
+        testSelectCardByDBAddressPrefersLaterTurnDespiteCollapsedFrame()
+        testSelectCardByDBAddressFailsClosedWhenAXCardsLag()
+        testSelectCardByDBAddressHonorsMinConversationImageIndex()
+        testSelectCardByDBAddressPicksMultiImageSlotsInOneTurn()
+        try testComputeImageAddressOrdersNegativeIndexAndPK()
         try testNormalizePasteboardImageConvertsAndRejects()
         try testTurnExecutorMaterializesURLOnlyImageForT3AndGeneric()
         try testTurnExecutorFallsBackToMarkdownURLWhenExportMisses()
         try testTurnExecutorPassesExcludedCardIdentifiersAcrossImages()
         testShouldRestorePasteboardDecisionMatrix()
-        testSelectCardOrdersByFrameMaxYAndDisambiguatesIDs()
+        testDisambiguateCardIdentifierKeepsStableRawIDs()
         testWithMaterializedDataPrefersExportedDimensions()
         testNormalizedFromTIFFRepresentationsFallbacks()
         try testAxExportDisabledSkipsExportWithoutMissLog()
@@ -57,6 +63,10 @@ final class ToolCallImageTests {
         testPureBackgroundCopyGivesUpAtDeadlineWithoutExtraPerform()
         testPureBackgroundCopyCancelsBeforePerformAndDuringPoll()
         try testImageExportSourceKeepsPureBackgroundCopyPath()
+        try testImageExportSourceDropsFrameAndFuzzyGuesses()
+        testSelectCardByDBAddressFailsOnConversationIndexMismatch()
+        testCopyResponseLabelsRecognizeChineseAndIdentifier()
+        testDisambiguateCardIdentifierAcrossRows()
     }
 
     func testFindCopyImageActionMatchesLocalizedAndMultilineNames() {
@@ -93,83 +103,267 @@ final class ToolCallImageTests {
         )
     }
 
-    func testSelectCardPrefersAltTextAndHonorsExclusions() {
-        let cards = [
-            ImageExportSupport.ImageCardCandidate(
-                identifier: "tab_stop_rich_image_card_0",
-                description: "A red cube on a table",
-                parentHeader: "turn",
-                frame: nil,
-                hasCopyImageAction: true
-            ),
-            ImageExportSupport.ImageCardCandidate(
-                identifier: "tab_stop_rich_image_card_1",
-                description: "A blue sphere in space",
-                parentHeader: "turn",
-                frame: nil,
-                hasCopyImageAction: true
-            ),
-            ImageExportSupport.ImageCardCandidate(
-                identifier: "tab_stop_rich_image_card_2",
-                description: "A blue sphere in space with stars",
-                parentHeader: "turn",
-                frame: nil,
-                hasCopyImageAction: true
-            ),
-            ImageExportSupport.ImageCardCandidate(
-                identifier: "rich_image_card_skip",
-                description: "ignored",
-                parentHeader: "",
-                frame: nil,
-                hasCopyImageAction: false
-            ),
-        ]
-        let exact = DecodedGeneratedImage(
-            dedupKey: "url:exact",
-            url: "https://img.example/a.png",
-            altText: "A blue sphere in space",
-            blockSource: "f19.f21"
+    func testSelectCardByDBAddressPrefersLaterTurnDespiteCollapsedFrame() {
+        let card0 = ImageExportSupport.ImageCardCandidate(
+            identifier: "tab_stop_rich_image_card_0",
+            description: "turn 1 offscreen",
+            parentHeader: "turn1",
+            frame: CGRect(x: 0, y: 1080, width: 0, height: 0),
+            hasCopyImageAction: true,
+            conversationIndex: 0
+        )
+        let card1 = ImageExportSupport.ImageCardCandidate(
+            identifier: "tab_stop_rich_image_card_1",
+            description: "turn 2 visible",
+            parentHeader: "turn2",
+            frame: CGRect(x: 1352, y: 498, width: 536, height: 340),
+            hasCopyImageAction: true,
+            conversationIndex: 1
+        )
+        let address = DBImageAddress(
+            chatUUID: "c_img",
+            messagePK: 20,
+            messageUUID: "m20",
+            messageIndex: 2,
+            assistantTurnOrdinal: 1,
+            totalAssistantTurnsInChat: 2,
+            imageIndexInMessage: 0,
+            messageImageCount: 1,
+            conversationImageIndex: 1,
+            totalConversationImages: 2
+        )
+        let picked = ImageExportSupport.selectCardByDBAddress(
+            address: address,
+            assistantRows: [
+                ImageExportSupport.AssistantImageRow(cards: [card0]),
+                ImageExportSupport.AssistantImageRow(cards: [card1]),
+            ],
+            allCardsInChat: [card0, card1],
+            minConversationImageIndex: 0
+        )
+        XCTAssertEqual(picked?.card.identifier, "tab_stop_rich_image_card_1")
+        XCTAssertTrue(picked?.selection == "db_row" || picked?.selection == "db_conv_idx")
+        XCTAssertFalse(picked?.card.identifier == "tab_stop_rich_image_card_0")
+    }
+
+    func testSelectCardByDBAddressFailsClosedWhenAXCardsLag() {
+        let card0 = ImageExportSupport.ImageCardCandidate(
+            identifier: "tab_stop_rich_image_card_0",
+            description: "only mounted card",
+            parentHeader: "turn1",
+            frame: CGRect(x: 0, y: 1080, width: 0, height: 0),
+            hasCopyImageAction: true,
+            conversationIndex: 0
+        )
+        let address = DBImageAddress(
+            chatUUID: "c_img",
+            messagePK: 20,
+            messageUUID: "m20",
+            messageIndex: 2,
+            assistantTurnOrdinal: 1,
+            totalAssistantTurnsInChat: 2,
+            imageIndexInMessage: 0,
+            messageImageCount: 1,
+            conversationImageIndex: 1,
+            totalConversationImages: 2
+        )
+        XCTAssertNil(
+            ImageExportSupport.selectCardByDBAddress(
+                address: address,
+                assistantRows: [ImageExportSupport.AssistantImageRow(cards: [card0])],
+                allCardsInChat: [card0],
+                minConversationImageIndex: 0
+            )
+        )
+    }
+
+    func testSelectCardByDBAddressHonorsMinConversationImageIndex() {
+        let card0 = ImageExportSupport.ImageCardCandidate(
+            identifier: "old",
+            description: "prior turn",
+            parentHeader: "",
+            frame: nil,
+            hasCopyImageAction: true,
+            conversationIndex: 0
+        )
+        let address = DBImageAddress(
+            chatUUID: "c_img",
+            messagePK: 10,
+            messageUUID: "m10",
+            messageIndex: 1,
+            assistantTurnOrdinal: 0,
+            totalAssistantTurnsInChat: 1,
+            imageIndexInMessage: 0,
+            messageImageCount: 1,
+            conversationImageIndex: 0,
+            totalConversationImages: 1
+        )
+        XCTAssertNil(
+            ImageExportSupport.selectCardByDBAddress(
+                address: address,
+                assistantRows: [ImageExportSupport.AssistantImageRow(cards: [card0])],
+                allCardsInChat: [card0],
+                minConversationImageIndex: 1
+            )
+        )
+    }
+
+    func testSelectCardByDBAddressPicksMultiImageSlotsInOneTurn() {
+        let card0 = ImageExportSupport.ImageCardCandidate(
+            identifier: "slot0",
+            description: "first",
+            parentHeader: "",
+            frame: nil,
+            hasCopyImageAction: true,
+            conversationIndex: 0
+        )
+        let card1 = ImageExportSupport.ImageCardCandidate(
+            identifier: "slot1",
+            description: "second",
+            parentHeader: "",
+            frame: nil,
+            hasCopyImageAction: true,
+            conversationIndex: 1
+        )
+        let rows = [ImageExportSupport.AssistantImageRow(cards: [card0, card1])]
+        let first = DBImageAddress(
+            chatUUID: "c_img",
+            messagePK: 30,
+            messageUUID: "m30",
+            messageIndex: 1,
+            assistantTurnOrdinal: 0,
+            totalAssistantTurnsInChat: 1,
+            imageIndexInMessage: 0,
+            messageImageCount: 2,
+            conversationImageIndex: 0,
+            totalConversationImages: 2
+        )
+        let second = DBImageAddress(
+            chatUUID: "c_img",
+            messagePK: 30,
+            messageUUID: "m30",
+            messageIndex: 1,
+            assistantTurnOrdinal: 0,
+            totalAssistantTurnsInChat: 1,
+            imageIndexInMessage: 1,
+            messageImageCount: 2,
+            conversationImageIndex: 1,
+            totalConversationImages: 2
         )
         XCTAssertEqual(
-            ImageExportSupport.selectCard(candidates: cards, image: exact, excludedCardIdentifiers: [])?.identifier,
-            "tab_stop_rich_image_card_1"
-        )
-        let fuzzy = DecodedGeneratedImage(
-            dedupKey: "url:fuzzy",
-            url: "https://img.example/b.png",
-            altText: "blue sphere in space",
-            blockSource: "f19.f21"
-        )
-        XCTAssertEqual(
-            ImageExportSupport.selectCard(candidates: cards, image: fuzzy, excludedCardIdentifiers: [])?.identifier,
-            "tab_stop_rich_image_card_2"
+            ImageExportSupport.selectCardByDBAddress(
+                address: first,
+                assistantRows: rows,
+                allCardsInChat: [card0, card1],
+                minConversationImageIndex: 0
+            )?.card.identifier,
+            "slot0"
         )
         XCTAssertEqual(
-            ImageExportSupport.selectCard(
-                candidates: cards,
-                image: exact,
-                excludedCardIdentifiers: ["tab_stop_rich_image_card_1"]
-            )?.identifier,
-            "tab_stop_rich_image_card_2"
+            ImageExportSupport.selectCardByDBAddress(
+                address: second,
+                assistantRows: rows,
+                allCardsInChat: [card0, card1],
+                minConversationImageIndex: 0
+            )?.card.identifier,
+            "slot1"
         )
-        let emptyAlt = DecodedGeneratedImage(
-            dedupKey: "url:empty",
-            url: "https://img.example/c.png",
-            altText: "  ",
-            blockSource: "f19.f21"
+    }
+
+    func testComputeImageAddressOrdersNegativeIndexAndPK() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gemini-task-acp-imgaddr-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("ChatInfo2.store").path
+        let key = SymmetricKey(size: .bits256)
+        try createImageAddressStore(at: path)
+        let chatUUID = "c_addr"
+        try insertImageAddressUser(path: path, pk: 10, chatUUID: chatUUID, index: -2)
+        try insertImageAddressAssistant(
+            path: path,
+            pk: 50,
+            opt: 1,
+            chatUUID: chatUUID,
+            index: -1,
+            key: key,
+            imageCount: 1
         )
-        XCTAssertEqual(
-            ImageExportSupport.selectCard(candidates: cards, image: emptyAlt, excludedCardIdentifiers: [])?.identifier,
-            "tab_stop_rich_image_card_2"
+        try insertImageAddressUser(path: path, pk: 11, chatUUID: chatUUID, index: 0)
+        try insertImageAddressAssistant(
+            path: path,
+            pk: 60,
+            opt: 1,
+            chatUUID: chatUUID,
+            index: 1,
+            key: key,
+            imageCount: 1
         )
-        XCTAssertEqual(
-            ImageExportSupport.selectCard(
-                candidates: cards,
-                image: emptyAlt,
-                excludedCardIdentifiers: ["tab_stop_rich_image_card_2"]
-            )?.identifier,
-            "tab_stop_rich_image_card_1"
+        try insertImageAddressAssistant(
+            path: path,
+            pk: 55,
+            opt: 1,
+            chatUUID: chatUUID,
+            index: 1,
+            key: key,
+            imageCount: 2
         )
+        let store = PersistentChatStore(pathProvider: { path }, pathRefreshInterval: 15)
+        let decryptor = ChatMessageDecryptor(
+            chatStore: store,
+            keystore: ImageAddressKeystore(key: key)
+        )
+        XCTAssertEqual(decryptor.conversationImageCount(chatUUID: chatUUID, upToInclusivePK: nil), 4)
+        XCTAssertEqual(decryptor.conversationImageCount(chatUUID: chatUUID, upToInclusivePK: 50), 1)
+
+        guard let first = decryptor.computeImageAddress(
+            chatUUID: chatUUID,
+            messagePK: 50,
+            imageSlotKey: "slot:pk50:f19.f21:0:0"
+        ) else {
+            TestLog.fail("expected address for pk=50")
+            return
+        }
+        XCTAssertEqual(first.assistantTurnOrdinal, 0)
+        XCTAssertEqual(first.totalAssistantTurnsInChat, 3)
+        XCTAssertEqual(first.imageIndexInMessage, 0)
+        XCTAssertEqual(first.messageImageCount, 1)
+        XCTAssertEqual(first.conversationImageIndex, 0)
+        XCTAssertEqual(first.totalConversationImages, 4)
+        XCTAssertEqual(first.messageIndex, -1)
+
+        guard let mid = decryptor.computeImageAddress(
+            chatUUID: chatUUID,
+            messagePK: 55,
+            imageSlotKey: "slot:pk55:f19.f21:0:1"
+        ) else {
+            TestLog.fail("expected address for pk=55 second image")
+            return
+        }
+        XCTAssertEqual(mid.assistantTurnOrdinal, 1)
+        XCTAssertEqual(mid.imageIndexInMessage, 1)
+        XCTAssertEqual(mid.messageImageCount, 2)
+        XCTAssertEqual(mid.conversationImageIndex, 2)
+        XCTAssertEqual(mid.totalConversationImages, 4)
+
+        guard let last = decryptor.computeImageAddress(
+            chatUUID: chatUUID,
+            messagePK: 60,
+            imageSlotKey: "slot:pk60:f19.f21:0:0"
+        ) else {
+            TestLog.fail("expected address for pk=60")
+            return
+        }
+        XCTAssertEqual(last.assistantTurnOrdinal, 2)
+        XCTAssertEqual(last.conversationImageIndex, 3)
+        XCTAssertEqual(decryptor.cachedRowCount() > 0, true)
+        let cachedBefore = decryptor.cachedRowCount()
+        _ = decryptor.computeImageAddress(
+            chatUUID: chatUUID,
+            messagePK: 60,
+            imageSlotKey: "slot:pk60:f19.f21:0:0"
+        )
+        XCTAssertEqual(decryptor.cachedRowCount(), cachedBefore)
     }
 
     func testNormalizePasteboardImageConvertsAndRejects() throws {
@@ -285,7 +479,7 @@ final class ToolCallImageTests {
             snapshot: complete, mutatedByCopyChangeCount: 5, currentChangeCount: 6))
     }
 
-    func testSelectCardOrdersByFrameMaxYAndDisambiguatesIDs() {
+    func testDisambiguateCardIdentifierKeepsStableRawIDs() {
         var seen = Set<String>()
         XCTAssertEqual(
             ImageExportSupport.disambiguateCardIdentifier("rich_image_card_1", index: 0, seen: &seen),
@@ -294,27 +488,6 @@ final class ToolCallImageTests {
         XCTAssertEqual(
             ImageExportSupport.disambiguateCardIdentifier("rich_image_card_1", index: 3, seen: &seen),
             "rich_image_card_1#3"
-        )
-        let cards = [
-            ImageExportSupport.ImageCardCandidate(
-                identifier: "top",
-                description: "shared alt",
-                parentHeader: "",
-                frame: CGRect(x: 0, y: 0, width: 10, height: 10),
-                hasCopyImageAction: true
-            ),
-            ImageExportSupport.ImageCardCandidate(
-                identifier: "bottom",
-                description: "other",
-                parentHeader: "",
-                frame: CGRect(x: 0, y: 100, width: 10, height: 10),
-                hasCopyImageAction: true
-            ),
-        ]
-        let emptyAlt = DecodedGeneratedImage(dedupKey: "url:frame", url: "https://img.example/f.png", blockSource: "f19.f21")
-        XCTAssertEqual(
-            ImageExportSupport.selectCard(candidates: cards, image: emptyAlt, excludedCardIdentifiers: [])?.identifier,
-            "bottom"
         )
     }
 
@@ -1821,6 +1994,65 @@ final class ToolCallImageTests {
         XCTAssertTrue(source.contains("copyImageInPureBackground"), "pure-background copy loop is used")
     }
 
+    func testImageExportSourceDropsFrameAndFuzzyGuesses() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let source = try String(
+            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Driver/GeminiAXDriver+ImageExport.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(source.contains("sortCardsByFrameMaxY"), source)
+        XCTAssertFalse(source.contains("fuzzyMatchStrength"), source)
+        XCTAssertFalse(source.contains("static func selectCard("), source)
+        XCTAssertTrue(source.contains("selectCardByDBAddress"), source)
+        XCTAssertFalse(source.contains("focusImpl"), "image export must fail closed instead of switching chats")
+    }
+
+    func testSelectCardByDBAddressFailsOnConversationIndexMismatch() {
+        let card0 = ImageExportSupport.ImageCardCandidate(
+            identifier: "tab_stop_rich_image_card_0",
+            description: "only card",
+            parentHeader: "turn1",
+            frame: nil,
+            hasCopyImageAction: true,
+            conversationIndex: 0
+        )
+        let address = DBImageAddress(
+            chatUUID: "c",
+            messagePK: 1,
+            messageUUID: "m",
+            messageIndex: 0,
+            assistantTurnOrdinal: 0,
+            totalAssistantTurnsInChat: 1,
+            imageIndexInMessage: 0,
+            messageImageCount: 1,
+            conversationImageIndex: 1,
+            totalConversationImages: 2
+        )
+        XCTAssertNil(
+            ImageExportSupport.selectCardByDBAddress(
+                address: address,
+                assistantRows: [ImageExportSupport.AssistantImageRow(cards: [card0])],
+                allCardsInChat: [card0],
+                minConversationImageIndex: 0
+            )
+        )
+    }
+
+    func testCopyResponseLabelsRecognizeChineseAndIdentifier() {
+        XCTAssertTrue(GeminiUICatalog.isCopyResponseLabel("复制回答"))
+        XCTAssertTrue(GeminiUICatalog.isCopyResponseLabel("Copy response"))
+    }
+
+    func testDisambiguateCardIdentifierAcrossRows() {
+        var seen: Set<String> = []
+        let first = ImageExportSupport.disambiguateCardIdentifier("", index: 0, seen: &seen)
+        let second = ImageExportSupport.disambiguateCardIdentifier("", index: 1, seen: &seen)
+        XCTAssertTrue(first != second)
+    }
+
     func testMergeImagesPrefersGenerationBlockAndKeepsAlt() {
         let generation = DecodedGeneratedImage(
             dedupKey: "url:shared",
@@ -2083,7 +2315,9 @@ private final class ImageExportTurnDriver: AgentDriver {
             )
         }
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -2157,7 +2391,9 @@ private final class SlowCancelImageExportDriver: AgentDriver {
             Thread.sleep(forTimeInterval: 0.01)
         }
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -2250,7 +2486,9 @@ private final class RotatingURLImageDriver: AgentDriver {
             )
         }
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -2318,7 +2556,9 @@ private final class FailedThenFallbackImageDriver: AgentDriver {
         exportCalls += 1
         return nil
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -2418,7 +2658,9 @@ private final class PhasedImageExportDriver: AgentDriver {
             )
         }
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -2432,4 +2674,119 @@ private final class PhasedImageExportDriver: AgentDriver {
         return true
     }
     func renameFailure() -> String { "" }
+}
+
+private final class ImageAddressKeystore: KeyProviding {
+    let key: SymmetricKey
+    init(key: SymmetricKey) { self.key = key }
+    func key(keyID: UInt32, version: UInt32, allowReload: Bool) throws -> SymmetricKey {
+        _ = allowReload
+        guard keyID == 2 else { throw KeystoreError.disallowedKeyID(keyID) }
+        guard version == 1 else { throw KeystoreError.missingKeyVersion(version) }
+        return key
+    }
+    func status() -> KeystoreStatus {
+        KeystoreStatus(state: "loaded", loadedVersions: [1], failureReason: nil)
+    }
+    func probeLoad(allowInteraction: Bool) -> Result<[UInt32], KeystoreError> {
+        _ = allowInteraction
+        return .success([1])
+    }
+}
+
+private func createImageAddressStore(at path: String) throws {
+    var db: OpaquePointer?
+    let openCode = sqlite3_open(path, &db)
+    guard openCode == SQLITE_OK, let db else {
+        if let db { sqlite3_close(db) }
+        throw NSError(domain: "ToolCallImageTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "sqlite3_open failed"])
+    }
+    defer { sqlite3_close(db) }
+    let sql = """
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE ZCHATINFOSTOREDMODEL (
+      ZCHATUUID TEXT,
+      ZROBINCONVERSATIONID TEXT,
+      ZENCRYPTEDPROTOBYTES BLOB
+    );
+    CREATE TABLE ZCHATMESSAGESTOREDMODEL (
+      Z_PK INTEGER PRIMARY KEY,
+      Z_OPT INTEGER,
+      ZCHATUUID TEXT,
+      ZISUSERTURN INTEGER,
+      ZMESSAGEINDEX INTEGER,
+      ZBYTESIZE INTEGER,
+      ZMESSAGEUUID TEXT,
+      ZHASTASKARTIFACTS INTEGER,
+      ZENCRYPTEDPROTOBYTES BLOB
+    );
+    INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_addr', '');
+    """
+    let code = sqlite3_exec(db, sql, nil, nil, nil)
+    guard code == SQLITE_OK else {
+        throw NSError(domain: "ToolCallImageTests", code: 2, userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))])
+    }
+}
+
+private func insertImageAddressUser(path: String, pk: Int64, chatUUID: String, index: Int) throws {
+    try execImageAddressSQL(path, """
+    INSERT INTO ZCHATMESSAGESTOREDMODEL
+      (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+    VALUES (\(pk), 1, '\(chatUUID)', 1, \(index), 0, 'u\(pk)', 0, NULL);
+    """)
+}
+
+private func insertImageAddressAssistant(
+    path: String,
+    pk: Int64,
+    opt: Int,
+    chatUUID: String,
+    index: Int,
+    key: SymmetricKey,
+    imageCount: Int
+) throws {
+    let images = (0..<imageCount).map { idx in
+        (
+            imageURL: "https://img.example/\(pk)-\(idx).png",
+            downloadURL: "https://img.example/\(pk)-\(idx).png",
+            hasError: false,
+            isPending: false,
+            prompt: "img \(pk)-\(idx)",
+            widthPx: 8,
+            heightPx: 8,
+            inlineBytes: nil as Data?
+        )
+    }
+    let tree = ChatMessageProto.encodeImageGenerationBlockForTesting(images: images)
+    let proto = ChatMessageProto.encodeForTesting(
+        messageUUID: "m\(pk)",
+        text: "turn \(pk)",
+        chatUUID: chatUUID,
+        completenessState: .complete,
+        messageTree: tree
+    )
+    var nonce = Data(repeating: 0, count: 12)
+    nonce[0] = UInt8(truncatingIfNeeded: pk)
+    nonce[1] = UInt8(truncatingIfNeeded: pk >> 8)
+    let blob = try ArgoCrypt.encryptForTesting(plaintext: proto, key: key, nonce: nonce)
+    let hex = "X'" + blob.map { String(format: "%02X", $0) }.joined() + "'"
+    try execImageAddressSQL(path, """
+    INSERT INTO ZCHATMESSAGESTOREDMODEL
+      (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+    VALUES (\(pk), \(opt), '\(chatUUID)', 0, \(index), \(blob.count), 'm\(pk)', 0, \(hex));
+    """)
+}
+
+private func execImageAddressSQL(_ path: String, _ sql: String) throws {
+    var db: OpaquePointer?
+    let openCode = sqlite3_open(path, &db)
+    guard openCode == SQLITE_OK, let db else {
+        if let db { sqlite3_close(db) }
+        throw NSError(domain: "ToolCallImageTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "sqlite3_open failed"])
+    }
+    defer { sqlite3_close(db) }
+    let code = sqlite3_exec(db, sql, nil, nil, nil)
+    guard code == SQLITE_OK else {
+        throw NSError(domain: "ToolCallImageTests", code: 2, userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))])
+    }
 }

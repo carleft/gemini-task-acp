@@ -200,6 +200,16 @@ func axSame(_ lhs: AXUIElement?, _ rhs: AXUIElement?) -> Bool {
     }
 }
 
+func axHasAncestor(_ element: AXUIElement, matching ancestor: AXUIElement, maxHops: Int = 16) -> Bool {
+    var current: AXUIElement? = element
+    for _ in 0..<maxHops {
+        guard let node = current else { return false }
+        if axSame(node, ancestor) { return true }
+        current = axParent(node)
+    }
+    return false
+}
+
 func axFindAll(
     _ element: AXUIElement,
     maxDepth: Int,

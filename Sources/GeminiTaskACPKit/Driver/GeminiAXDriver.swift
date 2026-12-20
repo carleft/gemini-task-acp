@@ -28,6 +28,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     var renameError = ""
     var lastObservedGeneration: UInt64 = 0
     var cache = AXCache()
+    var lastImageExportDiagnostics = ""
 
     struct AXCache {
         var pid: pid_t = 0
@@ -158,8 +159,8 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
     }
 
-    func resolveToolCard(allow: Bool) -> Bool {
-        sync { resolveToolImpl(allow: allow) }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        sync { resolveToolImpl(chatUUID: chatUUID, allow: allow, expected: expected) }
     }
 
     func stopConversation(chatUUID: String) -> Bool {
@@ -190,14 +191,50 @@ final class LiveGeminiAXDriver: AgentDriver {
         excludedCardIdentifiers: Set<String>,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
+        exportGeneratedImage(
+            chatUUID: chatUUID,
+            image: image,
+            excludedCardIdentifiers: excludedCardIdentifiers,
+            address: nil,
+            minConversationImageIndex: 0,
+            shouldCancel: shouldCancel
+        )
+    }
+
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
         sync {
             exportGeneratedImageImpl(
                 chatUUID: chatUUID,
                 image: image,
                 excludedCardIdentifiers: excludedCardIdentifiers,
+                address: address,
+                minConversationImageIndex: minConversationImageIndex,
                 shouldCancel: shouldCancel
             )
         }
+    }
+
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        sync { decryptor.computeImageAddress(chatUUID: chatUUID, messagePK: messagePK, imageSlotKey: imageSlotKey) }
+    }
+
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        sync { decryptor.conversationImageCount(chatUUID: chatUUID, upToInclusivePK: upToInclusivePK) }
+    }
+
+    func turnBaselineAssistantPK(chatUUID: String) -> Int64? {
+        sync { baselines[chatUUID]?.dbAssistantPK }
+    }
+
+    func lastImageExportLogFields() -> String {
+        sync { lastImageExportDiagnostics }
     }
 
     func releaseSession(chatUUID: String) {
@@ -325,30 +362,11 @@ final class LiveGeminiAXDriver: AgentDriver {
         guard GeminiAX.runningApplication() != nil else {
             return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "Gemini.app 没有在运行")
         }
-        var observation = dbAwareObservation(chatUUID: chatUUID)
-        if observation.hasToolConsentBlock && observation.approval == nil {
-            observation.approval = approvalForConsentBlock()
-            observation.blocksFinish = true
-            observation.hasToolConsentBlock = true
-        }
+        let observation = dbAwareObservation(chatUUID: chatUUID)
         if !chatUUID.isEmpty {
             touchSession(chatUUID)
         }
         return observation
-    }
-
-    /// On-demand AX lookup used only when the decrypted row reports a tool-consent block.
-    private func approvalForConsentBlock() -> ApprovalRequest? {
-        guard AXIsProcessTrusted(), let app = GeminiAX.runningApplication() else { return nil }
-        guard let (_, window) = cachedWindow(for: app) else { return nil }
-        let content = cachedContentContainer(in: window)
-        let scrolled = preservingFocus("approvalForConsentBlock") {
-            scrollContentToBottomFast(window: window, content: content)
-        }
-        if scrolled {
-            usleep(40_000)
-        }
-        return findSheetToolCard(in: window)?.request ?? findToolCard(in: window)?.request
     }
 
     func checkDecrypt(
@@ -482,15 +500,6 @@ final class LiveGeminiAXDriver: AgentDriver {
         sessionRecency.removeFirst(overflow)
     }
 
-    /// The message list is the tall scroll area in the content pane. `1.0` loads the newest rows.
-    /// Used only when a tool-consent card must be located on demand.
-    func scrollContentToBottomFast(window: AXUIElement, content: AXUIElement) -> Bool {
-        guard let bar = cachedScrollBar(in: window, content: content).bar else { return false }
-        let value = axDouble(bar, kAXValueAttribute)
-        if let value, value >= 0.98 { return false }
-        return axSet(bar, kAXValueAttribute, NSNumber(value: 1.0) as CFTypeRef) == .success
-    }
-
     func stopImpl() -> Bool {
         guard let app = GeminiAX.runningApplication() else { return false }
         guard let (_, window) = cachedWindow(for: app) else { return true }
@@ -591,8 +600,17 @@ final class LiveGeminiAXDriver: AgentDriver {
            axIsValid(area), axIsValid(bar) {
             return (area, bar)
         }
+        let sidebar = cachedSidebarContainer(in: window)
         var areas: [AXUIElement] = []
-        axFindAll(content, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXScrollArea" }, into: &areas)
+        axFindAll(content, maxDepth: 8, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXScrollArea" else { return false }
+            if let sidebar, axSame(element, sidebar) || axHasAncestor(element, matching: sidebar) {
+                return false
+            }
+            var outline: [AXUIElement] = []
+            axFindAll(element, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXOutline" }, into: &outline)
+            return outline.isEmpty
+        }, into: &areas)
         guard let area = areas.max(by: { (axFrame($0)?.height ?? 0) < (axFrame($1)?.height ?? 0) }),
               (axFrame(area)?.height ?? 0) >= 120 else {
             cache.messageScrollArea = nil

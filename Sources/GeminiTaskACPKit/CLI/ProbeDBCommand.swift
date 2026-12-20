@@ -6,6 +6,8 @@ struct ProbeDBOptions {
     var samples = 1
     var intervalMs = 250
     var chatUUID: String?
+    var pk: Int64?
+    var dumpProto = false
     var allowKeychainInteraction = true
 }
 
@@ -134,6 +136,16 @@ enum ProbeDBCommand {
             )
         }
 
+        if let pk = options.pk {
+            return probePK(
+                options: options,
+                pk: pk,
+                storePath: chatStore.currentPath(),
+                keystoreStatus: keystoreStatus,
+                decryptor: decryptor
+            )
+        }
+
         let sampleCount = options.watch || options.samples > 1 ? options.samples : 1
         let started = CFAbsoluteTimeGetCurrent()
         var samples: [ProbeDBSample] = []
@@ -164,6 +176,160 @@ enum ProbeDBCommand {
             keystoreError: nil,
             samples: samples
         )
+    }
+
+    private static func probePK(
+        options: ProbeDBOptions,
+        pk: Int64,
+        storePath: String,
+        keystoreStatus: KeystoreStatus,
+        decryptor: ChatMessageDecryptor
+    ) -> Int32 {
+        let rawResult = decryptor.decryptRawProto(pk: pk)
+        switch rawResult {
+        case .notFound:
+            StderrLog.write("probe-db: pk=\(pk) not found or empty blob", prefixed: false)
+            return 1
+        case .failure(let reason):
+            StderrLog.write("probe-db: pk=\(pk) failed: \(reason)", prefixed: false)
+            return 1
+        case .decrypted(let row, let keyVersion, let plaintext):
+            let versionsText = keystoreStatus.loadedVersions.map(String.init).joined(separator: ",")
+            var lines: [String] = [
+                "\(Product.name) probe-db",
+                "store: \(storePath)",
+                "row: pk=\(row.pk) opt=\(row.opt) chat=\(row.chatUUID) idx=\(row.messageIndex) isUser=\(row.isUser ? 1 : 0) uuid=\(row.messageUUID) byteSize=\(row.byteSize) hasArtifacts=\(row.hasTaskArtifacts ? 1 : 0) cipher=\(row.encryptedBytes.count) plain=\(plaintext.count) keyVersion=\(keyVersion)",
+                "keystore: \(keystoreStatus.state) versions=\(versionsText.isEmpty ? "-" : versionsText)",
+            ]
+            if options.dumpProto {
+                lines.append("proto:")
+                var lineCount = 0
+                let maxLines = 10_000
+                var truncated = false
+                dumpProtobuf(
+                    plaintext,
+                    indent: 1,
+                    maxDepth: 16,
+                    maxLines: maxLines,
+                    lineCount: &lineCount,
+                    truncated: &truncated,
+                    into: &lines
+                )
+                if truncated {
+                    lines.append("  ... (truncated at \(maxLines) lines)")
+                }
+            } else if let decoded = try? ChatMessageProto.decode(plaintext) {
+                lines.append("decoded: textChars=\(decoded.text.count) act=\(decoded.activityBlockCount) t19=\(decoded.thoughtField19Count) t21=\(decoded.thoughtField21Count) comp=\(decoded.completenessState.label) seg=\(decoded.segmentType.label) stopped=\(decoded.wasStopped ? 1 : 0) abort=\(decoded.abortReason.label) deliv=\(decoded.deliveryStatus.label) wait=\(decoded.waitingForUserFromDB ? 1 : 0) consent=\(decoded.hasToolConsentBlock ? 1 : 0) elicit=\(decoded.hasElicitationsBlock ? 1 : 0) goal=\(decoded.latestGoalStatus.label) taskComplete=\(decoded.remyTaskComplete ? 1 : 0) images=\(decoded.generatedImages.count) toolCalls=\(decoded.remyToolCalls.count) actionCards=\(decoded.actionCards.count) pendingCard=\(decoded.pendingActionCard == nil ? 0 : 1)")
+            }
+            FileHandle.standardOutput.write(Data((lines.joined(separator: "\n") + "\n").utf8))
+            return 0
+        }
+    }
+
+    private static func dumpProtobuf(
+        _ data: Data,
+        indent: Int,
+        maxDepth: Int,
+        maxLines: Int,
+        lineCount: inout Int,
+        truncated: inout Bool,
+        into lines: inout [String]
+    ) {
+        if lineCount >= maxLines {
+            truncated = true
+            return
+        }
+        let prefix = String(repeating: "  ", count: indent)
+        let base = data.startIndex
+        do {
+            try ProtobufWireReader.parse(data) { fieldNumber, value in
+                guard lineCount < maxLines else {
+                    truncated = true
+                    return
+                }
+                lineCount += 1
+                switch value {
+                case .varint(let raw):
+                    lines.append("\(prefix)f\(fieldNumber) (varint) = \(raw)")
+                case .fixed64(let raw):
+                    lines.append("\(prefix)f\(fieldNumber) (fixed64) = 0x\(String(raw, radix: 16)) (\(raw))")
+                case .fixed32(let raw):
+                    lines.append("\(prefix)f\(fieldNumber) (fixed32) = 0x\(String(raw, radix: 16)) (\(raw))")
+                case .bytes(let range):
+                    let start = base + range.lowerBound
+                    let end = base + range.upperBound
+                    let slice = data[start..<end]
+                    if slice.isEmpty {
+                        lines.append("\(prefix)f\(fieldNumber) (bytes, 0B) <empty>")
+                        return
+                    }
+                    let copy = Data(slice)
+                    let canParseNested = indent < maxDepth && isValidNestedProtobuf(copy)
+                    let utf8 = printableUTF8(copy)
+                    let startsWithControl = copy[0] == 0x09 || copy[0] == 0x0A || copy[0] == 0x0D
+                    if canParseNested && (utf8 == nil || startsWithControl) {
+                        lines.append("\(prefix)f\(fieldNumber) (msg, \(copy.count)B):")
+                        dumpProtobuf(
+                            copy,
+                            indent: indent + 1,
+                            maxDepth: maxDepth,
+                            maxLines: maxLines,
+                            lineCount: &lineCount,
+                            truncated: &truncated,
+                            into: &lines
+                        )
+                    } else if let str = utf8 {
+                        lines.append("\(prefix)f\(fieldNumber) (str, \(copy.count)B) = \"\(formatPreview(str, maxChars: 160))\"")
+                    } else {
+                        let preview = copy.prefix(24).map { String(format: "%02x", $0) }.joined()
+                        let suffix = copy.count > 24 ? "..." : ""
+                        lines.append("\(prefix)f\(fieldNumber) (bytes, \(copy.count)B) 0x\(preview)\(suffix)")
+                    }
+                }
+            }
+        } catch {
+            lines.append("\(prefix)<parse-error: \(error)>")
+        }
+    }
+
+    private static func isValidNestedProtobuf(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        var count = 0
+        var valid = true
+        do {
+            try ProtobufWireReader.parse(data) { fieldNumber, _ in
+                count += 1
+                if fieldNumber == 0 || fieldNumber > 10_000 || count > 4096 {
+                    valid = false
+                }
+            }
+        } catch {
+            return false
+        }
+        return valid && count > 0
+    }
+
+    private static func printableUTF8(_ data: Data) -> String? {
+        guard let str = String(data: data, encoding: .utf8) else { return nil }
+        for scalar in str.unicodeScalars {
+            let v = scalar.value
+            if v == 0x09 || v == 0x0A || v == 0x0D { continue }
+            if v < 0x20 || v == 0x7F { return nil }
+        }
+        return str
+    }
+
+    private static func formatPreview(_ string: String, maxChars: Int) -> String {
+        let escaped = string
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\t", with: "\\t")
+        if escaped.count <= maxChars {
+            return escaped
+        }
+        return String(escaped.prefix(maxChars)) + "...(\(string.count) chars)"
     }
 
     private static func emitReport(
@@ -330,6 +496,14 @@ enum ProbeDBCommand {
                 }
                 options.chatUUID = arguments[index + 1]
                 index += 1
+            case "--pk":
+                guard index + 1 < arguments.count, let value = Int64(arguments[index + 1]), value > 0 else {
+                    return .failure(ProbeDBParseError("--pk 需要一个正整数"))
+                }
+                options.pk = value
+                index += 1
+            case "--dump-proto":
+                options.dumpProto = true
             case "--no-interaction":
                 options.allowKeychainInteraction = false
             default:
@@ -342,6 +516,9 @@ enum ProbeDBCommand {
         }
         if options.intervalMs < 50 || options.intervalMs > 5000 {
             return .failure(ProbeDBParseError("--interval-ms 需要在 50 到 5000 之间"))
+        }
+        if options.dumpProto, options.pk == nil {
+            return .failure(ProbeDBParseError("--dump-proto 需要同时指定 --pk"))
         }
         return .success(options)
     }

@@ -67,7 +67,9 @@ private final class SlowLateTailDBDriver: AgentDriver {
             dbCompletion: late ? .complete : .streaming
         )
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -172,7 +174,9 @@ private final class SplitThought2045Driver: AgentDriver {
             remyTaskComplete: lateThought
         )
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -252,7 +256,9 @@ private final class Phase2TurnDriver: AgentDriver {
             dbCompletion: signal
         )
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -300,7 +306,9 @@ private final class ReflowStreamingGuardDriver: AgentDriver {
             dbCompletion: done ? .complete : .streaming
         )
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -381,7 +389,9 @@ private final class TailRewriteGrowDBDriver: AgentDriver {
             dbCompletion: completion
         )
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -431,7 +441,9 @@ private final class LateTailDBDriver: AgentDriver {
             dbCompletion: late ? .complete : .streaming
         )
     }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+        _ = chatUUID
+        _ = expected
         _ = allow
         return true
     }
@@ -749,7 +761,7 @@ final class DBReplySourceTests {
         )
         XCTAssertEqual(consentObs.dbCompletion, .streaming)
         XCTAssertTrue(consentObs.hasToolConsentBlock)
-        XCTAssertTrue(consentObs.blocksFinish)
+        XCTAssertFalse(consentObs.blocksFinish)
         XCTAssertTrue(consentObs.stopVisible)
     }
 

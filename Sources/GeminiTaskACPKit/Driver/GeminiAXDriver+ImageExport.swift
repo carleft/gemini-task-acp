@@ -20,6 +20,16 @@ enum ImageExportSupport {
         var parentHeader: String
         var frame: CGRect?
         var hasCopyImageAction: Bool
+        var conversationIndex: Int = -1
+    }
+
+    struct AssistantImageRow: Equatable {
+        var cards: [ImageCardCandidate]
+    }
+
+    struct ImageCardSelection: Equatable {
+        var card: ImageCardCandidate
+        var selection: String
     }
 
     struct NormalizedImage: Equatable {
@@ -90,82 +100,40 @@ enum ImageExportSupport {
         return identifier
     }
 
-    static func sortCardsByFrameMaxY(_ cards: [ImageCardCandidate]) -> [ImageCardCandidate] {
-        let framesUsable = cards.contains { card in
-            guard let frame = card.frame else { return false }
-            return frame.width > 0 || frame.height > 0
+    /// Picks an image card from a DB address. Never falls back to frame order or alt-text guesses.
+    static func selectCardByDBAddress(
+        address: DBImageAddress,
+        assistantRows: [AssistantImageRow],
+        allCardsInChat: [ImageCardCandidate],
+        minConversationImageIndex: Int
+    ) -> ImageCardSelection? {
+        if address.conversationImageIndex < minConversationImageIndex
+            || allCardsInChat.count < address.totalConversationImages
+            || address.conversationImageIndex >= allCardsInChat.count {
+            return nil
         }
-        guard framesUsable else { return cards }
-        return cards.sorted { lhs, rhs in
-            let ly = lhs.frame?.maxY ?? 0
-            let ry = rhs.frame?.maxY ?? 0
-            if ly == ry { return false }
-            return ly < ry
-        }
-    }
-
-    static func fuzzyMatchStrength(cardDescription: String, altText: String) -> (matches: Bool, ratio: Double) {
-        let match = descriptionsMatch(cardDescription: cardDescription, altText: altText)
-        guard match.fuzzy else { return (false, 0) }
-        let card = normalizeMatchText(cardDescription)
-        let alt = normalizeMatchText(altText)
-        guard !card.isEmpty, !alt.isEmpty else { return (false, 0) }
-        let ratio = Double(min(card.count, alt.count)) / Double(max(card.count, alt.count))
-        return (ratio >= 0.4, ratio)
-    }
-
-    static func normalizeMatchText(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\t", with: " ")
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static func descriptionsMatch(cardDescription: String, altText: String) -> (exact: Bool, fuzzy: Bool) {
-        let card = normalizeMatchText(cardDescription)
-        let alt = normalizeMatchText(altText)
-        guard !card.isEmpty, !alt.isEmpty else { return (false, false) }
-        if card.caseInsensitiveCompare(alt) == .orderedSame {
-            return (true, true)
-        }
-        guard card.count >= 12, alt.count >= 12 else { return (false, false) }
-        let cardLower = card.lowercased()
-        let altLower = alt.lowercased()
-        let fuzzy = cardLower.hasPrefix(altLower)
-            || altLower.hasPrefix(cardLower)
-            || cardLower.contains(altLower)
-            || altLower.contains(cardLower)
-        return (false, fuzzy)
-    }
-
-    /// Picks the bottom-most unused generated-image card, preferring alt-text matches.
-    static func selectCard(
-        candidates: [ImageCardCandidate],
-        image: DecodedGeneratedImage,
-        excludedCardIdentifiers: Set<String>
-    ) -> ImageCardCandidate? {
-        let usable = candidates.filter { card in
-            card.hasCopyImageAction && !excludedCardIdentifiers.contains(card.identifier)
-        }
-        guard !usable.isEmpty else { return nil }
-        let sorted = sortCardsByFrameMaxY(usable)
-        let alt = (image.altText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !alt.isEmpty {
-            if let exact = sorted.last(where: { descriptionsMatch(cardDescription: $0.description, altText: alt).exact }) {
-                return exact
-            }
-            let fuzzyMatches = sorted.filter { fuzzyMatchStrength(cardDescription: $0.description, altText: alt).matches }
-            if fuzzyMatches.count == 1 {
-                return fuzzyMatches[0]
-            }
-            if let bottomFuzzy = fuzzyMatches.last {
-                return bottomFuzzy
+        if assistantRows.count == address.totalAssistantTurnsInChat,
+           address.assistantTurnOrdinal >= 0,
+           address.assistantTurnOrdinal < assistantRows.count {
+            let row = assistantRows[address.assistantTurnOrdinal]
+            if row.cards.count == address.messageImageCount,
+               address.imageIndexInMessage >= 0,
+               address.imageIndexInMessage < row.cards.count {
+                let card = row.cards[address.imageIndexInMessage]
+                guard card.conversationIndex == address.conversationImageIndex,
+                      card.conversationIndex >= minConversationImageIndex else {
+                    return nil
+                }
+                return ImageCardSelection(card: card, selection: "db_row")
             }
         }
-        return sorted.last
+        if allCardsInChat.count == address.totalConversationImages {
+            return ImageCardSelection(
+                card: allCardsInChat[address.conversationImageIndex],
+                selection: "db_conv_idx"
+            )
+        }
+        return nil
     }
 
     static func imagePixelDimensionsFromSource(_ data: Data) -> (width: Int?, height: Int?) {
@@ -390,23 +358,41 @@ extension LiveGeminiAXDriver {
         chatUUID: String,
         image: DecodedGeneratedImage,
         excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
         let started = Date()
         let globalDeadline = started.addingTimeInterval(TimeInterval(ImageExportSupport.exportTimeoutMs()) / 1000.0)
+        lastImageExportDiagnostics = imageExportLogFields(
+            selection: address == nil ? "no_address" : "miss",
+            cards: 0,
+            dbTotal: address?.totalConversationImages ?? 0,
+            targetIdx: address?.conversationImageIndex ?? -1,
+            minIdx: minConversationImageIndex
+        )
         guard ImageExportSupport.axExportEnabled() else { return nil }
+        guard let address else { return nil }
 
         do {
             let context = try requireApp()
             if shouldCancel() { return nil }
-            if !chatUUID.isEmpty, !isSelectedChat(chatUUID, in: context.window) {
-                try focusImpl(chatUUID)
+            if !chatUUID.isEmpty, !activeChatMatchesForExport(chatUUID, in: context.window) {
+                lastImageExportDiagnostics = imageExportLogFields(
+                    selection: "chat_mismatch",
+                    cards: 0,
+                    dbTotal: address.totalConversationImages,
+                    targetIdx: address.conversationImageIndex,
+                    minIdx: minConversationImageIndex
+                )
+                return nil
             }
             if shouldCancel() { return nil }
             let window = try refreshedWindow(context.app, context.application)
             guard let selected = waitForImageCard(
                 window: window,
-                image: image,
+                address: address,
+                minConversationImageIndex: minConversationImageIndex,
                 excludedCardIdentifiers: excludedCardIdentifiers,
                 shouldCancel: shouldCancel,
                 globalDeadline: globalDeadline
@@ -426,9 +412,34 @@ extension LiveGeminiAXDriver {
         }
     }
 
+    private func imageExportLogFields(
+        selection: String,
+        cards: Int,
+        dbTotal: Int,
+        targetIdx: Int,
+        minIdx: Int
+    ) -> String {
+        "selection=\(selection) cards=\(cards) dbTotal=\(dbTotal) targetIdx=\(targetIdx) minIdx=\(minIdx)"
+    }
+
+    /// Sidebar `AXSelected` is authoritative. Window title stays stale on the Agent view.
+    func activeChatMatchesForExport(_ chatUUID: String, in window: AXUIElement) -> Bool {
+        if agentViewIsActive(in: window) { return false }
+        return isSelectedChat(chatUUID, in: window)
+    }
+
+    func agentViewIsActive(in window: AXUIElement) -> Bool {
+        axFind(window, maxDepth: 8, where: { element in
+            let role = axString(element, kAXRoleAttribute)
+            let identifier = axString(element, "AXIdentifier")
+            return role == "AXOpaqueProviderList" || identifier == "AXOpaqueProviderList"
+        }) != nil
+    }
+
     private func waitForImageCard(
         window: AXUIElement,
-        image: DecodedGeneratedImage,
+        address: DBImageAddress,
+        minConversationImageIndex: Int,
         excludedCardIdentifiers: Set<String>,
         shouldCancel: @escaping () -> Bool,
         globalDeadline: Date
@@ -437,68 +448,250 @@ extension LiveGeminiAXDriver {
         let deadline = Date().addingTimeInterval(cardWait)
         while Date() < deadline {
             if shouldCancel() { return nil }
-            if let match = pickImageCard(in: window, image: image, excludedCardIdentifiers: excludedCardIdentifiers) {
+            if let match = pickImageCard(
+                in: window,
+                address: address,
+                minConversationImageIndex: minConversationImageIndex,
+                excludedCardIdentifiers: excludedCardIdentifiers
+            ) {
                 return match
             }
             Thread.sleep(forTimeInterval: ImageExportSupport.pollIntervalSeconds)
         }
-        return pickImageCard(in: window, image: image, excludedCardIdentifiers: excludedCardIdentifiers)
+        return pickImageCard(
+            in: window,
+            address: address,
+            minConversationImageIndex: minConversationImageIndex,
+            excludedCardIdentifiers: excludedCardIdentifiers
+        )
     }
 
     private func pickImageCard(
         in window: AXUIElement,
-        image: DecodedGeneratedImage,
+        address: DBImageAddress,
+        minConversationImageIndex: Int,
         excludedCardIdentifiers: Set<String>
     ) -> (candidate: ImageExportSupport.ImageCardCandidate, element: AXUIElement)? {
         let collected = collectImageCards(in: window)
-        let candidates = collected.map(\.candidate)
-        guard let picked = ImageExportSupport.selectCard(
-            candidates: candidates,
-            image: image,
-            excludedCardIdentifiers: excludedCardIdentifiers
+        let assistantRows = collected.assistantRows.map { row in
+            ImageExportSupport.AssistantImageRow(cards: row.cards.map(\.candidate))
+        }
+        let allCards = collected.allCards.map(\.candidate)
+        guard let picked = ImageExportSupport.selectCardByDBAddress(
+            address: address,
+            assistantRows: assistantRows,
+            allCardsInChat: allCards,
+            minConversationImageIndex: minConversationImageIndex
         ) else {
             return nil
         }
-        return collected.last(where: {
-            $0.candidate.identifier == picked.identifier && $0.candidate.description == picked.description
-        })
+        let index = picked.card.conversationIndex
+        guard index >= 0, index < collected.allCards.count else { return nil }
+        let item = collected.allCards[index]
+        if excludedCardIdentifiers.contains(item.candidate.identifier) {
+            lastImageExportDiagnostics = imageExportLogFields(
+                selection: "excluded",
+                cards: collected.allCards.count,
+                dbTotal: address.totalConversationImages,
+                targetIdx: address.conversationImageIndex,
+                minIdx: minConversationImageIndex
+            )
+            return nil
+        }
+        lastImageExportDiagnostics = imageExportLogFields(
+            selection: picked.selection,
+            cards: collected.allCards.count,
+            dbTotal: address.totalConversationImages,
+            targetIdx: address.conversationImageIndex,
+            minIdx: minConversationImageIndex
+        )
+        return (candidate: item.candidate, element: item.element)
     }
 
-    private func collectImageCards(
-        in window: AXUIElement
-    ) -> [(candidate: ImageExportSupport.ImageCardCandidate, element: AXUIElement)] {
-        var elements: [AXUIElement] = []
-        axFindAll(window, maxDepth: 40, where: { element in
-            axString(element, kAXRoleAttribute) == "AXButton"
-        }, into: &elements)
+    private struct CollectedImageCard {
+        var candidate: ImageExportSupport.ImageCardCandidate
+        var element: AXUIElement
+    }
 
-        var output: [(candidate: ImageExportSupport.ImageCardCandidate, element: AXUIElement)] = []
-        var seenIdentifiers = Set<String>()
-        for (index, element) in elements.enumerated() {
-            let names = axActionNames(element)
-            let descriptions = names.map { axActionDescription(element, $0) }
-            let rawIdentifier = axString(element, "AXIdentifier")
-            let isCard = ImageExportSupport.isGeneratedImageCardIdentifier(rawIdentifier)
-                || ImageExportSupport.findCopyImageAction(actionNames: names, descriptions: descriptions) != nil
-            guard isCard else { continue }
-            let hasCopy = ImageExportSupport.findCopyImageAction(actionNames: names, descriptions: descriptions) != nil
-            let identifier = ImageExportSupport.disambiguateCardIdentifier(
-                rawIdentifier,
-                index: index,
-                seen: &seenIdentifiers
+    private struct CollectedAssistantRow {
+        var cards: [CollectedImageCard]
+    }
+
+    private struct CollectedImageCards {
+        var allCards: [CollectedImageCard]
+        var assistantRows: [CollectedAssistantRow]
+    }
+
+    /// Collect generated-image cards from the chat message scroll area in AX tree order.
+    private func collectImageCards(in window: AXUIElement) -> CollectedImageCards {
+        let content = cachedContentContainer(in: window)
+        guard let scrollArea = cachedScrollBar(in: window, content: content).area else {
+            return CollectedImageCards(allCards: [], assistantRows: [])
+        }
+        var allCards: [CollectedImageCard] = []
+        var assistantRows: [CollectedAssistantRow] = []
+        var nextConversationIndex = 0
+        var seenCardIDs: Set<String> = []
+        walkChatRows(
+            scrollArea,
+            depth: 0,
+            allCards: &allCards,
+            assistantRows: &assistantRows,
+            nextConversationIndex: &nextConversationIndex,
+            seenCardIDs: &seenCardIDs
+        )
+        return CollectedImageCards(allCards: allCards, assistantRows: assistantRows)
+    }
+
+    private func walkChatRows(
+        _ element: AXUIElement,
+        depth: Int,
+        allCards: inout [CollectedImageCard],
+        assistantRows: inout [CollectedAssistantRow],
+        nextConversationIndex: inout Int,
+        seenCardIDs: inout Set<String>
+    ) {
+        if depth > 40 { return }
+        let role = axString(element, kAXRoleAttribute)
+        if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return }
+        if role == "AXRow" {
+            var rowCards: [CollectedImageCard] = []
+            collectCardsInTreeOrder(
+                element,
+                depth: 0,
+                nextConversationIndex: &nextConversationIndex,
+                seenCardIDs: &seenCardIDs,
+                into: &rowCards
             )
-            output.append((
+            let assistant = isAssistantTurnRow(element, cards: rowCards)
+            if assistant {
+                assistantRows.append(CollectedAssistantRow(cards: rowCards))
+            }
+            allCards.append(contentsOf: rowCards)
+            return
+        }
+        if isGeneratedImageCard(element) {
+            appendImageCard(
+                element,
+                nextConversationIndex: &nextConversationIndex,
+                seenCardIDs: &seenCardIDs,
+                into: &allCards
+            )
+            return
+        }
+        for child in axChildren(element) {
+            walkChatRows(
+                child,
+                depth: depth + 1,
+                allCards: &allCards,
+                assistantRows: &assistantRows,
+                nextConversationIndex: &nextConversationIndex,
+                seenCardIDs: &seenCardIDs
+            )
+        }
+    }
+
+    private func collectCardsInTreeOrder(
+        _ element: AXUIElement,
+        depth: Int,
+        nextConversationIndex: inout Int,
+        seenCardIDs: inout Set<String>,
+        into output: inout [CollectedImageCard]
+    ) {
+        if depth > 40 { return }
+        if isGeneratedImageCard(element) {
+            appendImageCard(
+                element,
+                nextConversationIndex: &nextConversationIndex,
+                seenCardIDs: &seenCardIDs,
+                into: &output
+            )
+            return
+        }
+        for child in axChildren(element) {
+            collectCardsInTreeOrder(
+                child,
+                depth: depth + 1,
+                nextConversationIndex: &nextConversationIndex,
+                seenCardIDs: &seenCardIDs,
+                into: &output
+            )
+        }
+    }
+
+    private func isGeneratedImageCard(_ element: AXUIElement) -> Bool {
+        let rawIdentifier = axString(element, "AXIdentifier")
+        if ImageExportSupport.isGeneratedImageCardIdentifier(rawIdentifier) { return true }
+        let names = axActionNames(element)
+        let descriptions = names.map { axActionDescription(element, $0) }
+        return ImageExportSupport.findCopyImageAction(actionNames: names, descriptions: descriptions) != nil
+            && axString(element, kAXRoleAttribute) == "AXButton"
+    }
+
+    private func appendImageCard(
+        _ element: AXUIElement,
+        nextConversationIndex: inout Int,
+        seenCardIDs: inout Set<String>,
+        into output: inout [CollectedImageCard]
+    ) {
+        let names = axActionNames(element)
+        let descriptions = names.map { axActionDescription(element, $0) }
+        let rawIdentifier = axString(element, "AXIdentifier")
+        let identifier = ImageExportSupport.disambiguateCardIdentifier(
+            rawIdentifier,
+            index: nextConversationIndex,
+            seen: &seenCardIDs
+        )
+        let hasCopy = ImageExportSupport.findCopyImageAction(actionNames: names, descriptions: descriptions) != nil
+        let conversationIndex = nextConversationIndex
+        nextConversationIndex += 1
+        output.append(
+            CollectedImageCard(
                 candidate: ImageExportSupport.ImageCardCandidate(
                     identifier: identifier,
                     description: axString(element, kAXDescriptionAttribute),
                     parentHeader: parentHeader(of: element),
                     frame: axFrame(element),
-                    hasCopyImageAction: hasCopy
+                    hasCopyImageAction: hasCopy,
+                    conversationIndex: conversationIndex
                 ),
                 element: element
-            ))
+            )
+        )
+    }
+
+    /// Assistant turns carry generated-image cards or reply chrome; user/footer rows do not.
+    private func isAssistantTurnRow(
+        _ row: AXUIElement,
+        cards: [CollectedImageCard]
+    ) -> Bool {
+        if !cards.isEmpty { return true }
+        var buttons: [AXUIElement] = []
+        axFindAll(row, maxDepth: 12, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
+        var hasThumb = false
+        var hasStandaloneCopy = false
+        for button in buttons {
+            let identifier = axString(button, "AXIdentifier")
+            let title = axString(button, kAXTitleAttribute)
+            let description = axString(button, kAXDescriptionAttribute)
+            if identifier == "copy-button"
+                || GeminiUICatalog.isCopyResponseLabel(title)
+                || GeminiUICatalog.isCopyResponseLabel(description) {
+                return true
+            }
+            let folded = (title + " " + description).lowercased()
+            if folded.contains("thumb-up") || folded.contains("thumb-down")
+                || folded.contains("good response") || folded.contains("bad response") {
+                hasThumb = true
+            }
+            if GeminiUICatalog.isAuxiliaryCopyLabel(title) || GeminiUICatalog.isAuxiliaryCopyLabel(description) {
+                hasStandaloneCopy = true
+            }
+            if folded.contains("regenerate") || title.contains("重新生成") || description.contains("重新生成") {
+                return true
+            }
         }
-        return output
+        return hasThumb && hasStandaloneCopy
     }
 
     private func parentHeader(of element: AXUIElement) -> String {

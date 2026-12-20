@@ -12,6 +12,10 @@ public struct DecodedToolCall: Equatable, Sendable {
     public var toolCallType: Int
     public var sourceURLs: [String]
     public var phaseId: String
+    /// `f31.f1.f8.f1.f1` permission namespace, e.g. `"client"`.
+    public var permissionNamespace: String?
+    /// `f31.f1.f8.f1.f2` permission name, e.g. `"connect_folders"`.
+    public var permissionName: String?
 
     public init(
         toolCallId: String = "",
@@ -22,7 +26,9 @@ public struct DecodedToolCall: Equatable, Sendable {
         action: String = "",
         toolCallType: Int = 0,
         sourceURLs: [String] = [],
-        phaseId: String = ""
+        phaseId: String = "",
+        permissionNamespace: String? = nil,
+        permissionName: String? = nil
     ) {
         self.toolCallId = toolCallId
         self.toolExecutionId = toolExecutionId
@@ -33,6 +39,8 @@ public struct DecodedToolCall: Equatable, Sendable {
         self.toolCallType = toolCallType
         self.sourceURLs = sourceURLs
         self.phaseId = phaseId
+        self.permissionNamespace = permissionNamespace
+        self.permissionName = permissionName
     }
 
     /// Prefer `tool_call_id`, then `tool_execution_id`, then a deterministic fallback.
@@ -75,8 +83,98 @@ public struct DecodedToolCall: Equatable, Sendable {
             action: newer.action.isEmpty ? action : newer.action,
             toolCallType: newer.toolCallType != 0 ? newer.toolCallType : toolCallType,
             sourceURLs: DecodedMediaSupport.mergeUnique(sourceURLs, newer.sourceURLs),
-            phaseId: newer.phaseId.isEmpty ? phaseId : newer.phaseId
+            phaseId: newer.phaseId.isEmpty ? phaseId : newer.phaseId,
+            permissionNamespace: {
+                let newerNS = newer.permissionNamespace?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return newerNS.isEmpty ? permissionNamespace : newer.permissionNamespace
+            }(),
+            permissionName: {
+                let newerName = newer.permissionName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return newerName.isEmpty ? permissionName : newer.permissionName
+            }()
         )
+    }
+}
+
+/// One `f19.f1.f24` action / consent card decoded from an assistant chat row.
+public struct DecodedActionCard: Equatable, Sendable {
+    public var cardID: String
+    public var title: String
+    public var body: String
+    public var allowLabel: String
+    public var denyLabel: String
+    public var warningText: String?
+    public var detailLabel: String?
+    public var detailText: String?
+    public var iconName: String?
+    public var actionKindCode: Int?
+    public var targetPath: String?
+
+    public init(
+        cardID: String = "",
+        title: String = "",
+        body: String = "",
+        allowLabel: String = "",
+        denyLabel: String = "",
+        warningText: String? = nil,
+        detailLabel: String? = nil,
+        detailText: String? = nil,
+        iconName: String? = nil,
+        actionKindCode: Int? = nil,
+        targetPath: String? = nil
+    ) {
+        self.cardID = cardID
+        self.title = title
+        self.body = body
+        self.allowLabel = allowLabel
+        self.denyLabel = denyLabel
+        self.warningText = warningText
+        self.detailLabel = detailLabel
+        self.detailText = detailText
+        self.iconName = iconName
+        self.actionKindCode = actionKindCode
+        self.targetPath = targetPath
+    }
+}
+
+/// DB-derived address of one generated image inside a chat, used to pick the AX card.
+public struct DBImageAddress: Equatable, Sendable {
+    public var chatUUID: String
+    public var messagePK: Int64
+    public var messageUUID: String
+    public var messageIndex: Int
+    /// 0-based among assistant rows in `chatUUID` ordered by `(ZMESSAGEINDEX ASC, Z_PK ASC)`.
+    public var assistantTurnOrdinal: Int
+    public var totalAssistantTurnsInChat: Int
+    /// 0-based within this message's `generatedImages`.
+    public var imageIndexInMessage: Int
+    public var messageImageCount: Int
+    /// 0-based across all assistant rows in `chatUUID` up to this image.
+    public var conversationImageIndex: Int
+    public var totalConversationImages: Int
+
+    public init(
+        chatUUID: String,
+        messagePK: Int64,
+        messageUUID: String,
+        messageIndex: Int,
+        assistantTurnOrdinal: Int,
+        totalAssistantTurnsInChat: Int,
+        imageIndexInMessage: Int,
+        messageImageCount: Int,
+        conversationImageIndex: Int,
+        totalConversationImages: Int
+    ) {
+        self.chatUUID = chatUUID
+        self.messagePK = messagePK
+        self.messageUUID = messageUUID
+        self.messageIndex = messageIndex
+        self.assistantTurnOrdinal = assistantTurnOrdinal
+        self.totalAssistantTurnsInChat = totalAssistantTurnsInChat
+        self.imageIndexInMessage = imageIndexInMessage
+        self.messageImageCount = messageImageCount
+        self.conversationImageIndex = conversationImageIndex
+        self.totalConversationImages = totalConversationImages
     }
 }
 
