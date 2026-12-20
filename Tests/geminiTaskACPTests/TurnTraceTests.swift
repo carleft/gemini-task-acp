@@ -539,22 +539,16 @@ final class TurnTraceTests {
             messageId: "thought-t1-f31turn1",
             source: "f21"
         )
-        tracer.recordAcpSend(
-            kind: "agent_thought_chunk",
-            text: "Status: Confirming identity as a Gemini model",
-            messageId: "thought-t1-f31turn1",
-            source: "f31"
-        )
         tracer.recordPresenterDecision(
             PresenterDecision(
-                action: .emit,
+                action: .drop,
                 stream: .status,
                 source: .f31,
-                reason: "emit",
+                reason: "suppressed_f31_status",
                 messageId: "thought-t1-f31turn1",
-                text: "Status: Confirming identity as a Gemini model",
-                textLen: 45,
-                cumulativeLen: 45,
+                text: "Confirming identity as a Gemini model",
+                textLen: 37,
+                cumulativeLen: 0,
                 reflowed: false,
                 obsSeq: 1
             ),
@@ -587,8 +581,8 @@ final class TurnTraceTests {
         XCTAssertTrue(events.contains { $0["type"] as? String == "presenter_decision" })
         let end = events.last { $0["type"] as? String == "turn_end" }
         XCTAssertEqual(end?["finalClientThoughts"] as? String, "Stating the required model identity")
-        XCTAssertEqual(end?["finalClientStatus"] as? String, "Status: Confirming identity as a Gemini model")
-        XCTAssertEqual(end?["statusChunkCount"] as? Int ?? (end?["statusChunkCount"] as? NSNumber)?.intValue ?? -1, 1)
+        XCTAssertEqual(end?["finalClientStatus"] as? String, "")
+        XCTAssertEqual(end?["statusChunkCount"] as? Int ?? (end?["statusChunkCount"] as? NSNumber)?.intValue ?? -1, 0)
         XCTAssertEqual(end?["thoughtChunkCount"] as? Int ?? (end?["thoughtChunkCount"] as? NSNumber)?.intValue ?? -1, 1)
         let drift = end?["thoughtOrderDrift"] as? Bool ?? ((end?["thoughtOrderDrift"] as? NSNumber)?.boolValue ?? false)
         XCTAssertFalse(drift)
@@ -623,13 +617,11 @@ final class TurnTraceTests {
         tracer.recordAcpSend(kind: "agent_thought_chunk", text: "Planning the work", messageId: "thought-t1-msgid001-1", source: "f21")
         tracer.recordAcpSend(kind: "agent_thought_chunk", text: " more", messageId: "thought-t1-msgid001-1", source: "f21")
         tracer.recordAcpSend(kind: "agent_thought_chunk", text: "Checking files", messageId: "thought-t1-msgid001-2", source: "f21")
-        tracer.recordAcpSend(kind: "agent_thought_chunk", text: "Status: Reading sources", messageId: "thought-t1-msgid001-3", source: "f31")
-        tracer.recordAcpSend(kind: "agent_thought_chunk", text: "Status: Writing notes", messageId: "thought-t1-msgid001-4", source: "f31")
         tracer.recordTurnEnd(stopReason: "end_turn", because: "db-complete", sample: nil)
         let events = try readJSONL(root.appendingPathComponent("last-trace.jsonl").path)
         let end = events.last { $0["type"] as? String == "turn_end" }
         XCTAssertEqual(end?["finalClientThoughts"] as? String, "Planning the work more\n\nChecking files")
-        XCTAssertEqual(end?["finalClientStatus"] as? String, "Status: Reading sources\n\nStatus: Writing notes")
+        XCTAssertEqual(end?["finalClientStatus"] as? String, "")
     }
 
     private func makeTempDir(_ name: String) throws -> URL {

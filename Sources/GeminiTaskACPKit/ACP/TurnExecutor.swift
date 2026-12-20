@@ -501,6 +501,8 @@ extension AcpSessionServer {
                     || finalSample.thoughtText != sample.thoughtText
                     || finalSample.dbCompletion != sample.dbCompletion
                     || finalSample.remyStatusLines != sample.remyStatusLines
+                    || finalSample.remyToolCalls != sample.remyToolCalls
+                    || finalSample.generatedImages != sample.generatedImages
                 if changed || !finalOutput.readyToFinish {
                     driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
                     continue
@@ -593,7 +595,7 @@ extension AcpSessionServer {
         return .stop("end_turn", renamePrompt: prompt)
     }
     func pollTimeout(for sample: TurnObservation) -> TimeInterval {
-        if sample.stopVisible || !sample.markdown.isEmpty {
+        if sample.stopVisible || !sample.markdown.isEmpty || !sample.generatedImages.isEmpty {
             return driver.fastPollInterval
         }
         return driver.pollInterval
@@ -764,6 +766,22 @@ extension AcpSessionServer {
                 )
             case .answerDelta(_, let reflowed, _):
                 if reflowed { reflows += 1 }
+            case .toolCall(let call, let isUpdate, let status, _):
+                turnLog.layer(
+                    "engine",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: isUpdate ? "tool_call_update" : "tool_call",
+                    fields: "toolCallIdLen=\(call.stableID.count) toolCallIdSuffix=\(call.shortIDSuffix) kind=\(call.acpKind) status=\(status) tools=\(sample.remyToolCalls.count)"
+                )
+            case .imageGenerated(let image, _):
+                turnLog.layer(
+                    "engine",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "image",
+                    fields: "imageKey=\(image.shortKey) mimeType=\(image.mimeType ?? "-") byteSize=\(image.byteSize) images=\(sample.generatedImages.count) block=\(image.blockSource)"
+                )
             default:
                 break
             }
@@ -788,6 +806,8 @@ extension AcpSessionServer {
                 case .answer:
                     nextAnswerChunk += 1
                     chunkIdx = nextAnswerChunk
+                case .toolCall, .image:
+                    chunkIdx = 0
                 }
                 turnLog.layer(
                     "presenter",
@@ -852,6 +872,54 @@ extension AcpSessionServer {
                     event: "acp_send",
                     fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(cumulative) reflowed=\(reflowed ? 1 : 0) source=-"
                 )
+            case .toolCall(let toolCallId, let title, let kind, let status, let isUpdate, let rawInput, let contentText, _):
+                emitToolCall(
+                    sessionId: sessionId,
+                    toolCallId: toolCallId,
+                    title: title,
+                    kind: kind,
+                    status: status,
+                    isUpdate: isUpdate,
+                    rawInput: rawInput,
+                    contentText: contentText
+                )
+                let suffix = toolCallId.count <= 6 ? toolCallId : String(toolCallId.suffix(6))
+                trace.recordToolCallSend(
+                    isUpdate: isUpdate,
+                    toolCallId: toolCallId,
+                    toolKind: kind,
+                    status: status,
+                    obsSeq: obsSeq
+                )
+                turnLog.layer(
+                    "acp",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "acp_send",
+                    fields: "kind=\(isUpdate ? "tool_call_update" : "tool_call") toolCallIdLen=\(toolCallId.count) toolCallIdSuffix=\(suffix) toolKind=\(kind) status=\(status) source=f31_tool"
+                )
+            case .image(let markdownText, let imageDataBase64, let mimeType, let renderMode, let imageKey, let byteSize, let messageId, _):
+                if let imageDataBase64, let mimeType, renderMode == "acp_image_block" {
+                    emitImageBlock(sessionId: sessionId, dataBase64: imageDataBase64, mimeType: mimeType, messageId: messageId)
+                } else if let markdownText {
+                    emit(sessionId: sessionId, kind: "agent_message_chunk", text: markdownText, messageId: messageId)
+                }
+                trace.recordImageSend(
+                    renderMode: renderMode,
+                    mimeType: mimeType,
+                    byteSize: byteSize,
+                    imageKey: imageKey,
+                    obsSeq: obsSeq,
+                    markdownLen: markdownText?.count ?? 0,
+                    messageId: messageId
+                )
+                turnLog.layer(
+                    "acp",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "acp_send",
+                    fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(markdownText?.count ?? 0) mimeType=\(mimeType ?? "-") byteSize=\(byteSize) imageKey=\(imageKey) renderMode=\(renderMode) source=image"
+                )
             case .permissionRequest:
                 break
             }
@@ -867,6 +935,61 @@ extension AcpSessionServer {
             "content": [
                 "type": "text",
                 "text": text,
+            ],
+        ]
+        if let messageId, !messageId.isEmpty {
+            update["messageId"] = messageId
+        }
+        transport.notify(method: "session/update", params: [
+            "sessionId": sessionId,
+            "update": update,
+        ])
+    }
+
+    func emitToolCall(
+        sessionId: String,
+        toolCallId: String,
+        title: String,
+        kind: String,
+        status: String,
+        isUpdate: Bool,
+        rawInput: [String: String],
+        contentText: String?
+    ) {
+        var update: [String: Any] = [
+            "sessionUpdate": isUpdate ? "tool_call_update" : "tool_call",
+            "toolCallId": toolCallId,
+            "title": title,
+            "kind": kind,
+            "status": status,
+        ]
+        if !rawInput.isEmpty {
+            update["rawInput"] = rawInput
+        }
+        if let contentText, !contentText.isEmpty {
+            update["content"] = [
+                [
+                    "type": "content",
+                    "content": [
+                        "type": "text",
+                        "text": contentText,
+                    ],
+                ],
+            ]
+        }
+        transport.notify(method: "session/update", params: [
+            "sessionId": sessionId,
+            "update": update,
+        ])
+    }
+
+    func emitImageBlock(sessionId: String, dataBase64: String, mimeType: String, messageId: String?) {
+        var update: [String: Any] = [
+            "sessionUpdate": "agent_message_chunk",
+            "content": [
+                "type": "image",
+                "data": dataBase64,
+                "mimeType": mimeType,
             ],
         ]
         if let messageId, !messageId.isEmpty {
@@ -926,6 +1049,8 @@ extension AcpSessionServer {
             String(sample.thoughtText.count),
             String(sample.remyStatusLines.count),
             String(remyChars),
+            String(sample.remyToolCalls.count),
+            String(sample.generatedImages.count),
             sample.hasToolConsentBlock ? "1" : "0",
             sample.hasElicitationsBlock ? "1" : "0",
             sample.waitingForInput ? "1" : "0",
@@ -939,7 +1064,7 @@ extension AcpSessionServer {
             turnId: turnId,
             obsSeq: obsSeq,
             event: "db_change",
-            fields: "changed=\(changed || first ? 1 : 0) src=\(source) pk=\(pk) opt=\(opt) idx=\(idx) rows=\(rows) act=\(sample.activityBlockCount) stop=\(sample.stopVisible ? 1 : 0) comp=\(sample.dbCompletion.label) signal=\(TurnTrace.completionSignal(sample)) deliv=\(deliv) goal=\(sample.goalStatus.label) answerLen=\(sample.markdown.count) thLen=\(sample.thoughtText.count) remyLines=\(sample.remyStatusLines.count) remyChars=\(remyChars) consent=\(sample.hasToolConsentBlock ? 1 : 0) elicit=\(sample.hasElicitationsBlock ? 1 : 0) wait=\(sample.waitingForInput ? 1 : 0) err=\(sample.error == nil ? 0 : 1)"
+            fields: "changed=\(changed || first ? 1 : 0) src=\(source) pk=\(pk) opt=\(opt) idx=\(idx) rows=\(rows) act=\(sample.activityBlockCount) stop=\(sample.stopVisible ? 1 : 0) comp=\(sample.dbCompletion.label) signal=\(TurnTrace.completionSignal(sample)) deliv=\(deliv) goal=\(sample.goalStatus.label) answerLen=\(sample.markdown.count) thLen=\(sample.thoughtText.count) remyLines=\(sample.remyStatusLines.count) remyChars=\(remyChars) tools=\(sample.remyToolCalls.count) images=\(sample.generatedImages.count) consent=\(sample.hasToolConsentBlock ? 1 : 0) elicit=\(sample.hasElicitationsBlock ? 1 : 0) wait=\(sample.waitingForInput ? 1 : 0) err=\(sample.error == nil ? 0 : 1)"
         )
     }
 
@@ -1010,7 +1135,7 @@ extension AcpSessionServer {
             turnId: turnId,
             obsSeq: obsSeq,
             event: "end",
-            fields: "stopReason=\(stopReason) because=\(because) elapsedMs=\(trace.elapsedMs()) polls=\(polls) answerChunks=\(answerChunks) thoughtChunks=\(thoughtChunks) statusChunks=\(statusChunks) reflows=\(reflows) emittedLen=\(emittedLen) authLen=\(authLen) thoughtLen=\(thoughtLen) src=\(src)"
+            fields: "stopReason=\(stopReason) because=\(because) elapsedMs=\(trace.elapsedMs()) polls=\(polls) answerChunks=\(answerChunks) thoughtChunks=\(thoughtChunks) statusChunks=\(statusChunks) toolCalls=\(sample?.remyToolCalls.count ?? 0) images=\(sample?.generatedImages.count ?? 0) reflows=\(reflows) emittedLen=\(emittedLen) authLen=\(authLen) thoughtLen=\(thoughtLen) src=\(src)"
         )
         trace.recordTurnEnd(stopReason: stopReason, because: because, sample: sample)
     }

@@ -901,10 +901,11 @@ final class ArgoCryptTests {
         XCTAssertEqual(decoded.activityBlockCount, 3)
         XCTAssertEqual(decoded.thoughtLines, [])
         XCTAssertEqual(decoded.thinkingLines, [])
+        XCTAssertEqual(decoded.remyToolCalls.count, 3)
+        XCTAssertEqual(decoded.remyToolCalls[0].displayTitle, "Listed project files")
+        XCTAssertEqual(decoded.remyToolCalls[1].displayTitle, "run_command")
+        XCTAssertEqual(decoded.remyToolCalls[2].displayTitle, "fallback explanation")
         XCTAssertEqual(decoded.remyStatusLines, [
-            "Listed project files",
-            "run_command",
-            "fallback explanation",
             "Model thought summary",
             "Block summary",
             "Milestone one",
@@ -1000,8 +1001,9 @@ final class ArgoCryptTests {
             ]
         ))
         XCTAssertEqual(capped.thoughtLines, [])
-        XCTAssertEqual(capped.remyStatusLines.count, 256)
-        XCTAssertEqual(capped.remyStatusLines.last, "Tool call 255")
+        XCTAssertEqual(capped.remyStatusLines, [])
+        XCTAssertEqual(capped.remyToolCalls.count, 128)
+        XCTAssertEqual(capped.remyToolCalls.last?.displayTitle, "Tool call 127")
     }
 
     func testChatMessageTimestampAndModelName() throws {

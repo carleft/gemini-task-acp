@@ -33,6 +33,10 @@ struct TurnObservation: Equatable {
     var thoughtField21Count: Int = 0
     /// Concatenated `f31` Remy status strings. Never mixed into `thoughts` / `thoughtText`.
     var remyStatusLines: [String] = []
+    /// `f31.f1` Remy tool calls. Never mixed into `remyStatusLines`.
+    var remyToolCalls: [DecodedToolCall] = []
+    /// Generated images from `f19.f2` / `f19.f21`.
+    var generatedImages: [DecodedGeneratedImage] = []
     var goalStatus: RemyGoalStatus = .unspecified
     var hasElicitationsBlock: Bool = false
     var browserWaitingForUser: Bool = false

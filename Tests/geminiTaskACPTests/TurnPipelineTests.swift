@@ -67,22 +67,21 @@ final class TurnPipelineTests {
         let presented = t3.present(events, obsSeq: 7)
         let emits = presented.decisions.filter { $0.action == .emit }
         let thoughtEmits = emits.filter { $0.stream == .thought && $0.source == .f21 }
-        let statusEmits = emits.filter { $0.stream == .status && $0.source == .f31 }
+        let statusDrops = presented.decisions.filter { $0.stream == .status && $0.source == .f31 }
         XCTAssertEqual(thoughtEmits.count, 2)
-        XCTAssertEqual(statusEmits.count, 2)
+        XCTAssertEqual(statusDrops.count, 2)
+        XCTAssertTrue(statusDrops.allSatisfy { $0.action == .drop && $0.reason == "suppressed_f31_status" })
         XCTAssertEqual(thoughtEmits[0].messageId, "thought-multi-1")
         XCTAssertEqual(thoughtEmits[1].messageId, "thought-multi-1")
-        XCTAssertEqual(statusEmits[0].messageId, "thought-multi-2")
-        XCTAssertEqual(statusEmits[1].messageId, "thought-multi-3")
         XCTAssertEqual(thoughtEmits[0].text, "Line A")
         XCTAssertEqual(thoughtEmits[1].text, "Line B")
         XCTAssertFalse(thoughtEmits[0].text.hasPrefix("\n"))
-        XCTAssertEqual(statusEmits[0].text, "Status: Working")
-        XCTAssertEqual(statusEmits[1].text, "Status: Done")
+        XCTAssertFalse(presented.events.contains { event in
+            if case .thought(let text, _, _, _) = event { return text.contains("Status:") }
+            return false
+        })
         XCTAssertEqual(thoughtEmits[0].cumulativeLen, thoughtEmits[0].textLen)
         XCTAssertEqual(thoughtEmits[1].cumulativeLen, thoughtEmits[0].textLen + thoughtEmits[1].textLen)
-        XCTAssertEqual(statusEmits[0].cumulativeLen, statusEmits[0].textLen)
-        XCTAssertEqual(statusEmits[1].cumulativeLen, statusEmits[0].textLen + statusEmits[1].textLen)
         XCTAssertTrue(presented.decisions.allSatisfy { $0.obsSeq == 7 })
         let thoughtEvents = presented.events.compactMap { event -> (String, String, Int)? in
             if case .thought(let text, let messageId, let source, let cumulativeLen) = event, source == .f21 {
@@ -265,10 +264,14 @@ final class TurnPipelineTests {
             return nil
         }.joined(separator: "\n\n")
         XCTAssertTrue(t3Thought.contains("Stating the required model identity"), t3Thought)
-        XCTAssertTrue(t3Thought.contains("Status: Confirming identity as a Gemini model"), t3Thought)
+        XCTAssertFalse(t3Thought.contains("Status:"), t3Thought)
+        XCTAssertFalse(t3Thought.contains("Confirming identity as a Gemini model"), t3Thought)
+        XCTAssertTrue(t3First.decisions.contains {
+            $0.action == .drop && $0.reason == "suppressed_f31_status" && $0.source == .f31
+        })
 
         let dup = t3.present(engine.process(TurnEngineInput(observation: first, obsSeq: 2, now: 2)).events, obsSeq: 2)
-        XCTAssertTrue(dup.decisions.contains { $0.action == .drop && ($0.reason == "duplicate_status" || $0.reason == "empty_status") } || dup.events.isEmpty)
+        XCTAssertTrue(dup.events.isEmpty)
 
         var answered = first
         answered.markdown = "I am Gemini.\n"
@@ -283,22 +286,18 @@ final class TurnPipelineTests {
         let lateOut = engine.process(TurnEngineInput(observation: late, obsSeq: 4, now: 4))
         XCTAssertTrue(lateOut.events.contains { if case .activityStatus = $0 { return true }; return false })
         let t3Late = t3.present(lateOut.events, obsSeq: 4)
-        XCTAssertTrue(t3Late.decisions.contains { $0.action == .drop && $0.reason == "late_status_after_answer" })
+        XCTAssertTrue(t3Late.decisions.contains { $0.action == .drop && $0.reason == "suppressed_f31_status" })
         XCTAssertFalse(t3Late.events.contains { if case .thought = $0 { return true }; return false })
 
         let genericEngine = TurnEngine(thoughtPrefix: "thought-f31g", dbSettle: 0, dbCompleteSettle: 0)
         _ = generic.present(genericEngine.process(TurnEngineInput(observation: first, obsSeq: 1, now: 1)).events, obsSeq: 1)
         _ = generic.present(genericEngine.process(TurnEngineInput(observation: answered, obsSeq: 2, now: 2)).events, obsSeq: 2)
         let genericLate = generic.present(genericEngine.process(TurnEngineInput(observation: late, obsSeq: 3, now: 3)).events, obsSeq: 3)
-        let genericThoughts = genericLate.events.compactMap { event -> (String, String)? in
-            if case .thought(let text, let messageId, let source, _) = event, source == .f31 {
-                return (text, messageId)
-            }
-            return nil
-        }
-        XCTAssertFalse(genericThoughts.isEmpty, "generic presenter must emit late f31 in a new block")
-        XCTAssertEqual(genericThoughts.first?.1, "thought-f31g-1")
-        XCTAssertTrue(genericThoughts.contains { $0.0.contains("Status: Provided the required model identity information.") })
+        XCTAssertFalse(genericLate.events.contains { if case .thought = $0 { return true }; return false })
+        XCTAssertTrue(genericLate.decisions.contains {
+            $0.action == .drop && $0.reason == "suppressed_f31_status" && $0.source == .f31
+        })
+        XCTAssertFalse(genericLate.decisions.contains { $0.text.contains("Status:") })
     }
 
     func testT3DistinctThoughtAndStatusMessageIds() {
@@ -317,8 +316,6 @@ final class TurnPipelineTests {
             "thought-t1-steps-1",
             "thought-t1-steps-1",
             "thought-t1-steps-2",
-            "thought-t1-steps-3",
-            "thought-t1-steps-4",
         ])
         let texts = first.events.compactMap { event -> String? in
             if case .thought(let text, _, _, _) = event { return text }
@@ -328,10 +325,9 @@ final class TurnPipelineTests {
             "Planning the work",
             " more detail",
             "Checking files",
-            "Status: Reading sources",
-            "Status: Writing notes",
         ])
         XCTAssertFalse(texts.contains { $0.hasPrefix("\n") })
+        XCTAssertTrue(first.decisions.contains { $0.reason == "suppressed_f31_status" && $0.source == .f31 })
 
         _ = t3.present([.answerDelta(text: "Done.", reflowed: false, update: StreamUpdate(delta: "Done.", emitted: "Done.", authoritative: "Done.", finished: true, ignoredGlitch: false))], obsSeq: 2)
         let lateThought = t3.present([.thoughtDelta(line: "Late thought", isAppend: false)], obsSeq: 3)
@@ -339,7 +335,7 @@ final class TurnPipelineTests {
         XCTAssertTrue(lateThought.decisions.contains { $0.action == .drop && $0.reason == "late_thought_after_answer" && $0.source == .f21 })
         let lateStatus = t3.present([.activityStatus(lines: ["Late status"], goalStatus: .done)], obsSeq: 4)
         XCTAssertTrue(lateStatus.events.isEmpty)
-        XCTAssertTrue(lateStatus.decisions.contains { $0.action == .drop && $0.reason == "late_status_after_answer" && $0.source == .f31 })
+        XCTAssertTrue(lateStatus.decisions.contains { $0.action == .drop && $0.reason == "suppressed_f31_status" && $0.source == .f31 })
     }
 
     func testCrossSourceDedupBetweenF21AndF31() {
@@ -347,34 +343,34 @@ final class TurnPipelineTests {
         _ = t3StatusFirst.present([
             .activityStatus(lines: ["Confirming identity as a Gemini model"], goalStatus: .running)
         ], obsSeq: 1)
-        let t3ThoughtDup = t3StatusFirst.present([
+        let t3ThoughtAfterStatus = t3StatusFirst.present([
             .thoughtDelta(line: "Confirming identity as a Gemini model", isAppend: false)
         ], obsSeq: 2)
-        XCTAssertTrue(t3ThoughtDup.events.isEmpty)
-        XCTAssertTrue(t3ThoughtDup.decisions.contains {
-            $0.action == .drop && $0.stream == .thought && $0.source == .f21 && $0.reason == "duplicate_cross_source"
+        XCTAssertEqual(t3ThoughtAfterStatus.events.count, 1)
+        XCTAssertTrue(t3ThoughtAfterStatus.decisions.contains {
+            $0.action == .emit && $0.stream == .thought && $0.source == .f21
         })
 
         let t3ThoughtFirst = T3CodeTurnPresenter(turnTag: "cross-b")
         _ = t3ThoughtFirst.present([
-            .thoughtDelta(line: "Status: Confirming identity as a Gemini model", isAppend: false)
+            .thoughtDelta(line: "Confirming identity as a Gemini model", isAppend: false)
         ], obsSeq: 1)
         let t3StatusDup = t3ThoughtFirst.present([
             .activityStatus(lines: ["Confirming identity as a Gemini model"], goalStatus: .running)
         ], obsSeq: 2)
         XCTAssertTrue(t3StatusDup.events.isEmpty)
         XCTAssertTrue(t3StatusDup.decisions.contains {
-            $0.action == .drop && $0.stream == .status && $0.source == .f31 && $0.reason == "duplicate_cross_source"
+            $0.action == .drop && $0.stream == .status && $0.source == .f31 && $0.reason == "suppressed_f31_status"
         })
 
         let genericStatusFirst = GenericTurnPresenter(turnTag: "cross-g1")
         _ = genericStatusFirst.present([
             .activityStatus(lines: ["Confirming identity as a Gemini model"], goalStatus: .running)
         ], obsSeq: 1)
-        let genericThoughtDup = genericStatusFirst.present([
+        let genericThoughtAfterStatus = genericStatusFirst.present([
             .thoughtDelta(line: "Confirming identity as a Gemini model", isAppend: false)
         ], obsSeq: 2)
-        XCTAssertTrue(genericThoughtDup.decisions.contains { $0.reason == "duplicate_cross_source" && $0.source == .f21 })
+        XCTAssertTrue(genericThoughtAfterStatus.decisions.contains { $0.action == .emit && $0.source == .f21 })
 
         let genericThoughtFirst = GenericTurnPresenter(turnTag: "cross-g2")
         _ = genericThoughtFirst.present([
@@ -383,7 +379,7 @@ final class TurnPipelineTests {
         let genericStatusDup = genericThoughtFirst.present([
             .activityStatus(lines: ["Confirming identity as a Gemini model"], goalStatus: .running)
         ], obsSeq: 2)
-        XCTAssertTrue(genericStatusDup.decisions.contains { $0.reason == "duplicate_cross_source" && $0.source == .f31 })
+        XCTAssertTrue(genericStatusDup.decisions.contains { $0.reason == "suppressed_f31_status" && $0.source == .f31 })
     }
 
     func testStreamingPrefixCrossSourceDedup() {
@@ -395,12 +391,9 @@ final class TurnPipelineTests {
             .thoughtDelta(line: "Checking", isAppend: false),
             .thoughtDelta(line: " files", isAppend: true),
         ], obsSeq: 2)
-        XCTAssertTrue(f21Prefix.events.isEmpty)
+        XCTAssertEqual(f21Prefix.events.count, 2)
         XCTAssertTrue(f21Prefix.decisions.contains {
-            $0.action == .drop && $0.source == .f21 && $0.reason == "duplicate_cross_source" && $0.text == "Checking"
-        })
-        XCTAssertTrue(f21Prefix.decisions.contains {
-            $0.action == .drop && $0.source == .f21 && $0.reason == "duplicate_cross_source" && $0.text == " files"
+            $0.action == .emit && $0.source == .f21 && $0.text == "Checking"
         })
 
         let t3F21First = T3CodeTurnPresenter(turnTag: "prefix-b")
@@ -412,7 +405,7 @@ final class TurnPipelineTests {
         ], obsSeq: 2)
         XCTAssertTrue(f31Full.events.isEmpty)
         XCTAssertTrue(f31Full.decisions.contains {
-            $0.action == .drop && $0.source == .f31 && $0.reason == "duplicate_cross_source"
+            $0.action == .drop && $0.source == .f31 && $0.reason == "suppressed_f31_status"
         })
     }
 
@@ -424,18 +417,18 @@ final class TurnPipelineTests {
         let shortStatus = t3.present([
             .activityStatus(lines: ["OK"], goalStatus: .running),
         ], obsSeq: 2)
-        XCTAssertEqual(shortStatus.events.count, 1)
+        XCTAssertTrue(shortStatus.events.isEmpty)
         XCTAssertTrue(shortStatus.decisions.contains {
-            $0.action == .emit && $0.source == .f31 && $0.text == "Status: OK"
+            $0.action == .drop && $0.source == .f31 && $0.reason == "suppressed_f31_status"
         })
-        XCTAssertFalse(shortStatus.decisions.contains { $0.reason == "duplicate_cross_source" })
+        XCTAssertFalse(shortStatus.decisions.contains { $0.text.contains("Status:") })
 
         let prefixStatus = t3.present([
             .activityStatus(lines: ["OK, c"], goalStatus: .running),
         ], obsSeq: 3)
         XCTAssertTrue(prefixStatus.events.isEmpty)
         XCTAssertTrue(prefixStatus.decisions.contains {
-            $0.action == .drop && $0.source == .f31 && $0.reason == "duplicate_cross_source"
+            $0.action == .drop && $0.source == .f31 && $0.reason == "suppressed_f31_status"
         })
 
         let exactStatus = t3.present([
@@ -443,7 +436,7 @@ final class TurnPipelineTests {
         ], obsSeq: 4)
         XCTAssertTrue(exactStatus.events.isEmpty)
         XCTAssertTrue(exactStatus.decisions.contains {
-            $0.action == .drop && $0.source == .f31 && $0.reason == "duplicate_cross_source"
+            $0.action == .drop && $0.source == .f31 && $0.reason == "suppressed_f31_status"
         })
 
         let reverse = T3CodeTurnPresenter(turnTag: "short-f31-reverse")
@@ -455,7 +448,7 @@ final class TurnPipelineTests {
         ], obsSeq: 2)
         XCTAssertTrue(reversePrefix.events.isEmpty)
         XCTAssertTrue(reversePrefix.decisions.contains {
-            $0.action == .drop && $0.source == .f31 && $0.reason == "duplicate_cross_source"
+            $0.action == .drop && $0.source == .f31 && $0.reason == "suppressed_f31_status"
         })
 
         let generic = GenericTurnPresenter(turnTag: "short-f31-generic")
@@ -465,14 +458,14 @@ final class TurnPipelineTests {
         let genericShort = generic.present([
             .activityStatus(lines: ["OK"], goalStatus: .running),
         ], obsSeq: 2)
-        XCTAssertEqual(genericShort.events.count, 1)
-        XCTAssertFalse(genericShort.decisions.contains { $0.reason == "duplicate_cross_source" })
+        XCTAssertTrue(genericShort.events.isEmpty)
+        XCTAssertTrue(genericShort.decisions.contains { $0.reason == "suppressed_f31_status" })
         let genericPrefix = generic.present([
             .activityStatus(lines: ["OK, c"], goalStatus: .running),
         ], obsSeq: 3)
         XCTAssertTrue(genericPrefix.events.isEmpty)
         XCTAssertTrue(genericPrefix.decisions.contains {
-            $0.action == .drop && $0.source == .f31 && $0.reason == "duplicate_cross_source"
+            $0.action == .drop && $0.source == .f31 && $0.reason == "suppressed_f31_status"
         })
     }
 
@@ -480,11 +473,12 @@ final class TurnPipelineTests {
         let t3 = T3CodeTurnPresenter(turnTag: "glue")
         _ = t3.present([.thoughtDelta(line: "Planning", isAppend: false)], obsSeq: 1)
         _ = t3.present([.activityStatus(lines: ["Checking files"], goalStatus: .running)], obsSeq: 2)
-        _ = t3.present([.thoughtDelta(line: "Checking files", isAppend: false)], obsSeq: 3)
+        let next = t3.present([.thoughtDelta(line: "Checking files", isAppend: false)], obsSeq: 3)
+        XCTAssertEqual(next.events.count, 1)
         let append = t3.present([.thoughtDelta(line: " now", isAppend: true)], obsSeq: 4)
-        XCTAssertTrue(append.events.isEmpty)
+        XCTAssertEqual(append.events.count, 1)
         XCTAssertTrue(append.decisions.contains {
-            $0.action == .drop && $0.source == .f21 && $0.reason == "duplicate_cross_source" && $0.text == " now"
+            $0.action == .emit && $0.source == .f21 && $0.text == " now"
         })
     }
 
@@ -505,12 +499,12 @@ final class TurnPipelineTests {
             .activityStatus(lines: ["Working"], goalStatus: .running)
         ], obsSeq: 4)
         XCTAssertTrue(duplicate.events.isEmpty)
-        XCTAssertTrue(duplicate.decisions.contains {
-            $0.action == .drop && $0.reason == "duplicate_status"
+        XCTAssertTrue(duplicate.decisions.isEmpty || duplicate.decisions.allSatisfy {
+            $0.action == .drop && $0.reason == "suppressed_f31_status"
         })
 
         let firstLate = generic.present([
-            .activityStatus(lines: ["Finished"], goalStatus: .done)
+            .thoughtDelta(line: "Finished", isAppend: false)
         ], obsSeq: 5)
         let firstIds = firstLate.events.compactMap { event -> String? in
             if case .thought(_, let messageId, _, _) = event { return messageId }
@@ -519,18 +513,14 @@ final class TurnPipelineTests {
         XCTAssertEqual(firstIds, ["thought-block-1"])
 
         let next = generic.present([
-            .activityStatus(lines: ["Wrapped"], goalStatus: .done)
+            .thoughtDelta(line: "Wrapped", isAppend: false)
         ], obsSeq: 6)
-        let nextIds = next.events.compactMap { event -> String? in
-            if case .thought(_, let messageId, _, _) = event { return messageId }
-            return nil
-        }
-        XCTAssertEqual(nextIds, ["thought-block-1"], "duplicate/empty status after answer must not increment blockIndex")
         let nextText = next.events.compactMap { event -> String? in
             if case .thought(let text, _, _, _) = event { return text }
             return nil
         }.joined()
-        XCTAssertTrue(nextText.contains("Status: Wrapped"), nextText)
+        XCTAssertTrue(nextText.contains("Wrapped"), nextText)
+        XCTAssertFalse(nextText.contains("Status:"), nextText)
         XCTAssertTrue(nextText.hasPrefix("\n\n"), "same post-answer block must keep thoughtHasContent")
     }
 
