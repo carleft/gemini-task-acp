@@ -67,6 +67,16 @@ final class ToolCallImageTests {
         testSelectCardByDBAddressFailsOnConversationIndexMismatch()
         testCopyResponseLabelsRecognizeChineseAndIdentifier()
         testDisambiguateCardIdentifierAcrossRows()
+        testToolCallStableIDUpgradeAcrossPolls()
+        testMergeToolCallsPreservesDistinctCallIDsWithSharedExecutionID()
+        testTurnEngineDistinctToolCallsWithSharedExecutionID()
+        testToolCallProvisionalUpgradeThenSiblingWithSharedExecutionID()
+        testTurnEngineToolCallTitleUpdatesWhenExplanationArrives()
+        testTurnEngineClosedProvisionalExecDoesNotSwallowConcreteSibling()
+        testIncompatibleToolCallNamesPreventProvisionalHijack()
+        testMergeToolCallsConcreteThenEmptyStubMergesAndDropsAmbiguous()
+        testTurnEngineConcreteThenEmptyStubMergesAndDropsAmbiguous()
+        testTurnEngineSameSnapshotProvisionalUpgradeAndSibling()
     }
 
     func testFindCopyImageActionMatchesLocalizedAndMultilineNames() {
@@ -663,7 +673,7 @@ final class ToolCallImageTests {
         ))
         XCTAssertEqual(decoded.remyToolCalls.count, 1)
         XCTAssertEqual(decoded.remyToolCalls[0].toolCallId, "call-aaa-1111111111111")
-        XCTAssertEqual(decoded.remyToolCalls[0].displayTitle, "google_search")
+        XCTAssertEqual(decoded.remyToolCalls[0].displayTitle, "Search the public docs")
         XCTAssertEqual(decoded.remyToolCalls[0].acpKind, "search")
         XCTAssertEqual(decoded.remyStatusLines, ["Working through sources", "Still working"])
         XCTAssertFalse(decoded.remyStatusLines.contains("google_search"))
@@ -1112,6 +1122,372 @@ final class ToolCallImageTests {
             return false
         }
         XCTAssertEqual(openCards.count, 1)
+    }
+
+    func testMergeToolCallsPreservesDistinctCallIDsWithSharedExecutionID() {
+        let sharedExec = "exec-shared-batch-eeeeeeeeeeee"
+        let calls = [
+            DecodedToolCall(
+                toolCallId: "call-alpha-11111111111",
+                toolExecutionId: sharedExec,
+                name: "Viewing file",
+                explanation: "查看 magpie 目录下的文件和子目录"
+            ),
+            DecodedToolCall(
+                toolCallId: "call-beta-222222222222",
+                toolExecutionId: sharedExec,
+                name: "Google Search",
+                explanation: ""
+            ),
+            DecodedToolCall(
+                toolCallId: "call-gamma-333333333333",
+                toolExecutionId: sharedExec,
+                name: "Connecting folders",
+                explanation: "解析 magpie 配置文件中的运营商列表（脱敏）"
+            ),
+        ]
+        let merged = DecodedMediaSupport.mergeToolCalls([], calls, cap: 128)
+        XCTAssertEqual(merged.map(\.toolCallId), [
+            "call-alpha-11111111111",
+            "call-beta-222222222222",
+            "call-gamma-333333333333",
+        ])
+        XCTAssertEqual(merged.map(\.displayTitle), [
+            "查看 magpie 目录下的文件和子目录",
+            "Google Search",
+            "解析 magpie 配置文件中的运营商列表（脱敏）",
+        ])
+
+        var updated = merged
+        updated[1] = DecodedToolCall(
+            toolCallId: "call-beta-222222222222",
+            toolExecutionId: sharedExec,
+            name: "Google Search",
+            summary: "Found docs",
+            explanation: ""
+        )
+        let afterUpdate = DecodedMediaSupport.mergeToolCalls(merged, [updated[1]], cap: 128)
+        XCTAssertEqual(afterUpdate.count, 3)
+        XCTAssertEqual(afterUpdate[1].displayTitle, "Found docs")
+        XCTAssertEqual(afterUpdate[0].displayTitle, "查看 magpie 目录下的文件和子目录")
+        XCTAssertEqual(afterUpdate[2].displayTitle, "解析 magpie 配置文件中的运营商列表（脱敏）")
+    }
+
+    func testTurnEngineDistinctToolCallsWithSharedExecutionID() {
+        let sharedExec = "exec-row-scope-ffffffffffffffff"
+        let engine = TurnEngine(thoughtPrefix: "thought-shared-exec", dbSettle: 0, dbCompleteSettle: 0)
+        let t3 = T3CodeTurnPresenter(turnTag: "shared-exec")
+        var sample = TurnObservation(markdown: "", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        sample.remyToolCalls = [
+            DecodedToolCall(
+                toolCallId: "call-view-aaaaaaaaaaaaa",
+                toolExecutionId: sharedExec,
+                name: "Viewing file",
+                explanation: "检查 config.json 结构和各运营商密钥数量"
+            ),
+            DecodedToolCall(
+                toolCallId: "call-search-bbbbbbbbbbbbb",
+                toolExecutionId: sharedExec,
+                name: "Google Search",
+                explanation: ""
+            ),
+            DecodedToolCall(
+                toolCallId: "call-connect-ccccccccccccc",
+                toolExecutionId: sharedExec,
+                name: "Connecting folders",
+                explanation: "连接工作区文件夹"
+            ),
+        ]
+        let out = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
+        let presented = t3.present(out.events, obsSeq: 1)
+        let opens = presented.events.compactMap { event -> (String, String, String)? in
+            if case .toolCall(let id, let title, let kind, _, let isUpdate, _, _, _) = event, !isUpdate {
+                return (id, title, kind)
+            }
+            return nil
+        }
+        XCTAssertEqual(opens.map(\.0), [
+            "call-view-aaaaaaaaaaaaa",
+            "call-search-bbbbbbbbbbbbb",
+            "call-connect-ccccccccccccc",
+        ])
+        XCTAssertEqual(opens.map(\.1), [
+            "检查 config.json 结构和各运营商密钥数量",
+            "Google Search",
+            "连接工作区文件夹",
+        ])
+        XCTAssertEqual(opens.map(\.2), ["read", "search", "other"])
+
+        let dup = engine.process(TurnEngineInput(observation: sample, obsSeq: 2, now: 2))
+        XCTAssertFalse(dup.events.contains { if case .toolCall = $0 { return true }; return false })
+    }
+
+    func testToolCallProvisionalUpgradeThenSiblingWithSharedExecutionID() {
+        let sharedExec = "exec-upgrade-sibling-gggggggggg"
+        let engine = TurnEngine(thoughtPrefix: "thought-prov-sibling", dbSettle: 0, dbCompleteSettle: 0)
+        let t3 = T3CodeTurnPresenter(turnTag: "prov-sibling")
+
+        var poll1 = TurnObservation(markdown: "", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        poll1.remyToolCalls = [
+            DecodedToolCall(toolExecutionId: sharedExec, name: "read_file", explanation: "Read config")
+        ]
+        let out1 = engine.process(TurnEngineInput(observation: poll1, obsSeq: 1, now: 1))
+        let id1 = t3.present(out1.events, obsSeq: 1).events.compactMap { event -> String? in
+            if case .toolCall(let id, _, _, _, let isUpdate, _, _, _) = event, !isUpdate { return id }
+            return nil
+        }
+        XCTAssertEqual(id1, [sharedExec])
+
+        var poll2 = poll1
+        poll2.remyToolCalls = [
+            DecodedToolCall(
+                toolCallId: "call_1-111111111111111",
+                toolExecutionId: sharedExec,
+                name: "read_file",
+                explanation: "Read config"
+            )
+        ]
+        let out2 = engine.process(TurnEngineInput(observation: poll2, obsSeq: 2, now: 2))
+        XCTAssertFalse(out2.events.contains(where: { if case .toolCall(_, let isUpdate, _, _) = $0, !isUpdate { return true }; return false }))
+        XCTAssertTrue(out2.events.contains(where: { if case .toolCall(_, let isUpdate, _, _) = $0, isUpdate { return true }; return false }))
+
+        var poll3 = poll2
+        poll3.remyToolCalls = poll2.remyToolCalls + [
+            DecodedToolCall(
+                toolCallId: "call_2-222222222222222",
+                toolExecutionId: sharedExec,
+                name: "run_command",
+                explanation: "运行诊断命令"
+            )
+        ]
+        let out3 = engine.process(TurnEngineInput(observation: poll3, obsSeq: 3, now: 3))
+        let presented3 = t3.present(out3.events, obsSeq: 3)
+        let newOpens = presented3.events.compactMap { event -> (String, String)? in
+            if case .toolCall(let id, let title, _, _, let isUpdate, _, _, _) = event, !isUpdate {
+                return (id, title)
+            }
+            return nil
+        }
+        XCTAssertEqual(newOpens.count, 1)
+        XCTAssertEqual(newOpens[0].0, "call_2-222222222222222")
+        XCTAssertEqual(newOpens[0].1, "运行诊断命令")
+
+        let allOpens = (t3.present(out1.events, obsSeq: 1).events + t3.present(out2.events, obsSeq: 2).events + presented3.events)
+            .compactMap { event -> String? in
+                if case .toolCall(let id, _, _, _, let isUpdate, _, _, _) = event, !isUpdate { return id }
+                return nil
+            }
+        XCTAssertEqual(allOpens, [sharedExec, "call_2-222222222222222"])
+    }
+
+    func testTurnEngineToolCallTitleUpdatesWhenExplanationArrives() {
+        let engine = TurnEngine(thoughtPrefix: "thought-title-cn", dbSettle: 0, dbCompleteSettle: 0)
+        let t3 = T3CodeTurnPresenter(turnTag: "title-cn")
+        var poll1 = TurnObservation(markdown: "", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        poll1.remyToolCalls = [
+            DecodedToolCall(toolCallId: "call-cn-title-111111111", name: "Google Search", explanation: "")
+        ]
+        _ = engine.process(TurnEngineInput(observation: poll1, obsSeq: 1, now: 1))
+
+        var poll2 = poll1
+        poll2.remyToolCalls = [
+            DecodedToolCall(
+                toolCallId: "call-cn-title-111111111",
+                name: "Google Search",
+                explanation: "搜索公开文档中的配置说明"
+            )
+        ]
+        let out2 = engine.process(TurnEngineInput(observation: poll2, obsSeq: 2, now: 2))
+        let updates = t3.present(out2.events, obsSeq: 2).events.compactMap { event -> String? in
+            if case .toolCall(_, let title, _, _, let isUpdate, _, _, _) = event, isUpdate { return title }
+            return nil
+        }
+        XCTAssertEqual(updates, ["搜索公开文档中的配置说明"])
+    }
+
+    func testTurnEngineClosedProvisionalExecDoesNotSwallowConcreteSibling() {
+        let sharedExec = "exec-closed-prov-hhhhhhhhhhhh"
+        let engine = TurnEngine(thoughtPrefix: "thought-closed-prov", dbSettle: 0, dbCompleteSettle: 0)
+        let t3 = T3CodeTurnPresenter(turnTag: "closed-prov")
+
+        var poll1 = TurnObservation(markdown: "", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        poll1.remyToolCalls = [
+            DecodedToolCall(toolExecutionId: sharedExec, name: "read_file", explanation: "Read config")
+        ]
+        _ = engine.process(TurnEngineInput(observation: poll1, obsSeq: 1, now: 1))
+
+        var poll2 = TurnObservation(markdown: "Answer starts", stopVisible: true, byteSize: 8, replyFromDB: true, dbCompletion: .streaming)
+        poll2.remyToolCalls = poll1.remyToolCalls
+        _ = engine.process(TurnEngineInput(observation: poll2, obsSeq: 2, now: 2))
+
+        var poll3 = poll2
+        poll3.remyToolCalls = [
+            DecodedToolCall(
+                toolCallId: "call_2-after-close-222222",
+                toolExecutionId: sharedExec,
+                name: "run_command",
+                explanation: "运行诊断命令"
+            )
+        ]
+        let out3 = engine.process(TurnEngineInput(observation: poll3, obsSeq: 3, now: 3))
+        let opens = t3.present(out3.events, obsSeq: 3).events.compactMap { event -> String? in
+            if case .toolCall(let id, _, _, _, let isUpdate, _, _, _) = event, !isUpdate { return id }
+            return nil
+        }
+        XCTAssertEqual(opens, ["call_2-after-close-222222"])
+    }
+
+    func testIncompatibleToolCallNamesPreventProvisionalHijack() {
+        let sharedExec = "exec-name-guard-iiiiiiiiiiii"
+        let engine = TurnEngine(thoughtPrefix: "thought-name-guard", dbSettle: 0, dbCompleteSettle: 0)
+        let t3 = T3CodeTurnPresenter(turnTag: "name-guard")
+
+        var poll1 = TurnObservation(markdown: "", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        poll1.remyToolCalls = [
+            DecodedToolCall(toolExecutionId: sharedExec, name: "Google Search", explanation: "")
+        ]
+        let out1 = engine.process(TurnEngineInput(observation: poll1, obsSeq: 1, now: 1))
+
+        var poll2 = poll1
+        poll2.remyToolCalls = poll1.remyToolCalls + [
+            DecodedToolCall(
+                toolCallId: "call-connect-guard-333333",
+                toolExecutionId: sharedExec,
+                name: "Connecting folders",
+                explanation: "连接工作区"
+            )
+        ]
+        let out2 = engine.process(TurnEngineInput(observation: poll2, obsSeq: 2, now: 2))
+        let presented2 = t3.present(out2.events, obsSeq: 2)
+        let opens2 = presented2.events.compactMap { event -> String? in
+            if case .toolCall(let id, _, _, _, let isUpdate, _, _, _) = event, !isUpdate { return id }
+            return nil
+        }
+        XCTAssertEqual(opens2, ["call-connect-guard-333333"])
+        let allIDs = (t3.present(out1.events, obsSeq: 1).events + presented2.events).compactMap { event -> String? in
+            if case .toolCall(let id, _, _, _, let isUpdate, _, _, _) = event, !isUpdate { return id }
+            return nil
+        }
+        XCTAssertEqual(Set(allIDs).count, 2)
+
+        let merged = DecodedMediaSupport.mergeToolCalls([], poll2.remyToolCalls, cap: 128)
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(Set(merged.map(\.name)), ["Google Search", "Connecting folders"])
+    }
+
+    func testMergeToolCallsConcreteThenEmptyStubMergesAndDropsAmbiguous() {
+        let sharedExec = "exec-reverse-merge-jjjjjjjjjj"
+        let call1 = DecodedToolCall(
+            toolCallId: "call_1-merge-1111111111",
+            toolExecutionId: sharedExec,
+            name: "read_file",
+            explanation: "Read"
+        )
+        let call2 = DecodedToolCall(
+            toolCallId: "call_2-merge-2222222222",
+            toolExecutionId: sharedExec,
+            name: "run_command",
+            explanation: "Run"
+        )
+        let stub = DecodedToolCall(toolExecutionId: sharedExec, name: "read_file", explanation: "Read more")
+
+        let mergedSingle = DecodedMediaSupport.mergeToolCalls([], [call1, stub], cap: 128)
+        XCTAssertEqual(mergedSingle.count, 1)
+        XCTAssertEqual(mergedSingle[0].toolCallId, "call_1-merge-1111111111")
+
+        let mergedAmbiguous = DecodedMediaSupport.mergeToolCalls([], [call1, call2, stub], cap: 128)
+        XCTAssertEqual(mergedAmbiguous.count, 2)
+        XCTAssertEqual(mergedAmbiguous.map(\.toolCallId), [
+            "call_1-merge-1111111111",
+            "call_2-merge-2222222222",
+        ])
+    }
+
+    func testTurnEngineConcreteThenEmptyStubMergesAndDropsAmbiguous() {
+        let sharedExec = "exec-reverse-engine-kkkkkkkkkk"
+        let engine = TurnEngine(thoughtPrefix: "thought-reverse", dbSettle: 0, dbCompleteSettle: 0)
+        let t3 = T3CodeTurnPresenter(turnTag: "reverse-engine")
+
+        let call1 = DecodedToolCall(
+            toolCallId: "call_1-eng-1111111111",
+            toolExecutionId: sharedExec,
+            name: "read_file",
+            explanation: "Read"
+        )
+        let call2 = DecodedToolCall(
+            toolCallId: "call_2-eng-2222222222",
+            toolExecutionId: sharedExec,
+            name: "run_command",
+            explanation: "Run"
+        )
+        var poll1 = TurnObservation(markdown: "", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        poll1.remyToolCalls = [call1]
+        _ = engine.process(TurnEngineInput(observation: poll1, obsSeq: 1, now: 1))
+
+        var poll2 = poll1
+        poll2.remyToolCalls = poll1.remyToolCalls + [
+            DecodedToolCall(toolExecutionId: sharedExec, name: "read_file", explanation: "Read more")
+        ]
+        let out2 = engine.process(TurnEngineInput(observation: poll2, obsSeq: 2, now: 2))
+        XCTAssertFalse(out2.events.contains(where: { if case .toolCall(_, let isUpdate, _, _) = $0, !isUpdate { return true }; return false }))
+
+        var poll3 = poll1
+        poll3.remyToolCalls = [call1, call2]
+        let out3 = engine.process(TurnEngineInput(observation: poll3, obsSeq: 3, now: 3))
+        let opens3 = t3.present(out3.events, obsSeq: 3).events.compactMap { event -> String? in
+            if case .toolCall(let id, _, _, _, let isUpdate, _, _, _) = event, !isUpdate { return id }
+            return nil
+        }
+        XCTAssertEqual(opens3, ["call_2-eng-2222222222"])
+
+        var poll4 = poll3
+        poll4.remyToolCalls = poll3.remyToolCalls + [
+            DecodedToolCall(toolExecutionId: sharedExec, name: "read_file", explanation: "ignored stub")
+        ]
+        let out4 = engine.process(TurnEngineInput(observation: poll4, obsSeq: 4, now: 4))
+        XCTAssertFalse(out4.events.contains(where: { if case .toolCall(_, let isUpdate, _, _) = $0, !isUpdate { return true }; return false }))
+    }
+
+    func testTurnEngineSameSnapshotProvisionalUpgradeAndSibling() {
+        let sharedExec = "exec-same-snap-llllllllllll"
+        let engine = TurnEngine(thoughtPrefix: "thought-same-snap", dbSettle: 0, dbCompleteSettle: 0)
+        let t3 = T3CodeTurnPresenter(turnTag: "same-snap")
+
+        var poll1 = TurnObservation(markdown: "", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        poll1.remyToolCalls = [
+            DecodedToolCall(toolExecutionId: sharedExec, name: "read_file", explanation: "Read config")
+        ]
+        _ = engine.process(TurnEngineInput(observation: poll1, obsSeq: 1, now: 1))
+
+        var poll2 = poll1
+        poll2.remyToolCalls = [
+            DecodedToolCall(
+                toolCallId: "call_1-snap-1111111111",
+                toolExecutionId: sharedExec,
+                name: "read_file",
+                explanation: "Read config"
+            ),
+            DecodedToolCall(
+                toolCallId: "call_2-snap-2222222222",
+                toolExecutionId: sharedExec,
+                name: "run_command",
+                explanation: "运行诊断"
+            ),
+        ]
+        let out2 = engine.process(TurnEngineInput(observation: poll2, obsSeq: 2, now: 2))
+        let presented = t3.present(out2.events, obsSeq: 2)
+        let newOpens = presented.events.compactMap { event -> String? in
+            if case .toolCall(let id, _, _, _, let isUpdate, _, _, _) = event, !isUpdate { return id }
+            return nil
+        }
+        XCTAssertEqual(newOpens, ["call_2-snap-2222222222"])
+        let upgradeUpdates = presented.events.filter { event in
+            if case .toolCall(let id, _, _, _, let isUpdate, _, _, _) = event {
+                return isUpdate && (id == sharedExec || id == "call_1-snap-1111111111")
+            }
+            return false
+        }
+        XCTAssertEqual(upgradeUpdates.count, 1)
     }
 
     func testStreamingImageDoesNotCompleteToolsEarly() {
@@ -2315,12 +2691,11 @@ private final class ImageExportTurnDriver: AgentDriver {
             )
         }
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true
@@ -2391,12 +2766,11 @@ private final class SlowCancelImageExportDriver: AgentDriver {
             Thread.sleep(forTimeInterval: 0.01)
         }
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true
@@ -2486,12 +2860,11 @@ private final class RotatingURLImageDriver: AgentDriver {
             )
         }
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true
@@ -2556,12 +2929,11 @@ private final class FailedThenFallbackImageDriver: AgentDriver {
         exportCalls += 1
         return nil
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true
@@ -2658,12 +3030,11 @@ private final class PhasedImageExportDriver: AgentDriver {
             )
         }
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true

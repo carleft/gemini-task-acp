@@ -11,35 +11,45 @@ extension LiveGeminiAXDriver {
         var anchor: AXUIElement
     }
 
-    func resolveToolImpl(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolImpl(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         preservingFocus("resolveToolImpl", settleMs: 40) {
-            guard let app = GeminiAX.runningApplication() else { return false }
-            guard let (application, window) = cachedWindow(for: app) else { return false }
-            if let chatUUID, !activeChatMatchesForExport(chatUUID, in: window) { return false }
+            guard let app = GeminiAX.runningApplication() else { return .failure("no-app") }
+            guard let (application, window) = cachedWindow(for: app) else { return .failure("no-window") }
+            if let chatUUID, !activeChatMatchesForExport(chatUUID, in: window) {
+                return .failure("chat-mismatch")
+            }
             let sidebar = cachedSidebarContainer(in: window)
             let content = cachedContentContainer(in: window)
-            let skip = [content, sidebar].compactMap { $0 }
-            var found: [ToolCard] = []
+            let overlaySkip = ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
+            let contentSkip = ToolCardTraversal.contentScanSkip(content: content, sidebar: sidebar)
+            var sheetFound: [ToolCard] = []
+            var contentFound: [ToolCard] = []
+            var overlayFound: [ToolCard] = []
             if let sheet = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
-                collectCards(sheet, depth: 0, skip: skip, expected: expected, into: &found)
+                collectCards(sheet, depth: 0, skip: overlaySkip, expected: expected, into: &sheetFound)
             }
-            if found.isEmpty {
-                collectCards(content, depth: 0, skip: skip, expected: expected, into: &found)
-                collectWindowOverlayCards(
-                    window,
-                    content: content,
-                    sidebar: sidebar,
-                    skip: skip,
-                    expected: expected,
-                    into: &found
-                )
+            if sheetFound.isEmpty {
+                collectCards(content, depth: 0, skip: contentSkip, expected: expected, into: &contentFound)
+                if !axSame(content, window) {
+                    collectWindowOverlayCards(
+                        window,
+                        sidebar: sidebar,
+                        skip: overlaySkip,
+                        expected: expected,
+                        into: &overlayFound
+                    )
+                }
             }
-            guard let card = selectToolCard(from: found, expected: expected) else { return false }
+            let found = sheetFound + contentFound + overlayFound
+            guard let card = selectToolCard(from: found, expected: expected) else {
+                let detail = "card-not-found:s\(sheetFound.count)/c\(contentFound.count)/o\(overlayFound.count)"
+                return .failure(detail)
+            }
             let button = allow ? card.allow : card.deny
-            guard let button else { return false }
-            guard axPress(button) == .success else { return false }
+            guard let button else { return .failure("missing-button") }
+            guard axPress(button) == .success else { return .failure("ax-press-failed") }
             pressDecisionSheet(application: application, allow: allow, expected: expected)
-            return true
+            return .success
         }
     }
 
@@ -90,15 +100,15 @@ extension LiveGeminiAXDriver {
     func findToolCard(in window: AXUIElement, expected: ApprovalRequest? = nil) -> ToolCard? {
         let content = cachedContentContainer(in: window)
         let sidebar = cachedSidebarContainer(in: window)
-        let skip = overlaySkipElements(in: window)
+        let overlaySkip = ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
+        let contentSkip = ToolCardTraversal.contentScanSkip(content: content, sidebar: sidebar)
         var found: [ToolCard] = []
-        collectCards(content, depth: 0, skip: skip, expected: expected, into: &found)
+        collectCards(content, depth: 0, skip: contentSkip, expected: expected, into: &found)
         if !axSame(content, window) {
             collectWindowOverlayCards(
                 window,
-                content: content,
                 sidebar: sidebar,
-                skip: skip,
+                skip: overlaySkip,
                 expected: expected,
                 into: &found
             )
@@ -109,13 +119,12 @@ extension LiveGeminiAXDriver {
     private func overlaySkipElements(in window: AXUIElement) -> [AXUIElement] {
         let content = cachedContentContainer(in: window)
         let sidebar = cachedSidebarContainer(in: window)
-        return [content, sidebar].compactMap { $0 }
+        return ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
     }
 
     /// Window-level overlays outside the content pane, excluding the sidebar outline.
     private func collectWindowOverlayCards(
         _ window: AXUIElement,
-        content: AXUIElement,
         sidebar: AXUIElement?,
         skip: [AXUIElement],
         expected: ApprovalRequest?,
@@ -125,7 +134,6 @@ extension LiveGeminiAXDriver {
             if skip.contains(where: { axSame(child, $0) }) { continue }
             let role = axString(child, kAXRoleAttribute)
             if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { continue }
-            if let sidebar, axSame(child, sidebar) { continue }
             if role == "AXDialog" || role == "AXPopover" || role == "AXSheet" || role == "AXGroup" {
                 collectCards(child, depth: 0, skip: skip, expected: expected, into: &found)
             }
@@ -171,7 +179,7 @@ extension LiveGeminiAXDriver {
             }
         }
         guard allow != nil, deny != nil else { return nil }
-        let text = approvalText(element, depth: 0)
+        let text = GeminiUICatalog.stripUnicodeBidiFormatting(approvalText(element, depth: 0))
         let request = ToolConfirmation.parseApproval(text) ?? overlayConsentRequest(text)
         guard let request else { return nil }
         return ToolCard(request: request, allow: allow, deny: deny, anchor: element)
@@ -220,18 +228,22 @@ extension LiveGeminiAXDriver {
     }
 
     private func requestMatchesExpected(_ request: ApprovalRequest, expected: ApprovalRequest) -> Bool {
-        let expectedTitle = expected.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requestTitle = request.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        func norm(_ text: String) -> String {
+            GeminiUICatalog.stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let expectedTitle = norm(expected.title)
+        let requestTitle = norm(request.title)
         if !expectedTitle.isEmpty, requestTitle.contains(expectedTitle) || expectedTitle.contains(requestTitle) {
             return true
         }
-        let target = expected.target.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = norm(expected.target)
+        let requestTarget = norm(request.target)
         if !target.isEmpty {
-            if request.target == target || request.target.contains(target) || target.contains(request.target) {
+            if requestTarget == target || requestTarget.contains(target) || target.contains(requestTarget) {
                 return true
             }
             let base = (target as NSString).lastPathComponent
-            if !base.isEmpty, request.target.contains(base) || request.title.contains(base) {
+            if !base.isEmpty, requestTarget.contains(base) || requestTitle.contains(base) {
                 return true
             }
         }

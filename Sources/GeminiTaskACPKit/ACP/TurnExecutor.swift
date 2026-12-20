@@ -57,7 +57,8 @@ extension AcpSessionServer {
         control: TurnControl,
         adapter: ClientAdapter? = nil,
         attachments: [PromptAttachment] = [],
-        unhandledPromptBlocks: [UnhandledPromptBlock] = []
+        unhandledPromptBlocks: [UnhandledPromptBlock] = [],
+        approvalClickRetryPolicy: ApprovalClickRetryPolicy? = nil
     ) -> TurnOutcome {
         lock.lock()
         runningSessionId = record.sessionId
@@ -234,6 +235,8 @@ extension AcpSessionServer {
             imageExport.turnStartConversationImageCount = 0
         }
         var permissions = PermissionGate()
+        let clickRetryPolicy = approvalClickRetryPolicy ?? ApprovalClickRetryPolicy.from(environment: environment)
+        var approvalClick = ApprovalClickCoordinator(policy: clickRetryPolicy)
         var lastLog = Date.distantPast
         let turnTimeout = RuntimeConfig.turnTimeout(environment: environment)
         let errorGrace = RuntimeConfig.errorGrace(environment: environment)
@@ -242,31 +245,24 @@ extension AcpSessionServer {
         var lastSample = TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
         while deadline.map({ Date() < $0 }) ?? true {
             if control.isCancelled() {
-                _ = driver.stopConversation(chatUUID: chatUUID)
-                turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=client")
-                trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "client")
-                dispatch(
-                    output: engine.markStopped(reason: "client"),
+                return finishClientCancelTurn(
+                    driver: driver,
+                    chatUUID: chatUUID,
+                    engine: engine,
                     presenter: presenter,
-                    sessionId: stored.sessionId,
+                    stored: stored,
                     turnId: turnId,
                     obsSeq: obsSeq,
                     sample: lastSample,
                     trace: trace,
-                    chatUUID: chatUUID,
                     imageExport: imageExport,
                     control: control,
                     answerChunks: &answerChunks,
                     thoughtChunks: &thoughtChunks,
                     statusChunks: &statusChunks,
-                    reflows: &reflows
+                    reflows: &reflows,
+                    polls: polls
                 )
-                logEnd(
-                    trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "client",
-                    sample: nil, engine: engine, polls: polls, answerChunks: answerChunks,
-                    thoughtChunks: thoughtChunks, statusChunks: statusChunks, reflows: reflows
-                )
-                return .stop("cancelled")
             }
             let observeStarted = Date()
             let sample = driver.observation(chatUUID: chatUUID)
@@ -309,8 +305,15 @@ extension AcpSessionServer {
             if sample.error != nil {
                 let since = errorSince ?? Date()
                 if errorSince == nil { errorSince = since }
-                if Date().timeIntervalSince(since) >= errorGrace {
-                    _ = driver.stopConversation(chatUUID: chatUUID)
+                let diagnostic = sample.dbDiagnostic ?? ""
+                let bypassErrorGrace = diagnostic == "no-user-row-timeout"
+                    || diagnostic == "no-assistant-row-timeout"
+                    || diagnostic == "transient-timeout"
+                    || diagnostic == "hard-failure"
+                if bypassErrorGrace || Date().timeIntervalSince(since) >= errorGrace {
+                    if diagnostic != "no-user-row-timeout" {
+                        _ = driver.stopConversation(chatUUID: chatUUID)
+                    }
                     dispatch(
                         output: engine.markFailed(reason: "error"),
                         presenter: presenter,
@@ -362,29 +365,64 @@ extension AcpSessionServer {
                     statusChunks: &statusChunks,
                     reflows: &reflows
                 )
+                let pollNow = Date().timeIntervalSince1970
+                var skipDriverPollWait = false
                 if permissions.claim(approval) {
                     beginApproval()
                     defer { endApproval() }
                     switch requestPermission(sessionId: stored.sessionId, approval: approval, turnId: turnId, obsSeq: obsSeq, trace: trace) {
                     case .allow:
-                        let clicked = clickToolCard(
-                            driver: driver,
-                            chatUUID: chatUUID,
+                        if let failure = applyPermissionClick(
                             allow: true,
                             approval: approval,
-                            control: control
-                        )
-                        turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "click", fields: "decision=allow result=\(clicked)")
-                    case .reject:
-                        let clicked = clickToolCard(
+                            sample: sample,
+                            approvalClick: &approvalClick,
+                            permissions: &permissions,
+                            engine: engine,
+                            presenter: presenter,
+                            stored: &stored,
                             driver: driver,
                             chatUUID: chatUUID,
+                            control: control,
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            trace: trace,
+                            imageExport: imageExport,
+                            answerChunks: &answerChunks,
+                            thoughtChunks: &thoughtChunks,
+                            statusChunks: &statusChunks,
+                            reflows: &reflows,
+                            polls: polls
+                        ) {
+                            return failure
+                        }
+                    case .reject:
+                        if let failure = applyPermissionClick(
                             allow: false,
                             approval: approval,
-                            control: control
-                        )
-                        turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "click", fields: "decision=reject result=\(clicked)")
+                            sample: sample,
+                            approvalClick: &approvalClick,
+                            permissions: &permissions,
+                            engine: engine,
+                            presenter: presenter,
+                            stored: &stored,
+                            driver: driver,
+                            chatUUID: chatUUID,
+                            control: control,
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            trace: trace,
+                            imageExport: imageExport,
+                            answerChunks: &answerChunks,
+                            thoughtChunks: &thoughtChunks,
+                            statusChunks: &statusChunks,
+                            reflows: &reflows,
+                            polls: polls
+                        ) {
+                            return failure
+                        }
                     case .cancelled:
+                        approvalClick.clearRetry()
                         _ = driver.stopConversation(chatUUID: chatUUID)
                         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=permission")
                         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "permission")
@@ -411,11 +449,133 @@ extension AcpSessionServer {
                         )
                         return .stop("cancelled")
                     }
-                    permissions.resolved(now: Date().timeIntervalSince1970, byteSize: sample.byteSize, answer: sample.markdown)
+                } else {
+                    switch approvalClick.pollAction(approval: approval, now: pollNow) {
+                    case .idle:
+                        break
+                    case .waitUntil(let retryDeadline):
+                        waitForApprovalClickRetry(
+                            until: retryDeadline,
+                            turnDeadline: deadline,
+                            driver: driver,
+                            control: control
+                        )
+                        if control.isCancelled() {
+                            return finishClientCancelTurn(
+                                driver: driver,
+                                chatUUID: chatUUID,
+                                engine: engine,
+                                presenter: presenter,
+                                stored: stored,
+                                turnId: turnId,
+                                obsSeq: obsSeq,
+                                sample: sample,
+                                trace: trace,
+                                imageExport: imageExport,
+                                control: control,
+                                answerChunks: &answerChunks,
+                                thoughtChunks: &thoughtChunks,
+                                statusChunks: &statusChunks,
+                                reflows: &reflows,
+                                polls: polls
+                            )
+                        }
+                        skipDriverPollWait = true
+                    case .retryClick(let allow):
+                        beginApproval()
+                        defer { endApproval() }
+                        let resolve = clickToolCard(
+                            driver: driver,
+                            chatUUID: chatUUID,
+                            allow: allow,
+                            approval: approval,
+                            control: control,
+                            policy: approvalClick.policy
+                        )
+                        if control.isCancelled() {
+                            return finishClientCancelTurn(
+                                driver: driver,
+                                chatUUID: chatUUID,
+                                engine: engine,
+                                presenter: presenter,
+                                stored: stored,
+                                turnId: turnId,
+                                obsSeq: obsSeq,
+                                sample: sample,
+                                trace: trace,
+                                imageExport: imageExport,
+                                control: control,
+                                answerChunks: &answerChunks,
+                                thoughtChunks: &thoughtChunks,
+                                statusChunks: &statusChunks,
+                                reflows: &reflows,
+                                polls: polls
+                            )
+                        }
+                        logPermissionClick(
+                            allow: allow,
+                            resolve: resolve,
+                            turnId: turnId,
+                            obsSeq: obsSeq
+                        )
+                        let nowAfterClick = Date().timeIntervalSince1970
+                        if resolve.ok {
+                            approvalClick.recordSuccessfulClick()
+                            permissions.resolved(
+                                now: nowAfterClick,
+                                byteSize: sample.byteSize,
+                                answer: sample.markdown
+                            )
+                        } else {
+                            let action = approvalClick.recordRetryClickFailure(now: nowAfterClick)
+                            if case .failTurn(let message) = action {
+                                return permissionClickTurnFailure(
+                                    message: message,
+                                    engine: engine,
+                                    presenter: presenter,
+                                    stored: &stored,
+                                    turnId: turnId,
+                                    obsSeq: obsSeq,
+                                    sample: sample,
+                                    trace: trace,
+                                    chatUUID: chatUUID,
+                                    imageExport: imageExport,
+                                    control: control,
+                                    answerChunks: &answerChunks,
+                                    thoughtChunks: &thoughtChunks,
+                                    statusChunks: &statusChunks,
+                                    reflows: &reflows,
+                                    polls: polls
+                                )
+                            }
+                        }
+                    case .failTurn(let message):
+                        return permissionClickTurnFailure(
+                            message: message,
+                            engine: engine,
+                            presenter: presenter,
+                            stored: &stored,
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            sample: sample,
+                            trace: trace,
+                            chatUUID: chatUUID,
+                            imageExport: imageExport,
+                            control: control,
+                            answerChunks: &answerChunks,
+                            thoughtChunks: &thoughtChunks,
+                            statusChunks: &statusChunks,
+                            reflows: &reflows,
+                            polls: polls
+                        )
+                    }
                 }
-                driver.waitForNextPoll(timeout: driver.pollInterval)
+                if !skipDriverPollWait {
+                    driver.waitForNextPoll(timeout: driver.pollInterval)
+                }
                 continue
             }
+            approvalClick.clearRetry()
             permissions.cardHidden()
             let interrupt: TurnInterrupt? = sample.waitingForInput ? .waitingForUser : nil
             let output = engine.process(TurnEngineInput(
@@ -862,24 +1022,231 @@ extension AcpSessionServer {
         }
     }
 
+    private func logPermissionClick(
+        allow: Bool,
+        resolve: ToolCardResolveResult,
+        turnId: String,
+        obsSeq: Int
+    ) {
+        let decision = allow ? "allow" : "reject"
+        var fields = "decision=\(decision) result=\(resolve.logResultToken)"
+        if !resolve.ok {
+            fields += " reason=\(resolve.reason)"
+        }
+        turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "click", fields: fields)
+    }
+
+    private func applyPermissionClick(
+        allow: Bool,
+        approval: ApprovalRequest,
+        sample: TurnObservation,
+        approvalClick: inout ApprovalClickCoordinator,
+        permissions: inout PermissionGate,
+        engine: TurnEngine,
+        presenter: TurnPresenter,
+        stored: inout SessionRecord,
+        driver: AgentDriver,
+        chatUUID: String,
+        control: TurnControl,
+        turnId: String,
+        obsSeq: Int,
+        trace: TurnTrace,
+        imageExport: ImageExportTurnState,
+        answerChunks: inout Int,
+        thoughtChunks: inout Int,
+        statusChunks: inout Int,
+        reflows: inout Int,
+        polls: Int
+    ) -> TurnOutcome? {
+        let resolve = clickToolCard(
+            driver: driver,
+            chatUUID: chatUUID,
+            allow: allow,
+            approval: approval,
+            control: control,
+            policy: approvalClick.policy
+        )
+        if control.isCancelled() {
+            return finishClientCancelTurn(
+                driver: driver,
+                chatUUID: chatUUID,
+                engine: engine,
+                presenter: presenter,
+                stored: stored,
+                turnId: turnId,
+                obsSeq: obsSeq,
+                sample: sample,
+                trace: trace,
+                imageExport: imageExport,
+                control: control,
+                answerChunks: &answerChunks,
+                thoughtChunks: &thoughtChunks,
+                statusChunks: &statusChunks,
+                reflows: &reflows,
+                polls: polls
+            )
+        }
+        logPermissionClick(allow: allow, resolve: resolve, turnId: turnId, obsSeq: obsSeq)
+        let nowAfterClick = Date().timeIntervalSince1970
+        if resolve.ok {
+            approvalClick.recordSuccessfulClick()
+            permissions.resolved(now: nowAfterClick, byteSize: sample.byteSize, answer: sample.markdown)
+            return nil
+        }
+        approvalClick.recordFirstClickFailure(approval: approval, allow: allow, now: nowAfterClick)
+        if approvalClick.retry?.exhausted(policy: approvalClick.policy) == true {
+            let decision = allow ? "allow" : "deny"
+            let rounds = approvalClick.retry?.completedPollRounds ?? 1
+            let message = "failed to click the \(decision) button in Gemini.app after \(rounds) attempt(s); try clicking it manually in Gemini.app"
+            StderrLog.write("ax: resolveToolCard failed reason=\(resolve.reason) kind=\(approval.kind)")
+            return permissionClickTurnFailure(
+                message: message,
+                engine: engine,
+                presenter: presenter,
+                stored: &stored,
+                turnId: turnId,
+                obsSeq: obsSeq,
+                sample: sample,
+                trace: trace,
+                chatUUID: chatUUID,
+                imageExport: imageExport,
+                control: control,
+                answerChunks: &answerChunks,
+                thoughtChunks: &thoughtChunks,
+                statusChunks: &statusChunks,
+                reflows: &reflows,
+                polls: polls
+            )
+        }
+        StderrLog.write("ax: resolveToolCard will retry reason=\(resolve.reason) kind=\(approval.kind)")
+        return nil
+    }
+
+    private func finishClientCancelTurn(
+        driver: AgentDriver,
+        chatUUID: String,
+        engine: TurnEngine,
+        presenter: TurnPresenter,
+        stored: SessionRecord,
+        turnId: String,
+        obsSeq: Int,
+        sample: TurnObservation,
+        trace: TurnTrace,
+        imageExport: ImageExportTurnState,
+        control: TurnControl,
+        answerChunks: inout Int,
+        thoughtChunks: inout Int,
+        statusChunks: inout Int,
+        reflows: inout Int,
+        polls: Int
+    ) -> TurnOutcome {
+        _ = driver.stopConversation(chatUUID: chatUUID)
+        turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=client")
+        trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "client")
+        dispatch(
+            output: engine.markStopped(reason: "client"),
+            presenter: presenter,
+            sessionId: stored.sessionId,
+            turnId: turnId,
+            obsSeq: obsSeq,
+            sample: sample,
+            trace: trace,
+            chatUUID: chatUUID,
+            imageExport: imageExport,
+            control: control,
+            answerChunks: &answerChunks,
+            thoughtChunks: &thoughtChunks,
+            statusChunks: &statusChunks,
+            reflows: &reflows
+        )
+        logEnd(
+            trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "client",
+            sample: sample, engine: engine, polls: polls, answerChunks: answerChunks,
+            thoughtChunks: thoughtChunks, statusChunks: statusChunks, reflows: reflows
+        )
+        return .stop("cancelled")
+    }
+
+    private func permissionClickTurnFailure(
+        message: String,
+        engine: TurnEngine,
+        presenter: TurnPresenter,
+        stored: inout SessionRecord,
+        turnId: String,
+        obsSeq: Int,
+        sample: TurnObservation,
+        trace: TurnTrace,
+        chatUUID: String,
+        imageExport: ImageExportTurnState,
+        control: TurnControl,
+        answerChunks: inout Int,
+        thoughtChunks: inout Int,
+        statusChunks: inout Int,
+        reflows: inout Int,
+        polls: Int
+    ) -> TurnOutcome {
+        dispatch(
+            output: engine.markFailed(reason: "permission-click"),
+            presenter: presenter,
+            sessionId: stored.sessionId,
+            turnId: turnId,
+            obsSeq: obsSeq,
+            sample: sample,
+            trace: trace,
+            chatUUID: chatUUID,
+            imageExport: imageExport,
+            control: control,
+            answerChunks: &answerChunks,
+            thoughtChunks: &thoughtChunks,
+            statusChunks: &statusChunks,
+            reflows: &reflows
+        )
+        trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: "permission-click")
+        logEnd(
+            trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "permission-click",
+            sample: sample, engine: engine, polls: polls, answerChunks: answerChunks,
+            thoughtChunks: thoughtChunks, statusChunks: statusChunks, reflows: reflows
+        )
+        return .failure(message)
+    }
+
+    private func waitForApprovalClickRetry(
+        until retryDeadline: TimeInterval,
+        turnDeadline: Date?,
+        driver: AgentDriver,
+        control: TurnControl
+    ) {
+        while Date().timeIntervalSince1970 < retryDeadline {
+            if turnDeadline.map({ Date() >= $0 }) == true { return }
+            if control.isCancelled() { return }
+            let remaining = retryDeadline - Date().timeIntervalSince1970
+            driver.waitForNextPoll(timeout: min(0.1, max(0, remaining)))
+            if control.isCancelled() { return }
+        }
+    }
+
     private func clickToolCard(
         driver: AgentDriver,
         chatUUID: String,
         allow: Bool,
         approval: ApprovalRequest,
-        control: TurnControl
-    ) -> Bool {
-        for attempt in 0..<3 {
-            if control.isCancelled() { return false }
-            if driver.resolveToolCard(chatUUID: chatUUID, allow: allow, expected: approval) {
-                return true
-            }
-            if attempt < 2 {
-                Thread.sleep(forTimeInterval: 0.3)
+        control: TurnControl,
+        policy: ApprovalClickRetryPolicy
+    ) -> ToolCardResolveResult {
+        let attempts = max(1, policy.intraRoundAttempts)
+        var last = ToolCardResolveResult.failure("card-not-found")
+        for attempt in 0..<attempts {
+            if control.isCancelled() { return .failure("cancelled") }
+            let resolve = driver.resolveToolCard(chatUUID: chatUUID, allow: allow, expected: approval)
+            if resolve.ok { return resolve }
+            last = resolve
+            if attempt + 1 < attempts, policy.intraRoundDelay > 0 {
+                Thread.sleep(forTimeInterval: policy.intraRoundDelay)
+                if control.isCancelled() { return .failure("cancelled") }
             }
         }
-        StderrLog.write("ax: resolveToolCard failed after 3 attempts kind=\(approval.kind)")
-        return false
+        StderrLog.write("ax: resolveToolCard failed after \(attempts) intra-round attempts kind=\(approval.kind) reason=\(last.reason)")
+        return last
     }
 
     private func dispatch(
@@ -1499,7 +1866,20 @@ extension AcpSessionServer {
         fingerprintParts.append(String(sample.documentArtifacts.count))
         fingerprintParts.append(String(sample.webSources.count))
         fingerprintParts.append(Self.unhandledFieldToken(sample.unhandledMessageTreeFields))
+        let diagLabel = diagnostic.flatMap { value -> String? in
+            value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
+        } ?? "-"
+        fingerprintParts.append(diagLabel)
         let fingerprint = fingerprintParts.joined(separator: "|")
+        let diagToken: String
+        if diagLabel != "-",
+           diagLabel.unicodeScalars.allSatisfy({
+               !CharacterSet.whitespacesAndNewlines.contains($0) && $0 != "="
+           }) {
+            diagToken = diagLabel
+        } else {
+            diagToken = "-"
+        }
         let changed = fingerprint != lastFingerprint
         if !first && !changed && sample.error == nil { return }
         lastFingerprint = fingerprint
@@ -1508,7 +1888,7 @@ extension AcpSessionServer {
             turnId: turnId,
             obsSeq: obsSeq,
             event: "db_change",
-            fields: "changed=\(changed || first ? 1 : 0) src=\(source) pk=\(pk) opt=\(opt) idx=\(idx) rows=\(rows) act=\(sample.activityBlockCount) stop=\(sample.stopVisible ? 1 : 0) comp=\(sample.dbCompletion.label) signal=\(TurnTrace.completionSignal(sample)) deliv=\(deliv) goal=\(sample.goalStatus.label) answerLen=\(sample.markdown.count) thLen=\(sample.thoughtText.count) remyLines=\(sample.remyStatusLines.count) remyChars=\(remyChars) tools=\(sample.remyToolCalls.count) images=\(sample.generatedImages.count) actionCards=\(sample.actionCards.count) pendingCard=\(sample.pendingActionCard == nil ? 0 : 1) consent=\(sample.hasToolConsentBlock ? 1 : 0) elicit=\(sample.hasElicitationsBlock ? 1 : 0) wait=\(sample.waitingForInput ? 1 : 0) err=\(sample.error == nil ? 0 : 1) f52=\(sample.followUpSuggestions?.items.count ?? 0) f61=\(sample.documentArtifacts.count) sources=\(sample.webSources.count) unkF19=\(Self.unhandledFieldToken(sample.unhandledMessageTreeFields))"
+            fields: "changed=\(changed || first ? 1 : 0) src=\(source) diag=\(diagToken) pk=\(pk) opt=\(opt) idx=\(idx) rows=\(rows) act=\(sample.activityBlockCount) stop=\(sample.stopVisible ? 1 : 0) comp=\(sample.dbCompletion.label) signal=\(TurnTrace.completionSignal(sample)) deliv=\(deliv) goal=\(sample.goalStatus.label) answerLen=\(sample.markdown.count) thLen=\(sample.thoughtText.count) remyLines=\(sample.remyStatusLines.count) remyChars=\(remyChars) tools=\(sample.remyToolCalls.count) images=\(sample.generatedImages.count) actionCards=\(sample.actionCards.count) pendingCard=\(sample.pendingActionCard == nil ? 0 : 1) consent=\(sample.hasToolConsentBlock ? 1 : 0) elicit=\(sample.hasElicitationsBlock ? 1 : 0) wait=\(sample.waitingForInput ? 1 : 0) err=\(sample.error == nil ? 0 : 1) f52=\(sample.followUpSuggestions?.items.count ?? 0) f61=\(sample.documentArtifacts.count) sources=\(sample.webSources.count) unkF19=\(Self.unhandledFieldToken(sample.unhandledMessageTreeFields))"
         )
     }
 

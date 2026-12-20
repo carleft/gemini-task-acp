@@ -49,15 +49,17 @@ public struct DecodedToolCall: Equatable, Sendable {
         if !call.isEmpty { return call }
         let execution = toolExecutionId.trimmingCharacters(in: .whitespacesAndNewlines)
         if !execution.isEmpty { return execution }
-        let seed = [name, summary, explanation, action, phaseId, String(toolCallType)]
-            .joined(separator: "\u{1f}")
-        return "fallback:" + DecodedMediaSupport.sha256Hex16(Data(seed.utf8))
+        return "fallback:" + DecodedMediaSupport.sha256Hex16(
+            Data(DecodedMediaSupport.toolCallFallbackSeed(for: self).utf8)
+        )
     }
 
-    /// Prefer summary, then name, then explanation.
+    /// Prefer summary, then explanation, then generic tool name.
     public var displayTitle: String {
-        if let value = DecodedMediaSupport.firstNonEmpty([summary, name, explanation]) {
-            return value
+        for candidate in [summary, explanation, name] {
+            if let value = DecodedMediaSupport.sanitizedDisplayLine(candidate) {
+                return value
+            }
         }
         return "Tool call"
     }
@@ -273,7 +275,7 @@ public struct DecodedFollowUpSuggestions: Equatable, Sendable {
     }
 }
 
-/// Canvas / interactive HTML / document artifact from `f19.f1.f61`.
+/// Canvas / interactive HTML / SVG / document artifact from `f19.f1.f61`, `f19.f1.f62`, and top-level `f38`.
 public struct DecodedDocumentArtifact: Equatable, Sendable {
     public var artifactID: String
     public var title: String
@@ -284,6 +286,8 @@ public struct DecodedDocumentArtifact: Equatable, Sendable {
     public var statusCode: UInt64?
     public var hasJSONData: Bool
     public var dedupKey: String
+    public var fileExtension: String?
+    public var externalURL: String?
 
     public init(
         artifactID: String = "",
@@ -294,7 +298,9 @@ public struct DecodedDocumentArtifact: Equatable, Sendable {
         isHTML: Bool = false,
         statusCode: UInt64? = nil,
         hasJSONData: Bool = false,
-        dedupKey: String = ""
+        dedupKey: String = "",
+        fileExtension: String? = nil,
+        externalURL: String? = nil
     ) {
         self.artifactID = artifactID
         self.title = title
@@ -305,6 +311,8 @@ public struct DecodedDocumentArtifact: Equatable, Sendable {
         self.statusCode = statusCode
         self.hasJSONData = hasJSONData
         self.dedupKey = dedupKey
+        self.fileExtension = fileExtension
+        self.externalURL = externalURL
     }
 }
 
@@ -403,10 +411,46 @@ enum DecodedMediaSupport {
 
     static func firstNonEmpty(_ candidates: [String]) -> String? {
         for candidate in candidates {
-            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
+            if let line = sanitizedDisplayLine(candidate) { return line }
         }
         return nil
+    }
+
+    /// Single-line title text: trim edges, strip bidi controls, and collapse internal whitespace.
+    static func sanitizedDisplayLine(_ raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        trimmed = String(trimmed.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            if v == 0x061C { return false }
+            if (0x200E...0x200F).contains(v) { return false }
+            if (0x202A...0x202E).contains(v) { return false }
+            if (0x2066...0x2069).contains(v) { return false }
+            return true
+        })
+        guard !trimmed.isEmpty else { return nil }
+        let collapsed = trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return collapsed.isEmpty ? nil : collapsed
+    }
+
+    static func toolCallFallbackSeed(for call: DecodedToolCall) -> String {
+        let permNS = call.permissionNamespace?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let permName = call.permissionName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let urls = call.sourceURLs.joined(separator: "\u{1e}")
+        return [
+            call.name, call.summary, call.explanation, call.action, call.phaseId,
+            String(call.toolCallType), permNS, permName, urls,
+        ].joined(separator: "\u{1f}")
+    }
+
+    static func toolCallFallbackKey(for call: DecodedToolCall) -> String {
+        "fb:\(sha256Hex16(Data(toolCallFallbackSeed(for: call).utf8)))"
+    }
+
+    static func compatibleToolCallNames(_ left: String, _ right: String) -> Bool {
+        let a = left.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = right.trimmingCharacters(in: .whitespacesAndNewlines)
+        if a.isEmpty || b.isEmpty { return true }
+        return a.caseInsensitiveCompare(b) == .orderedSame
     }
 
     static func boundedAlt(_ raw: String?) -> String? {
@@ -562,6 +606,75 @@ enum DecodedMediaSupport {
         return false
     }
 
+    /// Returns true when the payload's root element is `<svg>` (not an HTML page embedding an inline `<svg>`).
+    static func looksLikeSVG(_ raw: String) -> Bool {
+        if looksLikeHTML(raw) { return false }
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("<?xml") {
+            if let close = trimmed.range(of: "?>") {
+                trimmed = trimmed[close.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        while trimmed.hasPrefix("<!--") {
+            guard let close = trimmed.range(of: "-->") else { break }
+            trimmed = trimmed[close.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lowered = trimmed.lowercased()
+        guard lowered.hasPrefix("<svg") else { return false }
+        if lowered.count == 4 { return true }
+        let next = lowered[lowered.index(lowered.startIndex, offsetBy: 4)]
+        return next == ">" || next == "/" || next.isWhitespace
+    }
+
+    /// Strips a single outer triple-backtick markdown fence if present (fallback for fenced Canvas fields).
+    static func stripOuterCodeFence(_ raw: String) -> (content: String, language: String?) {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lang: String?
+        let body: String
+        if trimmed.hasPrefix("```"),
+           let firstNewline = trimmed.firstIndex(of: "\n") {
+            let infoLine = trimmed[trimmed.index(trimmed.startIndex, offsetBy: 3)..<firstNewline]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let langToken = infoLine.split(whereSeparator: \.isWhitespace).first.map(String.init)
+            lang = (langToken?.isEmpty == false) ? langToken : nil
+            body = String(trimmed[trimmed.index(after: firstNewline)...])
+        } else {
+            return (raw, nil)
+        }
+        var withoutFence = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard withoutFence.hasSuffix("```") else {
+            return (raw, nil)
+        }
+        withoutFence = String(withoutFence.dropLast(3))
+        if let lastNewline = withoutFence.lastIndex(of: "\n") {
+            let trailing = withoutFence[withoutFence.index(after: lastNewline)...]
+            guard trailing.trimmingCharacters(in: .whitespaces).isEmpty else {
+                return (raw, nil)
+            }
+            withoutFence = String(withoutFence[..<lastNewline])
+        }
+        withoutFence = withoutFence.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !withoutFence.isEmpty else { return (raw, nil) }
+        return (withoutFence, lang)
+    }
+
+    /// Extracts a raw extension suffix from a simple filename/artifact ID with no path separators.
+    static func extensionFromFilename(_ name: String) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(".."),
+              let dot = trimmed.lastIndex(of: ".") else {
+            return nil
+        }
+        let after = trimmed[trimmed.index(after: dot)...]
+        return after.isEmpty ? nil : String(after)
+    }
+
     static func escapeMarkdownLinkTitle(_ title: String) -> String {
         title
             .replacingOccurrences(of: "\\", with: "\\\\")
@@ -608,22 +721,121 @@ enum DecodedMediaSupport {
     ) -> [DecodedDocumentArtifact] {
         var order: [String] = []
         var byKey: [String: DecodedDocumentArtifact] = [:]
+        var keyByTitleStub: [String: String] = [:]
+
+        func canonicalKey(for artifact: DecodedDocumentArtifact) -> String {
+            let trimmedID = artifact.artifactID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedID.isEmpty { return trimmedID }
+            let trimmedKey = artifact.dedupKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty { return trimmedKey }
+            return documentArtifactDedupKey(
+                artifactID: artifact.artifactID,
+                title: artifact.title,
+                inlineContent: artifact.inlineContent
+            )
+        }
+
         for artifact in existing + incoming {
-            let key = artifact.dedupKey.isEmpty
-                ? documentArtifactDedupKey(
-                    artifactID: artifact.artifactID,
-                    title: artifact.title,
-                    inlineContent: artifact.inlineContent
-                )
-                : artifact.dedupKey
-            if byKey[key] != nil {
-                byKey[key] = artifact
+            let rawKey = canonicalKey(for: artifact)
+            let trimmedID = artifact.artifactID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedTitle = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isEmptyStub = artifact.inlineContent.isEmpty
+
+            let matchedKey: String?
+            if byKey[rawKey] != nil {
+                matchedKey = rawKey
+            } else if isEmptyStub && trimmedID.isEmpty && !trimmedTitle.isEmpty,
+                      let existingKey = order.first(where: { key in
+                          guard let candidate = byKey[key] else { return false }
+                          return candidate.title.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedTitle
+                      }) {
+                matchedKey = existingKey
+            } else if isEmptyStub && trimmedID.isEmpty && !trimmedTitle.isEmpty,
+                      let stubKey = keyByTitleStub[trimmedTitle],
+                      byKey[stubKey] != nil {
+                matchedKey = stubKey
+            } else {
+                matchedKey = nil
+            }
+
+            if let targetKey = matchedKey, let current = byKey[targetKey] {
+                let merged = mergeSingleDocumentArtifact(existing: current, incoming: artifact)
+                let newKey = canonicalKey(for: merged)
+                if newKey != targetKey, let idx = order.firstIndex(of: targetKey) {
+                    byKey.removeValue(forKey: targetKey)
+                    order[idx] = newKey
+                    byKey[newKey] = merged
+                } else {
+                    byKey[targetKey] = merged
+                }
+                if !trimmedTitle.isEmpty {
+                    keyByTitleStub.removeValue(forKey: trimmedTitle)
+                }
             } else if order.count < maxDocumentArtifacts {
-                order.append(key)
-                byKey[key] = artifact
+                order.append(rawKey)
+                byKey[rawKey] = artifact
+                if isEmptyStub && trimmedID.isEmpty && !trimmedTitle.isEmpty {
+                    keyByTitleStub[trimmedTitle] = rawKey
+                }
             }
         }
         return order.compactMap { byKey[$0] }
+    }
+
+    private static func documentContentPreferenceScore(_ content: String) -> Int {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        var score = trimmed.utf8.count
+        if trimmed.contains("```") { score -= 100_000 }
+        return score
+    }
+
+    private static func mergeSingleDocumentArtifact(
+        existing: DecodedDocumentArtifact,
+        incoming: DecodedDocumentArtifact
+    ) -> DecodedDocumentArtifact {
+        let incomingHasContent = !incoming.inlineContent.isEmpty
+        let existingHasContent = !existing.inlineContent.isEmpty
+        let incomingScore = documentContentPreferenceScore(incoming.inlineContent)
+        let existingScore = documentContentPreferenceScore(existing.inlineContent)
+        let preferIncomingContent: Bool
+        if incomingHasContent && existingHasContent {
+            preferIncomingContent = incomingScore > existingScore
+        } else {
+            preferIncomingContent = incomingHasContent || !existingHasContent
+        }
+        let content = preferIncomingContent ? incoming.inlineContent : existing.inlineContent
+        let byteCount = preferIncomingContent
+            ? (incoming.contentByteCount > 0 ? incoming.contentByteCount : content.utf8.count)
+            : (existing.contentByteCount > 0 ? existing.contentByteCount : content.utf8.count)
+        let isHTML = preferIncomingContent ? incoming.isHTML : existing.isHTML
+        let artifactID = firstNonEmpty([incoming.artifactID, existing.artifactID]) ?? ""
+        let title = firstNonEmpty([incoming.title, existing.title]) ?? ""
+        let category = firstNonEmpty([incoming.category, existing.category]) ?? ""
+        let fileExtension = firstNonEmpty([incoming.fileExtension ?? "", existing.fileExtension ?? ""])
+        let externalURL = firstNonEmpty([incoming.externalURL ?? "", existing.externalURL ?? ""])
+        let statusCode = preferIncomingContent
+            ? (incoming.statusCode ?? existing.statusCode)
+            : (existing.statusCode ?? incoming.statusCode)
+        let hasJSONData = incoming.hasJSONData || existing.hasJSONData
+        let dedupKey = firstNonEmpty([
+            artifactID,
+            incoming.dedupKey,
+            existing.dedupKey,
+        ]) ?? documentArtifactDedupKey(artifactID: artifactID, title: title, inlineContent: content)
+        return DecodedDocumentArtifact(
+            artifactID: artifactID,
+            title: title,
+            category: category,
+            inlineContent: content,
+            contentByteCount: byteCount,
+            isHTML: isHTML,
+            statusCode: statusCode,
+            hasJSONData: hasJSONData,
+            dedupKey: dedupKey,
+            fileExtension: fileExtension,
+            externalURL: externalURL
+        )
     }
 
     static func mergeWebSources(
@@ -689,7 +901,8 @@ enum DecodedMediaSupport {
             return "fetch"
         }
         if blob.contains("read") || blob.contains("list_dir") || blob.contains("list")
-            || blob.contains("cat") || blob.contains("open_file") {
+            || blob.contains("cat") || blob.contains("open_file")
+            || blob.contains("viewing file") || blob.contains("view file") || blob.contains("view_file") {
             return "read"
         }
         if blob.contains("edit") || blob.contains("write") || blob.contains("update")
@@ -721,40 +934,118 @@ enum DecodedMediaSupport {
     }
 
     static func mergeToolCalls(_ existing: [DecodedToolCall], _ incoming: [DecodedToolCall], cap: Int) -> [DecodedToolCall] {
+        var acc = ToolCallMergeAccumulator(cap: cap)
+        for call in existing + incoming {
+            acc.ingest(call)
+        }
+        return acc.orderedCalls
+    }
+
+    /// Merge tool calls without aliasing distinct `tool_call_id`s on a shared `tool_execution_id`.
+    private struct ToolCallMergeAccumulator {
         var order: [String] = []
         var byID: [String: DecodedToolCall] = [:]
-        var aliases: [String: String] = [:]
-        func aliasKeys(_ call: DecodedToolCall) -> [String] {
-            var keys: [String] = []
-            let execution = call.toolExecutionId.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !execution.isEmpty { keys.append("exec:\(execution)") }
-            let toolID = call.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !toolID.isEmpty { keys.append("call:\(toolID)") }
-            let seed = [call.name, call.summary, call.explanation, call.action, call.phaseId, String(call.toolCallType)]
-                .joined(separator: "\u{1f}")
-            keys.append("fb:\(sha256Hex16(Data(seed.utf8)))")
-            return keys
+        var callAliases: [String: String] = [:]
+        var provisionalExec: [String: String] = [:]
+        var concreteExecOwners: [String: [String]] = [:]
+        var fallbackAliases: [String: String] = [:]
+        let cap: Int
+
+        var orderedCalls: [DecodedToolCall] {
+            order.compactMap { byID[$0] }
         }
-        func canonicalID(_ call: DecodedToolCall) -> String {
-            for key in aliasKeys(call) {
-                if let canon = aliases[key] { return canon }
+
+        mutating func ingest(_ call: DecodedToolCall) {
+            let toolID = call.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let execution = call.toolExecutionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let execKey = execution.isEmpty ? nil : "exec:\(execution)"
+
+            if !toolID.isEmpty {
+                if let canon = callAliases["call:\(toolID)"] {
+                    mergeInto(canon, call)
+                    return
+                }
+                if let execKey,
+                   let provCanon = provisionalExec[execKey],
+                   let existing = byID[provCanon],
+                   existing.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   DecodedMediaSupport.compatibleToolCallNames(existing.name, call.name) {
+                    mergeInto(provCanon, call)
+                    callAliases["call:\(toolID)"] = provCanon
+                    provisionalExec.removeValue(forKey: execKey)
+                    recordConcreteOwner(execKey: execKey, canon: provCanon)
+                    return
+                }
+                let canon = toolID
+                callAliases["call:\(toolID)"] = canon
+                if let execKey {
+                    recordConcreteOwner(execKey: execKey, canon: canon)
+                }
+                if let existing = byID[canon] {
+                    byID[canon] = existing.merging(call)
+                } else if order.count < cap {
+                    order.append(canon)
+                    byID[canon] = call
+                }
+                return
+            }
+
+            if let execKey {
+                if let provCanon = provisionalExec[execKey],
+                   let existing = byID[provCanon],
+                   DecodedMediaSupport.compatibleToolCallNames(existing.name, call.name) {
+                    mergeInto(provCanon, call)
+                    return
+                }
+                let owners = concreteExecOwners[execKey] ?? []
+                if owners.count == 1,
+                   let owner = owners.first,
+                   let existing = byID[owner],
+                   DecodedMediaSupport.compatibleToolCallNames(existing.name, call.name) {
+                    mergeInto(owner, call)
+                    return
+                }
+                if owners.count > 1 {
+                    return
+                }
+                let canon = execution
+                provisionalExec[execKey] = canon
+                if let existing = byID[canon] {
+                    byID[canon] = existing.merging(call)
+                } else if order.count < cap {
+                    order.append(canon)
+                    byID[canon] = call
+                }
+                return
+            }
+
+            let fb = DecodedMediaSupport.toolCallFallbackKey(for: call)
+            if let canon = fallbackAliases[fb] {
+                mergeInto(canon, call)
+                return
             }
             let canon = call.stableID
-            for key in aliasKeys(call) {
-                aliases[key] = canon
-            }
-            return canon
-        }
-        for call in existing + incoming {
-            let id = canonicalID(call)
-            if let current = byID[id] {
-                byID[id] = current.merging(call)
+            fallbackAliases[fb] = canon
+            if let existing = byID[canon] {
+                byID[canon] = existing.merging(call)
             } else if order.count < cap {
-                order.append(id)
-                byID[id] = call
+                order.append(canon)
+                byID[canon] = call
             }
         }
-        return order.compactMap { byID[$0] }
+
+        private mutating func mergeInto(_ canon: String, _ call: DecodedToolCall) {
+            guard let existing = byID[canon] else { return }
+            byID[canon] = existing.merging(call)
+        }
+
+        private mutating func recordConcreteOwner(execKey: String, canon: String) {
+            var owners = concreteExecOwners[execKey, default: []]
+            if !owners.contains(canon) {
+                owners.append(canon)
+            }
+            concreteExecOwners[execKey] = owners
+        }
     }
 
     static func localImageSlotKey(blockSource: String, blockOrdinal: Int, itemIndex: Int) -> String {

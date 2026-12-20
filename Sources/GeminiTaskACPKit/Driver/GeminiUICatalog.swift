@@ -4,8 +4,21 @@ import Foundation
 /// `zh_CN.lproj` `App.strings` / `Shared.strings` (there is no `.loctable`).
 /// Button matching stays exact so a title like `Allow access to AI?` is not an Allow button.
 enum GeminiUICatalog {
+    /// Strip Unicode bidi isolate/formatting characters Gemini.app wraps around folder names in AX text.
+    static func stripUnicodeBidiFormatting(_ text: String) -> String {
+        let filtered = text.unicodeScalars.filter { scalar in
+            switch scalar.value {
+            case 0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069:
+                return false
+            default:
+                return true
+            }
+        }
+        return String(String.UnicodeScalarView(filtered))
+    }
+
     static func parse(_ text: String) -> ApprovalRequest? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
         let lines = trimmed.split(whereSeparator: \.isNewline).map {
             String($0).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,6 +85,9 @@ enum GeminiUICatalog {
     }
 
     static func isAllow(id: String, title: String, description: String) -> Bool {
+        let id = stripUnicodeBidiFormatting(id)
+        let title = stripUnicodeBidiFormatting(title)
+        let description = stripUnicodeBidiFormatting(description)
         let folded = id.lowercased()
         let allowIDs = [
             "tab_stop_允许", "tab_stop_allow", "tab_stop_continue", "tab_stop_approve",
@@ -89,6 +105,9 @@ enum GeminiUICatalog {
     }
 
     static func isDeny(id: String, title: String, description: String) -> Bool {
+        let id = stripUnicodeBidiFormatting(id)
+        let title = stripUnicodeBidiFormatting(title)
+        let description = stripUnicodeBidiFormatting(description)
         let folded = id.lowercased()
         let denyIDs = [
             "tab_stop_拒绝", "tab_stop_deny", "tab_stop_取消", "tab_stop_cancel",
@@ -106,7 +125,7 @@ enum GeminiUICatalog {
 
     /// Drops trailing keyboard-shortcut hints such as `⌘↵` or `Esc` before allow/deny matching.
     static func stripButtonShortcut(_ raw: String) -> String {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = stripUnicodeBidiFormatting(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         let suffixes = ["⌘↵", "⌘↩", "⌘⏎", "⎋"]
         var changed = true
         while changed {
@@ -216,7 +235,7 @@ enum GeminiUICatalog {
             #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
             #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
         ]
-        let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
                   let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
@@ -227,10 +246,11 @@ enum GeminiUICatalog {
     }
 
     static func isFolderPrompt(_ text: String) -> Bool {
-        let folded = text.lowercased()
-        if folded.contains("connect folders") || text.contains("连接文件夹") { return true }
-        if folded.contains("allow access to") || text.contains("允许访问") { return true }
-        if folded.contains("following folder") || text.contains("以下文件夹") { return true }
+        let normalized = stripUnicodeBidiFormatting(text)
+        let folded = normalized.lowercased()
+        if folded.contains("connect folders") || normalized.contains("连接文件夹") { return true }
+        if folded.contains("allow access to") || normalized.contains("允许访问") { return true }
+        if folded.contains("following folder") || normalized.contains("以下文件夹") { return true }
         if folded.contains("see and control") && (folded.contains("complete your task") || folded.contains("folder")) {
             return true
         }
@@ -238,18 +258,19 @@ enum GeminiUICatalog {
     }
 
     static func folderTarget(_ text: String) -> String? {
-        let paths = absolutePaths(text)
+        let normalized = stripUnicodeBidiFormatting(text)
+        let paths = absolutePaths(normalized)
         if !paths.isEmpty { return paths.joined(separator: ", ") }
-        if let name = firstCapture(text, #"(?i)allow access to\s+([^?\n]+?)\s*[?？]"#), !isGenericFolderName(name) {
-            return name
+        if let name = firstCapture(normalized, #"(?i)allow access to\s+([^?\n]+?)\s*[?？]"#), !isGenericFolderName(name) {
+            return stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let name = firstCapture(text, #"(?i)see and control\s+(.+?)\s+to complete"#), !isGenericFolderName(name) {
-            return name
+        if let name = firstCapture(normalized, #"(?i)see and control\s+(.+?)\s+to complete"#), !isGenericFolderName(name) {
+            return stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let name = firstCapture(text, #"允许访问\s*([^：:\n?？]+)"#), !isGenericFolderName(name) {
-            return name
+        if let name = firstCapture(normalized, #"允许访问\s*([^：:\n?？]+)"#), !isGenericFolderName(name) {
+            return stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if isFolderPrompt(text) { return "folders" }
+        if isFolderPrompt(normalized) { return "folders" }
         return nil
     }
 

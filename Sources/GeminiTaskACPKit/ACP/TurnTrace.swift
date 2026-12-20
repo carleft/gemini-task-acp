@@ -181,6 +181,7 @@ final class TurnTrace {
         payload["f61"] = sample.documentArtifacts.count
         payload["sources"] = sample.webSources.count
         payload["unkF19"] = Self.unhandledFieldToken(sample.unhandledMessageTreeFields)
+        payload["dbDiagnostic"] = sample.dbDiagnostic ?? NSNull()
         dbImageCount = max(dbImageCount, sample.generatedImages.count)
         maxToolCallCount = max(maxToolCallCount, sample.remyToolCalls.count)
         writeLocked(payload)
@@ -652,6 +653,10 @@ final class TurnTrace {
     static func observationSource(_ sample: TurnObservation) -> String {
         let diagnostic = sample.dbDiagnostic ?? ""
         let pending = diagnostic == "no-new-row"
+            || diagnostic == "no-user-row"
+            || diagnostic == "no-user-row-timeout"
+            || diagnostic == "awaiting-assistant-row"
+            || diagnostic == "no-assistant-row-timeout"
             || diagnostic == "transient-error"
             || diagnostic == "invalid-baseline"
             || diagnostic == "hard-failure"

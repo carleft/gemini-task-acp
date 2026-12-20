@@ -10,6 +10,10 @@ final class RichMediaAndGuardTests {
         testUrlsInMarkdownCases()
         try testDocumentArtifactDecodePersistAndRender()
         try testDocumentArtifactStorePermissionsAndPrune()
+        try testCanvasArtifactF62AndF38DecodeMergeAndRender()
+        try testDocumentArtifactStoreExtensionWhitelistAndSVGPrune()
+        testDocumentArtifactSVGHintAndMIMEAlias()
+        testTurnEngineMergeStubToFullSVG()
         try testWebSourceDecodeFallbackAndRender()
         try testUnknownF19GuardAndKnownIgnoredFields()
         try testPresenterUnknownNoteDoesNotCorruptClientAnswer()
@@ -276,7 +280,7 @@ final class RichMediaAndGuardTests {
     }
 
     func testUnknownF19GuardAndKnownIgnoredFields() throws {
-        XCTAssertEqual(ChatMessageProto.handledMessageTreeFields, Set<UInt64>([2, 13, 21, 24, 52, 61]))
+        XCTAssertEqual(ChatMessageProto.handledMessageTreeFields, Set<UInt64>([2, 13, 21, 24, 52, 61, 62]))
         XCTAssertEqual(ChatMessageProto.knownIgnoredMessageTreeFields, Set<UInt64>([1, 3, 4, 5, 6, 10, 31, 33]))
 
         for ignored in ChatMessageProto.knownIgnoredMessageTreeFields.sorted() {
@@ -441,6 +445,211 @@ final class RichMediaAndGuardTests {
         XCTAssertTrue(kept <= DecodedMediaSupport.maxArtifactFiles + 1)
     }
 
+    func testCanvasArtifactF62AndF38DecodeMergeAndRender() throws {
+        let artifactID = "c_testcanvas_deadbeef_neon_sunset.svg"
+        let rawSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 500\"><circle cx=\"400\" cy=\"250\" r=\"100\"/></svg>"
+        let fencedSVG = "```svg\n\(rawSVG)\n```"
+        let externalURL = "https://gemini.google.com/app/testcanvasdeadbeef?canvas-id=testcanvas"
+
+        let stubTree = ChatMessageProto.encodeCanvasStubBlockForTesting(
+            artifactID: artifactID,
+            title: "Neon Sunset",
+            status: 1
+        )
+        let canvas = ChatMessageProto.encodeCanvasArtifactForTesting(
+            artifactID: artifactID,
+            language: "svg",
+            rawSource: rawSVG,
+            rawLanguage: "svg",
+            fencedF4: fencedSVG,
+            title: "Neon Sunset",
+            externalURL: externalURL,
+            fencedF15: fencedSVG,
+            status: 1
+        )
+        let decoded = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m508",
+                text: "已生成 SVG",
+                chatUUID: "c508",
+                completenessState: .complete,
+                messageTree: stubTree,
+                canvasArtifacts: [canvas]
+            )
+        )
+        XCTAssertFalse(decoded.unhandledMessageTreeFields.contains(where: { $0.fieldNumber == 62 }))
+        XCTAssertEqual(decoded.documentArtifacts.count, 1)
+        let merged = decoded.documentArtifacts[0]
+        XCTAssertEqual(merged.artifactID, artifactID)
+        XCTAssertEqual(merged.title, "Neon Sunset")
+        XCTAssertEqual(merged.fileExtension, "svg")
+        XCTAssertEqual(merged.externalURL, externalURL)
+        XCTAssertFalse(merged.isHTML)
+        XCTAssertEqual(merged.inlineContent, rawSVG)
+        XCTAssertFalse(merged.inlineContent.contains("```"), "must prefer raw f3.f1.f5.f1 over fenced f4/f15")
+        XCTAssertEqual(merged.contentByteCount, rawSVG.utf8.count)
+
+        // Fallback when f3.f1.f5.f1 is absent: strip outer triple-backtick fence from f4.
+        let fencedOnly = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m508f",
+                text: "fallback",
+                chatUUID: "c508",
+                completenessState: .complete,
+                canvasArtifacts: [
+                    ChatMessageProto.encodeCanvasArtifactForTesting(
+                        artifactID: "c_fallback.svg",
+                        language: nil,
+                        rawSource: nil,
+                        fencedF4: fencedSVG,
+                        title: "Fallback SVG",
+                        externalURL: nil
+                    )
+                ]
+            )
+        )
+        XCTAssertEqual(fencedOnly.documentArtifacts.count, 1)
+        XCTAssertEqual(fencedOnly.documentArtifacts[0].inlineContent, rawSVG)
+        XCTAssertEqual(fencedOnly.documentArtifacts[0].fileExtension, "svg")
+
+        // Streaming stub-then-full upgrade via mergeDocumentArtifacts (and reverse order preservation).
+        let stubOnly = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m508s",
+                text: "",
+                chatUUID: "c508",
+                completenessState: .partial,
+                messageTree: stubTree
+            )
+        )
+        XCTAssertEqual(stubOnly.documentArtifacts.count, 1)
+        XCTAssertEqual(stubOnly.documentArtifacts[0].inlineContent, "")
+        let upgraded = DecodedMediaSupport.mergeDocumentArtifacts(stubOnly.documentArtifacts, [merged])
+        XCTAssertEqual(upgraded.count, 1)
+        XCTAssertEqual(upgraded[0].inlineContent, rawSVG)
+        XCTAssertEqual(upgraded[0].externalURL, externalURL)
+        let keptFull = DecodedMediaSupport.mergeDocumentArtifacts([merged], stubOnly.documentArtifacts)
+        XCTAssertEqual(keptFull.count, 1)
+        XCTAssertEqual(keptFull[0].inlineContent, rawSVG)
+        XCTAssertEqual(keptFull[0].externalURL, externalURL)
+
+        // Repeated top-level f38 produces distinct artifacts.
+        let secondCanvas = ChatMessageProto.encodeCanvasArtifactForTesting(
+            artifactID: "c_second.py",
+            language: "python",
+            rawSource: "print('hi')\n",
+            title: "Hello Script"
+        )
+        let multiDecoded = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m508m",
+                text: "two artifacts",
+                chatUUID: "c508",
+                completenessState: .complete,
+                messageTree: stubTree,
+                canvasArtifacts: [canvas, secondCanvas]
+            )
+        )
+        XCTAssertEqual(multiDecoded.documentArtifacts.count, 2)
+
+        // TurnPresenter emits ONE local file://...svg card and NO duplicate external-reference notice.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("svg-artifact-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        DocumentArtifactStore.directoryOverride = dir
+        defer { DocumentArtifactStore.directoryOverride = nil }
+
+        let presenter = GenericTurnPresenter(turnTag: "svg", artifactDirectory: dir)
+        let output = presenter.present([.documentArtifacts(decoded.documentArtifacts)], obsSeq: 1)
+        XCTAssertEqual(output.events.count, 1)
+        let rendered = output.events.compactMap { event -> String? in
+            if case .richMedia(let value, _, let source, _) = event, source == .f61 { return value }
+            return nil
+        }.joined()
+        XCTAssertTrue(rendered.contains("Neon Sunset"), rendered)
+        XCTAssertTrue(rendered.contains(".svg)"), rendered)
+        XCTAssertTrue(rendered.contains("[在本地打开](file:"), rendered)
+        XCTAssertTrue(rendered.contains("[在 Gemini 中打开](\(externalURL))"), rendered)
+        XCTAssertFalse(rendered.contains("当前仅包含外部引用"), rendered)
+        XCTAssertFalse(rendered.contains("```"), rendered)
+
+        let savedFiles = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        let svgFiles = savedFiles.filter { $0.hasSuffix(".svg") }
+        XCTAssertEqual(svgFiles.count, 1)
+        let savedContent = try String(contentsOfFile: (dir as NSString).appendingPathComponent(svgFiles[0]), encoding: .utf8)
+        XCTAssertEqual(savedContent, rawSVG)
+    }
+
+    func testDocumentArtifactStoreExtensionWhitelistAndSVGPrune() throws {
+        XCTAssertEqual(DocumentArtifactStore.sanitizedExtension(for: "svg"), "svg")
+        XCTAssertEqual(DocumentArtifactStore.sanitizedExtension(for: "SVG"), "svg")
+        XCTAssertEqual(DocumentArtifactStore.sanitizedExtension(for: ".htm"), "html")
+        XCTAssertEqual(DocumentArtifactStore.sanitizedExtension(for: "python"), "py")
+        XCTAssertEqual(DocumentArtifactStore.sanitizedExtension(for: "svg+xml"), "svg")
+        XCTAssertEqual(DocumentArtifactStore.sanitizedExtension(for: "markdown"), "md")
+        XCTAssertEqual(DocumentArtifactStore.sanitizedExtension(for: "mermaid"), "mmd")
+        XCTAssertNil(DocumentArtifactStore.sanitizedExtension(for: "../evil"))
+        XCTAssertNil(DocumentArtifactStore.sanitizedExtension(for: "svg/../../x"))
+        XCTAssertNil(DocumentArtifactStore.sanitizedExtension(for: "exe"))
+        XCTAssertNil(DocumentArtifactStore.sanitizedExtension(for: "SVG\nfoo"))
+        XCTAssertNil(DocumentArtifactStore.sanitizedExtension(for: "js\\bar"))
+        XCTAssertNil(DocumentArtifactStore.sanitizedExtension(for: "..svg"))
+        XCTAssertNil(DocumentArtifactStore.sanitizedExtension(for: ""))
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("svg-prune-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        DocumentArtifactStore.directoryOverride = dir
+        defer { DocumentArtifactStore.directoryOverride = nil }
+
+        // Malicious extension hints fall back safely to txt (not creating traversal paths).
+        let badPath = DocumentArtifactStore.save(
+            content: "plain payload",
+            isHTML: false,
+            fileExtension: "../evil",
+            directory: dir
+        )
+        XCTAssertNotNil(badPath)
+        XCTAssertTrue(badPath?.hasSuffix(".txt") == true, badPath ?? "nil")
+        XCTAssertEqual(
+            DocumentArtifactStore.fileExtension(content: "plain", isHTML: false, hint: "exe"),
+            "txt"
+        )
+        XCTAssertEqual(
+            DocumentArtifactStore.fileExtension(content: "plain", isHTML: false, hint: "SVG\nfoo"),
+            "txt"
+        )
+        if let badPath {
+            try? FileManager.default.removeItem(atPath: badPath)
+        }
+
+        // LRU prune MUST remove excess .svg files alongside other allowlisted extensions.
+        let keepCount = 3
+        var paths: [String] = []
+        for idx in 0..<5 {
+            let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>\(idx)</text></svg>"
+            guard let path = DocumentArtifactStore.save(
+                content: svg,
+                isHTML: false,
+                fileExtension: "svg",
+                directory: dir
+            ) else {
+                TestLog.fail("failed to save svg #\(idx)")
+                return
+            }
+            paths.append(path)
+            let mtime = Date(timeIntervalSince1970: 1_700_000_000 + Double(idx * 10))
+            try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: path)
+        }
+        DocumentArtifactStore.prune(in: dir, keep: keepCount)
+        let remaining = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
+            .filter { $0.hasSuffix(".svg") }
+        XCTAssertEqual(remaining.count, keepCount, "expected prune to keep \(keepCount) .svg files, got \(remaining.count)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths[0]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths[1]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths[4]))
+    }
+
     func testBlockedF52EmptyShellDoesNotEarlyFinish() {
         let engine = TurnEngine(thoughtPrefix: "blocked-f52-shell", dbSettle: 0, dbCompleteSettle: 0)
         let shell = TurnObservation(
@@ -560,6 +769,57 @@ final class RichMediaAndGuardTests {
         XCTAssertTrue(finished.canFinish)
         XCTAssertEqual(finished.because, "waitingForUser")
         XCTAssertTrue(finished.events.contains { if case .turnEnded(let reason) = $0 { return reason == "waitingForUser" }; return false })
+    }
+
+    func testDocumentArtifactSVGHintAndMIMEAlias() {
+        let rawSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+        XCTAssertEqual(
+            DocumentArtifactStore.fileExtension(content: rawSVG, isHTML: false, hint: "xml"),
+            "svg"
+        )
+        XCTAssertEqual(DocumentArtifactStore.sanitizedExtension(for: "image/svg+xml"), "svg")
+    }
+
+    func testTurnEngineMergeStubToFullSVG() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+        let stub = DecodedDocumentArtifact(
+            artifactID: "c_test.svg",
+            title: "Canvas",
+            category: "",
+            inlineContent: "",
+            contentByteCount: 0,
+            isHTML: false,
+            dedupKey: "c_test.svg"
+        )
+        let full = DecodedDocumentArtifact(
+            artifactID: "c_test.svg",
+            title: "Canvas",
+            category: "",
+            inlineContent: svg,
+            contentByteCount: svg.utf8.count,
+            isHTML: false,
+            dedupKey: "c_test.svg",
+            fileExtension: "svg"
+        )
+        let engine = TurnEngine(thoughtPrefix: "thought-svg-merge", dbSettle: 0, dbCompleteSettle: 0)
+        var sample = TurnObservation(
+            markdown: "SVG ready",
+            stopVisible: false,
+            byteSize: 9,
+            replyFromDB: true,
+            dbCompletion: .complete
+        )
+        sample.documentArtifacts = [stub]
+        _ = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
+        sample.documentArtifacts = [full]
+        let finished = engine.finish(TurnEngineInput(observation: sample, obsSeq: 2, now: 2, commitFinal: true))
+        XCTAssertTrue(finished.canFinish, "finish blocked: \(finished.because)")
+        let artifacts = finished.events.compactMap { event -> [DecodedDocumentArtifact]? in
+            if case .documentArtifacts(let items) = event { return items }
+            return nil
+        }.flatMap { $0 }
+        XCTAssertEqual(artifacts.count, 1)
+        XCTAssertEqual(artifacts[0].inlineContent, svg)
     }
 
     func testEngineEmitsRichMediaOnceAtFinalization() {

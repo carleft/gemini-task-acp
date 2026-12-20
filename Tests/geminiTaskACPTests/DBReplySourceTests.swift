@@ -67,12 +67,11 @@ private final class SlowLateTailDBDriver: AgentDriver {
             dbCompletion: late ? .complete : .streaming
         )
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true
@@ -174,12 +173,11 @@ private final class SplitThought2045Driver: AgentDriver {
             remyTaskComplete: lateThought
         )
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true
@@ -256,12 +254,11 @@ private final class Phase2TurnDriver: AgentDriver {
             dbCompletion: signal
         )
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true
@@ -306,12 +303,11 @@ private final class ReflowStreamingGuardDriver: AgentDriver {
             dbCompletion: done ? .complete : .streaming
         )
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true
@@ -389,12 +385,11 @@ private final class TailRewriteGrowDBDriver: AgentDriver {
             dbCompletion: completion
         )
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true
@@ -441,12 +436,11 @@ private final class LateTailDBDriver: AgentDriver {
             dbCompletion: late ? .complete : .streaming
         )
     }
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         _ = allow
-        return true
-    }
+        return .success    }
     func stopConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         return true
@@ -1083,7 +1077,7 @@ final class DBReplySourceTests {
         defer { fixture.cleanup() }
         try fixture.insertUser(pk: 1, chatUUID: "c_first", index: 0)
         let empty = fixture.decryptor.readLatestReply(chatUUID: "c_first", afterIndex: nil, excludingPK: nil)
-        XCTAssertEqual(empty, .noNewRow)
+        XCTAssertEqual(empty, .noNewRow())
 
         try fixture.insertAssistant(
             pk: 2,
@@ -1484,7 +1478,7 @@ final class DBReplySourceTests {
         var state = TurnReplyState()
         let pending = DBTurnCoordinator.observation(
             state: &state,
-            result: .noNewRow,
+            result: .noNewRow(),
             approval: nil,
             baselineByteSize: 4,
             log: { _ in }
@@ -1495,7 +1489,7 @@ final class DBReplySourceTests {
         XCTAssertTrue(pending.blocksFinish)
         XCTAssertTrue(pending.replyFromDB)
         XCTAssertEqual(pending.dbCompletion, .streaming)
-        XCTAssertEqual(pending.dbDiagnostic, "no-new-row")
+        XCTAssertEqual(pending.dbDiagnostic, "no-user-row")
         XCTAssertEqual(TurnTrace.observationSource(pending), "db-pending")
         XCTAssertEqual(pending.remyStatusLines, [])
         XCTAssertEqual(pending.goalStatus, .unspecified)
@@ -1605,12 +1599,13 @@ final class DBReplySourceTests {
         var state = TurnReplyState()
         let pending = DBTurnCoordinator.observation(
             state: &state,
-            result: .noNewRow,
+            result: .noNewRow(),
             approval: nil,
             baselineByteSize: 41,
             log: { _ in }
         )
         XCTAssertEqual(pending.thoughtText, "", "db-pending must not publish leftover AX thoughts")
+        XCTAssertEqual(pending.dbDiagnostic, "no-user-row")
         XCTAssertEqual(TurnTrace.observationSource(pending), "db-pending")
         XCTAssertNil(pending.latestRowPK)
 
@@ -1878,7 +1873,7 @@ final class DBReplySourceTests {
         )
 
         // Step A: History sync backfills an old cancelled-turn error row (pk=469 idx=8)
-        // BEFORE Turn 4's user row is persisted. Must stay pending (.noNewRow).
+        // BEFORE Turn 4's user row is persisted. Must stay pending (.noNewRow()).
         try fixture.insertAssistant(
             pk: 469,
             opt: 1,
@@ -1899,7 +1894,7 @@ final class DBReplySourceTests {
             requireNewUserRow: true,
             turnStartedAt: turnStart
         )
-        XCTAssertEqual(r1, .noNewRow)
+        XCTAssertEqual(r1, .noNewRow())
 
         // Step B: Turn 4's user row arrives at idx=12 while pk=469 (idx=8) is still present.
         // Assistant floor is now idx > 12, so pk=469 is still rejected.
@@ -1920,7 +1915,7 @@ final class DBReplySourceTests {
             requireNewUserRow: true,
             turnStartedAt: turnStart
         )
-        XCTAssertEqual(r2, .noNewRow)
+        XCTAssertEqual(r2, .noNewRow(userRowConfirmed: true))
 
         // Step C: Turn 4's real assistant reply arrives at idx=13 paired with r_turn4.
         try fixture.insertAssistant(
@@ -2034,7 +2029,7 @@ final class DBReplySourceTests {
             requireNewUserRow: true,
             turnStartedAt: turnStart
         )
-        XCTAssertEqual(staleBoth, .noNewRow)
+        XCTAssertEqual(staleBoth, .noNewRow())
 
         // Fresh user row arrives at idx=3, followed by two bad assistant rows at idx=4 & idx=5:
         // - idx=4 has mismatched f26.f1
@@ -2078,7 +2073,7 @@ final class DBReplySourceTests {
             requireNewUserRow: true,
             turnStartedAt: turnStart
         )
-        XCTAssertEqual(filtered, .noNewRow)
+        XCTAssertEqual(filtered, .noNewRow(userRowConfirmed: true))
 
         // Now a valid streaming placeholder (empty f26.f1, no f13 yet) arrives at idx=6 → accepted!
         try fixture.insertAssistant(

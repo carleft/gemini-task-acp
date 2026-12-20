@@ -97,6 +97,7 @@ class BaseTurnPresenter: TurnPresenter {
     var emittedContentHashes: Set<String> = []
     var emittedFollowUp = false
     var emittedArtifacts: Set<String> = []
+    var emittedArtifactHasContent: [String: Bool] = [:]
     var emittedUnknownNote = false
     var emittedSources = false
     var hasEmittedRichMedia = false
@@ -241,14 +242,17 @@ class BaseTurnPresenter: TurnPresenter {
         decisions: inout [PresenterDecision]
     ) {
         let title = call.displayTitle
+        let sanitizedExplanation = call.explanation.isEmpty
+            ? nil
+            : DecodedMediaSupport.sanitizedDisplayLine(call.explanation)
         var rawInput: [String: String] = [:]
         if !call.name.isEmpty { rawInput["name"] = call.name }
         if !call.action.isEmpty, call.action != title { rawInput["action"] = call.action }
-        if !call.explanation.isEmpty, call.explanation != title { rawInput["explanation"] = call.explanation }
+        if !call.explanation.isEmpty, sanitizedExplanation != title { rawInput["explanation"] = call.explanation }
         if !call.sourceURLs.isEmpty { rawInput["sourceURLs"] = call.sourceURLs.joined(separator: " ") }
         if !call.phaseId.isEmpty { rawInput["phaseId"] = call.phaseId }
         var contentParts: [String] = []
-        if !call.explanation.isEmpty, call.explanation != title {
+        if !call.explanation.isEmpty, sanitizedExplanation != title {
             contentParts.append(call.explanation)
         }
         if !call.action.isEmpty, call.action != title, call.action != call.explanation {
@@ -549,7 +553,15 @@ class BaseTurnPresenter: TurnPresenter {
     ) {
         for artifact in artifacts {
             let key = artifact.dedupKey
-            guard emittedArtifacts.insert(key).inserted else { continue }
+            let hasContent = !artifact.inlineContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if emittedArtifacts.contains(key) {
+                let hadContent = emittedArtifactHasContent[key] ?? false
+                guard hasContent, !hadContent else { continue }
+                emittedArtifactHasContent[key] = true
+            } else {
+                emittedArtifacts.insert(key)
+                emittedArtifactHasContent[key] = hasContent
+            }
             let markdown = renderArtifactMarkdown(artifact)
             guard !markdown.isEmpty else { continue }
             emitRichMedia(
@@ -643,27 +655,45 @@ class BaseTurnPresenter: TurnPresenter {
 
     func renderArtifactMarkdown(_ artifact: DecodedDocumentArtifact) -> String {
         let title = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayTitle = title.isEmpty ? "未命名文档" : title
+        let displayTitle = DecodedMediaSupport.escapeMarkdownLinkTitle(
+            title.isEmpty ? "未命名文档" : title
+        )
+        let byteCount = artifact.contentByteCount > 0 ? artifact.contentByteCount : artifact.inlineContent.utf8.count
+        let resolvedExt = DocumentArtifactStore.fileExtension(
+            content: artifact.inlineContent,
+            isHTML: artifact.isHTML,
+            hint: artifact.fileExtension
+        )
+        let isSVG = resolvedExt == "svg" || DecodedMediaSupport.looksLikeSVG(artifact.inlineContent)
+        let alwaysPersist = artifact.isHTML || isSVG
         if !artifact.inlineContent.isEmpty
-            && !artifact.isHTML
-            && artifact.contentByteCount <= DecodedMediaSupport.inlineArtifactRenderLimit {
+            && !alwaysPersist
+            && byteCount <= DecodedMediaSupport.inlineArtifactRenderLimit {
             return "### \(displayTitle)\n\n\(artifact.inlineContent)"
         }
         if !artifact.inlineContent.isEmpty
-            && (artifact.isHTML || artifact.contentByteCount > DecodedMediaSupport.inlineArtifactRenderLimit) {
+            && (alwaysPersist || byteCount > DecodedMediaSupport.inlineArtifactRenderLimit) {
             if let path = DocumentArtifactStore.save(
                 content: artifact.inlineContent,
                 isHTML: artifact.isHTML,
+                fileExtension: artifact.fileExtension,
                 directory: artifactDirectory
             ) {
                 let fileURL = DocumentArtifactStore.fileURL(for: path)
                 var parts = ["📄 **\(displayTitle)**"]
                 if !artifact.category.isEmpty {
                     parts.append("分类：\(artifact.category)")
+                } else if isSVG {
+                    parts.append("SVG")
                 }
-                parts.append(Self.byteSizeLabel(artifact.contentByteCount))
+                parts.append(Self.byteSizeLabel(byteCount))
                 let link = DecodedMediaSupport.escapeMarkdownLinkURL(fileURL)
-                return parts.joined(separator: " · ") + "\n[在本地打开](\(link))"
+                var actionLine = "[在本地打开](\(link))"
+                if let externalURL = DecodedMediaSupport.validatedHTTPURL(artifact.externalURL) {
+                    let extLink = DecodedMediaSupport.escapeMarkdownLinkURL(externalURL)
+                    actionLine += " · [在 Gemini 中打开](\(extLink))"
+                }
+                return parts.joined(separator: " · ") + "\n" + actionLine
             }
             return Self.inlineArtifactSaveFailedNotice(artifact)
         }
@@ -754,7 +784,12 @@ class BaseTurnPresenter: TurnPresenter {
             extras.append("ID：`\(artifact.artifactID)`")
         }
         let suffix = extras.isEmpty ? "" : "（\(extras.joined(separator: "，"))）"
-        return "> 📄 **Canvas / 文档产物：\(displayTitle)**\(suffix)— 当前仅包含外部引用，请在 Gemini.app 中查看完整内容。"
+        var notice = "> 📄 **Canvas / 文档产物：\(displayTitle)**\(suffix)— 当前仅包含外部引用，请在 Gemini.app 中查看完整内容。"
+        if let externalURL = DecodedMediaSupport.validatedHTTPURL(artifact.externalURL) {
+            let extLink = DecodedMediaSupport.escapeMarkdownLinkURL(externalURL)
+            notice += " [在 Gemini 中打开](\(extLink))"
+        }
+        return notice
     }
 
     static func byteSizeLabel(_ count: Int) -> String {
