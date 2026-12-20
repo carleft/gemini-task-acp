@@ -68,6 +68,7 @@ final class TurnEngine {
     private var toolCallOrder: [String] = []
     private var toolCallAliases: [String: String] = [:]
     private var emittedImageKeys: Set<String> = []
+    private var emittedImageURLKeys: Set<String> = []
     private(set) var hasEmittedImages = false
     private var lastMediaFingerprint = ""
     private var mediaCalmSince: TimeInterval = -1
@@ -322,7 +323,12 @@ final class TurnEngine {
 
     private func emitImages(_ sample: TurnObservation, obsSeq: Int, into events: inout [TurnEvent]) {
         for image in sample.generatedImages {
-            guard emittedImageKeys.insert(image.dedupKey).inserted else { continue }
+            if emittedImageKeys.contains(image.dedupKey) { continue }
+            if let urlKey = image.urlKey, emittedImageURLKeys.contains(urlKey) { continue }
+            emittedImageKeys.insert(image.dedupKey)
+            if let urlKey = image.urlKey {
+                emittedImageURLKeys.insert(urlKey)
+            }
             hasEmittedImages = true
             events.append(.imageGenerated(image: image, obsSeq: obsSeq))
         }

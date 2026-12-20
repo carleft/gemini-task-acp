@@ -57,6 +57,7 @@ struct PresenterDecision: Equatable {
     var cumulativeLen: Int
     var reflowed: Bool
     var obsSeq: Int
+    var imageKey: String = ""
 }
 
 struct PresenterOutput: Equatable {
@@ -87,6 +88,7 @@ class BaseTurnPresenter: TurnPresenter {
     var answerChunkIndex = 0
     var imageChunkIndex = 0
     var emittedImage = false
+    var emittedContentHashes: Set<String> = []
     let mediaDirectory: String?
 
     init(turnTag: String, mediaDirectory: String? = nil) {
@@ -366,7 +368,8 @@ class BaseTurnPresenter: TurnPresenter {
         reason: String,
         messageId: String,
         text: String,
-        obsSeq: Int
+        obsSeq: Int,
+        imageKey: String = ""
     ) -> PresenterDecision {
         PresenterDecision(
             action: .drop,
@@ -378,8 +381,35 @@ class BaseTurnPresenter: TurnPresenter {
             textLen: text.count,
             cumulativeLen: stream == .status ? statusCumulative : thoughtCumulative,
             reflowed: false,
-            obsSeq: obsSeq
+            obsSeq: obsSeq,
+            imageKey: imageKey
         )
+    }
+
+    /// Returns true when this image's bytes were already delivered in the turn.
+    func dropDuplicateImageContentIfNeeded(
+        image: DecodedGeneratedImage,
+        obsSeq: Int,
+        decisions: inout [PresenterDecision]
+    ) -> Bool {
+        guard let data = image.data, !data.isEmpty else { return false }
+        let hash = DecodedMediaSupport.binDedupKey(data)
+        guard emittedContentHashes.contains(hash) else { return false }
+        decisions.append(dropDecision(
+            stream: .image,
+            source: .image,
+            reason: "duplicate_image_content",
+            messageId: answerMessageID,
+            text: "",
+            obsSeq: obsSeq,
+            imageKey: image.dedupKey
+        ))
+        return true
+    }
+
+    func rememberEmittedImageContent(_ image: DecodedGeneratedImage) {
+        guard let data = image.data, !data.isEmpty else { return }
+        emittedContentHashes.insert(DecodedMediaSupport.binDedupKey(data))
     }
 
     func markdownImageText(image: DecodedGeneratedImage, url: String) -> String {
@@ -458,7 +488,8 @@ class BaseTurnPresenter: TurnPresenter {
             textLen: markdownText?.count ?? image.byteSize,
             cumulativeLen: answerCumulative,
             reflowed: false,
-            obsSeq: obsSeq
+            obsSeq: obsSeq,
+            imageKey: image.shortKey
         ))
     }
 }
@@ -512,9 +543,13 @@ final class GenericTurnPresenter: BaseTurnPresenter {
         presented: inout [AcpPresentedEvent],
         decisions: inout [PresenterDecision]
     ) {
+        if dropDuplicateImageContentIfNeeded(image: image, obsSeq: obsSeq, decisions: &decisions) {
+            return
+        }
         if let data = image.data,
            data.count <= DecodedMediaSupport.maxImageBytes,
            let mime = image.mimeType ?? DecodedMediaSupport.sniffMIME(data) {
+            rememberEmittedImageContent(image)
             recordImageEmit(
                 markdownText: nil,
                 imageDataBase64: data.base64EncodedString(),
@@ -676,6 +711,9 @@ final class T3CodeTurnPresenter: BaseTurnPresenter {
         presented: inout [AcpPresentedEvent],
         decisions: inout [PresenterDecision]
     ) {
+        if dropDuplicateImageContentIfNeeded(image: image, obsSeq: obsSeq, decisions: &decisions) {
+            return
+        }
         answerStarted = true
         if let data = image.data, !data.isEmpty {
             if let path = GeneratedImageMediaStore.save(
@@ -683,6 +721,7 @@ final class T3CodeTurnPresenter: BaseTurnPresenter {
                 mimeType: image.mimeType,
                 directory: mediaDirectory
             ) {
+                rememberEmittedImageContent(image)
                 let fileURL = GeneratedImageMediaStore.fileURL(for: path)
                 let text = markdownImageText(image: image, url: fileURL)
                 recordImageEmit(

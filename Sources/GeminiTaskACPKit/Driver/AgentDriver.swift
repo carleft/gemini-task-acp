@@ -101,10 +101,13 @@ protocol AgentDriver: AnyObject {
         excludedCardIdentifiers: Set<String>,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage?
+    /// Live Gemini AX can materialize URL-only generated images. Mocks default to false.
+    var supportsAXImageExport: Bool { get }
 }
 
 extension AgentDriver {
     var fastPollInterval: TimeInterval { pollInterval }
+    var supportsAXImageExport: Bool { false }
     func availableModels() -> [String] { [] }
     func waitForNextPoll(timeout: TimeInterval) {
         if timeout > 0 {

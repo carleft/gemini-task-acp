@@ -450,7 +450,10 @@ final class ChatMessageDecryptor {
             modelName: decoded.modelName,
             remyStatusLines: decoded.remyStatusLines,
             remyToolCalls: decoded.remyToolCalls,
-            generatedImages: decoded.generatedImages,
+            generatedImages: preserveFirstSeenImageMetadata(
+                pk: row.pk,
+                images: DecodedMediaSupport.stampSlotKeys(decoded.generatedImages, pk: row.pk)
+            ),
             goalStatus: decoded.latestGoalStatus,
             browserWaitingForUser: decoded.browserWaitingForUser,
             remyTaskComplete: decoded.remyTaskComplete
@@ -590,6 +593,36 @@ final class ChatMessageDecryptor {
         defer { lock.unlock() }
         guard let entry = cache[pk], entry.opt == opt else { return nil }
         return entry.row
+    }
+
+    /// Keep the first non-empty alt / inline bytes / dimensions for a slot across row re-flushes.
+    private func preserveFirstSeenImageMetadata(
+        pk: Int64,
+        images: [DecodedGeneratedImage]
+    ) -> [DecodedGeneratedImage] {
+        lock.lock()
+        let previous = cache[pk]?.row.generatedImages ?? []
+        lock.unlock()
+        guard !previous.isEmpty else { return images }
+        var previousBySlot: [String: DecodedGeneratedImage] = [:]
+        for image in previous {
+            if let slot = image.slotKey, !slot.isEmpty {
+                previousBySlot[slot] = image
+            }
+        }
+        return images.map { image in
+            guard let slot = image.slotKey, let earlier = previousBySlot[slot] else { return image }
+            var merged = DecodedMediaSupport.mergeImageMetadata(earlier, image)
+            merged.url = image.url ?? merged.url
+            merged.urlKey = image.urlKey ?? merged.urlKey
+            merged.dedupKey = image.dedupKey
+            merged.slotKey = image.slotKey
+            merged.localSlotKey = image.localSlotKey ?? merged.localSlotKey
+            merged.blockOrdinal = image.blockOrdinal ?? merged.blockOrdinal
+            merged.itemIndex = image.itemIndex ?? merged.itemIndex
+            merged.blockSource = image.blockSource
+            return merged
+        }
     }
 
     private func storeCache(_ row: CachedDecodedRow) {

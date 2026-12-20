@@ -6,6 +6,7 @@ import Foundation
 final class LiveGeminiAXDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.20
     let fastPollInterval: TimeInterval = 0.10
+    var supportsAXImageExport: Bool { true }
     static let signInMessage = "Gemini.app 尚未登录。请先打开 Gemini 并登录，再重试。"
     static let modelProbeTTL: TimeInterval = 5
     let queue = DispatchQueue(label: "gemini-task-acp.ax")

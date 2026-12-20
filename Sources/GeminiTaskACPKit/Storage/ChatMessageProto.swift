@@ -428,6 +428,8 @@ enum ChatMessageProto {
         var decodedTreeInstances = 0
         var decodedThinkingInstances = 0
         var decodedRemyInstances = 0
+        var imagesBlockOrdinal = 0
+        var generationBlockOrdinal = 0
 
         do {
             try ProtobufWireReader.parse(data) { fieldNumber, value in
@@ -496,7 +498,12 @@ enum ChatMessageProto {
                        case .bytes(let range) = value,
                        let treeData = nestedSlice(data, base: base, range: range) {
                         decodedTreeInstances += 1
-                        if let flags = decodeMessageTree(treeData, depth: 1) {
+                        if let flags = decodeMessageTree(
+                            treeData,
+                            depth: 1,
+                            imagesBlockOrdinal: &imagesBlockOrdinal,
+                            generationBlockOrdinal: &generationBlockOrdinal
+                        ) {
                             if flags.hasToolConsentBlock {
                                 hasToolConsentBlock = true
                             }
@@ -670,7 +677,12 @@ enum ChatMessageProto {
         return ok ? status : nil
     }
 
-    private static func decodeMessageTree(_ data: Data, depth: Int) -> MessageTreeFlags? {
+    private static func decodeMessageTree(
+        _ data: Data,
+        depth: Int,
+        imagesBlockOrdinal: inout Int,
+        generationBlockOrdinal: inout Int
+    ) -> MessageTreeFlags? {
         var flags = MessageTreeFlags()
         var blockCount = 0
         let ok = parseNested(data, depth: depth) { field, value in
@@ -689,10 +701,20 @@ enum ChatMessageProto {
                 guard case .bytes(let nestedRange) = blockValue,
                       let nested = nestedSlice(block, range: nestedRange) else { return }
                 if blockField == 2 {
-                    let decoded = decodeImagesBlock(nested, depth: depth + 2)
+                    let decoded = decodeImagesBlock(
+                        nested,
+                        depth: depth + 2,
+                        blockOrdinal: imagesBlockOrdinal
+                    )
+                    imagesBlockOrdinal += 1
                     blockFlags.images = DecodedMediaSupport.mergeImages(blockFlags.images, decoded)
                 } else if blockField == 21 {
-                    let decoded = decodeImageGenerationBlock(nested, depth: depth + 2)
+                    let decoded = decodeImageGenerationBlock(
+                        nested,
+                        depth: depth + 2,
+                        blockOrdinal: generationBlockOrdinal
+                    )
+                    generationBlockOrdinal += 1
                     blockFlags.images = DecodedMediaSupport.mergeImages(blockFlags.images, decoded)
                 }
             }
@@ -707,20 +729,37 @@ enum ChatMessageProto {
 
     /// `BlockNode.f2` Images: `f1[]` Image.
     /// Image fields: 1 url, 2 description, 5 error_code, 7 image_type, 12 full_size_url, 13 width_px, 14 height_px.
-    private static func decodeImagesBlock(_ data: Data, depth: Int) -> [DecodedGeneratedImage] {
+    private static func decodeImagesBlock(
+        _ data: Data,
+        depth: Int,
+        blockOrdinal: Int
+    ) -> [DecodedGeneratedImage] {
         var images: [DecodedGeneratedImage] = []
+        var itemIndex = 0
         _ = parseNested(data, depth: depth) { field, value in
-            guard field == 1, case .bytes(let range) = value,
-                  images.count < maxImages,
+            guard field == 1, case .bytes(let range) = value else { return }
+            let currentIndex = itemIndex
+            itemIndex += 1
+            guard images.count < maxImages,
                   let imageData = nestedSlice(data, range: range) else { return }
-            if let image = decodeImagesImage(imageData, depth: depth + 1) {
+            if let image = decodeImagesImage(
+                imageData,
+                depth: depth + 1,
+                blockOrdinal: blockOrdinal,
+                itemIndex: currentIndex
+            ) {
                 images = DecodedMediaSupport.mergeImages(images, [image])
             }
         }
         return images
     }
 
-    private static func decodeImagesImage(_ data: Data, depth: Int) -> DecodedGeneratedImage? {
+    private static func decodeImagesImage(
+        _ data: Data,
+        depth: Int,
+        blockOrdinal: Int,
+        itemIndex: Int
+    ) -> DecodedGeneratedImage? {
         var url = ""
         var fullSizeURL = ""
         var description = ""
@@ -781,27 +820,46 @@ enum ChatMessageProto {
             altText: description,
             widthPx: widthPx,
             heightPx: heightPx,
-            blockSource: "f19.f2"
+            blockSource: "f19.f2",
+            blockOrdinal: blockOrdinal,
+            itemIndex: itemIndex
         )
     }
 
     /// `BlockNode.f21` ImageGenerationBlock: `f1[]` GeneratedImage.
     /// GeneratedImage (Robin/Hydrofoil): 1 image_url, 2 download_url, 4 has_error, 5 is_pending,
     /// 12 image_metadata, 14 image_size. GeneratedImageMetadata.f2 = prompt. ImageSize: 1 width, 2 height.
-    private static func decodeImageGenerationBlock(_ data: Data, depth: Int) -> [DecodedGeneratedImage] {
+    private static func decodeImageGenerationBlock(
+        _ data: Data,
+        depth: Int,
+        blockOrdinal: Int
+    ) -> [DecodedGeneratedImage] {
         var images: [DecodedGeneratedImage] = []
+        var itemIndex = 0
         _ = parseNested(data, depth: depth) { field, value in
-            guard field == 1, case .bytes(let range) = value,
-                  images.count < maxImages,
+            guard field == 1, case .bytes(let range) = value else { return }
+            let currentIndex = itemIndex
+            itemIndex += 1
+            guard images.count < maxImages,
                   let imageData = nestedSlice(data, range: range) else { return }
-            if let image = decodeGeneratedImage(imageData, depth: depth + 1) {
+            if let image = decodeGeneratedImage(
+                imageData,
+                depth: depth + 1,
+                blockOrdinal: blockOrdinal,
+                itemIndex: currentIndex
+            ) {
                 images = DecodedMediaSupport.mergeImages(images, [image])
             }
         }
         return images
     }
 
-    private static func decodeGeneratedImage(_ data: Data, depth: Int) -> DecodedGeneratedImage? {
+    private static func decodeGeneratedImage(
+        _ data: Data,
+        depth: Int,
+        blockOrdinal: Int,
+        itemIndex: Int
+    ) -> DecodedGeneratedImage? {
         var imageURL = ""
         var downloadURL = ""
         var hasError = false
@@ -861,7 +919,9 @@ enum ChatMessageProto {
             altText: prompt,
             widthPx: widthPx,
             heightPx: heightPx,
-            blockSource: "f19.f21"
+            blockSource: "f19.f21",
+            blockOrdinal: blockOrdinal,
+            itemIndex: itemIndex
         )
     }
 

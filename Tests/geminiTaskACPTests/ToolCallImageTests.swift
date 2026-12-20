@@ -38,6 +38,20 @@ final class ToolCallImageTests {
         try testAxExportDisabledSkipsExportWithoutMissLog()
         try testTurnExecutorSkipsImageExportWhenCancelled()
         testExportGeneratedImageHonorsShouldCancelAtEntry()
+        try testStructuralSlotKeysSurviveURLRotation()
+        try testOutOfOrderMultiImageCompletionKeepsItemIndex()
+        try testDistinctImagesEmitWhenBytesDiffer()
+        try testContentHashDedupDropsDuplicateImageContent()
+        try testMidTurnAXMissRetriesOnCompleteAndMaterializes()
+        try testMidTurnAXMissFallsBackOnceAtFinish()
+        try testMidTurnAXMissCancelledEmitsNoImages()
+        testMergeImagesPrefersGenerationBlockAndKeepsAlt()
+        try testSlotShortKeysStayUntruncatedAndPresenterEmitsImageKey()
+        testCrossPollSameURLEmitsOnlyOnceInEngine()
+        try testRepeatedF19TreesGetDistinctBlockOrdinals()
+        try testMidTurnAXMissDeferredAndRetryLogTokens()
+        try testTerminalFailureFlushesDeferredImageOnce()
+        testT3DuplicateImageDropDoesNotMarkAnswerStarted()
     }
 
     func testFindCopyImageActionMatchesLocalizedAndMultilineNames() {
@@ -613,6 +627,8 @@ final class ToolCallImageTests {
         XCTAssertEqual(decoded.generatedImages[0].heightPx, 480)
         XCTAssertEqual(decoded.generatedImages[0].blockSource, "f19.f2")
         XCTAssertTrue(decoded.generatedImages[0].dedupKey.hasPrefix("url:"))
+        XCTAssertEqual(decoded.generatedImages[0].itemIndex, 2)
+        XCTAssertEqual(decoded.generatedImages[0].localSlotKey, "f19.f2:0:2")
     }
 
     func testDecodeImageGenerationBlockSkipsPendingErrorAndMalformed() throws {
@@ -632,6 +648,8 @@ final class ToolCallImageTests {
         XCTAssertEqual(decoded.generatedImages[0].altText, "A red cube")
         XCTAssertEqual(decoded.generatedImages[0].blockSource, "f19.f21")
         XCTAssertEqual(decoded.generatedImages[0].widthPx, 512)
+        XCTAssertEqual(decoded.generatedImages[0].itemIndex, 2)
+        XCTAssertEqual(decoded.generatedImages[0].localSlotKey, "f19.f21:0:2")
 
         var malformed = Data()
         ProtobufWireWriter.appendBytes(1, Data([0x0B]), to: &malformed)
@@ -1024,6 +1042,607 @@ final class ToolCallImageTests {
         XCTAssertTrue(trace.contains("\"messageId\":\"msg-counts1\"") || trace.contains("\"messageId\": \"msg-counts1\""), trace)
     }
 
+    func testStructuralSlotKeysSurviveURLRotation() throws {
+        func decodeGeneration(url: String, prompt: String?) throws -> DecodedGeneratedImage {
+            let tree = ChatMessageProto.encodeImageGenerationBlockForTesting(images: [
+                (imageURL: url, downloadURL: url, hasError: false, isPending: false, prompt: prompt, widthPx: 512, heightPx: 512, inlineBytes: nil)
+            ])
+            let decoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+                messageUUID: "m",
+                text: "caption",
+                chatUUID: "c",
+                messageTree: tree
+            ))
+            XCTAssertEqual(decoded.generatedImages.count, 1)
+            return decoded.generatedImages[0]
+        }
+
+        let first = try decodeGeneration(url: "https://img.example/rot-1.png", prompt: "draw a cube on a table with lighting")
+        let second = try decodeGeneration(url: "https://img.example/rot-2.png", prompt: nil)
+        let third = try decodeGeneration(url: "https://img.example/rot-3.png", prompt: nil)
+        XCTAssertEqual(first.localSlotKey, "f19.f21:0:0")
+        XCTAssertEqual(second.localSlotKey, "f19.f21:0:0")
+        XCTAssertEqual(third.localSlotKey, "f19.f21:0:0")
+        XCTAssertTrue(first.dedupKey.hasPrefix("url:"))
+        XCTAssertTrue(first.dedupKey != second.dedupKey)
+
+        let stamped1 = DecodedMediaSupport.stampSlotKeys([first], pk: 418)
+        let stamped2 = DecodedMediaSupport.stampSlotKeys([second], pk: 418)
+        let stamped3 = DecodedMediaSupport.stampSlotKeys([third], pk: 418)
+        XCTAssertEqual(stamped1[0].slotKey, "slot:pk418:f19.f21:0:0")
+        XCTAssertEqual(stamped1[0].dedupKey, stamped2[0].dedupKey)
+        XCTAssertEqual(stamped2[0].dedupKey, stamped3[0].dedupKey)
+        XCTAssertEqual(stamped1[0].urlKey != stamped2[0].urlKey, true)
+
+        let engine = TurnEngine(thoughtPrefix: "thought-rot", dbSettle: 0, dbCompleteSettle: 0)
+        var sample = TurnObservation(markdown: "caption", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        sample.generatedImages = stamped1
+        let out1 = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
+        XCTAssertEqual(out1.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 1)
+        sample.generatedImages = stamped2
+        sample.stopVisible = false
+        sample.dbCompletion = .complete
+        let out2 = engine.process(TurnEngineInput(observation: sample, obsSeq: 2, now: 2))
+        XCTAssertEqual(out2.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 0)
+        sample.generatedImages = stamped3
+        let out3 = engine.process(TurnEngineInput(observation: sample, obsSeq: 3, now: 3))
+        XCTAssertEqual(out3.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 0)
+
+        let png = Self.tinyPNG()
+        let root = try makeImageTurnTempDir("img-slot-rotate")
+        defer { try? FileManager.default.removeItem(at: root) }
+        GeneratedImageMediaStore.directoryOverride = root.appendingPathComponent("media").path
+        defer { GeneratedImageMediaStore.directoryOverride = nil }
+        let driver = RotatingURLImageDriver(
+            polls: [
+                stamped1,
+                stamped2,
+                stamped3,
+            ],
+            export: .png(png, card: "tab_stop_rich_image_card_0")
+        )
+        let result = try runImageTurn(root: root, prompt: "draw-rotate", driver: driver, t3: true)
+        XCTAssertTrue(result.finished, result.log)
+        XCTAssertEqual(driver.exportCalls, 1, result.log)
+        XCTAssertEqual(result.log.components(separatedBy: "renderMode=markdown_file").count - 1, 1, result.log)
+        XCTAssertFalse(result.log.contains("renderMode=markdown_url"), result.log)
+        XCTAssertFalse(result.emitted.contains("https://img.example/rot-"), result.emitted)
+    }
+
+    func testOutOfOrderMultiImageCompletionKeepsItemIndex() throws {
+        let pendingThenReady = ChatMessageProto.encodeImageGenerationBlockForTesting(images: [
+            (imageURL: "https://img.example/slot0-a.png", downloadURL: nil, hasError: false, isPending: true, prompt: "first", widthPx: nil, heightPx: nil, inlineBytes: nil),
+            (imageURL: "https://img.example/slot1-a.png", downloadURL: nil, hasError: false, isPending: false, prompt: "second", widthPx: nil, heightPx: nil, inlineBytes: nil),
+        ])
+        let bothReady = ChatMessageProto.encodeImageGenerationBlockForTesting(images: [
+            (imageURL: "https://img.example/slot0-b.png", downloadURL: nil, hasError: false, isPending: false, prompt: "first", widthPx: nil, heightPx: nil, inlineBytes: nil),
+            (imageURL: "https://img.example/slot1-b.png", downloadURL: nil, hasError: false, isPending: false, prompt: "second", widthPx: nil, heightPx: nil, inlineBytes: nil),
+        ])
+        let poll1 = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m", text: "", chatUUID: "c", messageTree: pendingThenReady
+        ))
+        let poll2 = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m", text: "", chatUUID: "c", messageTree: bothReady
+        ))
+        XCTAssertEqual(poll1.generatedImages.count, 1)
+        XCTAssertEqual(poll1.generatedImages[0].localSlotKey, "f19.f21:0:1")
+        XCTAssertEqual(poll2.generatedImages.count, 2)
+        XCTAssertEqual(poll2.generatedImages[0].localSlotKey, "f19.f21:0:0")
+        XCTAssertEqual(poll2.generatedImages[1].localSlotKey, "f19.f21:0:1")
+
+        let stamped1 = DecodedMediaSupport.stampSlotKeys(poll1.generatedImages, pk: 418)
+        let stamped2 = DecodedMediaSupport.stampSlotKeys(poll2.generatedImages, pk: 418)
+        XCTAssertEqual(stamped1[0].slotKey, "slot:pk418:f19.f21:0:1")
+        XCTAssertEqual(stamped2[1].slotKey, "slot:pk418:f19.f21:0:1")
+
+        let engine = TurnEngine(thoughtPrefix: "thought-ooo", dbSettle: 0, dbCompleteSettle: 0)
+        var sample = TurnObservation(markdown: "", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        sample.generatedImages = stamped1
+        let out1 = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
+        let keys1 = out1.events.compactMap { event -> String? in
+            if case .imageGenerated(let image, _) = event { return image.dedupKey }
+            return nil
+        }
+        XCTAssertEqual(keys1, ["slot:pk418:f19.f21:0:1"])
+        sample.generatedImages = stamped2
+        sample.stopVisible = false
+        sample.dbCompletion = .complete
+        let out2 = engine.process(TurnEngineInput(observation: sample, obsSeq: 2, now: 2))
+        let keys2 = out2.events.compactMap { event -> String? in
+            if case .imageGenerated(let image, _) = event { return image.dedupKey }
+            return nil
+        }
+        XCTAssertEqual(keys2, ["slot:pk418:f19.f21:0:0"])
+    }
+
+    func testDistinctImagesEmitWhenBytesDiffer() throws {
+        let pngA = Self.tinyPNG()
+        var pngB = Self.tinyPNG()
+        pngB.append(0x00)
+        let sameRow = DecodedMediaSupport.stampSlotKeys([
+            DecodedGeneratedImage(
+                dedupKey: "url:a",
+                url: "https://img.example/a.png",
+                mimeType: "image/png",
+                data: pngA,
+                altText: "a",
+                blockSource: "f19.f21",
+                localSlotKey: "f19.f21:0:0",
+                blockOrdinal: 0,
+                itemIndex: 0
+            ),
+            DecodedGeneratedImage(
+                dedupKey: "url:b",
+                url: "https://img.example/b.png",
+                mimeType: "image/png",
+                data: pngB,
+                altText: "b",
+                blockSource: "f19.f21",
+                localSlotKey: "f19.f21:0:1",
+                blockOrdinal: 0,
+                itemIndex: 1
+            ),
+        ], pk: 10)
+        let engine = TurnEngine(thoughtPrefix: "thought-distinct", dbSettle: 0, dbCompleteSettle: 0)
+        var sample = TurnObservation(markdown: "", stopVisible: false, byteSize: 1, replyFromDB: true, dbCompletion: .complete)
+        sample.generatedImages = sameRow
+        let out = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
+        XCTAssertEqual(out.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 2)
+
+        let mediaDir = FileManager.default.temporaryDirectory.appendingPathComponent("gta-distinct-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: mediaDir) }
+        let t3 = T3CodeTurnPresenter(turnTag: "distinct", mediaDirectory: mediaDir)
+        let presented = t3.present(out.events, obsSeq: 1)
+        let files = presented.events.filter { event in
+            if case .image(_, _, _, let mode, _, _, _, _) = event { return mode == "markdown_file" }
+            return false
+        }
+        XCTAssertEqual(files.count, 2)
+        XCTAssertFalse(presented.decisions.contains { $0.reason == "duplicate_image_content" })
+
+        let rowA = DecodedMediaSupport.stampSlotKeys([
+            DecodedGeneratedImage(
+                dedupKey: "url:row-a",
+                url: "https://img.example/row-a.png",
+                mimeType: "image/png",
+                data: pngA,
+                blockSource: "f19.f21",
+                localSlotKey: "f19.f21:0:0",
+                blockOrdinal: 0,
+                itemIndex: 0
+            )
+        ], pk: 10)
+        let rowB = DecodedMediaSupport.stampSlotKeys([
+            DecodedGeneratedImage(
+                dedupKey: "url:row-b",
+                url: "https://img.example/row-b.png",
+                mimeType: "image/png",
+                data: pngB,
+                blockSource: "f19.f21",
+                localSlotKey: "f19.f21:0:0",
+                blockOrdinal: 0,
+                itemIndex: 0
+            )
+        ], pk: 11)
+        XCTAssertEqual(rowA[0].slotKey, "slot:pk10:f19.f21:0:0")
+        XCTAssertEqual(rowB[0].slotKey, "slot:pk11:f19.f21:0:0")
+        let engine2 = TurnEngine(thoughtPrefix: "thought-rows", dbSettle: 0, dbCompleteSettle: 0)
+        sample.generatedImages = rowA + rowB
+        let outRows = engine2.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
+        XCTAssertEqual(outRows.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 2)
+    }
+
+    func testContentHashDedupDropsDuplicateImageContent() throws {
+        let png = Self.tinyPNG()
+        let first = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:0",
+            url: "https://img.example/one.png",
+            mimeType: "image/png",
+            data: png,
+            altText: "cube",
+            blockSource: "f19.f21",
+            slotKey: "slot:pk418:f19.f21:0:0"
+        )
+        let second = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f2:0:0",
+            url: "https://img.example/two.png",
+            mimeType: "image/png",
+            data: png,
+            altText: "cube",
+            blockSource: "f19.f2",
+            slotKey: "slot:pk418:f19.f2:0:0"
+        )
+        let mediaDir = FileManager.default.temporaryDirectory.appendingPathComponent("gta-dup-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: mediaDir) }
+
+        let t3 = T3CodeTurnPresenter(turnTag: "dup-t3", mediaDirectory: mediaDir)
+        let t3First = t3.present([.imageGenerated(image: first, obsSeq: 1)], obsSeq: 1)
+        XCTAssertTrue(t3First.events.contains {
+            if case .image(_, _, _, let mode, _, _, _, _) = $0 { return mode == "markdown_file" }
+            return false
+        })
+        let t3Second = t3.present([.imageGenerated(image: second, obsSeq: 2)], obsSeq: 2)
+        XCTAssertTrue(t3Second.events.isEmpty)
+        XCTAssertTrue(t3Second.decisions.contains {
+            $0.action == .drop && $0.reason == "duplicate_image_content" && $0.source == .image
+                && $0.imageKey == second.dedupKey
+        })
+
+        let generic = GenericTurnPresenter(turnTag: "dup-g")
+        let gFirst = generic.present([.imageGenerated(image: first, obsSeq: 1)], obsSeq: 1)
+        XCTAssertTrue(gFirst.events.contains {
+            if case .image(_, _, _, let mode, _, _, _, _) = $0 { return mode == "acp_image_block" }
+            return false
+        })
+        let gSecond = generic.present([.imageGenerated(image: second, obsSeq: 2)], obsSeq: 2)
+        XCTAssertTrue(gSecond.events.isEmpty)
+        XCTAssertTrue(gSecond.decisions.contains {
+            $0.action == .drop && $0.reason == "duplicate_image_content" && $0.source == .image
+                && $0.imageKey == second.dedupKey
+        })
+    }
+
+    func testMidTurnAXMissRetriesOnCompleteAndMaterializes() throws {
+        let png = Self.tinyPNG()
+        let image = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:0",
+            url: "https://img.example/retry.png",
+            altText: "cube",
+            blockSource: "f19.f21",
+            slotKey: "slot:pk418:f19.f21:0:0"
+        )
+        let root = try makeImageTurnTempDir("img-export-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+        GeneratedImageMediaStore.directoryOverride = root.appendingPathComponent("media").path
+        defer { GeneratedImageMediaStore.directoryOverride = nil }
+        let driver = PhasedImageExportDriver(
+            image: image,
+            phases: [.miss, .png(png, card: "tab_stop_rich_image_card_0")],
+            completeAfterExports: 1
+        )
+        let result = try runImageTurn(root: root, prompt: "draw-retry", driver: driver, t3: true)
+        XCTAssertTrue(result.finished, result.log)
+        XCTAssertTrue(result.log.contains("image_export result=miss"), result.log)
+        XCTAssertTrue(result.log.contains("deferred=true"), result.log)
+        XCTAssertTrue(result.log.contains("image_export result=ok"), result.log)
+        XCTAssertTrue(result.log.contains("retry=true"), result.log)
+        XCTAssertTrue(result.log.contains("renderMode=markdown_file"), result.log)
+        XCTAssertFalse(result.log.contains("renderMode=markdown_url"), result.log)
+        XCTAssertFalse(result.emitted.contains("https://img.example/retry.png"), result.emitted)
+        XCTAssertGreaterThan(driver.exportCalls, 1)
+    }
+
+    func testMidTurnAXMissFallsBackOnceAtFinish() throws {
+        let image = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:0",
+            url: "https://img.example/fallback-once.png",
+            altText: "cube",
+            blockSource: "f19.f21",
+            slotKey: "slot:pk418:f19.f21:0:0"
+        )
+        let root = try makeImageTurnTempDir("img-export-fallback-once")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = PhasedImageExportDriver(
+            image: image,
+            phases: [.miss, .miss],
+            completeAfterExports: 1
+        )
+        let result = try runImageTurn(root: root, prompt: "draw-fallback-once", driver: driver, t3: true)
+        XCTAssertTrue(result.finished, result.log)
+        XCTAssertEqual(result.log.components(separatedBy: "renderMode=markdown_url").count - 1, 1, result.log)
+        XCTAssertFalse(result.log.contains("renderMode=markdown_file"), result.log)
+        XCTAssertTrue(result.emitted.contains("https://img.example/fallback-once.png"), result.emitted)
+        XCTAssertGreaterThan(driver.exportCalls, 1)
+    }
+
+    func testMidTurnAXMissCancelledEmitsNoImages() throws {
+        let image = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:0",
+            url: "https://img.example/cancel-pending.png",
+            altText: "cube",
+            blockSource: "f19.f21",
+            slotKey: "slot:pk418:f19.f21:0:0"
+        )
+        let root = try makeImageTurnTempDir("img-export-cancel-pending")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("home/scratch"),
+            withIntermediateDirectories: true
+        )
+        let driver = PhasedImageExportDriver(
+            image: image,
+            phases: [.miss],
+            completeAfterExports: 99,
+            stayStreaming: true
+        )
+        let env = [
+            "T3CODE_HOME": root.appendingPathComponent("home").path,
+            "GEMINI_TASK_ACP_LOG_DIR": root.path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "8",
+        ]
+        withEnvironment(env) {
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]]])
+            server.handle([
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": ["cwd": root.appendingPathComponent("home/scratch").path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            DispatchQueue.global().async {
+                server.handle([
+                    "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                    "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "draw-cancel-pending"]]],
+                ])
+            }
+            let deadline = Date().addingTimeInterval(4)
+            while driver.exportCalls == 0 && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertGreaterThan(driver.exportCalls, 0)
+            server.handle(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionId]])
+            XCTAssertTrue(transport.waitForResponse(id: 3, timeout: 8) != nil)
+            let emitted = transport.recordedMessageText()
+            XCTAssertFalse(emitted.contains("https://img.example/cancel-pending.png"), emitted)
+            XCTAssertFalse(emitted.contains("file://"), emitted)
+            let imageChunks = transport.recordedUpdates().filter { item in
+                let params = item["params"] as? [String: Any]
+                let update = params?["update"] as? [String: Any]
+                let content = update?["content"] as? [String: Any]
+                let text = content?["text"] as? String ?? ""
+                return text.contains("![") || (content?["type"] as? String) == "image"
+            }
+            XCTAssertTrue(imageChunks.isEmpty, "\(imageChunks)")
+        }
+    }
+
+    func testSlotShortKeysStayUntruncatedAndPresenterEmitsImageKey() throws {
+        let slot0 = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:0",
+            url: "https://img.example/a.png",
+            mimeType: "image/png",
+            data: Self.tinyPNG(),
+            blockSource: "f19.f21",
+            slotKey: "slot:pk418:f19.f21:0:0"
+        )
+        var pngB = Self.tinyPNG()
+        pngB.append(0x01)
+        let slot1 = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:1",
+            url: "https://img.example/b.png",
+            mimeType: "image/png",
+            data: pngB,
+            blockSource: "f19.f21",
+            slotKey: "slot:pk418:f19.f21:0:1"
+        )
+        XCTAssertEqual(slot0.shortKey, "slot:pk418:f19.f21:0:0")
+        XCTAssertEqual(slot1.shortKey, "slot:pk418:f19.f21:0:1")
+        XCTAssertTrue(slot0.shortKey != slot1.shortKey)
+
+        let presenter = GenericTurnPresenter(turnTag: "slot-key")
+        let presented = presenter.present([
+            .imageGenerated(image: slot0, obsSeq: 2),
+            .imageGenerated(image: slot1, obsSeq: 2),
+        ], obsSeq: 2)
+        XCTAssertEqual(
+            presented.decisions.filter { $0.action == .emit && $0.stream == .image }.map(\.imageKey),
+            ["slot:pk418:f19.f21:0:0", "slot:pk418:f19.f21:0:1"]
+        )
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("slot-key-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = TurnLog(environment: [:], directory: root.path)
+        log.begin(sessionId: "s", chatUUID: "c", prompt: "p", turnId: "slot1", replySource: "db", dbSettle: 0, dbCompleteSettle: 0)
+        log.layer(
+            "engine",
+            turnId: "slot1",
+            obsSeq: 2,
+            event: "image",
+            fields: "imageKey=\(slot0.shortKey) mimeType=image/png byteSize=\(slot0.byteSize) images=2 block=f19.f21"
+        )
+        let logText = try String(contentsOfFile: log.path, encoding: .utf8)
+        XCTAssertTrue(logText.contains("slot:pk418:f19.f21:0:0"), logText)
+
+        let trace = TurnTrace(logDir: root.path, env: ["GEMINI_TASK_ACP_TRACE_CONTENT": "1"])
+        trace.begin(sessionId: "s", chatUUID: "c", prompt: "p", turnId: "slot1", clientAdapter: "generic")
+        if let emit = presented.decisions.first(where: { $0.action == .emit && $0.stream == .image }) {
+            trace.recordPresenterDecision(emit, client: "generic")
+        }
+        let traceText = try String(contentsOf: root.appendingPathComponent("last-trace.jsonl"), encoding: .utf8)
+        XCTAssertTrue(traceText.contains("slot:pk418:f19.f21:0:0"), traceText)
+    }
+
+    func testCrossPollSameURLEmitsOnlyOnceInEngine() {
+        let url = "https://img.example/cross-poll.png"
+        let urlKey = DecodedMediaSupport.urlDedupKey(url)
+        let referenced = DecodedGeneratedImage(
+            dedupKey: urlKey,
+            url: url,
+            altText: "cube",
+            blockSource: "f19.f2",
+            urlKey: urlKey
+        )
+        let generation = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:0",
+            url: url,
+            altText: "cube",
+            blockSource: "f19.f21",
+            urlKey: urlKey,
+            slotKey: "slot:pk418:f19.f21:0:0"
+        )
+        let engine = TurnEngine(thoughtPrefix: "thought-cross", dbSettle: 0, dbCompleteSettle: 0)
+        var sample = TurnObservation(markdown: "", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        sample.generatedImages = [referenced]
+        let first = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
+        XCTAssertEqual(first.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 1)
+        sample.generatedImages = [generation]
+        sample.dbCompletion = .complete
+        let second = engine.process(TurnEngineInput(observation: sample, obsSeq: 2, now: 2))
+        XCTAssertEqual(second.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 0)
+    }
+
+    func testRepeatedF19TreesGetDistinctBlockOrdinals() throws {
+        let treeA = ChatMessageProto.encodeImageGenerationBlockForTesting(images: [
+            (imageURL: "https://img.example/tree-a.png", downloadURL: nil, hasError: false, isPending: false, prompt: "a", widthPx: nil, heightPx: nil, inlineBytes: nil),
+        ])
+        let treeB = ChatMessageProto.encodeImageGenerationBlockForTesting(images: [
+            (imageURL: "https://img.example/tree-b.png", downloadURL: nil, hasError: false, isPending: false, prompt: "b", widthPx: nil, heightPx: nil, inlineBytes: nil),
+        ])
+        var payload = ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "",
+            chatUUID: "c",
+            messageTree: treeA
+        )
+        ProtobufWireWriter.appendBytes(19, treeB, to: &payload)
+        let decoded = try ChatMessageProto.decode(payload)
+        XCTAssertEqual(decoded.generatedImages.count, 2)
+        XCTAssertEqual(decoded.generatedImages[0].localSlotKey, "f19.f21:0:0")
+        XCTAssertEqual(decoded.generatedImages[1].localSlotKey, "f19.f21:1:0")
+
+        let stamped = DecodedMediaSupport.stampSlotKeys(decoded.generatedImages, pk: 418)
+        XCTAssertEqual(stamped[0].slotKey, "slot:pk418:f19.f21:0:0")
+        XCTAssertEqual(stamped[1].slotKey, "slot:pk418:f19.f21:1:0")
+        let engine = TurnEngine(thoughtPrefix: "thought-dual-tree", dbSettle: 0, dbCompleteSettle: 0)
+        var sample = TurnObservation(markdown: "", stopVisible: false, byteSize: 1, replyFromDB: true, dbCompletion: .complete)
+        sample.generatedImages = stamped
+        let out = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
+        let keys = out.events.compactMap { event -> String? in
+            if case .imageGenerated(let image, _) = event { return image.dedupKey }
+            return nil
+        }
+        XCTAssertEqual(keys.count, 2)
+        XCTAssertEqual(Set(keys), Set(stamped.map(\.dedupKey)))
+    }
+
+    func testMidTurnAXMissDeferredAndRetryLogTokens() throws {
+        let png = Self.tinyPNG()
+        let image = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:0",
+            url: "https://img.example/deferred-retry.png",
+            altText: "cube",
+            blockSource: "f19.f21",
+            slotKey: "slot:pk418:f19.f21:0:0"
+        )
+        let root = try makeImageTurnTempDir("img-deferred-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+        GeneratedImageMediaStore.directoryOverride = root.appendingPathComponent("media").path
+        defer { GeneratedImageMediaStore.directoryOverride = nil }
+        let driver = PhasedImageExportDriver(
+            image: image,
+            phases: [.miss, .png(png, card: "tab_stop_rich_image_card_0")],
+            completeAfterExports: 1
+        )
+        let result = try runImageTurn(root: root, prompt: "draw-deferred-retry", driver: driver, t3: true)
+        XCTAssertTrue(result.log.contains("image_export result=miss"), result.log)
+        XCTAssertTrue(result.log.contains("deferred=true"), result.log)
+        XCTAssertTrue(result.log.contains("image_export result=ok"), result.log)
+        XCTAssertTrue(result.log.contains("retry=true"), result.log)
+        XCTAssertTrue(result.log.contains("imageKey=slot:pk418:f19.f21:0:0"), result.log)
+    }
+
+    func testTerminalFailureFlushesDeferredImageOnce() throws {
+        let image = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:0",
+            url: "https://img.example/failed-flush.png",
+            altText: "cube",
+            blockSource: "f19.f21",
+            slotKey: "slot:pk418:f19.f21:0:0"
+        )
+        let root = try makeImageTurnTempDir("img-failed-flush")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = FailedThenFallbackImageDriver(image: image)
+        let result = try runImageTurn(
+            root: root,
+            prompt: "draw-failed-flush",
+            driver: driver,
+            t3: true,
+            environmentOverrides: ["GEMINI_TASK_ACP_ERROR_GRACE": "0"]
+        )
+        XCTAssertTrue(result.log.contains("deferred=true"), result.log)
+        XCTAssertTrue(result.log.contains("retry=true"), result.log)
+        XCTAssertEqual(result.log.components(separatedBy: "renderMode=markdown_url").count - 1, 1, result.log)
+        XCTAssertTrue(result.emitted.contains("https://img.example/failed-flush.png"), result.emitted)
+        XCTAssertTrue(result.log.contains("phase_change from=streaming to=failed"), result.log)
+    }
+
+    func testT3DuplicateImageDropDoesNotMarkAnswerStarted() {
+        let png = Self.tinyPNG()
+        let seeded = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:0",
+            url: "https://img.example/one.png",
+            mimeType: "image/png",
+            data: png,
+            blockSource: "f19.f21",
+            slotKey: "slot:pk418:f19.f21:0:0"
+        )
+        let duplicateOnly = DecodedGeneratedImage(
+            dedupKey: "slot:pk418:f19.f21:0:1",
+            url: "https://img.example/two.png",
+            mimeType: "image/png",
+            data: png,
+            blockSource: "f19.f21",
+            slotKey: "slot:pk418:f19.f21:0:1"
+        )
+        let mediaDir = FileManager.default.temporaryDirectory.appendingPathComponent("gta-ans-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: mediaDir) }
+        let t3 = T3CodeTurnPresenter(turnTag: "ans-order", mediaDirectory: mediaDir)
+        t3.rememberEmittedImageContent(seeded)
+        let dropped = t3.present([.imageGenerated(image: duplicateOnly, obsSeq: 1)], obsSeq: 1)
+        XCTAssertTrue(dropped.decisions.contains { $0.reason == "duplicate_image_content" })
+        XCTAssertTrue(dropped.events.isEmpty)
+        let late = t3.present([.thoughtDelta(line: "Still planning", isAppend: false)], obsSeq: 2)
+        XCTAssertFalse(late.decisions.contains { $0.reason == "late_thought_after_answer" })
+        XCTAssertTrue(late.events.contains { if case .thought = $0 { return true }; return false })
+    }
+
+    func testMergeImagesPrefersGenerationBlockAndKeepsAlt() {
+        let generation = DecodedGeneratedImage(
+            dedupKey: "url:shared",
+            url: "https://img.example/shared.png",
+            altText: "prompt alt",
+            blockSource: "f19.f21",
+            urlKey: "url:shared",
+            localSlotKey: "f19.f21:0:0"
+        )
+        let referenced = DecodedGeneratedImage(
+            dedupKey: "url:shared",
+            url: "https://img.example/shared.png",
+            altText: nil,
+            widthPx: 640,
+            blockSource: "f19.f2",
+            urlKey: "url:shared",
+            localSlotKey: "f19.f2:0:0"
+        )
+        let merged = DecodedMediaSupport.mergeImages([referenced], [generation])
+        XCTAssertEqual(merged.count, 1)
+        XCTAssertEqual(merged[0].blockSource, "f19.f21")
+        XCTAssertEqual(merged[0].altText, "prompt alt")
+        XCTAssertEqual(merged[0].widthPx, 640)
+
+        let later = DecodedGeneratedImage(
+            dedupKey: "slot:pk1:f19.f21:0:0",
+            url: "https://img.example/rotated.png",
+            altText: nil,
+            blockSource: "f19.f21",
+            slotKey: "slot:pk1:f19.f21:0:0"
+        )
+        var first = generation
+        first.dedupKey = "slot:pk1:f19.f21:0:0"
+        first.slotKey = first.dedupKey
+        let kept = DecodedMediaSupport.mergeImages([first], [later])
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertEqual(kept[0].altText, "prompt alt")
+        XCTAssertEqual(kept[0].url, "https://img.example/shared.png")
+    }
+
     private struct ImageTurnResult {
         var finished: Bool
         var emitted: String
@@ -1318,6 +1937,267 @@ private final class SlowCancelImageExportDriver: AgentDriver {
         while true {
             if shouldCancel() || cancelExport { return nil }
             Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
+    func resolveToolCard(allow: Bool) -> Bool {
+        _ = allow
+        return true
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+    func renameFailure() -> String { "" }
+}
+
+private final class RotatingURLImageDriver: AgentDriver {
+    enum ExportMode {
+        case png(Data, card: String)
+        case miss
+    }
+
+    let pollInterval: TimeInterval = 0.04
+    let fastPollInterval: TimeInterval = 0.04
+    var supportsAXImageExport: Bool { true }
+    private let lock = NSLock()
+    private var observationCount = 0
+    private let polls: [[DecodedGeneratedImage]]
+    private let export: ExportMode
+    private(set) var exportCalls = 0
+
+    init(polls: [[DecodedGeneratedImage]], export: ExportMode) {
+        self.polls = polls
+        self.export = export
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        observationCount = 0
+        exportCalls = 0
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_rotate" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        let index = min(observationCount, max(polls.count - 1, 0))
+        observationCount += 1
+        let images = polls.isEmpty ? [] : polls[index]
+        let streaming = index == 0
+        lock.unlock()
+        var sample = TurnObservation(
+            markdown: "caption",
+            stopVisible: streaming,
+            byteSize: 1,
+            replyFromDB: true,
+            dbCompletion: streaming ? .streaming : .complete
+        )
+        sample.generatedImages = images
+        return sample
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        _ = chatUUID
+        _ = image
+        _ = excludedCardIdentifiers
+        if shouldCancel() { return nil }
+        lock.lock()
+        exportCalls += 1
+        lock.unlock()
+        switch export {
+        case .miss:
+            return nil
+        case .png(let data, let card):
+            return ExportedGeneratedImage(
+                data: data,
+                mimeType: "image/png",
+                cardIdentifier: card,
+                widthPx: 1,
+                heightPx: 1,
+                elapsedMs: 4
+            )
+        }
+    }
+    func resolveToolCard(allow: Bool) -> Bool {
+        _ = allow
+        return true
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+    func renameFailure() -> String { "" }
+}
+
+private final class FailedThenFallbackImageDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.04
+    let fastPollInterval: TimeInterval = 0.04
+    var supportsAXImageExport: Bool { true }
+    private let image: DecodedGeneratedImage
+    private var polls = 0
+    private(set) var exportCalls = 0
+
+    init(image: DecodedGeneratedImage) {
+        self.image = image
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        polls = 0
+        exportCalls = 0
+        return existingChatUUID.isEmpty ? "c_failed_flush" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        polls += 1
+        let streaming = polls == 1
+        var sample = TurnObservation(
+            markdown: "",
+            stopVisible: streaming,
+            byteSize: 1,
+            replyFromDB: true,
+            dbCompletion: streaming ? .streaming : .stopped
+        )
+        if polls > 1 {
+            sample.error = "synthetic-failure"
+        }
+        sample.generatedImages = [image]
+        return sample
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        _ = chatUUID
+        _ = image
+        _ = excludedCardIdentifiers
+        if shouldCancel() { return nil }
+        exportCalls += 1
+        return nil
+    }
+    func resolveToolCard(allow: Bool) -> Bool {
+        _ = allow
+        return true
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
+    }
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+    func renameFailure() -> String { "" }
+}
+
+private final class PhasedImageExportDriver: AgentDriver {
+    enum ExportMode {
+        case png(Data, card: String)
+        case miss
+    }
+
+    let pollInterval: TimeInterval = 0.04
+    let fastPollInterval: TimeInterval = 0.04
+    var supportsAXImageExport: Bool { true }
+    private let lock = NSLock()
+    private let image: DecodedGeneratedImage
+    private let phases: [ExportMode]
+    private let completeAfterExports: Int
+    private let stayStreaming: Bool
+    private(set) var exportCalls = 0
+
+    init(
+        image: DecodedGeneratedImage,
+        phases: [ExportMode],
+        completeAfterExports: Int,
+        stayStreaming: Bool = false
+    ) {
+        self.image = image
+        self.phases = phases
+        self.completeAfterExports = completeAfterExports
+        self.stayStreaming = stayStreaming
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        exportCalls = 0
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_phased" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        let exports = exportCalls
+        lock.unlock()
+        let streaming = stayStreaming || exports < completeAfterExports
+        var sample = TurnObservation(
+            markdown: "",
+            stopVisible: streaming,
+            byteSize: 1,
+            replyFromDB: true,
+            dbCompletion: streaming ? .streaming : .complete
+        )
+        sample.generatedImages = [image]
+        return sample
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        _ = chatUUID
+        _ = image
+        _ = excludedCardIdentifiers
+        if shouldCancel() { return nil }
+        lock.lock()
+        let index = min(exportCalls, max(phases.count - 1, 0))
+        exportCalls += 1
+        let phase = phases.isEmpty ? ExportMode.miss : phases[index]
+        lock.unlock()
+        switch phase {
+        case .miss:
+            return nil
+        case .png(let data, let card):
+            return ExportedGeneratedImage(
+                data: data,
+                mimeType: "image/png",
+                cardIdentifier: card,
+                widthPx: 1,
+                heightPx: 1,
+                elapsedMs: 4
+            )
         }
     }
     func resolveToolCard(allow: Bool) -> Bool {

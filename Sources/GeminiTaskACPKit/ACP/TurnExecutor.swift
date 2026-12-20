@@ -4,6 +4,12 @@ import Foundation
 final class ImageExportTurnState {
     var exportedCardIDs: Set<String> = []
     var cache: [String: ExportedGeneratedImage] = [:]
+    var pending: [PendingImageExport] = []
+}
+
+struct PendingImageExport {
+    var image: DecodedGeneratedImage
+    var obsSeq: Int
 }
 
 final class TurnControl {
@@ -780,6 +786,11 @@ extension AcpSessionServer {
             chatUUID: chatUUID,
             turnId: turnId,
             obsSeq: obsSeq,
+            sample: sample,
+            finishing: output.canFinish
+                || output.phase == .complete
+                || output.phase == .stopped
+                || output.phase == .failed,
             imageExport: imageExport,
             control: control
         )
@@ -866,12 +877,16 @@ extension AcpSessionServer {
                     fields: "stream=\(decision.stream.rawValue) client=\(presenter.clientID) messageId=\(messageId) textLen=\(decision.textLen) totalLen=\(decision.cumulativeLen) chunkIdx=\(chunkIdx) reflowed=\(decision.reflowed ? 1 : 0) source=\(source)"
                 )
             } else {
+                var dropFields = "stream=\(decision.stream.rawValue) client=\(presenter.clientID) reason=\(decision.reason) textLen=\(decision.textLen) source=\(source) messageId=\(messageId)"
+                if !decision.imageKey.isEmpty {
+                    dropFields += " imageKey=\(decision.imageKey)"
+                }
                 turnLog.layer(
                     "presenter",
                     turnId: turnId,
                     obsSeq: obsSeq,
                     event: "presenter_drop",
-                    fields: "stream=\(decision.stream.rawValue) client=\(presenter.clientID) reason=\(decision.reason) textLen=\(decision.textLen) source=\(source) messageId=\(messageId)"
+                    fields: dropFields
                 )
             }
         }
@@ -975,70 +990,195 @@ extension AcpSessionServer {
         }
     }
 
+    private func refreshPendingImage(
+        _ pending: DecodedGeneratedImage,
+        sample: TurnObservation
+    ) -> DecodedGeneratedImage {
+        let latest = sample.generatedImages.first { $0.dedupKey == pending.dedupKey }
+            ?? pending.urlKey.flatMap { urlKey in
+                sample.generatedImages.first { $0.urlKey == urlKey }
+            }
+        guard let latest else { return pending }
+        return DecodedMediaSupport.mergeImageMetadata(latest, pending)
+    }
+
+    private func logImageExport(turnId: String, obsSeq: Int, fields: String) {
+        StderrLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "image_export", fields: fields)
+        turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "image_export", fields: fields)
+    }
+
     private func materializeGeneratedImages(
         events: [TurnEvent],
         chatUUID: String,
         turnId: String,
         obsSeq: Int,
+        sample: TurnObservation,
+        finishing: Bool,
         imageExport: ImageExportTurnState,
         control: TurnControl
     ) -> [TurnEvent] {
         let axExportEnabled = ImageExportSupport.axExportEnabled()
-        return events.map { event in
-            guard case .imageGenerated(let image, let eventSeq) = event else { return event }
-            if image.data != nil {
-                return event
+        let canDefer = axExportEnabled && driver.supportsAXImageExport
+        let turnSettled = finishing
+            || sample.dbCompletion == .complete
+            || sample.dbCompletion == .stopped
+        var output: [TurnEvent] = []
+
+        func stripImages(_ batch: [TurnEvent]) -> [TurnEvent] {
+            batch.filter { event in
+                if case .imageGenerated = event { return false }
+                return true
             }
-            if let cached = imageExport.cache[image.dedupKey] {
-                let enriched = image.withMaterializedData(
-                    cached.data,
-                    mimeType: cached.mimeType,
-                    widthPx: cached.widthPx,
-                    heightPx: cached.heightPx
-                )
-                return .imageGenerated(image: enriched, obsSeq: eventSeq)
-            }
-            guard axExportEnabled else {
-                return event
-            }
-            if control.isCancelled() {
-                return event
-            }
-            let started = Date()
-            let exported = driver.exportGeneratedImage(
-                chatUUID: chatUUID,
-                image: image,
-                excludedCardIdentifiers: imageExport.exportedCardIDs,
-                shouldCancel: { control.isCancelled() }
-            )
-            let elapsed = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
-            if control.isCancelled() {
-                return event
-            }
-            if let exported {
-                if let card = exported.cardIdentifier, !card.isEmpty {
-                    imageExport.exportedCardIDs.insert(card)
-                }
-                imageExport.cache[image.dedupKey] = exported
-                let ms = exported.elapsedMs > 0 ? exported.elapsedMs : elapsed
-                let fields = "result=ok mimeType=\(exported.mimeType) byteSize=\(exported.data.count) ms=\(ms)"
-                StderrLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "image_export", fields: fields)
-                turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "image_export", fields: fields)
-                let enriched = image.withMaterializedData(
-                    exported.data,
-                    mimeType: exported.mimeType,
-                    widthPx: exported.widthPx,
-                    heightPx: exported.heightPx
-                )
-                return .imageGenerated(image: enriched, obsSeq: eventSeq)
-            }
-            if control.isCancelled() {
-                return event
-            }
-            StderrLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "image_export", fields: "result=miss ms=\(elapsed)")
-            turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "image_export", fields: "result=miss ms=\(elapsed)")
-            return event
         }
+
+        if control.isCancelled() {
+            imageExport.pending.removeAll()
+            return stripImages(events)
+        }
+
+        if canDefer && turnSettled && !imageExport.pending.isEmpty {
+            let pending = imageExport.pending
+            imageExport.pending.removeAll()
+            for item in pending {
+                if control.isCancelled() {
+                    imageExport.pending.removeAll()
+                    return stripImages(output + events)
+                }
+                let refreshed = refreshPendingImage(item.image, sample: sample)
+                if refreshed.data != nil {
+                    output.append(.imageGenerated(image: refreshed, obsSeq: obsSeq))
+                    continue
+                }
+                if let materialized = exportOrFallbackImage(
+                    image: refreshed,
+                    eventSeq: obsSeq,
+                    chatUUID: chatUUID,
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    imageExport: imageExport,
+                    control: control,
+                    axExportEnabled: axExportEnabled,
+                    allowDefer: false,
+                    isRetry: true
+                ) {
+                    output.append(materialized)
+                }
+            }
+        }
+
+        for event in events {
+            guard case .imageGenerated(let image, let eventSeq) = event else {
+                output.append(event)
+                continue
+            }
+            if control.isCancelled() {
+                imageExport.pending.removeAll()
+                return stripImages(output)
+            }
+            if imageExport.pending.contains(where: { $0.image.dedupKey == image.dedupKey }) {
+                continue
+            }
+            if let materialized = exportOrFallbackImage(
+                image: image,
+                eventSeq: eventSeq,
+                chatUUID: chatUUID,
+                turnId: turnId,
+                obsSeq: obsSeq,
+                imageExport: imageExport,
+                control: control,
+                axExportEnabled: axExportEnabled,
+                allowDefer: canDefer && !turnSettled,
+                isRetry: false
+            ) {
+                output.append(materialized)
+            }
+        }
+        if control.isCancelled() {
+            imageExport.pending.removeAll()
+            return stripImages(output)
+        }
+        return output
+    }
+
+    /// Returns a presentable image event, or `nil` when the image is deferred or dropped.
+    private func exportOrFallbackImage(
+        image: DecodedGeneratedImage,
+        eventSeq: Int,
+        chatUUID: String,
+        turnId: String,
+        obsSeq: Int,
+        imageExport: ImageExportTurnState,
+        control: TurnControl,
+        axExportEnabled: Bool,
+        allowDefer: Bool,
+        isRetry: Bool
+    ) -> TurnEvent? {
+        if let data = image.data, !data.isEmpty {
+            return .imageGenerated(image: image, obsSeq: eventSeq)
+        }
+        if let cached = imageExport.cache[image.dedupKey] {
+            let enriched = image.withMaterializedData(
+                cached.data,
+                mimeType: cached.mimeType,
+                widthPx: cached.widthPx,
+                heightPx: cached.heightPx
+            )
+            return .imageGenerated(image: enriched, obsSeq: eventSeq)
+        }
+        guard axExportEnabled else {
+            return .imageGenerated(image: image, obsSeq: eventSeq)
+        }
+        if control.isCancelled() {
+            var fields = "result=cancelled ms=0"
+            if isRetry { fields += " retry=true" }
+            logImageExport(turnId: turnId, obsSeq: obsSeq, fields: fields)
+            return nil
+        }
+        let started = Date()
+        let exported = driver.exportGeneratedImage(
+            chatUUID: chatUUID,
+            image: image,
+            excludedCardIdentifiers: imageExport.exportedCardIDs,
+            shouldCancel: { control.isCancelled() }
+        )
+        let elapsed = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
+        if control.isCancelled() {
+            var fields = "result=cancelled ms=\(elapsed)"
+            if isRetry { fields += " retry=true" }
+            logImageExport(turnId: turnId, obsSeq: obsSeq, fields: fields)
+            return nil
+        }
+        if let exported {
+            if let card = exported.cardIdentifier, !card.isEmpty {
+                imageExport.exportedCardIDs.insert(card)
+            }
+            imageExport.cache[image.dedupKey] = exported
+            let ms = exported.elapsedMs > 0 ? exported.elapsedMs : elapsed
+            var fields = "result=ok mimeType=\(exported.mimeType) byteSize=\(exported.data.count) ms=\(ms)"
+            if isRetry { fields += " retry=true" }
+            logImageExport(turnId: turnId, obsSeq: obsSeq, fields: fields)
+            let enriched = image.withMaterializedData(
+                exported.data,
+                mimeType: exported.mimeType,
+                widthPx: exported.widthPx,
+                heightPx: exported.heightPx
+            )
+            return .imageGenerated(image: enriched, obsSeq: eventSeq)
+        }
+        var missFields = "result=miss ms=\(elapsed)"
+        if allowDefer {
+            missFields += " deferred=true"
+        } else if isRetry {
+            missFields += " retry=true"
+        }
+        logImageExport(turnId: turnId, obsSeq: obsSeq, fields: missFields)
+        if allowDefer {
+            if !imageExport.pending.contains(where: { $0.image.dedupKey == image.dedupKey }) {
+                imageExport.pending.append(PendingImageExport(image: image, obsSeq: eventSeq))
+            }
+            return nil
+        }
+        return .imageGenerated(image: image, obsSeq: eventSeq)
     }
 
     func needsReconcile(_ update: StreamUpdate) -> Bool {
