@@ -329,7 +329,20 @@ BECAUSE_CN = {
     "calm": "输出平稳",
     "unchanged": "标题未变化",
     "stale": "标题已过期",
+    "no-user-row": "等待用户消息入库",
+    "awaiting-assistant-row": "已见用户行，等待助手回复入库",
+    "no-user-row-timeout": "超时：未见新用户消息入库",
+    "no-assistant-row-timeout": "超时：未见助手回复入库",
+    "permission-click": "审批按钮点击失败",
     "": "未知",
+}
+
+DB_DIAG_CN = {
+    "no-new-row": "未见新行（旧版诊断）",
+    "no-user-row": "等待用户消息入库",
+    "awaiting-assistant-row": "已见用户行，等待助手回复入库",
+    "no-user-row-timeout": "超时：未见新用户消息入库",
+    "no-assistant-row-timeout": "超时：未见助手回复入库",
 }
 
 DIFF_KIND_CN = {
@@ -461,6 +474,11 @@ def stop_reason_cn(value: Any) -> str:
 
 def because_cn(value: Any) -> str:
     return BECAUSE_CN.get(str(value or ""), str(value))
+
+
+def db_diag_cn(value: Any) -> str:
+    text = str(value or "").strip()
+    return DB_DIAG_CN.get(text, text)
 
 
 def deliv_cn(value: Any) -> str:
@@ -703,8 +721,20 @@ def obs_summary(obs: dict[str, Any]) -> str:
         proto_text, _, _ = proto_summary(str(obs.get("v")))
         if proto_text:
             parts.append(f"protobuf：{proto_text}")
+    diag_raw = str(obs.get("diag") or obs.get("diagnostic") or "").strip()
+    if diag_raw and diag_raw not in ("-", "none"):
+        mapped = db_diag_cn(diag_raw)
+        if mapped != diag_raw:
+            parts.append(f"诊断：{mapped}（{diag_raw}）")
+        else:
+            parts.append(f"诊断：{diag_raw}")
     if obs.get("error"):
-        parts.append(f"错误：{obs.get('error')}")
+        err_raw = str(obs.get("error")).strip()
+        mapped = db_diag_cn(err_raw)
+        if mapped != err_raw:
+            parts.append(f"错误：{mapped}（{err_raw}）")
+        else:
+            parts.append(f"错误：{err_raw}")
     if str(obs.get("err")) == "1":
         parts.append("读取错误")
     return "；".join(parts)
@@ -895,8 +925,11 @@ def translate_event(event: dict[str, Any], show_titles: bool = False) -> str:
         )
     if kind == "click":
         decision = "允许" if fields.get("decision") == "allow" else "拒绝"
-        result = "成功" if str(fields.get("result", "")).lower() in ("1", "true", "yes") else "未成功"
-        return f"点击审批按钮：{decision}，结果 {result}"
+        result_raw = str(fields.get("result", "")).lower()
+        result = "成功" if result_raw in ("1", "true", "yes", "ok") else "未成功"
+        reason = str(fields.get("reason", "") or "").strip()
+        suffix = f"，原因 {reason}" if result == "未成功" and reason else ""
+        return f"点击审批按钮：{decision}，结果 {result}{suffix}"
     if kind == "cancel":
         return f"取消回合：原因 {because_cn(fields.get('because'))}"
     if kind == "confirm_read":
@@ -8259,6 +8292,46 @@ def run_self_tests() -> int:
     check("f61=1" in f19_guard_text and "HTML 文档产物" in f19_guard_text, f"f61 rendered: {f19_guard_text}")
     check("引用来源 3" in f19_guard_text, f"sources rendered: {f19_guard_text}")
     check("未知 f19 块 99" in f19_guard_text, f"unkF19 rendered: {f19_guard_text}")
+    click_ok_evt = parse_line(
+        "2026-12-20T01:00:00.900Z +00900ms [ax] turnId=layered1 obsSeq=2 click decision=allow result=ok",
+        3,
+    )
+    click_ok_text = translate_event(click_ok_evt, False) if click_ok_evt else ""
+    check("结果 成功" in click_ok_text and "未成功" not in click_ok_text, f"click result=ok: {click_ok_text}")
+    click_fail_evt = parse_line(
+        "2026-12-20T01:00:00.950Z +00950ms [ax] turnId=layered1 obsSeq=2 click decision=allow result=fail reason=card-not-found:s0/c0/o0",
+        4,
+    )
+    click_fail_text = translate_event(click_fail_evt, False) if click_fail_evt else ""
+    check(
+        "结果 未成功" in click_fail_text
+        and "card-not-found:s0/c0/o0" in click_fail_text,
+        f"click fail reason token: {click_fail_text}",
+    )
+    for token, expected_cn in (
+        ("no-user-row", "等待用户消息入库"),
+        ("awaiting-assistant-row", "已见用户行，等待助手回复入库"),
+        ("no-user-row-timeout", "超时：未见新用户消息入库"),
+        ("no-assistant-row-timeout", "超时：未见助手回复入库"),
+    ):
+        diag_evt = parse_line(
+            f"2026-12-20T01:00:02.000Z +02000ms [db] turnId=layered1 obsSeq=4 db_change changed=1 src=db-pending error={token}",
+            102,
+        )
+        check(diag_evt is not None, f"db_change with error={token} parsed")
+        diag_text = translate_event(diag_evt)
+        check(expected_cn in diag_text and token in diag_text, f"error={token} rendered: {diag_text}")
+        diag_field_evt = parse_line(
+            f"2026-12-20T01:00:02.100Z +02100ms [db] turnId=layered1 obsSeq=5 db_change changed=1 src=db-pending diag={token}",
+            103,
+        )
+        check(diag_field_evt is not None, f"db_change with diag={token} parsed")
+        diag_field_text = translate_event(diag_field_evt)
+        check(
+            expected_cn in diag_field_text and token in diag_field_text,
+            f"diag={token} rendered: {diag_field_text}",
+        )
+        check(because_cn(token) == expected_cn, f"because_cn({token}) == {expected_cn}")
     unhandled_evt = parse_line(
         "2026-12-20T01:00:01.620Z +01620ms [acp] turnId=- obsSeq=0 unhandled_prompt_blocks count=2 types=audio,video mimeTypes=audio/wav,video/mp4 hasDataCount=1 hasURICount=1",
         100,
