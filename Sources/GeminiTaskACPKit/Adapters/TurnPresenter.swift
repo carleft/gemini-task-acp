@@ -5,6 +5,11 @@ enum PresenterSource: String, Equatable {
     case f31
     case f31Tool = "f31_tool"
     case image
+    case f52
+    case f61
+    case sources
+    case unknownF19
+    case richMedia
 }
 
 enum PresenterAction: String, Equatable {
@@ -43,6 +48,7 @@ enum AcpPresentedEvent: Equatable {
         messageId: String,
         obsSeq: Int
     )
+    case richMedia(text: String, messageId: String, source: PresenterSource, cumulativeLen: Int)
     case permissionRequest(ApprovalRequest)
 }
 
@@ -89,11 +95,18 @@ class BaseTurnPresenter: TurnPresenter {
     var imageChunkIndex = 0
     var emittedImage = false
     var emittedContentHashes: Set<String> = []
+    var emittedFollowUp = false
+    var emittedArtifacts: Set<String> = []
+    var emittedUnknownNote = false
+    var emittedSources = false
+    var hasEmittedRichMedia = false
     let mediaDirectory: String?
+    let artifactDirectory: String?
 
-    init(turnTag: String, mediaDirectory: String? = nil) {
+    init(turnTag: String, mediaDirectory: String? = nil, artifactDirectory: String? = nil) {
         self.turnTag = turnTag
         self.mediaDirectory = mediaDirectory
+        self.artifactDirectory = artifactDirectory
     }
 
     var thoughtMessageID: String { "thought-\(turnTag)" }
@@ -126,6 +139,20 @@ class BaseTurnPresenter: TurnPresenter {
                 )
             case .answerDelta(let text, let reflowed, _):
                 handleAnswer(text: text, reflowed: reflowed, obsSeq: obsSeq, presented: &presented, decisions: &decisions)
+            case .followUpSuggestions(let suggestions):
+                handleFollowUp(suggestions, obsSeq: obsSeq, presented: &presented, decisions: &decisions)
+            case .documentArtifacts(let artifacts):
+                handleArtifacts(artifacts, obsSeq: obsSeq, presented: &presented, decisions: &decisions)
+            case .webSources(let sources, let answerMarkdown):
+                handleWebSources(
+                    sources,
+                    answerMarkdown: answerMarkdown,
+                    obsSeq: obsSeq,
+                    presented: &presented,
+                    decisions: &decisions
+                )
+            case .unknownF19Note(let fields):
+                handleUnknownF19(fields, obsSeq: obsSeq, presented: &presented, decisions: &decisions)
             case .permissionRequired(let approval):
                 presented.append(.permissionRequest(approval))
             case .phaseChanged, .diffDecision, .turnEnded:
@@ -491,6 +518,251 @@ class BaseTurnPresenter: TurnPresenter {
             obsSeq: obsSeq,
             imageKey: image.shortKey
         ))
+    }
+
+    func handleFollowUp(
+        _ suggestions: DecodedFollowUpSuggestions,
+        obsSeq: Int,
+        presented: inout [AcpPresentedEvent],
+        decisions: inout [PresenterDecision]
+    ) {
+        guard !emittedFollowUp else { return }
+        let markdown = Self.renderFollowUpMarkdown(suggestions)
+        guard !markdown.isEmpty else { return }
+        emittedFollowUp = true
+        emitRichMedia(
+            markdown: markdown,
+            source: .f52,
+            reason: "follow_up",
+            obsSeq: obsSeq,
+            countsAsAnswerStarted: false,
+            presented: &presented,
+            decisions: &decisions
+        )
+    }
+
+    func handleArtifacts(
+        _ artifacts: [DecodedDocumentArtifact],
+        obsSeq: Int,
+        presented: inout [AcpPresentedEvent],
+        decisions: inout [PresenterDecision]
+    ) {
+        for artifact in artifacts {
+            let key = artifact.dedupKey
+            guard emittedArtifacts.insert(key).inserted else { continue }
+            let markdown = renderArtifactMarkdown(artifact)
+            guard !markdown.isEmpty else { continue }
+            emitRichMedia(
+                markdown: markdown,
+                source: .f61,
+                reason: "document_artifact",
+                obsSeq: obsSeq,
+                presented: &presented,
+                decisions: &decisions
+            )
+        }
+    }
+
+    func handleWebSources(
+        _ sources: [DecodedWebSource],
+        answerMarkdown: String,
+        obsSeq: Int,
+        presented: inout [AcpPresentedEvent],
+        decisions: inout [PresenterDecision]
+    ) {
+        guard !emittedSources else { return }
+        let markdown = Self.renderWebSourcesMarkdown(sources, answerMarkdown: answerMarkdown)
+        guard !markdown.isEmpty else { return }
+        emittedSources = true
+        emitRichMedia(
+            markdown: markdown,
+            source: .sources,
+            reason: "web_sources",
+            obsSeq: obsSeq,
+            presented: &presented,
+            decisions: &decisions
+        )
+    }
+
+    func handleUnknownF19(
+        _ fields: [UnhandledMessageTreeField],
+        obsSeq: Int,
+        presented: inout [AcpPresentedEvent],
+        decisions: inout [PresenterDecision]
+    ) {
+        guard !emittedUnknownNote else { return }
+        let markdown = Self.renderUnknownF19Note(fields)
+        guard !markdown.isEmpty else { return }
+        emittedUnknownNote = true
+        emitRichMedia(
+            markdown: markdown,
+            source: .unknownF19,
+            reason: "unknown_f19",
+            obsSeq: obsSeq,
+            presented: &presented,
+            decisions: &decisions
+        )
+    }
+
+    func emitRichMedia(
+        markdown: String,
+        source: PresenterSource,
+        reason: String,
+        obsSeq: Int,
+        countsAsAnswerStarted: Bool = true,
+        presented: inout [AcpPresentedEvent],
+        decisions: inout [PresenterDecision]
+    ) {
+        let hasPriorBody = answerStarted || hasEmittedRichMedia || emittedImage || answerCumulative > 0
+        let prefix = hasPriorBody && !markdown.hasPrefix("\n") ? "\n\n" : ""
+        let text = prefix + markdown
+        hasEmittedRichMedia = true
+        if countsAsAnswerStarted {
+            answerStarted = true
+        }
+        answerCumulative += text.count
+        presented.append(.richMedia(
+            text: text,
+            messageId: answerMessageID,
+            source: source,
+            cumulativeLen: answerCumulative
+        ))
+        decisions.append(PresenterDecision(
+            action: .emit,
+            stream: .answer,
+            source: source,
+            reason: reason,
+            messageId: answerMessageID,
+            text: text,
+            textLen: text.count,
+            cumulativeLen: answerCumulative,
+            reflowed: false,
+            obsSeq: obsSeq
+        ))
+    }
+
+    func renderArtifactMarkdown(_ artifact: DecodedDocumentArtifact) -> String {
+        let title = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = title.isEmpty ? "未命名文档" : title
+        if !artifact.inlineContent.isEmpty
+            && !artifact.isHTML
+            && artifact.contentByteCount <= DecodedMediaSupport.inlineArtifactRenderLimit {
+            return "### \(displayTitle)\n\n\(artifact.inlineContent)"
+        }
+        if !artifact.inlineContent.isEmpty
+            && (artifact.isHTML || artifact.contentByteCount > DecodedMediaSupport.inlineArtifactRenderLimit) {
+            if let path = DocumentArtifactStore.save(
+                content: artifact.inlineContent,
+                isHTML: artifact.isHTML,
+                directory: artifactDirectory
+            ) {
+                let fileURL = DocumentArtifactStore.fileURL(for: path)
+                var parts = ["📄 **\(displayTitle)**"]
+                if !artifact.category.isEmpty {
+                    parts.append("分类：\(artifact.category)")
+                }
+                parts.append(Self.byteSizeLabel(artifact.contentByteCount))
+                let link = DecodedMediaSupport.escapeMarkdownLinkURL(fileURL)
+                return parts.joined(separator: " · ") + "\n[在本地打开](\(link))"
+            }
+            return Self.inlineArtifactSaveFailedNotice(artifact)
+        }
+        return Self.externalArtifactNotice(artifact)
+    }
+
+    static func renderFollowUpMarkdown(_ suggestions: DecodedFollowUpSuggestions) -> String {
+        var lines: [String] = []
+        let header = suggestions.header.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !header.isEmpty {
+            var headerLine = "**\(header)**"
+            if suggestions.isMultiSelect {
+                headerLine += "（可多选）"
+            }
+            lines.append(headerLine)
+        } else if suggestions.isMultiSelect {
+            lines.append("（可多选）")
+        }
+        var renderedIndex = 0
+        for item in suggestions.items {
+            let label = item.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty else { continue }
+            renderedIndex += 1
+            var line = "\(renderedIndex). **\(label)**"
+            let description = item.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prompt = item.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !description.isEmpty && description != label {
+                line += " — \(description)"
+            } else if !prompt.isEmpty && prompt != label && prompt.count <= 140 {
+                line += " — \(prompt)"
+            }
+            lines.append(line)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func renderWebSourcesMarkdown(_ sources: [DecodedWebSource], answerMarkdown: String) -> String {
+        let present = DecodedMediaSupport.urlsInMarkdown(answerMarkdown)
+        let remaining = sources.filter { source in
+            let key = DecodedMediaSupport.normalizedWebURL(source.url)
+            return !key.isEmpty && !present.contains(key)
+        }
+        guard !remaining.isEmpty else { return "" }
+        let cap = DecodedMediaSupport.maxRenderedWebSources
+        var lines = ["**参考来源：**"]
+        for source in remaining.prefix(cap) {
+            let title = DecodedMediaSupport.escapeMarkdownLinkTitle(displaySourceTitle(source))
+            let url = DecodedMediaSupport.escapeMarkdownLinkURL(source.url)
+            lines.append("- [\(title)](\(url))")
+        }
+        if remaining.count > cap {
+            lines.append("- ...")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func displaySourceTitle(_ source: DecodedWebSource) -> String {
+        if let title = DecodedMediaSupport.firstNonEmpty([source.title, source.siteName, source.domain]) {
+            return title
+        }
+        if let host = URL(string: source.url)?.host, !host.isEmpty {
+            return host
+        }
+        return source.url
+    }
+
+    static func renderUnknownF19Note(_ fields: [UnhandledMessageTreeField]) -> String {
+        let nums = Array(Set(fields.map(\.fieldNumber))).sorted()
+        guard !nums.isEmpty else { return "" }
+        let types = nums.map { "f19.f\($0)" }.joined(separator: ", ")
+        return "> 注：该回复包含当前尚未适配的 Gemini 富媒体内容（type: \(types)），请在 Gemini.app 中查看完整效果。"
+    }
+
+    static func inlineArtifactSaveFailedNotice(_ artifact: DecodedDocumentArtifact) -> String {
+        let title = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = title.isEmpty ? "未命名文档" : title
+        return "> 📄 **\(displayTitle)** — 本地保存失败，请在 Gemini.app 中查看完整内容"
+    }
+
+    static func externalArtifactNotice(_ artifact: DecodedDocumentArtifact) -> String {
+        let title = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = title.isEmpty ? "未命名文档" : title
+        var extras: [String] = []
+        if !artifact.category.isEmpty {
+            extras.append("分类：\(artifact.category)")
+        }
+        if !artifact.artifactID.isEmpty {
+            extras.append("ID：`\(artifact.artifactID)`")
+        }
+        let suffix = extras.isEmpty ? "" : "（\(extras.joined(separator: "，"))）"
+        return "> 📄 **Canvas / 文档产物：\(displayTitle)**\(suffix)— 当前仅包含外部引用，请在 Gemini.app 中查看完整内容。"
+    }
+
+    static func byteSizeLabel(_ count: Int) -> String {
+        if count < 1024 { return "\(count) B" }
+        if count < 1024 * 1024 {
+            return String(format: "%.1f KB", Double(count) / 1024.0)
+        }
+        return String(format: "%.1f MB", Double(count) / (1024.0 * 1024.0))
     }
 }
 

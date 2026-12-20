@@ -52,6 +52,7 @@ final class AcpSessionServer {
 
     func serve() -> Int32 {
         defer { titles.stop() }
+        PromptInputImageStore.shared.sweepStaleTempFiles()
         let mode = mock ? " --mock" : ""
         StderrLog.write("\(Product.cliVersionLine) ACP v1\(mode)")
         while let message = transport.readMessage() {
@@ -331,10 +332,32 @@ final class AcpSessionServer {
             transport.respondError(id: id, code: -32002, message: "未知会话")
             return
         }
-        let text = AcpCodec.promptText(params["prompt"])
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            transport.respondError(id: id, code: -32602, message: "prompt 里没有可用的 text、resource 或 resource_link")
+        let parsed = AcpCodec.parsePrompt(params["prompt"])
+        if !parsed.imageErrors.isEmpty {
+            StderrLog.write("prompt_image_rejected count=\(parsed.imageErrors.count)")
+            transport.respondError(id: id, code: -32602, message: parsed.imageErrors.joined(separator: "；"))
             return
+        }
+        if parsed.text.isEmpty && parsed.images.isEmpty {
+            if !parsed.unhandledBlocks.isEmpty {
+                logUnhandledPromptBlocks(parsed.unhandledBlocks)
+                let types = uniqueBlockTypes(parsed.unhandledBlocks).joined(separator: ", ")
+                transport.respondError(
+                    id: id,
+                    code: -32602,
+                    message: "不支持的 prompt 内容块类型：\(types)（当前仅支持 text、image、resource、resource_link）"
+                )
+                return
+            }
+            transport.respondError(id: id, code: -32602, message: "prompt 里没有可用的 text、image、resource 或 resource_link")
+            return
+        }
+        var text = parsed.text
+        if !parsed.unhandledBlocks.isEmpty {
+            let placeholder = PromptInputImageStore.unhandledPromptPlaceholder(for: parsed.unhandledBlocks)
+            if !placeholder.isEmpty {
+                text = text.isEmpty ? placeholder : "\(text)\n\n\(placeholder)"
+            }
         }
         maybeUpgradeAdapter(params: params, prompt: text)
         let turnAdapter = adapter
@@ -361,11 +384,63 @@ final class AcpSessionServer {
         active[sessionId] = control
         activeTurnCount += 1
         lock.unlock()
+
+        var dispatched = false
+        var attachments: [PromptAttachment] = []
+        defer {
+            if !dispatched {
+                PromptInputImageStore.shared.cleanup(attachments)
+                lock.lock()
+                active[sessionId] = nil
+                activeTurnCount = max(0, activeTurnCount - 1)
+                lock.unlock()
+            }
+        }
+        if !parsed.images.isEmpty {
+            do {
+                attachments = try PromptInputImageStore.shared.materialize(parsed.images)
+            } catch {
+                transport.respondError(id: id, code: -32602, message: "处理输入图片失败：\((error as? DriverError)?.message ?? "未知错误")")
+                return
+            }
+        }
+        let turnAttachments = attachments
+        let unhandledBlocks = parsed.unhandledBlocks
+        dispatched = true
         turnQueue.async { [weak self] in
+            defer { PromptInputImageStore.shared.cleanup(turnAttachments) }
             guard let self else { return }
-            let outcome = self.runTurn(record: ready, text: text, control: control, adapter: turnAdapter)
+            let outcome = self.runTurn(
+                record: ready,
+                text: text,
+                control: control,
+                adapter: turnAdapter,
+                attachments: turnAttachments,
+                unhandledPromptBlocks: unhandledBlocks
+            )
             self.deliver(outcome, id: id, sessionId: sessionId)
         }
+    }
+
+    private func uniqueBlockTypes(_ blocks: [UnhandledPromptBlock]) -> [String] {
+        var seen: Set<String> = []
+        var types: [String] = []
+        for block in blocks {
+            let safe = AcpCodec.sanitizeBlockType(block.type)
+            if seen.insert(safe).inserted { types.append(safe) }
+        }
+        return types
+    }
+
+    private func logUnhandledPromptBlocks(_ blocks: [UnhandledPromptBlock]) {
+        let types = uniqueBlockTypes(blocks).joined(separator: ",")
+        let mimes = blocks.compactMap(\.mimeType).joined(separator: ",")
+        let withData = blocks.filter(\.hasData).count
+        let withURI = blocks.filter(\.hasURI).count
+        let fields = "count=\(blocks.count) types=\(types) mimeTypes=\(mimes.isEmpty ? "-" : mimes) hasDataCount=\(withData) hasURICount=\(withURI)"
+        let formatted = TurnLog.layerLine(layer: "acp", turnId: "-", obsSeq: 0, event: "unhandled_prompt_blocks", fields: fields)
+        turnLog.event(formatted, dedupe: false)
+        StderrLog.write(formatted)
     }
 
     private func deliver(_ outcome: TurnOutcome, id: Any, sessionId: String) {

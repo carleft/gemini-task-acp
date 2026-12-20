@@ -320,6 +320,66 @@ enum GeminiUICatalog {
         help == "移除此选择" || help == "Remove this selection" || (description == "移除" && help.contains("选择"))
     }
 
+    static func isPasteMenuItem(identifier: String, title: String, description: String) -> Bool {
+        if identifier.trimmingCharacters(in: .whitespacesAndNewlines) == "_NS:29" {
+            return true
+        }
+        let labels = ["paste", "粘贴"]
+        let foldedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let foldedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return labels.contains(foldedTitle) || labels.contains(foldedDescription)
+    }
+
+    static func isAttachmentPreviewLabel(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folded = trimmed.lowercased()
+        return folded == "preview attachment"
+            || folded.hasPrefix("preview attachment")
+            || trimmed == "预览附件"
+            || trimmed.hasPrefix("预览附件")
+    }
+
+    static func isRemoveAttachmentLabel(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folded = trimmed.lowercased()
+        return folded == "remove attachment" || trimmed == "移除附件"
+    }
+
+    static func rawActionHasRemoveAttachmentName(_ rawAction: String) -> Bool {
+        for line in rawAction.split(whereSeparator: \.isNewline) {
+            let lowered = String(line).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowered == "name:remove attachment" || lowered == "name:移除附件" {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func findRemoveAttachmentAction(actionNames: [String], descriptions: [String] = []) -> String? {
+        for (index, raw) in actionNames.enumerated() {
+            if index < descriptions.count, isRemoveAttachmentLabel(descriptions[index]) {
+                return raw
+            }
+            if rawActionHasRemoveAttachmentName(raw) {
+                return raw
+            }
+        }
+        return nil
+    }
+
+    static func isAttachmentChip(
+        description: String,
+        actionNames: [String],
+        actionDescriptions: [String] = []
+    ) -> Bool {
+        isAttachmentPreviewLabel(description)
+            || findRemoveAttachmentAction(actionNames: actionNames, descriptions: actionDescriptions) != nil
+    }
+
+    static func isBusyIndicatorRole(_ role: String) -> Bool {
+        role == "AXBusyIndicator"
+    }
+
     static func isRenameMenuItem(title: String, description: String) -> Bool {
         let blob = (title + " " + description).lowercased()
         return title.contains("重命名") || description.contains("重命名") || blob.contains("rename")

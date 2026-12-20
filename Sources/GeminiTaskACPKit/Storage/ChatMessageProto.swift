@@ -271,6 +271,16 @@ struct DecodedChatMessage: Equatable {
     var generatedImages: [DecodedGeneratedImage] = []
     /// Action / consent cards from `f19.f1.f24`.
     var actionCards: [DecodedActionCard] = []
+    /// Follow-up suggestion chips from `f19.f1.f52`.
+    var followUpSuggestions: DecodedFollowUpSuggestions? = nil
+    /// Canvas / document artifacts from `f19.f1.f61`.
+    var documentArtifacts: [DecodedDocumentArtifact] = []
+    /// Web / source citations from top-level `f22`, or `f21.f7.f3.f6` fallback.
+    var webSources: [DecodedWebSource] = []
+    /// True when `webSources` were taken from `f21` search fallback rather than top-level `f22`.
+    var webSourcesFromFallbackOnly: Bool = false
+    /// Unhandled `f19.f1` fields. Metadata only: field number, wire type, byte size.
+    var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
     var thoughtLines: [String] = []
     /// `f26.f1`: paired user request UUID (`r_...`). Matches user row `ZMESSAGEUUID`.
     var turnPairUserUUID: String = ""
@@ -281,8 +291,18 @@ struct DecodedChatMessage: Equatable {
         !modelDisplayName.isEmpty ? modelDisplayName : modelAttributionName
     }
 
+    /// `f52` needs a user reply only when the turn is still blocked or unanswered.
+    /// Completed post-answer follow-up chips must not hang the turn.
+    var f52NeedsUserReply: Bool {
+        guard hasElicitationsBlock, !remyTaskComplete, !wasStopped else { return false }
+        if latestGoalStatus == .blocked { return true }
+        let unanswered = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let incomplete = completenessState != .complete
+        return unanswered && incomplete
+    }
+
     var waitingForUserFromDB: Bool {
-        browserWaitingForUser || hasElicitationsBlock
+        browserWaitingForUser || f52NeedsUserReply
     }
 
     /// Non-nil only while this row is blocked on a user decision for the latest action card.
@@ -367,6 +387,15 @@ enum ChatMessageProto {
     static let senderFrontendAgent: UInt64 = 2
     static let maxThoughtLineChars = 4096
 
+    /// `f19.f1` fields this decoder materializes into structured output.
+    public static let handledMessageTreeFields: Set<UInt64> = [2, 13, 21, 24, 52, 61]
+    /// Empirically observed `f19.f1` mirrors / non-output blocks from `ChatInfo2.store`.
+    /// `1` status/progress line; `3` tool-call block; `4` markdown bullet list;
+    /// `5` fenced code-block mirror (`{f1: code, f2: lang}`, 27/27 live rows);
+    /// `6` nested result block; `10` one-off rich block; `31` nested sub-agent/activity;
+    /// `33` thinking-summary mirror.
+    public static let knownIgnoredMessageTreeFields: Set<UInt64> = [1, 3, 4, 5, 6, 10, 31, 33]
+
     private static let maxNestedDepth = 12
     private static let maxNestedFields = 16_384
     private static let maxBlocksPerTree = 4096
@@ -392,11 +421,15 @@ enum ChatMessageProto {
         var hasElicitationsBlock = false
         var images: [DecodedGeneratedImage] = []
         var actionCards: [DecodedActionCard] = []
+        var followUpSuggestions: DecodedFollowUpSuggestions? = nil
+        var documentArtifacts: [DecodedDocumentArtifact] = []
+        var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
     }
 
     private struct ParsedThinkingState {
         var stepLines: [String] = []
         var liveStatusLines: [String] = []
+        var searchSources: [DecodedWebSource] = []
     }
 
     private struct ParsedRemyState {
@@ -441,6 +474,11 @@ enum ChatMessageProto {
         var remyToolCalls: [DecodedToolCall] = []
         var generatedImages: [DecodedGeneratedImage] = []
         var actionCards: [DecodedActionCard] = []
+        var followUpSuggestions: DecodedFollowUpSuggestions? = nil
+        var documentArtifacts: [DecodedDocumentArtifact] = []
+        var webSources: [DecodedWebSource] = []
+        var fallbackSearchSources: [DecodedWebSource] = []
+        var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
         var seenThinking: Set<String> = []
         var topLevelFieldCount = 0
         var decodedTreeInstances = 0
@@ -530,6 +568,17 @@ enum ChatMessageProto {
                             }
                             generatedImages = DecodedMediaSupport.mergeImages(generatedImages, flags.images)
                             actionCards.append(contentsOf: flags.actionCards)
+                            if let suggestions = flags.followUpSuggestions, !suggestions.isEmpty {
+                                followUpSuggestions = suggestions
+                            }
+                            documentArtifacts = DecodedMediaSupport.mergeDocumentArtifacts(
+                                documentArtifacts,
+                                flags.documentArtifacts
+                            )
+                            unhandledMessageTreeFields = DecodedMediaSupport.mergeUnhandledFields(
+                                unhandledMessageTreeFields,
+                                flags.unhandledMessageTreeFields
+                            )
                         }
                     }
                 case 21:
@@ -540,7 +589,17 @@ enum ChatMessageProto {
                         decodedThinkingInstances += 1
                         if let parsed = decodeThinkingState(stateData, depth: 1) {
                             mergeThoughtLines(parsed.stepLines, into: &thinkingLines, seen: &seenThinking)
+                            fallbackSearchSources = DecodedMediaSupport.mergeWebSources(
+                                fallbackSearchSources,
+                                parsed.searchSources
+                            )
                         }
+                    }
+                case 22:
+                    if case .bytes(let range) = value,
+                       let sourceData = nestedSlice(data, base: base, range: range),
+                       let source = decodeWebSource(sourceData, depth: 1) {
+                        webSources = DecodedMediaSupport.mergeWebSources(webSources, [source])
                     }
                 case 26:
                     if case .bytes(let range) = value,
@@ -648,6 +707,11 @@ enum ChatMessageProto {
             remyToolCalls: remyToolCalls,
             generatedImages: generatedImages,
             actionCards: deduplicatedActionCards(actionCards),
+            followUpSuggestions: followUpSuggestions,
+            documentArtifacts: documentArtifacts,
+            webSources: webSources.isEmpty ? fallbackSearchSources : webSources,
+            webSourcesFromFallbackOnly: webSources.isEmpty && !fallbackSearchSources.isEmpty,
+            unhandledMessageTreeFields: unhandledMessageTreeFields,
             thoughtLines: thinkingLines,
             turnPairUserUUID: turnPairUserUUID,
             turnPairAssistantUUID: turnPairAssistantUUID
@@ -756,6 +820,18 @@ enum ChatMessageProto {
                 if blockField == 52 {
                     blockFlags.hasElicitationsBlock = true
                 }
+                if !Self.handledMessageTreeFields.contains(blockField)
+                    && !Self.knownIgnoredMessageTreeFields.contains(blockField) {
+                    let meta = wireMeta(blockValue)
+                    blockFlags.unhandledMessageTreeFields = DecodedMediaSupport.mergeUnhandledFields(
+                        blockFlags.unhandledMessageTreeFields,
+                        [UnhandledMessageTreeField(
+                            fieldNumber: blockField,
+                            wireType: meta.wireType,
+                            byteSize: meta.byteSize
+                        )]
+                    )
+                }
                 guard case .bytes(let nestedRange) = blockValue,
                       let nested = nestedSlice(block, range: nestedRange) else { return }
                 if blockField == 24 {
@@ -778,6 +854,17 @@ enum ChatMessageProto {
                     )
                     generationBlockOrdinal += 1
                     blockFlags.images = DecodedMediaSupport.mergeImages(blockFlags.images, decoded)
+                } else if blockField == 52 {
+                    if let suggestions = decodeFollowUpSuggestions(nested, depth: depth + 2) {
+                        blockFlags.followUpSuggestions = suggestions
+                    }
+                } else if blockField == 61 {
+                    if let artifact = decodeDocumentArtifact(nested, depth: depth + 2) {
+                        blockFlags.documentArtifacts = DecodedMediaSupport.mergeDocumentArtifacts(
+                            blockFlags.documentArtifacts,
+                            [artifact]
+                        )
+                    }
                 }
             }
             if parsed {
@@ -785,6 +872,17 @@ enum ChatMessageProto {
                 flags.hasElicitationsBlock = flags.hasElicitationsBlock || blockFlags.hasElicitationsBlock
                 flags.images = DecodedMediaSupport.mergeImages(flags.images, blockFlags.images)
                 flags.actionCards.append(contentsOf: blockFlags.actionCards)
+                if let suggestions = blockFlags.followUpSuggestions, !suggestions.isEmpty {
+                    flags.followUpSuggestions = suggestions
+                }
+                flags.documentArtifacts = DecodedMediaSupport.mergeDocumentArtifacts(
+                    flags.documentArtifacts,
+                    blockFlags.documentArtifacts
+                )
+                flags.unhandledMessageTreeFields = DecodedMediaSupport.mergeUnhandledFields(
+                    flags.unhandledMessageTreeFields,
+                    blockFlags.unhandledMessageTreeFields
+                )
             }
         }
         return ok ? flags : nil
@@ -1222,6 +1320,14 @@ enum ChatMessageProto {
                     var toolHeader = ""
                     var toolName = ""
                     let parsedStep = parseNested(step, depth: depth + 2) { field, value in
+                        if field == 6, case .bytes(let range) = value,
+                           let detail = nestedSlice(step, range: range) {
+                            result.searchSources = DecodedMediaSupport.mergeWebSources(
+                                result.searchSources,
+                                decodeSearchStepSources(detail, depth: depth + 3)
+                            )
+                            return
+                        }
                         guard case .bytes(let range) = value,
                               let string = bestEffortUTF8(step, range: range) else { return }
                         switch field {
@@ -1463,6 +1569,311 @@ enum ChatMessageProto {
         return call
     }
 
+    private static func wireMeta(_ value: ProtobufWireValue) -> (wireType: UInt64, byteSize: Int) {
+        switch value {
+        case .varint:
+            return (0, 0)
+        case .fixed64:
+            return (1, 8)
+        case .bytes(let range):
+            return (2, range.count)
+        case .fixed32:
+            return (5, 4)
+        }
+    }
+
+    /// `BlockNode.f52` follow-up suggestion chips.
+    private static func decodeFollowUpSuggestions(_ data: Data, depth: Int) -> DecodedFollowUpSuggestions? {
+        var items: [DecodedSuggestionItem] = []
+        var question = ""
+        var header = ""
+        var isMultiSelect = false
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                guard items.count < DecodedMediaSupport.maxFollowUpItems else { return }
+                guard case .bytes(let range) = value else { return }
+                if let nested = nestedSlice(data, range: range),
+                   let item = decodeSuggestionItem(nested, depth: depth + 1) {
+                    items.append(item)
+                } else if let string = bestEffortUTF8(data, range: range) {
+                    let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        items.append(DecodedSuggestionItem(label: trimmed, prompt: trimmed, description: ""))
+                    }
+                }
+            case 2:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    question = string
+                }
+            case 3:
+                if case .bytes(let range) = value, let nested = nestedSlice(data, range: range) {
+                    _ = parseNested(nested, depth: depth + 1) { nestedField, nestedValue in
+                        if nestedField == 1, case .bytes(let stringRange) = nestedValue,
+                           let string = bestEffortUTF8(nested, range: stringRange) {
+                            header = string
+                        }
+                    }
+                    if header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let string = bestEffortUTF8(data, range: range) {
+                        header = string
+                    }
+                }
+            case 4:
+                if case .varint(let raw) = value {
+                    isMultiSelect = raw != 0
+                }
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        let trimmedHeader = firstNonEmpty([header, question]) ?? ""
+        let suggestions = DecodedFollowUpSuggestions(
+            header: trimmedHeader.trimmingCharacters(in: .whitespacesAndNewlines),
+            items: items,
+            isMultiSelect: isMultiSelect,
+            dedupKey: ""
+        )
+        guard !suggestions.isEmpty else { return nil }
+        var keyed = suggestions
+        keyed.dedupKey = DecodedMediaSupport.followUpDedupKey(keyed)
+        return keyed
+    }
+
+    private static func decodeSuggestionItem(_ data: Data, depth: Int) -> DecodedSuggestionItem? {
+        var label = ""
+        var prompt = ""
+        var description = ""
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                if case .bytes(let range) = value, let nested = nestedSlice(data, range: range) {
+                    _ = parseNested(nested, depth: depth + 1) { nestedField, nestedValue in
+                        if nestedField == 1, case .bytes(let stringRange) = nestedValue,
+                           let string = bestEffortUTF8(nested, range: stringRange) {
+                            label = string
+                        }
+                    }
+                    if label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let string = bestEffortUTF8(data, range: range) {
+                        label = string
+                    }
+                }
+            case 2:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    prompt = string
+                }
+            case 3:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    description = string
+                }
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedLabel.isEmpty && trimmedPrompt.isEmpty && trimmedDescription.isEmpty {
+            return nil
+        }
+        return DecodedSuggestionItem(
+            label: trimmedLabel.isEmpty ? trimmedPrompt : trimmedLabel,
+            prompt: trimmedPrompt,
+            description: trimmedDescription
+        )
+    }
+
+    /// `BlockNode.f61` canvas / document artifact.
+    private static func decodeDocumentArtifact(_ data: Data, depth: Int) -> DecodedDocumentArtifact? {
+        var title = ""
+        var inlineContent = ""
+        var statusCode: UInt64?
+        var artifactID = ""
+        var jsonData = ""
+        var category = ""
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    title = string
+                }
+            case 2:
+                guard case .bytes(let range) = value,
+                      let nested = nestedSlice(data, range: range) else { return }
+                _ = parseNested(nested, depth: depth + 1) { nestedField, nestedValue in
+                    switch nestedField {
+                    case 1:
+                        if case .bytes(let stringRange) = nestedValue,
+                           let string = bestEffortUTF8(nested, range: stringRange) {
+                            inlineContent = string
+                        }
+                    case 3:
+                        if case .varint(let raw) = nestedValue {
+                            statusCode = raw
+                        }
+                    case 8:
+                        if case .bytes(let stringRange) = nestedValue,
+                           let string = bestEffortUTF8(nested, range: stringRange) {
+                            artifactID = string
+                        }
+                    default:
+                        break
+                    }
+                }
+            case 3:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    jsonData = string
+                }
+            case 4:
+                guard case .bytes(let range) = value,
+                      let nested = nestedSlice(data, range: range) else { return }
+                _ = parseNested(nested, depth: depth + 1) { nestedField, nestedValue in
+                    if nestedField == 1, case .bytes(let stringRange) = nestedValue,
+                       let string = bestEffortUTF8(nested, range: stringRange) {
+                        category = string
+                    }
+                }
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedID = artifactID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCategory = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedTitle.isEmpty && trimmedID.isEmpty && inlineContent.isEmpty {
+            return nil
+        }
+        let byteCount = inlineContent.utf8.count
+        return DecodedDocumentArtifact(
+            artifactID: trimmedID,
+            title: trimmedTitle,
+            category: trimmedCategory,
+            inlineContent: inlineContent,
+            contentByteCount: byteCount,
+            isHTML: DecodedMediaSupport.looksLikeHTML(inlineContent),
+            statusCode: statusCode,
+            hasJSONData: !jsonData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            dedupKey: DecodedMediaSupport.documentArtifactDedupKey(
+                artifactID: trimmedID,
+                title: trimmedTitle,
+                inlineContent: inlineContent
+            )
+        )
+    }
+
+    /// Top-level `f22` web / source citation.
+    private static func decodeWebSource(_ data: Data, depth: Int) -> DecodedWebSource? {
+        var sourceID = ""
+        var siteName = ""
+        var title = ""
+        var url = ""
+        var hasAttachment = false
+        var domain = ""
+        var dedupeID = ""
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    sourceID = string
+                }
+            case 3:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    siteName = string
+                }
+            case 5:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    title = string
+                }
+            case 8:
+                guard case .bytes(let range) = value,
+                      let nested = nestedSlice(data, range: range) else { return }
+                _ = parseNested(nested, depth: depth + 1) { nestedField, nestedValue in
+                    if nestedField == 1, case .bytes(let stringRange) = nestedValue,
+                       let string = bestEffortUTF8(nested, range: stringRange) {
+                        url = string
+                    }
+                }
+            case 10:
+                hasAttachment = true
+            case 14:
+                guard case .bytes(let range) = value,
+                      let nested = nestedSlice(data, range: range) else { return }
+                _ = parseNested(nested, depth: depth + 1) { nestedField, nestedValue in
+                    if nestedField == 1, case .bytes(let stringRange) = nestedValue,
+                       let string = bestEffortUTF8(nested, range: stringRange) {
+                        domain = string
+                    }
+                }
+            case 21:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    dedupeID = string
+                }
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        let cleaned = DecodedMediaSupport.validatedWebURL(url)
+        if hasAttachment && (cleaned == nil || cleaned?.isEmpty == true) {
+            return nil
+        }
+        guard let cleaned else { return nil }
+        let trimmedDedupe = dedupeID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSourceID = sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = !trimmedDedupe.isEmpty
+            ? trimmedDedupe
+            : (!trimmedSourceID.isEmpty ? trimmedSourceID : DecodedMediaSupport.normalizedWebURL(cleaned))
+        return DecodedWebSource(
+            title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+            url: cleaned,
+            siteName: siteName.trimmingCharacters(in: .whitespacesAndNewlines),
+            domain: domain.trimmingCharacters(in: .whitespacesAndNewlines),
+            dedupKey: key
+        )
+    }
+
+    /// `f21.f7.f3.f6` Google Search step entries: `f2` URL, `f3` title.
+    private static func decodeSearchStepSources(_ data: Data, depth: Int) -> [DecodedWebSource] {
+        var url = ""
+        var title = ""
+        var nestedHits: [DecodedWebSource] = []
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 2:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    url = string
+                }
+            case 3:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    title = string
+                }
+            case 1:
+                guard case .bytes(let range) = value,
+                      let nested = nestedSlice(data, range: range) else { return }
+                nestedHits.append(contentsOf: decodeSearchStepSources(nested, depth: depth + 1))
+            default:
+                break
+            }
+        }
+        guard parsed else { return [] }
+        if let cleaned = DecodedMediaSupport.validatedWebURL(url) {
+            return [
+                DecodedWebSource(
+                    title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                    url: cleaned,
+                    siteName: "",
+                    domain: "",
+                    dedupKey: DecodedMediaSupport.normalizedWebURL(cleaned)
+                )
+            ]
+        }
+        return nestedHits
+    }
+
     @discardableResult
     private static func parseNested(
         _ slice: Data,
@@ -1594,6 +2005,7 @@ enum ChatMessageProto {
         messageTree: Data? = nil,
         thinkingStates: [Data] = [],
         remyProcessingStates: [Data] = [],
+        webSources: [Data] = [],
         modelAttributionName: String? = nil,
         modelDisplayName: String? = nil,
         turnPairUserUUID: String? = nil,
@@ -1621,6 +2033,9 @@ enum ChatMessageProto {
         }
         for state in thinkingStates {
             ProtobufWireWriter.appendBytes(21, state, to: &data)
+        }
+        for source in webSources {
+            ProtobufWireWriter.appendBytes(22, source, to: &data)
         }
         if turnPairUserUUID != nil || turnPairAssistantUUID != nil {
             var pair = Data()
@@ -2054,6 +2469,140 @@ enum ChatMessageProto {
         var tree = Data()
         ProtobufWireWriter.appendBytes(1, block, to: &tree)
         return tree
+    }
+
+    static func encodeFollowUpSuggestionsForTesting(
+        header: String,
+        items: [(label: String, prompt: String, description: String?)],
+        question: String? = nil,
+        isMultiSelect: Bool = false,
+        directStringLabels: Bool = false
+    ) -> Data {
+        var block = Data()
+        var payload = Data()
+        for item in items {
+            var entry = Data()
+            if directStringLabels {
+                ProtobufWireWriter.appendString(1, item.label, to: &entry)
+            } else {
+                var labelMsg = Data()
+                ProtobufWireWriter.appendString(1, item.label, to: &labelMsg)
+                ProtobufWireWriter.appendBytes(1, labelMsg, to: &entry)
+            }
+            ProtobufWireWriter.appendString(2, item.prompt, to: &entry)
+            if let description = item.description {
+                ProtobufWireWriter.appendString(3, description, to: &entry)
+            }
+            ProtobufWireWriter.appendBytes(1, entry, to: &payload)
+        }
+        if let question {
+            ProtobufWireWriter.appendString(2, question, to: &payload)
+        }
+        if !header.isEmpty {
+            var headerMsg = Data()
+            ProtobufWireWriter.appendString(1, header, to: &headerMsg)
+            ProtobufWireWriter.appendBytes(3, headerMsg, to: &payload)
+        }
+        if isMultiSelect {
+            ProtobufWireWriter.appendVarintField(4, 1, to: &payload)
+        }
+        ProtobufWireWriter.appendBytes(52, payload, to: &block)
+        var tree = Data()
+        ProtobufWireWriter.appendBytes(1, block, to: &tree)
+        return tree
+    }
+
+    static func encodeDocumentArtifactForTesting(
+        title: String,
+        content: String,
+        artifactID: String = "",
+        category: String = "",
+        jsonData: String? = nil,
+        statusCode: UInt64? = 200
+    ) -> Data {
+        var inner = Data()
+        if !content.isEmpty {
+            ProtobufWireWriter.appendString(1, content, to: &inner)
+        }
+        if let statusCode {
+            ProtobufWireWriter.appendVarintField(3, statusCode, to: &inner)
+        }
+        if !artifactID.isEmpty {
+            ProtobufWireWriter.appendString(8, artifactID, to: &inner)
+        }
+        var payload = Data()
+        if !title.isEmpty {
+            ProtobufWireWriter.appendString(1, title, to: &payload)
+        }
+        ProtobufWireWriter.appendBytes(2, inner, to: &payload)
+        if let jsonData {
+            ProtobufWireWriter.appendString(3, jsonData, to: &payload)
+        }
+        if !category.isEmpty {
+            var categoryMsg = Data()
+            ProtobufWireWriter.appendString(1, category, to: &categoryMsg)
+            ProtobufWireWriter.appendBytes(4, categoryMsg, to: &payload)
+        }
+        var block = Data()
+        ProtobufWireWriter.appendBytes(61, payload, to: &block)
+        var tree = Data()
+        ProtobufWireWriter.appendBytes(1, block, to: &tree)
+        return tree
+    }
+
+    static func encodeUnknownMessageTreeFieldForTesting(fieldNumber: UInt64, payload: Data = Data()) -> Data {
+        var block = Data()
+        ProtobufWireWriter.appendBytes(fieldNumber, payload, to: &block)
+        var tree = Data()
+        ProtobufWireWriter.appendBytes(1, block, to: &tree)
+        return tree
+    }
+
+    static func encodeWebSourceForTesting(
+        sourceID: String = "",
+        siteName: String = "",
+        title: String = "",
+        url: String = "",
+        domain: String = "",
+        dedupeID: String = "",
+        attachment: Bool = false
+    ) -> Data {
+        var data = Data()
+        if !sourceID.isEmpty {
+            ProtobufWireWriter.appendString(1, sourceID, to: &data)
+        }
+        if !siteName.isEmpty {
+            ProtobufWireWriter.appendString(3, siteName, to: &data)
+        }
+        if !title.isEmpty {
+            ProtobufWireWriter.appendString(5, title, to: &data)
+        }
+        if !url.isEmpty {
+            var urlMsg = Data()
+            ProtobufWireWriter.appendString(1, url, to: &urlMsg)
+            ProtobufWireWriter.appendBytes(8, urlMsg, to: &data)
+        }
+        if attachment {
+            ProtobufWireWriter.appendBytes(10, Data(), to: &data)
+        }
+        if !domain.isEmpty {
+            var domainMsg = Data()
+            ProtobufWireWriter.appendString(1, domain, to: &domainMsg)
+            ProtobufWireWriter.appendBytes(14, domainMsg, to: &data)
+        }
+        if !dedupeID.isEmpty {
+            ProtobufWireWriter.appendString(21, dedupeID, to: &data)
+        }
+        return data
+    }
+
+    static func encodeSearchThoughtStepForTesting(url: String, title: String) -> Data {
+        var detail = Data()
+        ProtobufWireWriter.appendString(2, url, to: &detail)
+        ProtobufWireWriter.appendString(3, title, to: &detail)
+        var step = Data()
+        ProtobufWireWriter.appendBytes(6, detail, to: &step)
+        return step
     }
 
     static func encodeTimestampForTesting(seconds: UInt64, nanos: UInt64 = 0) -> Data {

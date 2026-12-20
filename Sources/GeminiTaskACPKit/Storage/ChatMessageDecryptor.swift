@@ -44,6 +44,10 @@ struct DBReplySnapshot: Equatable {
     var chatUUID: String = ""
     var messageUUID: String = ""
     var actionCards: [DecodedActionCard] = []
+    var followUpSuggestions: DecodedFollowUpSuggestions? = nil
+    var documentArtifacts: [DecodedDocumentArtifact] = []
+    var webSources: [DecodedWebSource] = []
+    var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
     var protoTimestamp: UInt64? = nil
     var turnPairUserUUID: String = ""
 
@@ -60,6 +64,10 @@ struct DBReplySnapshot: Equatable {
     /// Character count of concatenated `f31` status strings. Metadata only.
     var remyChars: Int { remyStatusLines.reduce(0) { $0 + $1.count } }
 
+    var unhandledFieldToken: String {
+        DecodedMediaSupport.unhandledFieldToken(unhandledMessageTreeFields)
+    }
+
     /// Compact metadata-only summary. Never includes reply text, thought text, status text, or delivery error text.
     var diagnosticSummary: String {
         let varintsSummary: String
@@ -70,7 +78,7 @@ struct DBReplySnapshot: Equatable {
                 "\(key):\(topLevelVarints[key] ?? 0)"
             }.joined(separator: ",")
         }
-        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) toolCalls=\(remyToolCalls.count) images=\(generatedImages.count) actionCards=\(actionCards.count) pendingCard=\(pendingActionCard == nil ? 0 : 1) taskComplete=\(remyTaskComplete ? 1 : 0) v=\(varintsSummary)"
+        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) toolCalls=\(remyToolCalls.count) images=\(generatedImages.count) actionCards=\(actionCards.count) pendingCard=\(pendingActionCard == nil ? 0 : 1) taskComplete=\(remyTaskComplete ? 1 : 0) f52=\(followUpSuggestions?.items.count ?? 0) f61=\(documentArtifacts.count) sources=\(webSources.count) unkF19=\(unhandledFieldToken) v=\(varintsSummary)"
     }
 }
 
@@ -229,6 +237,11 @@ private struct CachedDecodedRow {
     var remyTaskComplete: Bool = false
     var messageUUID: String = ""
     var actionCards: [DecodedActionCard] = []
+    var followUpSuggestions: DecodedFollowUpSuggestions? = nil
+    var documentArtifacts: [DecodedDocumentArtifact] = []
+    var webSources: [DecodedWebSource] = []
+    var webSourcesFromFallbackOnly: Bool = false
+    var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
     var protoTimestamp: UInt64? = nil
     var turnPairUserUUID: String = ""
 }
@@ -606,6 +619,11 @@ final class ChatMessageDecryptor {
             remyTaskComplete: decoded.remyTaskComplete,
             messageUUID: decoded.messageUUID.isEmpty ? row.messageUUID : decoded.messageUUID,
             actionCards: decoded.actionCards,
+            followUpSuggestions: decoded.followUpSuggestions,
+            documentArtifacts: decoded.documentArtifacts,
+            webSources: decoded.webSources,
+            webSourcesFromFallbackOnly: decoded.webSourcesFromFallbackOnly,
+            unhandledMessageTreeFields: decoded.unhandledMessageTreeFields,
             protoTimestamp: decoded.timestamp,
             turnPairUserUUID: decoded.turnPairUserUUID
         )
@@ -623,6 +641,13 @@ final class ChatMessageDecryptor {
         var remyStatusLines: [String] = []
         var remyToolCalls: [DecodedToolCall] = []
         var generatedImages: [DecodedGeneratedImage] = []
+        var followUpSuggestions: DecodedFollowUpSuggestions? = nil
+        var documentArtifacts: [DecodedDocumentArtifact] = []
+        var webSources: [DecodedWebSource] = []
+        var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+        let anyAuthoritativeWebSources = rows.contains {
+            !$0.webSourcesFromFallbackOnly && !$0.webSources.isEmpty
+        }
         for row in rows {
             remyStatusLines.append(contentsOf: row.remyStatusLines)
             remyToolCalls = DecodedMediaSupport.mergeToolCalls(
@@ -631,16 +656,36 @@ final class ChatMessageDecryptor {
                 cap: DecodedMediaSupport.maxToolCallsPerRow
             )
             generatedImages = DecodedMediaSupport.mergeImages(generatedImages, row.generatedImages)
+            if let suggestions = row.followUpSuggestions, !suggestions.isEmpty {
+                followUpSuggestions = suggestions
+            }
+            documentArtifacts = DecodedMediaSupport.mergeDocumentArtifacts(
+                documentArtifacts,
+                row.documentArtifacts
+            )
+            if !row.webSources.isEmpty,
+               !(anyAuthoritativeWebSources && row.webSourcesFromFallbackOnly) {
+                webSources = DecodedMediaSupport.mergeWebSources(webSources, row.webSources)
+            }
+            unhandledMessageTreeFields = DecodedMediaSupport.mergeUnhandledFields(
+                unhandledMessageTreeFields,
+                row.unhandledMessageTreeFields
+            )
         }
         var goalStatus: RemyGoalStatus = .unspecified
         for row in rows where row.goalStatus != .unspecified {
             goalStatus = row.goalStatus
         }
         let anyStreaming = rows.contains { $0.completionSignal == .streaming }
-        let anyWaiting = rows.contains(where: \.waitingForUser)
         let anyConsent = rows.contains(where: \.hasToolConsentBlock)
+        let combinedWaiting = Self.combinedWaitingForUser(
+            markdown: markdown,
+            rows: rows,
+            latest: latest,
+            goalStatus: goalStatus
+        )
         let completionSignal: DBCompletionSignal
-        if anyStreaming || anyWaiting || anyConsent {
+        if anyStreaming || combinedWaiting || anyConsent {
             completionSignal = .streaming
         } else if latest.completionSignal == .complete {
             completionSignal = .complete
@@ -675,7 +720,7 @@ final class ChatMessageDecryptor {
             hasDeliveryFailure: rows.contains(where: \.hasDeliveryFailure),
             deliveryFailureRetryable: rows.last(where: \.hasDeliveryFailure)?.deliveryFailureRetryable ?? false,
             hasNonUserAbort: rows.contains(where: \.hasNonUserAbort),
-            waitingForUser: rows.contains(where: \.waitingForUser),
+            waitingForUser: combinedWaiting,
             hasToolConsentBlock: rows.contains(where: \.hasToolConsentBlock),
             hasElicitationsBlock: rows.contains(where: \.hasElicitationsBlock),
             goalStatusLabel: goalStatus.label,
@@ -689,9 +734,29 @@ final class ChatMessageDecryptor {
             chatUUID: latest.chatUUID,
             messageUUID: latest.messageUUID,
             actionCards: latest.actionCards,
+            followUpSuggestions: followUpSuggestions ?? latest.followUpSuggestions,
+            documentArtifacts: documentArtifacts,
+            webSources: webSources,
+            unhandledMessageTreeFields: unhandledMessageTreeFields,
             protoTimestamp: latest.protoTimestamp,
             turnPairUserUUID: latest.turnPairUserUUID
         )
+    }
+
+    private static func combinedWaitingForUser(
+        markdown: String,
+        rows: [CachedDecodedRow],
+        latest: CachedDecodedRow,
+        goalStatus: RemyGoalStatus
+    ) -> Bool {
+        if latest.browserWaitingForUser { return true }
+        if rows.contains(where: \.hasToolConsentBlock) { return true }
+        let hasElicit = rows.contains(where: \.hasElicitationsBlock)
+        guard hasElicit, !latest.remyTaskComplete, !latest.wasStopped else { return false }
+        if goalStatus == .blocked || latest.goalStatus == .blocked { return true }
+        let unanswered = markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let incomplete = latest.completionSignal != .complete
+        return unanswered && incomplete
     }
 
     /// Locates one generated image in conversation order using the `(pk, opt)` decode cache.
@@ -1174,7 +1239,11 @@ enum DBTurnCoordinator {
             browserWaitingForUser: snapshot.browserWaitingForUser,
             remyTaskComplete: snapshot.remyTaskComplete,
             actionCards: snapshot.actionCards,
-            pendingActionCard: snapshot.pendingActionCard
+            pendingActionCard: snapshot.pendingActionCard,
+            followUpSuggestions: snapshot.followUpSuggestions,
+            documentArtifacts: snapshot.documentArtifacts,
+            webSources: snapshot.webSources,
+            unhandledMessageTreeFields: snapshot.unhandledMessageTreeFields
         )
     }
 
