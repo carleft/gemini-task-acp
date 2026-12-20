@@ -103,17 +103,28 @@ extension LiveGeminiAXDriver {
                 if isPrewarmReusable(window: window) {
                     try ensureTaskFolderMatch(window: window, mountDir: mountDir)
                 } else {
+                    let before = currentNewChatStoreSnapshot()
                     try startNewTask(application: application, window: window, mountDir: mountDir)
+                    if let before {
+                        cache.prewarmBeforeSnapshot = before
+                        cache.prewarmedChatUUID = detectPrewarmedChatUUID(before: before) ?? ""
+                    } else {
+                        cache.clearPrewarmBinding()
+                    }
                 }
                 cache.prewarmedAt = CFAbsoluteTimeGetCurrent()
                 cache.prewarmedMountDir = mountDir
                 cache.prewarmedModel = model
                 cache.prewarmedLatestUUID = latestChatUUIDFromStore()
+                if cache.prewarmedChatUUID.isEmpty, let before = cache.prewarmBeforeSnapshot {
+                    cache.prewarmedChatUUID = detectPrewarmedChatUUID(before: before) ?? ""
+                }
                 activeWindow = cache.window ?? GeminiAX.mainWindow(in: application) ?? window
             }
         } catch {
             if existingChatUUID.isEmpty {
                 cache.prewarmedAt = 0
+                cache.clearPrewarmBinding()
             }
             StderrLog.write("prepare skipped mode=\(mode) error=\(error)")
             return cachedPreparation()
@@ -137,6 +148,29 @@ extension LiveGeminiAXDriver {
 
     func latestChatUUIDFromStore() -> String {
         ((try? chatStore.withReader { try $0.latestChatUUID() }) ?? nil) ?? ""
+    }
+
+    func currentNewChatStoreSnapshot() -> NewChatStoreSnapshot? {
+        try? chatStore.withReader { try $0.newChatStoreSnapshot() }
+    }
+
+    /// UUID of the blank chat `startNewTask` just opened, if the store has flushed it.
+    func detectPrewarmedChatUUID(before: NewChatStoreSnapshot) -> String? {
+        let detected: String = ((try? chatStore.withReader { reader -> String in
+            let created = try reader.chats(afterRowID: before.maxChatRowID)
+            if let newest = created.first(where: { !before.allChatUUIDs.contains($0.chatUUID) }) {
+                return newest.chatUUID
+            }
+            if let latest = try reader.latestChatUUID(), !latest.isEmpty,
+               !before.allChatUUIDs.contains(latest) {
+                return latest
+            }
+            let emptyNow = try reader.emptyChatUUIDs()
+            let freshEmpty = emptyNow.subtracting(before.emptyChatUUIDs)
+            if freshEmpty.count == 1, let only = freshEmpty.first { return only }
+            return ""
+        }) ?? nil) ?? ""
+        return detected.isEmpty ? nil : detected
     }
     func ensureTaskFolderMatch(window: AXUIElement, mountDir: String) throws {
         preservingFocus("ensureTaskFolderMatch", settleMs: 60) {

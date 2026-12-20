@@ -226,7 +226,7 @@ final class MockAgentDriver: AgentDriver {
         )
     }
 
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool {
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
         _ = chatUUID
         _ = expected
         lock.lock()
@@ -242,14 +242,14 @@ final class MockAgentDriver: AgentDriver {
             stopVisible = false
             stallUntil = Date().addingTimeInterval(0.25)
             phase = 2
-            return true
+            return .success
         }
         shown = allow ? "approved \(name)" : "declined \(name)"
         pending = []
         streaming = false
         stopVisible = false
         bytes += 4
-        return true
+        return .success
     }
 
     func stopGeneration() -> Bool {

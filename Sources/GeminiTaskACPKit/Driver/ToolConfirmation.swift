@@ -175,7 +175,7 @@ struct PermissionGate {
 
 enum ToolConfirmation {
     static func commandName(_ text: String) -> String? {
-        GeminiUICatalog.commandName(text)
+        GeminiUICatalog.commandName(GeminiUICatalog.stripUnicodeBidiFormatting(text))
     }
 
     static func parseApproval(_ text: String) -> ApprovalRequest? {

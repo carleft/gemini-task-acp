@@ -273,7 +273,7 @@ struct DecodedChatMessage: Equatable {
     var actionCards: [DecodedActionCard] = []
     /// Follow-up suggestion chips from `f19.f1.f52`.
     var followUpSuggestions: DecodedFollowUpSuggestions? = nil
-    /// Canvas / document artifacts from `f19.f1.f61`.
+    /// Canvas / document artifacts from `f19.f1.f61`, `f19.f1.f62`, and top-level `f38`.
     var documentArtifacts: [DecodedDocumentArtifact] = []
     /// Web / source citations from top-level `f22`, or `f21.f7.f3.f6` fallback.
     var webSources: [DecodedWebSource] = []
@@ -388,7 +388,7 @@ enum ChatMessageProto {
     static let maxThoughtLineChars = 4096
 
     /// `f19.f1` fields this decoder materializes into structured output.
-    public static let handledMessageTreeFields: Set<UInt64> = [2, 13, 21, 24, 52, 61]
+    public static let handledMessageTreeFields: Set<UInt64> = [2, 13, 21, 24, 52, 61, 62]
     /// Empirically observed `f19.f1` mirrors / non-output blocks from `ChatInfo2.store`.
     /// `1` status/progress line; `3` tool-call block; `4` markdown bullet list;
     /// `5` fenced code-block mirror (`{f1: code, f2: lang}`, 27/27 live rows);
@@ -656,6 +656,15 @@ enum ChatMessageProto {
                     if case .varint(let raw) = value {
                         completenessState = ChatMessageCompletenessState(raw: raw)
                     }
+                case 38:
+                    if case .bytes(let range) = value,
+                       let canvasData = nestedSlice(data, base: base, range: range),
+                       let artifact = decodeCanvasArtifact(canvasData, depth: 1) {
+                        documentArtifacts = DecodedMediaSupport.mergeDocumentArtifacts(
+                            documentArtifacts,
+                            [artifact]
+                        )
+                    }
                 case 41:
                     if case .varint(let raw) = value {
                         abortReason = ChatMessageAbortReason(raw: raw)
@@ -863,6 +872,13 @@ enum ChatMessageProto {
                         blockFlags.documentArtifacts = DecodedMediaSupport.mergeDocumentArtifacts(
                             blockFlags.documentArtifacts,
                             [artifact]
+                        )
+                    }
+                } else if blockField == 62 {
+                    if let stub = decodeCanvasArtifactStub(nested, depth: depth + 2) {
+                        blockFlags.documentArtifacts = DecodedMediaSupport.mergeDocumentArtifacts(
+                            blockFlags.documentArtifacts,
+                            [stub]
                         )
                     }
                 }
@@ -1765,6 +1781,197 @@ enum ChatMessageProto {
         )
     }
 
+    /// `BlockNode.f62` Canvas artifact stub (paired with top-level `f38` payload when present).
+    /// Empirical shape (`pk=508`): `f1` artifact ID/filename, `f2` title, `f3` varint status.
+    private static func decodeCanvasArtifactStub(_ data: Data, depth: Int) -> DecodedDocumentArtifact? {
+        var artifactID = ""
+        var title = ""
+        var statusCode: UInt64?
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    artifactID = string
+                }
+            case 2:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    title = string
+                }
+            case 3:
+                if case .varint(let raw) = value {
+                    statusCode = raw
+                }
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        let trimmedID = artifactID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedID.isEmpty && trimmedTitle.isEmpty {
+            return nil
+        }
+        let extHint = DecodedMediaSupport.extensionFromFilename(trimmedID)
+        let loweredExt = extHint?.lowercased()
+        return DecodedDocumentArtifact(
+            artifactID: trimmedID,
+            title: trimmedTitle,
+            category: "",
+            inlineContent: "",
+            contentByteCount: 0,
+            isHTML: loweredExt == "html" || loweredExt == "htm",
+            statusCode: statusCode,
+            hasJSONData: false,
+            dedupKey: DecodedMediaSupport.documentArtifactDedupKey(
+                artifactID: trimmedID,
+                title: trimmedTitle,
+                inlineContent: ""
+            ),
+            fileExtension: extHint,
+            externalURL: nil
+        )
+    }
+
+    /// Top-level `f38` Canvas artifact (repeated; empirical shape from `pk=508`):
+    /// `f1.f1` artifact ID/filename, `f1.f2` status varint, `f1.f13` language/extension hint,
+    /// `f3.f1.f5.f1` raw source payload (preferred over fenced markdown `f4`/`f15`),
+    /// `f3.f1.f5.f2` raw language hint, `f6` title, `f7` external Canvas URL.
+    private static func decodeCanvasArtifact(_ data: Data, depth: Int) -> DecodedDocumentArtifact? {
+        var artifactID = ""
+        var metaStatus: UInt64?
+        var topStatus: UInt64?
+        var metaLang = ""
+        var rawSource = ""
+        var rawLang = ""
+        var fencedF4 = ""
+        var fencedF15 = ""
+        var title = ""
+        var externalURL = ""
+
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                guard case .bytes(let range) = value,
+                      let meta = nestedSlice(data, range: range) else { return }
+                _ = parseNested(meta, depth: depth + 1) { metaField, metaValue in
+                    switch metaField {
+                    case 1:
+                        if case .bytes(let stringRange) = metaValue,
+                           let string = bestEffortUTF8(meta, range: stringRange) {
+                            artifactID = string
+                        }
+                    case 2:
+                        if case .varint(let raw) = metaValue {
+                            metaStatus = raw
+                        }
+                    case 13:
+                        if case .bytes(let stringRange) = metaValue,
+                           let string = bestEffortUTF8(meta, range: stringRange) {
+                            metaLang = string
+                        }
+                    default:
+                        break
+                    }
+                }
+            case 2:
+                if case .varint(let raw) = value {
+                    topStatus = raw
+                }
+            case 3:
+                guard case .bytes(let range) = value,
+                      let f3 = nestedSlice(data, range: range) else { return }
+                _ = parseNested(f3, depth: depth + 1) { f3Field, f3Value in
+                    guard f3Field == 1, case .bytes(let innerRange) = f3Value,
+                          let f3f1 = nestedSlice(f3, range: innerRange) else { return }
+                    _ = parseNested(f3f1, depth: depth + 2) { innerField, innerValue in
+                        guard innerField == 5, case .bytes(let payloadRange) = innerValue,
+                              let f3f1f5 = nestedSlice(f3f1, range: payloadRange) else { return }
+                        _ = parseNested(f3f1f5, depth: depth + 3) { pField, pValue in
+                            guard case .bytes(let stringRange) = pValue,
+                                  let string = bestEffortUTF8(f3f1f5, range: stringRange) else { return }
+                            if pField == 1 {
+                                rawSource = string
+                            } else if pField == 2 {
+                                rawLang = string
+                            }
+                        }
+                    }
+                }
+            case 4:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    fencedF4 = string
+                }
+            case 6:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    title = string
+                }
+            case 7:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    externalURL = string
+                }
+            case 15:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    fencedF15 = string
+                }
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        rawSource = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Prefer raw source from f3.f1.f5.f1. Only fall back to f4/f15 with outer code fences stripped.
+        let content: String
+        var fenceLang: String? = nil
+        if !rawSource.isEmpty {
+            content = rawSource
+        } else if !fencedF4.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let stripped = DecodedMediaSupport.stripOuterCodeFence(fencedF4)
+            content = stripped.content
+            fenceLang = stripped.language
+        } else if !fencedF15.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let stripped = DecodedMediaSupport.stripOuterCodeFence(fencedF15)
+            content = stripped.content
+            fenceLang = stripped.language
+        } else {
+            content = ""
+        }
+
+        let trimmedID = artifactID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validatedURL = DecodedMediaSupport.validatedHTTPURL(externalURL)
+        let extHint = DecodedMediaSupport.firstNonEmpty([
+            metaLang,
+            rawLang,
+            fenceLang ?? "",
+            DecodedMediaSupport.extensionFromFilename(trimmedID) ?? "",
+        ])
+        let trimmedTitle = DecodedMediaSupport.firstNonEmpty([title, trimmedID]) ?? ""
+        if trimmedID.isEmpty && trimmedTitle.isEmpty && content.isEmpty && validatedURL == nil {
+            return nil
+        }
+        let loweredExt = extHint?.lowercased()
+        let isHTML = DecodedMediaSupport.looksLikeHTML(content)
+            || loweredExt == "html"
+            || loweredExt == "htm"
+        return DecodedDocumentArtifact(
+            artifactID: trimmedID,
+            title: trimmedTitle,
+            category: "",
+            inlineContent: content,
+            contentByteCount: content.utf8.count,
+            isHTML: isHTML,
+            statusCode: metaStatus ?? topStatus,
+            hasJSONData: false,
+            dedupKey: DecodedMediaSupport.documentArtifactDedupKey(
+                artifactID: trimmedID,
+                title: trimmedTitle,
+                inlineContent: content
+            ),
+            fileExtension: extHint,
+            externalURL: validatedURL
+        )
+    }
+
     /// Top-level `f22` web / source citation.
     private static func decodeWebSource(_ data: Data, depth: Int) -> DecodedWebSource? {
         var sourceID = ""
@@ -2009,7 +2216,8 @@ enum ChatMessageProto {
         modelAttributionName: String? = nil,
         modelDisplayName: String? = nil,
         turnPairUserUUID: String? = nil,
-        turnPairAssistantUUID: String? = nil
+        turnPairAssistantUUID: String? = nil,
+        canvasArtifacts: [Data] = []
     ) -> Data {
         var data = Data()
         ProtobufWireWriter.appendString(1, messageUUID, to: &data)
@@ -2058,6 +2266,9 @@ enum ChatMessageProto {
         }
         if let completenessState {
             ProtobufWireWriter.appendVarintField(32, completenessState.rawValue, to: &data)
+        }
+        for canvas in canvasArtifacts {
+            ProtobufWireWriter.appendBytes(38, canvas, to: &data)
         }
         if let abortReason {
             ProtobufWireWriter.appendVarintField(41, abortReason.rawValue, to: &data)
@@ -2548,6 +2759,83 @@ enum ChatMessageProto {
         var tree = Data()
         ProtobufWireWriter.appendBytes(1, block, to: &tree)
         return tree
+    }
+
+    static func encodeCanvasStubBlockForTesting(
+        artifactID: String,
+        title: String = "",
+        status: UInt64? = 1
+    ) -> Data {
+        var payload = Data()
+        if !artifactID.isEmpty {
+            ProtobufWireWriter.appendString(1, artifactID, to: &payload)
+        }
+        if !title.isEmpty {
+            ProtobufWireWriter.appendString(2, title, to: &payload)
+        }
+        if let status {
+            ProtobufWireWriter.appendVarintField(3, status, to: &payload)
+        }
+        var block = Data()
+        ProtobufWireWriter.appendBytes(62, payload, to: &block)
+        var tree = Data()
+        ProtobufWireWriter.appendBytes(1, block, to: &tree)
+        return tree
+    }
+
+    static func encodeCanvasArtifactForTesting(
+        artifactID: String,
+        language: String? = nil,
+        rawSource: String? = nil,
+        rawLanguage: String? = nil,
+        fencedF4: String? = nil,
+        title: String? = nil,
+        externalURL: String? = nil,
+        fencedF15: String? = nil,
+        status: UInt64? = 1
+    ) -> Data {
+        var meta = Data()
+        if !artifactID.isEmpty {
+            ProtobufWireWriter.appendString(1, artifactID, to: &meta)
+        }
+        if let status {
+            ProtobufWireWriter.appendVarintField(2, status, to: &meta)
+        }
+        if let language {
+            ProtobufWireWriter.appendString(13, language, to: &meta)
+        }
+        var canvas = Data()
+        ProtobufWireWriter.appendBytes(1, meta, to: &canvas)
+        if let status {
+            ProtobufWireWriter.appendVarintField(2, status, to: &canvas)
+        }
+        if rawSource != nil || rawLanguage != nil {
+            var f5 = Data()
+            if let rawSource {
+                ProtobufWireWriter.appendString(1, rawSource, to: &f5)
+            }
+            if let rawLanguage {
+                ProtobufWireWriter.appendString(2, rawLanguage, to: &f5)
+            }
+            var f1 = Data()
+            ProtobufWireWriter.appendBytes(5, f5, to: &f1)
+            var f3 = Data()
+            ProtobufWireWriter.appendBytes(1, f1, to: &f3)
+            ProtobufWireWriter.appendBytes(3, f3, to: &canvas)
+        }
+        if let fencedF4 {
+            ProtobufWireWriter.appendString(4, fencedF4, to: &canvas)
+        }
+        if let title {
+            ProtobufWireWriter.appendString(6, title, to: &canvas)
+        }
+        if let externalURL {
+            ProtobufWireWriter.appendString(7, externalURL, to: &canvas)
+        }
+        if let fencedF15 {
+            ProtobufWireWriter.appendString(15, fencedF15, to: &canvas)
+        }
+        return canvas
     }
 
     static func encodeUnknownMessageTreeFieldForTesting(fieldNumber: UInt64, payload: Data = Data()) -> Data {

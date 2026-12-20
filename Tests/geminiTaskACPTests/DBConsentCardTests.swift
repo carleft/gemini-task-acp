@@ -8,6 +8,9 @@ final class DBConsentCardTests {
         testCatalogMatchesLocalizedAndShortcutButtons()
         try testCoordinatorSynthesizesApprovalWithoutAX()
         testPermissionGateDedupsStableDBIdentity()
+        testBidiIsolateFolderTargetMatchesMagpie()
+        testBidiWrappedAllowDenyButtonsAndCommandNames()
+        testToolCardSkipListMarkers()
         try testObservationImplDoesNotPollAXConsentCards()
         try testCommandCardAfterConnectFoldersToolCallUsesExecuteKind()
         try testBrowserWaitDoesNotReopenCompletedActionCard()
@@ -202,6 +205,54 @@ final class DBConsentCardTests {
         XCTAssertEqual(observation.approval?.target, "/tmp/project")
         XCTAssertTrue(observation.blocksFinish)
         XCTAssertTrue(observation.replyFromDB)
+    }
+
+    func testBidiIsolateFolderTargetMatchesMagpie() {
+        let isolated = "Allow access to \u{2068}magpie\u{2069}?"
+        XCTAssertEqual(GeminiUICatalog.folderTarget(isolated), "magpie")
+        let control = "Allow Gemini to see and control \u{2068}magpie\u{2069} to complete your task?"
+        XCTAssertEqual(GeminiUICatalog.folderTarget(control), "magpie")
+        guard let parsed = GeminiUICatalog.parse(isolated) else {
+            TestLog.fail("bidi folder prompt should parse")
+            return
+        }
+        XCTAssertEqual(parsed.kind, "folder")
+        XCTAssertEqual(parsed.target, "magpie")
+        let dbCard = ApprovalRequest(
+            kind: "folder",
+            title: "Connect Folders: magpie",
+            target: "magpie",
+            identity: "folder:magpie"
+        )
+        XCTAssertTrue(parsed.target == dbCard.target)
+        XCTAssertTrue(dbCard.title.contains(parsed.target))
+    }
+
+    func testBidiWrappedAllowDenyButtonsAndCommandNames() {
+        XCTAssertTrue(GeminiUICatalog.isAllow(id: "", title: "\u{2068}Allow\u{2069}", description: ""))
+        XCTAssertTrue(GeminiUICatalog.isAllow(id: "", title: "\u{2068}允许\u{2069}", description: ""))
+        let commandLine = "要运行 「\u{2068}echo hi\u{2069}」 吗？"
+        XCTAssertEqual(ToolConfirmation.commandName(commandLine), "echo hi")
+        XCTAssertTrue(GeminiUICatalog.isDeny(id: "tab_stop_Cancel", title: "Skip", description: ""))
+        XCTAssertTrue(GeminiUICatalog.isDeny(id: "", title: "Cancel", description: ""))
+    }
+
+    func testToolCardSkipListMarkers() {
+        XCTAssertEqual(
+            ToolCardTraversal.overlayScanSkipMarkers(content: "content", sidebar: "sidebar"),
+            ["content", "sidebar"]
+        )
+        XCTAssertEqual(
+            ToolCardTraversal.contentScanSkipMarkers(content: "content", sidebar: "sidebar"),
+            ["sidebar"]
+        )
+        XCTAssertEqual(
+            ToolCardTraversal.contentScanSkipMarkers(content: "content", sidebar: nil),
+            []
+        )
+        XCTAssertFalse(
+            ToolCardTraversal.contentScanSkipMarkers(content: "content", sidebar: "sidebar").contains("content")
+        )
     }
 
     func testPermissionGateDedupsStableDBIdentity() {

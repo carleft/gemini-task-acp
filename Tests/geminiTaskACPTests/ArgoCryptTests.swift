@@ -32,6 +32,8 @@ final class ArgoCryptTests {
         try testChatMessageSeparatesF21ThinkingFromF31RemyStatus()
         try test2045F21F31ObservationSequenceKeepsThoughtsOnF21()
         try test2147F21WebSearchStatusDoesNotEnterThoughts()
+        testDecodedToolCallDisplayTitlePrecedence()
+        try testChatMessageDecodeThreeSharedExecutionToolCalls()
     }
 
     func testProtobufWireReaderValues() throws {
@@ -927,7 +929,7 @@ final class ArgoCryptTests {
         XCTAssertEqual(decoded.thinkingLines, [])
         XCTAssertEqual(decoded.remyToolCalls.count, 3)
         XCTAssertEqual(decoded.remyToolCalls[0].displayTitle, "Listed project files")
-        XCTAssertEqual(decoded.remyToolCalls[1].displayTitle, "run_command")
+        XCTAssertEqual(decoded.remyToolCalls[1].displayTitle, "only explanation")
         XCTAssertEqual(decoded.remyToolCalls[2].displayTitle, "fallback explanation")
         XCTAssertEqual(decoded.remyStatusLines, [
             "Model thought summary",
@@ -1028,6 +1030,72 @@ final class ArgoCryptTests {
         XCTAssertEqual(capped.remyStatusLines, [])
         XCTAssertEqual(capped.remyToolCalls.count, 128)
         XCTAssertEqual(capped.remyToolCalls.last?.displayTitle, "Tool call 127")
+    }
+
+    func testChatMessageDecodeThreeSharedExecutionToolCalls() throws {
+        let sharedExec = "exec-wire-batch-aaaaaaaaaaaaaa"
+        let remy = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            detailedToolCalls: [
+                DecodedToolCall(
+                    toolCallId: "call-wire-alpha-111111111",
+                    toolExecutionId: sharedExec,
+                    name: "Viewing file",
+                    explanation: "查看 magpie 目录结构"
+                ),
+                DecodedToolCall(
+                    toolCallId: "call-wire-beta-2222222222",
+                    toolExecutionId: sharedExec,
+                    name: "Google Search",
+                    explanation: ""
+                ),
+                DecodedToolCall(
+                    toolCallId: "call-wire-gamma-333333333",
+                    toolExecutionId: sharedExec,
+                    name: "Connecting folders",
+                    explanation: "解析 magpie 配置中的运营商列表"
+                ),
+            ]
+        )
+        let decoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m",
+            text: "answer",
+            chatUUID: "c",
+            remyProcessingStates: [remy]
+        ))
+        XCTAssertEqual(decoded.remyToolCalls.count, 3)
+        XCTAssertEqual(decoded.remyToolCalls.map(\.toolCallId), [
+            "call-wire-alpha-111111111",
+            "call-wire-beta-2222222222",
+            "call-wire-gamma-333333333",
+        ])
+        XCTAssertEqual(decoded.remyToolCalls.map(\.displayTitle), [
+            "查看 magpie 目录结构",
+            "Google Search",
+            "解析 magpie 配置中的运营商列表",
+        ])
+    }
+
+    func testDecodedToolCallDisplayTitlePrecedence() {
+        XCTAssertEqual(
+            DecodedToolCall(name: "tool_name", summary: "Winning summary", explanation: "解释").displayTitle,
+            "Winning summary"
+        )
+        XCTAssertEqual(
+            DecodedToolCall(name: "Viewing file", explanation: "查看目录").displayTitle,
+            "查看目录"
+        )
+        XCTAssertEqual(
+            DecodedToolCall(name: "Google Search").displayTitle,
+            "Google Search"
+        )
+        XCTAssertEqual(
+            DecodedToolCall().displayTitle,
+            "Tool call"
+        )
+        XCTAssertEqual(
+            DecodedToolCall(name: "x", explanation: "line1\nline2").displayTitle,
+            "line1 line2"
+        )
     }
 
     func testChatMessageTimestampAndModelName() throws {

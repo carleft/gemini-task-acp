@@ -482,12 +482,90 @@ func sidebarSelectedButton(
     return fallback
 }
 
-func sidebarConversationIDs(in window: AXUIElement, sidebar: AXUIElement? = nil) -> [String] {
-    let container = sidebar ?? GeminiAX.sidebarContainer(in: window)
-    let root = container ?? window
-    let depth = container == nil ? 16 : 12
+struct SidebarButtonSnapshot {
+    var entries: [(element: AXUIElement, identifier: String, description: String, isSelected: Bool)]
+
+    var conversationIDs: [String] {
+        entries.compactMap { entry in
+            let suffix = GeminiAX.sidebarSuffix(entry.identifier)
+            return suffix.isEmpty ? nil : suffix
+        }
+    }
+
+    var selectedChatUUID: String? {
+        for entry in entries {
+            let suffix = GeminiAX.sidebarSuffix(entry.identifier)
+            guard !suffix.isEmpty, entry.isSelected else { continue }
+            return suffix
+        }
+        return nil
+    }
+}
+
+func collectSidebarButtonSnapshot(
+    in window: AXUIElement,
+    sidebar: AXUIElement? = nil,
+    deadline: CFAbsoluteTime = .infinity
+) -> SidebarButtonSnapshot {
+    guard let root = sidebar ?? GeminiAX.sidebarContainer(in: window) else {
+        return SidebarButtonSnapshot(entries: [])
+    }
+    var scanned: [SidebarButtonScanEntry] = []
+    collectSidebarButtons(root, maxDepth: 12, depth: 0, deadline: deadline, into: &scanned)
+    let anySelfSelected = scanned.contains { $0.buttonSelected || $0.valueSelected }
+    let entries = scanned.map { entry -> (
+        element: AXUIElement,
+        identifier: String,
+        description: String,
+        isSelected: Bool
+    ) in
+        let selfSelected = entry.buttonSelected || entry.valueSelected
+        let isSelected: Bool
+        if anySelfSelected {
+            isSelected = selfSelected
+        } else {
+            let row = selectionRowState(entry.element)
+            isSelected = selfSelected || row
+        }
+        return (entry.element, entry.identifier, entry.description, isSelected)
+    }
+    return SidebarButtonSnapshot(entries: entries)
+}
+
+func selectedSidebarChatUUID(
+    in window: AXUIElement,
+    sidebar: AXUIElement? = nil,
+    deadline: CFAbsoluteTime = .infinity
+) -> String? {
+    guard let root = sidebar ?? GeminiAX.sidebarContainer(in: window) else { return nil }
+    if let early = collectSidebarSelectedEarly(
+        root,
+        maxDepth: 12,
+        depth: 0,
+        deadline: deadline
+    ) {
+        return early
+    }
+    var scanned: [SidebarButtonScanEntry] = []
+    collectSidebarButtons(root, maxDepth: 12, depth: 0, deadline: deadline, into: &scanned)
+    for entry in scanned {
+        let suffix = GeminiAX.sidebarSuffix(entry.identifier)
+        guard !suffix.isEmpty else { continue }
+        if selectionRowState(entry.element) {
+            return suffix
+        }
+    }
+    return nil
+}
+
+func sidebarConversationIDs(
+    in window: AXUIElement,
+    sidebar: AXUIElement? = nil,
+    deadline: CFAbsoluteTime = .infinity
+) -> [String] {
+    guard let root = sidebar ?? GeminiAX.sidebarContainer(in: window) else { return [] }
     var buttons: [(element: AXUIElement, identifier: String, description: String)] = []
-    collectSidebarButtons(root, maxDepth: depth, depth: 0, into: &buttons)
+    collectSidebarButtonsIdentifiersOnly(root, maxDepth: 12, depth: 0, deadline: deadline, into: &buttons)
     return buttons.compactMap { entry in
         let suffix = GeminiAX.sidebarSuffix(entry.identifier)
         return suffix.isEmpty ? nil : suffix
@@ -506,12 +584,128 @@ func isSidebarButtonSelected(_ button: AXUIElement, candidateIDs: Set<String>) -
     return state.row || state.button || state.value
 }
 
+private struct SidebarButtonScanEntry {
+    var element: AXUIElement
+    var identifier: String
+    var description: String
+    var buttonSelected: Bool
+    var valueSelected: Bool
+}
+
 private let sidebarScanAttributes: CFArray = [
     kAXRoleAttribute,
     "AXIdentifier",
     kAXDescriptionAttribute,
     kAXChildrenAttribute,
+    kAXSelectedAttribute,
+    kAXValueAttribute,
 ] as CFArray
+
+private func collectSidebarSelectedEarly(
+    _ element: AXUIElement,
+    maxDepth: Int,
+    depth: Int,
+    deadline: CFAbsoluteTime
+) -> String? {
+    guard CFAbsoluteTimeGetCurrent() < deadline else { return nil }
+    guard let values = axCopyMultiple(element, attributes: sidebarScanAttributes), values.count == 6 else {
+        return nil
+    }
+    let role = values[0] as? String ?? ""
+    let identifier = values[1] as? String ?? ""
+    if role == "AXButton", identifier.hasPrefix("sidebar.conversation.") {
+        let buttonSelected = asBool(values[4])
+        let valueSelected = asBool(values[5]) || (values[5] as? String == "1")
+        if buttonSelected || valueSelected {
+            let suffix = GeminiAX.sidebarSuffix(identifier)
+            return suffix.isEmpty ? nil : suffix
+        }
+        return nil
+    }
+    if depth >= maxDepth || role == "AXMenu" || role == "AXMenuBar" { return nil }
+    let children = values[3] as? [AXUIElement] ?? []
+    for child in children {
+        if let found = collectSidebarSelectedEarly(child, maxDepth: maxDepth, depth: depth + 1, deadline: deadline) {
+            return found
+        }
+    }
+    return nil
+}
+
+private func selectionRowState(_ button: AXUIElement) -> Bool {
+    guard let initial = axCopyMultiple(button, attributes: buttonSelectAttributes),
+          initial.count == 4 else { return false }
+    var nextParent: AXUIElement? = initial[2].map { $0 as! AXUIElement }
+    for _ in 0..<6 {
+        guard let parent = nextParent else { break }
+        guard let values = axCopyMultiple(parent, attributes: parentSelectAttributes), values.count == 3 else { break }
+        let role = values[0] as? String ?? ""
+        if role == "AXRow" || role == "AXCell" || role == "AXGroup" {
+            if asBool(values[1]) { return true }
+        }
+        if role == "AXOutline" || role == "AXScrollArea" { break }
+        nextParent = values[2].map { $0 as! AXUIElement }
+    }
+    return false
+}
+
+private func collectSidebarButtons(
+    _ element: AXUIElement,
+    maxDepth: Int,
+    depth: Int,
+    deadline: CFAbsoluteTime,
+    into output: inout [SidebarButtonScanEntry]
+) {
+    guard CFAbsoluteTimeGetCurrent() < deadline else { return }
+    guard let values = axCopyMultiple(element, attributes: sidebarScanAttributes), values.count == 6 else { return }
+    let role = values[0] as? String ?? ""
+    let identifier = values[1] as? String ?? ""
+    if role == "AXButton", identifier.hasPrefix("sidebar.conversation.") {
+        let buttonSelected = asBool(values[4])
+        let valueSelected = asBool(values[5]) || (values[5] as? String == "1")
+        output.append(SidebarButtonScanEntry(
+            element: element,
+            identifier: identifier,
+            description: values[2] as? String ?? "",
+            buttonSelected: buttonSelected,
+            valueSelected: valueSelected
+        ))
+        return
+    }
+    if depth >= maxDepth || role == "AXMenu" || role == "AXMenuBar" { return }
+    let children = values[3] as? [AXUIElement] ?? []
+    for child in children {
+        collectSidebarButtons(child, maxDepth: maxDepth, depth: depth + 1, deadline: deadline, into: &output)
+    }
+}
+
+private func collectSidebarButtonsIdentifiersOnly(
+    _ element: AXUIElement,
+    maxDepth: Int,
+    depth: Int,
+    deadline: CFAbsoluteTime,
+    into output: inout [(element: AXUIElement, identifier: String, description: String)]
+) {
+    guard CFAbsoluteTimeGetCurrent() < deadline else { return }
+    guard let values = axCopyMultiple(element, attributes: sidebarScanAttributes), values.count == 6 else { return }
+    let role = values[0] as? String ?? ""
+    let identifier = values[1] as? String ?? ""
+    if role == "AXButton", identifier.hasPrefix("sidebar.conversation.") {
+        output.append((element, identifier, values[2] as? String ?? ""))
+        return
+    }
+    if depth >= maxDepth || role == "AXMenu" || role == "AXMenuBar" { return }
+    let children = values[3] as? [AXUIElement] ?? []
+    for child in children {
+        collectSidebarButtonsIdentifiersOnly(
+            child,
+            maxDepth: maxDepth,
+            depth: depth + 1,
+            deadline: deadline,
+            into: &output
+        )
+    }
+}
 
 private func collectSidebarButtons(
     _ element: AXUIElement,
@@ -519,18 +713,9 @@ private func collectSidebarButtons(
     depth: Int,
     into output: inout [(element: AXUIElement, identifier: String, description: String)]
 ) {
-    guard let values = axCopyMultiple(element, attributes: sidebarScanAttributes), values.count == 4 else { return }
-    let role = values[0] as? String ?? ""
-    let identifier = values[1] as? String ?? ""
-    if role == "AXButton" && identifier.hasPrefix("sidebar.conversation.") {
-        output.append((element, identifier, values[2] as? String ?? ""))
-        return
-    }
-    if depth >= maxDepth || role == "AXMenu" || role == "AXMenuBar" { return }
-    let children = values[3] as? [AXUIElement] ?? []
-    for child in children {
-        collectSidebarButtons(child, maxDepth: maxDepth, depth: depth + 1, into: &output)
-    }
+    var entries: [SidebarButtonScanEntry] = []
+    collectSidebarButtons(element, maxDepth: maxDepth, depth: depth, deadline: .infinity, into: &entries)
+    output.append(contentsOf: entries.map { ($0.element, $0.identifier, $0.description) })
 }
 
 func chosenSidebar(_ hits: [SidebarHit]) -> SidebarHit? {

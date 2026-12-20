@@ -20,11 +20,43 @@ enum DocumentArtifactStore {
         return defaultDirectory
     }
 
+    static let allowedExtensions: Set<String> = [
+        "html", "svg", "txt", "md", "json", "csv", "xml", "css",
+        "js", "mjs", "ts", "tsx", "jsx", "py", "sh", "sql",
+        "yaml", "yml", "toml", "mmd", "swift", "go", "rs",
+        "java", "kt", "c", "cpp", "h", "rb", "php",
+    ]
+
+    private static let extensionAliases: [String: String] = [
+        "htm": "html",
+        "markdown": "md",
+        "mermaid": "mmd",
+        "python": "py",
+        "python3": "py",
+        "javascript": "js",
+        "typescript": "ts",
+        "bash": "sh",
+        "zsh": "sh",
+        "shell": "sh",
+        "svg+xml": "svg",
+        "image/svg+xml": "svg",
+        "text/html": "html",
+        "text/markdown": "md",
+        "text/plain": "txt",
+        "application/json": "json",
+    ]
+
+    private static let managedFilenameRegex: NSRegularExpression? = {
+        let exts = allowedExtensions.sorted().joined(separator: "|")
+        return try? NSRegularExpression(pattern: "^[0-9a-f]{16}\\.(\(exts))$")
+    }()
+
     /// Atomically writes `content` as `<sha256-16>.<ext>` with `0600` permissions.
     /// Returns an absolute filesystem path, or `nil` on failure.
     static func save(
         content: String,
         isHTML: Bool,
+        fileExtension explicitExtension: String? = nil,
         directory: String? = nil
     ) -> String? {
         let data = Data(content.utf8)
@@ -49,7 +81,7 @@ enum DocumentArtifactStore {
         }
         _ = chmod(dir, 0o700)
 
-        let ext = fileExtension(content: content, isHTML: isHTML)
+        let ext = fileExtension(content: content, isHTML: isHTML, hint: explicitExtension)
         let name = DecodedMediaSupport.sha256Hex16(data) + "." + ext
         let path = (dir as NSString).appendingPathComponent(name)
         if isRegularFile(path) {
@@ -96,7 +128,7 @@ enum DocumentArtifactStore {
     static func prune(in directory: String, keep: Int = DecodedMediaSupport.maxArtifactFiles) {
         let fm = FileManager.default
         guard let names = try? fm.contentsOfDirectory(atPath: directory) else { return }
-        let pattern = try? NSRegularExpression(pattern: "^[0-9a-f]{16}\\.(html|txt|md)$")
+        let pattern = managedFilenameRegex
         let files = names.filter { name in
             guard !name.hasPrefix("."), !name.contains(".tmp-") else { return false }
             guard let pattern else { return false }
@@ -122,8 +154,47 @@ enum DocumentArtifactStore {
         URL(fileURLWithPath: path).absoluteString
     }
 
-    static func fileExtension(content: String, isHTML: Bool) -> String {
+    /// Strictly validates an extension/language hint against `allowedExtensions`.
+    /// Rejects path separators, traversal sequences, whitespace, control characters, and unknown tokens.
+    static func sanitizedExtension(for raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("..") { return nil }
+        var token = trimmed.lowercased()
+        while token.hasPrefix(".") {
+            token.removeFirst()
+        }
+        if let mapped = extensionAliases[token] {
+            return allowedExtensions.contains(mapped) ? mapped : nil
+        }
+        for scalar in trimmed.unicodeScalars {
+            if scalar == "/" || scalar == "\\"
+                || scalar.value < 0x20 || scalar.value == 0x7F
+                || CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                return nil
+            }
+        }
+        guard !token.isEmpty,
+              token.unicodeScalars.allSatisfy({
+                  ($0.value >= 0x61 && $0.value <= 0x7A) || ($0.value >= 0x30 && $0.value <= 0x39)
+              }) else {
+            return nil
+        }
+        return allowedExtensions.contains(token) ? token : nil
+    }
+
+    static func fileExtension(content: String, isHTML: Bool, hint: String? = nil) -> String {
         if isHTML { return "html" }
+        if DecodedMediaSupport.looksLikeSVG(content) {
+            return "svg"
+        }
+        if let safeHint = sanitizedExtension(for: hint) {
+            return safeHint
+        }
+        if DecodedMediaSupport.looksLikeHTML(content) {
+            return "html"
+        }
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.contains("\n#") || trimmed.hasPrefix("#") || trimmed.contains("```") {
             return "md"

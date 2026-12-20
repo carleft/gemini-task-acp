@@ -12,6 +12,7 @@ runSection("ArgoKeystore") { try ArgoKeystoreTests().runAll() }
 runSection("ChatStoreReader") { try ChatStoreReaderTests().runAll() }
 runSection("SidebarLocate") { try SidebarLocateTests().runAll() }
 runSection("DBReplySource") { try DBReplySourceTests().runAll() }
+runSection("NewChatBinding") { try NewChatBindingTests().runAll() }
 runSection("TurnLog") { try TurnLogTests().runAll() }
 runSection("TurnTrace") { try TurnTraceTests().runAll() }
 runSection("TurnPipeline") { try TurnPipelineTests().runAll() }

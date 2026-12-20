@@ -16,6 +16,8 @@ final class TurnPipelineTests {
         testT3DroppedStepAppendDoesNotGlueToPriorThought()
         testGenericDuplicateStatusAfterAnswerDoesNotAdvanceBlock()
         testTurnEngineFinishEmitsCompleteAndTurnEnded()
+        testApprovalClickRetryCoordinatorScenarios()
+        testRunTurnApprovalClickRetryScenarios()
     }
 
     func testNormalStreamingPhases() {
@@ -576,6 +578,177 @@ final class TurnPipelineTests {
         XCTAssertEqual(engine.phase, .complete)
     }
 
+    func testApprovalClickRetryCoordinatorScenarios() {
+        let policy = ApprovalClickRetryPolicy(maxPollRounds: 4, pollBackoff: 0, intraRoundAttempts: 1, intraRoundDelay: 0)
+        let approval = ApprovalRequest(
+            kind: "folder",
+            title: "Connect Folders: magpie",
+            target: "magpie",
+            identity: "db-action-card:card-magpie",
+            stableIdentity: "db-action-card:card-magpie"
+        )
+        var gate = PermissionGate()
+        XCTAssertTrue(gate.claim(approval))
+        XCTAssertFalse(gate.claim(approval), "permission must not be requested twice for the same card")
+
+        var coordinator = ApprovalClickCoordinator(policy: policy)
+        coordinator.recordFirstClickFailure(approval: approval, allow: true, now: 1)
+        if case .retryClick(let allow) = coordinator.pollAction(approval: approval, now: 2) {
+            XCTAssertTrue(allow)
+        } else {
+            TestLog.fail("expected retryClick after first failure")
+        }
+        coordinator.recordSuccessfulClick()
+        gate.resolved(now: 2, byteSize: 4, answer: "ok", grace: 0)
+        XCTAssertFalse(gate.blocksFinish(cardVisible: false, stopVisible: true, answer: "ok", byteSize: 4, now: 2))
+
+        coordinator = ApprovalClickCoordinator(policy: policy)
+        coordinator.recordFirstClickFailure(approval: approval, allow: true, now: 1)
+        coordinator.clearRetry()
+        XCTAssertNil(coordinator.retry)
+
+        let shortPolicy = ApprovalClickRetryPolicy(maxPollRounds: 2, pollBackoff: 0, intraRoundAttempts: 1, intraRoundDelay: 0)
+        coordinator = ApprovalClickCoordinator(policy: shortPolicy)
+        coordinator.recordFirstClickFailure(approval: approval, allow: false, now: 1)
+        _ = coordinator.pollAction(approval: approval, now: 2)
+        let failure = coordinator.recordRetryClickFailure(now: 3)
+        if case .failTurn(let message) = failure {
+            XCTAssertTrue(message.contains("deny"))
+            XCTAssertTrue(message.contains("2 attempt"))
+        } else {
+            TestLog.fail("expected failTurn after bounded retries")
+        }
+    }
+
+    func testRunTurnApprovalClickRetryScenarios() {
+        let approval = ApprovalRequest(
+            kind: "execute",
+            title: "Run echo hi?",
+            target: "echo hi",
+            identity: "execute:echo hi",
+            stableIdentity: "execute:echo hi"
+        )
+        let instant = ApprovalClickRetryPolicy(
+            maxPollRounds: 4,
+            pollBackoff: 0,
+            intraRoundAttempts: 1,
+            intraRoundDelay: 0
+        )
+        let oneRound = ApprovalClickRetryPolicy(
+            maxPollRounds: 1,
+            pollBackoff: 0,
+            intraRoundAttempts: 1,
+            intraRoundDelay: 0
+        )
+        let backoff = ApprovalClickRetryPolicy(
+            maxPollRounds: 4,
+            pollBackoff: 0.25,
+            intraRoundAttempts: 1,
+            intraRoundDelay: 0
+        )
+
+        var driver = ScriptPermissionDriver(approval: approval, approvalPolls: 2)
+        driver.resolveScript = { call in
+            call == 1 ? .failure("card-not-found:s0/c0/o0") : .success
+        }
+        let transport = PermissionAllowTransport()
+        var outcome = runApprovalClickTurn(driver: driver, transport: transport, policy: instant)
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 2)
+
+        driver = ScriptPermissionDriver(approval: approval, approvalPolls: 1)
+        driver.resolveScript = { _ in .failure("ax-press-failed") }
+        let transport2 = PermissionAllowTransport()
+        outcome = runApprovalClickTurn(driver: driver, transport: transport2, policy: instant)
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(transport2.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+
+        driver = ScriptPermissionDriver(approval: approval, approvalPolls: 1)
+        driver.resolveScript = { _ in .failure("missing-button") }
+        let transport3 = PermissionAllowTransport()
+        outcome = runApprovalClickTurn(driver: driver, transport: transport3, policy: oneRound)
+        XCTAssertNil(outcome.stopReason)
+        XCTAssertNotNil(outcome.failure)
+        XCTAssertEqual(transport3.permissionRequestCount, 1)
+        XCTAssertEqual(driver.stopCalls, 0)
+
+        driver = ScriptPermissionDriver(approval: approval, approvalPolls: 2)
+        driver.resolveScript = { _ in .failure("card-not-found:s0/c0/o0") }
+        let transport4 = PermissionAllowTransport()
+        let control = TurnControl()
+        let group = DispatchGroup()
+        group.enter()
+        var cancelled: AcpSessionServer.TurnOutcome?
+        DispatchQueue.global(qos: .userInitiated).async {
+            cancelled = self.runApprovalClickTurn(
+                driver: driver,
+                transport: transport4,
+                policy: backoff,
+                control: control
+            )
+            group.leave()
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+        control.cancel()
+        group.wait()
+        XCTAssertEqual(cancelled?.stopReason, "cancelled")
+        XCTAssertTrue(driver.stopCalls >= 1)
+    }
+
+    private func runApprovalClickTurn(
+        driver: ScriptPermissionDriver,
+        transport: PermissionAllowTransport,
+        policy: ApprovalClickRetryPolicy,
+        control: TurnControl = TurnControl()
+    ) -> AcpSessionServer.TurnOutcome {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("perm-click-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("scratch")
+        try? FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        var outcome = AcpSessionServer.TurnOutcome.failure("not run")
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_DB_SETTLE": "0",
+            "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0",
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+        ]) {
+            let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: store,
+                mock: false,
+                transport: transport
+            )
+            let now = Date().timeIntervalSince1970
+            let record = SessionRecord(
+                sessionId: "perm-session",
+                chatUUID: "",
+                cwd: cwd.path,
+                mountDir: nil,
+                model: "Neon",
+                title: "",
+                createdAt: now,
+                updatedAt: now,
+                turnCount: 0,
+                titleSeed: "hi"
+            )
+            store.upsert(record)
+            outcome = server.runTurn(
+                record: record,
+                text: "hi",
+                control: control,
+                approvalClickRetryPolicy: policy
+            )
+        }
+        return outcome
+    }
+
     private func obs(
         thought: String = "",
         markdown: String,
@@ -593,4 +766,87 @@ final class TurnPipelineTests {
             thoughts: thought.isEmpty ? [] : thought.components(separatedBy: "\n")
         )
     }
+}
+
+private final class ScriptPermissionDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    private let lock = NSLock()
+    private var polls = 0
+    let approval: ApprovalRequest
+    let approvalPolls: Int
+    var resolveCallCount = 0
+    var stopCalls = 0
+    var resolveScript: (Int) -> ToolCardResolveResult = { _ in .success }
+
+    init(approval: ApprovalRequest, approvalPolls: Int) {
+        self.approval = approval
+        self.approvalPolls = approvalPolls
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        polls = 0
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_perm_click" : existingChatUUID
+    }
+
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        polls += 1
+        let poll = polls
+        lock.unlock()
+        if poll <= approvalPolls {
+            return TurnObservation(
+                thoughtText: "",
+                markdown: "partial",
+                stopVisible: true,
+                byteSize: 7,
+                approval: approval,
+                blocksFinish: true,
+                replyFromDB: true,
+                dbCompletion: .streaming
+            )
+        }
+        return TurnObservation(
+            thoughtText: "",
+            markdown: "final answer",
+            stopVisible: false,
+            byteSize: 12,
+            replyFromDB: true,
+            dbCompletion: .complete
+        )
+    }
+
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        _ = chatUUID
+        _ = allow
+        _ = expected
+        lock.lock()
+        resolveCallCount += 1
+        let call = resolveCallCount
+        lock.unlock()
+        return resolveScript(call)
+    }
+
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        lock.lock()
+        stopCalls += 1
+        lock.unlock()
+        return true
+    }
+
+    func renameConversation(chatUUID: String, title: String) -> Bool {
+        _ = chatUUID
+        _ = title
+        return true
+    }
+
+    func renameFailure() -> String { "" }
 }

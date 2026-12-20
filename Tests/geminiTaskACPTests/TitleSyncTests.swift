@@ -588,7 +588,7 @@ final class TitleSyncTests {
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
             }
-            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool { true }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func renameConversation(chatUUID: String, title: String) -> Bool {
                 lock.lock()
@@ -733,7 +733,7 @@ final class TitleSyncTests {
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
             }
-            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool { true }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func renameConversation(chatUUID: String, title: String) -> Bool {
                 lock.lock()
@@ -848,7 +848,7 @@ final class TitleSyncTests {
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
             }
-            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool { true }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func renameConversation(chatUUID: String, title: String) -> Bool {
                 lock.lock()
@@ -993,7 +993,7 @@ final class TitleSyncTests {
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
             }
-            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool { true }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func renameConversation(chatUUID: String, title: String) -> Bool { true }
             func renameFailure() -> String { "" }
@@ -1092,7 +1092,7 @@ final class TitleSyncTests {
             func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult {
                 SessionPreparationResult(availableModels: ["Neon"], currentModel: "Neon")
             }
-            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool { true }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
             func renameConversation(chatUUID: String, title: String) -> Bool {
                 sawRename.signal()

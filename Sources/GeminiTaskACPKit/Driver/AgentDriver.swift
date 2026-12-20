@@ -128,7 +128,7 @@ protocol AgentDriver: AnyObject {
     func endObservation()
     /// Moves Gemini into working state (existing chat or New Chat + Task mode) and probes available models.
     func prepareSession(existingChatUUID: String, mountDir: String, model: String) -> SessionPreparationResult
-    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> Bool
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult
     func stopConversation(chatUUID: String) -> Bool
     func renameConversation(chatUUID: String, title: String) -> Bool
     func renameFailure() -> String
@@ -243,7 +243,7 @@ extension AgentDriver {
         return nil
     }
     func lastImageExportLogFields() -> String { "" }
-    func resolveToolCard(allow: Bool) -> Bool {
+    func resolveToolCard(allow: Bool) -> ToolCardResolveResult {
         resolveToolCard(chatUUID: nil, allow: allow, expected: nil)
     }
 }
