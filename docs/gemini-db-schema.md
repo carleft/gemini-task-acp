@@ -1,0 +1,563 @@
+# Gemini.app Local Database & Protobuf Reference
+
+Encyclopedia-grade, read-only reference for the local storage of the macOS `Gemini.app` client (bundle id `com.google.GeminiMacOS`). Every value in this document is schema, aggregate statistics, field numbers, wire types, or enum labels. No chat text, titles, account identifiers, keys, ciphertext, or real IDs appear here.
+
+## Scope and method
+
+| Item | Value |
+| --- | --- |
+| Target | `Gemini.app` `1.159.4.1815` (launcher `1.159.04.0`; cached updater payload `1.159.5.1849`) |
+| Primary store | `~/Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/ChatInfo2.store` |
+| Access mode | SQLite opened read-only (`mode=ro`, `PRAGMA query_only=ON`); no writes, no `VACUUM`, no plist writes |
+| Protobuf access | Rows decrypted in memory through the repository's own `ArgoKeystore` + `ArgoCrypt` (`SecItemCopyMatching`, non-interactive) and walked structurally; plaintext was never persisted |
+| Redaction | All paths use `~` and `<alias>`; all identifiers are described by shape/length/equality only |
+| Snapshot time | 2026-12-20 (UTC+8), while Gemini.app was running |
+
+## Table of contents
+
+1. [Local Storage Directory Panorama](#1-local-storage-directory-panorama)
+   - [1.1 Data roots and path layout](#11-data-roots-and-path-layout)
+   - [1.2 Account alias resolution algorithm](#12-account-alias-resolution-algorithm)
+   - [1.3 File inventory](#13-file-inventory)
+   - [1.4 ChatInfo2.store, WAL mechanics, and file watching](#14-chatinfo2store-wal-mechanics-and-file-watching)
+   - [1.5 Other Core Data / SwiftData stores](#15-other-core-data--swiftdata-stores)
+   - [1.6 Preferences, plists, and config files](#16-preferences-plists-and-config-files)
+   - [1.7 Encryption envelope: ArgoCrypt / ArgoKeystore](#17-encryption-envelope-argocrypt--argokeystore)
+2. [Complete SQLite Schema (ChatInfo2.store)](#2-complete-sqlite-schema-chatinfo2store)
+   - [2.1 Database pragmas](#21-database-pragmas)
+   - [2.2 ZCHATINFOSTOREDMODEL](#22-zchatinfostoredmodel)
+   - [2.3 ZCHATMESSAGESTOREDMODEL](#23-zchatmessagestoredmodel)
+   - [2.4 ZCLIENTINFOSTOREDMODEL](#24-zclientinfostoredmodel)
+   - [2.5 Core Data shadow tables](#25-core-data-shadow-tables)
+   - [2.6 Indexes, views, and triggers](#26-indexes-views-and-triggers)
+   - [2.7 ID model: ZCHATUUID vs ZROBINCONVERSATIONID](#27-id-model-zchatuuid-vs-zrobinconversationid)
+   - [2.8 Sidebar ordering: verified rule](#28-sidebar-ordering-verified-rule)
+   - [2.9 Mutation patterns and ACHANGE column masks](#29-mutation-patterns-and-achange-column-masks)
+3. [Complete Protobuf Field Manual](#3-complete-protobuf-field-manual)
+   - [3.1 Wire conventions observed](#31-wire-conventions-observed)
+   - [3.2 ChatInfo proto (ZCHATINFOSTOREDMODEL)](#32-chatinfo-proto-zchatinfostoredmodel)
+   - [3.3 User message proto (ZISUSERTURN = 1)](#33-user-message-proto-zisuserturn--1)
+   - [3.4 Assistant message proto (ZISUSERTURN = 0)](#34-assistant-message-proto-zisuserturn--0)
+   - [3.5 MessageTree f19 block taxonomy](#35-messagetree-f19-block-taxonomy)
+   - [3.6 ThinkingState f21](#36-thinkingstate-f21)
+   - [3.7 RemyProcessingState f31](#37-remyprocessingstate-f31)
+   - [3.8 Model, agent, and request metadata (f22, f27, f28, f46, f47)](#38-model-agent-and-request-metadata-f22-f27-f28-f46-f47)
+   - [3.9 Turn state machine quick reference](#39-turn-state-machine-quick-reference)
+   - [3.10 Fields not yet decoded in ChatMessageProto.swift](#310-fields-not-yet-decoded-in-chatmessageprotoswift)
+4. [Verification and redaction notes](#4-verification-and-redaction-notes)
+
+---
+
+## 1. Local Storage Directory Panorama
+
+### 1.1 Data roots and path layout
+
+| Purpose | Path | Notes |
+| --- | --- | --- |
+| Chat store root | `~/Library/Caches/com.google.GeminiMacOS/Gemini/` | One subdirectory per account alias |
+| Active chat store | `~/Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/ChatInfo2.store` | SQLite WAL database |
+| WAL sidecars | `.../ChatInfo2.store-wal`, `.../ChatInfo2.store-shm` | SQLite WAL and shared-memory index |
+| Account config | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | Protobuf; field 4 = active alias |
+| Service stores | `~/Library/Application Support/com.google.GeminiMacOS/Data/` | Settings, MCP, avatar, onboarding, TOS |
+| Per-user service stores | `~/Library/Application Support/com.google.GeminiMacOS/Data/<alias>/` | `auth`, `AvatarService.store`, `TOSConsent.store`, ... |
+| Preferences | `~/Library/Preferences/com.google.GeminiMacOS.plist` | Sidebar, connected-folder bookmarks, feature flags |
+| Group container | `~/Library/Group Containers/group.com.google.gemini/` | Key-value persistence (`KeyValuePersistenceStore/...`) |
+
+### 1.2 Account alias resolution algorithm
+
+Implemented in `Sources/GeminiTaskACPKit/Storage/AccountResolver.swift`:
+
+1. If `GEMINI_TASK_ACP_CHAT_STORE` or `GEMDEX_CHAT_STORE` is set (non-empty after trimming), use that path verbatim as the store path.
+2. Resolve the account alias, first match wins:
+   - Environment: `GEMINI_TASK_ACP_USER_ALIAS`, `GEMDEX_USER_ALIAS`, `GEMINI_APP_RUN_USER_ALIAS`.
+   - Config file: `GEMINI_TASK_ACP_ACCOUNT_CONFIG` / `GEMDEX_ACCOUNT_CONFIG`, else `~/Library/Application Support/com.google.GeminiMacOS/account_config`.
+   - Parse `account_config` as protobuf and read field 4 as UTF-8. It must be non-empty, have no leading/trailing whitespace, and consist only of printable ASCII `0x21...0x7E`; otherwise the alias is unresolved.
+3. Build `<root>` = `~/Library/Caches/com.google.GeminiMacOS/Gemini`.
+   - If an alias is known: `<root>/<alias>/ChatInfo2.store`.
+   - Otherwise list `<root>` children sorted lexicographically, keep those that contain `ChatInfo2.store`; prefer `user1` if present, else the first. `aliasSource` becomes `fallback-preferred-user1` or `only-cache-directory`.
+   - If none exist: `<root>/user1/ChatInfo2.store` with `fallback-user1-missing`.
+
+`account_config` is 18 bytes in the observed install: field 4 (length-delimited, 5 bytes) and field 6 (length-delimited, 9 bytes).
+
+### 1.3 File inventory
+
+| Path (relative to `~`) | Kind | Role / structure (redacted) |
+| --- | --- | --- |
+| `Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/ChatInfo2.store` | SQLite WAL DB | Chats, messages, client info (see §2) |
+| `.../ChatInfo2.store-wal`, `...-shm` | SQLite WAL / SHM | Live commit journal; watcher target |
+| `Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/AvatarCache/` | Directory | Avatar image cache (not a database) |
+| `Library/Caches/com.google.GeminiMacOS/Cache.db` (+ `-wal`, `-shm`) | SQLite | WebKit network/HTTP cache |
+| `Library/Caches/com.google.GeminiMacOS/WebKit/AlternativeServices/AlternativeService.sqlite` | SQLite | WebKit alternative-services cache |
+| `Library/Caches/com.google.GeminiMacOS/ZeroStateTakeoverImageCache/Cache.db` | SQLite | Image cache index |
+| `Library/Caches/com.google.GeminiMacOS/PerformanceLogs/*.json` | JSON logs | Metric/diagnostic snapshots |
+| `Library/Caches/com.google.GeminiMacOS/Logs/*.log` | Text logs | Launcher/diagnostic logs |
+| `Library/Application Support/com.google.GeminiMacOS/account_config` | Protobuf | Active alias (field 4) |
+| `.../Data/app-settings.store` (+ WAL/SHM) | Core Data SQLite | `ZPERSISTENTSETTINGS` (2 rows) |
+| `.../Data/minichat-settings.store` (+ WAL/SHM) | Core Data SQLite | `ZMINICHATSETTINGS` (1 row) |
+| `.../Data/custom-local-mcp-servers.store` (+ WAL/SHM) | Core Data SQLite | `ZPERSISTENTCUSTOMLOCALMCPSERVER` (9 rows) |
+| `.../Data/file-backed-mcp-operations-cache.json` | JSON | Top-level keys `servers`, `version` |
+| `.../Data/<alias>/auth` | Argo container | Auth blob, keyID 1, 2,065 bytes |
+| `.../Data/<alias>/LastKnownUserStatus/snapshot.bin` | Argo container | Presence snapshot, keyID 2, 570 bytes |
+| `.../Data/<alias>/AvatarService.store` (+ WAL/SHM) | Core Data SQLite | 3 tables, 0 rows |
+| `.../Data/<alias>/OnboardingService_OTHER.store` (+ WAL/SHM) | Core Data SQLite | 1 table, 0 rows |
+| `.../Data/<alias>/TOSConsent.store` (+ WAL/SHM) | Core Data SQLite | 1 table, 1 row |
+| `.../Antigravity/client_storage.enc` | Argo container | KeyID 2, 6,806 bytes |
+| `.../Crashpad/settings.dat`, `startup_state.plist` | Binary / plist | Crash reporter state (3 plist keys) |
+| `Library/Preferences/com.google.GeminiMacOS.plist` | Binary plist | 347 keys: UI, feature flags, connected folders, sidebar state |
+| `Library/Preferences/com.google.GeminiMacOS.launcher.plist` | Binary plist | 6 keys: launcher/status item |
+| `Library/Preferences/com.google.GeminiMacOS.shareddata.plist` | Binary plist | 24 keys: updater, login item, shortcuts, status bar |
+| `Library/Group Containers/group.com.google.gemini/Library/Preferences/group.com.google.gemini.plist` | Binary plist | Group preferences |
+| `Library/Group Containers/group.com.google.gemini/.../KeyValuePersistenceStore/vega_remy_dm/conversation_id.bin` | Binary | Last Remy conversation id |
+| `.../KeyValuePersistenceStore/vega_app_experience/vega_onboarding_nux_state.bin` | Binary | Onboarding NUX state |
+
+### 1.4 ChatInfo2.store, WAL mechanics, and file watching
+
+- **Journal mode:** `wal`; `page_size` 4096; encoding UTF-8; `user_version` 0; `application_id` 0; `foreign_keys` 0.
+- **Size at scan:** main store 4,640,768 bytes (1,133 pages, 2 free pages); `-wal` churned between ~4.0 MB and ~239 KB as Gemini checkpointed; `-shm` 32,768 bytes.
+- **Read-only access:** `SQLiteSupport.swift` opens `file://<encoded>?mode=ro` with `SQLITE_OPEN_READONLY | SQLITE_OPEN_URI`, then sets `PRAGMA query_only = ON` and `PRAGMA busy_timeout = 1000`. `SQLITE_BUSY`/`SQLITE_LOCKED` are treated as transient.
+- **File watching (`SQLiteFileWatcher` / `WALWatcher` / `WALEventSignal`):**
+  - `open(path, O_EVTONLY)` + `DispatchSource.makeFileSystemObjectSource` with mask `[.write, .extend, .attrib, .rename, .delete]`.
+  - Watches `<db>` and `<db>-wal`; if either cannot be opened, watches the parent directory and rearms when the file appears.
+  - Rearms on `.delete`/`.rename` or when a missing WAL/DB file reappears.
+  - `WALWatcher` uses zero debounce; `WALEventSignal` is an `NSCondition` generation counter with `wait(after:timeout:coalesce:)` (default coalesce 25 ms).
+- **Persistent handle (`PersistentChatStore`):** caches one `ChatStoreReader`, reopens if the resolved path changes (refresh every 15 s), if the inode changes, or after a transient SQLite error (20 ms backoff).
+- **Decode cache (`ChatMessageDecryptor`):** keyed by `Z_PK` and validated against `Z_OPT`; invalidated when the store handle generation changes; LRU cap 128 rows. Decrypted `f5` must equal SQL `ZCHATUUID` and `f1` must equal SQL `ZMESSAGEUUID`, otherwise the row is rejected as a hard failure.
+
+### 1.5 Other Core Data / SwiftData stores
+
+All are Core Data SQLite stores with the same shadow tables (`ACHANGE`, `ATRANSACTION`, `ATRANSACTIONSTRING`, `Z_METADATA`, `Z_MODELCACHE`, `Z_PRIMARYKEY`). Only entity tables are listed.
+
+| Store | Entity table | Columns (besides `Z_PK`, `Z_ENT`, `Z_OPT`) | Rows |
+| --- | --- | --- | --- |
+| `app-settings.store` | `ZPERSISTENTSETTINGS` | `ZENABLEADVANCEDBACKUPS`, `ZPREVENTSSLEEPDURINGTASKS`, `ZSHOWINMENUBAR`, `ZUSEPRECISELOCATION`, `ZACCOUNTIDENTIFIER`, `ZDARKCODETHEME`, `ZLIGHTCODETHEME`, `ZSTATUSBARICONSTYLE`, `ZTHEME` | 2 |
+| `minichat-settings.store` | `ZMINICHATSETTINGS` | `ZOPENNEWCHATSIN`, `ZPOSITION`, `ZRESETINTERVAL` | 1 |
+| `custom-local-mcp-servers.store` | `ZPERSISTENTCUSTOMLOCALMCPSERVER` | `ZISBUNDLED`, `ZCOMMAND`, `ZID`, `ZNAME`, `ZSERVERDESCRIPTION`, `ZARGUMENTS` (BLOB), `ZENVIRONMENTVARIABLES` (BLOB), `ZSANDBOXCONFIGDATA` (BLOB), `ZSUPPORTEDOPERATIONSDATA` (BLOB) | 9 |
+| `AvatarService.store` | `ZSTOREDAVATARSERVICESTATE` | `ZHASFETCHEDSHAREDAVATARS`, `ZHASFETCHEDUSERAVATAR`, `ZKEY` | 0 |
+| `AvatarService.store` | `ZSTOREDSHAREDAVATAR` | `ZDISPLAYNAME`, `ZEMAIL`, `ZIMAGEPATH`, `ZUUID` | 0 |
+| `AvatarService.store` | `ZSTOREDUSERAVATAR` | `ZCREATIONTIME`, `ZID`, `ZIMAGEPATH` | 0 |
+| `OnboardingService_OTHER.store` | `ZONBOARDINGSERVICESTOREDMODEL` | `ZHASSETDESKTOPAPPLICATIONS`, `ZRECORDID` | 0 |
+| `TOSConsent.store` | `ZTOSCONSENTSTOREDMODEL` | `ZRECORDID`, `ZPROTOBYTES` (BLOB) | 1 |
+
+### 1.6 Preferences, plists, and config files
+
+`com.google.GeminiMacOS.plist` (347 keys) contains, among others:
+
+- **Connected folders (authorized-folder bookmarks):** `<alias>_connected_folders_bookmarks` is a dictionary of 5 entries; keys are opaque folder identifiers and values are security-scoped bookmark blobs of 856–968 bytes. `<alias>_connected_folders_last_used` maps the same 5 keys to float timestamps.
+- **Sidebar state:** `<alias>_sidebarWidth` (float), `<alias>_isSidebarVisible` (bool), `<alias>_gemini.sidebar.taskFilter.selected` (string), section-expanded booleans (notebooks, superprojects), `<alias>_isSidebarVisible`.
+- **Feature flags:** ~200 `<alias>_enable*` / `<alias>_disable*` keys, most stored as 28–29 byte `bytes` values (encoded protobuf/feature values), plus `<alias>_enable_smart_model_selection` (bool) and a few `<alias>_enable*` bools.
+- **Model/mode selection:** `<alias>_com.google.Gemini.selectedBardModeID`, `<alias>_com.google.Gemini.selectedModeCategory`, `<alias>_remy_com.google.Gemini.selectedBardModeID`, `<alias>_remy_com.google.Gemini.selectedModeCategory`, `<alias>_remy_com.google.Gemini.selectedThinkingLevel`, `<alias>_stcUseReasoning`, `<alias>_appMode`.
+- **Computer control / CUA:** `<alias>_computerControlEnabled`, `<alias>_computerControlEverEnabled`, `<alias>_cuaAllowedURLs` (bytes, 1,753 B).
+- **Onboarding / UI:** `<alias>_FirstRunChecklistProgress` (bytes, 156 B), `<alias>_shouldSendCrashesAndUsageData`, window frames, `NSNavPanelExpandedSizeForOpenMode`.
+- **App-level:** `com.google.Gemini.appLanguage`, `com.google.Gemini.deviceID` (36-char UUID string), `com.google.GeminiMacOS.hasRegisteredAccessibilityTCC`, `com.google.GeminiMacOS.wasPreviouslyTrustedAccessibility`, `gemini.install.*`.
+
+`com.google.GeminiMacOS.shareddata.plist` (24 keys): updater (`updater.driveUpdaterEnabled`, `updater.omahaV4DeltaUpdatesEnabled`, `updater.pendingUpdateBundleVersion`, `updater.pendingUpdateFirstSeenAt`), Omaha metrics, `loginItemEnabled`/`loginItemStatus`, `shortcutRegistrationStatuses`, `statusBar_*` (`statusBar_iconStyle`, `statusBar_showInMenuBar`, `statusBar_pastOnboardingUserAliases`), `hasCompletedInitialLoginItemRegistration`, `com.google.Gemini.screenshotFullChatShortcutMode`.
+
+`com.google.GeminiMacOS.launcher.plist` (6 keys): `AppleLanguages`, status-item position, 4 feature-flag byte values.
+
+### 1.7 Encryption envelope: ArgoCrypt / ArgoKeystore
+
+Implemented in `Sources/GeminiTaskACPKit/Storage/ArgoCrypt.swift` and `ArgoKeystore.swift`.
+
+**Container layout**
+
+| Offset | Size | Content |
+| --- | --- | --- |
+| 0 | 8 | Magic `2E BA FE CA 2E BA FE CA` |
+| 8 | 4 | Little-endian `uint32` preamble length (22–24 bytes observed) |
+| 12 | N | Preamble protobuf |
+| 12+N | rest | AES-GCM ciphertext followed by 16-byte tag |
+
+**Preamble protobuf fields**
+
+| Field | Wire | Type | Meaning |
+| --- | --- | --- | --- |
+| 1 | 0 | varint | `keyID` — observed 2 for chat rows and `ZENCRYPTEDOWNERGAIAID`; 1 for `auth`; 2 for `snapshot.bin` and `client_storage.enc` |
+| 2 | 0 | varint | `keyVersion` — observed 1 everywhere |
+| 3 | 0 | varint | `dataFormat` — observed 1 (only supported value) |
+| 4 | 2 | bytes | 12-byte GCM nonce |
+| 5 | 0 | varint | Declared ciphertext length — equals plaintext length + 16 (includes tag); matches payload length in 295/295 chat rows |
+
+**Crypto:** AES-256-GCM via CryptoKit (`AES.GCM.Nonce` from field 4, 16-byte tag from the tail, ciphertext in the middle). `ArgoCrypt` enforces: keyID must be 2, dataFormat must be 1, nonce length 12, max preamble 64 KiB, max ciphertext 32 MiB.
+
+**Keystore blob:** fetched from the generic-password Keychain item `service = "Gemini Safe Storage"`, `account = "Gemini Keys"` with `SecItemCopyMatching` and `LAContext.interactionNotAllowed = true` for non-interactive probes. Blob protobuf:
+
+| Field | Wire | Meaning |
+| --- | --- | --- |
+| 1 | 0 | Magic `0xDEADBEEE` (required) |
+| 2 | 2 | Repeated key entry (max 32) |
+
+Key entry: field 1 = keyID (only 2 accepted), field 2 = key version, field 3 = creation timestamp (ignored), field 4 = 32-byte key payload (only keyID 2 with 32 bytes is used).
+
+---
+
+## 2. Complete SQLite Schema (ChatInfo2.store)
+
+> The store is live while Gemini.app runs. All counts below are from the read-only snapshot taken during this scan (182 chats, 113 messages, 30,900 `ACHANGE` rows, 20,742 `ATRANSACTION` rows). A final re-read minutes later showed 183 chats / 31,051 `ACHANGE` rows, confirming the app had created one more chat during the scan.
+
+### 2.1 Database pragmas
+
+| Pragma | Value |
+| --- | --- |
+| `page_size` | 4096 |
+| `journal_mode` | `wal` |
+| `encoding` | `UTF-8` |
+| `user_version` / `application_id` | 0 / 0 |
+| `foreign_keys` | 0 |
+| `page_count` / `freelist_count` | 1,133 / 2 (at scan) |
+
+### 2.2 ZCHATINFOSTOREDMODEL
+
+`CREATE TABLE ZCHATINFOSTOREDMODEL (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, Z_OPT INTEGER, ZLASTUPDATEDTIME TIMESTAMP, ZCHATUUID VARCHAR, ZROBINCONVERSATIONID VARCHAR, ZENCRYPTEDPROTOBYTES BLOB);`
+
+**Rows: 182** (Z_PK 1–223, gaps from deleted rows).
+
+| Column | Type | Null | Default | Observed characteristics | Inferred meaning |
+| --- | --- | --- | --- | --- | --- |
+| `Z_PK` | INTEGER | PK | — | 1–223, unique; equals `rowid` | Core Data primary key |
+| `Z_ENT` | INTEGER | yes | NULL | Always 1 | Core Data entity id (`ChatInfoStoredModel`) |
+| `Z_OPT` | INTEGER | yes | NULL | 1–1,718; median 1; 128 rows (70%) = 1; p75 180 | Optimistic-lock / update counter; equals 1 + number of update rows in `ACHANGE` (verified 182/182) |
+| `ZLASTUPDATEDTIME` | TIMESTAMP | yes | NULL | 0 nulls; 812,986,108–819,416,595 (Core Data epoch: 2026-10-06 13:28 → 2026-12-19 23:43 UTC) | Last update time; proto `f3` seconds = `floor(value + 978307200)` |
+| `ZCHATUUID` | VARCHAR | yes | NULL | 182 distinct, all 18 chars, prefix `c_` | Local chat UUID; unique index; equals proto `f1`; referenced by `ZCHATMESSAGESTOREDMODEL.ZCHATUUID` |
+| `ZROBINCONVERSATIONID` | VARCHAR | yes | NULL | 0 nulls; 30 empty; 147 equal `ZCHATUUID`; 5 different (all 18 chars) | Server-side Robin conversation id; equals proto `f11` |
+| `ZENCRYPTEDPROTOBYTES` | BLOB | yes | NULL | 0 null/empty; 88–2,590 bytes; median 147; mean 155.9 | Argo-encrypted `ChatInfo` protobuf (§3.2) |
+
+### 2.3 ZCHATMESSAGESTOREDMODEL
+
+`CREATE TABLE ZCHATMESSAGESTOREDMODEL (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, Z_OPT INTEGER, ZBYTESIZE INTEGER, ZHASTASKARTIFACTS INTEGER, ZISUSERTURN INTEGER, ZMESSAGEINDEX INTEGER, ZCREATEDTIME TIMESTAMP, ZCHATUUID VARCHAR, ZMESSAGEUUID VARCHAR, ZENCRYPTEDPROTOBYTES BLOB);`
+
+**Rows: 113** — 57 assistant (`ZISUSERTURN = 0`), 56 user (`ZISUSERTURN = 1`); 13 chats have messages (8 same-robin, 5 differing-robin); 169 chats have none.
+
+| Column | Type | Null | Default | Observed characteristics | Inferred meaning |
+| --- | --- | --- | --- | --- | --- |
+| `Z_PK` | INTEGER | PK | — | 1–358; equals `rowid` | Core Data primary key |
+| `Z_ENT` | INTEGER | yes | NULL | Always 2 | Entity id (`ChatMessageStoredModel`) |
+| `Z_OPT` | INTEGER | yes | NULL | 1–196; median 4; assistant mean 36.4, user mean 34.8; equals 1 + `ACHANGE` update count (verified 113/113) | Optimistic-lock / update counter |
+| `ZBYTESIZE` | INTEGER | yes | NULL | Equals `length(ZENCRYPTEDPROTOBYTES)` in 113/113 rows; assistant 1,128–365,263 (median 9,051), user 202–21,085 (median 311) | Ciphertext byte length (same as proto container length) |
+| `ZHASTASKARTIFACTS` | INTEGER | yes | NULL | 0 in all 113 observed rows | Flag: message carries task artifacts (not observed in this snapshot) |
+| `ZISUSERTURN` | INTEGER | yes | NULL | 0 = assistant (57), 1 = user (56) | Role discriminator; matches proto `f2`/`f10` (1 = user, 2 = agent) |
+| `ZMESSAGEINDEX` | INTEGER | yes | NULL | −10…24; 1 chat has 9 negative rows; per-chat contiguous except one gap | Per-chat turn index; matches proto `f9.f2.f1` as signed int |
+| `ZCREATEDTIME` | TIMESTAMP | yes | NULL | 0 nulls; 2026-12-18 16:00:37 → 2026-12-19 23:42:46 UTC | DB write time; later than proto `f13` (send time) |
+| `ZCHATUUID` | VARCHAR | yes | NULL | Matches a `ZCHATINFOSTOREDMODEL.ZCHATUUID` in 113/113 rows; indexed | Parent chat |
+| `ZMESSAGEUUID` | VARCHAR | yes | NULL | 56 user (18 chars, prefix `r_`), 57 assistant (19 chars, prefix `rc`); unique index | Message UUID; equals proto `f1` |
+| `ZENCRYPTEDPROTOBYTES` | BLOB | yes | NULL | 0 null/empty; 202–365,263 bytes | Argo-encrypted `ChatMessage` protobuf (§3.3–3.4) |
+
+### 2.4 ZCLIENTINFOSTOREDMODEL
+
+`CREATE TABLE ZCLIENTINFOSTOREDMODEL (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, Z_OPT INTEGER, ZINSTALLATIONCLIENTUUID VARCHAR, ZRECORDID VARCHAR, ZENCRYPTEDOWNERGAIAID BLOB);`
+
+**Rows: 1.**
+
+| Column | Type | Observed | Inferred meaning |
+| --- | --- | --- | --- |
+| `Z_PK` | INTEGER | 1 | PK |
+| `Z_ENT` | INTEGER | 3 | Entity id (`ClientInfoStoredModel`) |
+| `Z_OPT` | INTEGER | 1 | Update counter |
+| `ZINSTALLATIONCLIENTUUID` | VARCHAR | 36 chars (UUID shape) | Installation/client identifier |
+| `ZRECORDID` | VARCHAR | 25 chars | Record identifier (unique index) |
+| `ZENCRYPTEDOWNERGAIAID` | BLOB | 71 bytes: Argo container, keyID 2, version 1, format 1, plaintext 21 bytes | Encrypted owner GAIA id |
+
+### 2.5 Core Data shadow tables
+
+**Z_PRIMARYKEY** (6 rows)
+
+| `Z_ENT` | `Z_NAME` | `Z_SUPER` | `Z_MAX` |
+| --- | --- | --- | --- |
+| 1 | `ChatInfoStoredModel` | 0 | 223 |
+| 2 | `ChatMessageStoredModel` | 0 | 358 |
+| 3 | `ClientInfoStoredModel` | 0 | 1 |
+| 16001 | `CHANGE` | 0 | 31,050 |
+| 16002 | `TRANSACTION` | 0 | 20,745 |
+| 16003 | `TRANSACTIONSTRING` | 0 | 8 |
+
+**Z_METADATA** (1 row): `Z_VERSION = 1`, `Z_UUID` 36 chars, `Z_PLIST` 719 bytes. Plist keys: `NSPersistenceFrameworkVersion`, `NSPersistenceMaximumFrameworkVersion`, `NSStoreModelVersionChecksumKey`, `NSStoreModelVersionHashes`, `NSStoreModelVersionHashesDigest`, `NSStoreModelVersionHashesVersion`, `NSStoreModelVersionIdentifiers`, `NSStoreType`, `_NSAutoVacuumLevel`.
+
+**Z_MODELCACHE** (1 row): `Z_CONTENT` 3,127 bytes.
+
+**ATRANSACTION** (20,742–20,745 rows): `Z_PK`, `Z_ENT`, `Z_OPT`, `ZAUTHORTS`, `ZBUNDLEIDTS`, `ZCONTEXTNAMETS`, `ZPROCESSIDTS`, `ZTIMESTAMP` (FLOAT), `ZAUTHOR`, `ZBUNDLEID`, `ZCONTEXTNAME`, `ZPROCESSID`, `ZQUERYGEN` (BLOB). `ZAUTHOR`/`ZBUNDLEID`/`ZCONTEXTNAME`/`ZPROCESSID` are NULL in all rows; `ZTIMESTAMP` spans 819,302,434.75–819,417,118.57 (Core Data epoch).
+
+**ATRANSACTIONSTRING** (2 rows): `ZNAME` = `com.google.GeminiMacOS`, `Gemini`.
+
+**ACHANGE** (30,900 rows): `Z_PK`, `Z_ENT`, `Z_OPT`, `ZCHANGETYPE` (0 = insert: 582; 1 = update: 30,032; 2 = delete: 286), `ZENTITY` (1: 18,386; 2: 12,513; 3: 1), `ZENTITYPK`, `ZTRANSACTIONID`, `ZCOLUMNS` (BLOB, 1 byte). See §2.9.
+
+### 2.6 Indexes, views, and triggers
+
+No views and no triggers exist.
+
+| Index | Table | Definition |
+| --- | --- | --- |
+| `Z_ChatInfoStoredModel_UNIQUE_chatUuid` | `ZCHATINFOSTOREDMODEL` | UNIQUE (`ZCHATUUID` COLLATE BINARY ASC) |
+| `Z_ChatMessageStoredModel_UNIQUE_messageUuid` | `ZCHATMESSAGESTOREDMODEL` | UNIQUE (`ZMESSAGEUUID` COLLATE BINARY ASC) |
+| `Z_ChatMessageStoredModel_SwiftDataIndexOnBinarychatUuid` | `ZCHATMESSAGESTOREDMODEL` | (`ZCHATUUID` COLLATE BINARY ASC) |
+| `Z_ChatMessageStoredModel_SwiftDataIndexOnBinarymessageIndex` | `ZCHATMESSAGESTOREDMODEL` | (`ZMESSAGEINDEX` COLLATE BINARY ASC) |
+| `Z_ClientInfoStoredModel_UNIQUE_recordID` | `ZCLIENTINFOSTOREDMODEL` | UNIQUE (`ZRECORDID` COLLATE BINARY ASC) |
+| `ACHANGE_ZTRANSACTIONID_INDEX` | `ACHANGE` | (`ZTRANSACTIONID`) |
+| `ATRANSACTION_ZAUTHORTS_INDEX` | `ATRANSACTION` | (`ZAUTHORTS`) |
+| `ATRANSACTION_ZBUNDLEIDTS_INDEX` | `ATRANSACTION` | (`ZBUNDLEIDTS`) |
+| `ATRANSACTION_ZCONTEXTNAMETS_INDEX` | `ATRANSACTION` | (`ZCONTEXTNAMETS`) |
+| `ATRANSACTION_ZPROCESSIDTS_INDEX` | `ATRANSACTION` | (`ZPROCESSIDTS`) |
+| `Z_TRANSACTION_TransactionAuthorIndex` | `ATRANSACTION` | (`ZAUTHOR` COLLATE BINARY ASC) |
+| `Z_TRANSACTION_TransactionTimestampIndex` | `ATRANSACTION` | (`ZTIMESTAMP` COLLATE BINARY ASC) |
+| `Z_TRANSACTIONSTRING_UNIQUE_NAME` | `ATRANSACTIONSTRING` | UNIQUE (`ZNAME` COLLATE BINARY ASC) |
+
+### 2.7 ID model: ZCHATUUID vs ZROBINCONVERSATIONID
+
+| Relationship | Rows | Share | Notes |
+| --- | --- | --- | --- |
+| `ZROBINCONVERSATIONID` NULL | 0 | 0% | Never NULL |
+| `ZROBINCONVERSATIONID = ''` | 30 | 16.5% | All have `Z_OPT = 1`, no title (`f10`), no messages; cipher length 88–89 B |
+| `ZROBINCONVERSATIONID = ZCHATUUID` | 147 | 80.8% | 8 of these have messages |
+| `ZROBINCONVERSATIONID <> ZCHATUUID` | 5 | 2.7% | All 5 have messages; 0 messages reference the Robin id as `ZCHATUUID` |
+
+- **`ZCHATUUID`** is the primary local identity: unique, 18 chars, used by the message table's `ZCHATUUID`, by proto `f1` (chat info) and `f5` (messages), and by `f31.f5.f2` (goal/chat ref).
+- **`ZROBINCONVERSATIONID`** is the server-side Robin conversation id: empty until the chat is first synced/used, equals `ZCHATUUID` for most chats, differs for 5 chats (the locally-created conversations). Proto `f11` always equals it.
+- **Joining rule:** messages always join through `ZCHATUUID`; to resolve an external id, match either column (as `ChatStoreReader.chats(matching:)` does: `WHERE ZCHATUUID = ?1 OR ZROBINCONVERSATIONID = ?1`). In the observed DB, no message row carries a Robin id that differs from the chat's `ZCHATUUID`.
+- **Mismatch ratios:** 71 of 113 messages (62.8%) live in chats where Robin id equals chat UUID; 42 messages (37.2%) live in the 5 differing chats.
+
+### 2.8 Sidebar ordering: verified rule
+
+Live read-only AX scan of the running Gemini window yielded 52 sidebar rows (`AXButton` with `AXIdentifier = sidebar.conversation.<ZCHATUUID>`). Comparing that sequence with SQL candidates over all 182 rows:
+
+| Candidate SQL order | Positional match against live AX list | Consecutive positions |
+| --- | --- | --- |
+| `WHERE Z_OPT > 1 ORDER BY ZLASTUPDATEDTIME DESC` | **52 / 52** | 52 / 52 |
+| `ORDER BY ZLASTUPDATEDTIME DESC` (all rows) | 52 mapped, 46 consecutive | 51 / 51 increasing |
+| `ORDER BY Z_PK DESC` (all rows) | 1 / 52 consecutive | — |
+| `ORDER BY Z_OPT DESC` | 13 / 52 consecutive | — |
+| `ORDER BY ZLASTUPDATEDTIME ASC` | 0 / 52 | — |
+
+**Conclusions**
+
+1. **Sort key:** `ZLASTUPDATEDTIME DESC` (equivalently proto `f3` timestamp descending). `Z_PK`/`rowid` is only a tie-breaker/insert order; it is not the sidebar sort.
+2. **Membership predicate:** rows with `Z_OPT = 1` (128 rows: 30 empty Robin-less placeholders + 98 titled chats that were never updated locally) are **not** in the sidebar. All 54 rows with `Z_OPT > 1` are the sidebar's recent chats; 52 were exposed in the AX tree, and the 2 remaining are the two oldest by `ZLASTUPDATEDTIME` (ranks 53–54), beyond the loaded window.
+3. **Title alone is not sufficient:** 98 rows with a proto title (`f10`) and `Z_OPT = 1` are absent from the sidebar. `Z_OPT > 1` (at least one update transaction beyond insert) is the observed discriminator.
+4. **No pin/archive/delete columns exist** in the schema; sidebar grouping/ordering is entirely derived from `Z_OPT` and `ZLASTUPDATEDTIME`.
+
+### 2.9 Mutation patterns and ACHANGE column masks
+
+`ACHANGE.ZCOLUMNS` is a 1-byte Core Data column bitmask. Observed values per entity:
+
+| Entity | Mask | Count | Correlates with |
+| --- | --- | --- | --- |
+| 1 (`ChatInfo`) | `0x40` | 18,010 | `ZLASTUPDATEDTIME` / proto refresh on chat row |
+| 1 (`ChatInfo`) | `0x50` | 40 | Occurs once on 5 of the 13 chats with messages (first streaming update) |
+| 1 (`ChatInfo`) | `0x60` | 222 | Repeated chat refresh during active streaming (e.g. 22 updates on the 24-message chat) |
+| 2 (`ChatMessage`) | `0x10` | 6,824 | Message row update (predominantly user messages; 1,882 user-row updates vs 740 assistant-row updates) |
+| 2 (`ChatMessage`) | `0x90` | 5,060 | Streaming assistant update: `ZBYTESIZE` + `ZENCRYPTEDPROTOBYTES` grow together (1,275 assistant-row updates) |
+| 2 (`ChatMessage`) | `0x12` / `0x92` | 13 / 13 | Paired user/assistant rewrite events (same transaction timestamp; e.g. turn edit/regeneration) |
+| 3 (`ClientInfo`) | — | 0 updates | Only the initial insert |
+
+**`Z_OPT = 1 + update-count`** holds exactly for all 182 chat rows and all 113 message rows.
+
+**Lifecycle evidence from the latest assistant message (`Z_OPT = 99`):**
+
+- Insert (`ZCHANGETYPE = 0`), then 96 updates with mask `0x90` (median inter-update gap 0.10 s, p75 0.28 s, p95 4.29 s) and 2 updates with mask `0x10`.
+- `ZCREATEDTIME` and `ZMESSAGEINDEX` never change after insert; `ZBYTESIZE` and `ZENCRYPTEDPROTOBYTES` change on every `0x90` update; `Z_OPT` increments on every update.
+- The chat row (`ZCHATINFOSTOREDMODEL`) updates with mask `0x40` / `0x60` throughout the same window, refreshing `ZLASTUPDATEDTIME` and its encrypted proto (`f3`, `f5`, `f12`, `f13`).
+
+**Per-column summary**
+
+| Column | Changes during streaming? | Changes on follow-up turn? | Changes on tool consent / artifacts? |
+| --- | --- | --- | --- |
+| `Z_PK`, `Z_ENT`, `ZCHATUUID`, `ZMESSAGEUUID`, `ZISUSERTURN`, `ZMESSAGEINDEX`, `ZCREATEDTIME` | No | New row for each turn | No |
+| `ZBYTESIZE` | Yes (grows each flush) | New row | Yes (proto grows) |
+| `Z_OPT` | Yes (every flush) | New row starts at 1 | Yes |
+| `ZENCRYPTEDPROTOBYTES` | Yes (full re-encrypt each flush) | New row | Yes (`f19` block `f13`/`f52`, `f31` updates) |
+| `ZHASTASKARTIFACTS` | 0 in all observed rows | 0 in all observed rows | Would flip to 1 when artifacts attach (not observed) |
+
+---
+
+## 3. Complete Protobuf Field Manual
+
+All rows decrypted in memory with the repository's `ArgoCrypt`/`ArgoKeystore` (keyID 2, keyVersion 1, dataFormat 1). Counts below are over the 295 encrypted rows present at scan: 182 chat-info + 56 user messages + 57 assistant messages. Wire types observed: `0` (varint) and `2` (length-delimited); no fixed32/fixed64 at top level (one fixed64 appears at `f4.f13.f12.f13`).
+
+### 3.1 Wire conventions observed
+
+- Strings are UTF-8; UUID-shaped tokens are 18 chars (`c_` chat, `r_` user message) or 19 chars (`rc` assistant message).
+- Timestamps are nested messages `{f1: seconds since Unix epoch, f2: nanoseconds}`.
+- Repeated sub-messages (e.g. `f31`, `f19.f1`) are emitted as repeated top-level fields with the same field number.
+- Negative `ZMESSAGEINDEX` values are encoded as 64-bit two's-complement varints (e.g. −10 → `18446744073709551606`).
+
+### 3.2 ChatInfo proto (ZCHATINFOSTOREDMODEL)
+
+One per chat row. Plaintext 39–~2,550 bytes. 182/182 rows decoded.
+
+| Field | Wire | Freq (of 182) | Shape / nested structure | Inferred meaning |
+| --- | --- | --- | --- | --- |
+| `f1` | 2 | 182 | 18-char string | Chat UUID; equals `ZCHATUUID` (182/182) |
+| `f3` | 2 | 182 | `{f1: varint seconds, f2: varint nanos}` | Last-updated timestamp; `f1 = floor(ZLASTUPDATEDTIME + 978307200)` |
+| `f5` | 0 | 13 | varint 1–24 | Message-count / last-index hint; equals `MAX(ZMESSAGEINDEX)` in 10 of 13 chats with messages, equals `COUNT(*)` in 3 (the 3 chats with differing Robin id) |
+| `f9` | 0 | 182 | always 1 | Status flag (active / synced) |
+| `f10` | 2 | 152 | text, 10–2,464 chars | Chat title (absent in 30 Robin-less `Z_OPT=1` placeholders) |
+| `f11` | 2 | 152 | 18-char string | Robin conversation id; equals `ZROBINCONVERSATIONID` (152/152) |
+| `f12` | 2 | 13 | 18-char string | First/parent message UUID: equals first message UUID in the 4 two-message chats, not in the 9 multi-turn chats; never the last message UUID |
+| `f13` | 2 | 13 | 19-char string | Last message UUID (assistant); equals the chat's last `ZMESSAGEUUID` (13/13) |
+| `f16` | 2 | 152 | `{f1: varint 0, f2: bytes}`; `f2` empty in 150, 18-char token in 2 | Per-chat metadata/branch hint |
+| `f17` | 2 | 152 | always empty bytes | Placeholder |
+| `f18` | 0 | 152 | 0 (151), 1 (1) | Per-chat flag; 1 only on the largest chat |
+| `f19` | 0 | 182 | 0 (154), 1 (28) | Per-chat flag (e.g. has activity/artifacts) |
+| `f20` | 2 | 2 | 36-char UUID | External/group UUID (e.g. superproject); present on the two largest chats |
+| `f22` | 0 | 13 | always 0 | Flag on chats with messages |
+
+Fields absent from all 182 rows: `f2`, `f4`, `f6`–`f8`, `f14`, `f15`, `f21`, `f23+`.
+
+### 3.3 User message proto (ZISUSERTURN = 1)
+
+56/56 rows decoded. Plaintext 154–~20,920 bytes.
+
+| Field | Wire | Freq | Shape / nested structure | Inferred meaning |
+| --- | --- | --- | --- | --- |
+| `f1` | 2 | 56 | 18-char string | Message UUID; equals `ZMESSAGEUUID` (56/56) |
+| `f2` | 0 | 56 | always 1 | Sender = user |
+| `f3` | 2 | 56 | text, 15–20,895 chars | User prompt / message text |
+| `f4` | 2 | 1 | Attachment/context envelope (see below) | Attachments / connected-folder context |
+| `f5` | 2 | 56 | 18-char string | Chat UUID; equals `ZCHATUUID` (56/56) |
+| `f9` | 2 | 56 | `{f2: {f1: varint messageIndex}}` | Delivery status = delivered(index); index equals `ZMESSAGEINDEX` as signed int |
+| `f10` | 0 | 56 | always 1 | Role = user |
+| `f13` | 2 | 56 | `{f1: seconds, f2: nanos}` | Send timestamp; identical to the paired assistant message's `f13` (47/47 pairs) |
+| `f25` | 2 | 56 | `{f1: str(18 or empty), f2: str(19 or empty)}` | Conversation context pointers: `f25.1` = message at `idx−2`, `f25.2` = message at `idx−1`; both empty on the first user message (9 rows) |
+| `f26` | 2 | 56 | `{f1: 18-char string}` | Self reference; equals own `ZMESSAGEUUID` (56/56) |
+| `f39` | 0 | 56 | always 0 | Flag |
+
+**`f4` structure (1/56, 1,073 bytes):** `f1` text 325 chars; `f13` sub-message with `f2=1`, `f3` token 40 chars, `f4` text 331 chars, `f6` text 325 chars, `f9=1`, `f10` timestamp `{f1: sec, f2: nanos}`, `f12 {f13: fixed64}`, `f16 {f1: 1151, f2: 412}`. Consistent with an attached file/folder reference (path/name/size metadata).
+
+Fields absent: `f6`–`f8`, `f11`, `f12`, `f14`–`f24`, `f27`–`f38`, `f40+`.
+
+### 3.4 Assistant message proto (ZISUSERTURN = 0)
+
+57/57 rows decoded. Plaintext 1,056–~365,200 bytes.
+
+| Field | Wire | Freq | Shape / nested structure | Inferred meaning |
+| --- | --- | --- | --- | --- |
+| `f1` | 2 | 57 | 19-char string | Message UUID; equals `ZMESSAGEUUID` (57/57) |
+| `f2` | 0 | 57 | always 2 | Sender = agent |
+| `f3` | 2 | 57 | text, 56 non-empty (113–8,666 chars), 1 empty | Markdown answer |
+| `f5` | 2 | 57 | 18-char string | Chat UUID; equals `ZCHATUUID` (57/57) |
+| `f9` | 2 | 57 | `{f2: {f1: varint messageIndex}}` | Delivery status = delivered(index) |
+| `f10` | 0 | 57 | always 2 | Role = agent |
+| `f13` | 2 | 57 | `{f1: seconds, f2: nanos}` | Turn timestamp; identical to paired user message |
+| `f19` | 2 | 57 | MessageTree (§3.5), 264–359,170 bytes | Ordered activity/tool/consent blocks |
+| `f21` | 2 | 53 | ThinkingState (§3.6), 102–2,532 bytes | Reasoning/thinking steps |
+| `f22` | 2 | 55 | Agent/model metadata (§3.8), 865–1,038 bytes | Model & server config snapshot |
+| `f25` | 2 | 57 | `{f1: str(18/empty), f2: str(19/empty)}` | Context pointers: `f25.2` = message at `idx−2` (previous assistant message, 44/48 non-empty rows); `f25.1` matches none of `idx±1/±2` (unverified; 18 chars); both empty on the first assistant turn (9 rows) |
+| `f26` | 2 | 57 | `{f1: 18-char string, f2: 19-char string}` | `f26.1` = previous message UUID (the paired user message, 56/56), `f26.2` = own `ZMESSAGEUUID` (57/57) |
+| `f27` | 2 | 57 | Flags + tool-capability list (§3.8), 46–903 bytes | Capability/feature flags |
+| `f28` | 2 | 57 | text, 15–21 chars | Model attribution name |
+| `f29` | 0 | 57 | always 0 | `wasStopped` flag |
+| `f31` | 2 | 632 (0–13/msg) | RemyProcessingState (§3.7), 30–679 bytes each | Tool calls, goal status, progress, task-complete |
+| `f32` | 0 | 57 | always 2 | Completeness state (`2 = complete`) |
+| `f41` | 0 | 52 | always 0 | Abort reason (`0 = unspecified`; absent in 5 rows) |
+| `f46` | 2 | 51 | `{f1: 41, f2: 41, f3: 41}` | Constant metadata triple |
+| `f47` | 2 | 57 | text/token, 4–10 chars | Model display name (e.g. the UI label shown in the composer) |
+
+Fields absent from all 57 rows: `f4`, `f6`–`f8`, `f11`, `f12`, `f14`–`f18`, `f20`, `f23`, `f24`, `f30`, `f33`–`f40`, `f42`–`f45`, `f48+`. In particular, **`f16` (segment type) was never present** on assistant rows in this snapshot; streaming state was carried by `f32` and `f31`.
+
+### 3.5 MessageTree f19 block taxonomy
+
+`f19` is `{f1: repeated block}`. 57 messages produced 477 blocks (1–17 per message). Each block is a oneof wrapper: exactly one of the following sub-fields is present. Counts are block occurrences over 57 messages.
+
+| Block field | Occurrences | Messages | Sub-structure (observed) | Inferred meaning |
+| --- | --- | --- | --- | --- |
+| `f1` | 280 | 54 | `{f1: {f1: {f1: text 6–532, f2: {f1: varint code, f2: varint code, f3: {f1: {f5: 2/3}, f8, f9, ...}}}}, f2: 2/3/4}` | Status / progress line block |
+| `f3` | 65 | 36 | `{f1: {f1: {f1: {f1: {f1: text, f2: ...}}}, f2: 1}}` | Tool-call block |
+| `f4` | 40 | 28 | `{f1: {f1: {f1: {f1: ..., f2: ...}, f3: {f1: ..., f2: 2}, f4: ...}}, f2: 1/3/5, f3: 1-char token, f4: 1}` | Tool-result / approval block |
+| `f5` | 15 | 12 | `{f1: text (69–8,370 chars), f2: token (4–8 chars)}` | Web/source result block |
+| `f6` | 12 | 12 | `{f1: {f1: {f1: {f1: {f1: ...}}}, f2: 1}}` | Nested result block |
+| `f10` | 1 | 1 | `{f1: {f1: {f1: {f1: text 246, f2: ...}}}}` | One-off rich block |
+| `f18` | 1 | 1 | `{f1: {f5: {f2: {f2: binary 2,628 B}, f3: {f1: 133,706 B}, f4: 10,911 B}}, f2: 32-char token}` | Large binary/media block (172,584 B) |
+| `f24` | 1 | 1 | `{f1: {f2: {f1: text 85}, f154: {f2, f3, f7, f9, f10=1, f11, f12, f16}, f166: {f1: 2}}}` | Rich card block (1,350 B) |
+| `f31` | 3 | 3 | `{f1: {f32: {f1: {f18: ...}, f2: {f7}, f3: big, f4: 2}}, f3: 2}` | Nested sub-agent/activity block (18,623 B) |
+| `f33` | 53 | 53 | `{f1: {f10: {f1: repeated steps, f2: 1, f3: 247,832}}, f2: {f1: {f6: {f1: {f1: token, f2: token}}}}}` | Thinking-summary mirror block |
+| `f52` | 3 | 3 | `{f1: repeated 8 items {f1: {f1: {f1: text}}, f2: text, f3: empty}, f3: {f1: text}}` | Elicitations / consent card; `ChatMessageProto` flags it as `hasElicitationsBlock` |
+| `f61` | 3 | 3 | `{f1: text 27, f2: {f1: text 180,163, f2: big, f3: 200, f5: 0, f6: 0, f7: 1, f8: 19-char token}, f3: text 1,535, f4: {f1: token 14}}` | Large document block (181,790 B) |
+
+`ChatMessageProto.decodeMessageTree` only checks for block field `13` (tool consent) and `52` (elicitations). **Block field `13` was not present in any row of this snapshot** (0/477); consent-state UI was instead observable through `f31.f5` (goal status 2/4) and `f52`.
+
+### 3.6 ThinkingState f21
+
+Present in 53/57 assistant messages (102–2,532 bytes).
+
+| Path | Freq | Shape | Meaning |
+| --- | --- | --- | --- |
+| `f21.f3` | 53 | `{f1: {f10: {f1: repeated (176 total), f2: 1, f3: 247,832}}}` | Live thinking header container |
+| `f21.f3.f1.f10.f1` | 176 | `{f1: {f1: {f1: {f1: text, f2: {f1: 0/3/5/11, f2: 8..39, f3: ...}}}}}` | Step list (same shape as `f19` block `f33`) |
+| `f21.f7` | 53 | `{f2: 2, f3: repeated (167 total)}` | Completed thought steps |
+| `f21.f7.f3` | 167 | `{f1: text 16–40, f2: text 8–245, f3: text 16, f4: text 13, f5: text 125, f6: {f1, f2, f3, f5: empty}}` | One thought step: header (`f1`), body (`f2`), tool header (`f3`), tool name (`f4`), extra (`f5`), tool detail (`f6`) |
+
+`ChatMessageProto.decodeThinkingState` reads `f1`/`f2`/`f4` as live status lines and `f7.f3` steps' `f1`/`f2`/`f3`/`f4`.
+
+### 3.7 RemyProcessingState f31
+
+632 blocks across 57 assistant messages (0–13 per message; 30–679 bytes each).
+
+| Sub-field | Occ | Shape | Meaning |
+| --- | --- | --- | --- |
+| `f1` | 265 | `{f1: explanation str, f2: empty, f3: empty, f4: 1, f5: token, f6: str/empty, f8: {f1: {f1: token, f2: token}}, f9: 32-char token, f10: 23–25 char token}` | Tool call card |
+| `f3` | 94 | `{f1: empty, f2: 1/2, f3: text 29–58}` | Tool execution phase (`f2`: 1 = start, 2 = end) |
+| `f4` | 631 | text 0–103 (475 empty, 156 non-empty) | Status text line |
+| `f5` | 61 | `{f1: 0/1/2/4, f2: 18-char token (chat UUID)}` | Goal status: `0 unspecified, 1 done, 2 blocked, 3 failed, 4 running` |
+| `f6` | 156 | `{f1: text 8–103, f2: 0}` | Progress/milestone text |
+| `f7` | 252 | `{f1: token, f2: str, f3: {f1: {f1: token, f2: token}}, f4: 1}` | Tool summary card |
+| `f8` | 3 | `{f1: text 13, f2: {f1: text, f3: text 292–324}}` | Rich detail block |
+| `f9` | 631 | text (44 non-empty, 587 empty) | Secondary label |
+| `f10` | 631 | text (92 non-empty, 539 empty) | Tertiary label |
+| `f14` | 98 | varint 1 | `taskComplete` flag |
+| `f15` | 473 | `{f1: 22-char token, f2: text 39–79 (49 rows)}` | Tool/step identity |
+
+`ChatMessageProto.decodeRemyProcessingState` maps `f1` (explanation/summary/name), `f4`, `f5` (goal), `f6` (summary/milestones), `f10`, `f12` (browser actuation state, not observed here), `f14` (task complete).
+
+### 3.8 Model, agent, and request metadata (f22, f27, f28, f46, f47)
+
+**`f22`** (55/57 assistant messages, 865–1,038 bytes):
+
+| Sub-field | Shape | Meaning (inferred) |
+| --- | --- | --- |
+| `f1` | token 41–42 | Request/agent id |
+| `f2` | text 154–166 | Model/agent descriptor |
+| `f3` | token 6–20 | Version/mode token |
+| `f5` | text 32–63 | Display/config text |
+| `f6` | text 156–166 | Descriptor duplicate |
+| `f8` | `{f1: text 32–204}` | Label |
+| `f14` | `{f1: str 10–19 or msg}` | Numeric/timestamp pair (5 rows are nested) |
+| `f15` | `{f1: text 154–166, f2: 0}` | Descriptor |
+| `f19` | `{f1: 241,764, f2: 258,593}` (constant) | Server feature/config ids |
+| `f20` | `{f1: text 156–166}` | Descriptor |
+| `f21` | token 41 | Id |
+| `f22` | varint 4 | Mode enum |
+
+**`f27`** (57/57): boolean flags `f7 = 1`, `f12 = 1`, `f18 = 1` (all others 0); `f25` (23 rows) is a repeated capability list of 38 entries: `{f1: 1001/1002/1004/1005, f2: text, f3: 1/2/5/6, f5: text, f6: text, f7: 1, f8: token}`.
+
+**`f28`** = model attribution name (15–21 chars); **`f47`** = model display name (4–10 chars); **`f46`** = `{f1: 41, f2: 41, f3: 41}` constant.
+
+### 3.9 Turn state machine quick reference
+
+| Phase | SQLite signals | Proto signals (assistant) | Proto signals (user) |
+| --- | --- | --- | --- |
+| Submitted | New user row (`Z_OPT = 1`), new chat row update (`Z_OPT` +1, `ZLASTUPDATEDTIME` refreshed) | — | `f1`/`f5` ids, `f3` prompt, `f9.f2.f1 = idx`, `f13` send time, `f25`/`f26` context links |
+| Thinking | Assistant row inserted (`Z_OPT = 1`, small `ZBYTESIZE`) | `f21` present (`f7.f3` steps), `f32 = 1` (partial) while streaming, `f31` progress blocks | — |
+| Tool consent / waiting user | Assistant row keeps growing; `Z_OPT` increments | `f19` block `f13` (tool consent) or `f52` (elicitations); `f31.f5.f1 = 4` (running) or `2` (blocked); `f9` pending | — |
+| Streaming | Repeated `0x90` updates on assistant row; `ZBYTESIZE`/`ZENCRYPTEDPROTOBYTES` grow; `Z_OPT` increments | `f32 = 1` (partial), `f21` updates, `f31` blocks accumulate; `f3` text grows | — |
+| Complete | Final `0x90` update; `Z_OPT` stops | `f32 = 2` (complete), `f31.f14 = 1` (taskComplete), `f31.f5.f1 = 1` (done), `f9` delivered | — |
+| Stopped | `Z_OPT` stops | `f29 = 1` (wasStopped) and/or `f41 = 1` (userStopped) | — |
+| Failed | `Z_OPT` stops | `f9.f3` failed `{message, retryable, isAuthError}`; `f41 = 2..5` | — |
+
+Observed snapshot: all 57 assistant rows had `f32 = 2`, `f29 = 0`, `f9` delivered; 52 had `f41 = 0` and 5 omitted it; 8 rows had `f31.f5.f1 = 4` (running) or `2` (blocked) with `f31.f14` absent, showing that `f31` status lags the final completeness flag.
+
+### 3.10 Fields not yet decoded in ChatMessageProto.swift
+
+The following are observed in the store but not currently parsed by `ChatMessageProto.swift`:
+
+- **ChatInfo proto (all fields):** `f1`, `f3`, `f5`, `f9`, `f10`, `f11`, `f12`, `f13`, `f16`, `f17`, `f18`, `f19`, `f20`, `f22`.
+- **User message:** `f4` (attachment/context envelope), `f25` (context pointers), `f26` (self reference), `f39` (flag).
+- **Assistant message:** `f22` (model/agent metadata), `f25` (context pointers), `f26` (previous/self UUIDs), `f27` (capability flags), `f46` (constant triple).
+- **Nested `f19` blocks:** all except the `f13`/`f52` presence checks — `f1`, `f3`, `f4`, `f5`, `f6`, `f10`, `f18`, `f24`, `f31`, `f33`, `f61`.
+- **`f21`:** `f3`/`f7.f3` sub-steps are only partially read (`f1`/`f2`/`f4` live lines, `f7.f3` steps).
+- **`f31`:** `f3` phase, `f7` summary card, `f8` detail, `f9`/`f10` labels, `f15` tool identity are not decoded.
+
+---
+
+## 4. Verification and redaction notes
+
+- **Read-only guarantee:** every SQLite connection used `mode=ro` + `PRAGMA query_only=ON`; no write, checkpoint, vacuum, or schema change was issued. The database file mtime/size changed only because Gemini.app itself was running.
+- **Keychain:** decryption used the repository's `ArgoKeystore` with `SecItemCopyMatching` and `interactionNotAllowed = true`; the key blob was zeroed in memory after parsing and never written to disk or printed.
+- **Redaction scan:** the finished document was scanned for the local username, `@` email patterns, `c_`/`r_`/`rc` id strings, hex key material, and conversation text; none are present. All identifiers are described by shape/length/equality only.
+- **Temporary artifacts:** probe sources, binaries, and decrypted structural dumps lived under `/tmp/gtacp-doc-db-probe-*` and were removed after analysis.
