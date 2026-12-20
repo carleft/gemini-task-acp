@@ -34,6 +34,10 @@ struct DBReplySnapshot: Equatable {
     var modelName: String = ""
     /// Concatenated `f31` status strings in row order. Verbatim; never UI-truncated.
     var remyStatusLines: [String] = []
+    /// Merged `f31.f1` tool calls in insertion order.
+    var remyToolCalls: [DecodedToolCall] = []
+    /// Deduplicated generated images from `f19.f2` / `f19.f21`.
+    var generatedImages: [DecodedGeneratedImage] = []
     var goalStatus: RemyGoalStatus = .unspecified
     var browserWaitingForUser: Bool = false
     var remyTaskComplete: Bool = false
@@ -53,7 +57,7 @@ struct DBReplySnapshot: Equatable {
                 "\(key):\(topLevelVarints[key] ?? 0)"
             }.joined(separator: ",")
         }
-        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) taskComplete=\(remyTaskComplete ? 1 : 0) v=\(varintsSummary)"
+        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) toolCalls=\(remyToolCalls.count) images=\(generatedImages.count) taskComplete=\(remyTaskComplete ? 1 : 0) v=\(varintsSummary)"
     }
 }
 
@@ -199,6 +203,8 @@ private struct CachedDecodedRow {
     var goalStatusLabel: String
     var modelName: String
     var remyStatusLines: [String] = []
+    var remyToolCalls: [DecodedToolCall] = []
+    var generatedImages: [DecodedGeneratedImage] = []
     var goalStatus: RemyGoalStatus = .unspecified
     var browserWaitingForUser: Bool = false
     var remyTaskComplete: Bool = false
@@ -443,6 +449,8 @@ final class ChatMessageDecryptor {
             goalStatusLabel: decoded.latestGoalStatus.label,
             modelName: decoded.modelName,
             remyStatusLines: decoded.remyStatusLines,
+            remyToolCalls: decoded.remyToolCalls,
+            generatedImages: decoded.generatedImages,
             goalStatus: decoded.latestGoalStatus,
             browserWaitingForUser: decoded.browserWaitingForUser,
             remyTaskComplete: decoded.remyTaskComplete
@@ -459,8 +467,16 @@ final class ChatMessageDecryptor {
             .joined(separator: "\n\n")
         let thoughtText = combinedThoughtText(rows)
         var remyStatusLines: [String] = []
+        var remyToolCalls: [DecodedToolCall] = []
+        var generatedImages: [DecodedGeneratedImage] = []
         for row in rows {
             remyStatusLines.append(contentsOf: row.remyStatusLines)
+            remyToolCalls = DecodedMediaSupport.mergeToolCalls(
+                remyToolCalls,
+                row.remyToolCalls,
+                cap: DecodedMediaSupport.maxToolCallsPerRow
+            )
+            generatedImages = DecodedMediaSupport.mergeImages(generatedImages, row.generatedImages)
         }
         var goalStatus: RemyGoalStatus = .unspecified
         for row in rows where row.goalStatus != .unspecified {
@@ -511,6 +527,8 @@ final class ChatMessageDecryptor {
             goalStatusLabel: goalStatus.label,
             modelName: latest.modelName,
             remyStatusLines: remyStatusLines,
+            remyToolCalls: remyToolCalls,
+            generatedImages: generatedImages,
             goalStatus: goalStatus,
             browserWaitingForUser: rows.contains(where: \.browserWaitingForUser),
             remyTaskComplete: rows.contains(where: \.remyTaskComplete)
@@ -656,17 +674,18 @@ enum DBTurnCoordinator {
         switch result {
         case .decrypted(let snapshot):
             state.transientSince = nil
-            if !snapshot.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let markdownEmpty = snapshot.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !markdownEmpty || !snapshot.generatedImages.isEmpty {
                 state.emittedFromDB = true
             }
             state.lastDBSnapshot = snapshot
             let stopVisible = snapshot.completionSignal == .streaming
-            let markdownEmpty = snapshot.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let surfacedError: String?
             if snapshot.hasDeliveryFailure && snapshot.deliveryFailureRetryable {
                 surfacedError = nil
             } else if ((snapshot.hasDeliveryFailure && !snapshot.deliveryFailureRetryable) || snapshot.hasNonUserAbort)
                 && markdownEmpty
+                && snapshot.generatedImages.isEmpty
                 && !stopVisible {
                 surfacedError = deliveryFailureError
             } else {
@@ -775,6 +794,8 @@ enum DBTurnCoordinator {
             unknownVarints: ChatMessageDecryptor.unknownVarintsSummary(snapshot.topLevelVarints),
             thoughtField21Count: snapshot.thoughtField21Count,
             remyStatusLines: snapshot.remyStatusLines,
+            remyToolCalls: snapshot.remyToolCalls,
+            generatedImages: snapshot.generatedImages,
             goalStatus: snapshot.goalStatus,
             hasElicitationsBlock: snapshot.hasElicitationsBlock,
             browserWaitingForUser: snapshot.browserWaitingForUser,

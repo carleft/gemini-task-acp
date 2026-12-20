@@ -187,18 +187,30 @@ struct TurnEndGate: Equatable {
         waiting: Bool,
         approving: Bool,
         updateFinished: Bool,
-        now: TimeInterval
+        now: TimeInterval,
+        hasMediaOutput: Bool = false
     ) -> Bool {
         if waiting || approving { return false }
-        if holdingForAnswer(stopVisible: stopVisible, answerEmpty: answerEmpty, now: now) {
+        if holdingForAnswer(
+            stopVisible: stopVisible,
+            answerEmpty: answerEmpty,
+            now: now,
+            hasMediaOutput: hasMediaOutput
+        ) {
             return false
         }
+        if answerEmpty && hasMediaOutput { return false }
         if answerEmpty { return !stopVisible }
         return updateFinished && !stopVisible
     }
 
-    mutating func holdingForAnswer(stopVisible: Bool, answerEmpty: Bool, now: TimeInterval) -> Bool {
-        if stopVisible || !answerEmpty {
+    mutating func holdingForAnswer(
+        stopVisible: Bool,
+        answerEmpty: Bool,
+        now: TimeInterval,
+        hasMediaOutput: Bool = false
+    ) -> Bool {
+        if stopVisible || !answerEmpty || hasMediaOutput {
             emptySince = -1
             return false
         }

@@ -263,8 +263,12 @@ struct DecodedChatMessage: Equatable {
     var modelAttributionName: String = ""
     /// `f21` ThinkingState lines only. ACP `agent_thought_chunk` uses this list.
     var thinkingLines: [String] = []
-    /// `f31` RemyProcessingState status/completion strings. Never mixed into thoughts.
+    /// `f31` RemyProcessingState status/completion strings (`f4`/`f6`/`f10` only). Never mixed into thoughts.
     var remyStatusLines: [String] = []
+    /// `f31.f1` Remy tool calls. Never mixed into `remyStatusLines`.
+    var remyToolCalls: [DecodedToolCall] = []
+    /// Generated / referenced images from `f19.f2` and `f19.f21`.
+    var generatedImages: [DecodedGeneratedImage] = []
     var thoughtLines: [String] = []
 
     var modelName: String {
@@ -357,10 +361,13 @@ enum ChatMessageProto {
     private static let maxDecodedThinkingInstances = 256
     private static let maxDecodedRemyInstances = 1024
     private static let maxThoughtSteps = 256
-    private static let maxToolCalls = 256
+    private static let maxToolCalls = DecodedMediaSupport.maxToolCallsPerRow
     private static let maxMilestones = 256
     private static let maxThoughtLines = 256
+    private static let maxImages = DecodedMediaSupport.maxImagesPerMessage
     private static let browserWaitingStates: Set<UInt64> = [2, 7, 8, 9, 10]
+    /// Robin / Hydrofoil `Images.Image.image_type` icon values.
+    private static let iconImageTypes: Set<UInt64> = [5, 6]
 
     private enum NestingLimit: Error {
         case reached
@@ -369,6 +376,7 @@ enum ChatMessageProto {
     private struct MessageTreeFlags {
         var hasToolConsentBlock = false
         var hasElicitationsBlock = false
+        var images: [DecodedGeneratedImage] = []
     }
 
     private struct ParsedThinkingState {
@@ -378,6 +386,7 @@ enum ChatMessageProto {
 
     private struct ParsedRemyState {
         var lines: [String] = []
+        var toolCalls: [DecodedToolCall] = []
         var goalStatus: RemyGoalStatus?
         var browserActuationState: UInt64?
         var taskComplete = false
@@ -412,6 +421,8 @@ enum ChatMessageProto {
         var modelAttributionName = ""
         var thinkingLines: [String] = []
         var remyStatusLines: [String] = []
+        var remyToolCalls: [DecodedToolCall] = []
+        var generatedImages: [DecodedGeneratedImage] = []
         var seenThinking: Set<String> = []
         var topLevelFieldCount = 0
         var decodedTreeInstances = 0
@@ -492,6 +503,7 @@ enum ChatMessageProto {
                             if flags.hasElicitationsBlock {
                                 hasElicitationsBlock = true
                             }
+                            generatedImages = DecodedMediaSupport.mergeImages(generatedImages, flags.images)
                         }
                     }
                 case 21:
@@ -521,6 +533,11 @@ enum ChatMessageProto {
                         decodedRemyInstances += 1
                         if let parsed = decodeRemyProcessingState(blockData, depth: 1) {
                             appendRemyStatusLines(parsed.lines, into: &remyStatusLines)
+                            remyToolCalls = DecodedMediaSupport.mergeToolCalls(
+                                remyToolCalls,
+                                parsed.toolCalls,
+                                cap: maxToolCalls
+                            )
                             if let goalStatus = parsed.goalStatus {
                                 latestGoalStatus = goalStatus
                             }
@@ -585,6 +602,8 @@ enum ChatMessageProto {
             modelAttributionName: modelAttributionName,
             thinkingLines: thinkingLines,
             remyStatusLines: remyStatusLines,
+            remyToolCalls: remyToolCalls,
+            generatedImages: generatedImages,
             thoughtLines: thinkingLines
         )
     }
@@ -660,20 +679,216 @@ enum ChatMessageProto {
                   let block = nestedSlice(data, range: range) else { return }
             blockCount += 1
             var blockFlags = MessageTreeFlags()
-            let parsed = parseNested(block, depth: depth + 1) { blockField, _ in
+            let parsed = parseNested(block, depth: depth + 1) { blockField, blockValue in
                 if blockField == 13 {
                     blockFlags.hasToolConsentBlock = true
                 }
                 if blockField == 52 {
                     blockFlags.hasElicitationsBlock = true
                 }
+                guard case .bytes(let nestedRange) = blockValue,
+                      let nested = nestedSlice(block, range: nestedRange) else { return }
+                if blockField == 2 {
+                    let decoded = decodeImagesBlock(nested, depth: depth + 2)
+                    blockFlags.images = DecodedMediaSupport.mergeImages(blockFlags.images, decoded)
+                } else if blockField == 21 {
+                    let decoded = decodeImageGenerationBlock(nested, depth: depth + 2)
+                    blockFlags.images = DecodedMediaSupport.mergeImages(blockFlags.images, decoded)
+                }
             }
             if parsed {
                 flags.hasToolConsentBlock = flags.hasToolConsentBlock || blockFlags.hasToolConsentBlock
                 flags.hasElicitationsBlock = flags.hasElicitationsBlock || blockFlags.hasElicitationsBlock
+                flags.images = DecodedMediaSupport.mergeImages(flags.images, blockFlags.images)
             }
         }
         return ok ? flags : nil
+    }
+
+    /// `BlockNode.f2` Images: `f1[]` Image.
+    /// Image fields: 1 url, 2 description, 5 error_code, 7 image_type, 12 full_size_url, 13 width_px, 14 height_px.
+    private static func decodeImagesBlock(_ data: Data, depth: Int) -> [DecodedGeneratedImage] {
+        var images: [DecodedGeneratedImage] = []
+        _ = parseNested(data, depth: depth) { field, value in
+            guard field == 1, case .bytes(let range) = value,
+                  images.count < maxImages,
+                  let imageData = nestedSlice(data, range: range) else { return }
+            if let image = decodeImagesImage(imageData, depth: depth + 1) {
+                images = DecodedMediaSupport.mergeImages(images, [image])
+            }
+        }
+        return images
+    }
+
+    private static func decodeImagesImage(_ data: Data, depth: Int) -> DecodedGeneratedImage? {
+        var url = ""
+        var fullSizeURL = ""
+        var description = ""
+        var errorCode: UInt64 = 0
+        var imageType: UInt64 = 0
+        var widthPx: Int?
+        var heightPx: Int?
+        var inlineBytes: Data?
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    url = string
+                }
+            case 2:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    description = string
+                }
+            case 5:
+                if case .varint(let raw) = value {
+                    errorCode = raw
+                }
+            case 7:
+                if case .varint(let raw) = value {
+                    imageType = raw
+                }
+            case 12:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    fullSizeURL = string
+                }
+            case 13:
+                if case .varint(let raw) = value {
+                    widthPx = Int(clamping: raw)
+                }
+            case 14:
+                if case .varint(let raw) = value {
+                    heightPx = Int(clamping: raw)
+                }
+            default:
+                if case .bytes(let range) = value,
+                   let payload = nestedSlice(data, range: range),
+                   inlineBytes == nil,
+                   payload.count <= DecodedMediaSupport.maxImageBytes,
+                   DecodedMediaSupport.sniffMIME(payload) != nil {
+                    inlineBytes = payload
+                }
+            }
+        }
+        guard parsed else { return nil }
+        if iconImageTypes.contains(imageType) { return nil }
+        if errorCode != 0 { return nil }
+        let validatedURL = DecodedMediaSupport.validatedHTTPURL(fullSizeURL)
+            ?? DecodedMediaSupport.validatedHTTPURL(url)
+        return DecodedMediaSupport.makeImage(
+            url: validatedURL,
+            data: inlineBytes,
+            mimeType: nil,
+            altText: description,
+            widthPx: widthPx,
+            heightPx: heightPx,
+            blockSource: "f19.f2"
+        )
+    }
+
+    /// `BlockNode.f21` ImageGenerationBlock: `f1[]` GeneratedImage.
+    /// GeneratedImage (Robin/Hydrofoil): 1 image_url, 2 download_url, 4 has_error, 5 is_pending,
+    /// 12 image_metadata, 14 image_size. GeneratedImageMetadata.f2 = prompt. ImageSize: 1 width, 2 height.
+    private static func decodeImageGenerationBlock(_ data: Data, depth: Int) -> [DecodedGeneratedImage] {
+        var images: [DecodedGeneratedImage] = []
+        _ = parseNested(data, depth: depth) { field, value in
+            guard field == 1, case .bytes(let range) = value,
+                  images.count < maxImages,
+                  let imageData = nestedSlice(data, range: range) else { return }
+            if let image = decodeGeneratedImage(imageData, depth: depth + 1) {
+                images = DecodedMediaSupport.mergeImages(images, [image])
+            }
+        }
+        return images
+    }
+
+    private static func decodeGeneratedImage(_ data: Data, depth: Int) -> DecodedGeneratedImage? {
+        var imageURL = ""
+        var downloadURL = ""
+        var hasError = false
+        var isPending = false
+        var prompt = ""
+        var widthPx: Int?
+        var heightPx: Int?
+        var inlineBytes: Data?
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    imageURL = string
+                }
+            case 2:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    downloadURL = string
+                }
+            case 4:
+                if case .varint(let raw) = value {
+                    hasError = raw != 0
+                }
+            case 5:
+                if case .varint(let raw) = value {
+                    isPending = raw != 0
+                }
+            case 12:
+                if case .bytes(let range) = value,
+                   let metadata = nestedSlice(data, range: range) {
+                    prompt = decodeGeneratedImagePrompt(metadata, depth: depth + 1) ?? prompt
+                }
+            case 14:
+                if case .bytes(let range) = value,
+                   let size = nestedSlice(data, range: range) {
+                    let dims = decodeImageSize(size, depth: depth + 1)
+                    widthPx = dims.width ?? widthPx
+                    heightPx = dims.height ?? heightPx
+                }
+            default:
+                if case .bytes(let range) = value,
+                   let payload = nestedSlice(data, range: range),
+                   inlineBytes == nil,
+                   payload.count <= DecodedMediaSupport.maxImageBytes,
+                   DecodedMediaSupport.sniffMIME(payload) != nil {
+                    inlineBytes = payload
+                }
+            }
+        }
+        guard parsed else { return nil }
+        if isPending || hasError { return nil }
+        let validatedURL = DecodedMediaSupport.validatedHTTPURL(downloadURL)
+            ?? DecodedMediaSupport.validatedHTTPURL(imageURL)
+        return DecodedMediaSupport.makeImage(
+            url: validatedURL,
+            data: inlineBytes,
+            mimeType: nil,
+            altText: prompt,
+            widthPx: widthPx,
+            heightPx: heightPx,
+            blockSource: "f19.f21"
+        )
+    }
+
+    private static func decodeGeneratedImagePrompt(_ data: Data, depth: Int) -> String? {
+        var prompt = ""
+        let parsed = parseNested(data, depth: depth) { field, value in
+            if field == 2, case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                prompt = string
+            }
+        }
+        guard parsed else { return nil }
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func decodeImageSize(_ data: Data, depth: Int) -> (width: Int?, height: Int?) {
+        var width: Int?
+        var height: Int?
+        _ = parseNested(data, depth: depth) { field, value in
+            if field == 1, case .varint(let raw) = value {
+                width = Int(clamping: raw)
+            }
+            if field == 2, case .varint(let raw) = value {
+                height = Int(clamping: raw)
+            }
+        }
+        return (width, height)
     }
 
     private static func decodeThinkingState(_ data: Data, depth: Int) -> ParsedThinkingState? {
@@ -739,23 +954,12 @@ enum ChatMessageProto {
                       toolCallCount < maxToolCalls,
                       let call = nestedSlice(data, range: range) else { return }
                 toolCallCount += 1
-                var explanation = ""
-                var summary = ""
-                var name = ""
-                let parsed = parseNested(call, depth: depth + 1) { field, value in
-                    guard case .bytes(let range) = value,
-                          let string = bestEffortUTF8(call, range: range) else { return }
-                    switch field {
-                    case 1: explanation = string
-                    case 2: summary = string
-                    case 5: name = string
-                    default: break
-                    }
-                }
-                if parsed,
-                   let line = firstNonEmpty([summary, name, explanation]),
-                   result.lines.count < maxThoughtLines {
-                    result.lines.append(line)
+                if let decoded = decodeRemyToolCall(call, depth: depth + 1) {
+                    result.toolCalls = DecodedMediaSupport.mergeToolCalls(
+                        result.toolCalls,
+                        [decoded],
+                        cap: maxToolCalls
+                    )
                 }
             case 4:
                 guard case .bytes(let range) = value,
@@ -852,6 +1056,81 @@ enum ChatMessageProto {
             }
         }
         return ok ? result : nil
+    }
+
+    /// RemyToolCall: 1 explanation, 2 summary, 3 action, 4 tool_call_type, 5 name,
+    /// 9 tool_execution_id, 10 tool_call_id, 11 source_urls, 12 phase_id.
+    private static func decodeRemyToolCall(_ data: Data, depth: Int) -> DecodedToolCall? {
+        var explanation = ""
+        var summary = ""
+        var action = ""
+        var toolCallType = 0
+        var name = ""
+        var toolExecutionId = ""
+        var toolCallId = ""
+        var sourceURLs: [String] = []
+        var phaseId = ""
+        let parsed = parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    explanation = string
+                }
+            case 2:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    summary = string
+                }
+            case 3:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    action = string
+                }
+            case 4:
+                if case .varint(let raw) = value {
+                    toolCallType = Int(clamping: raw)
+                }
+            case 5:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    name = string
+                }
+            case 9:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    toolExecutionId = string
+                }
+            case 10:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    toolCallId = string
+                }
+            case 11:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { sourceURLs.append(trimmed) }
+                }
+            case 12:
+                if case .bytes(let range) = value, let string = bestEffortUTF8(data, range: range) {
+                    phaseId = string
+                }
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        let call = DecodedToolCall(
+            toolCallId: toolCallId.trimmingCharacters(in: .whitespacesAndNewlines),
+            toolExecutionId: toolExecutionId.trimmingCharacters(in: .whitespacesAndNewlines),
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            summary: summary.trimmingCharacters(in: .whitespacesAndNewlines),
+            explanation: explanation.trimmingCharacters(in: .whitespacesAndNewlines),
+            action: action.trimmingCharacters(in: .whitespacesAndNewlines),
+            toolCallType: toolCallType,
+            sourceURLs: sourceURLs,
+            phaseId: phaseId.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        if call.toolCallId.isEmpty && call.toolExecutionId.isEmpty
+            && call.name.isEmpty && call.summary.isEmpty
+            && call.explanation.isEmpty && call.action.isEmpty {
+            return nil
+        }
+        return call
     }
 
     @discardableResult
@@ -1141,6 +1420,7 @@ enum ChatMessageProto {
 
     static func encodeRemyProcessingStateForTesting(
         toolCalls: [(summary: String?, explanation: String?, name: String?)] = [],
+        detailedToolCalls: [DecodedToolCall] = [],
         modelThoughtSummary: String? = nil,
         goalStatus: RemyGoalStatus? = nil,
         modelThoughtText: String? = nil,
@@ -1162,6 +1442,9 @@ enum ChatMessageProto {
                 ProtobufWireWriter.appendString(5, name, to: &callData)
             }
             ProtobufWireWriter.appendBytes(1, callData, to: &data)
+        }
+        for call in detailedToolCalls {
+            ProtobufWireWriter.appendBytes(1, encodeRemyToolCallForTesting(call), to: &data)
         }
         if let modelThoughtSummary {
             ProtobufWireWriter.appendString(4, modelThoughtSummary, to: &data)
@@ -1197,6 +1480,140 @@ enum ChatMessageProto {
             ProtobufWireWriter.appendVarintField(14, 1, to: &data)
         }
         return data
+    }
+
+    static func encodeRemyToolCallForTesting(_ call: DecodedToolCall) -> Data {
+        var data = Data()
+        if !call.explanation.isEmpty {
+            ProtobufWireWriter.appendString(1, call.explanation, to: &data)
+        }
+        if !call.summary.isEmpty {
+            ProtobufWireWriter.appendString(2, call.summary, to: &data)
+        }
+        if !call.action.isEmpty {
+            ProtobufWireWriter.appendString(3, call.action, to: &data)
+        }
+        if call.toolCallType != 0 {
+            ProtobufWireWriter.appendVarintField(4, UInt64(max(0, call.toolCallType)), to: &data)
+        }
+        if !call.name.isEmpty {
+            ProtobufWireWriter.appendString(5, call.name, to: &data)
+        }
+        if !call.toolExecutionId.isEmpty {
+            ProtobufWireWriter.appendString(9, call.toolExecutionId, to: &data)
+        }
+        if !call.toolCallId.isEmpty {
+            ProtobufWireWriter.appendString(10, call.toolCallId, to: &data)
+        }
+        for url in call.sourceURLs {
+            ProtobufWireWriter.appendString(11, url, to: &data)
+        }
+        if !call.phaseId.isEmpty {
+            ProtobufWireWriter.appendString(12, call.phaseId, to: &data)
+        }
+        return data
+    }
+
+    static func encodeImagesBlockForTesting(
+        images: [(
+            url: String?,
+            fullSizeURL: String?,
+            description: String?,
+            imageType: UInt64,
+            errorCode: UInt64,
+            widthPx: Int?,
+            heightPx: Int?,
+            inlineBytes: Data?
+        )]
+    ) -> Data {
+        var block = Data()
+        var imagesMsg = Data()
+        for image in images {
+            var item = Data()
+            if let url = image.url {
+                ProtobufWireWriter.appendString(1, url, to: &item)
+            }
+            if let description = image.description {
+                ProtobufWireWriter.appendString(2, description, to: &item)
+            }
+            if image.errorCode != 0 {
+                ProtobufWireWriter.appendVarintField(5, image.errorCode, to: &item)
+            }
+            if image.imageType != 0 {
+                ProtobufWireWriter.appendVarintField(7, image.imageType, to: &item)
+            }
+            if let fullSizeURL = image.fullSizeURL {
+                ProtobufWireWriter.appendString(12, fullSizeURL, to: &item)
+            }
+            if let widthPx = image.widthPx {
+                ProtobufWireWriter.appendVarintField(13, UInt64(max(0, widthPx)), to: &item)
+            }
+            if let heightPx = image.heightPx {
+                ProtobufWireWriter.appendVarintField(14, UInt64(max(0, heightPx)), to: &item)
+            }
+            if let inlineBytes = image.inlineBytes {
+                ProtobufWireWriter.appendBytes(15, inlineBytes, to: &item)
+            }
+            ProtobufWireWriter.appendBytes(1, item, to: &imagesMsg)
+        }
+        ProtobufWireWriter.appendBytes(2, imagesMsg, to: &block)
+        var tree = Data()
+        ProtobufWireWriter.appendBytes(1, block, to: &tree)
+        return tree
+    }
+
+    static func encodeImageGenerationBlockForTesting(
+        images: [(
+            imageURL: String?,
+            downloadURL: String?,
+            hasError: Bool,
+            isPending: Bool,
+            prompt: String?,
+            widthPx: Int?,
+            heightPx: Int?,
+            inlineBytes: Data?
+        )]
+    ) -> Data {
+        var block = Data()
+        var generation = Data()
+        for image in images {
+            var item = Data()
+            if let imageURL = image.imageURL {
+                ProtobufWireWriter.appendString(1, imageURL, to: &item)
+            }
+            if let downloadURL = image.downloadURL {
+                ProtobufWireWriter.appendString(2, downloadURL, to: &item)
+            }
+            if image.hasError {
+                ProtobufWireWriter.appendVarintField(4, 1, to: &item)
+            }
+            if image.isPending {
+                ProtobufWireWriter.appendVarintField(5, 1, to: &item)
+            }
+            if let prompt = image.prompt {
+                var metadata = Data()
+                ProtobufWireWriter.appendString(2, prompt, to: &metadata)
+                ProtobufWireWriter.appendBytes(12, metadata, to: &item)
+            }
+            if image.widthPx != nil || image.heightPx != nil {
+                var size = Data()
+                if let widthPx = image.widthPx {
+                    ProtobufWireWriter.appendVarintField(1, UInt64(max(0, widthPx)), to: &size)
+                }
+                if let heightPx = image.heightPx {
+                    ProtobufWireWriter.appendVarintField(2, UInt64(max(0, heightPx)), to: &size)
+                }
+                ProtobufWireWriter.appendBytes(14, size, to: &item)
+            }
+            if let inlineBytes = image.inlineBytes {
+                ProtobufWireWriter.appendBytes(8, inlineBytes, to: &item)
+            }
+            ProtobufWireWriter.appendBytes(1, item, to: &generation)
+        }
+        ProtobufWireWriter.appendBytes(21, generation, to: &block)
+        var tree = Data()
+        ProtobufWireWriter.appendBytes(1, block, to: &tree)
+        return tree
     }
 
     static func encodeTimestampForTesting(seconds: UInt64, nanos: UInt64 = 0) -> Data {

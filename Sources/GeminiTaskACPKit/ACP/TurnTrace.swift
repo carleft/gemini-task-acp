@@ -23,6 +23,11 @@ final class TurnTrace {
     var thoughtLen = 0
     var source = "db"
     var presenterDropCount = 0
+    var toolCallChunkCount = 0
+    var imageChunkCount = 0
+    var dbImageCount = 0
+    var maxToolCallCount = 0
+    var emittedImageCount = 0
 
     private var enabled = false
     private var archivePath = ""
@@ -164,10 +169,14 @@ final class TurnTrace {
         payload["obsSeq"] = obsSeq
         payload["remyStatusLines"] = sample.remyStatusLines
         payload["remyStatusCount"] = sample.remyStatusLines.count
+        payload["toolCallCount"] = sample.remyToolCalls.count
+        payload["generatedImageCount"] = sample.generatedImages.count
         payload["goalStatus"] = sample.goalStatus.label
         payload["hasElicitationsBlock"] = sample.hasElicitationsBlock
         payload["browserWaitingForUser"] = sample.browserWaitingForUser
         payload["remyTaskComplete"] = sample.remyTaskComplete
+        dbImageCount = max(dbImageCount, sample.generatedImages.count)
+        maxToolCallCount = max(maxToolCallCount, sample.remyToolCalls.count)
         writeLocked(payload)
     }
 
@@ -265,8 +274,15 @@ final class TurnTrace {
         gate.lock()
         defer { gate.unlock() }
         if kind == "agent_message_chunk" {
-            clientAnswer += text
-            answerChunkCount += 1
+            if source != "image" {
+                clientAnswer += text
+                answerChunkCount += 1
+            } else {
+                imageChunkCount += 1
+                emittedImageCount += 1
+            }
+        } else if kind == "tool_call" || kind == "tool_call_update" {
+            toolCallChunkCount += 1
         } else if kind == "agent_thought_chunk" {
             if source == "f31" {
                 clientStatus = Self.appendClientChunk(
@@ -317,6 +333,68 @@ final class TurnTrace {
         writeLocked(payload)
     }
 
+    func recordToolCallSend(
+        isUpdate: Bool,
+        toolCallId: String,
+        toolKind: String,
+        status: String,
+        obsSeq: Int
+    ) {
+        gate.lock()
+        defer { gate.unlock() }
+        toolCallChunkCount += 1
+        guard enabled else { return }
+        acpSeq += 1
+        var payload: [String: Any] = commonFields(type: "acp_send")
+        payload["seq"] = acpSeq
+        payload["kind"] = isUpdate ? "tool_call_update" : "tool_call"
+        payload["text"] = ""
+        payload["deltaLen"] = 0
+        payload["cumulativeLen"] = 0
+        payload["reflowed"] = false
+        payload["messageId"] = NSNull()
+        payload["obsSeq"] = obsSeq
+        payload["source"] = "f31_tool"
+        payload["toolCallId"] = toolCallId
+        payload["toolKind"] = toolKind
+        payload["status"] = status
+        payload["toolCallChunkCount"] = toolCallChunkCount
+        writeLocked(payload)
+    }
+
+    func recordImageSend(
+        renderMode: String,
+        mimeType: String?,
+        byteSize: Int,
+        imageKey: String,
+        obsSeq: Int,
+        markdownLen: Int,
+        messageId: String? = nil
+    ) {
+        gate.lock()
+        defer { gate.unlock() }
+        imageChunkCount += 1
+        emittedImageCount += 1
+        guard enabled else { return }
+        acpSeq += 1
+        var payload: [String: Any] = commonFields(type: "acp_send")
+        payload["seq"] = acpSeq
+        payload["kind"] = "agent_message_chunk"
+        payload["text"] = ""
+        payload["deltaLen"] = markdownLen
+        payload["cumulativeLen"] = 0
+        payload["reflowed"] = false
+        payload["messageId"] = messageId.map { $0 as Any } ?? NSNull()
+        payload["obsSeq"] = obsSeq
+        payload["source"] = "image"
+        payload["mimeType"] = mimeType.map { $0 as Any } ?? NSNull()
+        payload["byteSize"] = byteSize
+        payload["imageKey"] = imageKey
+        payload["renderMode"] = renderMode
+        payload["imageChunkCount"] = imageChunkCount
+        writeLocked(payload)
+    }
+
     func recordTurnEnd(stopReason: String, because: String, sample: TurnObservation?) {
         gate.lock()
         defer { gate.unlock() }
@@ -346,6 +424,13 @@ final class TurnTrace {
         payload["finalRemyStatusLines"] = observed?.remyStatusLines ?? []
         payload["finalClientStatus"] = clientStatus
         payload["statusChunkCount"] = statusChunkCount
+        let observedTools = observed?.remyToolCalls.count ?? 0
+        payload["toolCallCount"] = max(maxToolCallCount, observedTools)
+        payload["toolCallChunkCount"] = toolCallChunkCount
+        let observedImages = observed?.generatedImages.count ?? 0
+        payload["dbImageCount"] = max(dbImageCount, observedImages)
+        payload["emittedImageCount"] = emittedImageCount
+        payload["imageChunkCount"] = imageChunkCount
         payload["presenterDropCount"] = presenterDropCount
         payload["finalGoalStatus"] = observed?.goalStatus.label ?? "unspecified"
         payload["finalHasElicitationsBlock"] = observed?.hasElicitationsBlock ?? false
@@ -405,6 +490,11 @@ final class TurnTrace {
         thoughtLen = 0
         source = "db"
         presenterDropCount = 0
+        toolCallChunkCount = 0
+        imageChunkCount = 0
+        dbImageCount = 0
+        maxToolCallCount = 0
+        emittedImageCount = 0
         observationSeq = 0
         acpSeq = 0
         presenterSeq = 0
@@ -539,7 +629,9 @@ final class TurnTrace {
             || diagnostic == "invalid-baseline"
             || diagnostic == "hard-failure"
             || diagnostic == "transient-timeout"
-        if pending && sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if pending
+            && sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && sample.generatedImages.isEmpty {
             return "db-pending"
         }
         return "db"
@@ -757,6 +849,10 @@ private struct ObservationFingerprint: Equatable {
     var unknownVarints: String?
     var thoughtField21Count: Int
     var remyStatusLines: [String]
+    var toolCallCount: Int
+    var generatedImageCount: Int
+    var toolCallFingerprint: String
+    var imageFingerprint: String
     var goalStatus: String
     var hasElicitationsBlock: Bool
     var browserWaitingForUser: Bool
@@ -789,6 +885,12 @@ private struct ObservationFingerprint: Equatable {
         unknownVarints = sample.unknownVarints
         thoughtField21Count = sample.thoughtField21Count
         remyStatusLines = sample.remyStatusLines
+        toolCallCount = sample.remyToolCalls.count
+        generatedImageCount = sample.generatedImages.count
+        toolCallFingerprint = sample.remyToolCalls.map {
+            "\($0.stableID)|\($0.displayTitle)|\($0.explanation)|\($0.action)|\($0.sourceURLs.joined(separator: ","))"
+        }.joined(separator: ";")
+        imageFingerprint = sample.generatedImages.map(\.dedupKey).joined(separator: ",")
         goalStatus = sample.goalStatus.label
         hasElicitationsBlock = sample.hasElicitationsBlock
         browserWaitingForUser = sample.browserWaitingForUser

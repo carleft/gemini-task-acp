@@ -485,6 +485,7 @@ final class DBReplySourceTests {
         try testReflowConfirmationStreamingGuard()
         try testTurnExecutorReconcilesTailRewriteGrowth()
         try test2045LateRemyStatusDoesNotSplitThoughtsAfterAnswer()
+        testPureImageCoordinatorObservation()
     }
 
     func testPhase2RuntimeConfig() {
@@ -614,6 +615,9 @@ final class DBReplySourceTests {
         XCTAssertFalse(snapshot.diagnosticSummary.contains(answerSecret))
         XCTAssertTrue(snapshot.diagnosticSummary.contains("thChars=\(snapshot.thoughtChars)"))
         XCTAssertTrue(snapshot.diagnosticSummary.contains("comp=complete"))
+        XCTAssertTrue(snapshot.diagnosticSummary.contains("toolCalls="))
+        XCTAssertTrue(snapshot.diagnosticSummary.contains("images="))
+        XCTAssertFalse(snapshot.diagnosticSummary.contains("Listed project files"))
 
         var state = TurnReplyState()
         let emitted = DBTurnCoordinator.observation(
@@ -939,21 +943,19 @@ final class DBReplySourceTests {
             }
             XCTAssertEqual(postAnswerThoughts, 0, "late thought after the answer must be suppressed")
             XCTAssertFalse(thoughtChunks.isEmpty, "pre-answer f21 thoughts should emit")
-            let f21Ids = thoughtChunks.filter { !$0.text.hasPrefix("Status:") }.map(\.id)
+            let f21Ids = thoughtChunks.map(\.id)
             var contiguousF21: [String] = []
             for mid in f21Ids {
                 if contiguousF21.last != mid { contiguousF21.append(mid) }
             }
             XCTAssertEqual(contiguousF21.count, Set(contiguousF21).count, "f21 step messageIds must not repeat after another step intervenes")
-            let statusIds = thoughtChunks.filter { $0.text.hasPrefix("Status:") }.map(\.id)
-            XCTAssertEqual(statusIds.count, Set(statusIds).count, "each f31 status step must use a distinct messageId")
             XCTAssertTrue(thoughtChunks.allSatisfy { $0.id.contains("thought-") && $0.id.split(separator: "-").count >= 4 }, "\(thoughtChunks.map(\.id))")
             let joinedThoughts = thoughtChunks.map(\.text).joined()
             XCTAssertTrue(joinedThoughts.contains("Stating the required model identity"), joinedThoughts)
             XCTAssertTrue(joinedThoughts.contains("Drafting the identity reply"), joinedThoughts)
-            XCTAssertTrue(joinedThoughts.contains("Status: Confirming identity as a Gemini model"), joinedThoughts)
+            XCTAssertFalse(joinedThoughts.contains("Status:"), joinedThoughts)
+            XCTAssertFalse(joinedThoughts.contains("Confirming identity as a Gemini model"), joinedThoughts)
             XCTAssertFalse(joinedThoughts.contains("Provided the required model identity information."), joinedThoughts)
-            XCTAssertFalse(joinedThoughts.contains("Status: Provided the required model identity information."), joinedThoughts)
             XCTAssertTrue(transport.recordedMessageText().contains("I am Gemini."))
 
             let tracePath = root.appendingPathComponent("last-trace.jsonl").path
@@ -1508,6 +1510,39 @@ final class DBReplySourceTests {
         XCTAssertFalse(complete.stopVisible)
         XCTAssertEqual(complete.dbCompletion, .complete)
         XCTAssertFalse(complete.blocksFinish)
+    }
+
+    func testPureImageCoordinatorObservation() {
+        var state = TurnReplyState()
+        let image = DecodedGeneratedImage(
+            dedupKey: "url:pure-coord",
+            url: "https://img.example/pure.png",
+            blockSource: "f19.f21"
+        )
+        var snap = DBReplySnapshot(
+            markdown: "",
+            pk: 42,
+            opt: 1,
+            messageIndex: 1,
+            byteSize: 0,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 0,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 10,
+            plainBytes: 0,
+            completionSignal: .complete
+        )
+        snap.generatedImages = [image]
+        let obs = DBTurnCoordinator.observation(state: &state, result: .decrypted(snap), log: { _ in })
+        XCTAssertTrue(state.emittedFromDB)
+        XCTAssertEqual(obs.generatedImages.count, 1)
+        XCTAssertEqual(obs.markdown, "")
+        XCTAssertFalse(obs.stopVisible)
+        XCTAssertEqual(obs.dbCompletion, .complete)
     }
 
     func testFollowUpPendingDoesNotLeakPriorTurnThoughts() {

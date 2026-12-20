@@ -23,6 +23,8 @@ enum TurnEvent: Equatable {
     case phaseChanged(from: TurnPhase, to: TurnPhase, reason: String)
     case thoughtDelta(line: String, isAppend: Bool)
     case activityStatus(lines: [String], goalStatus: RemyGoalStatus)
+    case toolCall(call: DecodedToolCall, isUpdate: Bool, status: String, obsSeq: Int)
+    case imageGenerated(image: DecodedGeneratedImage, obsSeq: Int)
     case answerDelta(text: String, reflowed: Bool, update: StreamUpdate)
     case diffDecision(StreamUpdate)
     case permissionRequired(ApprovalRequest)
@@ -61,6 +63,20 @@ final class TurnEngine {
     private let dbSettle: TimeInterval
     private let dbCompleteSettle: TimeInterval
     private var lastUpdate: StreamUpdate
+    private var lastObsSeq = 0
+    private var trackedToolCalls: [String: TrackedToolCall] = [:]
+    private var toolCallOrder: [String] = []
+    private var toolCallAliases: [String: String] = [:]
+    private var emittedImageKeys: Set<String> = []
+    private(set) var hasEmittedImages = false
+    private var lastMediaFingerprint = ""
+    private var mediaCalmSince: TimeInterval = -1
+
+    private struct TrackedToolCall: Equatable {
+        var call: DecodedToolCall
+        var status: String
+        var open: Bool
+    }
 
     init(
         thoughtPrefix: String = "thought",
@@ -89,8 +105,10 @@ final class TurnEngine {
     func process(_ input: TurnEngineInput) -> TurnEngineOutput {
         var events: [TurnEvent] = []
         let sample = input.observation
+        lastObsSeq = input.obsSeq
         emitThoughts(sample, into: &events)
         emitStatus(sample, into: &events)
+        emitToolCalls(sample, obsSeq: input.obsSeq, into: &events)
         if let approval = sample.approval {
             if lastApprovalIdentity != approval.identity {
                 lastApprovalIdentity = approval.identity
@@ -105,6 +123,14 @@ final class TurnEngine {
         emitDiff(update, into: &events)
         if !update.delta.isEmpty {
             events.append(.answerDelta(text: update.delta, reflowed: update.reflowed, update: update))
+        }
+        emitImages(sample, obsSeq: input.obsSeq, into: &events)
+
+        let answerTextStarted = !sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if sample.remyTaskComplete
+            || (sample.dbCompletion == .complete && !sample.stopVisible)
+            || answerTextStarted {
+            completeOpenToolCalls(status: "completed", obsSeq: input.obsSeq, into: &events)
         }
 
         let next = nextPhase(sample: sample, update: update, interrupt: input.interrupt)
@@ -132,11 +158,12 @@ final class TurnEngine {
         var committed = input
         committed.commitFinal = true
         var output = process(committed)
-        if hasEnded || phase == .complete {
+        if hasEnded {
             output.phase = .complete
             return output
         }
         if output.canFinish {
+            completeOpenToolCalls(status: "completed", obsSeq: input.obsSeq, into: &output.events)
             let previousPhase = phase
             let reason = output.because
             if previousPhase != .complete {
@@ -158,7 +185,7 @@ final class TurnEngine {
         }
         let previousPhase = phase
         phase = .stopped
-        return terminalOutput(reason: reason, phase: .stopped, previousPhase: previousPhase)
+        return terminalOutput(reason: reason, phase: .stopped, previousPhase: previousPhase, toolStatus: "cancelled")
     }
 
     func markFailed(reason: String) -> TurnEngineOutput {
@@ -167,7 +194,7 @@ final class TurnEngine {
         }
         let previousPhase = phase
         phase = .failed
-        return terminalOutput(reason: reason, phase: .failed, previousPhase: previousPhase)
+        return terminalOutput(reason: reason, phase: .failed, previousPhase: previousPhase, toolStatus: "failed")
     }
 
     private func frozenTerminalOutput() -> TurnEngineOutput {
@@ -183,8 +210,14 @@ final class TurnEngine {
         )
     }
 
-    private func terminalOutput(reason: String, phase: TurnPhase, previousPhase: TurnPhase) -> TurnEngineOutput {
+    private func terminalOutput(
+        reason: String,
+        phase: TurnPhase,
+        previousPhase: TurnPhase,
+        toolStatus: String
+    ) -> TurnEngineOutput {
         var events: [TurnEvent] = []
+        completeOpenToolCalls(status: toolStatus, obsSeq: lastObsSeq, into: &events)
         if previousPhase != phase {
             events.append(.phaseChanged(from: previousPhase, to: phase, reason: reason))
         }
@@ -224,6 +257,85 @@ final class TurnEngine {
         }
     }
 
+    private func emitToolCalls(_ sample: TurnObservation, obsSeq: Int, into events: inout [TurnEvent]) {
+        for call in sample.remyToolCalls {
+            let id = canonicalToolCallID(for: call)
+            if var tracked = trackedToolCalls[id] {
+                let merged = wireToolCall(tracked.call.merging(call), canonicalID: id)
+                if tracked.open && Self.toolCallChanged(tracked.call, call) {
+                    tracked.call = merged
+                    trackedToolCalls[id] = tracked
+                    events.append(.toolCall(call: merged, isUpdate: true, status: "in_progress", obsSeq: obsSeq))
+                } else if tracked.open {
+                    tracked.call = merged
+                    trackedToolCalls[id] = tracked
+                }
+            } else {
+                let wired = wireToolCall(call, canonicalID: id)
+                trackedToolCalls[id] = TrackedToolCall(call: wired, status: "in_progress", open: true)
+                toolCallOrder.append(id)
+                events.append(.toolCall(call: wired, isUpdate: false, status: "in_progress", obsSeq: obsSeq))
+            }
+        }
+    }
+
+    private func wireToolCall(_ call: DecodedToolCall, canonicalID: String) -> DecodedToolCall {
+        var wired = call
+        if !canonicalID.hasPrefix("fallback:"), !canonicalID.isEmpty {
+            wired.toolCallId = canonicalID
+        }
+        return wired
+    }
+
+    private func canonicalToolCallID(for call: DecodedToolCall) -> String {
+        for key in toolCallAliasKeys(for: call) {
+            if let canon = toolCallAliases[key] { return canon }
+        }
+        let canon = call.stableID
+        for key in toolCallAliasKeys(for: call) {
+            toolCallAliases[key] = canon
+        }
+        return canon
+    }
+
+    private func toolCallAliasKeys(for call: DecodedToolCall) -> [String] {
+        var keys: [String] = []
+        let execution = call.toolExecutionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !execution.isEmpty { keys.append("exec:\(execution)") }
+        let toolID = call.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !toolID.isEmpty { keys.append("call:\(toolID)") }
+        let seed = [call.name, call.summary, call.explanation, call.action, call.phaseId, String(call.toolCallType)]
+            .joined(separator: "\u{1f}")
+        keys.append("fb:\(DecodedMediaSupport.sha256Hex16(Data(seed.utf8)))")
+        return keys
+    }
+
+    private func completeOpenToolCalls(status: String, obsSeq: Int, into events: inout [TurnEvent]) {
+        for id in toolCallOrder {
+            guard var tracked = trackedToolCalls[id], tracked.open else { continue }
+            tracked.open = false
+            tracked.status = status
+            trackedToolCalls[id] = tracked
+            events.append(.toolCall(call: tracked.call, isUpdate: true, status: status, obsSeq: obsSeq))
+        }
+    }
+
+    private func emitImages(_ sample: TurnObservation, obsSeq: Int, into events: inout [TurnEvent]) {
+        for image in sample.generatedImages {
+            guard emittedImageKeys.insert(image.dedupKey).inserted else { continue }
+            hasEmittedImages = true
+            events.append(.imageGenerated(image: image, obsSeq: obsSeq))
+        }
+    }
+
+    private static func toolCallChanged(_ previous: DecodedToolCall, _ current: DecodedToolCall) -> Bool {
+        let merged = previous.merging(current)
+        return previous.displayTitle != merged.displayTitle
+            || previous.explanation != merged.explanation
+            || previous.action != merged.action
+            || previous.sourceURLs != merged.sourceURLs
+    }
+
     private func shouldFlush(_ sample: TurnObservation, interrupt: TurnInterrupt?) -> Bool {
         if sample.approval != nil || sample.waitingForInput { return true }
         switch interrupt {
@@ -241,6 +353,7 @@ final class TurnEngine {
         forceFlush: Bool
     ) -> StreamUpdate {
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasMedia = !sample.generatedImages.isEmpty || hasEmittedImages
         let protoFinished = sample.dbCompletion == .complete || sample.dbCompletion == .stopped
         let reconciled = answer.emitted == answer.authoritative
         let settle: TimeInterval
@@ -252,7 +365,7 @@ final class TurnEngine {
         return answer.push(
             StreamSample(
                 text: sample.markdown,
-                stopVisible: sample.stopVisible || answerEmpty || sample.approval != nil,
+                stopVisible: sample.stopVisible || (answerEmpty && !hasMedia) || sample.approval != nil,
                 byteSize: sample.byteSize,
                 now: now,
                 isStreaming: (sample.stopVisible || sample.dbCompletion == .streaming)
@@ -278,14 +391,41 @@ final class TurnEngine {
     private func readyToFinish(_ sample: TurnObservation, update: StreamUpdate, now: TimeInterval) -> Bool {
         if needsReconcile(update) { return false }
         let empty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasMedia = !sample.generatedImages.isEmpty || hasEmittedImages
+        if empty && hasMedia {
+            guard mediaSettled(sample: sample, now: now) else { return false }
+            if sample.stopVisible { return false }
+            if sample.dbCompletion == .complete || sample.dbCompletion == .stopped {
+                return true
+            }
+            return update.finished
+        }
         return gate.ready(
             stopVisible: sample.stopVisible,
             answerEmpty: empty,
             waiting: sample.waitingForInput,
             approving: sample.approval != nil,
             updateFinished: update.finished,
-            now: now
+            now: now,
+            hasMediaOutput: hasMedia
         )
+    }
+
+    private func mediaSettled(sample: TurnObservation, now: TimeInterval) -> Bool {
+        let fingerprint = sample.generatedImages.map(\.dedupKey).joined(separator: "|")
+            + "|\(sample.dbCompletion.rawValue)"
+        if fingerprint != lastMediaFingerprint {
+            lastMediaFingerprint = fingerprint
+            mediaCalmSince = now
+            return false
+        }
+        if mediaCalmSince < 0 {
+            mediaCalmSince = now
+            return false
+        }
+        let protoFinished = sample.dbCompletion == .complete || sample.dbCompletion == .stopped
+        let settle = protoFinished ? dbCompleteSettle : dbSettle
+        return now - mediaCalmSince >= settle
     }
 
     private func nextPhase(sample: TurnObservation, update: StreamUpdate, interrupt: TurnInterrupt?) -> TurnPhase {
@@ -296,13 +436,16 @@ final class TurnEngine {
         if sample.approval != nil || interrupt == .approval { return .waitingPermission }
         if sample.waitingForInput || interrupt == .waitingForUser { return .waitingUser }
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if !answerEmpty && (sample.stopVisible || sample.dbCompletion == .streaming) {
+        let hasMedia = !sample.generatedImages.isEmpty || hasEmittedImages
+        if (!answerEmpty || hasMedia) && (sample.stopVisible || sample.dbCompletion == .streaming) {
             return .streaming
         }
-        if !answerEmpty && !sample.stopVisible {
+        if (!answerEmpty || hasMedia) && !sample.stopVisible {
+            if hasMedia && answerEmpty { return .settling }
             return update.finished && sample.dbCompletion == .complete ? .complete : .settling
         }
-        if !sample.thoughtText.isEmpty || !sample.thoughts.isEmpty || !sample.remyStatusLines.isEmpty {
+        if !sample.thoughtText.isEmpty || !sample.thoughts.isEmpty || !sample.remyStatusLines.isEmpty
+            || !sample.remyToolCalls.isEmpty {
             return .thinking
         }
         if sample.dbCompletion == .stopped { return .stopped }
@@ -327,7 +470,9 @@ final class TurnEngine {
     }
 
     private func finishBecause(_ sample: TurnObservation) -> String {
-        if sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let emptyMarkdown = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasMedia = !sample.generatedImages.isEmpty || hasEmittedImages
+        if emptyMarkdown && !hasMedia {
             if sample.dbCompletion == .stopped {
                 return "db-stopped-empty"
             }
