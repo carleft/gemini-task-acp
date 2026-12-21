@@ -134,6 +134,27 @@ final class ChatStoreReader {
         )
     }
 
+    /// True when `ZCHATINFOSTOREDMODEL` still contains a row with `ZCHATUUID = chatUUID`.
+    func chatExists(chatUUID: String) throws -> Bool {
+        let needle = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return false }
+        let sql = """
+        SELECT 1
+        FROM ZCHATINFOSTOREDMODEL
+        WHERE ZCHATUUID = ?1
+        LIMIT 1
+        """
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite.bind(needle, to: statement, at: 1)
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return false }
+        guard step == SQLITE_ROW else {
+            throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+        }
+        return true
+    }
+
     /// True when any `ZCHATINFOSTOREDMODEL` row matches a candidate `ZCHATUUID` or Robin id.
     /// Placeholder `Z_OPT = 1` rows still count as present. Missing rows return `false`.
     func chatExists(matching candidateIDs: Set<String>) throws -> Bool {

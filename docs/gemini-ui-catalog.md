@@ -345,22 +345,34 @@ Off-screen rows remain in `AXChildren` with frame `0×0`. Hit-testing and `AXPre
 
 Setting `AXValue` on the sidebar bar is a write. A read-only probe should only **read** the value.
 
-### 4.6 Context menu / overflow
+### 4.6 Context menu / overflow & verified deletion flow
 
-Conversation buttons advertise `AXShowMenu`. In this scan `AXShowMenu` returned success after Gemini was activated, but no durable `AXMenu` stayed in the tree. Item titles from strings (do not invoke them in a read-only probe):
+Conversation buttons (`AXButton`, `AXIdentifier = sidebar.conversation.<ZCHATUUID>`) advertise `AXShowMenu` and `AXPress`. There is no persistent `...` overflow button on the conversation row in the live tree; `AXShowMenu` is the overflow path.
+
+**Temporary Chat boundary (live verified on `1.159.4.1815`):** Task mode has no Temporary Chat entry point; entering Temporary Chat from Chat mode removes `chat-input-mode-toggle` and disables `View → Switch to Task` (`AXEnabled=false`). Automated cleanup therefore uses `session/close` AX deletion + `gc-chats` sweep rather than Temporary Chat.
+
+**Verified AX deletion flow (`1.159.4.1815`):**
+
+1. **Locate row:** `AXButton` with `AXIdentifier = sidebar.conversation.<ZCHATUUID>` (via `findConversation`).
+2. **Activate & open menu:** Activate `Gemini.app` inside `FocusGuard` / `preservingFocus`, then perform `AXShowMenu` asynchronously on the row button. On `1.159.4.1815`, `AXShowMenu` returns `kAXErrorCannotComplete` (`-25204`) even when the context menu opens normally—never treat `-25204` alone as failure; poll `AXApplication` for a visible `AXMenu`.
+3. **Click Delete item:** Match `AXMenuItem` with `AXIdentifier == "performAction"` and `AXTitle` matching `Delete` / `删除` (`SIDEBAR_ROW_ACTIONS_CHATS_DELETE_TITLE`), then `AXPress`.
+4. **Confirm sheet:** The confirmation dialog is an `AXSheet` (`AXDescription == "alert"`, not a separate `AXWindow`) containing `AXStaticText` `Delete this chat?` (also compatible with `Delete this task?` / `要删除此对话吗？` / `要删除此任务吗？`):
+   - **Cancel button:** `AXButton`, `AXIdentifier = action-button-2`, `AXDescription = Cancel` (Chinese `取消`) — explicitly excluded.
+   - **Confirm button:** `AXButton`, `AXIdentifier = action-button-1`, `AXDescription = Delete` (Chinese `删除`) — press to confirm.
+5. **Verify disappearance:** Poll read-only `ChatInfo2.store` (`ZCHATINFOSTOREDMODEL WHERE ZCHATUUID = ?`) until the row disappears completely (measured ~4.6 s live).
+
+Item titles from strings:
 
 | Key | English | 简体中文 / note |
 | --- | --- | --- |
 | `SIDEBAR_ROW_ACTIONS_CHATS_RENAME_TITLE` | Rename | Rename (zh Shared same) |
 | `SIDEBAR_ROW_ACTIONS_CHATS_PIN_TITLE` | Pin | Pin |
 | `SIDEBAR_ROW_ACTIONS_CHATS_UNPIN_TITLE` | Unpin | Unpin |
-| `SIDEBAR_ROW_ACTIONS_CHATS_DELETE_TITLE` | Delete | Delete |
+| `SIDEBAR_ROW_ACTIONS_CHATS_DELETE_TITLE` | Delete | 删除 / Delete |
 | `SIDEBAR_ROW_ACTIONS_CHATS_MARK_AS_READ_TITLE` | Mark as read | Mark as read |
 | `SIDEBAR_ROW_ACTIONS_CHATS_MARK_AS_UNREAD_TITLE` | Mark as unread | Mark as unread |
 | `RENAME_CONVERSATION_ALERT_TITLE` | Rename this chat | 重命名此对话 |
 | `RENAME_CONVERSATION_ALERT_CONFIRM_BUTTON_TITLE` | Confirm | 确认 |
-
-There is no persistent `...` overflow button on the conversation row in the live tree. `AXShowMenu` is the overflow path.
 
 ---
 

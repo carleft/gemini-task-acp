@@ -559,7 +559,9 @@ final class AcpServerTests {
                 "method": "session/close",
                 "params": ["sessionId": sessionId],
             ])
-            XCTAssertNil(transport.response(id: 4)?["error"])
+            let closeResp = transport.waitForResponse(id: 4, timeout: 3)
+            XCTAssertNotNil(closeResp)
+            XCTAssertNil(closeResp?["error"])
             XCTAssertEqual(driver.releasedSessions(), ["chat-close-1"])
         }
     }
@@ -638,14 +640,14 @@ final class AcpServerTests {
             ])
             XCTAssertEqual(driver.sawObservation.wait(timeout: .now() + 3), .success)
             server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sessionId]])
-            XCTAssertNil(transport.response(id: 4)?["error"])
             XCTAssertEqual(driver.releasedSessions(), [])
             driver.releaseObservation.signal()
-            _ = transport.waitForResponse(id: 3, timeout: 3)
-            let releasedDeadline = Date().addingTimeInterval(2)
-            while Date() < releasedDeadline && driver.releasedSessions().isEmpty {
-                usleep(20_000)
-            }
+            let promptResp = transport.waitForResponse(id: 3, timeout: 3)
+            XCTAssertEqual((promptResp?["result"] as? [String: Any])?["stopReason"] as? String, "cancelled")
+            let closeResp = transport.waitForResponse(id: 4, timeout: 3)
+            XCTAssertNotNil(closeResp, "session/close must deliver a response after the turn exits")
+            XCTAssertNil(closeResp?["error"])
+            XCTAssertNotNil(closeResp?["result"])
             XCTAssertEqual(driver.releasedSessions(), ["chat-hold-1"])
         }
     }

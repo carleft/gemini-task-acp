@@ -13,6 +13,7 @@ final class AcpSessionServer {
     let driver: AgentDriver
     let sessions: SessionStore
     private let mock: Bool
+    private let environmentOverride: [String: String]?
     let transport: AcpTransport
     let lock = NSLock()
     /// Serializes turns across sessions so Gemini.app's single foreground window is never contended.
@@ -27,14 +28,31 @@ final class AcpSessionServer {
     var turnChatUUIDs: [String: String] = [:]
     /// Sessions whose `releaseSession` must wait until the active turn leaves `runTurn`.
     var releaseAfterTurn: Set<String> = []
+    /// Sessions with a queued `session/close` waiting for an active turn to exit.
+    var pendingCloseSessions: Set<String> = []
+    /// Last known chatUUID preserved across `deliver` for a pending close.
+    private var closedTurnChatUUIDs: [String: String] = [:]
+    /// Unknown delete-on-close policy values already warned on this server instance.
+    private var warnedUnknownDeletePolicies: Set<String> = []
     var turnLog = TurnLog()
     private var adapter: ClientAdapter = GenericClientAdapter()
 
-    init(driver: AgentDriver, sessions: SessionStore, mock: Bool, transport: AcpTransport = JsonRpcTransport()) {
+    init(
+        driver: AgentDriver,
+        sessions: SessionStore,
+        mock: Bool,
+        transport: AcpTransport = JsonRpcTransport(),
+        environment: [String: String]? = nil
+    ) {
         self.driver = driver
         self.sessions = sessions
         self.mock = mock
         self.transport = transport
+        self.environmentOverride = environment
+    }
+
+    var runtimeEnvironment: [String: String] {
+        environmentOverride ?? ProcessInfo.processInfo.environment
     }
 
     func serve() -> Int32 {
@@ -58,6 +76,10 @@ final class AcpSessionServer {
         let params = message["params"] as? [String: Any] ?? [:]
         if method == "session/cancel" {
             cancel(params)
+            return
+        }
+        if method == "session/close" {
+            handleSessionClose(id: message["id"], params: params)
             return
         }
         guard let id = message["id"] else { return }
@@ -117,9 +139,6 @@ final class AcpSessionServer {
         case "session/set_model", "unstable_setSessionModel":
             guard requireInitialized(id) else { return }
             setModel(id: id, params: params)
-        case "session/close":
-            closeSession(params)
-            transport.respond(id: id, result: [:])
         default:
             transport.respondError(id: id, code: -32601, message: "Method not found: \(method)")
         }
@@ -139,6 +158,8 @@ final class AcpSessionServer {
         }
         let cwd = FolderAuthResolver.canonical(raw)
         maybeUpgradeAdapter(params: params, prompt: "")
+        let threadId = RuntimeConfig.cleaned(ClientAdapterRegistry.threadID(environment: runtimeEnvironment, params: params))
+        let clientKind = SessionClientKind.classify(threadId: threadId, adapterId: currentAdapter().id)
         let requested = (params["model"] as? String) ?? (params["modelId"] as? String) ?? ""
         let model = preferredModel(requested: requested)
         let now = Date().timeIntervalSince1970
@@ -151,7 +172,9 @@ final class AcpSessionServer {
             title: "",
             createdAt: now,
             updatedAt: now,
-            turnCount: 0
+            turnCount: 0,
+            threadId: threadId,
+            clientKind: clientKind
         )
         sessions.upsert(record)
         transport.respond(id: id, result: sessionResult(record, includeID: true))
@@ -175,6 +198,7 @@ final class AcpSessionServer {
             }
         }
         maybeUpgradeAdapter(params: params, prompt: "")
+        record = applyIdentityBackfill(record, params: params)
         record.updatedAt = Date().timeIntervalSince1970
         if record.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             record.model = preferredModel(requested: "")
@@ -286,7 +310,7 @@ final class AcpSessionServer {
         }
         maybeUpgradeAdapter(params: params, prompt: text)
         let turnAdapter = currentAdapter()
-        let ready = record
+        let ready = backfillSessionIdentity(sessionId: sessionId, fallback: record, params: params)
         let control = TurnControl()
         lock.lock()
         if active[sessionId] != nil {
@@ -358,9 +382,13 @@ final class AcpSessionServer {
         lock.lock()
         active[sessionId] = nil
         let pendingRelease = releaseAfterTurn.remove(sessionId) != nil
+        let hasPendingClose = pendingCloseSessions.contains(sessionId)
         let tracked = turnChatUUIDs.removeValue(forKey: sessionId) ?? ""
+        if hasPendingClose, !tracked.isEmpty {
+            closedTurnChatUUIDs[sessionId] = tracked
+        }
         lock.unlock()
-        if pendingRelease {
+        if pendingRelease && !hasPendingClose {
             let chat = tracked.isEmpty ? (sessions.get(sessionId)?.chatUUID ?? "") : tracked
             if !chat.isEmpty {
                 driver.releaseSession(chatUUID: chat)
@@ -398,7 +426,7 @@ final class AcpSessionServer {
         let info = params["clientInfo"] as? [String: Any] ?? [:]
         let title = info["title"] as? String ?? ""
         let name = info["name"] as? String ?? ""
-        let environment = ProcessInfo.processInfo.environment
+        let environment = runtimeEnvironment
         let forced = ClientAdapterRegistry.explicitOverride(environment: environment) != nil
         let pinned = ClientAdapterRegistry.isExplicitNonT3(title: title, name: name)
         let selected = ClientAdapterRegistry.select(
@@ -415,7 +443,7 @@ final class AcpSessionServer {
     }
 
     private func maybeUpgradeAdapter(params: [String: Any], prompt: String) {
-        let environment = ProcessInfo.processInfo.environment
+        let environment = runtimeEnvironment
         lock.lock()
         let currentID = adapter.id
         let overrideLocked = adapterOverrideLocked
@@ -434,6 +462,45 @@ final class AcpSessionServer {
         applyAdapter(upgraded)
     }
 
+    private func applyIdentityBackfill(_ record: SessionRecord, params: [String: Any]) -> SessionRecord {
+        var updated = record
+        let detectedThreadId = RuntimeConfig.cleaned(
+            ClientAdapterRegistry.threadID(environment: runtimeEnvironment, params: params)
+        )
+        if updated.threadId == nil, let detectedThreadId {
+            updated.threadId = detectedThreadId
+        }
+        let adapterId = currentAdapter().id
+        let classified = SessionClientKind.classify(threadId: updated.threadId, adapterId: adapterId)
+        if updated.clientKind == nil
+            || (updated.clientKind == .generic && classified != .generic)
+            || (classified == .t3Delegated && updated.clientKind != .t3Delegated)
+        {
+            updated.clientKind = classified
+        }
+        return updated
+    }
+
+    private func backfillSessionIdentity(sessionId: String, fallback: SessionRecord, params: [String: Any]) -> SessionRecord {
+        let current = sessions.get(sessionId) ?? fallback
+        let updated = applyIdentityBackfill(current, params: params)
+        if updated.threadId != current.threadId || updated.clientKind != current.clientKind {
+            sessions.mutate(sessionId) { record in
+                if record.threadId == nil {
+                    record.threadId = updated.threadId
+                }
+                if record.clientKind == nil
+                    || (record.clientKind == .generic && updated.clientKind != .generic)
+                    || (updated.clientKind == .t3Delegated && record.clientKind != .t3Delegated)
+                {
+                    record.clientKind = updated.clientKind
+                }
+            }
+            return sessions.get(sessionId) ?? updated
+        }
+        return current
+    }
+
     private func applyAdapter(_ adapter: ClientAdapter) {
         lock.lock()
         self.adapter = adapter
@@ -449,7 +516,7 @@ final class AcpSessionServer {
     func isFolderlessSession(_ cwd: String) -> Bool {
         currentAdapter().isFolderlessSession(
             cwd: cwd,
-            environment: ProcessInfo.processInfo.environment,
+            environment: runtimeEnvironment,
             home: NSHomeDirectory()
         )
     }
@@ -471,22 +538,138 @@ final class AcpSessionServer {
         }
     }
 
-    private func closeSession(_ params: [String: Any]) {
-        guard let sessionId = params["sessionId"] as? String else { return }
+    private func handleSessionClose(id: Any?, params: [String: Any]) {
+        guard let sessionId = params["sessionId"] as? String,
+              !sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            if let id { transport.respond(id: id, result: [:]) }
+            return
+        }
         cancel(params)
+
         lock.lock()
-        let turnActive = active[sessionId] != nil
-        if turnActive {
+        let targetActive = active[sessionId] != nil
+        lock.unlock()
+
+        let target = closeTarget(sessionId: sessionId)
+        let needsAXDelete = target.shouldDelete && !target.chatUUID.isEmpty
+
+        // Fast path: the target has no in-flight turn and needs no AX deletion. Complete
+        // immediately instead of queueing behind unrelated turns (keeps stdin responsive).
+        if !targetActive && !needsAXDelete {
+            if target.chatUUID.isEmpty {
+                sessions.remove(sessionId)
+            } else {
+                driver.releaseSession(chatUUID: target.chatUUID)
+            }
+            if let id {
+                transport.respond(id: id, result: [:])
+            }
+            return
+        }
+
+        let timeout = RuntimeConfig.deleteOnCloseTimeout(environment: runtimeEnvironment)
+        let closeDeadline = CFAbsoluteTimeGetCurrent() + timeout
+
+        lock.lock()
+        if targetActive {
             releaseAfterTurn.insert(sessionId)
         }
-        let tracked = turnChatUUIDs[sessionId] ?? ""
+        pendingCloseSessions.insert(sessionId)
+        if !target.tracked.isEmpty {
+            closedTurnChatUUIDs[sessionId] = target.tracked
+        }
         lock.unlock()
-        if !turnActive {
-            let stored = sessions.get(sessionId)?.chatUUID ?? ""
-            let chatUUID = stored.isEmpty ? tracked : stored
-            if !chatUUID.isEmpty {
-                driver.releaseSession(chatUUID: chatUUID)
+
+        // Strong capture: the response and cleanup must never be dropped with `self`.
+        turnQueue.async {
+            self.finalizeCloseSession(sessionId: sessionId, closeDeadline: closeDeadline)
+            if let id {
+                self.transport.respond(id: id, result: [:])
             }
         }
+    }
+
+    private func closeTarget(
+        sessionId: String
+    ) -> (record: SessionRecord?, chatUUID: String, tracked: String, shouldDelete: Bool) {
+        lock.lock()
+        let tracked = closedTurnChatUUIDs[sessionId] ?? turnChatUUIDs[sessionId] ?? ""
+        lock.unlock()
+        let record = sessions.get(sessionId)
+        let storedChatUUID = record?.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let chatUUID = storedChatUUID.isEmpty ? tracked.trimmingCharacters(in: .whitespacesAndNewlines) : storedChatUUID
+        let policy = deleteOnClosePolicy()
+        let shouldDelete = record.map { policy.shouldDelete(record: $0) } ?? (policy == .all)
+        return (record, chatUUID, tracked, shouldDelete)
+    }
+
+    private func deleteOnClosePolicy() -> DeleteOnClosePolicy {
+        RuntimeConfig.deleteOnClosePolicy(environment: runtimeEnvironment) { [weak self] unknown in
+            guard let self else { return }
+            let key = unknown.lowercased()
+            self.lock.lock()
+            let shouldWarn = self.warnedUnknownDeletePolicies.insert(key).inserted
+            self.lock.unlock()
+            if shouldWarn {
+                StderrLog.write(
+                    "session/close: 未知的 GEMINI_TASK_ACP_DELETE_ON_CLOSE=\(unknown)，已安全回退为 delegated"
+                )
+            }
+        }
+    }
+
+    private func finalizeCloseSession(sessionId: String, closeDeadline: CFAbsoluteTime) {
+        lock.lock()
+        pendingCloseSessions.remove(sessionId)
+        releaseAfterTurn.remove(sessionId)
+        let tracked = closedTurnChatUUIDs.removeValue(forKey: sessionId)
+            ?? turnChatUUIDs.removeValue(forKey: sessionId)
+            ?? ""
+        lock.unlock()
+
+        let record = sessions.get(sessionId)
+        let storedChatUUID = record?.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let chatUUID = storedChatUUID.isEmpty ? tracked.trimmingCharacters(in: .whitespacesAndNewlines) : storedChatUUID
+
+        // 1. Empty chatUUID shell: remove from sessions.json directly without touching Gemini AX.
+        if chatUUID.isEmpty {
+            sessions.remove(sessionId)
+            return
+        }
+
+        let policy = deleteOnClosePolicy()
+
+        let shouldDelete: Bool
+        if let record {
+            shouldDelete = policy.shouldDelete(record: record)
+        } else {
+            shouldDelete = (policy == .all)
+        }
+
+        // 2. Policy requests deletion: delete via driver, release session, and remove record only on success.
+        if shouldDelete {
+            let remaining = closeDeadline - CFAbsoluteTimeGetCurrent()
+            if remaining <= 0.5 {
+                driver.releaseSession(chatUUID: chatUUID)
+                StderrLog.write(
+                    "session/close: close_delete_budget_exhausted sessionId=\(sessionId) chatUUID=\(chatUUID) remaining=\(String(format: "%.2f", remaining))s"
+                )
+                return
+            }
+            let deleted = driver.deleteConversation(chatUUID: chatUUID, timeout: remaining)
+            driver.releaseSession(chatUUID: chatUUID)
+            if deleted {
+                sessions.remove(sessionId)
+            } else {
+                StderrLog.write(
+                    "session/close: 删除对话失败或超时，保留记录供 gc-chats 清理 sessionId=\(sessionId) chatUUID=\(chatUUID)"
+                )
+            }
+            return
+        }
+
+        // 3. Policy preserves chat (e.g. t3-main under default delegated): release driver and keep record for session/resume.
+        driver.releaseSession(chatUUID: chatUUID)
     }
 }

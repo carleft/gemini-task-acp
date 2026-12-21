@@ -75,4 +75,74 @@ enum RuntimeConfig {
             return true
         }
     }
+
+    static let deleteOnCloseKey = "GEMINI_TASK_ACP_DELETE_ON_CLOSE"
+    static let deleteOnCloseTimeoutKey = "GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT"
+    static let gcMinAgeKey = "GEMINI_TASK_ACP_GC_MIN_AGE"
+
+    static let defaultDeleteOnCloseTimeout: TimeInterval = 8
+    static let minDeleteOnCloseTimeout: TimeInterval = 1
+    static let maxDeleteOnCloseTimeout: TimeInterval = 30
+    static let defaultGCMinAge: TimeInterval = 3600
+
+    /// `GEMINI_TASK_ACP_DELETE_ON_CLOSE` — `delegated` (default) | `off` | `all`.
+    /// Empty string is treated as unset. Unknown values fall back to `.delegated` and invoke `onUnknown`.
+    static func deleteOnClosePolicy(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        onUnknown: ((String) -> Void)? = nil
+    ) -> DeleteOnClosePolicy {
+        guard let raw = cleaned(environment[deleteOnCloseKey]) else {
+            return .delegated
+        }
+        switch raw.lowercased() {
+        case "delegated":
+            return .delegated
+        case "off":
+            return .off
+        case "all":
+            return .all
+        default:
+            onUnknown?(raw)
+            return .delegated
+        }
+    }
+
+    /// `GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT` in seconds (default 8, clamped to 1...30).
+    static func deleteOnCloseTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
+        guard let raw = cleaned(environment[deleteOnCloseTimeoutKey]),
+              let seconds = TimeInterval(raw),
+              seconds.isFinite,
+              seconds > 0 else {
+            return defaultDeleteOnCloseTimeout
+        }
+        return min(maxDeleteOnCloseTimeout, max(minDeleteOnCloseTimeout, seconds))
+    }
+
+    /// `GEMINI_TASK_ACP_GC_MIN_AGE` in seconds (default 3600). Non-negative values are accepted; negative or invalid falls back to 3600.
+    static func gcMinAge(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
+        guard let raw = cleaned(environment[gcMinAgeKey]),
+              let seconds = TimeInterval(raw),
+              seconds.isFinite,
+              seconds >= 0 else {
+            return defaultGCMinAge
+        }
+        return seconds
+    }
+}
+
+enum DeleteOnClosePolicy: String, Equatable {
+    case delegated
+    case off
+    case all
+
+    func shouldDelete(record: SessionRecord) -> Bool {
+        switch self {
+        case .off:
+            return false
+        case .all:
+            return true
+        case .delegated:
+            return record.isDelegated
+        }
+    }
 }

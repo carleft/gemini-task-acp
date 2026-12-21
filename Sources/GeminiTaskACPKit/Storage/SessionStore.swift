@@ -1,4 +1,28 @@
+import Darwin
 import Foundation
+
+enum SessionClientKind: String, Codable, Equatable {
+    case t3Delegated = "t3-delegated"
+    case t3Main = "t3-main"
+    case generic = "generic"
+
+    static let delegatedThreadPrefix = "thread:delegated-task:"
+
+    static func isDelegatedThreadID(_ threadId: String?) -> Bool {
+        guard let cleaned = RuntimeConfig.cleaned(threadId) else { return false }
+        return cleaned.hasPrefix(delegatedThreadPrefix)
+    }
+
+    static func classify(threadId: String?, adapterId: String) -> SessionClientKind {
+        if isDelegatedThreadID(threadId) {
+            return .t3Delegated
+        }
+        if adapterId == "t3" {
+            return .t3Main
+        }
+        return .generic
+    }
+}
 
 struct SessionRecord: Codable, Equatable {
     var sessionId: String
@@ -10,6 +34,12 @@ struct SessionRecord: Codable, Equatable {
     var createdAt: Double
     var updatedAt: Double
     var turnCount: Int
+    var threadId: String? = nil
+    var clientKind: SessionClientKind? = nil
+
+    var isDelegated: Bool {
+        clientKind == .t3Delegated || SessionClientKind.isDelegatedThreadID(threadId)
+    }
 
     init(
         sessionId: String,
@@ -20,7 +50,9 @@ struct SessionRecord: Codable, Equatable {
         title: String,
         createdAt: Double,
         updatedAt: Double,
-        turnCount: Int
+        turnCount: Int,
+        threadId: String? = nil,
+        clientKind: SessionClientKind? = nil
     ) {
         self.sessionId = sessionId
         self.chatUUID = chatUUID
@@ -31,6 +63,8 @@ struct SessionRecord: Codable, Equatable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.turnCount = turnCount
+        self.threadId = RuntimeConfig.cleaned(threadId)
+        self.clientKind = clientKind
     }
 
     init(from decoder: Decoder) throws {
@@ -43,6 +77,14 @@ struct SessionRecord: Codable, Equatable {
         createdAt = try container.decode(Double.self, forKey: .createdAt)
         updatedAt = try container.decode(Double.self, forKey: .updatedAt)
         turnCount = try container.decode(Int.self, forKey: .turnCount)
+        threadId = RuntimeConfig.cleaned(try container.decodeIfPresent(String.self, forKey: .threadId))
+        // Unknown clientKind values from newer builds decode as nil (legacy unmarked) instead of
+        // failing the whole record.
+        if let rawClientKind = (try? container.decodeIfPresent(String.self, forKey: .clientKind)) ?? nil {
+            clientKind = SessionClientKind(rawValue: rawClientKind)
+        } else {
+            clientKind = nil
+        }
         var decodedTitle = try container.decode(String.self, forKey: .title)
         if decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let legacy = try container.decodeIfPresent(String.self, forKey: .lastSyncedTitle) {
@@ -65,6 +107,8 @@ struct SessionRecord: Codable, Equatable {
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)
         try container.encode(turnCount, forKey: .turnCount)
+        try container.encodeIfPresent(RuntimeConfig.cleaned(threadId), forKey: .threadId)
+        try container.encodeIfPresent(clientKind, forKey: .clientKind)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -78,6 +122,8 @@ struct SessionRecord: Codable, Equatable {
         case updatedAt
         case turnCount
         case lastSyncedTitle
+        case threadId
+        case clientKind
     }
 }
 
@@ -88,6 +134,9 @@ final class SessionStore {
     let directory: URL
     private let lock = NSLock()
     private var sessions: [String: SessionRecord] = [:]
+
+    private var sessionsURL: URL { directory.appendingPathComponent("sessions.json") }
+    private var lockURL: URL { directory.appendingPathComponent("sessions.lock") }
 
     init(directory: URL? = nil, environment: [String: String] = ProcessInfo.processInfo.environment) {
         if let directory {
@@ -101,7 +150,7 @@ final class SessionStore {
             self.directory = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
                 .appendingPathComponent(".config/gemini-task-acp", isDirectory: true)
         }
-        load()
+        _ = reloadFromDisk()
     }
 
     func get(_ sessionId: String) -> SessionRecord? {
@@ -151,11 +200,21 @@ final class SessionStore {
     func upsert(_ record: SessionRecord) {
         lock.lock()
         defer { lock.unlock() }
+        let fileLock = acquireFileLock()
+        defer { releaseFileLock(fileLock) }
+        guard reloadFromDisk() else { return }
         var incoming = record
+        incoming.threadId = RuntimeConfig.cleaned(incoming.threadId)
         if let existing = sessions[record.sessionId] {
             let storedTitle = existing.title.trimmingCharacters(in: .whitespacesAndNewlines)
             if !storedTitle.isEmpty {
                 incoming.title = existing.title
+            }
+            if incoming.threadId == nil, let existingThreadId = RuntimeConfig.cleaned(existing.threadId) {
+                incoming.threadId = existingThreadId
+            }
+            if incoming.clientKind == nil, let existingKind = existing.clientKind {
+                incoming.clientKind = existingKind
             }
         }
         sessions[incoming.sessionId] = incoming
@@ -166,6 +225,9 @@ final class SessionStore {
     func mutate(_ sessionId: String, _ body: (inout SessionRecord) -> Void) {
         lock.lock()
         defer { lock.unlock() }
+        let fileLock = acquireFileLock()
+        defer { releaseFileLock(fileLock) }
+        guard reloadFromDisk() else { return }
         guard var record = sessions[sessionId] else { return }
         body(&record)
         sessions[sessionId] = record
@@ -174,20 +236,70 @@ final class SessionStore {
 
     func remove(_ sessionId: String) {
         lock.lock()
+        defer { lock.unlock() }
+        let fileLock = acquireFileLock()
+        defer { releaseFileLock(fileLock) }
+        guard reloadFromDisk() else { return }
         sessions.removeValue(forKey: sessionId)
         saveLocked()
-        lock.unlock()
     }
 
-    private func load() {
-        let url = directory.appendingPathComponent("sessions.json")
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([SessionRecord].self, from: data) else {
-            return
+    /// Reloads `sessions.json` from disk. A single malformed record is skipped rather than
+    /// discarding every valid record; an unparseable top-level file keeps the in-memory state
+    /// and returns `false` so callers skip writing over it.
+    @discardableResult
+    private func reloadFromDisk() -> Bool {
+        let url = sessionsURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            sessions = [:]
+            return true
         }
-        for record in decoded {
-            sessions[record.sessionId] = record
+        guard let data = try? Data(contentsOf: url) else {
+            return false
         }
+        guard let raw = try? JSONSerialization.jsonObject(with: data),
+              let array = raw as? [[String: Any]] else {
+            StderrLog.write("sessions.json 格式无法解析，保留内存中的会话表")
+            return false
+        }
+        var loaded: [String: SessionRecord] = [:]
+        let decoder = JSONDecoder()
+        for object in array {
+            guard let recordData = try? JSONSerialization.data(withJSONObject: object),
+                  let record = try? decoder.decode(SessionRecord.self, from: recordData) else {
+                continue
+            }
+            loaded[record.sessionId] = record
+        }
+        sessions = loaded
+        return true
+    }
+
+    private func acquireFileLock() -> Int32? {
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            StderrLog.write("创建会话目录失败 \(error)")
+            return nil
+        }
+        let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            StderrLog.write("打开 sessions.lock 失败 errno=\(errno)")
+            return nil
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            StderrLog.write("锁定 sessions.lock 失败 errno=\(errno)")
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    private func releaseFileLock(_ fd: Int32?) {
+        guard let fd else { return }
+        _ = flock(fd, LOCK_UN)
+        close(fd)
     }
 
     private func saveLocked() {
@@ -195,7 +307,7 @@ final class SessionStore {
         guard let data = try? JSONEncoder().encode(records) else { return }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let destination = directory.appendingPathComponent("sessions.json")
+            let destination = sessionsURL
             let temporary = directory.appendingPathComponent("sessions.json.\(UUID().uuidString).tmp")
             try data.write(to: temporary, options: .atomic)
             if FileManager.default.fileExists(atPath: destination.path) {
