@@ -123,6 +123,8 @@ protocol AgentDriver: AnyObject {
     func stopConversation(chatUUID: String) -> Bool
     /// Drops per-conversation AX/baseline state once a session is closed.
     func releaseSession(chatUUID: String)
+    /// Deletes a conversation in Gemini.app and verifies removal from the read-only DB.
+    func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool
     /// Copies a generated image out of Gemini.app through the AX `Copy image` action.
     func exportGeneratedImage(
         chatUUID: String,
@@ -179,6 +181,11 @@ extension AgentDriver {
     func endObservation() {}
     func releaseSession(chatUUID: String) {
         _ = chatUUID
+    }
+    func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
+        _ = chatUUID
+        _ = timeout
+        return false
     }
     func exportGeneratedImage(
         chatUUID: String,

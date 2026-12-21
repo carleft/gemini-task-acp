@@ -245,6 +245,30 @@ final class MockAgentDriver: AgentDriver {
         return stopGeneration()
     }
 
+    private var deletedChatUUIDs: [String] = []
+    private var mockDeleteResult = true
+
+    func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
+        _ = timeout
+        lock.lock()
+        deletedChatUUIDs.append(chatUUID)
+        let ok = mockDeleteResult
+        lock.unlock()
+        return ok
+    }
+
+    func setMockDeleteResult(_ result: Bool) {
+        lock.lock()
+        mockDeleteResult = result
+        lock.unlock()
+    }
+
+    func recordedDeletedChatUUIDs() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return deletedChatUUIDs
+    }
+
     func recordedSubmissions() -> [(mountDir: String, prompt: String)] {
         lock.lock()
         defer { lock.unlock() }

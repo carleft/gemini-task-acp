@@ -4,11 +4,23 @@ enum DoctorCommand {
     private static let knownFlags: Set<String> = ["--json", "--check-decrypt"]
 
     static func run(_ arguments: [String]) -> Int32 {
-        let driver = LiveGeminiAXDriver()
+        let sessions = SessionStore()
+        let driver = LiveGeminiAXDriver(sessions: sessions)
+        let chatStore = PersistentChatStore()
         return run(
             arguments,
             healthProvider: { driver.health() },
             decryptCheckProvider: { driver.checkDecrypt() },
+            sessionCleanupProvider: {
+                GCChatsCommand.inspectReclaimable(sessions: sessions, chatExists: { chatUUID in
+                    guard let exists = try chatStore.withReader({ reader in
+                        try reader.chatExists(chatUUID: chatUUID)
+                    }) else {
+                        throw DriverError(message: "无法只读打开 ChatInfo2.store")
+                    }
+                    return exists
+                })
+            },
             writeStdout: { FileHandle.standardOutput.write($0) }
         )
     }
@@ -17,6 +29,7 @@ enum DoctorCommand {
         _ arguments: [String],
         healthProvider: @escaping () -> EnvironmentReport,
         decryptCheckProvider: @escaping () -> DecryptCheckReport,
+        sessionCleanupProvider: (() -> SessionCleanupReport)? = nil,
         writeStdout: @escaping (Data) -> Void
     ) -> Int32 {
         for argument in arguments where argument.hasPrefix("-") {
@@ -30,6 +43,9 @@ enum DoctorCommand {
         var report = healthProvider()
         if checkDecrypt {
             report.decryptCheck = decryptCheckProvider()
+        }
+        if let sessionCleanupProvider {
+            report.sessionCleanup = sessionCleanupProvider()
         }
         if json {
             guard let data = try? JSONSerialization.data(

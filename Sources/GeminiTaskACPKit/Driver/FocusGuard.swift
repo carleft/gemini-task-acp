@@ -43,6 +43,24 @@ final class FocusGuard {
         return try body()
     }
 
+    /// Temporarily activates `geminiPID` for an AX operation that requires a frontmost window
+    /// (such as sidebar `AXShowMenu`). When `FocusGuard` is enabled, the previous frontmost app
+    /// is restored on exit only if Gemini is still frontmost; if the user switched elsewhere, it is left alone.
+    func withTemporaryActivation<T>(
+        geminiPID: pid_t,
+        label: String,
+        settleMs: UInt32 = 60,
+        _ body: () throws -> T
+    ) rethrows -> T {
+        return try withPreservedFocus(geminiPID: geminiPID, label: label, settleMs: settleMs) {
+            lock.lock()
+            let activate = activatePIDHandler
+            lock.unlock()
+            activate(geminiPID)
+            return try body()
+        }
+    }
+
     private func restoreIfGeminiStoleFocus(geminiPID: pid_t, prevPID: pid_t, settleMs: UInt32) {
         lock.lock()
         let frontmost = frontmostPIDProvider
@@ -78,6 +96,27 @@ extension LiveGeminiAXDriver {
             return try body()
         }
         return try FocusGuard.shared.withPreservedFocus(
+            geminiPID: pid,
+            label: label,
+            settleMs: settleMs,
+            body
+        )
+    }
+
+    func withTemporaryActivation<T>(
+        _ label: String,
+        settleMs: UInt32 = 60,
+        _ body: () throws -> T
+    ) rethrows -> T {
+        let pid: pid_t
+        if cache.pid != 0 {
+            pid = cache.pid
+        } else if let running = GeminiAX.runningApplication() {
+            pid = running.processIdentifier
+        } else {
+            return try body()
+        }
+        return try FocusGuard.shared.withTemporaryActivation(
             geminiPID: pid,
             label: label,
             settleMs: settleMs,
