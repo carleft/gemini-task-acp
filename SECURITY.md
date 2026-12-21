@@ -10,7 +10,7 @@
 
 If you discover a security vulnerability (for example, unintended Keychain key access, local privilege escalation, command injection, or data leakage in logs), **do not open a public GitHub issue**.
 
-Instead, report it privately through GitHub Security Advisories on this repository (**Security** → **Advisories** → **Report a vulnerability**). Include:
+Instead, report it privately through GitHub Security Advisories on this repository (**Security** → **Advisories** → **Report a vulnerability**). If that option is not yet available, do not post vulnerability details in a public issue; contact the maintainer privately through GitHub until the private reporting channel is enabled. Include:
 
 - A brief description of the issue and affected component.
 - Steps to reproduce or a minimal proof of concept.
