@@ -1,6 +1,6 @@
 name: Release
 
-# Optional secrets. When they are unset the job still publishes an unsigned
+# Optional secrets. When they are unset the job still publishes an ad-hoc signed
 # GitHub Release and skips the corresponding extra publish step.
 #
 #   APPLE_DEVELOPER_ID_CERT_P12       base64 Developer ID Application .p12
@@ -99,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${P12_BASE64:-}" ]]; then
-            echo "APPLE_DEVELOPER_ID_CERT_P12 is unset; the release binary will be unsigned."
+            echo "APPLE_DEVELOPER_ID_CERT_P12 is unset; the release binary will be ad-hoc signed."
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -201,8 +201,9 @@ jobs:
           fi
           mkdir -p "$WORK/stage"
           ARCHIVE="dist/gemini-task-acp-v${VERSION}-darwin-universal.tar.gz"
-          tar -xzf "$ARCHIVE" -C "$WORK/stage" "gemini-task-acp"
+          tar -xzf "$ARCHIVE" -C "$WORK/stage" "gemini-task-acp" "LICENSE"
           BIN="$WORK/stage/gemini-task-acp"
+          test -f "$WORK/stage/LICENSE"
           ditto -c -k --keepParent "$BIN" "$WORK/submit.zip"
           if [[ "$mode" == "api" ]]; then
             KEY_FILE="$WORK/AuthKey.p8"
@@ -227,7 +228,7 @@ jobs:
           if ! xcrun stapler staple "$BIN"; then
             echo "stapler did not attach a ticket to the raw binary; Gatekeeper can still fetch the notarization ticket online."
           fi
-          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$WORK/stage" gemini-task-acp
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$WORK/stage" gemini-task-acp LICENSE
           digest="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
           printf '%s  %s\n' "$digest" "$(basename "$ARCHIVE")" > "${ARCHIVE}.sha256"
           echo "Notarized archive sha256 ${digest}"
@@ -238,10 +239,19 @@ jobs:
         run: |
           set -euo pipefail
           ARCHIVE="dist/gemini-task-acp-v${VERSION}-darwin-universal.tar.gz"
+          EXTRACT_DIR="$(mktemp -d "${RUNNER_TEMP}/packaging-bin.XXXXXX")"
+          cleanup_extract() { rm -rf "$EXTRACT_DIR"; }
+          trap cleanup_extract EXIT
+          tar -xzf "$ARCHIVE" -C "$EXTRACT_DIR" gemini-task-acp LICENSE
+          test -f "$EXTRACT_DIR/LICENSE"
+          BIN="${EXTRACT_DIR}/gemini-task-acp"
           python3 scripts/render-packaging.py \
             --version "$VERSION" \
             --sha256 "$(cat "${ARCHIVE}.sha256")" \
+            --binary "$BIN" \
             --out dist/packaging
+          test -f dist/packaging/npm/vendor/gemini-task-acp
+          test -x dist/packaging/npm/vendor/gemini-task-acp
           {
             echo "## Release ${VERSION}"
             echo

@@ -23,7 +23,7 @@ const bin =
 if (!fs.existsSync(bin)) {
   console.error("gemini-task-acp: native binary not found at " + bin);
   console.error(
-    "Reinstall with network access so postinstall can download it, or set GEMINI_TASK_ACP_BIN to a local binary."
+    "Reinstall gemini-task-acp or set GEMINI_TASK_ACP_BIN to a local binary."
   );
   process.exit(1);
 }

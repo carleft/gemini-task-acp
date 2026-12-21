@@ -21,11 +21,14 @@ cd gemini-task-acp && make
 
 </div>
 
+> [!NOTE]
+> **非官方项目声明：** `gemini-task-acp` 是独立开源项目，与 Google 或 Gemini 官方没有任何关联或背书。它仅在本机驱动用户自己已安装并登录的 `Gemini.app`。
+
 `gemini-task-acp` 是一个零第三方依赖的 macOS 原生 **ACP v1 (Agent Client Protocol)** stdio server。Zed、T3 Code、Neovim、JetBrains，或自己写的 CLI，都可以把它当作 ACP agent 拉起。
 
 - **单个 Swift 二进制。** `swiftc` 直接链接系统框架 `Cocoa`、`ApplicationServices`、`Security`、`LocalAuthentication` 和 `libsqlite3`。
-- **纯 DB 回复路径。** 助手正文与 thought 一律来自只读 `ChatInfo2.store` + 内存 AES-256-GCM 解密（`key_id == 2` / USER_DATA only）。Accessibility (AX) 只负责发 prompt、扫描停止/审批控制面并点击允许或停止，不读窗口正文。
-- **隐私边界。** 只读 SQLite（`mode=ro`，`PRAGMA query_only = ON`）；不读 OAuth/refresh token（`key_id == 1`）；不解密内容写入日志、`doctor --check-decrypt` 或 `probe-db`；无网络、MITM 或注入。
+- **纯 DB 回复路径。** 助手正文与 thought 一律来自只读 `ChatInfo2.store` + 内存 AES-256-GCM 解密（仅解析 `key_id == 2` / USER_DATA）。Accessibility (AX) 只负责发 prompt、扫描停止/审批控制面并点击允许或停止，不读窗口正文。
+- **隐私边界。** 只读 SQLite（`mode=ro`，`PRAGMA query_only = ON`）；读取 `Gemini Keys` blob 到内存后仅解析 `key_id == 2`（不提取/不使用 `key_id == 1` 凭据），内存缓冲使用 `memset_s` 清零；默认不把解密内容写入日志、`doctor --check-decrypt` 或 `probe-db`；无网络、MITM 或注入。注意该路径依赖 Gemini.app 私有本地存储格式，Gemini 更新后可能失效。
 - **权限原样转发。** Gemini 弹出审批卡片时，`AcpSessionServer`（`TurnExecutor.swift`）向客户端发送 `session/request_permission`（`allow_once` / `reject_once`），由客户端决定允许或拒绝。
 - **可替换的 `ClientAdapter`。** 默认 `GenericClientAdapter`。识别到 T3 Code 时改用 `T3CodeClientAdapter`，也可用环境变量显式指定。
 
@@ -46,7 +49,42 @@ cd gemini-task-acp && make
 <a id="install"></a>
 ## 安装与升级
 
-当前可用的安装路径是从源码构建。npm 与 Homebrew 的包装已经写在仓库里，会从 GitHub Releases 取 `gemini-task-acp-v<version>-darwin-universal.tar.gz`；在出现第一份 Release 之前，请用源码产物。
+> [!NOTE]
+> 首次公开发布前，请使用「本地 `.tgz` 内测」或「从源码」。下面的 npm 和 Homebrew 章节描述的是发布后的安装方式。
+
+### 本地 `.tgz` 内测
+
+无需公开发布即可打包并安装自包含的 npm 测试包（内置 universal 原生二进制，默认 ad-hoc 签名以贴近外部用户环境）：
+
+```sh
+make npm-pack                              # 默认生成 dist/gemini-task-acp-0.0.0-dev.1.tgz
+npm i -g ./dist/gemini-task-acp-0.0.0-dev.1.tgz
+```
+
+可通过 `NPM_VERSION=<semver>` 指定测试版本号（不修改源码里的 `Product.version`）。
+
+### npm（发布后可用）
+
+需要 Node.js 18+。npm 包**自包含** macOS universal（`arm64` + `x64`）原生二进制（`vendor/gemini-task-acp`），**没有 `postinstall` 钩子或额外网络下载**，支持 `npm`、`npx` 和 `pnpm` 直接使用。命令本身是轻量 Node 包装，拉起包内 `vendor/gemini-task-acp` 并原样继承 stdio，ACP 帧仍在 stdin/stdout：
+
+```sh
+npm i -g gemini-task-acp
+npx gemini-task-acp
+npm update -g gemini-task-acp
+```
+
+首次 `npm publish` 之前请使用上方本地 `.tgz` 或下方源码构建。
+
+npm 包声明 `"os": ["darwin"]` 与 `"cpu": ["arm64", "x64"]`，非 macOS 平台安装会被包管理器拒绝；若绕过限制，包装脚本在非 darwin 上会以退出码 `1` 退出。设置环境变量 `GEMINI_TASK_ACP_BIN` 可覆盖包内二进制路径，指向本地自编二进制。
+
+### Homebrew（发布后可用）
+
+```sh
+brew install carleft/tap/gemini-task-acp
+brew upgrade gemini-task-acp
+```
+
+Homebrew formula 从公开的 GitHub Release 下载 `gemini-task-acp-v<version>-darwin-universal.tar.gz`，要求 macOS 14 (Sonoma) 或更新。在维护者创建公开 tap、配置 `HOMEBREW_TAP_REPO` 并发布稳定版之前，Homebrew 命令不可用；请使用本地 `.tgz` 或源码构建。
 
 ### 从源码
 
@@ -61,39 +99,16 @@ make test
 
 `make` 生成 `.build/gemini-task-acp`（按当前宿主机 macOS 目标编译，适合本机开发使用；若需构建固定 `-target *-apple-macosx14.0` 的 universal 发布归档，请使用下文的 `scripts/build-release.sh`）。设置 `GEMINI_TASK_ACP_CODESIGN_IDENTITY` 或 `make CODESIGN_IDENTITY=…` 时，`make` 会在编译后调用 `scripts/codesign-local.sh` 用本地 Code Signing 证书签名，减少 Keychain ACL 反复弹窗（见 [Keychain 与本地重编译](#keychain-codesign)）。`make test` 再编测试二进制并跑 `scripts/test_acp_mock.py`。`make restart` 编译后通过 `scripts/restart-gemini-task-acp.mjs` 重启 T3 的 `acpRegistry_acp` provider 并确认 ACP probe 成功（重启脚本需要 Node.js 22+）。`make clean` 删除 `.build/`。把 `.build/gemini-task-acp` 放到 `PATH` 后即可给客户端使用。
 
-### npm
+### 首次运行
 
-需要 Node.js 18+。`postinstall` 下载上述 tarball，优先用包内 `geminiTaskAcp.sha256` 做 SHA256 校验（`timingSafeEqual`）；包里没有 digest 时再拉取同名 `.sha256`。校验失败则安装失败。命令本身是 Node 包装，再拉起 `vendor/gemini-task-acp`，stdio 原样继承，ACP 帧仍在 stdin/stdout。
-
-```sh
-npm i -g gemini-task-acp
-npx gemini-task-acp
-npm update -g gemini-task-acp
-```
-
-npm 包的 `package.json` 声明 `"os": ["darwin"]`，在非 macOS 上安装会被 npm 拒绝；若绕过该限制，包装脚本在非 darwin 运行时会以退出码 `1` 退出。postinstall 在非 darwin 平台也会跳过下载。
-
-<details>
-<summary><strong>npm 包装与安装期变量</strong></summary>
-
-| 变量 | 作用 |
-| --- | --- |
-| `GEMINI_TASK_ACP_BIN` | 指向本地原生二进制，跳过 `vendor/` 里的那一份 |
-| `GEMINI_TASK_ACP_SKIP_DOWNLOAD` | 设为 `1` 时 postinstall 不下载 |
-| `GEMINI_TASK_ACP_RELEASE_BASE_URL` | 覆盖 GitHub release 目录（不含文件名）。明文 `http` 只接受显式 loopback |
-
-</details>
-
-### Homebrew
-
-```sh
-brew install carleft/tap/gemini-task-acp
-brew upgrade gemini-task-acp
-```
-
-`carleft/tap` 仅在维护者配置了 `HOMEBREW_TAP_REPO` 时可用。tap 未配置时，可直接用 GitHub Release 附件里的 `gemini-task-acp.rb` formula 安装。
-
-Formula 要求 macOS Sonoma 或更新。装好后按 caveats 给辅助功能授权，再跑 `gemini-task-acp doctor`。
+1. **辅助功能权限（授权给宿主应用）：** 打开「系统设置 → 隐私与安全性 → 辅助功能」，勾选**启动 `gemini-task-acp` 的宿主应用**，而不是 `gemini-task-acp` 二进制本身。例如：在 **T3 Code** 里接入时勾选 `T3 Code`；在 **终端 / iTerm2** 里手动运行 `doctor` 或调试时勾选对应的终端应用；在 **Zed** 里接入时勾选 `Zed`。
+2. **Keychain 授权：** 首次读取 `Gemini Safe Storage`（`Gemini Keys`）时 macOS 会弹出 Keychain 授权框，选择 **「始终允许」**，同一版本后续不再重复打断。
+3. **验证环境：**
+   ```sh
+   gemini-task-acp doctor
+   gemini-task-acp doctor --check-decrypt
+   ```
+   确认 `doctor` 报告里的「就绪」为「是」，且 `--check-decrypt` 返回退出码 `0`。
 
 <details>
 <summary><strong>发布维护（签名、公证、npm、Homebrew tap）</strong></summary>
@@ -105,14 +120,14 @@ scripts/build-release.sh --version <semver> [--arch arm64|x86_64|universal] \
   [--out-dir dist] [--sign-identity <id>] [--keychain <path>] [--dry-run]
 ```
 
-默认 `--arch universal`、`--out-dir dist`。`GEMINI_TASK_ACP_MACOS_TARGET` 覆盖 deployment target（默认 `14.0`）。产物是 `dist/gemini-task-acp-v<version>-darwin-<arch>.tar.gz` 和同名 `.sha256`。
+默认 `--arch universal`、`--out-dir dist`。`GEMINI_TASK_ACP_MACOS_TARGET` 覆盖 deployment target（默认 `14.0`）。未传入 `--sign-identity` 时，脚本会在 `lipo` 之后执行 ad-hoc 签名并附加统一 identifier（`com.github.carleft.gemini-task-acp`）。产物是 `dist/gemini-task-acp-v<version>-darwin-<arch>.tar.gz` 和同名 `.sha256`，归档内包含 `gemini-task-acp` 与 `LICENSE`。
 
-`scripts/render-packaging.py --version <semver> --sha256 <digest> --out <dir>` 渲染 npm 包和 Homebrew formula。GitHub Actions（[`.github/workflows/release.yml`](.github/workflows/release.yml)）在 `v*` tag 或手动 `workflow_dispatch` 时跑测试、调用上述脚本、发布 GitHub Release。签名、公证、npm、Homebrew tap 都是可选 secret；缺了仍会发布未签名的 Release，并跳过对应步骤：
+`scripts/render-packaging.py --version <semver> --sha256 <digest> --binary <path> --out <dir>` 会校验 `--binary` 是 `arm64` + `x86_64` 的已签名 Mach-O，并渲染**自包含** npm 包（把 `--binary` 复制到 `vendor/gemini-task-acp` 并设 `0755`，同时复制根 `LICENSE` 与 `README.md`，不含 `postinstall`）和 Homebrew formula。维护者用 `npx strict-git-repo release patch|minor|major` 发版；GitHub Actions（[`.github/workflows/release.yml`](https://github.com/carleft/gemini-task-acp/blob/main/.github/workflows/release.yml)）在生成的 `v*` tag 或手动 `workflow_dispatch` 时跑测试、构建 universal 归档、解出二进制传给 `render-packaging.py`、发布 GitHub Release。签名、公证、npm、Homebrew tap 都是可选 secret；缺了仍会发布 ad-hoc 签名的 Release，并跳过对应步骤：
 
-- 签名：`APPLE_DEVELOPER_ID_CERT_P12`、`APPLE_DEVELOPER_ID_CERT_PASSWORD`，可选 `APPLE_SIGNING_IDENTITY`
-- 公证：`APPLE_NOTARY_KEY` + `APPLE_NOTARY_KEY_ID` + `APPLE_NOTARY_ISSUER_ID`，或 `APPLE_NOTARY_APPLE_ID` + `APPLE_NOTARY_PASSWORD` + `APPLE_NOTARY_TEAM_ID`
-- npm：`NPM_TOKEN`。正式版用 `latest`，SemVer prerelease 用 dist-tag `next`
-- Homebrew：`HOMEBREW_TAP_TOKEN` 与 `HOMEBREW_TAP_REPO`。只有稳定版会推 formula；渲染后的 `gemini-task-acp.rb` 总会作为 Release 附件上传
+- 签名（可选）：`APPLE_DEVELOPER_ID_CERT_P12`、`APPLE_DEVELOPER_ID_CERT_PASSWORD`，可选 `APPLE_SIGNING_IDENTITY`
+- 公证（可选）：`APPLE_NOTARY_KEY` + `APPLE_NOTARY_KEY_ID` + `APPLE_NOTARY_ISSUER_ID`，或 `APPLE_NOTARY_APPLE_ID` + `APPLE_NOTARY_PASSWORD` + `APPLE_NOTARY_TEAM_ID`
+- npm：`NPM_TOKEN`。自包含发布，正式版用 `latest`，SemVer prerelease 用 dist-tag `next`
+- Homebrew：`HOMEBREW_TAP_TOKEN` 与 `HOMEBREW_TAP_REPO`。需要公开的 GitHub Release 资产供 `brew` 下载；只有稳定版会推 formula，渲染后的 `gemini-task-acp.rb` 总会作为 Release 附件上传
 
 </details>
 
@@ -146,7 +161,7 @@ flowchart LR
 | TurnPresenter | `BaseTurnPresenter` / `T3CodeTurnPresenter` | 把引擎事件映射为 ACP `session/update`（T3 与 generic 的分叉：thought / status / answer message id 与 f31 格式化） |
 | TurnExecutor | `AcpSessionServer.runTurn` | AX 发 prompt、驱动 poll 循环、写 `TurnLog` / `TurnTrace`、权限与取消 |
 
-**解密边界：** `SQLITE_OPEN_READONLY` + `?mode=ro`，`PRAGMA query_only = ON`；Keychain `Gemini Safe Storage` / `Gemini Keys` 只加载 **`key_id == 2`（USER_DATA）**，从不碰 `key_id == 1`（credentials）。内容稳定窗口由 `GEMINI_TASK_ACP_DB_SETTLE`（默认 2s）与 `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE`（默认 0.15s）控制。
+**解密边界：** `SQLITE_OPEN_READONLY` + `?mode=ro`，`PRAGMA query_only = ON`；Keychain `Gemini Safe Storage` / `Gemini Keys` 会将整个 `Gemini Keys` blob 读入内存，仅解析 **`key_id == 2`（USER_DATA）**、不提取也不使用 `key_id == 1`（credentials），并在使用后以 `memset_s` 清零缓冲。该解密与 protobuf 解析依赖 Gemini.app 私有本地格式，Gemini 更新后可能失效。内容稳定窗口由 `GEMINI_TASK_ACP_DB_SETTLE`（默认 2s）与 `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE`（默认 0.15s）控制。
 
 **流式：** `StreamingDiffEngine` 以完整行为单位向客户端增量输出，避免 Gemini 流式改写尾部列表/围栏时整段 reflow；完成、审批、停止等信号会立即 flush 尾部缓冲。
 
@@ -166,7 +181,7 @@ flowchart LR
 
 `AcpSessionServer` 在 `initialize` 之后处理 `session/new`、`session/prompt`、`session/resume`、`session/list`、`session/set_title`、`session/set_config_option`、`session/close`、模型切换和 `session/cancel`；`session/set_mode` 忽略并原样回显。`session/load` 关闭（`loadSession: false`），已有会话用 `session/resume`。会话表写在 `SessionStore` 的 `sessions.json`（含向后兼容的 `threadId` 与 `clientKind` 字段）；写入通过同目录 `sessions.lock` 的 POSIX `flock` 串行化，并在锁内重新读取磁盘后合并写回。`session/close` 默认自动删除已关闭的 T3 子任务对话（`GEMINI_TASK_ACP_DELETE_ON_CLOSE=delegated`）并清理空壳记录，同时保留主对话记录供 `session/resume` 使用；删除失败时保留记录交由 `gc-chats` 扫尾，不令 `session/close` 报错。`session/set_title` 只更新本地会话标题，不改 Gemini 侧栏。同一时刻只有一个 turn 占用 Gemini 的前台窗口。建议在没有活跃任务时执行 `gemini-task-acp gc-chats --apply`，避免与运行中的 ACP 进程争抢 `sessions.json` 和 Gemini 前台窗口。
 
-审批卡片的中英文文案录在 [`docs/gemini-ui-catalog.md`](docs/gemini-ui-catalog.md)，运行时匹配在 `GeminiUICatalog`。
+审批卡片的中英文文案录在 [`docs/gemini-ui-catalog.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/gemini-ui-catalog.md)，运行时匹配在 `GeminiUICatalog`。
 
 <a id="clients"></a>
 ## 接入指南
@@ -333,7 +348,7 @@ JSON 字段包括 `ok`、`ready`、`accessibilityTrusted`、`geminiInstalled`、
 
 首次解密需 macOS 弹出 **Keychain** 访问 `Gemini Safe Storage`（`Gemini Keys`）。建议在对话框选 **「始终允许」**，避免每个 turn 都打断。
 
-二进制路径或签名在变时会重新触发 ACL——常见场景包括 Homebrew Cellar 升级、`npx` / `pnpm` 换新 vendor、或未签名的 ad-hoc `make` 重编译（每次 `cdhash` 不同）。
+二进制路径或签名在变时会重新触发 ACL——常见场景包括 Homebrew Cellar 升级、`npx` / `pnpm` 换新 vendor、或仅 ad-hoc 签名的 `make` 重编译（每次 `cdhash` 不同）。
 
 macOS Keychain 会同时检查 **Designated Requirement** 和 **Partition ID**。自签证书只能稳定 DR，`TeamIdentifier=not set` 时 Partition ID 仍会退回每次变化的 `cdhash`；Xcode 提供的 **Apple Development** 证书（免费 Apple ID 也可以）带有稳定 `teamid:`，才能真正避免每次重编译都弹窗：
 
@@ -352,20 +367,16 @@ ACP 回合在等待用户授权 Keychain 时，会通过 `session/update` 的 `a
 
 无交互环境（探针 / CI）可设 `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0` 或 `probe-db --no-interaction`；此时需已用「始终允许」授过权。
 
-### Gatekeeper 与隔离属性
+### Gatekeeper 与未公证构建
 
-`com.apple.quarantine` 主要影响从浏览器手动下载的归档（或未经公证的 Release）；npm 通过 Node `https.get` 下载的二进制通常不带该属性，可用 `xattr` 确认。若原生文件带有隔离属性，去掉它：
+建议通过 **npm** 或 **Homebrew** 安装，而不是用浏览器手动下载未公证的归档（浏览器下载的文件会带 `com.apple.quarantine` 隔离属性）。
 
-```sh
-xattr -dr com.apple.quarantine /path/to/gemini-task-acp
-```
+在未使用 Apple Developer ID 签名与公证的情况下，发布包里的二进制采用 ad-hoc 签名：每个新版本的二进制哈希（`cdhash`）不同，因此升级到新版本后 Keychain 会重新弹一次访问授权；在同一版本上点击一次 **「始终允许」** 后，该版本后续不再弹窗。
 
-Homebrew 与 `make` 的产物就是这个原生文件。npm 的 `gemini-task-acp` 命令是 Node 包装，隔离属性在包装包里的 `vendor/gemini-task-acp` 上。已签名并公证的 Release 通常不需要这一步。
+### 辅助功能授权与升级
 
-### 辅助功能在升级后失效
-
-> [!WARNING]
-> 辅助功能授权跟二进制的签名绑定。覆盖安装、`npm update` 或换一份未签名构建之后，系统设置里可能要重新勾选宿主应用：系统设置 → 隐私与安全性 → 辅助功能。勾的是启动本进程的那个应用（终端、Zed、T3 Code 或 Node）。
+> [!NOTE]
+> macOS 的 TCC 辅助功能权限绑定的是**启动 `gemini-task-acp` 的宿主应用**（例如 T3 Code、终端、Zed），而不是 `gemini-task-acp` 二进制本身。升级 `gemini-task-acp`（如 `npm update`、`brew upgrade` 或重新编译）**不会**让宿主应用的辅助功能权限失效；升级影响的是上文提到的 **Keychain ACL**。只有在宿主应用自身重装/更新签名，或更换了另一个宿主启动时，才需要在「系统设置 → 隐私与安全性 → 辅助功能」里重新确认对应宿主应用的勾选状态。
 
 <details>
 <summary><strong>锁屏、休眠、未登录</strong></summary>
@@ -373,3 +384,7 @@ Homebrew 与 `make` 的产物就是这个原生文件。npm 的 `gemini-task-acp
 `doctor` 会报告锁屏和显示器休眠。锁屏时 WindowServer 不把主窗口交给辅助功能；显示器休眠时主窗口暂时不可读。Gemini 停在登录窗口时，报告写「未登录」：先在 Gemini.app 里登录。本程序不会替你打开 Gemini。
 
 </details>
+
+## 许可证
+
+本项目采用 [MIT License](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE)，`Copyright (c) 2026 Carl Zuo`。
