@@ -280,16 +280,26 @@ final class DBConsentCardTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        let driver = try String(
-            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Driver/GeminiAXDriver.swift"),
+        let driverDir = root.appendingPathComponent("Sources/GeminiTaskACPKit/Driver")
+        let driverFiles = try FileManager.default.contentsOfDirectory(atPath: driverDir.path)
+            .filter { $0.hasSuffix(".swift") }
+            .sorted()
+        XCTAssertFalse(driverFiles.isEmpty, "Driver source files missing")
+        XCTAssertTrue(driverFiles.contains("GeminiAXDriver+Observation.swift"), "GeminiAXDriver+Observation.swift missing")
+        XCTAssertTrue(driverFiles.contains("GeminiAXCache.swift"), "GeminiAXCache.swift missing")
+        for file in driverFiles {
+            let source = try String(contentsOf: driverDir.appendingPathComponent(file), encoding: .utf8)
+            XCTAssertFalse(source.contains("approvalForConsentBlock"), "DB polling must not read AX consent cards (\(file))")
+        }
+        let observationDriver = try String(
+            contentsOf: driverDir.appendingPathComponent("GeminiAXDriver+Observation.swift"),
             encoding: .utf8
         )
-        XCTAssertFalse(driver.contains("approvalForConsentBlock"), "DB polling must not read AX consent cards")
-        guard let start = driver.range(of: "func observationImpl(chatUUID: String)") else {
+        guard let start = observationDriver.range(of: "func observationImpl(chatUUID: String)") else {
             TestLog.fail("observationImpl missing")
             return
         }
-        let rest = driver[start.lowerBound...]
+        let rest = observationDriver[start.lowerBound...]
         let nextFunc = rest.range(of: "\n    func ")?.lowerBound
         let end = nextFunc ?? rest.endIndex
         let body = String(rest[..<end])
@@ -425,10 +435,10 @@ final class DBConsentCardTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         guard let source = try? String(
-            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Storage/ChatMessageDecryptor.swift"),
+            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Storage/DBReplySnapshotCombiner.swift"),
             encoding: .utf8
         ) else {
-            TestLog.fail("ChatMessageDecryptor source missing")
+            TestLog.fail("DBReplySnapshotCombiner source missing")
             return
         }
         XCTAssertTrue(source.contains("remyTaskComplete: latest.remyTaskComplete"), source)

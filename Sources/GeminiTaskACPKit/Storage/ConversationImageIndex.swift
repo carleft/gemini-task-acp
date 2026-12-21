@@ -1,0 +1,167 @@
+import Foundation
+
+/// Builds conversation-order image layout indices from assistant message metadata and decrypted rows.
+struct ConversationImageIndex {
+    private let chatStore: PersistentChatStore
+
+    init(chatStore: PersistentChatStore) {
+        self.chatStore = chatStore
+    }
+
+    /// Locates one generated image in conversation order using the `(pk, opt)` decode cache.
+    /// Fails closed (`nil`) when any assistant row in the chat cannot be decrypted.
+    func computeImageAddress(
+        chatUUID: String,
+        messagePK: Int64,
+        imageSlotKey: String,
+        onBeforeDecode: () -> Void,
+        decodeRow: (MessageMeta, String, EncryptedAssistantRow) -> CachedDecodedRow?
+    ) -> DBImageAddress? {
+        guard let layout = conversationImageLayout(
+            chatUUID: chatUUID,
+            onBeforeDecode: onBeforeDecode,
+            decodeRow: decodeRow
+        ) else {
+            return nil
+        }
+        guard let turn = layout.turns.first(where: { $0.pk == messagePK }) else { return nil }
+        let needle = imageSlotKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return nil }
+        guard let imageIndex = turn.images.firstIndex(where: { image in
+            image.slotKey == needle || image.dedupKey == needle || image.localSlotKey == needle
+        }) else {
+            return nil
+        }
+        return DBImageAddress(
+            chatUUID: chatUUID,
+            messagePK: messagePK,
+            messageUUID: turn.messageUUID,
+            messageIndex: turn.messageIndex,
+            assistantTurnOrdinal: turn.ordinal,
+            totalAssistantTurnsInChat: layout.turns.count,
+            imageIndexInMessage: imageIndex,
+            messageImageCount: turn.images.count,
+            conversationImageIndex: turn.conversationImageOffset + imageIndex,
+            totalConversationImages: layout.totalImages
+        )
+    }
+
+    /// Counts generated images on assistant rows in `chatUUID`.
+    /// When `upToInclusivePK` is set, only rows with `Z_PK <= upToInclusivePK` are counted.
+    /// Fails closed when any required assistant row cannot be decrypted.
+    func conversationImageCount(
+        chatUUID: String,
+        upToInclusivePK: Int64?,
+        onBeforeDecode: () -> Void,
+        decodeRow: (MessageMeta, String, EncryptedAssistantRow) -> CachedDecodedRow?
+    ) -> Int? {
+        guard let layout = conversationImageLayout(
+            chatUUID: chatUUID,
+            onBeforeDecode: onBeforeDecode,
+            decodeRow: decodeRow
+        ) else {
+            return nil
+        }
+        guard let upToInclusivePK else { return layout.totalImages }
+        let baselineIndex = layout.turns.first(where: { $0.pk == upToInclusivePK })?.messageIndex
+        return layout.turns
+            .filter { turn in
+                if let baselineIndex {
+                    return turn.messageIndex < baselineIndex
+                        || (turn.messageIndex == baselineIndex && turn.pk <= upToInclusivePK)
+                }
+                return turn.pk <= upToInclusivePK
+            }
+            .reduce(0) { $0 + $1.images.count }
+    }
+
+    private struct ConversationImageTurn {
+        var pk: Int64
+        var ordinal: Int
+        var messageIndex: Int
+        var messageUUID: String
+        var images: [DecodedGeneratedImage]
+        var conversationImageOffset: Int
+    }
+
+    private struct ConversationImageLayout {
+        var turns: [ConversationImageTurn]
+        var totalImages: Int
+    }
+
+    private func conversationImageLayout(
+        chatUUID: String,
+        onBeforeDecode: () -> Void,
+        decodeRow: (MessageMeta, String, EncryptedAssistantRow) -> CachedDecodedRow?
+    ) -> ConversationImageLayout? {
+        guard !chatUUID.isEmpty else { return nil }
+        do {
+            guard let metas = try chatStore.withReader({ reader in
+                try reader.allMessageMetas(chatUUID: chatUUID)
+            }) else {
+                return nil
+            }
+            onBeforeDecode()
+            let assistant = collapsedAssistantMetas(metas.filter { !$0.isUser })
+            var encryptedRows: [Int64: EncryptedAssistantRow]?
+            do {
+                try chatStore.withReader { reader in
+                    var map: [Int64: EncryptedAssistantRow] = [:]
+                    for meta in assistant {
+                        guard let row = try reader.encryptedAssistantRow(pk: meta.pk) else {
+                            encryptedRows = nil
+                            return
+                        }
+                        map[meta.pk] = row
+                    }
+                    encryptedRows = map
+                }
+            } catch {
+                return nil
+            }
+            guard let encryptedRows else { return nil }
+            var turns: [ConversationImageTurn] = []
+            var offset = 0
+            for (ordinal, meta) in assistant.enumerated() {
+                guard let encrypted = encryptedRows[meta.pk],
+                      let row = decodeRow(meta, chatUUID, encrypted) else {
+                    return nil
+                }
+                turns.append(
+                    ConversationImageTurn(
+                        pk: meta.pk,
+                        ordinal: ordinal,
+                        messageIndex: meta.messageIndex,
+                        messageUUID: row.messageUUID.isEmpty ? meta.messageUUID : row.messageUUID,
+                        images: row.generatedImages,
+                        conversationImageOffset: offset
+                    )
+                )
+                offset += row.generatedImages.count
+            }
+            return ConversationImageLayout(turns: turns, totalImages: offset)
+        } catch {
+            return nil
+        }
+    }
+
+    private func collapsedAssistantMetas(_ rows: [MessageMeta]) -> [MessageMeta] {
+        var bestByKey: [String: MessageMeta] = [:]
+        for meta in rows {
+            let uuid = meta.messageUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = uuid.isEmpty ? "idx:\(meta.messageIndex)" : "uuid:\(uuid)"
+            if let existing = bestByKey[key] {
+                if meta.pk > existing.pk || (meta.pk == existing.pk && meta.opt > existing.opt) {
+                    bestByKey[key] = meta
+                }
+            } else {
+                bestByKey[key] = meta
+            }
+        }
+        return bestByKey.values.sorted {
+            $0.messageIndex != $1.messageIndex
+                ? $0.messageIndex < $1.messageIndex
+                : $0.pk < $1.pk
+        }
+    }
+}

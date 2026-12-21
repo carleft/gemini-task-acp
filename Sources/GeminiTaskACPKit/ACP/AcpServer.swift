@@ -178,7 +178,7 @@ final class AcpSessionServer {
             keychainNoticeMessageId = messageId
             lock.unlock()
             StderrLog.write("keychain_access wait sessionId=\(sessionId) messageId=\(messageId)")
-            emit(
+            turnExecutor.emit(
                 sessionId: sessionId,
                 kind: "agent_message_chunk",
                 text: "正在等待你授予 Keychain 访问权限（Gemini Safe Storage）。请在系统弹窗中选择“始终允许”，授权后会自动继续。",
@@ -194,7 +194,7 @@ final class AcpSessionServer {
             guard let sessionId, let messageId else { return }
             let granted = phase == .authorized
             StderrLog.write("keychain_access resolved=\(granted ? "authorized" : "denied") sessionId=\(sessionId) messageId=\(messageId)")
-            emit(
+            turnExecutor.emit(
                 sessionId: sessionId,
                 kind: "agent_message_chunk",
                 text: granted
@@ -736,7 +736,6 @@ final class AcpSessionServer {
 
 extension AcpSessionServer: TurnExecutionHost {
     typealias TurnOutcome = TurnExecutor.TurnOutcome
-    typealias PermissionChoice = TurnExecutor.PermissionChoice
 
     func beginTurnLifecycle(sessionId: String) {
         lock.lock()
@@ -783,69 +782,6 @@ extension AcpSessionServer: TurnExecutionHost {
             attachments: attachments,
             unhandledPromptBlocks: unhandledPromptBlocks,
             approvalClickRetryPolicy: approvalClickRetryPolicy
-        )
-    }
-
-    static func timeoutLabel(_ seconds: TimeInterval) -> String {
-        TurnExecutor.timeoutLabel(seconds)
-    }
-
-    func pollTimeout(for sample: TurnObservation) -> TimeInterval {
-        turnExecutor.pollTimeout(for: sample)
-    }
-
-    func requestPermission(
-        sessionId: String,
-        approval: ApprovalRequest,
-        turnId: String,
-        obsSeq: Int,
-        trace: TurnTrace? = nil
-    ) -> PermissionChoice {
-        turnExecutor.requestPermission(
-            sessionId: sessionId,
-            approval: approval,
-            turnId: turnId,
-            obsSeq: obsSeq,
-            trace: trace
-        )
-    }
-
-    func needsReconcile(_ update: StreamUpdate) -> Bool {
-        turnExecutor.needsReconcile(update)
-    }
-
-    func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) {
-        turnExecutor.emit(sessionId: sessionId, kind: kind, text: text, messageId: messageId)
-    }
-
-    func emitToolCall(
-        sessionId: String,
-        toolCallId: String,
-        title: String,
-        kind: String,
-        status: String,
-        isUpdate: Bool,
-        rawInput: [String: String],
-        contentText: String?
-    ) {
-        turnExecutor.emitToolCall(
-            sessionId: sessionId,
-            toolCallId: toolCallId,
-            title: title,
-            kind: kind,
-            status: status,
-            isUpdate: isUpdate,
-            rawInput: rawInput,
-            contentText: contentText
-        )
-    }
-
-    func emitImageBlock(sessionId: String, dataBase64: String, mimeType: String, messageId: String?) {
-        turnExecutor.emitImageBlock(
-            sessionId: sessionId,
-            dataBase64: dataBase64,
-            mimeType: mimeType,
-            messageId: messageId
         )
     }
 }
