@@ -8,38 +8,38 @@ TESTS := $(shell find Tests -name '*.swift' | sort)
 OUT := .build/gemini-task-acp
 TEST_BIN := .build/gemini-task-acp-tests
 CODESIGN_IDENTITY ?= $(GEMINI_TASK_ACP_CODESIGN_IDENTITY)
+ifeq ($(strip $(CODESIGN_IDENTITY)),)
+CODESIGN_IDENTITY := $(strip $(GEMINI_TASK_ACP_CODESIGN_IDENTITY))
+endif
 RESTART_SCRIPT := scripts/restart-gemini-task-acp.mjs
 T3_PORT ?= 3773
 
-.PHONY: all test restart clean inspect inspect-cli inspect-follow trace-on trace-off trace-clear inspect-trace inspect-trace-follow
+.PHONY: all sign test restart clean inspect inspect-cli inspect-follow trace-on trace-off trace-clear inspect-trace inspect-trace-follow
 
-all: $(OUT)
+all: sign
 
 $(OUT): $(KIT) $(APP)
 	mkdir -p .build
 	$(SWIFT) -O -swift-version 5 -framework Cocoa -framework ApplicationServices -framework Security -framework LocalAuthentication -lsqlite3 $(KIT) $(APP) -o $(OUT)
+
+sign: $(OUT)
 ifneq ($(strip $(CODESIGN_IDENTITY)),)
-	./scripts/codesign-local.sh --binary $(OUT) --identity "$(CODESIGN_IDENTITY)"
+	./scripts/codesign-local.sh --ensure --binary "$(OUT)" --identity "$(CODESIGN_IDENTITY)"
+else
+	@if codesign -dvv "$(OUT)" 2>&1 | grep -q '^Signature=adhoc'; then \
+		echo "warning: CODESIGN_IDENTITY is empty; $(OUT) is ad-hoc signed (Keychain will re-prompt after each rebuild)" >&2; \
+	fi
 endif
 
 $(TEST_BIN): $(KIT) $(TESTS)
 	mkdir -p .build
 	$(SWIFT) -swift-version 5 -framework Cocoa -framework ApplicationServices -framework Security -framework LocalAuthentication -lsqlite3 $(KIT) $(TESTS) -o $(TEST_BIN)
 
-test: $(OUT) $(TEST_BIN)
+test: sign $(TEST_BIN)
 	$(TEST_BIN)
 	python3 scripts/test_acp_mock.py
 
-restart: $(OUT)
-ifneq ($(strip $(CODESIGN_IDENTITY)),)
-	@if ! codesign -dvv "$(OUT)" 2>&1 | grep -qxF -- "Authority=$(CODESIGN_IDENTITY)"; then \
-		./scripts/codesign-local.sh --binary "$(OUT)" --identity "$(CODESIGN_IDENTITY)"; \
-	fi
-else
-	@if codesign -dvv "$(OUT)" 2>&1 | grep -q '^Signature=adhoc'; then \
-		echo "warning: CODESIGN_IDENTITY is empty; restarting with an ad-hoc signed binary (Keychain may prompt)" >&2; \
-	fi
-endif
+restart: sign
 	./$(RESTART_SCRIPT) --port "$(or $(strip $(T3_PORT)),3773)"
 
 clean:
