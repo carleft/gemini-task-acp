@@ -351,6 +351,65 @@ enum GeminiUICatalog {
         return labels.contains(foldedTitle) || labels.contains(foldedDescription)
     }
 
+    static func isDeleteMenuItem(identifier: String = "", title: String, description: String = "") -> Bool {
+        let cleanID = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanID.isEmpty && cleanID != "performAction" {
+            return false
+        }
+        let cleanTitle = stripUnicodeBidiFormatting(title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDesc = stripUnicodeBidiFormatting(description).trimmingCharacters(in: .whitespacesAndNewlines)
+        let foldedTitle = cleanTitle.lowercased()
+        let foldedDesc = cleanDesc.lowercased()
+        return foldedTitle == "delete" || cleanTitle == "删除"
+            || foldedDesc == "delete" || cleanDesc == "删除"
+    }
+
+    static func isDeleteConfirmSheetTitle(_ text: String) -> Bool {
+        let cleaned = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty { return false }
+        let folded = cleaned.lowercased()
+        let english: Set<String> = [
+            "delete this chat?",
+            "delete this task?",
+            "delete chat?",
+            "delete task?",
+        ]
+        if english.contains(folded) { return true }
+        let normalizedZh = cleaned.replacingOccurrences(of: "?", with: "？")
+        let chinese: Set<String> = [
+            "要删除此对话吗？",
+            "要删除此任务吗？",
+            "删除此对话？",
+            "删除此任务？",
+        ]
+        return chinese.contains(normalizedZh)
+    }
+
+    static func isDeleteCancelButton(identifier: String, title: String, description: String) -> Bool {
+        let id = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if id == "action-button-2" || id == "tab_stop_cancel" || id == "tab_stop_取消" {
+            return true
+        }
+        let cleanTitle = stripButtonShortcut(title).lowercased()
+        let cleanDesc = stripButtonShortcut(description).lowercased()
+        return cleanTitle == "cancel" || cleanTitle == "取消"
+            || cleanDesc == "cancel" || cleanDesc == "取消"
+    }
+
+    static func isDeleteConfirmButton(identifier: String, title: String, description: String) -> Bool {
+        if isDeleteCancelButton(identifier: identifier, title: title, description: description) {
+            return false
+        }
+        let id = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if id == "action-button-1" {
+            return true
+        }
+        let cleanTitle = stripButtonShortcut(title).lowercased()
+        let cleanDesc = stripButtonShortcut(description).lowercased()
+        return cleanTitle == "delete" || cleanTitle == "删除"
+            || cleanDesc == "delete" || cleanDesc == "删除"
+    }
+
     static func isAttachmentPreviewLabel(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let folded = trimmed.lowercased()

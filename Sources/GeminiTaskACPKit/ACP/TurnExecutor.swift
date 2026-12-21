@@ -68,13 +68,14 @@ extension AcpSessionServer {
                 runningSessionId = nil
             }
             let pendingRelease = releaseAfterTurn.remove(record.sessionId) != nil
+            let hasPendingClose = pendingCloseSessions.contains(record.sessionId)
             let tracked = turnChatUUIDs[record.sessionId] ?? ""
-            if pendingRelease {
+            if pendingRelease && !hasPendingClose {
                 turnChatUUIDs[record.sessionId] = nil
             }
             lock.unlock()
             driver.endObservation()
-            if pendingRelease {
+            if pendingRelease && !hasPendingClose {
                 let chat = tracked.isEmpty ? record.chatUUID : tracked
                 if !chat.isEmpty {
                     driver.releaseSession(chatUUID: chat)
@@ -88,12 +89,12 @@ extension AcpSessionServer {
         let selected = adapter ?? currentAdapter()
         let scratchFirstTurn = firstTurn && selected.isFolderlessSession(
             cwd: stored.cwd,
-            environment: ProcessInfo.processInfo.environment,
+            environment: runtimeEnvironment,
             home: NSHomeDirectory()
         )
         let preparedText = selected.preparePrompt(text)
         let prompt = firstTurn && !scratchFirstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(preparedText)" : preparedText
-        let environment = ProcessInfo.processInfo.environment
+        let environment = runtimeEnvironment
         let turnId = String(UUID().uuidString.prefix(8)).lowercased()
         let replySource = "db"
         let trace = TurnTrace()

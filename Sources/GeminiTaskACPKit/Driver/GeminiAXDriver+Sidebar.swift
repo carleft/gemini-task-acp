@@ -4,6 +4,28 @@ import Darwin
 import Foundation
 
 extension LiveGeminiAXDriver {
+    func cappedWait(_ cap: TimeInterval, deadline: CFAbsoluteTime?) -> TimeInterval {
+        guard let deadline else { return cap }
+        return max(0, min(cap, deadline - CFAbsoluteTimeGetCurrent()))
+    }
+
+    func deadlineExpired(_ deadline: CFAbsoluteTime?) -> Bool {
+        guard let deadline else { return false }
+        return CFAbsoluteTimeGetCurrent() >= deadline
+    }
+
+    func sleepCapped(_ seconds: TimeInterval, deadline: CFAbsoluteTime?) {
+        let wait: TimeInterval
+        if let deadline {
+            wait = min(seconds, max(0, deadline - CFAbsoluteTimeGetCurrent()))
+        } else {
+            wait = seconds
+        }
+        if wait > 0 {
+            usleep(useconds_t((wait * 1_000_000).rounded()))
+        }
+    }
+
     struct ScrollSearch {
         var item: AXUIElement?
         var scrolled: Bool
@@ -117,7 +139,11 @@ extension LiveGeminiAXDriver {
         cache.selectedSidebarButton = chosen.button
         return SidebarLocate.matchesAny(chosen.chatUUID, candidateIDs: candidateIDs)
     }
-    func findConversation(_ chatUUID: String, application: AXUIElement) -> ScrollSearch {
+    func findConversation(
+        _ chatUUID: String,
+        application: AXUIElement,
+        deadline: CFAbsoluteTime? = nil
+    ) -> ScrollSearch {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let locate = resolveLocateContext(chatUUID)
         var result = ScrollSearch(
@@ -150,6 +176,10 @@ extension LiveGeminiAXDriver {
         guard var window = GeminiAX.mainWindow(in: application) else {
             return result
         }
+        if deadlineExpired(deadline) {
+            result.hitTier = "deadline_exceeded"
+            return result
+        }
         result.sidebarWasCollapsed = isSidebarCollapsed(window)
         if isSelectedChat(
             candidateIDs: locate.candidateIDs,
@@ -169,11 +199,14 @@ extension LiveGeminiAXDriver {
             return result
         }
         if result.sidebarWasCollapsed {
-            _ = expandSidebar(application: application, window: window)
+            _ = expandSidebar(application: application, window: window, deadline: deadline)
             cache.sidebarContainer = nil
-            _ = waitUntil(1.5, intervalUs: 40_000) {
-                guard let current = GeminiAX.mainWindow(in: application) else { return false }
-                return !self.isSidebarCollapsed(current)
+            let expandWait = cappedWait(1.5, deadline: deadline)
+            if expandWait > 0 {
+                _ = waitUntil(expandWait, intervalUs: 40_000) {
+                    guard let current = GeminiAX.mainWindow(in: application) else { return false }
+                    return !self.isSidebarCollapsed(current)
+                }
             }
             if let current = GeminiAX.mainWindow(in: application) {
                 window = current
@@ -199,14 +232,15 @@ extension LiveGeminiAXDriver {
         }
         let before = sidebarScroll(window)
         result.before = before
-        if let rank = locate.rank, locate.total > 0, before != nil {
+        if let rank = locate.rank, locate.total > 0, before != nil, !deadlineExpired(deadline) {
             let estimated = SidebarLocate.estimatedScroll(rank: rank, total: locate.total)
             let probes = SidebarLocate.anchorProbes(estimated: estimated)
             if let hit = scrollAndFind(
                 application: application,
                 candidateIDs: locate.candidateIDs,
                 targets: probes,
-                origin: before
+                origin: before,
+                deadline: deadline
             ) {
                 result.item = hit.item
                 result.scrolled = hit.scrolled
@@ -215,11 +249,13 @@ extension LiveGeminiAXDriver {
             }
             result.scrolled = true
         }
-        if let title = searchKeyword(chatUUID: chatUUID, candidateIDs: locate.candidateIDs), !title.isEmpty {
+        if !deadlineExpired(deadline),
+           let title = searchKeyword(chatUUID: chatUUID, candidateIDs: locate.candidateIDs), !title.isEmpty {
             if let jumped = jumpViaSearchSheet(
                 application: application,
                 candidateIDs: locate.candidateIDs,
-                keyword: title
+                keyword: title,
+                deadline: deadline
             ) {
                 result.item = jumped.item
                 result.switchedViaSearch = jumped.switched
@@ -228,13 +264,14 @@ extension LiveGeminiAXDriver {
                 return result
             }
         }
-        if before != nil {
+        if before != nil, !deadlineExpired(deadline) {
             let sweep = SidebarLocate.fullSweepTargets()
             if let hit = scrollAndFind(
                 application: application,
                 candidateIDs: locate.candidateIDs,
                 targets: sweep,
-                origin: before
+                origin: before,
+                deadline: deadline
             ) {
                 result.item = hit.item
                 result.scrolled = hit.scrolled
@@ -243,7 +280,7 @@ extension LiveGeminiAXDriver {
             }
             result.scrolled = true
         }
-        result.hitTier = "miss"
+        result.hitTier = deadlineExpired(deadline) ? "deadline_exceeded" : "miss"
         return result
     }
     func restoreScroll(application: AXUIElement, search: ScrollSearch) {
@@ -404,16 +441,23 @@ extension LiveGeminiAXDriver {
         return false
     }
 
-    func expandSidebar(application: AXUIElement, window: AXUIElement) -> Bool {
-        if let toggle = sidebarToggleButton(in: window), axPress(toggle) == .success {
+    func expandSidebar(
+        application: AXUIElement,
+        window: AXUIElement,
+        deadline: CFAbsoluteTime? = nil
+    ) -> Bool {
+        guard !deadlineExpired(deadline) else { return false }
+        if let toggle = sidebarToggleButton(in: window), !deadlineExpired(deadline), axPress(toggle) == .success {
             return true
         }
+        guard !deadlineExpired(deadline) else { return false }
         return pressMenuItem(
             application: application,
             path: [
                 ["View", "显示"],
                 ["Toggle Sidebar", "Show Sidebar", "切换边栏", "显示边栏", "打开/关闭边栏"],
-            ]
+            ],
+            deadline: deadline
         )
     }
 
@@ -434,11 +478,17 @@ extension LiveGeminiAXDriver {
         pressMenuItem(application: application, path: [titles])
     }
 
-    func pressMenuItem(application: AXUIElement, path: [[String]]) -> Bool {
+    func pressMenuItem(
+        application: AXUIElement,
+        path: [[String]],
+        deadline: CFAbsoluteTime? = nil
+    ) -> Bool {
+        guard !deadlineExpired(deadline) else { return false }
         guard let menuBar = axAttr(application, kAXMenuBarAttribute) else { return false }
         var searchRoot: AXUIElement = menuBar as! AXUIElement
         let maxDepth = path.count == 1 ? 5 : 8
         for (index, titles) in path.enumerated() {
+            if deadlineExpired(deadline) { return false }
             let wanted = Set(titles.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
             guard let item = axFind(searchRoot, maxDepth: index == 0 ? 5 : maxDepth, where: { element in
                 let title = axString(element, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -447,31 +497,39 @@ extension LiveGeminiAXDriver {
             let isLast = index == path.count - 1
             guard axPress(item) == .success else { return false }
             if isLast { return true }
-            usleep(80_000)
-            guard let menu = openedMenu(for: item, application: application) else { return false }
+            sleepCapped(0.08, deadline: deadline)
+            if deadlineExpired(deadline) { return false }
+            guard let menu = openedMenu(for: item, application: application, deadline: deadline) else { return false }
             searchRoot = menu
         }
         return false
     }
 
-    private func openedMenu(for item: AXUIElement, application: AXUIElement) -> AXUIElement? {
+    private func openedMenu(
+        for item: AXUIElement,
+        application: AXUIElement,
+        deadline: CFAbsoluteTime? = nil
+    ) -> AXUIElement? {
         if let child = axFind(item, maxDepth: 2, where: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
             return child
         }
         var found: AXUIElement?
-        _ = waitUntil(1.0, intervalUs: 25_000) {
-            if let menu = axFind(item, maxDepth: 3, where: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
-                found = menu
-                return true
+        let wait = cappedWait(1.0, deadline: deadline)
+        if wait > 0 {
+            _ = waitUntil(wait, intervalUs: 25_000) {
+                if let menu = axFind(item, maxDepth: 3, where: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
+                    found = menu
+                    return true
+                }
+                guard let window = GeminiAX.mainWindow(in: application) else { return false }
+                if let menu = axFind(window, maxDepth: 8, where: {
+                    axString($0, kAXRoleAttribute) == "AXMenu" && (axFrame($0)?.width ?? 0) > 1
+                }) {
+                    found = menu
+                    return true
+                }
+                return false
             }
-            guard let window = GeminiAX.mainWindow(in: application) else { return false }
-            if let menu = axFind(window, maxDepth: 8, where: {
-                axString($0, kAXRoleAttribute) == "AXMenu" && (axFrame($0)?.width ?? 0) > 1
-            }) {
-                found = menu
-                return true
-            }
-            return false
         }
         return found
     }
@@ -480,10 +538,12 @@ extension LiveGeminiAXDriver {
         application: AXUIElement,
         candidateIDs: Set<String>,
         targets: [Double],
-        origin: Double?
+        origin: Double?,
+        deadline: CFAbsoluteTime? = nil
     ) -> (item: AXUIElement, scrolled: Bool)? {
         var scrolled = false
         for target in targets {
+            if deadlineExpired(deadline) { break }
             if let origin, abs(origin - target) <= SidebarLocate.probeDedupeEpsilon,
                let window = GeminiAX.mainWindow(in: application),
                let found = sidebarButton(window, candidateIDs: candidateIDs) {
@@ -491,7 +551,7 @@ extension LiveGeminiAXDriver {
             }
             guard let current = GeminiAX.mainWindow(in: application), setSidebarScroll(current, target) else { break }
             scrolled = true
-            usleep(80_000)
+            sleepCapped(0.08, deadline: deadline)
             guard let after = GeminiAX.mainWindow(in: application) else { break }
             if let found = sidebarButton(after, candidateIDs: candidateIDs) {
                 return (found, true)
@@ -503,33 +563,47 @@ extension LiveGeminiAXDriver {
     func jumpViaSearchSheet(
         application: AXUIElement,
         candidateIDs: Set<String>,
-        keyword: String
+        keyword: String,
+        deadline: CFAbsoluteTime? = nil
     ) -> (item: AXUIElement?, switched: Bool)? {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        defer { closeSidebarSearch(application: application) }
-        guard openSidebarSearch(application: application) else { return nil }
+        guard !trimmed.isEmpty, !deadlineExpired(deadline) else { return nil }
+        defer { closeSidebarSearch(application: application, deadline: deadline) }
+        guard openSidebarSearch(application: application, deadline: deadline) else { return nil }
         var field: AXUIElement?
-        let appeared = waitUntil(1.5, intervalUs: 30_000) {
-            guard let sheet = self.sidebarSearchSheet(in: application) else { return false }
-            field = axFind(sheet, maxDepth: 8, where: {
-                axString($0, "AXIdentifier") == "gemini_search_text_field"
-            })
-            return field != nil
+        let appearWait = cappedWait(1.5, deadline: deadline)
+        var appeared = false
+        if appearWait > 0 {
+            appeared = waitUntil(appearWait, intervalUs: 30_000) {
+                guard let sheet = self.sidebarSearchSheet(in: application) else { return false }
+                field = axFind(sheet, maxDepth: 8, where: {
+                    axString($0, "AXIdentifier") == "gemini_search_text_field"
+                })
+                return field != nil
+            }
         }
         guard appeared, let field else { return nil }
         guard setSearchFieldValue(field, text: trimmed) else { return nil }
         var matched: AXUIElement?
-        let found = waitUntil(2.0, intervalUs: 40_000) {
-            guard let sheet = self.sidebarSearchSheet(in: application) else { return false }
-            matched = self.searchResultRow(in: sheet, candidateIDs: candidateIDs)
-            return matched != nil
+        let foundWait = cappedWait(2.0, deadline: deadline)
+        var found = false
+        if foundWait > 0 {
+            found = waitUntil(foundWait, intervalUs: 40_000) {
+                guard let sheet = self.sidebarSearchSheet(in: application) else { return false }
+                matched = self.searchResultRow(in: sheet, candidateIDs: candidateIDs)
+                return matched != nil
+            }
         }
         guard found, let row = matched else { return nil }
+        if deadlineExpired(deadline) { return nil }
         _ = axPress(row)
-        let switched = waitUntil(0.8, intervalUs: 50_000) {
-            guard let window = GeminiAX.mainWindow(in: application) else { return false }
-            return self.isSelectedChat(candidateIDs: candidateIDs, in: window)
+        let switchWait = cappedWait(0.8, deadline: deadline)
+        var switched = false
+        if switchWait > 0 {
+            switched = waitUntil(switchWait, intervalUs: 50_000) {
+                guard let window = GeminiAX.mainWindow(in: application) else { return false }
+                return self.isSelectedChat(candidateIDs: candidateIDs, in: window)
+            }
         }
         guard switched else { return nil }
         let window = GeminiAX.mainWindow(in: application)
@@ -550,46 +624,62 @@ extension LiveGeminiAXDriver {
         return matches()
     }
 
-    func openSidebarSearch(application: AXUIElement) -> Bool {
+    func openSidebarSearch(application: AXUIElement, deadline: CFAbsoluteTime? = nil) -> Bool {
         if sidebarSearchSheet(in: application) != nil { return true }
+        if deadlineExpired(deadline) { return false }
         var opened = false
         if let window = GeminiAX.mainWindow(in: application),
            let button = axFind(window, maxDepth: 10, where: {
                axString($0, "AXIdentifier") == "sidebar_header_search"
            }),
            axPress(button) == .success {
-            opened = waitUntil(1.5, intervalUs: 30_000) {
-                self.sidebarSearchSheet(in: application) != nil
+            let wait = cappedWait(1.5, deadline: deadline)
+            if wait > 0 {
+                opened = waitUntil(wait, intervalUs: 30_000) {
+                    self.sidebarSearchSheet(in: application) != nil
+                }
             }
         }
-        if !opened {
+        if !opened && !deadlineExpired(deadline) {
             guard pressMenuItem(
                 application: application,
                 path: [
                     ["Chats", "对话"],
                     ["Search", "搜索"],
-                ]
+                ],
+                deadline: deadline
             ) else { return false }
-            opened = waitUntil(1.5, intervalUs: 30_000) {
-                self.sidebarSearchSheet(in: application) != nil
+            let wait = cappedWait(1.5, deadline: deadline)
+            if wait > 0 {
+                opened = waitUntil(wait, intervalUs: 30_000) {
+                    self.sidebarSearchSheet(in: application) != nil
+                }
             }
         }
         return opened
     }
 
-    func closeSidebarSearch(application: AXUIElement) {
+    func closeSidebarSearch(application: AXUIElement, deadline: CFAbsoluteTime? = nil) {
         guard let sheet = sidebarSearchSheet(in: application) else { return }
         if let close = axFind(sheet, maxDepth: 8, where: {
             axString($0, "AXIdentifier") == "gemini_search_close_button"
         }), axPress(close) == .success {
-            let closed = waitUntil(0.8, intervalUs: 20_000) {
-                self.sidebarSearchSheet(in: application) == nil
+            let wait = cappedWait(0.8, deadline: deadline)
+            if wait > 0 {
+                let closed = waitUntil(wait, intervalUs: 20_000) {
+                    self.sidebarSearchSheet(in: application) == nil
+                }
+                if closed { return }
+            } else if sidebarSearchSheet(in: application) == nil {
+                return
             }
-            if closed { return }
         }
         _ = axCancel(sheet)
-        _ = waitUntil(0.8, intervalUs: 20_000) {
-            self.sidebarSearchSheet(in: application) == nil
+        let wait = cappedWait(0.8, deadline: deadline)
+        if wait > 0 {
+            _ = waitUntil(wait, intervalUs: 20_000) {
+                self.sidebarSearchSheet(in: application) == nil
+            }
         }
     }
 

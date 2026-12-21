@@ -18,6 +18,7 @@ struct EnvironmentReport: Equatable {
     var notes: [String] = []
     var replySourceMode: String = "db"
     var decryptCheck: DecryptCheckReport? = nil
+    var sessionCleanup: SessionCleanupReport? = nil
 
     var ready: Bool {
         accessibilityTrusted && geminiInstalled && geminiRunning && mainWindow
@@ -45,6 +46,7 @@ struct EnvironmentReport: Equatable {
             "notes": notes,
             "replySourceMode": replySourceMode,
             "decryptCheck": decryptCheck?.jsonObject() ?? NSNull(),
+            "sessionCleanup": sessionCleanup?.jsonObject() ?? NSNull(),
         ]
     }
 
@@ -70,6 +72,9 @@ struct EnvironmentReport: Equatable {
         ]
         if let decryptCheck {
             lines.append(decryptCheck.text())
+        }
+        if let sessionCleanup {
+            lines.append(sessionCleanup.text())
         }
         if let storeError, !storeError.isEmpty {
             lines.append("数据库错误: \(storeError)")

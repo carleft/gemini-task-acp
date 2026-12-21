@@ -127,6 +127,49 @@ final class FocusGuardTests {
         XCTAssertEqual(activated, 0)
     }
 
+    func testTemporaryActivationEnabledRestoresWhenGeminiStillFrontmost() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let guardr = FocusGuard(enabled: true)
+        var activated: [pid_t] = []
+        var lookups = 0
+        guardr.activatePIDHandler = { activated.append($0) }
+        guardr.frontmostPIDProvider = {
+            lookups += 1
+            return lookups == 1 ? prev : gemini
+        }
+        let value = guardr.withTemporaryActivation(geminiPID: gemini, label: "t", settleMs: 0) { 5 }
+        XCTAssertEqual(value, 5)
+        XCTAssertEqual(activated, [gemini, prev])
+    }
+
+    func testTemporaryActivationEnabledLeavesThirdAppAlone() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let third: pid_t = 99
+        let guardr = FocusGuard(enabled: true)
+        var activated: [pid_t] = []
+        var lookups = 0
+        guardr.activatePIDHandler = { activated.append($0) }
+        guardr.frontmostPIDProvider = {
+            lookups += 1
+            return lookups == 1 ? prev : third
+        }
+        guardr.withTemporaryActivation(geminiPID: gemini, label: "t", settleMs: 0) { }
+        XCTAssertEqual(activated, [gemini])
+    }
+
+    func testTemporaryActivationDisabledDoesNotRestore() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let guardr = FocusGuard(enabled: false)
+        var activated: [pid_t] = []
+        guardr.activatePIDHandler = { activated.append($0) }
+        guardr.frontmostPIDProvider = { prev }
+        guardr.withTemporaryActivation(geminiPID: gemini, label: "t", settleMs: 0) { }
+        XCTAssertEqual(activated, [gemini])
+    }
+
     func testStoreResolverUsesAliasAndOverride() {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
         let root = (home as NSString).appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini/user3")
@@ -176,6 +219,9 @@ final class FocusGuardTests {
         testFocusGuardRestoresWhenGeminiStealsFocus()
         testFocusGuardDoesNotRestoreWhenUserSwitchedToThirdApp()
         testFocusGuardDisabledDoesNothing()
+        testTemporaryActivationEnabledRestoresWhenGeminiStillFrontmost()
+        testTemporaryActivationEnabledLeavesThirdAppAlone()
+        testTemporaryActivationDisabledDoesNotRestore()
         testStoreResolverUsesAliasAndOverride()
         try testReaderJoinsRobinToChatUUIDWithoutBlob()
     }
