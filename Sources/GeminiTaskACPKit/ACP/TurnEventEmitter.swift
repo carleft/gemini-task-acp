@@ -1,0 +1,260 @@
+import Foundation
+
+struct TurnDispatchCounters {
+    var answerChunks = 0
+    var thoughtChunks = 0
+    var statusChunks = 0
+    var reflows = 0
+}
+
+/// Emits ACP `session/update` notifications and records presenter emit/drop decisions.
+struct TurnEventEmitter {
+    private let transport: AcpTransport
+    private let turnLog: TurnLog
+
+    init(transport: AcpTransport, turnLog: TurnLog) {
+        self.transport = transport
+        self.turnLog = turnLog
+    }
+
+    func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) {
+        var update: [String: Any] = [
+            "sessionUpdate": kind,
+            "content": [
+                "type": "text",
+                "text": text,
+            ],
+        ]
+        if let messageId, !messageId.isEmpty {
+            update["messageId"] = messageId
+        }
+        transport.notify(method: "session/update", params: [
+            "sessionId": sessionId,
+            "update": update,
+        ])
+    }
+
+    func emitToolCall(
+        sessionId: String,
+        toolCallId: String,
+        title: String,
+        kind: String,
+        status: String,
+        isUpdate: Bool,
+        rawInput: [String: String],
+        contentText: String?
+    ) {
+        var update: [String: Any] = [
+            "sessionUpdate": isUpdate ? "tool_call_update" : "tool_call",
+            "toolCallId": toolCallId,
+            "title": title,
+            "kind": kind,
+            "status": status,
+        ]
+        if !rawInput.isEmpty {
+            update["rawInput"] = rawInput
+        }
+        if let contentText, !contentText.isEmpty {
+            update["content"] = [
+                [
+                    "type": "content",
+                    "content": [
+                        "type": "text",
+                        "text": contentText,
+                    ],
+                ],
+            ]
+        }
+        transport.notify(method: "session/update", params: [
+            "sessionId": sessionId,
+            "update": update,
+        ])
+    }
+
+    func emitImageBlock(sessionId: String, dataBase64: String, mimeType: String, messageId: String?) {
+        var update: [String: Any] = [
+            "sessionUpdate": "agent_message_chunk",
+            "content": [
+                "type": "image",
+                "data": dataBase64,
+                "mimeType": mimeType,
+            ],
+        ]
+        if let messageId, !messageId.isEmpty {
+            update["messageId"] = messageId
+        }
+        transport.notify(method: "session/update", params: [
+            "sessionId": sessionId,
+            "update": update,
+        ])
+    }
+
+    func emitPresented(
+        _ presented: PresenterOutput,
+        presenterClientID: String,
+        sessionId: String,
+        turnId: String,
+        obsSeq: Int,
+        trace: TurnTrace,
+        counters: inout TurnDispatchCounters
+    ) {
+        var nextThoughtChunk = counters.thoughtChunks
+        var nextStatusChunk = counters.statusChunks
+        var nextAnswerChunk = counters.answerChunks
+        for decision in presented.decisions {
+            trace.recordPresenterDecision(decision, client: presenterClientID)
+            let source = decision.source?.rawValue ?? "-"
+            let messageId = decision.messageId.isEmpty ? "-" : decision.messageId
+            if decision.action == .emit {
+                let chunkIdx: Int
+                switch decision.stream {
+                case .thought:
+                    nextThoughtChunk += 1
+                    chunkIdx = nextThoughtChunk
+                case .status:
+                    nextStatusChunk += 1
+                    chunkIdx = nextStatusChunk
+                case .answer:
+                    nextAnswerChunk += 1
+                    chunkIdx = nextAnswerChunk
+                case .toolCall, .image:
+                    chunkIdx = 0
+                }
+                turnLog.layer(
+                    "presenter",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "presenter_emit",
+                    fields: "stream=\(decision.stream.rawValue) client=\(presenterClientID) messageId=\(messageId) textLen=\(decision.textLen) totalLen=\(decision.cumulativeLen) chunkIdx=\(chunkIdx) reflowed=\(decision.reflowed ? 1 : 0) source=\(source)"
+                )
+            } else {
+                var dropFields = "stream=\(decision.stream.rawValue) client=\(presenterClientID) reason=\(decision.reason) textLen=\(decision.textLen) source=\(source) messageId=\(messageId)"
+                if !decision.imageKey.isEmpty {
+                    dropFields += " imageKey=\(decision.imageKey)"
+                }
+                turnLog.layer(
+                    "presenter",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "presenter_drop",
+                    fields: dropFields
+                )
+            }
+        }
+        for event in presented.events {
+            switch event {
+            case .thought(let text, let messageId, let source, let cumulative):
+                emit(sessionId: sessionId, kind: "agent_thought_chunk", text: text, messageId: messageId)
+                if source == .f31 {
+                    counters.statusChunks += 1
+                    trace.statusChunks = counters.statusChunks
+                } else {
+                    counters.thoughtChunks += 1
+                    trace.thoughtChunks = counters.thoughtChunks
+                }
+                trace.recordAcpSend(
+                    kind: "agent_thought_chunk",
+                    text: text,
+                    messageId: messageId,
+                    source: source.rawValue,
+                    obsSeq: obsSeq,
+                    cumulativeLen: cumulative
+                )
+                turnLog.layer(
+                    "acp",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "acp_send",
+                    fields: "kind=agent_thought_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(cumulative) reflowed=0 source=\(source.rawValue)"
+                )
+            case .answer(let text, let messageId, let reflowed, let cumulative):
+                emit(sessionId: sessionId, kind: "agent_message_chunk", text: text, messageId: messageId)
+                counters.answerChunks += 1
+                trace.answerChunks = counters.answerChunks
+                if reflowed { trace.reflows += 1 }
+                trace.recordAcpSend(
+                    kind: "agent_message_chunk",
+                    text: text,
+                    reflowed: reflowed,
+                    messageId: messageId,
+                    obsSeq: obsSeq,
+                    cumulativeLen: cumulative
+                )
+                turnLog.layer(
+                    "acp",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "acp_send",
+                    fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(cumulative) reflowed=\(reflowed ? 1 : 0) source=-"
+                )
+            case .toolCall(let toolCallId, let title, let kind, let status, let isUpdate, let rawInput, let contentText, _):
+                emitToolCall(
+                    sessionId: sessionId,
+                    toolCallId: toolCallId,
+                    title: title,
+                    kind: kind,
+                    status: status,
+                    isUpdate: isUpdate,
+                    rawInput: rawInput,
+                    contentText: contentText
+                )
+                let suffix = toolCallId.count <= 6 ? toolCallId : String(toolCallId.suffix(6))
+                trace.recordToolCallSend(
+                    isUpdate: isUpdate,
+                    toolCallId: toolCallId,
+                    toolKind: kind,
+                    status: status,
+                    obsSeq: obsSeq
+                )
+                turnLog.layer(
+                    "acp",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "acp_send",
+                    fields: "kind=\(isUpdate ? "tool_call_update" : "tool_call") toolCallIdLen=\(toolCallId.count) toolCallIdSuffix=\(suffix) toolKind=\(kind) status=\(status) source=f31_tool"
+                )
+            case .richMedia(let text, let messageId, let source, let cumulative):
+                emit(sessionId: sessionId, kind: "agent_message_chunk", text: text, messageId: messageId)
+                trace.recordAcpSend(
+                    kind: "agent_message_chunk",
+                    text: text,
+                    messageId: messageId,
+                    source: source.rawValue,
+                    obsSeq: obsSeq,
+                    cumulativeLen: cumulative
+                )
+                turnLog.layer(
+                    "acp",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "acp_send",
+                    fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(cumulative) reflowed=0 source=\(source.rawValue)"
+                )
+            case .image(let markdownText, let imageDataBase64, let mimeType, let renderMode, let imageKey, let byteSize, let messageId, _):
+                if let imageDataBase64, let mimeType, renderMode == "acp_image_block" {
+                    emitImageBlock(sessionId: sessionId, dataBase64: imageDataBase64, mimeType: mimeType, messageId: messageId)
+                } else if let markdownText {
+                    emit(sessionId: sessionId, kind: "agent_message_chunk", text: markdownText, messageId: messageId)
+                }
+                trace.recordImageSend(
+                    renderMode: renderMode,
+                    mimeType: mimeType,
+                    byteSize: byteSize,
+                    imageKey: imageKey,
+                    obsSeq: obsSeq,
+                    markdownLen: markdownText?.count ?? 0,
+                    messageId: messageId
+                )
+                turnLog.layer(
+                    "acp",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "acp_send",
+                    fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(markdownText?.count ?? 0) mimeType=\(mimeType ?? "-") byteSize=\(byteSize) imageKey=\(imageKey) renderMode=\(renderMode) source=image"
+                )
+            case .permissionRequest:
+                break
+            }
+        }
+    }
+}
