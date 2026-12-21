@@ -102,16 +102,6 @@ enum FolderAuthResolver {
         return paths.sorted()
     }
 
-    /// T3 Code's "no project" (scratch) sessions get a temporary cwd under
-    /// `<T3CODE_HOME>/scratch/<date>-<slug>`.
-    static func isT3ScratchDirectory(
-        _ cwd: String,
-        home: String = NSHomeDirectory(),
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
-        ScratchDirectoryMatcher.isT3ScratchDirectory(cwd, home: home, environment: environment)
-    }
-
     static func canonical(_ raw: String) -> String {
         PathCanonicalizer.canonical(raw)
     }

@@ -30,7 +30,39 @@ final class TurnControl {
     }
 }
 
-extension AcpSessionServer {
+/// Synchronized session lifecycle hooks supplied by `AcpSessionServer` for the duration of a single `runTurn` call.
+protocol TurnExecutionHost: AnyObject {
+    func currentAdapter() -> ClientAdapter
+    func beginTurnLifecycle(sessionId: String)
+    func recordTurnChatUUID(sessionId: String, chatUUID: String)
+    func completeTurnLifecycle(sessionId: String) -> (shouldRelease: Bool, trackedChatUUID: String)
+}
+
+final class TurnExecutor {
+    private let driver: AgentDriver
+    private let sessions: SessionStore
+    private let transport: AcpTransport
+    private let turnLog: TurnLog
+    private let environmentOverride: [String: String]?
+
+    init(
+        driver: AgentDriver,
+        sessions: SessionStore,
+        transport: AcpTransport,
+        turnLog: TurnLog,
+        environmentOverride: [String: String]? = nil
+    ) {
+        self.driver = driver
+        self.sessions = sessions
+        self.transport = transport
+        self.turnLog = turnLog
+        self.environmentOverride = environmentOverride
+    }
+
+    private var runtimeEnvironment: [String: String] {
+        environmentOverride ?? ProcessInfo.processInfo.environment
+    }
+
     struct TurnOutcome {
         var stopReason: String?
         var failure: String?
@@ -52,6 +84,7 @@ extension AcpSessionServer {
     }
 
     func runTurn(
+        host: TurnExecutionHost,
         record: SessionRecord,
         text: String,
         control: TurnControl,
@@ -60,24 +93,12 @@ extension AcpSessionServer {
         unhandledPromptBlocks: [UnhandledPromptBlock] = [],
         approvalClickRetryPolicy: ApprovalClickRetryPolicy? = nil
     ) -> TurnOutcome {
-        lock.lock()
-        runningSessionId = record.sessionId
-        lock.unlock()
+        host.beginTurnLifecycle(sessionId: record.sessionId)
         defer {
-            lock.lock()
-            if runningSessionId == record.sessionId {
-                runningSessionId = nil
-            }
-            let pendingRelease = releaseAfterTurn.remove(record.sessionId) != nil
-            let hasPendingClose = pendingCloseSessions.contains(record.sessionId)
-            let tracked = turnChatUUIDs[record.sessionId] ?? ""
-            if pendingRelease && !hasPendingClose {
-                turnChatUUIDs[record.sessionId] = nil
-            }
-            lock.unlock()
+            let cleanup = host.completeTurnLifecycle(sessionId: record.sessionId)
             driver.endObservation()
-            if pendingRelease && !hasPendingClose {
-                let chat = tracked.isEmpty ? record.chatUUID : tracked
+            if cleanup.shouldRelease {
+                let chat = cleanup.trackedChatUUID.isEmpty ? record.chatUUID : cleanup.trackedChatUUID
                 if !chat.isEmpty {
                     driver.releaseSession(chatUUID: chat)
                 }
@@ -87,7 +108,7 @@ extension AcpSessionServer {
         if control.isCancelled() { return .stop("cancelled") }
         var stored = record
         let firstTurn = stored.chatUUID.isEmpty
-        let selected = adapter ?? currentAdapter()
+        let selected = adapter ?? host.currentAdapter()
         let scratchFirstTurn = firstTurn && selected.isFolderlessSession(
             cwd: stored.cwd,
             environment: runtimeEnvironment,
@@ -139,9 +160,7 @@ extension AcpSessionServer {
             )
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
             turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=1")
-            lock.lock()
-            turnChatUUIDs[stored.sessionId] = chatUUID
-            lock.unlock()
+            host.recordTurnChatUUID(sessionId: stored.sessionId, chatUUID: chatUUID)
         } catch {
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
             let isMaybeSent = (error as? DriverError)?.maybeSent == true
