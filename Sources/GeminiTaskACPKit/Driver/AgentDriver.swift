@@ -150,9 +150,15 @@ protocol AgentDriver: AnyObject {
     func turnBaselineAssistantPK(chatUUID: String) -> Int64?
     /// Last AX image-export selection diagnostics for `image_export` logs.
     func lastImageExportLogFields() -> String
+    /// Reports interactive Keychain access phases so the ACP client can tell the user why a turn is waiting.
+    func setKeychainInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?)
 }
 
 extension AgentDriver {
+    func setKeychainInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?) {
+        _ = handler
+    }
+
     func submit(
         existingChatUUID: String,
         mountDir: String,

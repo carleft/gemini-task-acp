@@ -202,6 +202,10 @@ final class LiveGeminiAXDriver: AgentDriver {
         sync { healthImpl() }
     }
 
+    func setKeychainInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?) {
+        keystore.setInteractionHandler(handler)
+    }
+
     func currentModelName() -> String? {
         let plistModel = ModelCatalog.currentModelFromPlist()
         if let exact = RuntimeConfig.cleaned(plistModel) { return exact }

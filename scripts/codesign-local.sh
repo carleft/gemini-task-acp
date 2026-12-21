@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Sign a local gemini-task-acp binary with a self-signed Code Signing identity
-# so macOS Keychain ACL prompts stay stable across repeated `make` rebuilds.
+# Sign a local gemini-task-acp binary with a stable Code Signing identity
+# (prefer an Apple Development certificate) so macOS Keychain ACL prompts stay
+# stable across repeated `make` rebuilds.
 #
 # Usage:
 #   scripts/codesign-local.sh [--binary PATH] [--identity NAME]
+#   scripts/codesign-local.sh --ensure [--binary PATH] [--identity NAME]
 #   scripts/codesign-local.sh --check [--binary PATH]
 #   scripts/codesign-local.sh --setup-guide
 #   scripts/codesign-local.sh --help
@@ -68,6 +70,7 @@ Sign the gemini-task-acp binary for local E2E testing (avoids repeated Keychain 
 Options:
   --binary PATH   Binary to sign (default: .build/gemini-task-acp)
   --identity NAME Codesign identity (default: \${GEMINI_TASK_ACP_CODESIGN_IDENTITY:-gemini-task-acp-local})
+  --ensure        Sign only when the binary is not already signed with the identity
   --check         Inspect signature and Designated Requirement (no signing)
   --setup-guide   Print one-time Keychain self-signed cert instructions
   --help          Show this help
@@ -131,6 +134,17 @@ Run: scripts/codesign-local.sh --setup-guide"
   report_dr "$BINARY"
 }
 
+run_ensure() {
+  [[ -f "$BINARY" ]] || die "binary not found: $BINARY (build with make first)"
+  local current
+  current="$(codesign -dvv "$BINARY" 2>&1 || true)"
+  if echo "$current" | grep -qxF -- "Authority=$IDENTITY" \
+     && ! echo "$current" | grep -q '^Signature=adhoc'; then
+    return 0
+  fi
+  run_sign
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --binary)
@@ -145,6 +159,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --check)
       MODE="check"
+      shift
+      ;;
+    --ensure)
+      MODE="ensure"
       shift
       ;;
     --setup-guide)
@@ -163,6 +181,7 @@ done
 
 case "$MODE" in
   check) run_check ;;
+  ensure) run_ensure ;;
   sign) run_sign ;;
   *) die "internal error: unknown mode $MODE" ;;
 esac

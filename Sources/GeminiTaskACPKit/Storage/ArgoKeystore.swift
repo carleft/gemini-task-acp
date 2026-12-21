@@ -52,10 +52,23 @@ protocol KeychainSecretFetching: AnyObject {
     func fetchGeminiKeysBlob(allowInteraction: Bool) throws -> Data
 }
 
+enum KeychainInteractionPhase: Equatable {
+    case waitingForUser
+    case authorized
+    case denied
+}
+
 protocol KeyProviding: AnyObject {
     func key(keyID: UInt32, version: UInt32, allowReload: Bool) throws -> SymmetricKey
     func status() -> KeystoreStatus
     func probeLoad(allowInteraction: Bool) -> Result<[UInt32], KeystoreError>
+    func setInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?)
+}
+
+extension KeyProviding {
+    func setInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?) {
+        _ = handler
+    }
 }
 
 final class SystemKeychainSecretFetcher: KeychainSecretFetching {
@@ -135,25 +148,37 @@ final class ArgoKeystore: KeyProviding {
     private let allowInteraction: Bool
     private let isScreenLockedCheck: () -> Bool
     private let now: () -> TimeInterval
+    private let interactionNotificationDelay: TimeInterval
     private let lock = NSLock()
 
     private var loadState: LoadState = .unloaded
     private var keys: [UInt32: SymmetricKey] = [:]
     private var latchedFailure: KeystoreError?
     private var lastReloadAttempt: TimeInterval?
+    private var interactionHandler: ((KeychainInteractionPhase) -> Void)?
 
     init(
         fetcher: KeychainSecretFetching = SystemKeychainSecretFetcher(),
         reloadCooldown: TimeInterval = 60,
         allowInteraction: Bool = true,
         isScreenLockedCheck: @escaping () -> Bool = { isScreenLocked() },
-        now: @escaping () -> TimeInterval = { CFAbsoluteTimeGetCurrent() }
+        now: @escaping () -> TimeInterval = { CFAbsoluteTimeGetCurrent() },
+        interactionNotificationDelay: TimeInterval = 0.3,
+        interactionHandler: ((KeychainInteractionPhase) -> Void)? = nil
     ) {
         self.fetcher = fetcher
         self.reloadCooldown = reloadCooldown
         self.allowInteraction = allowInteraction
         self.isScreenLockedCheck = isScreenLockedCheck
         self.now = now
+        self.interactionNotificationDelay = interactionNotificationDelay
+        self.interactionHandler = interactionHandler
+    }
+
+    func setInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?) {
+        lock.lock()
+        interactionHandler = handler
+        lock.unlock()
     }
 
     func key(keyID: UInt32, version: UInt32, allowReload: Bool) throws -> SymmetricKey {
@@ -268,8 +293,21 @@ final class ArgoKeystore: KeyProviding {
             return .failure(.interactionNotAllowed(errSecInteractionNotAllowed))
         }
 
+        let waitNotifier: KeychainWaitNotifier?
+        if allowInteraction, let interactionHandler {
+            let notifier = KeychainWaitNotifier(
+                handler: interactionHandler,
+                delay: interactionNotificationDelay
+            )
+            notifier.start()
+            waitNotifier = notifier
+        } else {
+            waitNotifier = nil
+        }
+
         do {
             let blob = try fetcher.fetchGeminiKeysBlob(allowInteraction: allowInteraction)
+            waitNotifier?.finish(granted: true)
             var scrub = blob
             defer {
                 scrub.withUnsafeMutableBytes { raw in
@@ -287,6 +325,7 @@ final class ArgoKeystore: KeyProviding {
                 latchedFailure = error
                 loadState = .failed(error)
             }
+            waitNotifier?.finish(granted: false)
             return .failure(error)
         } catch {
             let mapped = KeystoreError.keychainError(errSecInternalError)
@@ -294,6 +333,7 @@ final class ArgoKeystore: KeyProviding {
                 latchedFailure = mapped
                 loadState = .failed(mapped)
             }
+            waitNotifier?.finish(granted: false)
             return .failure(mapped)
         }
     }
@@ -466,5 +506,52 @@ final class ArgoKeystore: KeyProviding {
             remaining >>= 7
         }
         data.append(UInt8(remaining))
+    }
+}
+
+/// Reports an interactive Keychain wait only after the fetch has actually been
+/// blocked for `delay`, so an already-authorized fetch stays silent.
+private final class KeychainWaitNotifier {
+    private let handler: (KeychainInteractionPhase) -> Void
+    private let delay: TimeInterval
+    private let lock = NSLock()
+    private var workItem: DispatchWorkItem?
+    private var fired = false
+    private var finished = false
+
+    init(handler: @escaping (KeychainInteractionPhase) -> Void, delay: TimeInterval) {
+        self.handler = handler
+        self.delay = delay
+    }
+
+    func start() {
+        guard delay > 0 else {
+            fireIfNeeded()
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in self?.fireIfNeeded() }
+        lock.lock()
+        workItem = item
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func fireIfNeeded() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished, !fired else { return }
+        fired = true
+        handler(.waitingForUser)
+    }
+
+    func finish(granted: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return }
+        finished = true
+        workItem?.cancel()
+        if fired {
+            handler(granted ? .authorized : .denied)
+        }
     }
 }

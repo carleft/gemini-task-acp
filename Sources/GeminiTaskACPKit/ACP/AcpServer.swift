@@ -34,6 +34,8 @@ final class AcpSessionServer {
     private var closedTurnChatUUIDs: [String: String] = [:]
     /// Unknown delete-on-close policy values already warned on this server instance.
     private var warnedUnknownDeletePolicies: Set<String> = []
+    private var keychainNoticeSessionId: String?
+    private var keychainNoticeMessageId: String?
     var turnLog = TurnLog()
     private var adapter: ClientAdapter = GenericClientAdapter()
 
@@ -49,6 +51,9 @@ final class AcpSessionServer {
         self.mock = mock
         self.transport = transport
         self.environmentOverride = environment
+        driver.setKeychainInteractionHandler { [weak self] phase in
+            self?.handleKeychainInteraction(phase)
+        }
     }
 
     var runtimeEnvironment: [String: String] {
@@ -148,6 +153,46 @@ final class AcpSessionServer {
         if initialized { return true }
         transport.respondError(id: id, code: -32600, message: "请先调用 initialize")
         return false
+    }
+
+    private func handleKeychainInteraction(_ phase: KeychainInteractionPhase) {
+        switch phase {
+        case .waitingForUser:
+            lock.lock()
+            guard let sessionId = runningSessionId, !sessionId.isEmpty else {
+                lock.unlock()
+                return
+            }
+            let messageId = "keychain-\(UUID().uuidString.prefix(8).lowercased())"
+            keychainNoticeSessionId = sessionId
+            keychainNoticeMessageId = messageId
+            lock.unlock()
+            StderrLog.write("keychain_access wait sessionId=\(sessionId) messageId=\(messageId)")
+            emit(
+                sessionId: sessionId,
+                kind: "agent_message_chunk",
+                text: "正在等待你授予 Keychain 访问权限（Gemini Safe Storage）。请在系统弹窗中选择“始终允许”，授权后会自动继续。",
+                messageId: messageId
+            )
+        case .authorized, .denied:
+            lock.lock()
+            let sessionId = keychainNoticeSessionId
+            let messageId = keychainNoticeMessageId
+            keychainNoticeSessionId = nil
+            keychainNoticeMessageId = nil
+            lock.unlock()
+            guard let sessionId, let messageId else { return }
+            let granted = phase == .authorized
+            StderrLog.write("keychain_access resolved=\(granted ? "authorized" : "denied") sessionId=\(sessionId) messageId=\(messageId)")
+            emit(
+                sessionId: sessionId,
+                kind: "agent_message_chunk",
+                text: granted
+                    ? "\n\n已获得 Keychain 访问权限，继续处理。"
+                    : "\n\nKeychain 访问未授权，无法读取 Gemini 会话密钥。",
+                messageId: messageId
+            )
+        }
     }
 
     private func createSession(id: Any, params: [String: Any]) {
