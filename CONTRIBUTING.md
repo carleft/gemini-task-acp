@@ -21,7 +21,7 @@ python3 scripts/render-packaging.py --self-test
 
 - Branch off `main` (`git switch -c feat/<short-name>` or `fix/<short-name>`); do not commit directly to `main`.
 - Use [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<scope>): <summary>` (for example, `feat(packaging): ...`, `fix(driver): ...`, `docs: ...`).
-- **Do not edit version fields by hand** (such as `Product.version` or `package.json`) and **do not create or move `v*` tags**. Release versioning and tagging are handled by maintainers via the release workflow.
+- **Do not edit version fields by hand** (such as `Product.version` or `package.json`) and **do not create or move `v*` tags**. Release versioning and tagging are maintainer actions via `npx strict-git-repo release patch|minor|major`; the release workflow builds and publishes the resulting `v*` tag.
 - Do not bypass repository git hooks (`--no-verify`).
 
 ## Pull Requests
