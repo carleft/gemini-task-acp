@@ -674,7 +674,7 @@ private final class SentinelTurnDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.04
     let fastPollInterval: TimeInterval = 0.04
     private let lock = NSLock()
-    private var startedAt = Date()
+    private var observationCount = 0
     private var submittedPrompt = ""
     private let answer: String
     private let thought: String
@@ -697,16 +697,17 @@ private final class SentinelTurnDriver: AgentDriver {
         _ = model
         lock.lock()
         submittedPrompt = prompt
-        startedAt = Date()
+        observationCount = 0
         lock.unlock()
         return existingChatUUID.isEmpty ? "c_turnlog" : existingChatUUID
     }
     func observation(chatUUID: String) -> TurnObservation {
         _ = chatUUID
         lock.lock()
-        let elapsed = Date().timeIntervalSince(startedAt)
+        observationCount += 1
+        let count = observationCount
         lock.unlock()
-        if elapsed < 0.08 {
+        if count <= 1 {
             return TurnObservation(
                 thoughtText: thought,
                 markdown: "",
@@ -716,7 +717,7 @@ private final class SentinelTurnDriver: AgentDriver {
                 dbCompletion: .streaming
             )
         }
-        if elapsed < 0.20 {
+        if count == 2 {
             return TurnObservation(
                 thoughtText: thought,
                 markdown: answer,
