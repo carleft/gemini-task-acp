@@ -335,16 +335,20 @@ JSON 字段包括 `ok`、`ready`、`accessibilityTrusted`、`geminiInstalled`、
 
 二进制路径或签名在变时会重新触发 ACL——常见场景包括 Homebrew Cellar 升级、`npx` / `pnpm` 换新 vendor、或未签名的 ad-hoc `make` 重编译（每次 `cdhash` 不同）。
 
-本地开发可固定签名身份，让 Designated Requirement 指向证书主体而不是 `cdhash`：
+macOS Keychain 会同时检查 **Designated Requirement** 和 **Partition ID**。自签证书只能稳定 DR，`TeamIdentifier=not set` 时 Partition ID 仍会退回每次变化的 `cdhash`；Xcode 提供的 **Apple Development** 证书（免费 Apple ID 也可以）带有稳定 `teamid:`，才能真正避免每次重编译都弹窗：
 
 ```sh
-scripts/codesign-local.sh --setup-guide   # 一次性创建自签 Code Signing 证书
-export GEMINI_TASK_ACP_CODESIGN_IDENTITY=gemini-task-acp-local
+security find-identity -v -p codesigning   # 找到 "Apple Development: ..." 身份名
+export GEMINI_TASK_ACP_CODESIGN_IDENTITY="Apple Development: Your Name (XXXXXXXXXX)"
 make
-# 或: make CODESIGN_IDENTITY=gemini-task-acp-local
+# 或: make CODESIGN_IDENTITY="Apple Development: Your Name (XXXXXXXXXX)"
 
 scripts/codesign-local.sh --check         # 查看签名与 DR
 ```
+
+`make`、`make test` 和 `make restart` 都会在运行前检查签名；只要 `CODESIGN_IDENTITY` / `GEMINI_TASK_ACP_CODESIGN_IDENTITY` 非空，就会自动补签为指定身份。未设置时退回 ad-hoc 并打印警告，此时每次重编译仍会重新触发 Keychain 授权。首次用新身份运行时点一次「始终允许」即可。
+
+ACP 回合在等待用户授权 Keychain 时，会通过 `session/update` 的 `agent_message_chunk` 发出一条「正在等待你授予 Keychain 访问权限」提示；授权或拒绝后会追加对应结果，避免看起来像卡死。
 
 无交互环境（探针 / CI）可设 `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0` 或 `probe-db --no-interaction`；此时需已用「始终允许」授过权。
 

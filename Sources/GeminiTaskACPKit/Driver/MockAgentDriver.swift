@@ -15,6 +15,7 @@ final class MockAgentDriver: AgentDriver {
     private var bytes = 0
     private var streaming = false
     private var phase = 0
+    private var keychainInteractionHandler: ((KeychainInteractionPhase) -> Void)?
     private(set) var observationError: String?
     private(set) var submissions: [(mountDir: String, prompt: String)] = []
     private(set) var submittedAttachments: [[PromptAttachment]] = []
@@ -131,6 +132,19 @@ final class MockAgentDriver: AgentDriver {
         lock.lock()
         observationError = message
         lock.unlock()
+    }
+
+    func setKeychainInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?) {
+        lock.lock()
+        keychainInteractionHandler = handler
+        lock.unlock()
+    }
+
+    func simulateKeychainInteraction(_ phase: KeychainInteractionPhase) {
+        lock.lock()
+        let handler = keychainInteractionHandler
+        lock.unlock()
+        handler?(phase)
     }
 
     func observation(chatUUID: String) -> TurnObservation {

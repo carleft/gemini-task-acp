@@ -6,6 +6,7 @@ final class AcpServerTests {
         try testTurnTimeoutIsOptionalAndConfigurable()
         try testPersistentObservationErrorEndsTurnAfterGrace()
         try testTransientObservationErrorDoesNotEndTurn()
+        try testKeychainWaitEmitsAcpMessage()
         try testStoreQueries()
         testNewEnvPrefixWins()
         testTurnTimeoutAndErrorGraceConfiguration()
@@ -145,6 +146,89 @@ final class AcpServerTests {
             let stopReason = (finished?["result"] as? [String: Any])?["stopReason"] as? String
             XCTAssertEqual(stopReason, "end_turn")
         }
+    }
+
+    func testKeychainWaitEmitsAcpMessage() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-keychain-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("t3home/scratch/2026-12-21-keychain")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("t3home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+        ]) {
+            let driver = MockAgentDriver()
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "[mock-stall]"]]],
+            ])
+            let startDeadline = Date().addingTimeInterval(2)
+            while server.runningSessionId != sessionId && Date() < startDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertEqual(server.runningSessionId, sessionId)
+
+            driver.simulateKeychainInteraction(.waitingForUser)
+            XCTAssertTrue(waitForMessage(transport, containing: "Keychain", timeout: 2))
+            driver.simulateKeychainInteraction(.authorized)
+            XCTAssertTrue(waitForMessage(transport, containing: "已获得 Keychain", timeout: 2))
+
+            server.handle(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionId]])
+            _ = transport.waitForResponse(id: 3, timeout: 3)
+
+            let keychainChunks: [(messageId: String, sessionId: String, text: String)] =
+                transport.recordedUpdates().compactMap { item in
+                    guard let params = item["params"] as? [String: Any],
+                          let update = params["update"] as? [String: Any],
+                          update["sessionUpdate"] as? String == "agent_message_chunk",
+                          let messageId = update["messageId"] as? String,
+                          messageId.hasPrefix("keychain-"),
+                          let content = update["content"] as? [String: Any],
+                          let text = content["text"] as? String,
+                          let updateSessionId = params["sessionId"] as? String else {
+                        return nil
+                    }
+                    return (messageId, updateSessionId, text)
+                }
+            XCTAssertEqual(Set(keychainChunks.map(\.messageId)).count, 1)
+            XCTAssertEqual(Set(keychainChunks.map(\.sessionId)), [sessionId])
+            let text = keychainChunks.map(\.text).joined()
+            XCTAssertTrue(text.contains("等待"))
+            XCTAssertTrue(text.contains("已获得 Keychain 访问权限"))
+        }
+    }
+
+    private func waitForMessage(
+        _ transport: RecordingTransport,
+        containing needle: String,
+        timeout: TimeInterval
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if transport.recordedMessageText().contains(needle) { return true }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return transport.recordedMessageText().contains(needle)
     }
 
     func testStoreQueries() throws {
