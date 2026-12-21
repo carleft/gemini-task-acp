@@ -245,6 +245,8 @@ extension AgentDriver {
 
 struct DriverError: Error, CustomStringConvertible {
     var message: String
+    /// True when the send action was triggered and could not be confirmed, so upper layers must not auto-resend.
+    var maybeSent: Bool = false
     var description: String { message }
 }
 

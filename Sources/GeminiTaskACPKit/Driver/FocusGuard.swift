@@ -1,8 +1,15 @@
 import AppKit
+import ApplicationServices
 import Darwin
 import Foundation
 
-/// Restores the user's frontmost app when Gemini AX work steals focus.
+/// Captures whether Gemini was hidden or minimized before an AX operation.
+struct GeminiWindowVisibilityState: Equatable {
+    var wasHidden: Bool = false
+    var wasMinimized: Bool = false
+}
+
+/// Restores the user's frontmost app, keyboard focus element, and Gemini window visibility when AX work disturbs them.
 final class FocusGuard {
     static let shared = FocusGuard()
 
@@ -12,6 +19,43 @@ final class FocusGuard {
     }
     var activatePIDHandler: (pid_t) -> Void = { pid in
         _ = NSRunningApplication(processIdentifier: pid)?.activate()
+    }
+    var focusedElementProvider: (pid_t) -> AXUIElement? = { pid in
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.3)
+        var raw: AnyObject?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
+              let raw else { return nil }
+        return (raw as! AXUIElement)
+    }
+    var restoreFocusedElementHandler: (AXUIElement) -> Void = { element in
+        AXUIElementSetMessagingTimeout(element, 0.3)
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    }
+    var geminiWindowStateProvider: (pid_t) -> GeminiWindowVisibilityState = { pid in
+        let running = NSRunningApplication(processIdentifier: pid)
+        let isHidden = running?.isHidden ?? false
+        var isMinimized = false
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.3)
+        if let window = GeminiAX.mainWindow(in: appEl) {
+            isMinimized = axBool(window, kAXMinimizedAttribute) ?? false
+        }
+        return GeminiWindowVisibilityState(wasHidden: isHidden, wasMinimized: isMinimized)
+    }
+    var restoreGeminiWindowStateHandler: (pid_t, GeminiWindowVisibilityState) -> Void = { pid, state in
+        if state.wasHidden {
+            _ = NSRunningApplication(processIdentifier: pid)?.hide()
+            return
+        }
+        if state.wasMinimized {
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.3)
+            if let window = GeminiAX.mainWindow(in: appEl),
+               axBool(window, kAXMinimizedAttribute) != true {
+                _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            }
+        }
     }
     var enabled: Bool
 
@@ -33,11 +77,27 @@ final class FocusGuard {
         if !enabled {
             return try body()
         }
-        let prevPID = frontmostPIDProvider()
+        lock.lock()
+        let frontmost = frontmostPIDProvider
+        let focusedProvider = focusedElementProvider
+        let geminiStateProvider = geminiWindowStateProvider
+        lock.unlock()
+
+        let prevPID = frontmost()
         let skipRestore = prevPID == nil || prevPID == geminiPID
+        let prevFocused: AXUIElement? = (!skipRestore && prevPID != nil) ? focusedProvider(prevPID!) : nil
+        let prevGeminiState: GeminiWindowVisibilityState = !skipRestore
+            ? geminiStateProvider(geminiPID)
+            : GeminiWindowVisibilityState()
         defer {
             if !skipRestore, let prevPID {
-                restoreIfGeminiStoleFocus(geminiPID: geminiPID, prevPID: prevPID, settleMs: settleMs)
+                restoreIfGeminiStoleFocus(
+                    geminiPID: geminiPID,
+                    prevPID: prevPID,
+                    prevFocused: prevFocused,
+                    prevGeminiState: prevGeminiState,
+                    settleMs: settleMs
+                )
             }
         }
         return try body()
@@ -61,16 +121,30 @@ final class FocusGuard {
         }
     }
 
-    private func restoreIfGeminiStoleFocus(geminiPID: pid_t, prevPID: pid_t, settleMs: UInt32) {
+    private func restoreIfGeminiStoleFocus(
+        geminiPID: pid_t,
+        prevPID: pid_t,
+        prevFocused: AXUIElement?,
+        prevGeminiState: GeminiWindowVisibilityState,
+        settleMs: UInt32
+    ) {
         lock.lock()
         let frontmost = frontmostPIDProvider
         let activate = activatePIDHandler
+        let restoreFocus = restoreFocusedElementHandler
+        let restoreGemini = restoreGeminiWindowStateHandler
         lock.unlock()
 
         func maybeRestore() {
             guard let nowFront = frontmost() else { return }
             if nowFront == geminiPID {
+                if prevGeminiState.wasHidden || prevGeminiState.wasMinimized {
+                    restoreGemini(geminiPID, prevGeminiState)
+                }
                 activate(prevPID)
+                if let prevFocused {
+                    restoreFocus(prevFocused)
+                }
             }
         }
         maybeRestore()

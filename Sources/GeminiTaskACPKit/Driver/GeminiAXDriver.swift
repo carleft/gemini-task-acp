@@ -106,6 +106,348 @@ enum SendConfirmCoordinator {
     }
 }
 
+/// Pure decision helper for composer write retries with cache invalidation and bounded backoff.
+enum ComposerWriteCoordinator {
+    struct AttemptOutcome: Equatable {
+        var succeeded: Bool
+        var axErrorRaw: Int32 = 0
+        var readBackLen: Int = 0
+        var composerFound: Bool = true
+        var composerEnabled: Bool = true
+    }
+
+    struct Result: Equatable {
+        var succeeded: Bool
+        var attempts: Int
+        var lastErrorRaw: Int32
+        var lastReadBackLen: Int
+    }
+
+    static let defaultBackoffSeconds: [TimeInterval] = [0.10, 0.20]
+
+    static func normalize(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .precomposedStringWithCanonicalMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Verifies that composer readback strictly matches `expected` after normalization
+    /// (CRLF/CR -> LF, Unicode NFC, leading/trailing trim).
+    static func readBackMatches(expected: String, actual: String) -> Bool {
+        let exp = normalize(expected)
+        let act = normalize(actual)
+        if exp.isEmpty { return act.isEmpty }
+        guard !act.isEmpty else { return false }
+        return act == exp
+    }
+
+    static func writeWithRetry(
+        maxAttempts: Int = 3,
+        backoffSeconds: [TimeInterval] = defaultBackoffSeconds,
+        sleep: (TimeInterval) -> Void,
+        invalidateCache: () -> Void,
+        attemptWrite: (Int) -> AttemptOutcome
+    ) -> Result {
+        let total = max(1, maxAttempts)
+        var lastErr: Int32 = 0
+        var lastLen = 0
+        for attempt in 0..<total {
+            if attempt > 0 {
+                let idx = min(attempt - 1, max(0, backoffSeconds.count - 1))
+                let delay = backoffSeconds.isEmpty ? 0 : backoffSeconds[idx]
+                if delay > 0 { sleep(delay) }
+                invalidateCache()
+            }
+            let outcome = attemptWrite(attempt)
+            lastErr = outcome.axErrorRaw
+            lastLen = outcome.readBackLen
+            if outcome.succeeded {
+                return Result(succeeded: true, attempts: attempt + 1, lastErrorRaw: 0, lastReadBackLen: outcome.readBackLen)
+            }
+        }
+        return Result(succeeded: false, attempts: total, lastErrorRaw: lastErr, lastReadBackLen: lastLen)
+    }
+}
+
+/// Pure decision helper unifying AX and DB send confirmation so already-sent follow-ups
+/// are not falsely reported as `MAYBE_SENT`.
+enum FollowupSendConfirmCoordinator {
+    enum Outcome: Equatable {
+        case confirmedByAX
+        case confirmedByDB
+        case maybeSent
+    }
+
+    static func evaluate(
+        axConfirmed: Bool,
+        waitDBConfirmed: () -> Bool
+    ) -> Outcome {
+        if axConfirmed { return .confirmedByAX }
+        return waitDBConfirmed() ? .confirmedByDB : .maybeSent
+    }
+}
+
+/// Pure decision helper preventing visible detached ("ghost") SwiftUI composer nodes
+/// from falsely confirming a send without `stop_button`, a DB user row, or verified button state.
+enum SendConfirmSignalEvaluator {
+    enum ComposerStatus: Equatable {
+        case unreadable
+        case nonEmpty
+        case emptyAttachedVerified
+        case emptyPotentiallyGhost
+    }
+
+    static func isConfirmed(
+        stopButtonVisible: Bool,
+        dbNewUserRowConfirmed: Bool,
+        hasText: Bool,
+        hasAttachments: Bool,
+        attachmentChipsDropped: Bool,
+        composerStatus: ComposerStatus,
+        sendButtonDisabled: Bool
+    ) -> Bool {
+        if stopButtonVisible || dbNewUserRowConfirmed {
+            return true
+        }
+        if !hasText && hasAttachments {
+            return attachmentChipsDropped
+        }
+        if hasText {
+            switch composerStatus {
+            case .emptyAttachedVerified:
+                return sendButtonDisabled
+            case .unreadable, .nonEmpty, .emptyPotentiallyGhost:
+                return false
+            }
+        }
+        return false
+    }
+}
+
+/// Pure decision helper for send-button press: refreshes the button ONLY when the AXPress call itself
+/// failed, and never performs a second press after a successful AXPress.
+enum SendButtonPressCoordinator {
+    enum Outcome: Equatable {
+        case pressedFirstTry
+        case pressedAfterRefresh
+        case failed(Int32)
+    }
+
+    static func pressOnceOrRefreshOnError(
+        pressInitial: () -> Int32,
+        refreshAndPress: () -> Int32?
+    ) -> Outcome {
+        let first = pressInitial()
+        if first == 0 { return .pressedFirstTry }
+        if let second = refreshAndPress() {
+            return second == 0 ? .pressedAfterRefresh : .failed(second)
+        }
+        return .failed(first)
+    }
+}
+
+/// Pure validation helpers ensuring cached composer and stop_button handles belong to the
+/// active content subtree instead of detached ("ghost") SwiftUI nodes that still have a visible frame.
+enum CachedAXValidation {
+    static func resolveComposer<Element>(
+        cached: Element?,
+        contentIsWindow: Bool,
+        isLive: (Element) -> Bool,
+        belongsToContent: (Element) -> Bool,
+        belongsToWindow: (Element) -> Bool,
+        findInContent: () -> Element?,
+        findInWindow: () -> Element?,
+        isSame: (Element, Element) -> Bool,
+        clearCache: () -> Void,
+        storeCache: (Element) -> Void
+    ) -> Element? {
+        if let existing = cached, isLive(existing) {
+            if let currentInContent = findInContent() {
+                if belongsToContent(existing) && isSame(currentInContent, existing) {
+                    return existing
+                }
+                clearCache()
+                storeCache(currentInContent)
+                return currentInContent
+            }
+            if !contentIsWindow, let currentInWindow = findInWindow() {
+                if belongsToWindow(existing) && isSame(currentInWindow, existing) {
+                    return existing
+                }
+                clearCache()
+                storeCache(currentInWindow)
+                return currentInWindow
+            }
+            clearCache()
+            return nil
+        }
+
+        clearCache()
+        var found = findInContent()
+        if found == nil && !contentIsWindow {
+            found = findInWindow()
+        }
+        guard let found else { return nil }
+        storeCache(found)
+        return found
+    }
+
+    static func resolveStopButton<Element>(
+        cached: Element?,
+        isCachedValidStopInContent: (Element) -> Bool,
+        clearCachedStop: () -> Void,
+        composerContainer: Element?,
+        isContainerValidInContent: (Element) -> Bool,
+        clearComposerContainer: () -> Void,
+        findInContainer: (Element) -> Element?,
+        findInContent: () -> Element?,
+        storeStop: (Element) -> Void,
+        storeContainerIfNil: (Element) -> Void
+    ) -> Element? {
+        if let cached {
+            if isCachedValidStopInContent(cached) {
+                return cached
+            }
+            clearCachedStop()
+        }
+        if let container = composerContainer {
+            if isContainerValidInContent(container) {
+                if let local = findInContainer(container) {
+                    storeStop(local)
+                    return local
+                }
+            } else {
+                clearComposerContainer()
+            }
+        }
+        if let found = findInContent() {
+            storeStop(found)
+            storeContainerIfNil(found)
+            return found
+        }
+        return nil
+    }
+
+    static func resolveComposerContainerRoot<Element>(
+        cachedContainer: Element?,
+        content: Element,
+        isValidInContent: (Element) -> Bool,
+        clearContainer: () -> Void
+    ) -> Element {
+        if let container = cachedContainer {
+            if isValidInContent(container) {
+                return container
+            }
+            clearContainer()
+        }
+        return content
+    }
+
+    static func resolveSendButton<Element>(
+        cached: Element?,
+        isCachedValidInContent: (Element) -> Bool,
+        clearCached: () -> Void,
+        composerContainer: Element?,
+        isContainerValidInContent: (Element) -> Bool,
+        clearComposerContainer: () -> Void,
+        findInContainer: (Element) -> Element?,
+        findInContent: () -> Element?,
+        storeSendButton: (Element) -> Void
+    ) -> Element? {
+        if let cached {
+            if isCachedValidInContent(cached) {
+                return cached
+            }
+            clearCached()
+        }
+        if let container = composerContainer {
+            if isContainerValidInContent(container) {
+                if let local = findInContainer(container) {
+                    storeSendButton(local)
+                    return local
+                }
+            } else {
+                clearComposerContainer()
+            }
+        }
+        if let found = findInContent() {
+            storeSendButton(found)
+            return found
+        }
+        return nil
+    }
+
+    static func resolveModelButton<Element>(
+        cached: Element?,
+        isCachedValidInContent: (Element) -> Bool,
+        clearCached: () -> Void,
+        composerContainer: Element?,
+        content: Element,
+        isContainerValidInContent: (Element) -> Bool,
+        clearComposerContainer: () -> Void,
+        findExactInRoot: (Element) -> Element?,
+        findExactInWindow: () -> Element?,
+        findFallbackInRoot: (Element) -> Element?,
+        storeModelButton: (Element?) -> Void
+    ) -> Element? {
+        if let cached {
+            if isCachedValidInContent(cached) {
+                return cached
+            }
+            clearCached()
+        }
+        let searchRoot = resolveComposerContainerRoot(
+            cachedContainer: composerContainer,
+            content: content,
+            isValidInContent: isContainerValidInContent,
+            clearContainer: clearComposerContainer
+        )
+        if let exact = findExactInRoot(searchRoot) ?? findExactInWindow() {
+            storeModelButton(exact)
+            return exact
+        }
+        let fallback = findFallbackInRoot(searchRoot)
+        storeModelButton(fallback)
+        return fallback
+    }
+}
+
+/// Tracks slow AX operations and consecutive AX timeouts so the daemon self-heals by clearing AXCache
+/// and emitting a diagnostic hint instead of force-killing Gemini.app.
+struct AXHealthTracker {
+    var slowThresholdMs: Int = 5_000
+    var slowStreakThreshold: Int = 2
+    private(set) var consecutiveSlowOrTimeout: Int = 0
+
+    enum Action: Equatable {
+        case none
+        case clearCacheAndWarn(streak: Int)
+    }
+
+    mutating func record(elapsedMs: Int, timedOut: Bool) -> Action {
+        if timedOut || elapsedMs >= slowThresholdMs {
+            consecutiveSlowOrTimeout += 1
+            if timedOut || consecutiveSlowOrTimeout >= slowStreakThreshold {
+                return .clearCacheAndWarn(streak: consecutiveSlowOrTimeout)
+            }
+            return .none
+        }
+        consecutiveSlowOrTimeout = 0
+        return .none
+    }
+}
+
+struct WriteSendReport: Equatable {
+    var confirmed: Bool
+    var locateComposerMs: Int = 0
+    var writeMs: Int = 0
+    var axErr: Int32 = 0
+    var writeAttempts: Int = 1
+    var timedOut: Bool = false
+}
+
 final class LiveGeminiAXDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.20
     let fastPollInterval: TimeInterval = 0.10
@@ -130,7 +472,18 @@ final class LiveGeminiAXDriver: AgentDriver {
     var armedBaseline: TurnBaseline?
     var lastObservedGeneration: UInt64 = 0
     var cache = AXCache()
+    var healthTracker = AXHealthTracker()
     var lastImageExportDiagnostics = ""
+
+    func recordAXOperationHealth(op: String, elapsedMs: Int, timedOut: Bool) {
+        switch healthTracker.record(elapsedMs: elapsedMs, timedOut: timedOut) {
+        case .none:
+            break
+        case .clearCacheAndWarn(let streak):
+            cache.clearWindowRefs()
+            StderrLog.write("ax_slow op=\(op) elapsedMs=\(elapsedMs) timedOut=\(timedOut ? 1 : 0) streak=\(streak) action=cleared_cache hint=consider_restarting_gemini_app")
+        }
+    }
 
     struct AXCache {
         var pid: pid_t = 0
@@ -147,9 +500,29 @@ final class LiveGeminiAXDriver: AgentDriver {
         var cachedModelName: String?
         var cachedModelAt: TimeInterval = 0
         var selectedChatUUID = ""
+        /// Stable last confirmed chat UUID for the current Gemini.app PID.
+        /// Preserved across `clearWindowRefs()` so a transient window invalidation
+        /// cannot erase prior chat identity before a new-task transition.
+        var lastKnownSelectedChatUUID = ""
         var selectedSidebarButton: AXUIElement?
         var warnedHidden = false
         var lastObserveLogAt: TimeInterval = 0
+
+        mutating func setSelectedChat(_ chatUUID: String, button: AXUIElement? = nil) {
+            selectedChatUUID = chatUUID
+            selectedSidebarButton = button
+            if !chatUUID.isEmpty {
+                lastKnownSelectedChatUUID = chatUUID
+            }
+        }
+
+        mutating func clearSelectedChat(clearLastKnown: Bool = false) {
+            selectedChatUUID = ""
+            selectedSidebarButton = nil
+            if clearLastKnown {
+                lastKnownSelectedChatUUID = ""
+            }
+        }
 
         mutating func clearWindowRefs() {
             window = nil
@@ -363,8 +736,10 @@ final class LiveGeminiAXDriver: AgentDriver {
             decryptor.release(chatUUID: chatUUID)
             sessionRecency.removeAll { $0 == chatUUID }
             if cache.selectedChatUUID == chatUUID {
-                cache.selectedChatUUID = ""
-                cache.selectedSidebarButton = nil
+                cache.clearSelectedChat(clearLastKnown: false)
+            }
+            if cache.lastKnownSelectedChatUUID == chatUUID {
+                cache.lastKnownSelectedChatUUID = ""
             }
         }
     }
@@ -426,15 +801,24 @@ final class LiveGeminiAXDriver: AgentDriver {
                     attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
                 }
             }
+            let sendStartedAt = Date()
+            let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: sendStartedAt)
             StderrLog.write("sending prompt")
+            let writeReport: WriteSendReport
             do {
-                try writeAndSend(
+                writeReport = try writeAndSend(
                     app: context.app,
                     application: context.application,
                     prompt: prompt,
                     hasAttachments: !attachments.isEmpty,
                     attachmentRoots: attachedRoots,
-                    attachmentChipBaseline: attachmentChipBaseline
+                    attachmentChipBaseline: attachmentChipBaseline,
+                    dbNewUserRowCheck: {
+                        self.hasNewEligibleUserRow(
+                            before: beforeStore.bindingSnapshot,
+                            minCreatedTimestamp: minCreated
+                        )
+                    }
                 )
             } catch {
                 if !attachments.isEmpty, !attachedRoots.isEmpty {
@@ -446,6 +830,37 @@ final class LiveGeminiAXDriver: AgentDriver {
                 }
                 throw error
             }
+            let newChatOutcome = FollowupSendConfirmCoordinator.evaluate(
+                axConfirmed: writeReport.confirmed,
+                waitDBConfirmed: {
+                    let deadline = CFAbsoluteTimeGetCurrent() + 1.5
+                    while CFAbsoluteTimeGetCurrent() < deadline {
+                        let gen = self.eventMonitor.currentGeneration()
+                        if self.hasNewEligibleUserRow(
+                            before: beforeStore.bindingSnapshot,
+                            minCreatedTimestamp: minCreated
+                        ) {
+                            return true
+                        }
+                        let remaining = deadline - CFAbsoluteTimeGetCurrent()
+                        if remaining <= 0 { break }
+                        self.eventMonitor.wait(after: gen, timeout: min(0.08, remaining), coalesce: 0.01)
+                    }
+                    return self.hasNewEligibleUserRow(
+                        before: beforeStore.bindingSnapshot,
+                        minCreatedTimestamp: minCreated
+                    )
+                }
+            )
+            if newChatOutcome == .maybeSent {
+                let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+                StderrLog.write("new chat send unconfirmed MAYBE_SENT locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
+                recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
+                throw DriverError(
+                    message: "MAYBE_SENT: 新建任务点击发送后未确认发出（AX 与数据库均未确认），为避免重复发送不会自动重发。",
+                    maybeSent: true
+                )
+            }
             let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
 
             let tUUIDStart = CFAbsoluteTimeGetCurrent()
@@ -453,7 +868,7 @@ final class LiveGeminiAXDriver: AgentDriver {
             let captured = try captureChatUUID(
                 before: beforeStore.bindingSnapshot,
                 previousLatest: beforeStore.latestUUID,
-                turnStartedAt: Date()
+                turnStartedAt: sendStartedAt
             )
             let uuidMs = Int(((CFAbsoluteTimeGetCurrent() - tUUIDStart) * 1000).rounded())
             if let reused = beforeStore.latestUUID,
@@ -471,10 +886,10 @@ final class LiveGeminiAXDriver: AgentDriver {
             }
             commitBaseline(chatUUID: captured)
             cache.clearConversationRefs()
-            cache.selectedChatUUID = captured
-            cache.selectedSidebarButton = nil
+            cache.setSelectedChat(captured, button: nil)
             let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
-            StderrLog.write("captured \(captured) timing total=\(totalMs)ms newTask=\(newTaskMs)ms model=\(modelMs)ms send=\(sendMs)ms uuid=\(uuidMs)ms")
+            StderrLog.write("captured \(captured) timing total=\(totalMs)ms newTaskMs=\(newTaskMs) modelMs=\(modelMs) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) sendMs=\(sendMs) uuidMs=\(uuidMs) writeConfirmed=\(writeReport.confirmed ? 1 : 0) axErr=\(writeReport.axErr)")
+            recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
             return captured
         }
 
@@ -505,14 +920,19 @@ final class LiveGeminiAXDriver: AgentDriver {
                 attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
             }
         }
+        let armed = armedBaseline ?? .empty
+        let writeReport: WriteSendReport
         do {
-            try writeAndSend(
+            writeReport = try writeAndSend(
                 app: context.app,
                 application: context.application,
                 prompt: prompt,
                 hasAttachments: !attachments.isEmpty,
                 attachmentRoots: attachedRoots,
-                attachmentChipBaseline: attachmentChipBaseline
+                attachmentChipBaseline: attachmentChipBaseline,
+                dbNewUserRowCheck: {
+                    self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed)
+                }
             )
         } catch {
             if !attachments.isEmpty, !attachedRoots.isEmpty {
@@ -524,10 +944,34 @@ final class LiveGeminiAXDriver: AgentDriver {
             }
             throw error
         }
+        let followupOutcome = FollowupSendConfirmCoordinator.evaluate(
+            axConfirmed: writeReport.confirmed,
+            waitDBConfirmed: {
+                let deadline = CFAbsoluteTimeGetCurrent() + 1.5
+                while CFAbsoluteTimeGetCurrent() < deadline {
+                    let gen = self.eventMonitor.currentGeneration()
+                    if self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed) {
+                        return true
+                    }
+                    let remaining = deadline - CFAbsoluteTimeGetCurrent()
+                    if remaining <= 0 { break }
+                    self.eventMonitor.wait(after: gen, timeout: min(0.08, remaining), coalesce: 0.01)
+                }
+                return self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed)
+            }
+        )
+        if followupOutcome == .maybeSent {
+            StderrLog.write("followup send unconfirmed MAYBE_SENT chat=\(existingChatUUID) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
+            throw DriverError(
+                message: "MAYBE_SENT: 续聊点击发送后未确认发出（AX 与数据库均未确认），为避免重复发送不会自动重发。",
+                maybeSent: true
+            )
+        }
         let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
         commitBaseline(chatUUID: existingChatUUID)
         let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
-        StderrLog.write("followup sent timing total=\(totalMs)ms focus=\(focusMs)ms model=\(modelMs)ms baseline=\(baseMs)ms send=\(sendMs)ms")
+        StderrLog.write("followup sent timing total=\(totalMs)ms focusMs=\(focusMs) modelMs=\(modelMs) baselineMs=\(baseMs) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) sendMs=\(sendMs) writeConfirmed=\(writeReport.confirmed ? 1 : 0) axErr=\(writeReport.axErr)")
+        recordAXOperationHealth(op: "submit_followup", elapsedMs: totalMs, timedOut: writeReport.timedOut)
         return existingChatUUID
     }
 
@@ -746,11 +1190,32 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     func requireApp() throws -> AppContext {
         guard AXIsProcessTrusted() else { throw DriverError(message: "没有辅助功能权限") }
-        if isScreenLocked() || isDisplayAsleep() {
+        let wakeOutcome = DisplayWakeCoordinator.ensureDisplayReady(
+            isLocked: isScreenLocked,
+            isAsleep: isDisplayAsleep,
+            wake: wakeDisplayIfAsleep,
+            waitUntilAwake: {
+                self.waitUntil(2.0, intervalUs: 100_000) {
+                    !isDisplayAsleep()
+                }
+            }
+        )
+        switch wakeOutcome {
+        case .screenLocked, .stillAsleep:
             throw DriverError(message: windowUnavailableReason() ?? "窗口不可用")
+        case .wokeUp:
+            StderrLog.write("display woke via caffeinate")
+            cache.clearWindowRefs()
+        case .ready:
+            break
         }
         guard let app = GeminiAX.runningApplication() else {
             throw DriverError(message: "Gemini.app 没有在运行")
+        }
+        if wakeOutcome == .wokeUp {
+            _ = waitUntil(2.0, intervalUs: 100_000) {
+                self.cachedWindow(for: app) != nil
+            }
         }
         guard let (application, window) = cachedWindow(for: app) else {
             let application = cache.application ?? GeminiAX.applicationElement(pid: app.processIdentifier)
@@ -790,7 +1255,7 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
         let application = cache.application ?? GeminiAX.applicationElement(pid: pid)
         cache.application = application
-        if let existing = cache.window, axIsValid(existing) {
+        if let existing = cache.window, axIsLiveElement(existing, requireVisibleFrame: true) {
             return (application, existing)
         }
         cache.clearWindowRefs()
@@ -800,9 +1265,10 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func cachedContentContainer(in window: AXUIElement) -> AXUIElement {
-        if let cached = cache.contentContainer, axIsValid(cached) {
+        if let cached = cache.contentContainer, axIsLiveElement(cached, requireVisibleFrame: true) {
             return cached
         }
+        cache.contentContainer = nil
         if let found = GeminiAX.contentContainer(in: window) {
             cache.contentContainer = found
             return found
@@ -811,7 +1277,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func cachedSidebarContainer(in window: AXUIElement) -> AXUIElement? {
-        if let cached = cache.sidebarContainer, axIsValid(cached) {
+        if let cached = cache.sidebarContainer, axIsLiveElement(cached, requireVisibleFrame: true) {
             return cached
         }
         let found = GeminiAX.sidebarContainer(in: window)
@@ -821,9 +1287,12 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     func cachedScrollBar(in window: AXUIElement, content: AXUIElement) -> (area: AXUIElement?, bar: AXUIElement?) {
         if let area = cache.messageScrollArea, let bar = cache.verticalScrollBar,
-           axIsValid(area), axIsValid(bar) {
+           axIsLiveElement(area, requireVisibleFrame: true),
+           axIsLiveElement(bar, requireVisibleFrame: true) {
             return (area, bar)
         }
+        cache.messageScrollArea = nil
+        cache.verticalScrollBar = nil
         let sidebar = cachedSidebarContainer(in: window)
         var areas: [AXUIElement] = []
         axFindAll(content, maxDepth: 8, where: { element in
@@ -856,22 +1325,26 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func cachedComposer(in window: AXUIElement) -> AXUIElement? {
-        if let existing = cache.composer, axIsValid(existing) {
-            return existing
-        }
         let content = cachedContentContainer(in: window)
-        var found = GeminiAX.composer(in: content)
-        if found == nil && !axSame(content, window) {
-            found = GeminiAX.composer(in: window)
-        }
-        guard let found else {
-            cache.composer = nil
-            cache.composerContainer = nil
-            return nil
-        }
-        cache.composer = found
-        cache.composerContainer = composerParentContainer(from: found)
-        return found
+        let contentIsWindow = axSame(content, window)
+        return CachedAXValidation.resolveComposer(
+            cached: cache.composer,
+            contentIsWindow: contentIsWindow,
+            isLive: { axIsLiveElement($0, requireVisibleFrame: true) },
+            belongsToContent: { axHasAncestor($0, matching: content, maxHops: axDefaultAncestorMaxHops) },
+            belongsToWindow: { axHasAncestor($0, matching: window, maxHops: axDefaultAncestorMaxHops) },
+            findInContent: { GeminiAX.composer(in: content) },
+            findInWindow: { GeminiAX.composer(in: window) },
+            isSame: { axSame($0, $1) },
+            clearCache: {
+                self.cache.composer = nil
+                self.cache.composerContainer = nil
+            },
+            storeCache: { found in
+                self.cache.composer = found
+                self.cache.composerContainer = self.composerParentContainer(from: found)
+            }
+        )
     }
 
     func composerParentContainer(from composer: AXUIElement) -> AXUIElement? {
@@ -951,12 +1424,19 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func confirmedUserRow(chatUUID: String, baseline: TurnBaseline) -> Bool {
-        guard !chatUUID.isEmpty else { return false }
+        guard !chatUUID.isEmpty, baseline.dbBaselineValid else { return false }
+        guard baseline.dbUserPK != nil || baseline.turnStartedAt != nil else { return false }
         let afterPK = baseline.dbUserPK ?? 0
         let minCreated: Double?
         if let started = baseline.turnStartedAt {
-            minCreated = Date(timeIntervalSince1970: started).timeIntervalSinceReferenceDate
-                - NewChatBindingSupport.backfillToleranceSeconds
+            let startedRef = Date(timeIntervalSince1970: started).timeIntervalSinceReferenceDate
+            if baseline.dbUserPK != nil {
+                minCreated = startedRef - NewChatBindingSupport.backfillToleranceSeconds
+            } else {
+                // Without a dbUserPK lower bound, do not apply the 60s backfill window so
+                // recent historical user rows cannot be mistaken for a newly sent turn.
+                minCreated = startedRef
+            }
         } else {
             minCreated = nil
         }
@@ -966,6 +1446,25 @@ final class LiveGeminiAXDriver: AgentDriver {
                 minCreatedTimestamp: minCreated
             )
             return rows.contains(where: { $0.chatUUID == chatUUID })
+        }) ?? false
+        return found
+    }
+
+    func hasNewEligibleUserRow(
+        before: NewChatStoreSnapshot,
+        minCreatedTimestamp: Double
+    ) -> Bool {
+        let found: Bool = (try? chatStore.withReader { reader in
+            let rows = try reader.newUserMessageChats(
+                afterMessagePK: before.maxMessagePK,
+                minCreatedTimestamp: minCreatedTimestamp
+            )
+            let eligible = NewChatBindingSupport.eligibleNewUserMessages(
+                rows,
+                before: before,
+                prewarmedPlaceholderUUID: nil
+            )
+            return !eligible.isEmpty
         }) ?? false
         return found
     }
@@ -1040,7 +1539,10 @@ final class LiveGeminiAXDriver: AgentDriver {
                 return previousLatest
             }
         }
-        throw DriverError(message: "发送后没有看到新的 ZCHATUUID。为避免重复发送，没有再点一次发送。")
+        throw DriverError(
+            message: "MAYBE_SENT: 发送后没有看到新的 ZCHATUUID。为避免重复发送，没有再点一次发送。",
+            maybeSent: true
+        )
     }
 
     func selectCapturedChatUUID(
@@ -1175,14 +1677,16 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
     }
 
+    @discardableResult
     func writeAndSend(
         app: NSRunningApplication,
         application: AXUIElement,
         prompt: String,
         hasAttachments: Bool = false,
         attachmentRoots: [AXUIElement] = [],
-        attachmentChipBaseline: Int = 0
-    ) throws {
+        attachmentChipBaseline: Int = 0,
+        dbNewUserRowCheck: (() -> Bool)? = nil
+    ) throws -> WriteSendReport {
         try preservingFocus("writeAndSend", settleMs: 40) {
             try writeAndSendImpl(
                 app: app,
@@ -1190,95 +1694,327 @@ final class LiveGeminiAXDriver: AgentDriver {
                 prompt: prompt,
                 hasAttachments: hasAttachments,
                 attachmentRoots: attachmentRoots,
-                attachmentChipBaseline: attachmentChipBaseline
+                attachmentChipBaseline: attachmentChipBaseline,
+                dbNewUserRowCheck: dbNewUserRowCheck
             )
         }
     }
 
+    @discardableResult
     func writeAndSendImpl(
         app: NSRunningApplication,
         application: AXUIElement,
         prompt: String,
         hasAttachments: Bool = false,
         attachmentRoots: [AXUIElement] = [],
-        attachmentChipBaseline: Int = 0
-    ) throws {
-        guard let (_, window) = cachedWindow(for: app) else {
-            throw DriverError(message: "没有找到任务输入框")
-        }
-        if signInScreenVisible(application: application, window: window) {
-            throw DriverError(message: Self.signInMessage)
-        }
-        guard let composer = cachedComposer(in: window) else {
-            throw DriverError(message: "没有找到任务输入框")
-        }
+        attachmentChipBaseline: Int = 0,
+        dbNewUserRowCheck: (() -> Bool)? = nil
+    ) throws -> WriteSendReport {
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if hasText {
-            var wrote = false
-            for _ in 0..<2 {
-                let error = axSet(composer, kAXValueAttribute, prompt as CFTypeRef)
-                if error == .success {
-                    let confirmed = waitUntil(0.35, intervalUs: 15_000) {
-                        !axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    }
-                    if confirmed {
-                        wrote = true
-                        break
-                    }
-                }
-                usleep(40_000)
-            }
-            guard wrote else { throw DriverError(message: "写入任务输入框失败") }
-        } else if hasAttachments {
-            guard axSet(composer, kAXValueAttribute, "" as CFTypeRef) == .success else {
-                throw DriverError(message: "清空任务输入框失败")
-            }
-            let cleared = waitUntil(0.35, intervalUs: 15_000) {
-                axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-            guard cleared else { throw DriverError(message: "任务输入框仍包含草稿文本") }
-        } else {
+        guard hasText || hasAttachments else {
             throw DriverError(message: "提示词和图片附件均为空")
         }
+        guard let (_, initialWindow) = cachedWindow(for: app) else {
+            throw DriverError(message: "没有找到任务输入框")
+        }
+        if signInScreenVisible(application: application, window: initialWindow) {
+            throw DriverError(message: Self.signInMessage)
+        }
+
+        var activeWindow = initialWindow
+        var activeComposer: AXUIElement?
+        var totalLocateMs = 0
+        var totalWriteMs = 0
+        var lastWriteErr: Int32 = 0
+        var writeAttempts = 1
+        var sawTimeout = false
+
+        if hasText {
+            let writeResult = ComposerWriteCoordinator.writeWithRetry(
+                maxAttempts: 3,
+                sleep: { seconds in
+                    usleep(useconds_t((seconds * 1_000_000).rounded()))
+                },
+                invalidateCache: {
+                    self.cache.composer = nil
+                    self.cache.composerContainer = nil
+                    self.cache.contentContainer = nil
+                },
+                attemptWrite: { attempt in
+                    let tLocate = CFAbsoluteTimeGetCurrent()
+                    guard let (_, refreshedWin) = self.cachedWindow(for: app) else {
+                        totalLocateMs += Int(((CFAbsoluteTimeGetCurrent() - tLocate) * 1000).rounded())
+                        StderrLog.write("writeComposer attempt=\(attempt + 1) no_window")
+                        return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: AXError.invalidUIElement.rawValue, readBackLen: 0, composerFound: false, composerEnabled: false)
+                    }
+                    activeWindow = refreshedWin
+                    if attempt > 0 {
+                        self.dismissStaleDialogs(application: application, window: refreshedWin)
+                    }
+                    guard let foundComposer = self.cachedComposer(in: refreshedWin) else {
+                        totalLocateMs += Int(((CFAbsoluteTimeGetCurrent() - tLocate) * 1000).rounded())
+                        StderrLog.write("writeComposer attempt=\(attempt + 1) composer_not_found")
+                        return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: AXError.invalidUIElement.rawValue, readBackLen: 0, composerFound: false, composerEnabled: false)
+                    }
+                    totalLocateMs += Int(((CFAbsoluteTimeGetCurrent() - tLocate) * 1000).rounded())
+                    activeComposer = foundComposer
+
+                    let tWrite = CFAbsoluteTimeGetCurrent()
+                    if axBool(foundComposer, kAXEnabledAttribute) == false {
+                        let becameEnabled = self.waitUntil(0.5, intervalUs: 25_000) {
+                            axBool(foundComposer, kAXEnabledAttribute) != false
+                        }
+                        if !becameEnabled {
+                            totalWriteMs += Int(((CFAbsoluteTimeGetCurrent() - tWrite) * 1000).rounded())
+                            StderrLog.write("writeComposer attempt=\(attempt + 1) composer_disabled")
+                            return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: AXError.cannotComplete.rawValue, readBackLen: 0, composerFound: true, composerEnabled: false)
+                        }
+                    }
+                    let error = axSet(foundComposer, kAXValueAttribute, prompt as CFTypeRef)
+                    if axIsTimeoutError(error) {
+                        sawTimeout = true
+                    }
+                    var readBackLen = 0
+                    if error == .success {
+                        let confirmed = self.waitUntil(0.35, intervalUs: 15_000) {
+                            let current = axString(foundComposer, kAXValueAttribute)
+                            readBackLen = current.trimmingCharacters(in: .whitespacesAndNewlines).count
+                            return ComposerWriteCoordinator.readBackMatches(expected: prompt, actual: current)
+                        }
+                        totalWriteMs += Int(((CFAbsoluteTimeGetCurrent() - tWrite) * 1000).rounded())
+                        if confirmed {
+                            return ComposerWriteCoordinator.AttemptOutcome(succeeded: true, axErrorRaw: 0, readBackLen: readBackLen)
+                        }
+                    } else {
+                        totalWriteMs += Int(((CFAbsoluteTimeGetCurrent() - tWrite) * 1000).rounded())
+                    }
+                    let stillLive = axIsLiveElement(foundComposer, requireVisibleFrame: true)
+                    StderrLog.write("writeComposer retry attempt=\(attempt + 1) axErr=\(error.rawValue) live=\(stillLive ? 1 : 0) readBackLen=\(readBackLen)")
+                    return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: error.rawValue, readBackLen: readBackLen)
+                }
+            )
+            lastWriteErr = writeResult.lastErrorRaw
+            writeAttempts = writeResult.attempts
+            guard writeResult.succeeded else {
+                if sawTimeout {
+                    recordAXOperationHealth(op: "write_composer", elapsedMs: totalLocateMs + totalWriteMs, timedOut: true)
+                }
+                StderrLog.write("writeComposer failed attempts=\(writeResult.attempts) locateComposerMs=\(totalLocateMs) writeMs=\(totalWriteMs) axErr=\(writeResult.lastErrorRaw) readBackLen=\(writeResult.lastReadBackLen)")
+                throw DriverError(message: "写入任务输入框失败 (axErr=\(writeResult.lastErrorRaw))")
+            }
+        } else {
+            let tLocate = CFAbsoluteTimeGetCurrent()
+            guard let foundComposer = cachedComposer(in: activeWindow) else {
+                throw DriverError(message: "没有找到任务输入框")
+            }
+            totalLocateMs = Int(((CFAbsoluteTimeGetCurrent() - tLocate) * 1000).rounded())
+            activeComposer = foundComposer
+            let tWrite = CFAbsoluteTimeGetCurrent()
+            let clearErr = axSet(foundComposer, kAXValueAttribute, "" as CFTypeRef)
+            if axIsTimeoutError(clearErr) {
+                sawTimeout = true
+                recordAXOperationHealth(op: "clear_composer", elapsedMs: totalLocateMs, timedOut: true)
+            }
+            guard clearErr == .success else {
+                throw DriverError(message: "清空任务输入框失败 (axErr=\(clearErr.rawValue))")
+            }
+            let cleared = waitUntil(0.35, intervalUs: 15_000) {
+                axString(foundComposer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            totalWriteMs = Int(((CFAbsoluteTimeGetCurrent() - tWrite) * 1000).rounded())
+            guard cleared else { throw DriverError(message: "任务输入框仍包含草稿文本") }
+        }
+
+        guard activeComposer != nil else {
+            throw DriverError(message: "没有找到任务输入框")
+        }
         var sendButton: AXUIElement?
-        let content = cachedContentContainer(in: window)
-        let composerRoot = cache.composerContainer.flatMap { axIsValid($0) ? $0 : nil } ?? content
+        let content = cachedContentContainer(in: activeWindow)
         let sendWaitTimeout: TimeInterval = hasAttachments ? ImageInputSupport.sendEnableTimeoutSeconds : 3
         guard waitUntil(sendWaitTimeout, intervalUs: 20_000, {
-            if let existing = sendButton, axIsValid(existing) {
-                return axBool(existing, kAXEnabledAttribute) ?? false
+            guard let button = CachedAXValidation.resolveSendButton(
+                cached: sendButton,
+                isCachedValidInContent: {
+                    axIsLiveElement($0, requireVisibleFrame: true)
+                        && axHasAncestor($0, matching: content, maxHops: axDefaultAncestorMaxHops)
+                },
+                clearCached: { sendButton = nil },
+                composerContainer: self.cache.composerContainer,
+                isContainerValidInContent: {
+                    axIsLiveElement($0, requireVisibleFrame: true)
+                        && axHasAncestor($0, matching: content, maxHops: axDefaultAncestorMaxHops)
+                },
+                clearComposerContainer: { self.cache.composerContainer = nil },
+                findInContainer: { self.findIdentifier("send_button", in: $0, maxDepth: 8) },
+                findInContent: { self.findIdentifier("send_button", in: content, maxDepth: 18) },
+                storeSendButton: { sendButton = $0 }
+            ) else {
+                return false
             }
-            let found = self.findIdentifier("send_button", in: composerRoot, maxDepth: 8)
-                ?? self.findIdentifier("send_button", in: content, maxDepth: 18)
-            guard let found else { return false }
-            sendButton = found
-            return axBool(found, kAXEnabledAttribute) ?? false
+            return axBool(button, kAXEnabledAttribute) ?? false
         }), let send = sendButton else {
             throw DriverError(message: "发送按钮不可用")
         }
-        guard axPress(send) == .success else { throw DriverError(message: "点击发送失败") }
+
+        let pressOutcome = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
+            pressInitial: {
+                let err = axPress(send)
+                if axIsTimeoutError(err) { sawTimeout = true }
+                return err.rawValue
+            },
+            refreshAndPress: {
+                guard let freshWin = GeminiAX.mainWindow(in: application) else { return nil }
+                self.updateCachedWindow(freshWin)
+                activeWindow = freshWin
+                self.cache.composer = nil
+                self.cache.composerContainer = nil
+                activeComposer = self.cachedComposer(in: freshWin)
+                let freshContent = self.cachedContentContainer(in: freshWin)
+                guard let freshSend = self.findIdentifier("send_button", in: freshContent, maxDepth: 18),
+                      (axBool(freshSend, kAXEnabledAttribute) ?? false) else { return nil }
+                let err = axPress(freshSend)
+                if axIsTimeoutError(err) { sawTimeout = true }
+                return err.rawValue
+            }
+        )
+        if case .failed(let rawErr) = pressOutcome {
+            if sawTimeout {
+                recordAXOperationHealth(op: "press_send", elapsedMs: totalLocateMs + totalWriteMs, timedOut: true)
+            }
+            throw DriverError(message: "点击发送失败 (axErr=\(rawErr))")
+        }
+
+        var lastDBCheckAt: CFAbsoluteTime = 0
+        var lastDBCheckGen: UInt64 = eventMonitor.currentGeneration()
         let isSendConfirmed: () -> Bool = {
-            if self.findStopFast(in: window, content: content) != nil { return true }
-            if !hasText && hasAttachments {
-                if !attachmentRoots.isEmpty {
-                    let chips = self.countAttachmentChips(in: attachmentRoots)
-                    if chips == 0 || chips < attachmentChipBaseline { return true }
+            let currentContent = self.cachedContentContainer(in: activeWindow)
+            let stopButtonVisible = self.findStopFast(in: activeWindow, content: currentContent) != nil
+            if stopButtonVisible {
+                return SendConfirmSignalEvaluator.isConfirmed(
+                    stopButtonVisible: true,
+                    dbNewUserRowConfirmed: false,
+                    hasText: hasText,
+                    hasAttachments: hasAttachments,
+                    attachmentChipsDropped: false,
+                    composerStatus: .nonEmpty,
+                    sendButtonDisabled: false
+                )
+            }
+
+            var attachmentChipsDropped = false
+            if hasAttachments, !attachmentRoots.isEmpty {
+                let chips = self.countAttachmentChips(in: attachmentRoots)
+                if chips == 0 || chips < attachmentChipBaseline {
+                    attachmentChipsDropped = true
                 }
-                return false
             }
-            if hasText && axIsValid(composer) {
-                return axString(composer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+            var composerStatus: SendConfirmSignalEvaluator.ComposerStatus = .unreadable
+            if hasText {
+                var liveComposer: AXUIElement?
+                if let current = activeComposer,
+                   axIsLiveElement(current, requireVisibleFrame: true),
+                   axHasAncestor(current, matching: currentContent, maxHops: axDefaultAncestorMaxHops) {
+                    liveComposer = current
+                } else {
+                    self.cache.composer = nil
+                    self.cache.composerContainer = nil
+                    activeComposer = nil
+                    if let refreshed = self.cachedComposer(in: activeWindow),
+                       axIsLiveElement(refreshed, requireVisibleFrame: true),
+                       axHasAncestor(refreshed, matching: currentContent, maxHops: axDefaultAncestorMaxHops) {
+                        liveComposer = refreshed
+                        activeComposer = refreshed
+                    }
+                }
+                if let liveComposer {
+                    let status = axAttrStatus(liveComposer, kAXValueAttribute, timeout: 0.4)
+                    if status.error == .success, let text = status.value as? String {
+                        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if let currentInContent = GeminiAX.composer(in: currentContent),
+                               axSame(currentInContent, liveComposer) {
+                                composerStatus = .emptyAttachedVerified
+                            } else {
+                                self.cache.composer = nil
+                                self.cache.composerContainer = nil
+                                activeComposer = nil
+                                composerStatus = .emptyPotentiallyGhost
+                            }
+                        } else {
+                            composerStatus = .nonEmpty
+                        }
+                    } else {
+                        composerStatus = .unreadable
+                    }
+                } else {
+                    composerStatus = .unreadable
+                }
             }
-            return false
+
+            let sendButtonDisabled: Bool = {
+                guard hasText else { return false }
+                guard let button = CachedAXValidation.resolveSendButton(
+                    cached: sendButton,
+                    isCachedValidInContent: {
+                        axIsLiveElement($0, requireVisibleFrame: true)
+                            && axHasAncestor($0, matching: currentContent, maxHops: axDefaultAncestorMaxHops)
+                    },
+                    clearCached: { sendButton = nil },
+                    composerContainer: self.cache.composerContainer,
+                    isContainerValidInContent: {
+                        axIsLiveElement($0, requireVisibleFrame: true)
+                            && axHasAncestor($0, matching: currentContent, maxHops: axDefaultAncestorMaxHops)
+                    },
+                    clearComposerContainer: { self.cache.composerContainer = nil },
+                    findInContainer: { self.findIdentifier("send_button", in: $0, maxDepth: 8) },
+                    findInContent: { self.findIdentifier("send_button", in: currentContent, maxDepth: 18) },
+                    storeSendButton: { sendButton = $0 }
+                ) else {
+                    return false
+                }
+                return axBool(button, kAXEnabledAttribute) == false
+            }()
+
+            var dbNewUserRowConfirmed = false
+            if let dbNewUserRowCheck {
+                let composerEmptyOrUnreadable = !hasText || composerStatus != .nonEmpty
+                let now = CFAbsoluteTimeGetCurrent()
+                let currentGen = self.eventMonitor.currentGeneration()
+                if composerEmptyOrUnreadable
+                    || (now - lastDBCheckAt >= 0.15)
+                    || (currentGen != lastDBCheckGen) {
+                    lastDBCheckAt = now
+                    lastDBCheckGen = currentGen
+                    dbNewUserRowConfirmed = dbNewUserRowCheck()
+                }
+            }
+
+            return SendConfirmSignalEvaluator.isConfirmed(
+                stopButtonVisible: false,
+                dbNewUserRowConfirmed: dbNewUserRowConfirmed,
+                hasText: hasText,
+                hasAttachments: hasAttachments,
+                attachmentChipsDropped: attachmentChipsDropped,
+                composerStatus: composerStatus,
+                sendButtonDisabled: sendButtonDisabled
+            )
         }
         let confirmed = SendConfirmCoordinator.confirmSend(
             waitPrimary: { self.waitUntil(4, intervalUs: 20_000, isSendConfirmed) },
-            dismissBackup: { self.dismissBackupFast(in: content) },
+            dismissBackup: { self.dismissBackupFast(in: self.cachedContentContainer(in: activeWindow)) },
             waitAfterDismiss: { self.waitUntil(1.5, intervalUs: 20_000, isSendConfirmed) }
         )
         if !confirmed {
-            StderrLog.write("send not confirmed hasText=\(hasText) hasAttachments=\(hasAttachments)")
+            StderrLog.write("send not confirmed hasText=\(hasText) hasAttachments=\(hasAttachments) locateComposerMs=\(totalLocateMs) writeMs=\(totalWriteMs)")
         }
+        return WriteSendReport(
+            confirmed: confirmed,
+            locateComposerMs: totalLocateMs,
+            writeMs: totalWriteMs,
+            axErr: lastWriteErr,
+            writeAttempts: writeAttempts,
+            timedOut: sawTimeout
+        )
     }
 
     static let idScanAttributes: CFArray = [
@@ -1304,26 +2040,36 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func findStopFast(in window: AXUIElement, content: AXUIElement) -> AXUIElement? {
-        if let cached = cache.stopButton {
-            let status = axAttrStatus(cached, "AXIdentifier", timeout: 0.4)
-            if status.error == .success, (status.value as? String) == "stop_button" {
-                return cached
+        _ = window
+        return CachedAXValidation.resolveStopButton(
+            cached: cache.stopButton,
+            isCachedValidStopInContent: { cached in
+                let status = axAttrStatus(cached, "AXIdentifier", timeout: 0.4)
+                return status.error == .success
+                    && (status.value as? String) == "stop_button"
+                    && axIsLiveElement(cached, requireVisibleFrame: true)
+                    && axHasAncestor(cached, matching: content, maxHops: axDefaultAncestorMaxHops)
+            },
+            clearCachedStop: { self.cache.stopButton = nil },
+            composerContainer: cache.composerContainer,
+            isContainerValidInContent: { container in
+                axIsLiveElement(container, requireVisibleFrame: true)
+                    && axHasAncestor(container, matching: content, maxHops: axDefaultAncestorMaxHops)
+            },
+            clearComposerContainer: { self.cache.composerContainer = nil },
+            findInContainer: { container in
+                self.findIdentifier("stop_button", in: container, maxDepth: 6)
+            },
+            findInContent: {
+                self.findIdentifier("stop_button", in: content, maxDepth: 18)
+            },
+            storeStop: { self.cache.stopButton = $0 },
+            storeContainerIfNil: { found in
+                if self.cache.composerContainer == nil {
+                    self.cache.composerContainer = self.composerParentContainer(from: found)
+                }
             }
-            cache.stopButton = nil
-        }
-        if let container = cache.composerContainer, axIsValid(container),
-           let local = findIdentifier("stop_button", in: container, maxDepth: 6) {
-            cache.stopButton = local
-            return local
-        }
-        if let found = findIdentifier("stop_button", in: content, maxDepth: 18) {
-            cache.stopButton = found
-            if cache.composerContainer == nil {
-                cache.composerContainer = composerParentContainer(from: found)
-            }
-            return found
-        }
-        return nil
+        )
     }
 
     func waitUntil(_ timeout: TimeInterval, intervalUs: useconds_t = 30_000, _ body: () -> Bool) -> Bool {

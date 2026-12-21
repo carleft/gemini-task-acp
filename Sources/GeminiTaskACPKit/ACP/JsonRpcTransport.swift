@@ -6,8 +6,16 @@ protocol AcpTransport: AnyObject {
     func deliverIfResponse(_ message: [String: Any]) -> Bool
     func respond(id: Any, result: Any)
     func respondError(id: Any, code: Int, message: String)
+    func respondError(id: Any, code: Int, message: String, data: [String: Any]?)
     func notify(method: String, params: [String: Any])
     func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]?
+}
+
+extension AcpTransport {
+    func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {
+        _ = data
+        respondError(id: id, code: code, message: message)
+    }
 }
 
 /// JSON-RPC 2.0 over stdio NDJSON. Every frame includes `"jsonrpc": "2.0"`.
@@ -60,7 +68,15 @@ final class JsonRpcTransport: AcpTransport {
     }
 
     func respondError(id: Any, code: Int, message: String) {
-        send(["id": id, "error": ["code": code, "message": message]])
+        respondError(id: id, code: code, message: message, data: nil)
+    }
+
+    func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {
+        var errorObj: [String: Any] = ["code": code, "message": message]
+        if let data, !data.isEmpty {
+            errorObj["data"] = data
+        }
+        send(["id": id, "error": errorObj])
     }
 
     func notify(method: String, params: [String: Any]) {
