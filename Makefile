@@ -13,8 +13,10 @@ CODESIGN_IDENTITY := $(strip $(GEMINI_TASK_ACP_CODESIGN_IDENTITY))
 endif
 RESTART_SCRIPT := scripts/restart-gemini-task-acp.mjs
 T3_PORT ?= 3773
+NPM_VERSION ?= 0.0.0-dev.1
+NPM_OUT_DIR ?= dist
 
-.PHONY: all sign test restart clean inspect inspect-cli inspect-follow trace-on trace-off trace-clear inspect-trace inspect-trace-follow
+.PHONY: all sign test restart clean npm-pack inspect inspect-cli inspect-follow trace-on trace-off trace-clear inspect-trace inspect-trace-follow
 
 all: sign
 
@@ -45,6 +47,9 @@ restart: sign
 
 clean:
 	rm -rf .build
+
+npm-pack:
+	./scripts/pack-npm.sh --version "$(NPM_VERSION)" --out-dir "$(NPM_OUT_DIR)"
 
 inspect:
 	python3 scripts/acp_inspector.py
