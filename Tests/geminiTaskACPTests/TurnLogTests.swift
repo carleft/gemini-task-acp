@@ -8,6 +8,8 @@ final class TurnLogTests {
         try testSmartRetentionKeepsBeginEndAndAnomalies()
         try testIncrementalAppendUnderLimitThenRetainRewrite()
         try testTurnExecutorEmitsStructuredEvents()
+        try testTurnExecutorCompactsT3PromptAndLogsLengths()
+        try testDelayedT3AdapterUpgradeCompactsFirstPrompt()
     }
 
     private func assertNoDuplicateKeys(_ log: String) {
@@ -183,6 +185,203 @@ final class TurnLogTests {
         XCTAssertFalse(result.lastTurn.contains(thought), result.lastTurn)
     }
 
+    func testTurnExecutorCompactsT3PromptAndLogsLengths() throws {
+        let root = try makeTempDir("turnlog-t3-compact")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let rawT3Prompt = """
+        <t3_code_instructions>
+        ## T3 Code interaction mode: Default
+
+        Prefer making reasonable assumptions and carrying out the user's request.
+
+        ## T3 Code browser
+
+        When browser work was asked, `preview_*` is the browser you share with the user.
+
+        ## T3 Code orchestration
+
+        Call `orchestrator_capabilities` before `delegate_task`.
+        </t3_code_instructions>
+
+        <user_request>
+        PROMPT_SECRET_DO_NOT_LOG 请修复登录按钮样式
+        </user_request>
+
+        <runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness, as Neon. No need to mention this otherwise. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+        <pull_request_linking>
+        Link each PR you create, take over, or push to: link_pull_request.
+        </pull_request_linking>
+        """
+        let expectedCompacted = T3CodeClientAdapter(promptMode: .compact).preparePrompt(rawT3Prompt)
+        XCTAssertTrue(expectedCompacted.count < rawT3Prompt.count)
+
+        let compactDriver = SentinelTurnDriver(answer: "ok", thought: "")
+        withEnvironment(
+            [
+                "T3CODE_HOME": root.appendingPathComponent("home").path,
+                "GEMINI_TASK_ACP_LOG_DIR": root.path,
+                "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+                "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+            ],
+            clearing: ["GEMINI_TASK_ACP_T3_PROMPT_MODE", "GEMINI_TASK_ACP_CLIENT_ADAPTER"]
+        ) {
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: compactDriver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]]])
+            server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": workspace.path, "mcpServers": []]])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": rawT3Prompt]]]])
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            XCTAssertNotNil(finished)
+            XCTAssertNil(finished?["error"])
+        }
+
+        let canonicalWorkspace = FolderAuthResolver.canonical(workspace.path)
+        let submittedCompact = compactDriver.lastSubmittedPrompt
+        XCTAssertTrue(submittedCompact.hasPrefix("[Working Directory: \(canonicalWorkspace)]\n\n"), submittedCompact)
+        XCTAssertTrue(submittedCompact.hasSuffix(expectedCompacted), submittedCompact)
+        XCTAssertFalse(submittedCompact.contains("## T3 Code browser"), submittedCompact)
+        XCTAssertFalse(submittedCompact.contains("<pull_request_linking>"), submittedCompact)
+
+        let compactLog = try String(contentsOfFile: root.appendingPathComponent("last-turn.log").path, encoding: .utf8)
+        XCTAssertTrue(compactLog.contains("rawPromptLen=\(rawT3Prompt.count)"), compactLog)
+        XCTAssertTrue(compactLog.contains("promptLen=\(expectedCompacted.count)"), compactLog)
+        XCTAssertTrue(compactLog.contains("promptMode=compact"), compactLog)
+        XCTAssertFalse(compactLog.contains("PROMPT_SECRET_DO_NOT_LOG"), compactLog)
+        assertNoDuplicateKeys(compactLog)
+
+        let rawDriver = SentinelTurnDriver(answer: "ok", thought: "")
+        withEnvironment(
+            [
+                "T3CODE_HOME": root.appendingPathComponent("home").path,
+                "GEMINI_TASK_ACP_T3_PROMPT_MODE": "raw",
+                "GEMINI_TASK_ACP_LOG_DIR": root.path,
+                "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+                "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+            ],
+            clearing: ["GEMINI_TASK_ACP_CLIENT_ADAPTER"]
+        ) {
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: rawDriver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state-raw"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]]])
+            server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": workspace.path, "mcpServers": []]])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": rawT3Prompt]]]])
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            XCTAssertNotNil(finished)
+            XCTAssertNil(finished?["error"])
+        }
+        XCTAssertTrue(rawDriver.lastSubmittedPrompt.hasSuffix(rawT3Prompt))
+        let rawLog = try String(contentsOfFile: root.appendingPathComponent("last-turn.log").path, encoding: .utf8)
+        XCTAssertTrue(rawLog.contains("rawPromptLen=\(rawT3Prompt.count)"), rawLog)
+        XCTAssertTrue(rawLog.contains("promptLen=\(rawT3Prompt.count)"), rawLog)
+        XCTAssertTrue(rawLog.contains("promptMode=raw"), rawLog)
+        assertNoDuplicateKeys(rawLog)
+    }
+
+    func testDelayedT3AdapterUpgradeCompactsFirstPrompt() throws {
+        let root = try makeTempDir("turnlog-t3-delayed-upgrade")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let rawT3Prompt = """
+        <t3_code_instructions>
+        ## T3 Code interaction mode: Default
+
+        Prefer making reasonable assumptions and carrying out the user's request.
+
+        ## T3 Code browser
+
+        When browser work was asked, `preview_*` is the browser you share with the user.
+        </t3_code_instructions>
+
+        <user_request>
+        请修复登录按钮样式
+        </user_request>
+
+        <runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness, as Neon. No need to mention this otherwise. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+        <pull_request_linking>
+        Link each PR you create, take over, or push to: link_pull_request.
+        </pull_request_linking>
+        """
+        let expectedCompacted = T3CodeClientAdapter(promptMode: .compact).preparePrompt(rawT3Prompt)
+        XCTAssertTrue(expectedCompacted.count < rawT3Prompt.count)
+
+        let driver = SentinelTurnDriver(answer: "ok", thought: "")
+        var adapterID = ""
+        withEnvironment(
+            [
+                "GEMINI_TASK_ACP_LOG_DIR": root.path,
+                "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+                "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+            ],
+            clearing: [
+                "T3CODE_HOME",
+                "T3CODE_THREAD_ID",
+                "GEMINI_TASK_ACP_CLIENT_ADAPTER",
+                "GEMINI_TASK_ACP_T3_PROMPT_MODE",
+            ]
+        ) {
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle([
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": ["protocolVersion": 1, "clientInfo": ["name": "acp"]],
+            ])
+            XCTAssertEqual(server.currentAdapter().id, "generic")
+            server.handle([
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": ["cwd": workspace.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            XCTAssertEqual(server.currentAdapter().id, "generic")
+            server.handle([
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": rawT3Prompt]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            XCTAssertNotNil(finished)
+            XCTAssertNil(finished?["error"])
+            adapterID = server.currentAdapter().id
+        }
+        XCTAssertEqual(adapterID, "t3")
+
+        let canonicalWorkspace = FolderAuthResolver.canonical(workspace.path)
+        let submitted = driver.lastSubmittedPrompt
+        XCTAssertTrue(submitted.hasPrefix("[Working Directory: \(canonicalWorkspace)]\n\n"), submitted)
+        XCTAssertTrue(submitted.hasSuffix(expectedCompacted), submitted)
+        XCTAssertFalse(submitted.contains("## T3 Code browser"), submitted)
+        XCTAssertFalse(submitted.contains("<pull_request_linking>"), submitted)
+        XCTAssertFalse(submitted.contains("acpRegistry harness"), submitted)
+
+        let log = try String(contentsOfFile: root.appendingPathComponent("last-turn.log").path, encoding: .utf8)
+        XCTAssertTrue(log.contains("rawPromptLen=\(rawT3Prompt.count)"), log)
+        XCTAssertTrue(log.contains("promptLen=\(expectedCompacted.count)"), log)
+        XCTAssertTrue(log.contains("promptMode=compact"), log)
+        XCTAssertFalse(log.contains("请修复登录按钮样式"), log)
+        assertNoDuplicateKeys(log)
+    }
+
     private struct LoggedTurnResult {
         var finished: Bool
         var emitted: String
@@ -249,6 +448,7 @@ private final class SentinelTurnDriver: AgentDriver {
     let fastPollInterval: TimeInterval = 0.04
     private let lock = NSLock()
     private var startedAt = Date()
+    private var submittedPrompt = ""
     private let answer: String
     private let thought: String
 
@@ -257,13 +457,19 @@ private final class SentinelTurnDriver: AgentDriver {
         self.thought = thought
     }
 
+    var lastSubmittedPrompt: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return submittedPrompt
+    }
+
     func health() -> EnvironmentReport { EnvironmentReport() }
     func currentModelName() -> String? { "Neon" }
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
         _ = mountDir
         _ = model
-        _ = prompt
         lock.lock()
+        submittedPrompt = prompt
         startedAt = Date()
         lock.unlock()
         return existingChatUUID.isEmpty ? "c_turnlog" : existingChatUUID
