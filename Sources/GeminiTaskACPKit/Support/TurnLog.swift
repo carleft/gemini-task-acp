@@ -14,11 +14,21 @@ final class TurnLog {
     private let limit = 200
     private let archiveKeep = 30
     private let gate = NSLock()
+    private let isoFormatter: ISO8601DateFormatter
+    private var batchDepth = 0
+    private var pendingLastTurnRewrite = false
+    private var pendingLastTurnAppends: [String] = []
+    private var pendingArchiveTruncate = false
+    private var pendingArchiveLines: [String] = []
 
     init(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         directory: String? = nil
     ) {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        isoFormatter = formatter
         let overrideLog = RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_LOG"])
         let overrideDir = RuntimeConfig.cleaned(directory) ?? RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_LOG_DIR"])
         if let overrideDir {
@@ -65,6 +75,9 @@ final class TurnLog {
     ) {
         gate.lock()
         defer { gate.unlock() }
+        if batchDepth > 0 {
+            flushPendingLocked()
+        }
         previous = ""
         lastTurnLines = []
         turnStartedAt = startedAt
@@ -117,6 +130,22 @@ final class TurnLog {
         self.event(Self.layerLine(layer: layer, turnId: id, obsSeq: obsSeq, event: event, fields: fields), dedupe: dedupe)
     }
 
+    /// Coalesces disk flushes across a burst of log writes without changing line order or retention.
+    func performBatch<T>(_ body: () throws -> T) rethrows -> T {
+        gate.lock()
+        batchDepth += 1
+        gate.unlock()
+        defer {
+            gate.lock()
+            batchDepth = max(0, batchDepth - 1)
+            if batchDepth == 0 {
+                flushPendingLocked()
+            }
+            gate.unlock()
+        }
+        return try body()
+    }
+
     static func layerLine(layer: String, turnId: String, obsSeq: Int, event: String, fields: String) -> String {
         let id = turnId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "-" : turnId
         if fields.isEmpty {
@@ -136,6 +165,29 @@ final class TurnLog {
 
     private func write(_ line: String, truncate: Bool) {
         let stamped = stamp(line)
+        if batchDepth > 0 {
+            if truncate {
+                lastTurnLines = [stamped]
+                pendingLastTurnRewrite = true
+                pendingLastTurnAppends.removeAll(keepingCapacity: true)
+                if !archivePath.isEmpty {
+                    pendingArchiveTruncate = true
+                    pendingArchiveLines = [stamped]
+                }
+            } else {
+                lastTurnLines.append(stamped)
+                if lastTurnLines.count > limit {
+                    pendingLastTurnRewrite = true
+                    pendingLastTurnAppends.removeAll(keepingCapacity: true)
+                } else if !pendingLastTurnRewrite {
+                    pendingLastTurnAppends.append(stamped)
+                }
+                if !archivePath.isEmpty {
+                    pendingArchiveLines.append(stamped)
+                }
+            }
+            return
+        }
         lastTurnLines.append(stamped)
         if truncate {
             lastTurnLines = [stamped]
@@ -150,6 +202,26 @@ final class TurnLog {
             let payload = Data((stamped + "\n").utf8)
             writeFile(path: archivePath, payload: payload, truncate: truncate)
         }
+    }
+
+    private func flushPendingLocked() {
+        if pendingLastTurnRewrite {
+            if lastTurnLines.count > limit {
+                lastTurnLines = Self.retain(lastTurnLines, limit: limit)
+            }
+            rewriteLastTurn()
+        } else if !pendingLastTurnAppends.isEmpty {
+            appendLastTurn(pendingLastTurnAppends.joined(separator: "\n"))
+        }
+        pendingLastTurnRewrite = false
+        pendingLastTurnAppends.removeAll(keepingCapacity: false)
+
+        if !archivePath.isEmpty, (pendingArchiveTruncate || !pendingArchiveLines.isEmpty) {
+            let body = pendingArchiveLines.joined(separator: "\n") + (pendingArchiveLines.isEmpty ? "" : "\n")
+            writeFile(path: archivePath, payload: Data(body.utf8), truncate: pendingArchiveTruncate)
+        }
+        pendingArchiveTruncate = false
+        pendingArchiveLines.removeAll(keepingCapacity: false)
     }
 
     private func rewriteLastTurn() {
@@ -275,14 +347,7 @@ final class TurnLog {
         let now = Date()
         let started = turnStartedAt ?? now
         let elapsed = max(0, Int((now.timeIntervalSince(started) * 1000).rounded()))
-        return "\(Self.isoTimestamp(now)) +\(String(format: "%05d", elapsed))ms \(line)"
-    }
-
-    private static func isoTimestamp(_ date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        return formatter.string(from: date)
+        return "\(isoFormatter.string(from: now)) +\(String(format: "%05d", elapsed))ms \(line)"
     }
 
     private static func archiveStamp(_ date: Date) -> String {

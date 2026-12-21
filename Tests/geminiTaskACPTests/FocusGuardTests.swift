@@ -52,7 +52,7 @@ final class FocusGuardTests {
             XCTAssertFalse(source.contains("AXObserver"), "\(relative) still references AXObserver")
         }
         let driver = try String(
-            contentsOf: sources.appendingPathComponent("GeminiTaskACPKit/Driver/GeminiAXDriver.swift"),
+            contentsOf: sources.appendingPathComponent("GeminiTaskACPKit/Driver/GeminiAXDriver+Observation.swift"),
             encoding: .utf8
         )
         guard let start = driver.range(of: "func observationImpl(chatUUID: String)") else {

@@ -36,6 +36,7 @@ $(TEST_BIN): $(KIT) $(TESTS)
 	$(SWIFT) -swift-version 5 -framework Cocoa -framework ApplicationServices -framework Security -framework LocalAuthentication -lsqlite3 $(KIT) $(TESTS) -o $(TEST_BIN)
 
 test: sign $(TEST_BIN)
+	python3 scripts/check_architecture_dag.py
 	$(TEST_BIN)
 	python3 scripts/test_acp_mock.py
 

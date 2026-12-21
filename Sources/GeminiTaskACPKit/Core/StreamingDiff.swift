@@ -170,7 +170,7 @@ struct ThoughtStream: Equatable {
     }
 
     static func isPlaceholder(_ text: String) -> Bool {
-        GeminiUICatalog.isThinkingPlaceholder(text)
+        ThinkingPlaceholder.isThinkingPlaceholder(text)
     }
 }
 

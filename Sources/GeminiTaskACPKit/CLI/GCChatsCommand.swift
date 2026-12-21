@@ -83,43 +83,6 @@ struct GCChatsSummary: Equatable {
     }
 }
 
-struct SessionCleanupReport: Equatable {
-    var totalSessions: Int
-    var reclaimableEmptyShells: Int
-    var staleRegistryCount: Int = 0
-    var reclaimableDelegatedChats: Int
-    var unverifiedDelegatedChats: Int = 0
-    var dbReadable: Bool = true
-    var minAgeSeconds: Int
-
-    var reclaimableTotal: Int {
-        reclaimableEmptyShells + staleRegistryCount + reclaimableDelegatedChats
-    }
-
-    func jsonObject() -> [String: Any] {
-        [
-            "totalSessions": totalSessions,
-            "reclaimableEmptyShells": reclaimableEmptyShells,
-            "staleRegistryCount": staleRegistryCount,
-            "reclaimableDelegatedChats": reclaimableDelegatedChats,
-            "unverifiedDelegatedChats": unverifiedDelegatedChats,
-            "dbReadable": dbReadable,
-            "reclaimableTotal": reclaimableTotal,
-            "minAgeSeconds": minAgeSeconds,
-        ]
-    }
-
-    func text() -> String {
-        if !dbReadable && unverifiedDelegatedChats > 0 {
-            return "会话清理: 共 \(totalSessions) 条记录，可回收空壳 \(reclaimableEmptyShells) 条；只读 DB 不可读，\(unverifiedDelegatedChats) 条过期子任务对话未能校验（运行 `\(Product.name) gc-chats` 预览）"
-        }
-        if reclaimableTotal == 0 {
-            return "会话清理: 共 \(totalSessions) 条记录，暂无超过 \(minAgeSeconds)s 的可回收空壳、失效记录或子任务对话"
-        }
-        return "会话清理: 共 \(totalSessions) 条记录，可回收空壳 \(reclaimableEmptyShells) 条、DB 已消失仅需清记录 \(staleRegistryCount) 条、DB 仍存在的过期子任务对话 \(reclaimableDelegatedChats) 条（运行 `\(Product.name) gc-chats` 预览）"
-    }
-}
-
 enum GCChatsCommand {
     static let helpText = """
     用法: \(Product.name) gc-chats [--apply] [--delegated-only|--all] [--older-than <seconds>] [--json]

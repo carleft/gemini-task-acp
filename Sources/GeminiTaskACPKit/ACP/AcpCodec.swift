@@ -1,11 +1,6 @@
 import Darwin
 import Foundation
 
-public enum PromptImageInput: Equatable, Sendable {
-    case inline(data: Data, mimeType: String, byteCount: Int)
-    case localFile(url: URL, mimeType: String, byteCount: Int, displayName: String)
-}
-
 public struct ParsedPrompt: Equatable, Sendable {
     public var text: String
     public var images: [PromptImageInput]
@@ -28,7 +23,6 @@ public struct ParsedPrompt: Equatable, Sendable {
 enum AcpCodec {
     private static let maxEncodedImageBytes = (DecodedMediaSupport.maxImageBytes * 4 / 3) + 1024
     private static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
-    private static let maxBlockTypeChars = 48
     private static let maxMimeChars = 64
 
     /// Agents that only speak v1 answer a higher request with 1.
@@ -181,14 +175,7 @@ enum AcpCodec {
     }
 
     static func sanitizeBlockType(_ raw: String) -> String {
-        let allowed = raw.unicodeScalars.filter { scalar in
-            (scalar.value >= 0x30 && scalar.value <= 0x39)
-                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
-                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
-                || scalar == "_" || scalar == "-" || scalar == "."
-        }
-        let cleaned = String(String.UnicodeScalarView(allowed).prefix(maxBlockTypeChars))
-        return cleaned.isEmpty ? "unknown" : cleaned
+        PromptBlockSanitizer.sanitizeBlockType(raw)
     }
 
     private static func sanitizeMIME(_ raw: String?) -> String? {

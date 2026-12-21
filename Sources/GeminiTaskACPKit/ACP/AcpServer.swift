@@ -15,7 +15,7 @@ final class AcpSessionServer {
     private let mock: Bool
     private let environmentOverride: [String: String]?
     let transport: AcpTransport
-    let lock = NSLock()
+    private let lock = NSLock()
     /// Serializes turns across sessions so Gemini.app's single foreground window is never contended.
     private let turnQueue = DispatchQueue(label: "gemini-task-acp.turns")
     private var initialized = false
@@ -25,18 +25,19 @@ final class AcpSessionServer {
     private var active: [String: TurnControl] = [:]
     var runningSessionId: String?
     /// Chat ids learned during an in-flight turn, including a first submit that has not been stored yet.
-    var turnChatUUIDs: [String: String] = [:]
+    private var turnChatUUIDs: [String: String] = [:]
     /// Sessions whose `releaseSession` must wait until the active turn leaves `runTurn`.
-    var releaseAfterTurn: Set<String> = []
+    private var releaseAfterTurn: Set<String> = []
     /// Sessions with a queued `session/close` waiting for an active turn to exit.
-    var pendingCloseSessions: Set<String> = []
+    private var pendingCloseSessions: Set<String> = []
     /// Last known chatUUID preserved across `deliver` for a pending close.
     private var closedTurnChatUUIDs: [String: String] = [:]
     /// Unknown delete-on-close policy values already warned on this server instance.
     private var warnedUnknownDeletePolicies: Set<String> = []
     private var keychainNoticeSessionId: String?
     private var keychainNoticeMessageId: String?
-    var turnLog = TurnLog()
+    let turnLog: TurnLog
+    private let turnExecutor: TurnExecutor
     private var adapter: ClientAdapter = GenericClientAdapter()
 
     init(
@@ -51,6 +52,15 @@ final class AcpSessionServer {
         self.mock = mock
         self.transport = transport
         self.environmentOverride = environment
+        let turnLog = TurnLog()
+        self.turnLog = turnLog
+        self.turnExecutor = TurnExecutor(
+            driver: driver,
+            sessions: sessions,
+            transport: transport,
+            turnLog: turnLog,
+            environmentOverride: environment
+        )
         driver.setKeychainInteractionHandler { [weak self] phase in
             self?.handleKeychainInteraction(phase)
         }
@@ -168,7 +178,7 @@ final class AcpSessionServer {
             keychainNoticeMessageId = messageId
             lock.unlock()
             StderrLog.write("keychain_access wait sessionId=\(sessionId) messageId=\(messageId)")
-            emit(
+            turnExecutor.emit(
                 sessionId: sessionId,
                 kind: "agent_message_chunk",
                 text: "正在等待你授予 Keychain 访问权限（Gemini Safe Storage）。请在系统弹窗中选择“始终允许”，授权后会自动继续。",
@@ -184,7 +194,7 @@ final class AcpSessionServer {
             guard let sessionId, let messageId else { return }
             let granted = phase == .authorized
             StderrLog.write("keychain_access resolved=\(granted ? "authorized" : "denied") sessionId=\(sessionId) messageId=\(messageId)")
-            emit(
+            turnExecutor.emit(
                 sessionId: sessionId,
                 kind: "agent_message_chunk",
                 text: granted
@@ -721,5 +731,57 @@ final class AcpSessionServer {
 
         // 3. Policy preserves chat (e.g. t3-main under default delegated): release driver and keep record for session/resume.
         driver.releaseSession(chatUUID: chatUUID)
+    }
+}
+
+extension AcpSessionServer: TurnExecutionHost {
+    typealias TurnOutcome = TurnExecutor.TurnOutcome
+
+    func beginTurnLifecycle(sessionId: String) {
+        lock.lock()
+        runningSessionId = sessionId
+        lock.unlock()
+    }
+
+    func recordTurnChatUUID(sessionId: String, chatUUID: String) {
+        lock.lock()
+        turnChatUUIDs[sessionId] = chatUUID
+        lock.unlock()
+    }
+
+    func completeTurnLifecycle(sessionId: String) -> (shouldRelease: Bool, trackedChatUUID: String) {
+        lock.lock()
+        if runningSessionId == sessionId {
+            runningSessionId = nil
+        }
+        let pendingRelease = releaseAfterTurn.remove(sessionId) != nil
+        let hasPendingClose = pendingCloseSessions.contains(sessionId)
+        let tracked = turnChatUUIDs[sessionId] ?? ""
+        if pendingRelease && !hasPendingClose {
+            turnChatUUIDs[sessionId] = nil
+        }
+        lock.unlock()
+        return (pendingRelease && !hasPendingClose, tracked)
+    }
+
+    func runTurn(
+        record: SessionRecord,
+        text: String,
+        control: TurnControl,
+        adapter: ClientAdapter? = nil,
+        attachments: [PromptAttachment] = [],
+        unhandledPromptBlocks: [UnhandledPromptBlock] = [],
+        approvalClickRetryPolicy: ApprovalClickRetryPolicy? = nil
+    ) -> TurnOutcome {
+        turnExecutor.runTurn(
+            host: self,
+            record: record,
+            text: text,
+            control: control,
+            adapter: adapter,
+            attachments: attachments,
+            unhandledPromptBlocks: unhandledPromptBlocks,
+            approvalClickRetryPolicy: approvalClickRetryPolicy
+        )
     }
 }

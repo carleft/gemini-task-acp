@@ -54,10 +54,10 @@ final class GenericClientAdapter: ClientAdapter {
 
     static func matchesScratchDirs(_ cwd: String, environment: [String: String]) -> Bool {
         guard let raw = RuntimeConfig.cleaned(environment[scratchDirsKey]) else { return false }
-        let target = FolderAuthResolver.canonical(cwd)
+        let target = PathCanonicalizer.canonical(cwd)
         guard !target.isEmpty else { return false }
         for part in raw.split(separator: ":") {
-            let entry = FolderAuthResolver.canonical(String(part))
+            let entry = PathCanonicalizer.canonical(String(part))
             if entry.isEmpty { continue }
             if target == entry || target.hasPrefix(entry.hasSuffix("/") ? entry : entry + "/") {
                 return true
@@ -70,7 +70,7 @@ final class GenericClientAdapter: ClientAdapter {
 enum ClientAdapterRegistry {
     static let overrideKey = "GEMINI_TASK_ACP_CLIENT_ADAPTER"
     static let threadEnvironmentKey = "T3CODE_THREAD_ID"
-    static let homeEnvironmentKey = "T3CODE_HOME"
+    static let homeEnvironmentKey = ScratchDirectoryMatcher.t3HomeEnvironmentKey
 
     static func select(
         clientTitle: String,

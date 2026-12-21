@@ -1,113 +1,5 @@
 import Foundation
 
-struct TurnObservation: Equatable {
-    var thoughtText: String = ""
-    var markdown: String
-    var stopVisible: Bool
-    var byteSize: Int
-    var approval: ApprovalRequest? = nil
-    var waitingForInput: Bool = false
-    /// The sample is still the assistant reply from before this prompt. Never `end_turn`.
-    var blocksFinish: Bool = false
-    var error: String?
-    var replyFromDB: Bool = false
-    /// Metadata-only DB sample summary. Never includes reply text.
-    var dbDiagnostic: String? = nil
-    var dbCompletion: DBCompletionSignal = .unknown
-    /// Thought summary lines currently observed.
-    var thoughts: [String] = []
-    /// Numeric delivery-status oneof: `1` pending, `2` delivered, `3` failed. `nil` when unknown.
-    var deliveryStatus: Int? = nil
-    var wasStopped: Bool = false
-    var abortReason: String? = nil
-    var activityBlockCount: Int = 0
-    /// Message-tree (`f19`) instance count from the decrypted chat row.
-    var operationCount: Int = 0
-    var hasToolConsentBlock: Bool = false
-    var hasTaskArtifacts: Bool = false
-    var rowCount: Int = 0
-    var latestRowPK: Int64? = nil
-    /// Compact `field:value` list of top-level protobuf varints. Never includes reply text.
-    var unknownVarints: String? = nil
-    /// Count of thought `f21` blocks from the decrypted chat row.
-    var thoughtField21Count: Int = 0
-    /// Concatenated `f31` Remy status strings. Never mixed into `thoughts` / `thoughtText`.
-    var remyStatusLines: [String] = []
-    /// `f31.f1` Remy tool calls. Never mixed into `remyStatusLines`.
-    var remyToolCalls: [DecodedToolCall] = []
-    /// Generated images from `f19.f2` / `f19.f21`.
-    var generatedImages: [DecodedGeneratedImage] = []
-    var goalStatus: RemyGoalStatus = .unspecified
-    var hasElicitationsBlock: Bool = false
-    var browserWaitingForUser: Bool = false
-    var remyTaskComplete: Bool = false
-    /// Action / consent cards from `f19.f1.f24`.
-    var actionCards: [DecodedActionCard] = []
-    var pendingActionCard: DecodedActionCard? = nil
-    var followUpSuggestions: DecodedFollowUpSuggestions? = nil
-    var documentArtifacts: [DecodedDocumentArtifact] = []
-    var webSources: [DecodedWebSource] = []
-    var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
-}
-
-public struct PromptAttachment: Equatable, Sendable {
-    public let fileURL: URL
-    public let mimeType: String
-    public let displayName: String
-    public let byteCount: Int
-    public let isTemporary: Bool
-
-    public init(fileURL: URL, mimeType: String, displayName: String, byteCount: Int, isTemporary: Bool) {
-        self.fileURL = fileURL
-        self.mimeType = mimeType
-        self.displayName = displayName
-        self.byteCount = byteCount
-        self.isTemporary = isTemporary
-    }
-}
-
-public struct UnhandledPromptBlock: Equatable, Sendable {
-    public let type: String
-    public let mimeType: String?
-    public let hasData: Bool
-    public let hasURI: Bool
-    public let byteHint: Int?
-
-    public init(type: String, mimeType: String? = nil, hasData: Bool = false, hasURI: Bool = false, byteHint: Int? = nil) {
-        self.type = type
-        self.mimeType = mimeType
-        self.hasData = hasData
-        self.hasURI = hasURI
-        self.byteHint = byteHint
-    }
-}
-
-/// Bytes copied from Gemini.app via the sanctioned AX `Copy image` action.
-public struct ExportedGeneratedImage: Equatable, Sendable {
-    public var data: Data
-    public var mimeType: String
-    public var cardIdentifier: String?
-    public var widthPx: Int?
-    public var heightPx: Int?
-    public var elapsedMs: Int
-
-    public init(
-        data: Data,
-        mimeType: String,
-        cardIdentifier: String? = nil,
-        widthPx: Int? = nil,
-        heightPx: Int? = nil,
-        elapsedMs: Int
-    ) {
-        self.data = data
-        self.mimeType = mimeType
-        self.cardIdentifier = cardIdentifier
-        self.widthPx = widthPx
-        self.heightPx = heightPx
-        self.elapsedMs = elapsedMs
-    }
-}
-
 protocol AgentDriver: AnyObject {
     var pollInterval: TimeInterval { get }
     var fastPollInterval: TimeInterval { get }
@@ -241,13 +133,6 @@ extension AgentDriver {
     func resolveToolCard(allow: Bool) -> ToolCardResolveResult {
         resolveToolCard(chatUUID: nil, allow: allow, expected: nil)
     }
-}
-
-struct DriverError: Error, CustomStringConvertible {
-    var message: String
-    /// True when the send action was triggered and could not be confirmed, so upper layers must not auto-resend.
-    var maybeSent: Bool = false
-    var description: String { message }
 }
 
 /// One AX operation at a time. Does not raise Gemini or launch it.

@@ -523,7 +523,7 @@ final class ClientAdapterTests {
         let scratch = t3Home.appendingPathComponent("scratch/job")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        XCTAssertTrue(FolderAuthResolver.isT3ScratchDirectory(scratch.path, home: root.path, environment: ["T3CODE_HOME": t3Home.path]))
+        XCTAssertTrue(T3CodeClientAdapter.isScratchDirectory(scratch.path, home: root.path, environment: ["T3CODE_HOME": t3Home.path]))
         XCTAssertTrue(T3CodeClientAdapter().isFolderlessSession(
             cwd: scratch.path,
             environment: ["T3CODE_HOME": t3Home.path],

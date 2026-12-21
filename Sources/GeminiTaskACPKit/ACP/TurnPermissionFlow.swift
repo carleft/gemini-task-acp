@@ -1,0 +1,311 @@
+import Foundation
+
+enum TurnPermissionStepResult {
+    case continueLoop(skipDriverPollWait: Bool)
+    case finish(TurnExecutor.TurnOutcome)
+}
+
+/// Coordinates ACP permission reverse-requests and Gemini.app tool-card click retries during a turn.
+struct TurnPermissionFlow {
+    private let driver: AgentDriver
+    private let transport: AcpTransport
+    private let turnLog: TurnLog
+    private let recorder: TurnTraceRecorder
+
+    init(
+        driver: AgentDriver,
+        transport: AcpTransport,
+        turnLog: TurnLog,
+        recorder: TurnTraceRecorder
+    ) {
+        self.driver = driver
+        self.transport = transport
+        self.turnLog = turnLog
+        self.recorder = recorder
+    }
+
+    func requestPermission(
+        sessionId: String,
+        approval: ApprovalRequest,
+        turnId: String,
+        obsSeq: Int,
+        trace: TurnTrace? = nil
+    ) -> TurnExecutor.PermissionChoice {
+        let callID = "call-" + String(UUID().uuidString.prefix(8)).lowercased()
+        var rawInput = approval.rawInput
+        let body = approval.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !body.isEmpty,
+           body != approval.title.trimmingCharacters(in: .whitespacesAndNewlines),
+           body != approval.target.trimmingCharacters(in: .whitespacesAndNewlines) {
+            rawInput["description"] = body
+        }
+        let params: [String: Any] = [
+            "sessionId": sessionId,
+            "toolCall": [
+                "toolCallId": callID,
+                "title": approval.title,
+                "kind": approval.acpKind,
+                "status": "pending",
+                "rawInput": rawInput,
+            ],
+            "options": [
+                ["optionId": "allow-once", "name": "Allow once", "kind": "allow_once"],
+                ["optionId": "reject-once", "name": "Reject once", "kind": "reject_once"],
+            ],
+        ]
+        let optionCount = (params["options"] as? [Any])?.count ?? 0
+        turnLog.layer(
+            "acp",
+            turnId: turnId,
+            obsSeq: obsSeq,
+            event: "permission_req",
+            fields: "method=session/request_permission kind=\(approval.acpKind) optionCount=\(optionCount)"
+        )
+        turnLog.layer(
+            "acp",
+            turnId: turnId,
+            obsSeq: obsSeq,
+            event: "acp_send",
+            fields: "kind=permission_request messageId=- textLen=0 cumulativeLen=0 reflowed=0 source=-"
+        )
+        trace?.recordAcpSend(kind: "permission_request", text: "[\(approval.acpKind)]", obsSeq: obsSeq)
+        let started = Date()
+        let response = transport.sendReverseRequest(
+            method: "session/request_permission",
+            params: params,
+            timeout: 600
+        )
+        let elapsedMs = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
+        let decision: String
+        let outcome: String
+        let responseSummary: String
+        let choice: TurnExecutor.PermissionChoice
+        if response == nil {
+            decision = "cancelled"
+            outcome = "no_response_or_failed"
+            responseSummary = "outcome=no_response_or_failed"
+            choice = .cancelled
+        } else {
+            switch AcpCodec.permissionDecision(response) {
+            case .some(true):
+                decision = "allow"
+                outcome = "selected"
+                responseSummary = "outcome=selected optionId=allow-once"
+                choice = .allow
+            case .some(false):
+                decision = "reject"
+                outcome = "selected"
+                responseSummary = "outcome=selected optionId=reject-once"
+                choice = .reject
+            case .none:
+                decision = "cancelled"
+                outcome = "cancelled"
+                responseSummary = "outcome=cancelled"
+                choice = .cancelled
+            }
+        }
+        turnLog.layer(
+            "acp",
+            turnId: turnId,
+            obsSeq: obsSeq,
+            event: "permission_res",
+            fields: "outcome=\(outcome) decision=\(decision) kind=\(approval.acpKind) optionCount=\(optionCount) elapsedMs=\(elapsedMs)"
+        )
+        turnLog.layer(
+            "acp",
+            turnId: turnId,
+            obsSeq: obsSeq,
+            event: "acp_send",
+            fields: "kind=permission_response messageId=- textLen=0 cumulativeLen=0 reflowed=0 source=-"
+        )
+        trace?.recordAcpSend(kind: "permission_response", text: responseSummary, obsSeq: obsSeq)
+        return choice
+    }
+
+    func handleApprovalPoll(
+        approval: ApprovalRequest,
+        sample: TurnObservation,
+        sessionId: String,
+        chatUUID: String,
+        turnId: String,
+        obsSeq: Int,
+        turnDeadline: Date?,
+        trace: TurnTrace,
+        control: TurnControl,
+        permissions: inout PermissionGate,
+        approvalClick: inout ApprovalClickCoordinator,
+        finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        finishPermissionCancel: () -> TurnExecutor.TurnOutcome,
+        failPermissionClick: (String) -> TurnExecutor.TurnOutcome
+    ) -> TurnPermissionStepResult {
+        let pollNow = Date().timeIntervalSince1970
+        var skipDriverPollWait = false
+        if permissions.claim(approval) {
+            switch requestPermission(sessionId: sessionId, approval: approval, turnId: turnId, obsSeq: obsSeq, trace: trace) {
+            case .allow:
+                if let outcome = applyPermissionClick(
+                    allow: true,
+                    approval: approval,
+                    sample: sample,
+                    chatUUID: chatUUID,
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    control: control,
+                    permissions: &permissions,
+                    approvalClick: &approvalClick,
+                    finishClientCancel: finishClientCancel,
+                    failPermissionClick: failPermissionClick
+                ) {
+                    return .finish(outcome)
+                }
+            case .reject:
+                if let outcome = applyPermissionClick(
+                    allow: false,
+                    approval: approval,
+                    sample: sample,
+                    chatUUID: chatUUID,
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    control: control,
+                    permissions: &permissions,
+                    approvalClick: &approvalClick,
+                    finishClientCancel: finishClientCancel,
+                    failPermissionClick: failPermissionClick
+                ) {
+                    return .finish(outcome)
+                }
+            case .cancelled:
+                approvalClick.clearRetry()
+                return .finish(finishPermissionCancel())
+            }
+        } else {
+            switch approvalClick.pollAction(approval: approval, now: pollNow) {
+            case .idle:
+                break
+            case .waitUntil(let retryDeadline):
+                waitForApprovalClickRetry(
+                    until: retryDeadline,
+                    turnDeadline: turnDeadline,
+                    control: control
+                )
+                if control.isCancelled() {
+                    return .finish(finishClientCancel())
+                }
+                skipDriverPollWait = true
+            case .retryClick(let allow):
+                let resolve = clickToolCard(
+                    chatUUID: chatUUID,
+                    allow: allow,
+                    approval: approval,
+                    control: control,
+                    policy: approvalClick.policy
+                )
+                if control.isCancelled() {
+                    return .finish(finishClientCancel())
+                }
+                recorder.logPermissionClick(
+                    allow: allow,
+                    resolve: resolve,
+                    turnId: turnId,
+                    obsSeq: obsSeq
+                )
+                let nowAfterClick = Date().timeIntervalSince1970
+                if resolve.ok {
+                    approvalClick.recordSuccessfulClick()
+                    permissions.resolved(
+                        now: nowAfterClick,
+                        byteSize: sample.byteSize,
+                        answer: sample.markdown
+                    )
+                } else {
+                    let action = approvalClick.recordRetryClickFailure(now: nowAfterClick)
+                    if case .failTurn(let message) = action {
+                        return .finish(failPermissionClick(message))
+                    }
+                }
+            case .failTurn(let message):
+                return .finish(failPermissionClick(message))
+            }
+        }
+        return .continueLoop(skipDriverPollWait: skipDriverPollWait)
+    }
+
+    private func applyPermissionClick(
+        allow: Bool,
+        approval: ApprovalRequest,
+        sample: TurnObservation,
+        chatUUID: String,
+        turnId: String,
+        obsSeq: Int,
+        control: TurnControl,
+        permissions: inout PermissionGate,
+        approvalClick: inout ApprovalClickCoordinator,
+        finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        failPermissionClick: (String) -> TurnExecutor.TurnOutcome
+    ) -> TurnExecutor.TurnOutcome? {
+        let resolve = clickToolCard(
+            chatUUID: chatUUID,
+            allow: allow,
+            approval: approval,
+            control: control,
+            policy: approvalClick.policy
+        )
+        if control.isCancelled() {
+            return finishClientCancel()
+        }
+        recorder.logPermissionClick(allow: allow, resolve: resolve, turnId: turnId, obsSeq: obsSeq)
+        let nowAfterClick = Date().timeIntervalSince1970
+        if resolve.ok {
+            approvalClick.recordSuccessfulClick()
+            permissions.resolved(now: nowAfterClick, byteSize: sample.byteSize, answer: sample.markdown)
+            return nil
+        }
+        approvalClick.recordFirstClickFailure(approval: approval, allow: allow, now: nowAfterClick)
+        if approvalClick.retry?.exhausted(policy: approvalClick.policy) == true {
+            let decision = allow ? "allow" : "deny"
+            let rounds = approvalClick.retry?.completedPollRounds ?? 1
+            let message = "failed to click the \(decision) button in Gemini.app after \(rounds) attempt(s); try clicking it manually in Gemini.app"
+            StderrLog.write("ax: resolveToolCard failed reason=\(resolve.reason) kind=\(approval.kind)")
+            return failPermissionClick(message)
+        }
+        StderrLog.write("ax: resolveToolCard will retry reason=\(resolve.reason) kind=\(approval.kind)")
+        return nil
+    }
+
+    private func waitForApprovalClickRetry(
+        until retryDeadline: TimeInterval,
+        turnDeadline: Date?,
+        control: TurnControl
+    ) {
+        while Date().timeIntervalSince1970 < retryDeadline {
+            if turnDeadline.map({ Date() >= $0 }) == true { return }
+            if control.isCancelled() { return }
+            let remaining = retryDeadline - Date().timeIntervalSince1970
+            driver.waitForNextPoll(timeout: min(0.1, max(0, remaining)))
+            if control.isCancelled() { return }
+        }
+    }
+
+    private func clickToolCard(
+        chatUUID: String,
+        allow: Bool,
+        approval: ApprovalRequest,
+        control: TurnControl,
+        policy: ApprovalClickRetryPolicy
+    ) -> ToolCardResolveResult {
+        let attempts = max(1, policy.intraRoundAttempts)
+        var last = ToolCardResolveResult.failure("card-not-found")
+        for attempt in 0..<attempts {
+            if control.isCancelled() { return .failure("cancelled") }
+            let resolve = driver.resolveToolCard(chatUUID: chatUUID, allow: allow, expected: approval)
+            if resolve.ok { return resolve }
+            last = resolve
+            if attempt + 1 < attempts, policy.intraRoundDelay > 0 {
+                Thread.sleep(forTimeInterval: policy.intraRoundDelay)
+                if control.isCancelled() { return .failure("cancelled") }
+            }
+        }
+        StderrLog.write("ax: resolveToolCard failed after \(attempts) intra-round attempts kind=\(approval.kind) reason=\(last.reason)")
+        return last
+    }
+}
