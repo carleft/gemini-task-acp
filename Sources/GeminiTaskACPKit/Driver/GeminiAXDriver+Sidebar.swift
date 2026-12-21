@@ -48,68 +48,137 @@ extension LiveGeminiAXDriver {
         var zOpt: Int?
     }
 
+    /// Pure decision helper verifying sidebar focus selection confirmation and defer-restore safety.
+    enum FocusSelectionCoordinator {
+        enum Outcome: Equatable {
+            case selected
+            case failed(Int32)
+        }
+
+        static func pressAndConfirm(
+            deferRestore: Bool,
+            press: () -> Int32,
+            waitUntilSelected: () -> Bool,
+            updateCache: () -> Void,
+            restoreArtifacts: () -> Void
+        ) -> Outcome {
+            var succeeded = false
+            defer {
+                if !deferRestore || !succeeded {
+                    restoreArtifacts()
+                }
+            }
+            let pressErr = press()
+            guard waitUntilSelected() else {
+                return .failed(pressErr)
+            }
+            updateCache()
+            succeeded = true
+            return .selected
+        }
+    }
+
     func focusImpl(_ chatUUID: String) throws {
+        _ = try focusImpl(chatUUID, deferRestore: false)
+    }
+
+    /// Switches Gemini.app to `chatUUID` inside a `FocusGuard` scope.
+    @discardableResult
+    func focusImpl(_ chatUUID: String, deferRestore: Bool) throws -> ScrollSearch {
         try preservingFocus("focusImpl", settleMs: 40) {
             let context = try requireApp()
-            let search = findConversation(chatUUID, application: context.application)
-            defer {
-                restoreScroll(application: context.application, search: search)
-                restoreSidebarIfNeeded(application: context.application, search: search)
+            return try focusImplWithoutFocusGuard(
+                chatUUID,
+                application: context.application,
+                deferRestore: deferRestore
+            )
+        }
+    }
+
+    /// Core focus implementation without an extra nested `FocusGuard`. Callers already inside
+    /// `preservingFocus` (such as `resolveToolImpl`) use this so focus is never restored mid-operation.
+    /// Even when `deferRestore == true`, throwing partway restores sidebar expand/scroll state.
+    @discardableResult
+    func focusImplWithoutFocusGuard(
+        _ chatUUID: String,
+        application: AXUIElement,
+        deferRestore: Bool
+    ) throws -> ScrollSearch {
+        let search = findConversation(chatUUID, application: application)
+        var succeeded = false
+        defer {
+            if !deferRestore || !succeeded {
+                restoreFocusArtifacts(application: application, search: search)
             }
-            if search.alreadySelected {
-                cache.selectedChatUUID = chatUUID
-                if let item = search.item {
-                    cache.selectedSidebarButton = item
-                }
-                return
-            }
-            if search.switchedViaSearch {
-                cache.clearConversationRefs()
-                cache.selectedChatUUID = chatUUID
-                if let item = search.item {
-                    cache.selectedSidebarButton = item
-                }
-                return
-            }
-            guard let item = search.item else {
-                throw DriverError(message: "侧栏没有会话 \(chatUUID)")
-            }
-            if axBool(item, kAXSelectedAttribute) == true {
-                cache.clearConversationRefs()
-                cache.selectedChatUUID = chatUUID
-                cache.selectedSidebarButton = item
-                return
-            }
-            if let window = GeminiAX.mainWindow(in: context.application),
-               isSelectedChat(
-                   candidateIDs: search.candidateIDs,
-                   in: window,
-                   preferredChatUUID: chatUUID
-               ) {
-                cache.clearConversationRefs()
-                cache.selectedChatUUID = chatUUID
-                cache.selectedSidebarButton = item
-                return
-            }
-            let pressed = axPress(item)
-            if pressed != .success {
-                let landed = waitUntil(0.8, intervalUs: 50_000) {
+        }
+        if search.alreadySelected {
+            cache.setSelectedChat(chatUUID, button: search.item ?? cache.selectedSidebarButton)
+            succeeded = true
+            return search
+        }
+        if search.switchedViaSearch {
+            cache.clearConversationRefs()
+            cache.contentContainer = nil
+            cache.setSelectedChat(chatUUID, button: search.item)
+            succeeded = true
+            return search
+        }
+        guard let item = search.item else {
+            throw DriverError(message: "侧栏没有会话 \(chatUUID)")
+        }
+        if axBool(item, kAXSelectedAttribute) == true {
+            cache.clearConversationRefs()
+            cache.contentContainer = nil
+            cache.setSelectedChat(chatUUID, button: item)
+            succeeded = true
+            return search
+        }
+        if let window = GeminiAX.mainWindow(in: application),
+           isSelectedChat(
+               candidateIDs: search.candidateIDs,
+               in: window,
+               preferredChatUUID: chatUUID
+           ) {
+            cache.clearConversationRefs()
+            cache.contentContainer = nil
+            cache.setSelectedChat(chatUUID, button: item)
+            succeeded = true
+            return search
+        }
+        let outcome = FocusSelectionCoordinator.pressAndConfirm(
+            deferRestore: true, // outer defer handles restore based on `succeeded`
+            press: { axPress(item).rawValue },
+            waitUntilSelected: {
+                self.waitUntil(0.8, intervalUs: 30_000) {
                     if axBool(item, kAXSelectedAttribute) == true { return true }
-                    guard let window = GeminiAX.mainWindow(in: context.application) else { return false }
+                    guard let window = GeminiAX.mainWindow(in: application) else { return false }
                     return self.isSelectedChat(
                         candidateIDs: search.candidateIDs,
                         in: window,
                         preferredChatUUID: chatUUID
                     )
                 }
-                guard landed else {
-                    throw DriverError(message: "侧栏选中会话失败")
-                }
+            },
+            updateCache: {
+                self.cache.clearConversationRefs()
+                self.cache.contentContainer = nil
+                self.cache.setSelectedChat(chatUUID, button: item)
+            },
+            restoreArtifacts: {}
+        )
+        if case .failed(let rawErr) = outcome {
+            if let axErr = AXError(rawValue: rawErr), axIsTimeoutError(axErr) {
+                recordAXOperationHealth(op: "focus_press", elapsedMs: 0, timedOut: true)
             }
-            cache.clearConversationRefs()
-            cache.selectedChatUUID = chatUUID
-            cache.selectedSidebarButton = item
+            throw DriverError(message: "侧栏选中会话失败 (axErr=\(rawErr))")
         }
+        succeeded = true
+        return search
+    }
+
+    func restoreFocusArtifacts(application: AXUIElement, search: ScrollSearch) {
+        restoreScroll(application: application, search: search)
+        restoreSidebarIfNeeded(application: application, search: search)
     }
     func isSelectedChat(_ chatUUID: String, in window: AXUIElement) -> Bool {
         isSelectedChat(candidateIDs: locateCandidateIDs(chatUUID), in: window)
@@ -131,12 +200,10 @@ extension LiveGeminiAXDriver {
             candidateIDs: candidateIDs,
             preferredChatUUID: preferredChatUUID
         ) else {
-            cache.selectedChatUUID = ""
-            cache.selectedSidebarButton = nil
+            cache.clearSelectedChat(clearLastKnown: false)
             return false
         }
-        cache.selectedChatUUID = chosen.chatUUID
-        cache.selectedSidebarButton = chosen.button
+        cache.setSelectedChat(chosen.chatUUID, button: chosen.button)
         return SidebarLocate.matchesAny(chosen.chatUUID, candidateIDs: candidateIDs)
     }
     func findConversation(

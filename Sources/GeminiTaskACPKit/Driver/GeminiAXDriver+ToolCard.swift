@@ -3,6 +3,157 @@ import ApplicationServices
 import Darwin
 import Foundation
 
+/// Pure decision helper for tool-card chat alignment & self-healing focus before clicking.
+enum ToolResolveCoordinator {
+    enum AlignmentOutcome: Equatable {
+        case matchedImmediately
+        case focusedAndMatched
+        case focusFailed
+        case stillMismatched
+    }
+
+    static func ensureTargetChatActive(
+        isAlreadyMatched: () -> Bool,
+        invalidateSidebarCache: () -> Void,
+        focusTarget: () -> Bool,
+        waitUntilMatched: () -> Bool
+    ) -> AlignmentOutcome {
+        if isAlreadyMatched() {
+            return .matchedImmediately
+        }
+        invalidateSidebarCache()
+        guard focusTarget() else {
+            return .focusFailed
+        }
+        return waitUntilMatched() ? .focusedAndMatched : .stillMismatched
+    }
+}
+
+struct ToolCardResolveTimings: Equatable {
+    var matchTimeout: TimeInterval = 1.2
+    var matchIntervalUs: useconds_t = 40_000
+    var cardRenderTimeout: TimeInterval = 0.8
+    var cardRenderIntervalUs: useconds_t = 50_000
+    var buttonEnableTimeout: TimeInterval = 0.4
+    var buttonEnableIntervalUs: useconds_t = 25_000
+
+    static let `default` = ToolCardResolveTimings()
+}
+
+struct ToolCardScanOutcome<Button> {
+    var hasCard: Bool
+    var allowButton: Button?
+    var denyButton: Button?
+    var detail: String
+}
+
+struct ToolCardResolveOps<Button, FocusArtifact> {
+    var isChatMatched: (String) -> Bool
+    var invalidateSidebarCache: () -> Void
+    var focusTarget: (String) -> (succeeded: Bool, artifact: FocusArtifact?)
+    var refreshAndCheckChatMatched: (String) -> Bool
+    var refreshWindowAfterMatch: () -> Void
+    var isAgentViewActive: () -> Bool
+    var scanCards: () -> ToolCardScanOutcome<Button>
+    var refreshAndScanCards: () -> ToolCardScanOutcome<Button>?
+    var isButtonEnabled: (Button) -> Bool
+    var pressButton: (Button) -> AXError
+    var pressDecisionSheet: () -> Void
+    var restoreFocusArtifacts: (FocusArtifact) -> Void
+    var recordHealth: (_ elapsedMs: Int, _ timedOut: Bool) -> Void
+    var waitUntil: (_ timeout: TimeInterval, _ intervalUs: useconds_t, _ body: () -> Bool) -> Bool
+}
+
+enum ToolCardResolveRunner {
+    static func run<Button, FocusArtifact>(
+        chatUUID: String?,
+        allow: Bool,
+        timings: ToolCardResolveTimings = .default,
+        ops: ToolCardResolveOps<Button, FocusArtifact>
+    ) -> ToolCardResolveResult {
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        var deferredArtifact: FocusArtifact?
+        var didSwitchChat = false
+        var timedOut = false
+        defer {
+            if let deferredArtifact {
+                ops.restoreFocusArtifacts(deferredArtifact)
+            }
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+            ops.recordHealth(elapsedMs, timedOut)
+        }
+
+        if let chatUUID, !chatUUID.isEmpty {
+            let alignment = ToolResolveCoordinator.ensureTargetChatActive(
+                isAlreadyMatched: {
+                    ops.isChatMatched(chatUUID)
+                },
+                invalidateSidebarCache: {
+                    ops.invalidateSidebarCache()
+                },
+                focusTarget: {
+                    let result = ops.focusTarget(chatUUID)
+                    if result.succeeded {
+                        deferredArtifact = result.artifact
+                        didSwitchChat = true
+                    }
+                    return result.succeeded
+                },
+                waitUntilMatched: {
+                    ops.waitUntil(timings.matchTimeout, timings.matchIntervalUs) {
+                        ops.refreshAndCheckChatMatched(chatUUID)
+                    }
+                }
+            )
+            switch alignment {
+            case .matchedImmediately:
+                break
+            case .focusedAndMatched:
+                ops.refreshWindowAfterMatch()
+            case .focusFailed:
+                return .failure("chat-mismatch:focus-failed")
+            case .stillMismatched:
+                if ops.isAgentViewActive() {
+                    return .failure("chat-mismatch:agent-view")
+                }
+                return .failure("chat-mismatch")
+            }
+        }
+
+        var scan = ops.scanCards()
+        if !scan.hasCard && didSwitchChat {
+            // After switching conversations, give SwiftUI content pane a short window to render the card.
+            _ = ops.waitUntil(timings.cardRenderTimeout, timings.cardRenderIntervalUs) {
+                guard let refreshed = ops.refreshAndScanCards() else { return false }
+                scan = refreshed
+                return refreshed.hasCard
+            }
+        }
+        guard scan.hasCard else {
+            return .failure(scan.detail)
+        }
+        let button = allow ? scan.allowButton : scan.denyButton
+        guard let button else { return .failure("missing-button") }
+        if !ops.isButtonEnabled(button) {
+            let becameEnabled = ops.waitUntil(timings.buttonEnableTimeout, timings.buttonEnableIntervalUs) {
+                ops.isButtonEnabled(button)
+            }
+            if !becameEnabled {
+                return .failure("button-disabled")
+            }
+        }
+        let pressErr = ops.pressButton(button)
+        guard pressErr == .success else {
+            if axIsTimeoutError(pressErr) {
+                timedOut = true
+            }
+            return .failure("ax-press-failed:axErr=\(pressErr.rawValue)")
+        }
+        ops.pressDecisionSheet()
+        return .success
+    }
+}
+
 extension LiveGeminiAXDriver {
     struct ToolCard {
         var request: ApprovalRequest
@@ -12,44 +163,128 @@ extension LiveGeminiAXDriver {
     }
 
     func resolveToolImpl(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
-        preservingFocus("resolveToolImpl", settleMs: 40) {
-            guard let app = GeminiAX.runningApplication() else { return .failure("no-app") }
-            guard let (application, window) = cachedWindow(for: app) else { return .failure("no-window") }
-            if let chatUUID, !activeChatMatchesForExport(chatUUID, in: window) {
-                return .failure("chat-mismatch")
-            }
-            let sidebar = cachedSidebarContainer(in: window)
-            let content = cachedContentContainer(in: window)
-            let overlaySkip = ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
-            let contentSkip = ToolCardTraversal.contentScanSkip(content: content, sidebar: sidebar)
-            var sheetFound: [ToolCard] = []
-            var contentFound: [ToolCard] = []
-            var overlayFound: [ToolCard] = []
-            if let sheet = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
-                collectCards(sheet, depth: 0, skip: overlaySkip, expected: expected, into: &sheetFound)
-            }
-            if sheetFound.isEmpty {
-                collectCards(content, depth: 0, skip: contentSkip, expected: expected, into: &contentFound)
-                if !axSame(content, window) {
-                    collectWindowOverlayCards(
-                        window,
-                        sidebar: sidebar,
-                        skip: overlaySkip,
-                        expected: expected,
-                        into: &overlayFound
-                    )
+        let context: AppContext
+        do {
+            context = try requireApp()
+        } catch {
+            if GeminiAX.runningApplication() == nil { return .failure("no-app") }
+            if isScreenLocked() { return .failure("screen-locked") }
+            if isDisplayAsleep() { return .failure("display-asleep") }
+            StderrLog.write("resolveTool requireApp failed err=\(error)")
+            return .failure("no-window")
+        }
+        return preservingFocus("resolveToolImpl", settleMs: 40) {
+            let application = context.application
+            var window = context.window
+
+            func scanCards(in targetWindow: AXUIElement) -> ToolCardScanOutcome<AXUIElement> {
+                let sidebar = cachedSidebarContainer(in: targetWindow)
+                let content = cachedContentContainer(in: targetWindow)
+                let overlaySkip = ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
+                let contentSkip = ToolCardTraversal.contentScanSkip(content: content, sidebar: sidebar)
+                var sheetFound: [ToolCard] = []
+                var contentFound: [ToolCard] = []
+                var overlayFound: [ToolCard] = []
+                if let sheet = axFind(targetWindow, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
+                    collectCards(sheet, depth: 0, skip: overlaySkip, expected: expected, into: &sheetFound)
                 }
-            }
-            let found = sheetFound + contentFound + overlayFound
-            guard let card = selectToolCard(from: found, expected: expected) else {
+                if sheetFound.isEmpty {
+                    collectCards(content, depth: 0, skip: contentSkip, expected: expected, into: &contentFound)
+                    if !axSame(content, targetWindow) {
+                        collectWindowOverlayCards(
+                            targetWindow,
+                            sidebar: sidebar,
+                            skip: overlaySkip,
+                            expected: expected,
+                            into: &overlayFound
+                        )
+                    }
+                }
+                let found = sheetFound + contentFound + overlayFound
                 let detail = "card-not-found:s\(sheetFound.count)/c\(contentFound.count)/o\(overlayFound.count)"
-                return .failure(detail)
+                let selected = selectToolCard(from: found, expected: expected)
+                return ToolCardScanOutcome(
+                    hasCard: selected != nil,
+                    allowButton: selected?.allow,
+                    denyButton: selected?.deny,
+                    detail: detail
+                )
             }
-            let button = allow ? card.allow : card.deny
-            guard let button else { return .failure("missing-button") }
-            guard axPress(button) == .success else { return .failure("ax-press-failed") }
-            pressDecisionSheet(application: application, allow: allow, expected: expected)
-            return .success
+
+            let ops = ToolCardResolveOps<AXUIElement, ScrollSearch>(
+                isChatMatched: { targetUUID in
+                    self.activeChatMatchesForExport(targetUUID, in: window)
+                },
+                invalidateSidebarCache: {
+                    self.cache.clearSelectedChat(clearLastKnown: false)
+                    self.cache.sidebarContainer = nil
+                    self.cache.contentContainer = nil
+                },
+                focusTarget: { targetUUID in
+                    do {
+                        let search = try self.focusImplWithoutFocusGuard(
+                            targetUUID,
+                            application: application,
+                            deferRestore: true
+                        )
+                        return (true, search)
+                    } catch {
+                        StderrLog.write("resolveTool focus failed chat=\(targetUUID) err=\(error)")
+                        return (false, nil)
+                    }
+                },
+                refreshAndCheckChatMatched: { targetUUID in
+                    guard let current = GeminiAX.mainWindow(in: application) else { return false }
+                    self.updateCachedWindow(current)
+                    window = current
+                    return self.activeChatMatchesForExport(targetUUID, in: current)
+                },
+                refreshWindowAfterMatch: {
+                    if let current = GeminiAX.mainWindow(in: application) {
+                        self.updateCachedWindow(current)
+                        window = current
+                    }
+                },
+                isAgentViewActive: {
+                    if let current = GeminiAX.mainWindow(in: application) {
+                        return self.agentViewIsActive(in: current)
+                    }
+                    return false
+                },
+                scanCards: {
+                    scanCards(in: window)
+                },
+                refreshAndScanCards: {
+                    guard let current = GeminiAX.mainWindow(in: application) else { return nil }
+                    self.updateCachedWindow(current)
+                    window = current
+                    return scanCards(in: current)
+                },
+                isButtonEnabled: { button in
+                    axBool(button, kAXEnabledAttribute) != false
+                },
+                pressButton: { button in
+                    axPress(button)
+                },
+                pressDecisionSheet: {
+                    self.pressDecisionSheetImpl(application: application, allow: allow, expected: expected)
+                },
+                restoreFocusArtifacts: { search in
+                    self.restoreFocusArtifacts(application: application, search: search)
+                },
+                recordHealth: { elapsedMs, timedOut in
+                    self.recordAXOperationHealth(op: "resolveTool", elapsedMs: elapsedMs, timedOut: timedOut)
+                },
+                waitUntil: { timeout, intervalUs, body in
+                    self.waitUntil(timeout, intervalUs: intervalUs, body)
+                }
+            )
+            return ToolCardResolveRunner.run(
+                chatUUID: chatUUID,
+                allow: allow,
+                timings: .default,
+                ops: ops
+            )
         }
     }
 

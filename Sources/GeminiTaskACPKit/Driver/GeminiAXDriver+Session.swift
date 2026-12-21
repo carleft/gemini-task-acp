@@ -23,6 +23,158 @@ enum SignedOutDetector {
     }
 }
 
+/// Relation between the previously selected sidebar chat and the current sidebar selection.
+enum SidebarSelectionRelation: Equatable {
+    case same
+    case different
+    case noneSelected
+    case unknown
+}
+
+/// Pre-transition chat identity state sampled before clicking "New Chat".
+enum PreviousChatState: Equatable {
+    case known
+    case confirmedBlank
+    case unknown
+}
+
+/// Distinguishes a collapsed sidebar from a visible sidebar whose selection failed to read.
+enum SidebarVisibility: Equatable {
+    case visible
+    case collapsed
+}
+
+/// Pure decision helper preventing `startNewTaskImpl` from passing on a stale task-mode view
+/// before SwiftUI finishes tearing down the previous conversation, while avoiding a blind 5s spin
+/// when sidebar selection stays unreadable and the old composer node is reused.
+enum NewTaskTransitionEvaluator {
+    static let unknownSidebarFailFastSeconds: TimeInterval = 1.5
+
+    enum Decision: Equatable {
+        case ready
+        case keepWaiting
+        case failFast(reason: String)
+    }
+
+    static func resolvePreviousChatState(
+        liveSelection: SidebarSelectionReadResult,
+        cachedSelectedUUID: String,
+        lastKnownSelectedUUID: String,
+        sidebarVisibility: SidebarVisibility,
+        sidebarReadable: Bool
+    ) -> (uuid: String?, state: PreviousChatState) {
+        if case .selected(let live) = liveSelection {
+            let trimmed = live.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return (trimmed, .known)
+            }
+        }
+        // Never fall back to cachedSelectedUUID / lastKnownSelectedUUID as `.known` when
+        // live sidebar read failed or returned empty: a stale UUID would falsely satisfy
+        // `.different` if clicking New Chat did not take effect.
+        // Also never treat an unreadable sidebar read as `.confirmedBlank`.
+        guard sidebarVisibility == .visible, sidebarReadable, liveSelection == .noneSelected else {
+            return (nil, .unknown)
+        }
+        let hasCachedHistory = !cachedSelectedUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !lastKnownSelectedUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasCachedHistory {
+            return (nil, .unknown)
+        }
+        return (nil, .confirmedBlank)
+    }
+
+    static func sidebarRelation(
+        previousCandidateIDs: Set<String>,
+        currentSelectedUUID: String?
+    ) -> SidebarSelectionRelation {
+        guard let current = currentSelectedUUID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !current.isEmpty else {
+            return .unknown
+        }
+        return SidebarLocate.matchesAny(current, candidateIDs: previousCandidateIDs) ? .same : .different
+    }
+
+    static func sidebarRelation(
+        previousCandidateIDs: Set<String>,
+        selectionResult: SidebarSelectionReadResult
+    ) -> SidebarSelectionRelation {
+        switch selectionResult {
+        case .selected(let uuid):
+            return sidebarRelation(previousCandidateIDs: previousCandidateIDs, currentSelectedUUID: uuid)
+        case .noneSelected:
+            return .noneSelected
+        case .unreadable:
+            return .unknown
+        }
+    }
+
+    static func evaluate(
+        foundAssignButton: Bool,
+        inTaskModeNow: Bool,
+        wasInTaskModeBefore: Bool,
+        previousComposerStillSameAndValid: Bool,
+        previousChatState: PreviousChatState,
+        sidebarVisibility: SidebarVisibility,
+        sidebarSelection: SidebarSelectionRelation,
+        elapsedSincePress: TimeInterval,
+        unknownSidebarElapsed: TimeInterval,
+        composerEmptyAndNoStop: Bool
+    ) -> Decision {
+        if foundAssignButton { return .ready }
+        guard inTaskModeNow else { return .keepWaiting }
+        if !wasInTaskModeBefore { return .ready }
+        if !previousComposerStillSameAndValid { return .ready }
+
+        switch previousChatState {
+        case .known:
+            switch sidebarSelection {
+            case .different:
+                return .ready
+            case .same:
+                return .keepWaiting
+            case .noneSelected:
+                if unknownSidebarElapsed >= unknownSidebarFailFastSeconds {
+                    let reason = sidebarVisibility == .collapsed
+                        ? "sidebar_collapsed_composer_reused"
+                        : "sidebar_none_selected_composer_reused"
+                    return .failFast(reason: reason)
+                }
+                return .keepWaiting
+            case .unknown:
+                if unknownSidebarElapsed >= unknownSidebarFailFastSeconds {
+                    let reason = sidebarVisibility == .collapsed
+                        ? "sidebar_collapsed_composer_reused"
+                        : "sidebar_selection_unreadable_composer_reused"
+                    return .failFast(reason: reason)
+                }
+                return .keepWaiting
+            }
+        case .unknown:
+            if unknownSidebarElapsed >= unknownSidebarFailFastSeconds {
+                let reason = sidebarVisibility == .collapsed
+                    ? "previous_chat_unknown_sidebar_collapsed"
+                    : "previous_chat_unknown_sidebar_unreadable"
+                return .failFast(reason: reason)
+            }
+            return .keepWaiting
+        case .confirmedBlank:
+            return (elapsedSincePress >= 0.35 && composerEmptyAndNoStop) ? .ready : .keepWaiting
+        }
+    }
+}
+
+/// Restricts `dismissStaleDialogs` to safe transient UI chrome.
+/// Pending approval/confirmation `AXSheet`s must never be canceled on send/new-task paths.
+enum StaleDialogPolicy {
+    static func shouldDismiss(role: String, identifier: String) -> Bool {
+        if identifier == GeminiAX.sidebarSearchSheetID { return true }
+        if identifier == "open-panel" { return true }
+        if role == "AXMenu" { return true }
+        return false
+    }
+}
+
 extension LiveGeminiAXDriver {
     func healthImpl() -> EnvironmentReport {
         let location = AccountResolver.resolveStore()
@@ -152,12 +304,100 @@ extension LiveGeminiAXDriver {
         }
     }
 
+    /// Lightweight cleanup of safe transient chrome (search sheet, open-panel, AXMenu)
+    /// that can block New Chat or composer input. Never dismisses approval/confirmation AXSheets.
+    func dismissStaleDialogs(application: AXUIElement, window: AXUIElement) {
+        closeSidebarSearch(application: application, deadline: CFAbsoluteTimeGetCurrent() + 0.6)
+        if let menu = axFind(window, maxDepth: 8, where: {
+            StaleDialogPolicy.shouldDismiss(role: axString($0, kAXRoleAttribute), identifier: axString($0, "AXIdentifier"))
+                && axString($0, kAXRoleAttribute) == "AXMenu"
+        }) {
+            _ = axCancel(menu)
+            _ = waitUntil(0.4, intervalUs: 20_000) {
+                axFind(window, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXMenu" }) == nil
+            }
+        }
+        let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        for win in windows {
+            let role = axString(win, kAXRoleAttribute)
+            let identifier = axString(win, "AXIdentifier")
+            guard identifier == "open-panel", StaleDialogPolicy.shouldDismiss(role: role, identifier: identifier) else {
+                continue
+            }
+            if let cancel = axFind(win, maxDepth: 6, where: { axString($0, "AXIdentifier") == "CancelButton" }) {
+                _ = axPress(cancel)
+            } else {
+                _ = axCancel(win)
+            }
+            _ = waitUntil(0.5, intervalUs: 25_000) {
+                let current = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+                return !current.contains(where: { axString($0, "AXIdentifier") == "open-panel" })
+            }
+        }
+    }
+
     private func startNewTaskImpl(application: AXUIElement, window: AXUIElement) throws {
         if signInScreenVisible(application: application, window: window) {
             throw DriverError(message: Self.signInMessage)
         }
+        dismissStaleDialogs(application: application, window: window)
+
+        // Capture pre-transition fingerprint so an existing task-mode view cannot prematurely satisfy waitUntil.
+        var activeWindow = window
+        let wasInTaskModeBefore = inTaskMode(activeWindow)
+        var expandedSidebarForTransition = false
+        if wasInTaskModeBefore && isSidebarCollapsed(activeWindow) {
+            let expandDeadline = CFAbsoluteTimeGetCurrent() + 1.0
+            if expandSidebar(application: application, window: activeWindow, deadline: expandDeadline) {
+                expandedSidebarForTransition = true
+                cache.sidebarContainer = nil
+                _ = waitUntil(1.0, intervalUs: 40_000) {
+                    guard let current = GeminiAX.mainWindow(in: application) else { return false }
+                    return !self.isSidebarCollapsed(current)
+                }
+                if let refreshed = GeminiAX.mainWindow(in: application) {
+                    activeWindow = refreshed
+                    updateCachedWindow(refreshed)
+                }
+            }
+        }
+        defer {
+            if expandedSidebarForTransition,
+               let current = GeminiAX.mainWindow(in: application),
+               !isSidebarCollapsed(current) {
+                _ = collapseSidebar(application: application, window: current)
+                cache.sidebarContainer = nil
+            }
+        }
+
+        let previousComposer = cache.composer ?? GeminiAX.composer(in: cachedContentContainer(in: activeWindow))
+        let preSidebarVisibility: SidebarVisibility = isSidebarCollapsed(activeWindow) ? .collapsed : .visible
+        let preSidebarContainer: AXUIElement? = preSidebarVisibility == .visible ? cachedSidebarContainer(in: activeWindow) : nil
+        let sidebarReadable = preSidebarContainer != nil
+        let liveSelection: SidebarSelectionReadResult
+        if let preSidebarContainer {
+            liveSelection = readSelectedSidebarChatUUID(
+                in: activeWindow,
+                sidebar: preSidebarContainer,
+                deadline: CFAbsoluteTimeGetCurrent() + 0.15
+            )
+        } else {
+            liveSelection = .unreadable
+        }
+        let previousChat = NewTaskTransitionEvaluator.resolvePreviousChatState(
+            liveSelection: liveSelection,
+            cachedSelectedUUID: cache.selectedChatUUID,
+            lastKnownSelectedUUID: cache.lastKnownSelectedChatUUID,
+            sidebarVisibility: preSidebarVisibility,
+            sidebarReadable: sidebarReadable
+        )
+        let previousCandidateIDs: Set<String> = {
+            guard let prev = previousChat.uuid, !prev.isEmpty else { return [] }
+            return locateCandidateIDs(prev)
+        }()
+
         var triggered = false
-        if let button = axFind(window, maxDepth: 12, where: { element in
+        if let button = axFind(activeWindow, maxDepth: 12, where: { element in
             guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
             return GeminiUICatalog.isNewChatLabel(axString(element, kAXDescriptionAttribute))
         }), axPress(button) == .success {
@@ -172,23 +412,99 @@ extension LiveGeminiAXDriver {
         }
         guard triggered else { throw DriverError(message: "没有找到「发起新对话」") }
         cache.clearConversationRefs()
+        cache.contentContainer = nil
+        cache.clearSelectedChat(clearLastKnown: false)
+
+        let pressedAt = CFAbsoluteTimeGetCurrent()
         var assignButton: AXUIElement?
-        guard waitUntil(5, intervalUs: 25_000, {
+        var unknownSince: CFAbsoluteTime?
+        var failFastReason: String?
+        guard waitUntil(5, intervalUs: 50_000, {
             guard let current = GeminiAX.mainWindow(in: application) else { return false }
             self.updateCachedWindow(current)
-            if self.inTaskMode(current) { return true }
+            self.cache.composer = nil
+            self.cache.composerContainer = nil
             let root = self.cachedContentContainer(in: current)
-            if let task = axFind(root, maxDepth: 15, where: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
+            if let task = self.findIdentifier("chat-input-mode-assign", in: root, maxDepth: 15) {
                 assignButton = task
                 return true
             }
-            return false
+            let inTaskNow = self.inTaskMode(current)
+            guard inTaskNow else {
+                unknownSince = nil
+                return false
+            }
+            if !wasInTaskModeBefore {
+                return true
+            }
+            let liveComposer = GeminiAX.composer(in: root)
+            let previousStillSameAndValid: Bool = {
+                guard let prev = previousComposer, axIsLiveElement(prev, requireVisibleFrame: true) else { return false }
+                guard let live = liveComposer else { return true }
+                return axSame(prev, live)
+            }()
+            if !previousStillSameAndValid {
+                return true
+            }
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsed = now - pressedAt
+            let currentVisibility: SidebarVisibility = self.isSidebarCollapsed(current) ? .collapsed : .visible
+            let sidebarSelection: SidebarSelectionRelation = {
+                guard previousChat.state == .known, currentVisibility == .visible else { return .unknown }
+                guard let sidebar = self.cachedSidebarContainer(in: current) else { return .unknown }
+                let selectionResult = readSelectedSidebarChatUUID(
+                    in: current,
+                    sidebar: sidebar,
+                    deadline: CFAbsoluteTimeGetCurrent() + 0.08
+                )
+                return NewTaskTransitionEvaluator.sidebarRelation(
+                    previousCandidateIDs: previousCandidateIDs,
+                    selectionResult: selectionResult
+                )
+            }()
+            let sidebarUnresolved = sidebarSelection == .unknown || sidebarSelection == .noneSelected
+            if previousChat.state != .confirmedBlank && sidebarUnresolved {
+                if unknownSince == nil { unknownSince = now }
+            } else {
+                unknownSince = nil
+            }
+            let unknownElapsed = unknownSince.map { now - $0 } ?? 0
+            let composerEmptyAndNoStop: Bool = {
+                guard previousChat.state == .confirmedBlank, elapsed >= 0.35, let live = liveComposer else { return false }
+                let empty = axString(live, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                return empty && self.findStopFast(in: current, content: root) == nil
+            }()
+            switch NewTaskTransitionEvaluator.evaluate(
+                foundAssignButton: false,
+                inTaskModeNow: inTaskNow,
+                wasInTaskModeBefore: wasInTaskModeBefore,
+                previousComposerStillSameAndValid: previousStillSameAndValid,
+                previousChatState: previousChat.state,
+                sidebarVisibility: currentVisibility,
+                sidebarSelection: sidebarSelection,
+                elapsedSincePress: elapsed,
+                unknownSidebarElapsed: unknownElapsed,
+                composerEmptyAndNoStop: composerEmptyAndNoStop
+            ) {
+            case .ready:
+                return true
+            case .keepWaiting:
+                return false
+            case .failFast(let reason):
+                failFastReason = reason
+                return true
+            }
         }) else {
             if let current = cache.window ?? GeminiAX.mainWindow(in: application),
                signInScreenVisible(application: application, window: current) {
                 throw DriverError(message: Self.signInMessage)
             }
             throw DriverError(message: "新建对话后没有进入可输入状态")
+        }
+        if let failFastReason {
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - pressedAt) * 1000).rounded())
+            StderrLog.write("newTask failFast reason=\(failFastReason) elapsedMs=\(elapsedMs)")
+            throw DriverError(message: "新建对话过渡无法确认（\(failFastReason)）")
         }
         if let current = cache.window ?? GeminiAX.mainWindow(in: application), !inTaskMode(current) {
             let root = cachedContentContainer(in: current)
@@ -207,8 +523,11 @@ extension LiveGeminiAXDriver {
                 }
                 throw DriverError(message: "没有切到任务模式")
             }
-            cache.clearConversationRefs()
         }
+        // Unconditionally clear stale conversation/composer references on exit so writeAndSend resolves fresh AX handles.
+        cache.clearConversationRefs()
+        cache.contentContainer = nil
+        cache.clearSelectedChat(clearLastKnown: true)
         // Lightweight cleanup: clear any residual folder chip left on a new chat composer.
         if let current = cache.window ?? GeminiAX.mainWindow(in: application),
            let remove = removeFolderButton(current) {
@@ -217,6 +536,7 @@ extension LiveGeminiAXDriver {
                 guard let win = GeminiAX.mainWindow(in: application) else { return false }
                 return self.removeFolderButton(win) == nil || self.folderButton(win) != nil
             }
+            cache.clearConversationRefs()
         }
     }
     func nextModelMenuItem(application: AXUIElement) -> AXUIElement? {
@@ -273,6 +593,9 @@ extension LiveGeminiAXDriver {
                 _ = axPress(next)
             }
             cache.cachedModelName = nil
+            cache.composer = nil
+            cache.composerContainer = nil
+            cache.contentContainer = nil
             var updated = seen
             _ = waitUntil(1.2, intervalUs: 25_000) {
                 guard let win = self.cache.window ?? GeminiAX.mainWindow(in: application),
@@ -285,6 +608,8 @@ extension LiveGeminiAXDriver {
             if ModelCatalog.modelMatches(seen, target) {
                 cache.cachedModelName = seen
                 cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
+                cache.composer = nil
+                cache.composerContainer = nil
                 return
             }
             if seen == initialSeen { break }
@@ -307,24 +632,34 @@ extension LiveGeminiAXDriver {
         return GeminiUICatalog.stripModelSuffix(raw)
     }
     func modelButton(_ window: AXUIElement) -> AXUIElement? {
-        if let cached = cache.modelButton, axIsValid(cached) {
-            return cached
-        }
-        let searchRoot = cache.composerContainer.flatMap { axIsValid($0) ? $0 : nil } ?? cachedContentContainer(in: window)
-        if let exact = findIdentifier("tab_stop_model_selector", in: searchRoot, maxDepth: 14)
-            ?? findIdentifier("tab_stop_model_selector", in: window, maxDepth: 18) {
-            cache.modelButton = exact
-            return exact
-        }
-        let fallback = axFind(searchRoot, maxDepth: 16, where: { element in
-            let role = axString(element, kAXRoleAttribute)
-            guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
-            return GeminiUICatalog.isModelSelector(
-                description: axString(element, kAXDescriptionAttribute),
-                help: axString(element, kAXHelpAttribute)
-            )
-        })
-        cache.modelButton = fallback
-        return fallback
+        let content = cachedContentContainer(in: window)
+        return CachedAXValidation.resolveModelButton(
+            cached: cache.modelButton,
+            isCachedValidInContent: {
+                axIsLiveElement($0, requireVisibleFrame: true)
+                    && axHasAncestor($0, matching: content, maxHops: axDefaultAncestorMaxHops)
+            },
+            clearCached: { self.cache.modelButton = nil },
+            composerContainer: cache.composerContainer,
+            content: content,
+            isContainerValidInContent: {
+                axIsLiveElement($0, requireVisibleFrame: true)
+                    && axHasAncestor($0, matching: content, maxHops: axDefaultAncestorMaxHops)
+            },
+            clearComposerContainer: { self.cache.composerContainer = nil },
+            findExactInRoot: { self.findIdentifier("tab_stop_model_selector", in: $0, maxDepth: 14) },
+            findExactInWindow: { self.findIdentifier("tab_stop_model_selector", in: window, maxDepth: 18) },
+            findFallbackInRoot: { root in
+                axFind(root, maxDepth: 16, where: { element in
+                    let role = axString(element, kAXRoleAttribute)
+                    guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
+                    return GeminiUICatalog.isModelSelector(
+                        description: axString(element, kAXDescriptionAttribute),
+                        help: axString(element, kAXHelpAttribute)
+                    )
+                })
+            },
+            storeModelButton: { self.cache.modelButton = $0 }
+        )
     }
 }
