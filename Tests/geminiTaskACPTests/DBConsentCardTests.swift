@@ -24,13 +24,13 @@ final class DBConsentCardTests {
         let tree = ChatMessageProto.encodeActionCardBlockForTesting(
             cardID: cardID,
             title: "关联文件夹",
-            body: "允许访问以下文件夹：\n• /Users/carlzuo/.t3/userdata/attachments",
+            body: "允许访问以下文件夹：\n• /Users/example/.t3/userdata/attachments",
             allowLabel: "允许",
             denyLabel: "跳过",
             iconName: "folder_open",
             stateFlag: 1,
             actionKindCode: 5,
-            targetPath: "/Users/carlzuo/.t3/userdata/attachments",
+            targetPath: "/Users/example/.t3/userdata/attachments",
             allowResolved: "已允许",
             denyResolved: "已跳过"
         )
@@ -62,7 +62,7 @@ final class DBConsentCardTests {
         XCTAssertEqual(decoded.actionCards[0].denyLabel, "跳过")
         XCTAssertEqual(decoded.actionCards[0].iconName, "folder_open")
         XCTAssertEqual(decoded.actionCards[0].actionKindCode, 5)
-        XCTAssertEqual(decoded.actionCards[0].targetPath, "/Users/carlzuo/.t3/userdata/attachments")
+        XCTAssertEqual(decoded.actionCards[0].targetPath, "/Users/example/.t3/userdata/attachments")
         XCTAssertEqual(decoded.latestGoalStatus, .blocked)
         XCTAssertFalse(decoded.remyTaskComplete)
         XCTAssertFalse(decoded.wasStopped)
@@ -81,13 +81,13 @@ final class DBConsentCardTests {
         )
         XCTAssertEqual(approval.kind, "folder")
         XCTAssertEqual(approval.acpKind, "read")
-        XCTAssertEqual(approval.target, "/Users/carlzuo/.t3/userdata/attachments")
+        XCTAssertEqual(approval.target, "/Users/example/.t3/userdata/attachments")
         XCTAssertEqual(approval.title, "关联文件夹: attachments")
         XCTAssertEqual(approval.identity, "db-action-card:\(cardID)")
         XCTAssertEqual(approval.stableIdentity, "db-action-card:\(cardID)")
         XCTAssertEqual(approval.allowLabel, "允许")
         XCTAssertEqual(approval.denyLabel, "跳过")
-        XCTAssertTrue(approval.body.contains("/Users/carlzuo/.t3/userdata/attachments"), approval.body)
+        XCTAssertTrue(approval.body.contains("/Users/example/.t3/userdata/attachments"), approval.body)
 
         let snapshot = snapshotFromDecoded(decoded, pk: 468)
         XCTAssertTrue(snapshot.pendingActionCard != nil)
@@ -99,7 +99,7 @@ final class DBConsentCardTests {
             log: { _ in }
         )
         XCTAssertEqual(observation.approval?.kind, "folder")
-        XCTAssertEqual(observation.approval?.target, "/Users/carlzuo/.t3/userdata/attachments")
+        XCTAssertEqual(observation.approval?.target, "/Users/example/.t3/userdata/attachments")
         XCTAssertEqual(observation.approval?.identity, "db-action-card:\(cardID)")
         XCTAssertTrue(observation.blocksFinish)
         XCTAssertEqual(observation.actionCards.count, 1)
