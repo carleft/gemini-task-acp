@@ -71,6 +71,39 @@ def validate_binary(path: Path) -> Path:
     return path
 
 
+def run_tool(args: list[str]) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        die("required tool not found: %s" % args[0])
+
+
+def validate_macos_binary(path: Path) -> Path:
+    file_result = run_tool(["file", "-b", str(path)])
+    if file_result.returncode != 0 or "Mach-O" not in file_result.stdout:
+        die("binary must be a Mach-O executable: %s" % (path,))
+
+    lipo_result = run_tool(["lipo", "-archs", str(path)])
+    if lipo_result.returncode != 0:
+        die("cannot inspect binary architectures: %s" % (path,))
+    archs = set(lipo_result.stdout.split())
+    missing = {"arm64", "x86_64"} - archs
+    if missing:
+        die(
+            "binary must be universal (arm64 + x86_64); missing %s: %s"
+            % (", ".join(sorted(missing)), path)
+        )
+
+    sign_result = run_tool(["codesign", "--verify", "--strict", str(path)])
+    if sign_result.returncode != 0:
+        detail = sign_result.stderr.strip() or sign_result.stdout.strip()
+        die(
+            "binary signature verification failed: %s%s"
+            % (path, (": " + detail) if detail else "")
+        )
+    return path
+
+
 def render_text(template: str, version: str, sha256: str) -> str:
     rendered = template.replace("{{VERSION}}", version).replace("{{SHA256}}", sha256)
     if "{{" in rendered or "}}" in rendered:
@@ -84,8 +117,12 @@ def reset_dir(path: Path) -> None:
     path.mkdir(parents=True)
 
 
-def render_tree(out: Path, version: str, sha256: str, binary: Path) -> None:
+def render_tree(
+    out: Path, version: str, sha256: str, binary: Path, validate_macos: bool = True
+) -> None:
     src_bin = validate_binary(binary)
+    if validate_macos:
+        validate_macos_binary(src_bin)
     if not ROOT_LICENSE.is_file():
         die("missing root LICENSE file: %s" % (ROOT_LICENSE,))
     if not ROOT_README.is_file():
@@ -156,6 +193,18 @@ def rejects_binary(path: Path, expected_substring: str) -> None:
     raise SystemExit("self-test: accepted invalid binary %s" % (path,))
 
 
+def rejects_macos_binary(path: Path, expected_substring: str) -> None:
+    try:
+        validate_macos_binary(path)
+    except SystemExit as exc:
+        expect(
+            expected_substring in str(exc),
+            "rejected macOS binary %s (%s)" % (path, exc),
+        )
+        return
+    raise SystemExit("self-test: accepted invalid macOS binary %s" % (path,))
+
+
 def self_test() -> int:
     expect(normalize_version("v1.2.3-rc-1") == "1.2.3-rc-1", "semver prerelease hyphen")
     expect(normalize_version("1.2.3+build-1") == "1.2.3+build-1", "semver build metadata hyphen")
@@ -189,13 +238,14 @@ def self_test() -> int:
         )
         # Intentionally leave source non-executable to confirm render_tree sets 0o755.
         bundled_fixture.chmod(0o644)
+        rejects_macos_binary(bundled_fixture, "Mach-O")
         digest = hashlib.sha256(bundled_fixture.read_bytes()).hexdigest()
 
         out = root / "out"
-        render_tree(out, version, digest, bundled_fixture)
+        render_tree(out, version, digest, bundled_fixture, validate_macos=False)
         stale = out / "homebrew" / "stale.rb"
         stale.write_text("stale\n", encoding="utf-8")
-        render_tree(out, version, digest, bundled_fixture)
+        render_tree(out, version, digest, bundled_fixture, validate_macos=False)
         expect(not stale.exists(), "brew_out was not cleaned before rendering")
 
         npm_dir = out / "npm"
@@ -227,6 +277,7 @@ def self_test() -> int:
         expect("{{" not in formula, "leftover formula placeholder")
         expect("depends_on macos: :sonoma" in formula, "depends_on macos: :sonoma")
         expect('bin.install "gemini-task-acp"' in formula, "bin.install")
+        expect('prefix.install "LICENSE"' in formula, "formula license install")
         expect("gemini-task-acp doctor" in formula, "doctor caveat")
         expect("doctor --check-decrypt" in formula, "check-decrypt caveat")
         expect("test do" in formula and "--version" in formula, "formula test")

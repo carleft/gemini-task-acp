@@ -58,6 +58,11 @@ command -v python3 >/dev/null 2>&1 || die "python3 not found"
 unset GEMINI_TASK_ACP_CODESIGN_IDENTITY
 unset CODESIGN_IDENTITY
 
+OUT_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$OUT_DIR")"
+case "$OUT_REAL" in
+  */.build|*/.build/*) die "refusing to write into .build/ (${OUT_DIR})" ;;
+esac
+
 mkdir -p "$OUT_DIR"
 OUT_ABS="$(CDPATH= cd -- "$OUT_DIR" && pwd)"
 
@@ -70,6 +75,7 @@ ARCHIVE="${OUT_ABS}/gemini-task-acp-v${VERSION}-darwin-universal.tar.gz"
 SHA_FILE="${ARCHIVE}.sha256"
 [[ -f "$ARCHIVE" ]] || die "missing archive: ${ARCHIVE}"
 [[ -f "$SHA_FILE" ]] || die "missing checksum: ${SHA_FILE}"
+tar -tzf "$ARCHIVE" | grep -Fxq 'LICENSE' || die "archive did not contain LICENSE"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/gemini-task-acp-pack-npm.XXXXXX")"
 tar -xzf "$ARCHIVE" -C "$WORK" gemini-task-acp

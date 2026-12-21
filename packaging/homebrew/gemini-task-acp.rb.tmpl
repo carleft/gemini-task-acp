@@ -10,6 +10,7 @@ class GeminiTaskAcp < Formula
 
   def install
     bin.install "gemini-task-acp"
+    prefix.install "LICENSE"
   end
 
   def caveats
@@ -30,5 +31,6 @@ class GeminiTaskAcp < Formula
 
   test do
     assert_match version.to_s, shell_output("#{bin}/gemini-task-acp --version")
+    assert_predicate prefix/"LICENSE", :exist?
   end
 end

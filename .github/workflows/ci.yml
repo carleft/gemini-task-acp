@@ -30,3 +30,13 @@ jobs:
 
       - name: Check packaging scripts
         run: python3 scripts/render-packaging.py --self-test
+
+      - name: Smoke test npm package
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/gemini-task-acp-pack"
+          INSTALL="$RUNNER_TEMP/gemini-task-acp-install"
+          scripts/pack-npm.sh --version 0.0.0-ci.1 --out-dir "$OUT"
+          npm install --prefix "$INSTALL" --no-audit --no-fund \
+            "$OUT/gemini-task-acp-0.0.0-ci.1.tgz"
+          "$INSTALL/node_modules/.bin/gemini-task-acp" --version
