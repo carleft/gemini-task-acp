@@ -275,18 +275,6 @@ func axFind(
     return nil
 }
 
-func isScreenLocked() -> Bool {
-    guard let raw = CGSessionCopyCurrentDictionary() else { return false }
-    let dict = raw as NSDictionary
-    if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
-    if let locked = dict["CGSSessionScreenIsLocked"] as? NSNumber { return locked.boolValue }
-    return false
-}
-
-func isDisplayAsleep() -> Bool {
-    CGDisplayIsAsleep(CGMainDisplayID()) != 0
-}
-
 /// Pure decision helper for display wake-up: never wakes a locked screen, wakes an asleep unlocked display.
 enum DisplayWakeCoordinator {
     enum Outcome: Equatable {

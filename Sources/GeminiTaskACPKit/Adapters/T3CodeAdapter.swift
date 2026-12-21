@@ -111,12 +111,7 @@ final class T3CodeClientAdapter: ClientAdapter {
         home: String = NSHomeDirectory(),
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        guard !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        let t3Home = RuntimeConfig.cleaned(environment[ClientAdapterRegistry.homeEnvironmentKey])
-            ?? (home as NSString).appendingPathComponent(".t3")
-        let scratchRoot = FolderAuthResolver.canonical((t3Home as NSString).appendingPathComponent("scratch"))
-        let target = FolderAuthResolver.canonical(cwd)
-        return target == scratchRoot || target.hasPrefix(scratchRoot + "/")
+        ScratchDirectoryMatcher.isT3ScratchDirectory(cwd, home: home, environment: environment)
     }
 
     // MARK: - T3 Envelope Compaction
