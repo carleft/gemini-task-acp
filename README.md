@@ -212,6 +212,7 @@ T3 adapter 在 generic 行为之外自动加上：
 
 - **scratch 即 folderless。** `<T3CODE_HOME>/scratch` 及其子目录（默认 `~/.t3/scratch`）首轮不注入 `[Working Directory: ...]`；`~/.t3` 下的其他路径仍是正式工作区，首轮会注入工作目录前缀。
 - **`<user_request>` 摘要。** 本地会话标题取该标签内的正文，而不是整段编排提示。
+- **T3 提示词精细裁剪。** 默认（`GEMINI_TASK_ACP_T3_PROMPT_MODE=compact`）仅对顶层 T3 信封执行裁剪：保留 `<t3_code_instructions>` 中的 `## T3 Code interaction mode: ...` 段落、完整保留 `<user_request>` 正文、仅保留 `<runtime_info>` 中的绝对路径多媒体/文件链接渲染规则，并剥离不可用工具说明与 `<pull_request_linking>`。设为 `raw` 可原样透传。
 
 <a id="commands"></a>
 ## 命令
@@ -255,6 +256,7 @@ T3 adapter 在 generic 行为之外自动加上：
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
 | `GEMINI_TASK_ACP_CLIENT_ADAPTER` | 按客户端自动选择 | `generic` 或 `t3`。其他值忽略 |
+| `GEMINI_TASK_ACP_T3_PROMPT_MODE` | `compact` | T3 客户端 prompt 裁剪模式：`compact`（默认，精细裁剪 T3 信封中的不可用工具与冗余自述，保留交互模式、用户正文与路径渲染规则）或 `raw`（原样透传）。未知值回退为 `compact` |
 | `GEMINI_TASK_ACP_SCRATCH_DIRS` | 空 | 冒号分隔的目录。cwd 等于或位于其中时，generic adapter 把该会话视为 scratch，首轮不注入 `[Working Directory: ...]` |
 | `GEMINI_TASK_ACP_MODELS` | `Neon,Hydrogen` | 逗号分隔的模型列表，替换内置列表。当前模型仍排在第一位。模型列表不再通过点击 UI 探测 |
 | `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | DB 内容稳定多久后 flush（秒）。非法或非正数回到 2 |
@@ -314,7 +316,7 @@ python3 scripts/test_acp_live.py --self-test
 ## 排查
 
 > [!TIP]
-> 先看上一轮日志 `~/.config/gemini-task-acp/last-turn.log`（或 `GEMINI_TASK_ACP_LOG` / `GEMINI_TASK_ACP_LOG_DIR` 下的 `turns/` 归档），再跑 `gemini-task-acp doctor --json`。日志只记元数据（`promptLen`、`replySource`、`dbSettle`、`diff_decision` 等，**无解密正文**）。`stderr` 会输出启动信息与 `session/set_mode`；ACP 客户端的 `stdout` 始终保持纯 JSON-RPC。
+> 先看上一轮日志 `~/.config/gemini-task-acp/last-turn.log`（或 `GEMINI_TASK_ACP_LOG` / `GEMINI_TASK_ACP_LOG_DIR` 下的 `turns/` 归档），再跑 `gemini-task-acp doctor --json`。日志只记元数据（`rawPromptLen`、`promptLen`、`promptMode`、`replySource`、`dbSettle`、`diff_decision` 等，**无解密正文**）。其中 `rawPromptLen` 是客户端原始 prompt 的字符数，`promptLen` 是 `preparePrompt` 之后、且不含 `[Working Directory: ...]` 前缀的长度，`promptMode` 记录当轮所用 adapter 的裁剪模式（`compact` / `raw` / `passthrough`）。`stderr` 会输出启动信息与 `session/set_mode`；ACP 客户端的 `stdout` 始终保持纯 JSON-RPC。
 
 ```sh
 gemini-task-acp doctor --json

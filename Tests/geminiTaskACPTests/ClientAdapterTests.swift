@@ -15,6 +15,16 @@ final class ClientAdapterTests {
         testPromptSummariesAndUnspecifiedClients()
         testT3ThreadDetectionHelpers()
         try testScratchFolderlessAndAdapterPinning()
+        testT3PromptCompactionFullEnvelopeDefaultAndPlan()
+        testT3PromptModeRawAndUnknownFallback()
+        testGenericAdapterPassthroughAndPlainTextSafety()
+        testT3PromptPreservesLiteralTagsInsideUserRequest()
+        testT3PromptFollowUpRuntimeInfoVariants()
+        testT3PromptPreservesWorkspaceFoldersAndExternalBlocks()
+        testT3PromptFailSafePreservesInstructionsWhenHeadingMissing()
+        testT3PromptCRLFInstructionsStillCompacted()
+        testT3PromptLiteralClosingTagAndRuntimeInfoInsideUserRequest()
+        testT3PromptFollowUpWithoutUserRequestPassesThrough()
     }
 
     func testAdaptersMakeTurnPresenters() {
@@ -544,5 +554,327 @@ final class ClientAdapterTests {
             XCTAssertFalse(sessionId.isEmpty)
             XCTAssertNil(store.get(sessionId)?.mountDir)
         }
+    }
+
+    private func makeFullT3Envelope(
+        interactionMode: String = "Default",
+        modeBody: String = "Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result.",
+        userBody: String = "请帮我实现一个快速排序算法并补充单元测试。",
+        runtimeInfo: String = "In case you're asked: you are running in T3 Code through the acpRegistry harness, as Neon. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.",
+        includePRLinking: Bool = true
+    ) -> String {
+        var parts: [String] = [
+            """
+            <t3_code_instructions>
+            ## T3 Code interaction mode: \(interactionMode)
+
+            \(modeBody)
+
+            ## T3 Code browser
+
+            When browser work was asked, `preview_*` is the browser you share with the user.
+
+            ## T3 Code devices
+
+            For an iOS Simulator or Android Emulator, call `device_list` and `device_open`.
+
+            ## T3 Code orchestration
+
+            Call `orchestrator_capabilities` once per thread, before the first `delegate_task`.
+
+            ### Visuals and preview
+
+            Pass an HTML file or inline HTML to `html_preview`, then `html_render`.
+
+            Deferred T3 tools: call `tool_search` and `tool_call`.
+
+            ACP fallback: ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call orchestrator_capabilities '{}'
+            </t3_code_instructions>
+            """,
+            "<user_request>\n\(userBody)\n</user_request>",
+            "<runtime_info>\(runtimeInfo)</runtime_info>",
+        ]
+        if includePRLinking {
+            parts.append("""
+            <pull_request_linking>
+            Link each PR you create, take over, or push to: link_pull_request, full URL, every stack layer.
+            Call watch_pull_request when asked to monitor or babysit.
+            </pull_request_linking>
+            """)
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    func testT3PromptCompactionFullEnvelopeDefaultAndPlan() {
+        let adapter = T3CodeClientAdapter(environment: [:])
+        XCTAssertEqual(adapter.promptModeLabel, "compact")
+
+        let defaultRaw = makeFullT3Envelope(interactionMode: "Default")
+        let compacted = adapter.preparePrompt(defaultRaw)
+        XCTAssertTrue(compacted.count < defaultRaw.count / 2, "expected significant compaction: \(compacted.count) vs \(defaultRaw.count)")
+        XCTAssertTrue(compacted.contains("## T3 Code interaction mode: Default"), compacted)
+        XCTAssertTrue(compacted.contains("Prefer making reasonable assumptions"), compacted)
+        XCTAssertFalse(compacted.contains("## T3 Code browser"), compacted)
+        XCTAssertFalse(compacted.contains("## T3 Code devices"), compacted)
+        XCTAssertFalse(compacted.contains("## T3 Code orchestration"), compacted)
+        XCTAssertFalse(compacted.contains("### Visuals and preview"), compacted)
+        XCTAssertFalse(compacted.contains("Deferred T3 tools"), compacted)
+        XCTAssertFalse(compacted.contains("ACP fallback"), compacted)
+        XCTAssertFalse(compacted.contains("<pull_request_linking>"), compacted)
+        XCTAssertFalse(compacted.contains("link_pull_request"), compacted)
+        XCTAssertFalse(compacted.contains("acpRegistry harness"), compacted)
+        XCTAssertFalse(compacted.contains("No need to mention this otherwise"), compacted)
+        XCTAssertTrue(compacted.contains("Markdown image syntax with absolute file paths"), compacted)
+        XCTAssertTrue(compacted.contains("[http.ts:42](/abs/path/http.ts:42)"), compacted)
+        XCTAssertTrue(compacted.contains("<user_request>\n请帮我实现一个快速排序算法并补充单元测试。\n</user_request>"), compacted)
+        // Existing 24-char title extraction stays intact on both raw and compacted prompts.
+        XCTAssertEqual(adapter.extractPromptSummary(defaultRaw, limit: 24), "请帮我实现一个快速排序算法并补充单元测试。")
+        XCTAssertEqual(adapter.extractPromptSummary(compacted, limit: 24), "请帮我实现一个快速排序算法并补充单元测试。")
+
+        let planRaw = makeFullT3Envelope(
+            interactionMode: "Plan",
+            modeBody: "Read-only planning mode. Present a concrete plan before making edits."
+        )
+        let planCompacted = adapter.preparePrompt(planRaw)
+        XCTAssertTrue(planCompacted.contains("## T3 Code interaction mode: Plan"), planCompacted)
+        XCTAssertTrue(planCompacted.contains("Read-only planning mode."), planCompacted)
+        XCTAssertFalse(planCompacted.contains("## T3 Code orchestration"), planCompacted)
+    }
+
+    func testT3PromptModeRawAndUnknownFallback() {
+        let rawEnvelope = makeFullT3Envelope()
+
+        let rawLower = T3CodeClientAdapter(environment: [T3CodeClientAdapter.promptModeKey: "raw"])
+        XCTAssertEqual(rawLower.promptModeLabel, "raw")
+        XCTAssertEqual(rawLower.preparePrompt(rawEnvelope), rawEnvelope)
+
+        let rawUpper = T3CodeClientAdapter(environment: [T3CodeClientAdapter.promptModeKey: "  RAW  "])
+        XCTAssertEqual(rawUpper.promptModeLabel, "raw")
+        XCTAssertEqual(rawUpper.preparePrompt(rawEnvelope), rawEnvelope)
+
+        let injectedRaw = T3CodeClientAdapter(promptMode: .raw)
+        XCTAssertEqual(injectedRaw.preparePrompt(rawEnvelope), rawEnvelope)
+
+        var warnings: [String] = []
+        let unknown = T3CodeClientAdapter(
+            environment: [T3CodeClientAdapter.promptModeKey: "verbose-experimental"],
+            warningLogger: { warnings.append($0) }
+        )
+        XCTAssertEqual(unknown.promptModeLabel, "compact")
+        let compacted = unknown.preparePrompt(rawEnvelope)
+        XCTAssertTrue(compacted != rawEnvelope)
+        XCTAssertFalse(compacted.contains("## T3 Code browser"))
+        XCTAssertEqual(warnings.count, 1)
+        XCTAssertTrue(warnings[0].contains("verbose-experimental"), warnings[0])
+        _ = unknown.preparePrompt(rawEnvelope)
+        XCTAssertEqual(warnings.count, 1, "same unknown value on same instance must warn once")
+
+        var dynamicWarnings: [String] = []
+        withEnvironment(
+            [T3CodeClientAdapter.promptModeKey: "unknown-one"],
+            clearing: []
+        ) {
+            let dynamic = T3CodeClientAdapter(warningLogger: { dynamicWarnings.append($0) })
+            _ = dynamic.preparePrompt(rawEnvelope)
+            _ = dynamic.preparePrompt(rawEnvelope)
+            XCTAssertEqual(dynamicWarnings.count, 1)
+            XCTAssertTrue(dynamicWarnings[0].contains("unknown-one"), dynamicWarnings[0])
+
+            setenv(T3CodeClientAdapter.promptModeKey, "unknown-two", 1)
+            _ = dynamic.preparePrompt(rawEnvelope)
+            _ = dynamic.preparePrompt(rawEnvelope)
+            XCTAssertEqual(dynamicWarnings.count, 2)
+            XCTAssertTrue(dynamicWarnings[1].contains("unknown-two"), dynamicWarnings[1])
+
+            setenv(T3CodeClientAdapter.promptModeKey, "raw", 1)
+            XCTAssertEqual(dynamic.promptModeLabel, "raw")
+            XCTAssertEqual(dynamic.preparePrompt(rawEnvelope), rawEnvelope)
+            XCTAssertEqual(dynamicWarnings.count, 2)
+        }
+    }
+
+    func testGenericAdapterPassthroughAndPlainTextSafety() {
+        let rawEnvelope = makeFullT3Envelope()
+        let generic = GenericClientAdapter()
+        XCTAssertEqual(generic.promptModeLabel, "passthrough")
+        XCTAssertEqual(generic.preparePrompt(rawEnvelope), rawEnvelope)
+
+        let t3 = T3CodeClientAdapter(environment: [:])
+        let plain = "帮我解释一下 Swift 中的 actor 隔离机制。"
+        XCTAssertEqual(t3.preparePrompt(plain), plain)
+
+        let discussingTags = "请问 T3 注入的 <t3_code_instructions> 和 <pull_request_linking> 以及 <runtime_info> 分别是做什么的？"
+        XCTAssertEqual(t3.preparePrompt(discussingTags), discussingTags)
+
+        let strayPrefixAndText = "<t3_code_instructions>example</t3_code_instructions> 这是我自己在正文里贴的一段示例。"
+        XCTAssertEqual(t3.preparePrompt(strayPrefixAndText), strayPrefixAndText)
+
+        let onlyUserRequestTag = "<user_request>只有用户请求标签，没有 T3 包装块</user_request>"
+        XCTAssertEqual(t3.preparePrompt(onlyUserRequestTag), onlyUserRequestTag)
+    }
+
+    func testT3PromptPreservesLiteralTagsInsideUserRequest() {
+        let adapter = T3CodeClientAdapter(environment: [:])
+        let trickyBody = """
+        请实现裁剪器，要求：
+        1. 解析顶层 <t3_code_instructions>...</t3_code_instructions> 与 <user_request>...</user_request>；
+        2. 剥离 <pull_request_linking>foo</pull_request_linking>；
+        3. 精简 <runtime_info>bar</runtime_info>；
+        4. 即使正文里写了 </user_request> 也不能截断！
+        """
+        let envelope = makeFullT3Envelope(userBody: trickyBody)
+        let compacted = adapter.preparePrompt(envelope)
+        XCTAssertTrue(compacted.contains("<user_request>\n\(trickyBody)\n</user_request>"), compacted)
+        XCTAssertFalse(compacted.contains("## T3 Code browser"), compacted)
+        XCTAssertFalse(compacted.contains("link_pull_request"), compacted)
+        XCTAssertFalse(compacted.contains("acpRegistry harness"), compacted)
+        XCTAssertTrue(compacted.contains("[http.ts:42](/abs/path/http.ts:42)"), compacted)
+        XCTAssertEqual(
+            adapter.extractPromptSummary(envelope, limit: 24),
+            GenericClientAdapter.promptSnippet(trickyBody, limit: 24)
+        )
+    }
+
+    func testT3PromptFollowUpRuntimeInfoVariants() {
+        let adapter = T3CodeClientAdapter(environment: [:])
+        let followUp = """
+        <user_request>
+        继续优化上面的单元测试。
+        </user_request>
+
+        <runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness, as Neon. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+        """
+        let compacted = adapter.preparePrompt(followUp)
+        XCTAssertTrue(compacted.contains("<user_request>\n继续优化上面的单元测试。\n</user_request>"), compacted)
+        XCTAssertFalse(compacted.contains("acpRegistry harness"), compacted)
+        XCTAssertTrue(compacted.contains("<runtime_info>You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>"), compacted)
+
+        let harnessOnlyRuntimeInfo = """
+        <user_request>
+        下一轮提问
+        </user_request>
+
+        <runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness, as Neon. No need to mention this otherwise.</runtime_info>
+        """
+        let compactedHarnessOnly = adapter.preparePrompt(harnessOnlyRuntimeInfo)
+        XCTAssertEqual(compactedHarnessOnly, "<user_request>\n下一轮提问\n</user_request>")
+        XCTAssertFalse(compactedHarnessOnly.contains("<runtime_info>"))
+    }
+
+    func testT3PromptPreservesWorkspaceFoldersAndExternalBlocks() {
+        let adapter = T3CodeClientAdapter(environment: [:])
+        let workspaceFolders = "<workspace_folders>\n- Your working directory: /tmp\n</workspace_folders>"
+        let envelope = makeFullT3Envelope() + "\n\n" + workspaceFolders
+        let compacted = adapter.preparePrompt(envelope)
+        XCTAssertTrue(compacted.contains("## T3 Code interaction mode: Default"), compacted)
+        XCTAssertFalse(compacted.contains("## T3 Code browser"), compacted)
+        XCTAssertFalse(compacted.contains("<pull_request_linking>"), compacted)
+        XCTAssertFalse(compacted.contains("acpRegistry harness"), compacted)
+        XCTAssertTrue(compacted.hasSuffix(workspaceFolders), compacted)
+        XCTAssertEqual(adapter.extractPromptSummary(envelope, limit: 24), "请帮我实现一个快速排序算法并补充单元测试。")
+
+        // Passthrough blocks never trigger compaction on their own.
+        let onlyWorkspaceFolders = "<user_request>\n正文\n</user_request>\n\n\(workspaceFolders)"
+        XCTAssertEqual(adapter.preparePrompt(onlyWorkspaceFolders), onlyWorkspaceFolders)
+
+        // Leading external_* blocks are kept verbatim in place.
+        let externalBlock = "<external_context>\nkeep me\n</external_context>"
+        let leadingEnvelope = externalBlock + "\n\n" + makeFullT3Envelope()
+        let compactedLeading = adapter.preparePrompt(leadingEnvelope)
+        XCTAssertTrue(compactedLeading.hasPrefix(externalBlock), compactedLeading)
+        XCTAssertFalse(compactedLeading.contains("## T3 Code browser"), compactedLeading)
+        XCTAssertFalse(compactedLeading.contains("<pull_request_linking>"), compactedLeading)
+    }
+
+    func testT3PromptFailSafePreservesInstructionsWhenHeadingMissing() {
+        let adapter = T3CodeClientAdapter(environment: [:])
+        let instructions = """
+        <t3_code_instructions>
+        ## T3 Code mode: Default
+
+        Prefer making reasonable assumptions and carrying out the user's request.
+
+        ## T3 Code browser
+
+        When browser work was asked, `preview_*` is the browser you share with the user.
+        </t3_code_instructions>
+        """
+        let envelope = """
+        \(instructions)
+
+        <user_request>
+        保留指令原文
+        </user_request>
+
+        <runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness, as Neon. No need to mention this otherwise. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+        <pull_request_linking>
+        Link each PR you create, take over, or push to: link_pull_request.
+        </pull_request_linking>
+        """
+        let compacted = adapter.preparePrompt(envelope)
+        XCTAssertTrue(compacted.contains(instructions), compacted)
+        XCTAssertFalse(compacted.contains("<pull_request_linking>"), compacted)
+        XCTAssertFalse(compacted.contains("acpRegistry harness"), compacted)
+        XCTAssertTrue(
+            compacted.contains("Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer."),
+            compacted
+        )
+        XCTAssertTrue(compacted.contains("<user_request>\n保留指令原文\n</user_request>"), compacted)
+    }
+
+    func testT3PromptCRLFInstructionsStillCompacted() {
+        let adapter = T3CodeClientAdapter(environment: [:])
+        let crlfInstructions = [
+            "<t3_code_instructions>",
+            "## T3 Code interaction mode: Default",
+            "",
+            "Prefer making reasonable assumptions.",
+            "",
+            "## T3 Code browser",
+            "",
+            "When browser work was asked, `preview_*` is the browser you share with the user.",
+            "</t3_code_instructions>",
+        ].joined(separator: "\r\n")
+        let envelope = [
+            crlfInstructions,
+            "<user_request>\r\nCRLF 正文\r\n</user_request>",
+            "<runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness, as Neon. No need to mention this otherwise.</runtime_info>",
+        ].joined(separator: "\r\n\r\n")
+        let compacted = adapter.preparePrompt(envelope)
+        XCTAssertTrue(
+            compacted.contains("<t3_code_instructions>\n## T3 Code interaction mode: Default\n\nPrefer making reasonable assumptions.\n</t3_code_instructions>"),
+            compacted
+        )
+        XCTAssertFalse(compacted.contains("## T3 Code browser"), compacted)
+        XCTAssertFalse(compacted.contains("acpRegistry harness"), compacted)
+        XCTAssertTrue(compacted.contains("<user_request>\r\nCRLF 正文\r\n</user_request>"), compacted)
+    }
+
+    func testT3PromptLiteralClosingTagAndRuntimeInfoInsideUserRequest() {
+        let adapter = T3CodeClientAdapter(environment: [:])
+        let userBody = "正文里先出现 <runtime_info>keep me literal</runtime_info>\n最后紧贴字面量 </user_request>"
+        let envelope = makeFullT3Envelope(userBody: userBody)
+        let compacted = adapter.preparePrompt(envelope)
+        XCTAssertTrue(compacted.contains("<user_request>\n\(userBody)\n</user_request>"), compacted)
+        XCTAssertTrue(compacted.contains("正文里先出现 <runtime_info>keep me literal</runtime_info>"), compacted)
+        XCTAssertTrue(compacted.contains("最后紧贴字面量 </user_request>"), compacted)
+        XCTAssertFalse(compacted.contains("acpRegistry harness"), compacted)
+        XCTAssertFalse(compacted.contains("<pull_request_linking>"), compacted)
+        XCTAssertTrue(compacted.contains("You can embed images, video, and audio using Markdown image syntax with absolute file paths."), compacted)
+        XCTAssertEqual(
+            adapter.extractPromptSummary(envelope, limit: 24),
+            GenericClientAdapter.promptSnippet(userBody, limit: 24)
+        )
+    }
+
+    func testT3PromptFollowUpWithoutUserRequestPassesThrough() {
+        let adapter = T3CodeClientAdapter(environment: [:])
+        // Intentionally conservative: without a `<user_request>` envelope, bare T3-looking
+        // tags in ordinary follow-up text are passed through untouched.
+        let followUp = "Second request.\n\n<runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness, as Neon. No need to mention this otherwise.</runtime_info>"
+        XCTAssertEqual(adapter.preparePrompt(followUp), followUp)
+        let withLinking = "Second request.\n\n<pull_request_linking>keep</pull_request_linking>"
+        XCTAssertEqual(adapter.preparePrompt(withLinking), withLinking)
     }
 }

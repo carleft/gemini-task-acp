@@ -1,11 +1,21 @@
 import Foundation
 
-/// Per-client policy for folder auth and prompt summaries.
+/// Per-client policy for folder auth, prompt preparation, and prompt summaries.
 protocol ClientAdapter: AnyObject {
     var id: String { get }
+    var promptModeLabel: String { get }
     func isFolderlessSession(cwd: String, environment: [String: String], home: String) -> Bool
     func extractPromptSummary(_ prompt: String, limit: Int) -> String
+    func preparePrompt(_ text: String) -> String
     func makeTurnPresenter(turnTag: String) -> TurnPresenter
+}
+
+extension ClientAdapter {
+    var promptModeLabel: String { "passthrough" }
+
+    func preparePrompt(_ text: String) -> String {
+        text
+    }
 }
 
 /// Default adapter for Zed, JetBrains, Neovim, and other non-T3 ACP clients.
