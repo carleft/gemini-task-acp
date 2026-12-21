@@ -91,7 +91,8 @@ extension AcpSessionServer {
             environment: ProcessInfo.processInfo.environment,
             home: NSHomeDirectory()
         )
-        let prompt = firstTurn && !scratchFirstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(text)" : text
+        let preparedText = selected.preparePrompt(text)
+        let prompt = firstTurn && !scratchFirstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(preparedText)" : preparedText
         let environment = ProcessInfo.processInfo.environment
         let turnId = String(UUID().uuidString.prefix(8)).lowercased()
         let replySource = "db"
@@ -102,7 +103,9 @@ extension AcpSessionServer {
         turnLog.begin(
             sessionId: stored.sessionId,
             chatUUID: stored.chatUUID,
-            prompt: text,
+            prompt: preparedText,
+            rawPromptLen: text.count,
+            promptMode: selected.promptModeLabel,
             turnId: turnId,
             replySource: replySource,
             dbSettle: dbSettle,

@@ -36,12 +36,14 @@ final class TurnLog {
     }
 
     /// Starts a turn by replacing `last-turn.log` and opening a new archive file.
-    /// Prompt text is never written; only `promptLen` is recorded.
+    /// Prompt text is never written; only `rawPromptLen` and `promptLen` are recorded.
     func begin(sessionId: String, chatUUID: String, prompt: String) {
         begin(
             sessionId: sessionId,
             chatUUID: chatUUID,
             prompt: prompt,
+            rawPromptLen: nil,
+            promptMode: nil,
             turnId: String(UUID().uuidString.prefix(8)).lowercased(),
             replySource: "db",
             dbSettle: RuntimeConfig.dbSettleInterval(),
@@ -53,6 +55,8 @@ final class TurnLog {
         sessionId: String,
         chatUUID: String,
         prompt: String,
+        rawPromptLen: Int? = nil,
+        promptMode: String? = nil,
         turnId: String,
         replySource: String,
         dbSettle: TimeInterval,
@@ -69,12 +73,18 @@ final class TurnLog {
         let stamp = Self.archiveStamp(turnStartedAt ?? Date())
         let turnsDir = (logDir as NSString).appendingPathComponent("turns")
         archivePath = (turnsDir as NSString).appendingPathComponent("\(stamp)-\(shortId).log")
+        let rawLen = rawPromptLen ?? prompt.count
+        var fields = "session/prompt sessionId=\(sessionId) chatUUID=\(chatUUID) rawPromptLen=\(rawLen) promptLen=\(prompt.count)"
+        if let mode = RuntimeConfig.cleaned(promptMode) {
+            fields += " promptMode=\(mode)"
+        }
+        fields += " replySource=\(replySource) buffering=line dbSettle=\(Self.seconds(dbSettle)) dbCompleteSettle=\(Self.seconds(dbCompleteSettle))"
         let line = Self.layerLine(
             layer: "engine",
             turnId: shortId,
             obsSeq: 0,
             event: "begin",
-            fields: "session/prompt sessionId=\(sessionId) chatUUID=\(chatUUID) promptLen=\(prompt.count) replySource=\(replySource) buffering=line dbSettle=\(Self.seconds(dbSettle)) dbCompleteSettle=\(Self.seconds(dbCompleteSettle))"
+            fields: fields
         )
         write(line, truncate: true)
         pruneArchives(in: turnsDir)
