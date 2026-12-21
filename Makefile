@@ -8,8 +8,10 @@ TESTS := $(shell find Tests -name '*.swift' | sort)
 OUT := .build/gemini-task-acp
 TEST_BIN := .build/gemini-task-acp-tests
 CODESIGN_IDENTITY ?= $(GEMINI_TASK_ACP_CODESIGN_IDENTITY)
+RESTART_SCRIPT := scripts/restart-gemini-task-acp.mjs
+T3_PORT ?= 3773
 
-.PHONY: all test clean inspect inspect-cli inspect-follow trace-on trace-off trace-clear inspect-trace inspect-trace-follow
+.PHONY: all test restart clean inspect inspect-cli inspect-follow trace-on trace-off trace-clear inspect-trace inspect-trace-follow
 
 all: $(OUT)
 
@@ -27,6 +29,18 @@ $(TEST_BIN): $(KIT) $(TESTS)
 test: $(OUT) $(TEST_BIN)
 	$(TEST_BIN)
 	python3 scripts/test_acp_mock.py
+
+restart: $(OUT)
+ifneq ($(strip $(CODESIGN_IDENTITY)),)
+	@if ! codesign -dvv "$(OUT)" 2>&1 | grep -qxF -- "Authority=$(CODESIGN_IDENTITY)"; then \
+		./scripts/codesign-local.sh --binary "$(OUT)" --identity "$(CODESIGN_IDENTITY)"; \
+	fi
+else
+	@if codesign -dvv "$(OUT)" 2>&1 | grep -q '^Signature=adhoc'; then \
+		echo "warning: CODESIGN_IDENTITY is empty; restarting with an ad-hoc signed binary (Keychain may prompt)" >&2; \
+	fi
+endif
+	./$(RESTART_SCRIPT) --port "$(or $(strip $(T3_PORT)),3773)"
 
 clean:
 	rm -rf .build
