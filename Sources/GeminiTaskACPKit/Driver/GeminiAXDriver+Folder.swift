@@ -39,7 +39,16 @@ extension LiveGeminiAXDriver {
     }
 
     func removeFolderButton(_ window: AXUIElement) -> AXUIElement? {
-        let root = cache.composerContainer.flatMap { axIsValid($0) ? $0 : nil } ?? cachedContentContainer(in: window)
+        let content = cachedContentContainer(in: window)
+        let root = CachedAXValidation.resolveComposerContainerRoot(
+            cachedContainer: cache.composerContainer,
+            content: content,
+            isValidInContent: {
+                axIsLiveElement($0, requireVisibleFrame: true)
+                    && axHasAncestor($0, matching: content, maxHops: axDefaultAncestorMaxHops)
+            },
+            clearContainer: { self.cache.composerContainer = nil }
+        )
         return axFind(root, maxDepth: 12, where: { element in
             guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
             return GeminiUICatalog.isRemoveFolder(

@@ -83,6 +83,16 @@ func axIsValid(_ element: AXUIElement, timeout: Float = 0.5) -> Bool {
     return error == .success
 }
 
+/// Rejects detached SwiftUI/AppKit ghost nodes whose AXRole still responds but whose layout frame is gone.
+func axIsLiveElement(_ element: AXUIElement, requireVisibleFrame: Bool = false, timeout: Float = 0.5) -> Bool {
+    guard axIsValid(element, timeout: timeout) else { return false }
+    if !requireVisibleFrame { return true }
+    guard let frame = axFrame(element) else { return false }
+    guard frame.origin.x.isFinite, frame.origin.y.isFinite,
+          frame.size.width.isFinite, frame.size.height.isFinite else { return false }
+    return frame.width > 1 && frame.height > 1
+}
+
 func axPositionY(_ element: AXUIElement) -> CGFloat? {
     guard let raw = axAttr(element, kAXPositionAttribute),
           let origin = axExtractPoint(raw) else { return nil }
@@ -175,7 +185,10 @@ func axSame(_ lhs: AXUIElement?, _ rhs: AXUIElement?) -> Bool {
     }
 }
 
-func axHasAncestor(_ element: AXUIElement, matching ancestor: AXUIElement, maxHops: Int = 16) -> Bool {
+/// Default ancestor-walk hop limit shared across composer, send_button, stop_button, and folder ownership checks.
+let axDefaultAncestorMaxHops = 24
+
+func axHasAncestor(_ element: AXUIElement, matching ancestor: AXUIElement, maxHops: Int = axDefaultAncestorMaxHops) -> Bool {
     var current: AXUIElement? = element
     for _ in 0..<maxHops {
         guard let node = current else { return false }
@@ -213,8 +226,33 @@ func axCancel(_ element: AXUIElement) -> AXError {
 }
 
 @discardableResult
-func axSet(_ element: AXUIElement, _ name: String, _ value: CFTypeRef) -> AXError {
-    AXUIElementSetAttributeValue(element, name as CFString, value)
+func axSet(_ element: AXUIElement, _ name: String, _ value: CFTypeRef, timeout: Float = 1.5) -> AXError {
+    AXUIElementSetMessagingTimeout(element, timeout)
+    return AXUIElementSetAttributeValue(element, name as CFString, value)
+}
+
+/// Returns true when an AXError indicates a messaging timeout, IPC failure, or unresponsive target process.
+func axIsTimeoutError(_ error: AXError) -> Bool {
+    switch error {
+    case .cannotComplete, .failure, .notImplemented:
+        return true
+    case .success,
+         .invalidUIElement,
+         .apiDisabled,
+         .attributeUnsupported,
+         .actionUnsupported,
+         .noValue,
+         .parameterizedAttributeUnsupported,
+         .illegalArgument,
+         .invalidUIElementObserver,
+         .notificationUnsupported,
+         .notificationAlreadyRegistered,
+         .notificationNotRegistered,
+         .notEnoughPrecision:
+        return false
+    @unknown default:
+        return false
+    }
 }
 
 func axDouble(_ element: AXUIElement, _ name: String) -> Double? {
@@ -247,6 +285,47 @@ func isScreenLocked() -> Bool {
 
 func isDisplayAsleep() -> Bool {
     CGDisplayIsAsleep(CGMainDisplayID()) != 0
+}
+
+/// Pure decision helper for display wake-up: never wakes a locked screen, wakes an asleep unlocked display.
+enum DisplayWakeCoordinator {
+    enum Outcome: Equatable {
+        case ready
+        case screenLocked
+        case wokeUp
+        case stillAsleep
+    }
+
+    static func ensureDisplayReady(
+        isLocked: () -> Bool,
+        isAsleep: () -> Bool,
+        wake: () -> Void,
+        waitUntilAwake: () -> Bool
+    ) -> Outcome {
+        if isLocked() { return .screenLocked }
+        if !isAsleep() { return .ready }
+        wake()
+        return waitUntilAwake() ? .wokeUp : .stillAsleep
+    }
+}
+
+func wakeDisplayIfAsleep() {
+    guard !isScreenLocked(), isDisplayAsleep() else { return }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+    proc.arguments = ["-u", "-t", "2"]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    do {
+        try proc.run()
+        // Wait briefly for user-activity assertion to take effect without blocking for full 2s.
+        let deadline = Date().addingTimeInterval(0.4)
+        while proc.isRunning && Date() < deadline && isDisplayAsleep() {
+            usleep(40_000)
+        }
+    } catch {
+        StderrLog.write("caffeinate wake failed: \(error)")
+    }
 }
 
 func windowUnavailableReason() -> String? {
@@ -473,28 +552,55 @@ func collectSidebarButtonSnapshot(
     return SidebarButtonSnapshot(entries: entries)
 }
 
-func selectedSidebarChatUUID(
+enum SidebarSelectionReadResult: Equatable {
+    case selected(String)
+    case noneSelected
+    case unreadable
+}
+
+func readSelectedSidebarChatUUID(
     in window: AXUIElement,
     sidebar: AXUIElement? = nil,
     deadline: CFAbsoluteTime = .infinity
-) -> String? {
-    guard let root = sidebar ?? GeminiAX.sidebarContainer(in: window) else { return nil }
+) -> SidebarSelectionReadResult {
+    guard let root = sidebar ?? GeminiAX.sidebarContainer(in: window) else { return .unreadable }
+    guard CFAbsoluteTimeGetCurrent() < deadline else { return .unreadable }
     if let early = collectSidebarSelectedEarly(
         root,
         maxDepth: 12,
         depth: 0,
         deadline: deadline
     ) {
-        return early
+        return .selected(early)
     }
     var scanned: [SidebarButtonScanEntry] = []
-    collectSidebarButtons(root, maxDepth: 12, depth: 0, deadline: deadline, into: &scanned)
+    var scanComplete = true
+    collectSidebarButtons(
+        root,
+        maxDepth: 12,
+        depth: 0,
+        deadline: deadline,
+        into: &scanned,
+        scanComplete: &scanComplete
+    )
     for entry in scanned {
+        guard CFAbsoluteTimeGetCurrent() < deadline else { return .unreadable }
         let suffix = GeminiAX.sidebarSuffix(entry.identifier)
         guard !suffix.isEmpty else { continue }
         if selectionRowState(entry.element) {
-            return suffix
+            return .selected(suffix)
         }
+    }
+    return scanComplete ? .noneSelected : .unreadable
+}
+
+func selectedSidebarChatUUID(
+    in window: AXUIElement,
+    sidebar: AXUIElement? = nil,
+    deadline: CFAbsoluteTime = .infinity
+) -> String? {
+    if case .selected(let uuid) = readSelectedSidebarChatUUID(in: window, sidebar: sidebar, deadline: deadline) {
+        return uuid
     }
     return nil
 }
@@ -582,10 +688,17 @@ private func collectSidebarButtons(
     maxDepth: Int,
     depth: Int,
     deadline: CFAbsoluteTime,
-    into output: inout [SidebarButtonScanEntry]
+    into output: inout [SidebarButtonScanEntry],
+    scanComplete: inout Bool
 ) {
-    guard CFAbsoluteTimeGetCurrent() < deadline else { return }
-    guard let values = axCopyMultiple(element, attributes: sidebarScanAttributes), values.count == 6 else { return }
+    guard CFAbsoluteTimeGetCurrent() < deadline else {
+        scanComplete = false
+        return
+    }
+    guard let values = axCopyMultiple(element, attributes: sidebarScanAttributes), values.count == 6 else {
+        scanComplete = false
+        return
+    }
     let role = values[0] as? String ?? ""
     let identifier = values[1] as? String ?? ""
     if role == "AXButton", identifier.hasPrefix("sidebar.conversation.") {
@@ -603,8 +716,33 @@ private func collectSidebarButtons(
     if depth >= maxDepth || role == "AXMenu" || role == "AXMenuBar" { return }
     let children = values[3] as? [AXUIElement] ?? []
     for child in children {
-        collectSidebarButtons(child, maxDepth: maxDepth, depth: depth + 1, deadline: deadline, into: &output)
+        collectSidebarButtons(
+            child,
+            maxDepth: maxDepth,
+            depth: depth + 1,
+            deadline: deadline,
+            into: &output,
+            scanComplete: &scanComplete
+        )
     }
+}
+
+private func collectSidebarButtons(
+    _ element: AXUIElement,
+    maxDepth: Int,
+    depth: Int,
+    deadline: CFAbsoluteTime,
+    into output: inout [SidebarButtonScanEntry]
+) {
+    var unusedComplete = true
+    collectSidebarButtons(
+        element,
+        maxDepth: maxDepth,
+        depth: depth,
+        deadline: deadline,
+        into: &output,
+        scanComplete: &unusedComplete
+    )
 }
 
 private func collectSidebarButtons(
