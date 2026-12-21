@@ -134,15 +134,4 @@ enum DeleteOnClosePolicy: String, Equatable {
     case delegated
     case off
     case all
-
-    func shouldDelete(record: SessionRecord) -> Bool {
-        switch self {
-        case .off:
-            return false
-        case .all:
-            return true
-        case .delegated:
-            return record.isDelegated
-        }
-    }
 }

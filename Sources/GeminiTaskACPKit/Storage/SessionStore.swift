@@ -167,7 +167,7 @@ final class SessionStore {
         defer { lock.unlock() }
         var best: SessionRecord?
         for record in sessions.values {
-            guard SidebarLocate.idsMatch(record.chatUUID, needle) else { continue }
+            guard ChatIDNormalizer.idsMatch(record.chatUUID, needle) else { continue }
             guard let current = best else {
                 best = record
                 continue
@@ -317,6 +317,19 @@ final class SessionStore {
             }
         } catch {
             StderrLog.write("写入 sessions.json 失败 \(error)")
+        }
+    }
+}
+
+extension DeleteOnClosePolicy {
+    func shouldDelete(record: SessionRecord) -> Bool {
+        switch self {
+        case .off:
+            return false
+        case .all:
+            return true
+        case .delegated:
+            return record.isDelegated
         }
     }
 }

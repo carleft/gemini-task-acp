@@ -1,0 +1,229 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+extension LiveGeminiAXDriver {
+    func submitImpl(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment] = []
+    ) throws -> String {
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mount=\(mountDir) attachments=\(attachments.count)")
+        let context = try requireApp()
+        if signInScreenVisible(application: context.application, window: context.window) {
+            throw DriverError(message: Self.signInMessage)
+        }
+        ensureWALWatch()
+
+        if existingChatUUID.isEmpty {
+            let beforeStore = try snapshotStoreBeforeNewChat()
+            let tNewTaskStart = CFAbsoluteTimeGetCurrent()
+            try startNewTask(application: context.application, window: context.window)
+            let newTaskMs = Int(((CFAbsoluteTimeGetCurrent() - tNewTaskStart) * 1000).rounded())
+            StderrLog.write("new task ready (\(newTaskMs)ms)")
+
+            let tModelStart = CFAbsoluteTimeGetCurrent()
+            let window = try refreshedWindow(context.app, context.application)
+            try selectModelIfNeeded(application: context.application, window: window, target: model)
+            let modelMs = Int(((CFAbsoluteTimeGetCurrent() - tModelStart) * 1000).rounded())
+
+            // Brand new task starts empty — no prior assistant/user row to exclude,
+            // but still bind replies to the new user row and reject stale backfills.
+            armedBaseline = TurnBaseline(
+                assistantByteSize: 0,
+                requireNewUserRow: true,
+                turnStartedAt: Date().timeIntervalSince1970
+            )
+
+            let tSendStart = CFAbsoluteTimeGetCurrent()
+            var attachedRoots: [AXUIElement] = []
+            var attachedBaseline = 0
+            var attachmentChipBaseline = 0
+            if !attachments.isEmpty {
+                if let (_, window) = cachedWindow(for: context.app),
+                   let composer = cachedComposer(in: window) {
+                    attachedRoots = composerAttachmentRoots(from: composer)
+                    attachedBaseline = countAttachmentChips(in: attachedRoots)
+                }
+                try attachImages(app: context.app, application: context.application, attachments: attachments)
+                if !attachedRoots.isEmpty {
+                    attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
+                }
+            }
+            let sendStartedAt = Date()
+            let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: sendStartedAt)
+            StderrLog.write("sending prompt")
+            let writeReport: WriteSendReport
+            do {
+                writeReport = try writeAndSend(
+                    app: context.app,
+                    application: context.application,
+                    prompt: prompt,
+                    hasAttachments: !attachments.isEmpty,
+                    attachmentRoots: attachedRoots,
+                    attachmentChipBaseline: attachmentChipBaseline,
+                    dbNewUserRowCheck: {
+                        self.hasNewEligibleUserRow(
+                            before: beforeStore.bindingSnapshot,
+                            minCreatedTimestamp: minCreated
+                        )
+                    }
+                )
+            } catch {
+                if !attachments.isEmpty, !attachedRoots.isEmpty {
+                    bestEffortRemoveAddedChips(
+                        in: attachedRoots,
+                        baselineAtStart: attachedBaseline,
+                        count: attachments.count
+                    )
+                }
+                throw error
+            }
+            let newChatOutcome = FollowupSendConfirmCoordinator.evaluate(
+                axConfirmed: writeReport.confirmed,
+                waitDBConfirmed: {
+                    let deadline = CFAbsoluteTimeGetCurrent() + 1.5
+                    while CFAbsoluteTimeGetCurrent() < deadline {
+                        let gen = self.eventMonitor.currentGeneration()
+                        if self.hasNewEligibleUserRow(
+                            before: beforeStore.bindingSnapshot,
+                            minCreatedTimestamp: minCreated
+                        ) {
+                            return true
+                        }
+                        let remaining = deadline - CFAbsoluteTimeGetCurrent()
+                        if remaining <= 0 { break }
+                        self.eventMonitor.wait(after: gen, timeout: min(0.08, remaining), coalesce: 0.01)
+                    }
+                    return self.hasNewEligibleUserRow(
+                        before: beforeStore.bindingSnapshot,
+                        minCreatedTimestamp: minCreated
+                    )
+                }
+            )
+            if newChatOutcome == .maybeSent {
+                let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+                StderrLog.write("new chat send unconfirmed MAYBE_SENT locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
+                recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
+                throw DriverError(
+                    message: "MAYBE_SENT: 新建任务点击发送后未确认发出（AX 与数据库均未确认），为避免重复发送不会自动重发。",
+                    maybeSent: true
+                )
+            }
+            let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
+
+            let tUUIDStart = CFAbsoluteTimeGetCurrent()
+            StderrLog.write("prompt sent, waiting for chat id")
+            let captured = try captureChatUUID(
+                before: beforeStore.bindingSnapshot,
+                previousLatest: beforeStore.latestUUID,
+                turnStartedAt: sendStartedAt
+            )
+            let uuidMs = Int(((CFAbsoluteTimeGetCurrent() - tUUIDStart) * 1000).rounded())
+            if let reused = beforeStore.latestUUID,
+               !reused.isEmpty,
+               captured == reused {
+                applyReusedExistingChatBaseline(chatUUID: captured, preSend: beforeStore)
+                let armed = armedBaseline ?? .empty
+                lastSubmittedBaselineByChat[captured] = StopTurnBaseline(
+                    userPK: armed.dbUserPK ?? 0,
+                    assistantPK: armed.dbAssistantPK ?? 0,
+                    valid: armed.dbBaselineValid
+                )
+            } else {
+                lastSubmittedBaselineByChat[captured] = StopTurnBaseline(userPK: 0, assistantPK: 0)
+            }
+            commitBaseline(chatUUID: captured)
+            cache.clearConversationRefs()
+            cache.setSelectedChat(captured, button: nil)
+            let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+            StderrLog.write("captured \(captured) timing total=\(totalMs)ms newTaskMs=\(newTaskMs) modelMs=\(modelMs) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) sendMs=\(sendMs) uuidMs=\(uuidMs) writeConfirmed=\(writeReport.confirmed ? 1 : 0) axErr=\(writeReport.axErr)")
+            recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
+            return captured
+        }
+
+        let tFocusStart = CFAbsoluteTimeGetCurrent()
+        if !isSelectedChat(existingChatUUID, in: context.window) {
+            try focusImpl(existingChatUUID)
+        }
+        let focusMs = Int(((CFAbsoluteTimeGetCurrent() - tFocusStart) * 1000).rounded())
+        let focused = try refreshedWindow(context.app, context.application)
+        let tModelStart = CFAbsoluteTimeGetCurrent()
+        try selectModelIfNeeded(application: context.application, window: focused, target: model)
+        let modelMs = Int(((CFAbsoluteTimeGetCurrent() - tModelStart) * 1000).rounded())
+        let tBaseStart = CFAbsoluteTimeGetCurrent()
+        lastSubmittedBaselineByChat[existingChatUUID] = armBaseline(chatUUID: existingChatUUID)
+        let baseMs = Int(((CFAbsoluteTimeGetCurrent() - tBaseStart) * 1000).rounded())
+        let tSendStart = CFAbsoluteTimeGetCurrent()
+        var attachedRoots: [AXUIElement] = []
+        var attachedBaseline = 0
+        var attachmentChipBaseline = 0
+        if !attachments.isEmpty {
+            if let (_, window) = cachedWindow(for: context.app),
+               let composer = cachedComposer(in: window) {
+                attachedRoots = composerAttachmentRoots(from: composer)
+                attachedBaseline = countAttachmentChips(in: attachedRoots)
+            }
+            try attachImages(app: context.app, application: context.application, attachments: attachments)
+            if !attachedRoots.isEmpty {
+                attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
+            }
+        }
+        let armed = armedBaseline ?? .empty
+        let writeReport: WriteSendReport
+        do {
+            writeReport = try writeAndSend(
+                app: context.app,
+                application: context.application,
+                prompt: prompt,
+                hasAttachments: !attachments.isEmpty,
+                attachmentRoots: attachedRoots,
+                attachmentChipBaseline: attachmentChipBaseline,
+                dbNewUserRowCheck: {
+                    self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed)
+                }
+            )
+        } catch {
+            if !attachments.isEmpty, !attachedRoots.isEmpty {
+                bestEffortRemoveAddedChips(
+                    in: attachedRoots,
+                    baselineAtStart: attachedBaseline,
+                    count: attachments.count
+                )
+            }
+            throw error
+        }
+        let followupOutcome = FollowupSendConfirmCoordinator.evaluate(
+            axConfirmed: writeReport.confirmed,
+            waitDBConfirmed: {
+                let deadline = CFAbsoluteTimeGetCurrent() + 1.5
+                while CFAbsoluteTimeGetCurrent() < deadline {
+                    let gen = self.eventMonitor.currentGeneration()
+                    if self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed) {
+                        return true
+                    }
+                    let remaining = deadline - CFAbsoluteTimeGetCurrent()
+                    if remaining <= 0 { break }
+                    self.eventMonitor.wait(after: gen, timeout: min(0.08, remaining), coalesce: 0.01)
+                }
+                return self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed)
+            }
+        )
+        if followupOutcome == .maybeSent {
+            StderrLog.write("followup send unconfirmed MAYBE_SENT chat=\(existingChatUUID) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
+            throw DriverError(
+                message: "MAYBE_SENT: 续聊点击发送后未确认发出（AX 与数据库均未确认），为避免重复发送不会自动重发。",
+                maybeSent: true
+            )
+        }
+        let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
+        commitBaseline(chatUUID: existingChatUUID)
+        let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+        StderrLog.write("followup sent timing total=\(totalMs)ms focusMs=\(focusMs) modelMs=\(modelMs) baselineMs=\(baseMs) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) sendMs=\(sendMs) writeConfirmed=\(writeReport.confirmed ? 1 : 0) axErr=\(writeReport.axErr)")
+        recordAXOperationHealth(op: "submit_followup", elapsedMs: totalMs, timedOut: writeReport.timedOut)
+        return existingChatUUID
+    }
+}

@@ -104,7 +104,7 @@ final class PromptInputImageStore {
         var seen: Set<String> = []
         var types: [String] = []
         for block in blocks {
-            let safe = AcpCodec.sanitizeBlockType(block.type)
+            let safe = PromptBlockSanitizer.sanitizeBlockType(block.type)
             if seen.insert(safe).inserted {
                 types.append(safe)
             }

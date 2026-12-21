@@ -1,0 +1,196 @@
+import Foundation
+
+extension LiveGeminiAXDriver {
+    func observationImpl(chatUUID: String) -> TurnObservation {
+        lastObservedGeneration = eventMonitor.currentGeneration()
+        ensureWALWatch()
+        guard GeminiAX.runningApplication() != nil else {
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "Gemini.app 没有在运行")
+        }
+        let observation = dbAwareObservation(chatUUID: chatUUID)
+        if !chatUUID.isEmpty {
+            touchSession(chatUUID)
+        }
+        return observation
+    }
+
+    func checkDecrypt(
+        chatUUID: String? = nil,
+        allowInteraction: Bool = RuntimeConfig.keychainInteractionAllowed()
+    ) -> DecryptCheckReport {
+        decryptor.checkDecrypt(chatUUID: chatUUID, allowInteraction: allowInteraction)
+    }
+
+    func ensureWALWatch() {
+        let path = chatStore.currentPath()
+        if path != watchedStorePath {
+            watchedStorePath = path
+            walWatcher.watch(storePath: path)
+        }
+    }
+
+    func dbAwareObservation(chatUUID: String) -> TurnObservation {
+        var state = turnReplyStates[chatUUID] ?? TurnReplyState()
+        let baseline = baselines[chatUUID] ?? .empty
+        if !baseline.dbBaselineValid {
+            let err = TurnObservation(
+                markdown: "",
+                stopVisible: true,
+                byteSize: baseline.assistantByteSize,
+                blocksFinish: true,
+                error: "DB 基线无效，无法安全读取会话历史",
+                replyFromDB: true,
+                dbDiagnostic: "invalid-baseline",
+                dbCompletion: .streaming
+            )
+            if !chatUUID.isEmpty {
+                turnReplyStates[chatUUID] = state
+            }
+            return err
+        }
+        let result = decryptor.readLatestReply(
+            chatUUID: chatUUID,
+            afterIndex: baseline.dbAssistantIndex,
+            excludingPK: baseline.dbAssistantPK,
+            afterUserIndex: baseline.dbUserIndex,
+            excludingUserPK: baseline.dbUserPK,
+            requireNewUserRow: baseline.requireNewUserRow,
+            turnStartedAt: baseline.turnStartedAt
+        )
+        let readUserRowConfirmed: Bool
+        if case .noNewRow(let confirmed) = result {
+            readUserRowConfirmed = confirmed
+        } else {
+            readUserRowConfirmed = false
+        }
+        let userRowConfirmed = state.userRowConfirmed
+            || readUserRowConfirmed
+            || confirmedUserRow(chatUUID: chatUUID, baseline: baseline)
+        let turnStartedAtAbsolute = baseline.turnStartedAt.map {
+            $0 - Date.timeIntervalBetween1970AndReferenceDate
+        }
+        let observation = DBTurnCoordinator.observation(
+            state: &state,
+            result: result,
+            baselineByteSize: baseline.assistantByteSize,
+            userRowConfirmed: userRowConfirmed,
+            turnStartedAt: turnStartedAtAbsolute
+        )
+        if !chatUUID.isEmpty {
+            turnReplyStates[chatUUID] = state
+        }
+        return observation
+    }
+
+    /// Record the last assistant and user store cursors. Zero AX calls and zero scrolling.
+    /// Returns the fresh pre-send DB cursors (invalid when the DB read failed).
+    @discardableResult
+    func armBaseline(chatUUID: String) -> StopTurnBaseline {
+        let meta = assistantMeta(chatUUID)
+        let prior = baselines[chatUUID]
+        var dbIndex: Int?
+        var dbPK: Int64?
+        var dbUserIndex: Int?
+        var dbUserPK: Int64?
+        var dbValid = true
+        var submittedBaseline = StopTurnBaseline(userPK: 0, assistantPK: 0, valid: false)
+        switch latestTurnDBMetas(chatUUID) {
+        case .success(let pair):
+            dbIndex = pair.assistant?.messageIndex
+            dbPK = pair.assistant?.pk
+            dbUserIndex = pair.user?.messageIndex
+            dbUserPK = pair.user?.pk
+            submittedBaseline = StopTurnBaseline(
+                userPK: pair.user?.pk ?? 0,
+                assistantPK: pair.assistant?.pk ?? 0
+            )
+        case .failure:
+            if let prior, prior.dbBaselineValid {
+                dbIndex = prior.dbAssistantIndex
+                dbPK = prior.dbAssistantPK
+                dbUserIndex = prior.dbUserIndex
+                dbUserPK = prior.dbUserPK
+                dbValid = true
+            } else {
+                dbValid = false
+            }
+        }
+        let baseline = TurnBaseline(
+            assistantByteSize: meta.byteSize,
+            dbAssistantIndex: dbIndex,
+            dbAssistantPK: dbPK,
+            dbUserIndex: dbUserIndex,
+            dbUserPK: dbUserPK,
+            requireNewUserRow: true,
+            turnStartedAt: Date().timeIntervalSince1970,
+            dbBaselineValid: dbValid
+        )
+        armedBaseline = baseline
+        StderrLog.write("baseline bytes=\(baseline.assistantByteSize) dbIndex=\(baseline.dbAssistantIndex.map(String.init) ?? "-") dbPK=\(baseline.dbAssistantPK.map(String.init) ?? "-") userIndex=\(baseline.dbUserIndex.map(String.init) ?? "-") userPK=\(baseline.dbUserPK.map(String.init) ?? "-")")
+        return submittedBaseline
+    }
+
+    func latestTurnDBMetas(_ chatUUID: String) -> Result<(assistant: AssistantMessageMeta?, user: MessageMeta?), Error> {
+        guard !chatUUID.isEmpty else { return .success((nil, nil)) }
+        do {
+            guard let pair = try chatStore.withReader({ reader -> (AssistantMessageMeta?, MessageMeta?) in
+                let assistant = try reader.latestAssistantMeta(chatUUID: chatUUID)
+                let user = try reader.latestUserMeta(chatUUID: chatUUID)
+                return (assistant, user)
+            }) else {
+                return .failure(StoreError.open("chat store unavailable"))
+            }
+            return .success(pair)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    func latestAssistantDBMeta(_ chatUUID: String) -> Result<AssistantMessageMeta?, Error> {
+        latestTurnDBMetas(chatUUID).map(\.assistant)
+    }
+
+    func applyReusedExistingChatBaseline(chatUUID: String, preSend: StoreSnapshot) {
+        var baseline = armedBaseline ?? .empty
+        guard preSend.latestAssistantMetaValid, preSend.latestUserMetaValid, preSend.latestUUID == chatUUID else {
+            baseline.dbBaselineValid = false
+            armedBaseline = baseline
+            return
+        }
+        baseline.dbAssistantIndex = preSend.latestAssistantMeta?.messageIndex
+        baseline.dbAssistantPK = preSend.latestAssistantMeta?.pk
+        baseline.dbUserIndex = preSend.latestUserMeta?.messageIndex
+        baseline.dbUserPK = preSend.latestUserMeta?.pk
+        baseline.requireNewUserRow = true
+        baseline.turnStartedAt = baseline.turnStartedAt ?? Date().timeIntervalSince1970
+        baseline.dbBaselineValid = true
+        armedBaseline = baseline
+    }
+
+    func commitBaseline(chatUUID: String) {
+        decryptor.release(chatUUID: chatUUID)
+        baselines[chatUUID] = armedBaseline ?? .empty
+        var replyState = TurnReplyState()
+        replyState.noNewRowWaitStartedAt = CFAbsoluteTimeGetCurrent()
+        turnReplyStates[chatUUID] = replyState
+        touchSession(chatUUID)
+        armedBaseline = nil
+    }
+
+    /// Keeps per-conversation caches bounded so long-running processes never retain
+    /// unbounded decrypt/baseline state.
+    func touchSession(_ chatUUID: String) {
+        guard !chatUUID.isEmpty else { return }
+        sessionRecency.removeAll { $0 == chatUUID }
+        sessionRecency.append(chatUUID)
+        let overflow = sessionRecency.count - Self.maxCachedSessions
+        guard overflow > 0 else { return }
+        for key in sessionRecency.prefix(overflow) {
+            baselines.removeValue(forKey: key)
+            lastSubmittedBaselineByChat.removeValue(forKey: key)
+            turnReplyStates.removeValue(forKey: key)
+            decryptor.release(chatUUID: key)
+        }
+        sessionRecency.removeFirst(overflow)
+    }
+}

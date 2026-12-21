@@ -58,56 +58,56 @@ final class FolderAuthTests {
         try FileManager.default.createDirectory(at: customDated, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
 
-        XCTAssertTrue(FolderAuthResolver.isT3ScratchDirectory(dated.path, home: home.path, environment: [:]))
-        XCTAssertTrue(FolderAuthResolver.isT3ScratchDirectory(scratch.path, home: home.path, environment: [:]))
-        XCTAssertTrue(FolderAuthResolver.isT3ScratchDirectory(scratch.path + "/", home: home.path, environment: [:]))
-        XCTAssertTrue(FolderAuthResolver.isT3ScratchDirectory(
+        XCTAssertTrue(T3CodeClientAdapter.isScratchDirectory(dated.path, home: home.path, environment: [:]))
+        XCTAssertTrue(T3CodeClientAdapter.isScratchDirectory(scratch.path, home: home.path, environment: [:]))
+        XCTAssertTrue(T3CodeClientAdapter.isScratchDirectory(scratch.path + "/", home: home.path, environment: [:]))
+        XCTAssertTrue(T3CodeClientAdapter.isScratchDirectory(
             scratch.appendingPathComponent("2026-12-18-abc/sub").path,
             home: home.path,
             environment: [:]
         ))
-        XCTAssertTrue(FolderAuthResolver.isT3ScratchDirectory(
+        XCTAssertTrue(T3CodeClientAdapter.isScratchDirectory(
             dated.path,
             home: home.path,
             environment: ["T3CODE_HOME": "   "]
         ))
 
-        XCTAssertFalse(FolderAuthResolver.isT3ScratchDirectory(home.appendingPathComponent(".t3").path, home: home.path, environment: [:]))
-        XCTAssertFalse(FolderAuthResolver.isT3ScratchDirectory(
+        XCTAssertFalse(T3CodeClientAdapter.isScratchDirectory(home.appendingPathComponent(".t3").path, home: home.path, environment: [:]))
+        XCTAssertFalse(T3CodeClientAdapter.isScratchDirectory(
             home.appendingPathComponent(".t3/real-workspace").path,
             home: home.path,
             environment: [:]
         ))
-        XCTAssertFalse(FolderAuthResolver.isT3ScratchDirectory(
+        XCTAssertFalse(T3CodeClientAdapter.isScratchDirectory(
             home.appendingPathComponent(".t3/scratch2").path,
             home: home.path,
             environment: [:]
         ))
-        XCTAssertFalse(FolderAuthResolver.isT3ScratchDirectory(home.path, home: home.path, environment: [:]))
-        XCTAssertFalse(FolderAuthResolver.isT3ScratchDirectory("", home: home.path, environment: [:]))
-        XCTAssertFalse(FolderAuthResolver.isT3ScratchDirectory("   ", home: home.path, environment: [:]))
+        XCTAssertFalse(T3CodeClientAdapter.isScratchDirectory(home.path, home: home.path, environment: [:]))
+        XCTAssertFalse(T3CodeClientAdapter.isScratchDirectory("", home: home.path, environment: [:]))
+        XCTAssertFalse(T3CodeClientAdapter.isScratchDirectory("   ", home: home.path, environment: [:]))
 
-        XCTAssertTrue(FolderAuthResolver.isT3ScratchDirectory(
+        XCTAssertTrue(T3CodeClientAdapter.isScratchDirectory(
             customDated.path,
             home: home.path,
             environment: ["T3CODE_HOME": custom.path]
         ))
-        XCTAssertTrue(FolderAuthResolver.isT3ScratchDirectory(
+        XCTAssertTrue(T3CodeClientAdapter.isScratchDirectory(
             custom.path + "/scratch",
             home: home.path,
             environment: ["T3CODE_HOME": custom.path]
         ))
-        XCTAssertFalse(FolderAuthResolver.isT3ScratchDirectory(
+        XCTAssertFalse(T3CodeClientAdapter.isScratchDirectory(
             dated.path,
             home: home.path,
             environment: ["T3CODE_HOME": custom.path]
         ))
-        XCTAssertFalse(FolderAuthResolver.isT3ScratchDirectory(
+        XCTAssertFalse(T3CodeClientAdapter.isScratchDirectory(
             custom.path + "/scratch-other",
             home: home.path,
             environment: ["T3CODE_HOME": custom.path]
         ))
-        XCTAssertFalse(FolderAuthResolver.isT3ScratchDirectory(
+        XCTAssertFalse(T3CodeClientAdapter.isScratchDirectory(
             custom.path,
             home: home.path,
             environment: ["T3CODE_HOME": custom.path]

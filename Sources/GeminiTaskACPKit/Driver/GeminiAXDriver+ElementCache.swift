@@ -1,0 +1,256 @@
+import AppKit
+import ApplicationServices
+import Darwin
+import Foundation
+
+extension LiveGeminiAXDriver {
+    func stopImpl() -> Bool {
+        guard let app = GeminiAX.runningApplication() else { return false }
+        guard let (_, window) = cachedWindow(for: app) else { return true }
+        let content = cachedContentContainer(in: window)
+        guard let button = findStopFast(in: window, content: content) else { return true }
+        guard axPress(button) == .success else { return false }
+        cache.stopButton = nil
+        return waitUntil(3, intervalUs: 25_000) {
+            guard let (_, current) = cachedWindow(for: app) else { return false }
+            let pane = cachedContentContainer(in: current)
+            return findStopFast(in: current, content: pane) == nil
+        }
+    }
+
+    func requireApp() throws -> AppContext {
+        guard AXIsProcessTrusted() else { throw DriverError(message: "没有辅助功能权限") }
+        let wakeOutcome = DisplayWakeCoordinator.ensureDisplayReady(
+            isLocked: isScreenLocked,
+            isAsleep: isDisplayAsleep,
+            wake: wakeDisplayIfAsleep,
+            waitUntilAwake: {
+                self.waitUntil(2.0, intervalUs: 100_000) {
+                    !isDisplayAsleep()
+                }
+            }
+        )
+        switch wakeOutcome {
+        case .screenLocked, .stillAsleep:
+            throw DriverError(message: windowUnavailableReason() ?? "窗口不可用")
+        case .wokeUp:
+            StderrLog.write("display woke via caffeinate")
+            cache.clearWindowRefs()
+        case .ready:
+            break
+        }
+        guard let app = GeminiAX.runningApplication() else {
+            throw DriverError(message: "Gemini.app 没有在运行")
+        }
+        if wakeOutcome == .wokeUp {
+            _ = waitUntil(2.0, intervalUs: 100_000) {
+                self.cachedWindow(for: app) != nil
+            }
+        }
+        guard let (application, window) = cachedWindow(for: app) else {
+            let application = cache.application ?? GeminiAX.applicationElement(pid: app.processIdentifier)
+            if anySignInWindow(in: application) {
+                throw DriverError(message: Self.signInMessage)
+            }
+            throw DriverError(message: windowUnavailableReason() ?? "没有 Gemini 主窗口")
+        }
+        return AppContext(app: app, application: application, window: window)
+    }
+
+    func refreshedWindow(_ app: NSRunningApplication, _ application: AXUIElement) throws -> AXUIElement {
+        if let (_, window) = cachedWindow(for: app) {
+            return window
+        }
+        guard let window = GeminiAX.mainWindow(in: application) else {
+            cache.clearWindowRefs()
+            throw DriverError(message: "主窗口在操作过程中消失了")
+        }
+        updateCachedWindow(window)
+        return window
+    }
+
+    func updateCachedWindow(_ current: AXUIElement) {
+        if let existing = cache.window, !axSame(existing, current) {
+            cache.clearWindowRefs()
+        }
+        cache.window = current
+    }
+
+    func cachedWindow(for app: NSRunningApplication) -> (application: AXUIElement, window: AXUIElement)? {
+        let pid = app.processIdentifier
+        if cache.pid != pid {
+            cache = AXCache()
+            cache.pid = pid
+            cache.application = GeminiAX.applicationElement(pid: pid)
+        }
+        let application = cache.application ?? GeminiAX.applicationElement(pid: pid)
+        cache.application = application
+        if let existing = cache.window, axIsLiveElement(existing, requireVisibleFrame: true) {
+            return (application, existing)
+        }
+        cache.clearWindowRefs()
+        guard let fresh = GeminiAX.mainWindow(in: application) else { return nil }
+        cache.window = fresh
+        return (application, fresh)
+    }
+
+    func cachedContentContainer(in window: AXUIElement) -> AXUIElement {
+        if let cached = cache.contentContainer, axIsLiveElement(cached, requireVisibleFrame: true) {
+            return cached
+        }
+        cache.contentContainer = nil
+        if let found = GeminiAX.contentContainer(in: window) {
+            cache.contentContainer = found
+            return found
+        }
+        return window
+    }
+
+    func cachedSidebarContainer(in window: AXUIElement) -> AXUIElement? {
+        if let cached = cache.sidebarContainer, axIsLiveElement(cached, requireVisibleFrame: true) {
+            return cached
+        }
+        let found = GeminiAX.sidebarContainer(in: window)
+        cache.sidebarContainer = found
+        return found
+    }
+
+    func cachedScrollBar(in window: AXUIElement, content: AXUIElement) -> (area: AXUIElement?, bar: AXUIElement?) {
+        if let area = cache.messageScrollArea, let bar = cache.verticalScrollBar,
+           axIsLiveElement(area, requireVisibleFrame: true),
+           axIsLiveElement(bar, requireVisibleFrame: true) {
+            return (area, bar)
+        }
+        cache.messageScrollArea = nil
+        cache.verticalScrollBar = nil
+        let sidebar = cachedSidebarContainer(in: window)
+        var areas: [AXUIElement] = []
+        axFindAll(content, maxDepth: 8, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXScrollArea" else { return false }
+            if let sidebar, axSame(element, sidebar) || axHasAncestor(element, matching: sidebar) {
+                return false
+            }
+            var outline: [AXUIElement] = []
+            axFindAll(element, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXOutline" }, into: &outline)
+            return outline.isEmpty
+        }, into: &areas)
+        guard let area = areas.max(by: { (axFrame($0)?.height ?? 0) < (axFrame($1)?.height ?? 0) }),
+              (axFrame(area)?.height ?? 0) >= 120 else {
+            cache.messageScrollArea = nil
+            cache.verticalScrollBar = nil
+            return (nil, nil)
+        }
+        let bar: AXUIElement?
+        if let value = axAttr(area, kAXVerticalScrollBarAttribute) {
+            bar = (value as! AXUIElement)
+        } else {
+            bar = axFind(area, maxDepth: 3, where: {
+                axString($0, kAXRoleAttribute) == "AXScrollBar"
+                    && axString($0, kAXOrientationAttribute) == "AXVerticalOrientation"
+            })
+        }
+        cache.messageScrollArea = area
+        cache.verticalScrollBar = bar
+        return (area, bar)
+    }
+
+    func cachedComposer(in window: AXUIElement) -> AXUIElement? {
+        let content = cachedContentContainer(in: window)
+        let contentIsWindow = axSame(content, window)
+        return CachedAXValidation.resolveComposer(
+            cached: cache.composer,
+            contentIsWindow: contentIsWindow,
+            isLive: { axIsLiveElement($0, requireVisibleFrame: true) },
+            belongsToContent: { axHasAncestor($0, matching: content, maxHops: axDefaultAncestorMaxHops) },
+            belongsToWindow: { axHasAncestor($0, matching: window, maxHops: axDefaultAncestorMaxHops) },
+            findInContent: { GeminiAX.composer(in: content) },
+            findInWindow: { GeminiAX.composer(in: window) },
+            isSame: { axSame($0, $1) },
+            clearCache: {
+                self.cache.composer = nil
+                self.cache.composerContainer = nil
+            },
+            storeCache: { found in
+                self.cache.composer = found
+                self.cache.composerContainer = self.composerParentContainer(from: found)
+            }
+        )
+    }
+
+    func composerParentContainer(from composer: AXUIElement) -> AXUIElement? {
+        var current: AXUIElement? = composer
+        var best: AXUIElement? = composer
+        for _ in 0..<4 {
+            guard let parent = current.flatMap(axParent) else { break }
+            let role = axString(parent, kAXRoleAttribute)
+            if role == "AXWindow" || role == "AXSplitGroup" || role == "AXScrollArea" { break }
+            best = parent
+            current = parent
+        }
+        return best
+    }
+
+    static let idScanAttributes: CFArray = [
+        kAXRoleAttribute,
+        "AXIdentifier",
+        kAXChildrenAttribute,
+    ] as CFArray
+
+    func findIdentifier(_ target: String, in element: AXUIElement, maxDepth: Int, depth: Int = 0) -> AXUIElement? {
+        if depth > maxDepth { return nil }
+        guard let values = axCopyMultiple(element, attributes: Self.idScanAttributes), values.count == 3 else { return nil }
+        let identifier = values[1] as? String ?? ""
+        if identifier == target { return element }
+        let role = values[0] as? String ?? ""
+        if role == "AXRow" || role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return nil }
+        let children = values[2] as? [AXUIElement] ?? []
+        for child in children {
+            if let found = findIdentifier(target, in: child, maxDepth: maxDepth, depth: depth + 1) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    func findStopFast(in window: AXUIElement, content: AXUIElement) -> AXUIElement? {
+        _ = window
+        return CachedAXValidation.resolveStopButton(
+            cached: cache.stopButton,
+            isCachedValidStopInContent: { cached in
+                let status = axAttrStatus(cached, "AXIdentifier", timeout: 0.4)
+                return status.error == .success
+                    && (status.value as? String) == "stop_button"
+                    && axIsLiveElement(cached, requireVisibleFrame: true)
+                    && axHasAncestor(cached, matching: content, maxHops: axDefaultAncestorMaxHops)
+            },
+            clearCachedStop: { self.cache.stopButton = nil },
+            composerContainer: cache.composerContainer,
+            isContainerValidInContent: { container in
+                axIsLiveElement(container, requireVisibleFrame: true)
+                    && axHasAncestor(container, matching: content, maxHops: axDefaultAncestorMaxHops)
+            },
+            clearComposerContainer: { self.cache.composerContainer = nil },
+            findInContainer: { container in
+                self.findIdentifier("stop_button", in: container, maxDepth: 6)
+            },
+            findInContent: {
+                self.findIdentifier("stop_button", in: content, maxDepth: 18)
+            },
+            storeStop: { self.cache.stopButton = $0 },
+            storeContainerIfNil: { found in
+                if self.cache.composerContainer == nil {
+                    self.cache.composerContainer = self.composerParentContainer(from: found)
+                }
+            }
+        )
+    }
+
+    func waitUntil(_ timeout: TimeInterval, intervalUs: useconds_t = 30_000, _ body: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if body() { return true }
+            usleep(intervalUs)
+        }
+        return body()
+    }
+}

@@ -7,6 +7,11 @@ final class TurnLogTests {
         try testZeroPlaintextInvariant()
         try testSmartRetentionKeepsBeginEndAndAnomalies()
         try testIncrementalAppendUnderLimitThenRetainRewrite()
+        try testPerformBatchNestedFlushesOnlyAtOutermostEnd()
+        try testPerformBatchRetentionOverLimitKeepsAllInArchive()
+        try testPerformBatchBeginFlushesOldTurnWithoutLeakingToNewArchive()
+        try testPerformBatchFlushesPendingWhenBodyThrows()
+        try testPerformBatchAcceptsCrossThreadWritesUnderLockWithoutLoss()
         try testTurnExecutorEmitsStructuredEvents()
         try testTurnExecutorCompactsT3PromptAndLogsLengths()
         try testDelayedT3AdapterUpgradeCompactsFirstPrompt()
@@ -148,6 +153,228 @@ final class TurnLogTests {
         XCTAssertTrue(retainedLines.first?.contains(" begin ") == true, retainedLines.first ?? "")
         XCTAssertTrue(retainedLines.last?.contains(" end ") == true, retainedLines.last ?? "")
         XCTAssertTrue(retained.contains("answerLen=229"), retained)
+    }
+
+    func testPerformBatchNestedFlushesOnlyAtOutermostEnd() throws {
+        let root = try makeTempDir("turnlog-batch-nested")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = TurnLog(environment: [:], directory: root.path)
+        log.begin(sessionId: "sess-nested", chatUUID: "c_nested", prompt: "nested")
+        let beforeLastTurn = try String(contentsOfFile: log.path, encoding: .utf8)
+        let beforeArchive = try String(contentsOfFile: log.archivePath, encoding: .utf8)
+        XCTAssertEqual(beforeLastTurn, beforeArchive)
+
+        let result: String = try log.performBatch {
+            log.layer("db", obsSeq: 1, event: "db_change", fields: "step=outer_before")
+            XCTAssertEqual(try String(contentsOfFile: log.path, encoding: .utf8), beforeLastTurn)
+            XCTAssertEqual(try String(contentsOfFile: log.archivePath, encoding: .utf8), beforeArchive)
+
+            try log.performBatch {
+                log.layer("presenter", obsSeq: 2, event: "presenter_emit", fields: "step=inner_1")
+                log.layer("acp", obsSeq: 3, event: "acp_send", fields: "step=inner_2")
+                XCTAssertEqual(try String(contentsOfFile: log.path, encoding: .utf8), beforeLastTurn)
+                XCTAssertEqual(try String(contentsOfFile: log.archivePath, encoding: .utf8), beforeArchive)
+            }
+
+            XCTAssertEqual(
+                try String(contentsOfFile: log.path, encoding: .utf8),
+                beforeLastTurn,
+                "inner performBatch exit must not flush while outer batch is active"
+            )
+            XCTAssertEqual(
+                try String(contentsOfFile: log.archivePath, encoding: .utf8),
+                beforeArchive,
+                "inner performBatch exit must not flush archive while outer batch is active"
+            )
+            log.layer("engine", obsSeq: 4, event: "end", fields: "step=outer_after")
+            XCTAssertEqual(try String(contentsOfFile: log.path, encoding: .utf8), beforeLastTurn)
+            return "nested-ok"
+        }
+
+        XCTAssertEqual(result, "nested-ok")
+        let afterLastTurn = try String(contentsOfFile: log.path, encoding: .utf8)
+        let afterArchive = try String(contentsOfFile: log.archivePath, encoding: .utf8)
+        XCTAssertEqual(afterLastTurn, afterArchive, "last-turn.log and turns archive must match after batch flush")
+        let lines = afterLastTurn.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(lines.count, 5)
+        XCTAssertTrue(lines[0].contains(" begin "), lines[0])
+        XCTAssertTrue(lines[1].contains("step=outer_before"), lines[1])
+        XCTAssertTrue(lines[2].contains("step=inner_1"), lines[2])
+        XCTAssertTrue(lines[3].contains("step=inner_2"), lines[3])
+        XCTAssertTrue(lines[4].contains("step=outer_after"), lines[4])
+    }
+
+    func testPerformBatchRetentionOverLimitKeepsAllInArchive() throws {
+        let root = try makeTempDir("turnlog-batch-retain")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = TurnLog(environment: [:], directory: root.path)
+        log.begin(sessionId: "sess-batch-retain", chatUUID: "c_batch_retain", prompt: "retain")
+
+        log.performBatch {
+            log.layer("engine", obsSeq: 1, event: "phase_change", fields: "from=pending to=thinking reason=thoughts")
+            log.layer("engine", obsSeq: 2, event: "diff_decision", fields: "kind=hold stream=answer shared=1 prevEmitted=1 curLen=4 emittedLen=1 authLen=4 held=3 flushedChars=0 reason=hold reflow=0")
+            for index in 0..<220 {
+                log.layer("db", obsSeq: index + 3, event: "db_change", fields: "changed=1 src=db answerLen=\(index)")
+            }
+            log.layer("engine", obsSeq: 300, event: "end", fields: "stopReason=end_turn because=db-complete elapsedMs=1 polls=1 answerChunks=1 thoughtChunks=0 statusChunks=0 reflows=0 emittedLen=1 authLen=1 thoughtLen=0 src=db")
+        }
+
+        let lastTurn = try String(contentsOfFile: log.path, encoding: .utf8)
+        let archive = try String(contentsOfFile: log.archivePath, encoding: .utf8)
+        let lastTurnLines = lastTurn.components(separatedBy: "\n").filter { !$0.isEmpty }
+        let archiveLines = archive.components(separatedBy: "\n").filter { !$0.isEmpty }
+
+        XCTAssertEqual(lastTurnLines.count, 200, "last-turn.log must retain at most 200 lines after batch flush")
+        XCTAssertTrue(lastTurnLines.first?.contains(" begin ") == true, lastTurnLines.first ?? "")
+        XCTAssertTrue(lastTurnLines.last?.contains(" end ") == true, lastTurnLines.last ?? "")
+        XCTAssertTrue(lastTurn.contains("phase_change"), lastTurn)
+        XCTAssertTrue(lastTurn.contains("diff_decision kind=hold"), lastTurn)
+        XCTAssertTrue(lastTurnLines.contains { $0.hasSuffix("answerLen=219") }, "newest lines must be retained")
+        XCTAssertFalse(lastTurnLines.contains { $0.hasSuffix("answerLen=0") }, "oldest non-priority lines must be evicted from last-turn.log")
+
+        XCTAssertEqual(archiveLines.count, 224, "turns archive must keep every line written during batch")
+        XCTAssertTrue(archiveLines.first?.contains(" begin ") == true, archiveLines.first ?? "")
+        XCTAssertTrue(archiveLines.last?.contains(" end ") == true, archiveLines.last ?? "")
+        XCTAssertTrue(archiveLines.contains { $0.hasSuffix("answerLen=0") }, "archive must retain earliest lines")
+        XCTAssertTrue(archiveLines.contains { $0.hasSuffix("answerLen=219") }, "archive must retain newest lines")
+    }
+
+    func testPerformBatchBeginFlushesOldTurnWithoutLeakingToNewArchive() throws {
+        let root = try makeTempDir("turnlog-batch-begin")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = TurnLog(environment: [:], directory: root.path)
+        log.begin(
+            sessionId: "sess-old",
+            chatUUID: "c_old",
+            prompt: "old",
+            turnId: "oldturn1",
+            replySource: "db",
+            dbSettle: 1,
+            dbCompleteSettle: 1
+        )
+        let oldArchivePath = log.archivePath
+        var newArchivePath = ""
+
+        try log.performBatch {
+            log.layer("db", obsSeq: 1, event: "db_change", fields: "turn=old_pending_1")
+            log.layer("acp", obsSeq: 2, event: "acp_send", fields: "turn=old_pending_2")
+            let oldBeforeBegin = try String(contentsOfFile: oldArchivePath, encoding: .utf8)
+            XCTAssertFalse(oldBeforeBegin.contains("turn=old_pending_1"), oldBeforeBegin)
+
+            log.begin(
+                sessionId: "sess-new",
+                chatUUID: "c_new",
+                prompt: "new",
+                turnId: "newturn2",
+                replySource: "db",
+                dbSettle: 1,
+                dbCompleteSettle: 1
+            )
+            newArchivePath = log.archivePath
+            XCTAssertTrue(newArchivePath != oldArchivePath)
+
+            let oldAfterBegin = try String(contentsOfFile: oldArchivePath, encoding: .utf8)
+            XCTAssertTrue(oldAfterBegin.contains("turn=old_pending_1"), oldAfterBegin)
+            XCTAssertTrue(oldAfterBegin.contains("turn=old_pending_2"), oldAfterBegin)
+            XCTAssertFalse(oldAfterBegin.contains("sessionId=sess-new"), oldAfterBegin)
+
+            log.layer("db", obsSeq: 1, event: "db_change", fields: "turn=new_pending_1")
+        }
+
+        let oldArchive = try String(contentsOfFile: oldArchivePath, encoding: .utf8)
+        let newArchive = try String(contentsOfFile: newArchivePath, encoding: .utf8)
+        let lastTurn = try String(contentsOfFile: log.path, encoding: .utf8)
+
+        let oldLines = oldArchive.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(oldLines.count, 3)
+        XCTAssertTrue(oldArchive.contains("sessionId=sess-old"), oldArchive)
+        XCTAssertTrue(oldArchive.contains("turn=old_pending_1"), oldArchive)
+        XCTAssertTrue(oldArchive.contains("turn=old_pending_2"), oldArchive)
+        XCTAssertFalse(oldArchive.contains("sessionId=sess-new"), oldArchive)
+        XCTAssertFalse(oldArchive.contains("turn=new_pending_1"), oldArchive)
+
+        let newLines = newArchive.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(newLines.count, 2)
+        XCTAssertTrue(newArchive.contains("sessionId=sess-new"), newArchive)
+        XCTAssertTrue(newArchive.contains("turn=new_pending_1"), newArchive)
+        XCTAssertFalse(newArchive.contains("sessionId=sess-old"), newArchive)
+        XCTAssertFalse(newArchive.contains("turn=old_pending_1"), newArchive)
+        XCTAssertFalse(newArchive.contains("turn=old_pending_2"), newArchive)
+        XCTAssertEqual(lastTurn, newArchive)
+    }
+
+    func testPerformBatchFlushesPendingWhenBodyThrows() throws {
+        enum BatchError: Error {
+            case boom
+        }
+
+        let root = try makeTempDir("turnlog-batch-throw")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = TurnLog(environment: [:], directory: root.path)
+        log.begin(sessionId: "sess-throw", chatUUID: "c_throw", prompt: "throw")
+        let beforeLastTurn = try String(contentsOfFile: log.path, encoding: .utf8)
+
+        var caught = false
+        do {
+            try log.performBatch {
+                log.layer("db", obsSeq: 1, event: "db_change", fields: "step=before_throw_1")
+                log.layer("acp", obsSeq: 2, event: "acp_send", fields: "step=before_throw_2")
+                XCTAssertEqual(try String(contentsOfFile: log.path, encoding: .utf8), beforeLastTurn)
+                throw BatchError.boom
+            }
+        } catch BatchError.boom {
+            caught = true
+        }
+        XCTAssertTrue(caught, "performBatch must rethrow error from body")
+
+        let afterLastTurn = try String(contentsOfFile: log.path, encoding: .utf8)
+        let afterArchive = try String(contentsOfFile: log.archivePath, encoding: .utf8)
+        XCTAssertEqual(afterLastTurn, afterArchive)
+        let lines = afterLastTurn.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertTrue(lines[0].contains(" begin "), lines[0])
+        XCTAssertTrue(lines[1].contains("step=before_throw_1"), lines[1])
+        XCTAssertTrue(lines[2].contains("step=before_throw_2"), lines[2])
+
+        log.layer("engine", obsSeq: 3, event: "end", fields: "step=after_throw")
+        let afterNextWrite = try String(contentsOfFile: log.path, encoding: .utf8)
+        XCTAssertTrue(afterNextWrite.contains("step=after_throw"), "batchDepth must return to 0 after throwing")
+    }
+
+    func testPerformBatchAcceptsCrossThreadWritesUnderLockWithoutLoss() throws {
+        let root = try makeTempDir("turnlog-batch-thread")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = TurnLog(environment: [:], directory: root.path)
+        log.begin(sessionId: "sess-thread", chatUUID: "c_thread", prompt: "thread")
+        let beforeLastTurn = try String(contentsOfFile: log.path, encoding: .utf8)
+        let beforeArchive = try String(contentsOfFile: log.archivePath, encoding: .utf8)
+
+        let worker = DispatchQueue(label: "turnlog.batch.cross-thread")
+        let workerDone = DispatchSemaphore(value: 0)
+
+        try log.performBatch {
+            log.layer("db", obsSeq: 1, event: "db_change", fields: "writer=main_1")
+            worker.async {
+                log.event("[worker] turnId=x obsSeq=2 worker_event writer=bg_1", dedupe: false)
+                log.layer("acp", obsSeq: 3, event: "acp_send", fields: "writer=bg_2")
+                workerDone.signal()
+            }
+            XCTAssertTrue(workerDone.wait(timeout: .now() + 5) == .success)
+            XCTAssertEqual(try String(contentsOfFile: log.path, encoding: .utf8), beforeLastTurn)
+            XCTAssertEqual(try String(contentsOfFile: log.archivePath, encoding: .utf8), beforeArchive)
+            log.layer("engine", obsSeq: 4, event: "end", fields: "writer=main_2")
+        }
+
+        let afterLastTurn = try String(contentsOfFile: log.path, encoding: .utf8)
+        let afterArchive = try String(contentsOfFile: log.archivePath, encoding: .utf8)
+        XCTAssertEqual(afterLastTurn, afterArchive)
+        let lines = afterLastTurn.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(lines.count, 5)
+        XCTAssertTrue(lines[0].contains(" begin "), lines[0])
+        XCTAssertTrue(lines[1].contains("writer=main_1"), lines[1])
+        XCTAssertTrue(lines[2].contains("writer=bg_1"), lines[2])
+        XCTAssertTrue(lines[3].contains("writer=bg_2"), lines[3])
+        XCTAssertTrue(lines[4].contains("writer=main_2"), lines[4])
     }
 
     func testTurnExecutorEmitsStructuredEvents() throws {
