@@ -15,6 +15,41 @@ private final class MockKeychainFetcher: KeychainSecretFetching {
     }
 }
 
+private final class BlockingKeychainFetcher: KeychainSecretFetching {
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    var fetchCount = 0
+    var result: Result<Data, KeystoreError>
+
+    init(result: Result<Data, KeystoreError>) {
+        self.result = result
+    }
+
+    func fetchGeminiKeysBlob(allowInteraction: Bool) throws -> Data {
+        fetchCount += 1
+        entered.signal()
+        _ = release.wait(timeout: .now() + 5)
+        return try result.get()
+    }
+}
+
+private final class KeychainPhaseRecorder {
+    private let lock = NSLock()
+    private var recorded: [KeychainInteractionPhase] = []
+
+    func record(_ phase: KeychainInteractionPhase) {
+        lock.lock()
+        recorded.append(phase)
+        lock.unlock()
+    }
+
+    var phases: [KeychainInteractionPhase] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+}
+
 final class ArgoKeystoreTests {
     func runAll() throws {
         testInitIsLazy()
@@ -30,6 +65,11 @@ final class ArgoKeystoreTests {
         try testTooManyKeyEntriesRejected()
         try testKeyDataSchemaWithCreationTime()
         try testKeyDataRejectsPayloadAtFieldThree()
+        try testInteractiveWaitNotifiesThenAuthorizes()
+        try testInteractiveWaitNotifiesDenied()
+        try testFastFetchDoesNotNotify()
+        try testNonInteractiveFetchDoesNotNotify()
+        try testInteractionHandlerCanBeInstalledAfterInit()
     }
 
     private func keyBytes(_ key: SymmetricKey) -> Data {
@@ -269,6 +309,130 @@ final class ArgoKeystoreTests {
         expectError(.noUserDataKey) {
             try ArgoKeystore.parseUserDataKeys(from: blob)
         }
+    }
+
+    private func blobForTests() -> Data {
+        ArgoKeystore.encodeKeystoreForTesting(keys: [
+            (keyID: 2, version: 1, payload: Data(repeating: 0x11, count: 32)),
+        ])
+    }
+
+    private func waitForPhase(
+        _ phase: KeychainInteractionPhase,
+        recorder: KeychainPhaseRecorder,
+        timeout: TimeInterval = 2
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if recorder.phases.contains(phase) { return true }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return recorder.phases.contains(phase)
+    }
+
+    func testInteractiveWaitNotifiesThenAuthorizes() throws {
+        let fetcher = BlockingKeychainFetcher(result: .success(blobForTests()))
+        let recorder = KeychainPhaseRecorder()
+        let keystore = ArgoKeystore(
+            fetcher: fetcher,
+            allowInteraction: true,
+            isScreenLockedCheck: { false },
+            interactionNotificationDelay: 0.05,
+            interactionHandler: { recorder.record($0) }
+        )
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            _ = try? keystore.key(keyID: 2, version: 1, allowReload: false)
+            done.signal()
+        }
+        XCTAssertEqual(fetcher.entered.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(waitForPhase(.waitingForUser, recorder: recorder))
+        fetcher.release.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(waitForPhase(.authorized, recorder: recorder))
+        XCTAssertEqual(recorder.phases, [.waitingForUser, .authorized])
+    }
+
+    func testInteractiveWaitNotifiesDenied() throws {
+        let fetcher = BlockingKeychainFetcher(result: .failure(.keychainDenied(-128)))
+        let recorder = KeychainPhaseRecorder()
+        let keystore = ArgoKeystore(
+            fetcher: fetcher,
+            allowInteraction: true,
+            isScreenLockedCheck: { false },
+            interactionNotificationDelay: 0.05,
+            interactionHandler: { recorder.record($0) }
+        )
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            _ = try? keystore.key(keyID: 2, version: 1, allowReload: false)
+            done.signal()
+        }
+        XCTAssertEqual(fetcher.entered.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(waitForPhase(.waitingForUser, recorder: recorder))
+        fetcher.release.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(waitForPhase(.denied, recorder: recorder))
+        XCTAssertEqual(recorder.phases, [.waitingForUser, .denied])
+    }
+
+    func testFastFetchDoesNotNotify() throws {
+        let recorder = KeychainPhaseRecorder()
+        let keystore = ArgoKeystore(
+            fetcher: MockKeychainFetcher(result: .success(blobForTests())),
+            allowInteraction: true,
+            isScreenLockedCheck: { false },
+            interactionNotificationDelay: 0.2,
+            interactionHandler: { recorder.record($0) }
+        )
+        _ = try keystore.key(keyID: 2, version: 1, allowReload: false)
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertEqual(recorder.phases, [])
+    }
+
+    func testNonInteractiveFetchDoesNotNotify() throws {
+        let fetcher = BlockingKeychainFetcher(result: .success(blobForTests()))
+        let recorder = KeychainPhaseRecorder()
+        let keystore = ArgoKeystore(
+            fetcher: fetcher,
+            allowInteraction: false,
+            isScreenLockedCheck: { false },
+            interactionNotificationDelay: 0.05,
+            interactionHandler: { recorder.record($0) }
+        )
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            _ = try? keystore.key(keyID: 2, version: 1, allowReload: false)
+            done.signal()
+        }
+        XCTAssertEqual(fetcher.entered.wait(timeout: .now() + 2), .success)
+        Thread.sleep(forTimeInterval: 0.15)
+        XCTAssertEqual(recorder.phases, [])
+        fetcher.release.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(recorder.phases, [])
+    }
+
+    func testInteractionHandlerCanBeInstalledAfterInit() throws {
+        let fetcher = BlockingKeychainFetcher(result: .success(blobForTests()))
+        let recorder = KeychainPhaseRecorder()
+        let keystore = ArgoKeystore(
+            fetcher: fetcher,
+            allowInteraction: true,
+            isScreenLockedCheck: { false },
+            interactionNotificationDelay: 0.05
+        )
+        keystore.setInteractionHandler { recorder.record($0) }
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            _ = try? keystore.key(keyID: 2, version: 1, allowReload: false)
+            done.signal()
+        }
+        XCTAssertEqual(fetcher.entered.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(waitForPhase(.waitingForUser, recorder: recorder))
+        fetcher.release.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(waitForPhase(.authorized, recorder: recorder))
     }
 
     private func encodeLegacyBuggyKeystore(payload: Data) -> Data {
