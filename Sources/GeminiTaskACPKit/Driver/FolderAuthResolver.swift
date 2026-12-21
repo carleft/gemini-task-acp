@@ -104,45 +104,16 @@ enum FolderAuthResolver {
 
     /// T3 Code's "no project" (scratch) sessions get a temporary cwd under
     /// `<T3CODE_HOME>/scratch/<date>-<slug>`.
-    /// The check itself lives on `T3CodeClientAdapter`.
     static func isT3ScratchDirectory(
         _ cwd: String,
         home: String = NSHomeDirectory(),
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        T3CodeClientAdapter.isScratchDirectory(cwd, home: home, environment: environment)
+        ScratchDirectoryMatcher.isT3ScratchDirectory(cwd, home: home, environment: environment)
     }
 
     static func canonical(_ raw: String) -> String {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text == "~" {
-            text = NSHomeDirectory()
-        } else if text.hasPrefix("~/") {
-            text = NSHomeDirectory() + String(text.dropFirst(1))
-        }
-        if let resolved = realpath(text, nil) {
-            defer { free(resolved) }
-            return String(cString: resolved)
-        }
-        // Resolve the longest existing ancestor so a not-yet-created child under a
-        // symlinked prefix (for example `/var` -> `/private/var`) matches its parent.
-        var cursor = URL(fileURLWithPath: text).standardizedFileURL
-        var missing: [String] = []
-        while !FileManager.default.fileExists(atPath: cursor.path) {
-            let parent = cursor.deletingLastPathComponent()
-            if parent.path == cursor.path { break }
-            missing.append(cursor.lastPathComponent)
-            cursor = parent
-        }
-        var base = cursor.path
-        if let resolved = realpath(base, nil) {
-            base = String(cString: resolved)
-            free(resolved)
-        }
-        for component in missing.reversed() {
-            base = (base as NSString).appendingPathComponent(component)
-        }
-        return base
+        PathCanonicalizer.canonical(raw)
     }
 
     static func isAllowedRoot(_ path: String) -> Bool {

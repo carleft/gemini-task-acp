@@ -52,12 +52,6 @@ protocol KeychainSecretFetching: AnyObject {
     func fetchGeminiKeysBlob(allowInteraction: Bool) throws -> Data
 }
 
-enum KeychainInteractionPhase: Equatable {
-    case waitingForUser
-    case authorized
-    case denied
-}
-
 protocol KeyProviding: AnyObject {
     func key(keyID: UInt32, version: UInt32, allowReload: Bool) throws -> SymmetricKey
     func status() -> KeystoreStatus
