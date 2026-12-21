@@ -34,13 +34,14 @@ extension AcpSessionServer {
     struct TurnOutcome {
         var stopReason: String?
         var failure: String?
+        var errorData: [String: Any]?
 
         static func stop(_ reason: String) -> TurnOutcome {
-            TurnOutcome(stopReason: reason, failure: nil)
+            TurnOutcome(stopReason: reason, failure: nil, errorData: nil)
         }
 
-        static func failure(_ message: String) -> TurnOutcome {
-            TurnOutcome(stopReason: nil, failure: message)
+        static func failure(_ message: String, data: [String: Any]? = nil) -> TurnOutcome {
+            TurnOutcome(stopReason: nil, failure: message, errorData: data)
         }
     }
 
@@ -143,7 +144,12 @@ extension AcpSessionServer {
             lock.unlock()
         } catch {
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
-            turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=0 err=1")
+            let isMaybeSent = (error as? DriverError)?.maybeSent == true
+            let maybeSent = isMaybeSent ? 1 : 0
+            let errorData: [String: Any]? = isMaybeSent
+                ? ["code": "MAYBE_SENT", "maybeSent": true]
+                : nil
+            turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=0 err=1 maybeSent=\(maybeSent)")
             trace.begin(
                 sessionId: stored.sessionId,
                 chatUUID: stored.chatUUID,
@@ -173,7 +179,7 @@ extension AcpSessionServer {
                 statusChunks: 0,
                 reflows: 0
             )
-            return .failure(String(describing: error))
+            return .failure(String(describing: error), data: errorData)
         }
         trace.begin(
             sessionId: stored.sessionId,

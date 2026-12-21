@@ -80,8 +80,16 @@ final class RecordingTransport: AcpTransport {
     }
 
     func respondError(id: Any, code: Int, message: String) {
+        respondError(id: id, code: code, message: message, data: nil)
+    }
+
+    func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {
+        var errorObj: [String: Any] = ["code": code, "message": message]
+        if let data, !data.isEmpty {
+            errorObj["data"] = data
+        }
         lock.lock()
-        responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
+        responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": errorObj]
         lock.unlock()
         signal.signal()
     }

@@ -442,7 +442,12 @@ final class AcpSessionServer {
         if let reason = outcome.stopReason {
             transport.respond(id: id, result: ["stopReason": reason])
         } else {
-            transport.respondError(id: id, code: -32603, message: outcome.failure ?? "回合失败")
+            transport.respondError(
+                id: id,
+                code: -32603,
+                message: outcome.failure ?? "回合失败",
+                data: outcome.errorData
+            )
         }
     }
 

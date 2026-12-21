@@ -610,10 +610,10 @@ final class ToolCallImageTests {
             while !driver.exportStarted {
                 Thread.sleep(forTimeInterval: 0.005)
             }
-            driver.cancelExport = true
             server.handle(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionId]])
             XCTAssertTrue(transport.waitForResponse(id: 3, timeout: 8) != nil)
             let log = (try? String(contentsOfFile: root.appendingPathComponent("last-turn.log").path, encoding: .utf8)) ?? ""
+            XCTAssertTrue(log.contains("image_export result=cancelled"), log)
             XCTAssertFalse(log.contains("image_export result=ok"), log)
             XCTAssertFalse(log.contains("image_export result=miss"), log)
         }
@@ -3232,7 +3232,6 @@ private final class SlowCancelImageExportDriver: AgentDriver {
     private var startedAt = Date()
     private let images: [DecodedGeneratedImage]
     private let payload: Data
-    var cancelExport = false
     private(set) var exportStarted = false
 
     init(images: [DecodedGeneratedImage], payload: Data) {
@@ -3279,7 +3278,7 @@ private final class SlowCancelImageExportDriver: AgentDriver {
         exportStarted = true
         lock.unlock()
         while true {
-            if shouldCancel() || cancelExport { return nil }
+            if shouldCancel() { return nil }
             Thread.sleep(forTimeInterval: 0.01)
         }
     }
