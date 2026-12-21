@@ -4,6 +4,7 @@ class GeminiTaskAcp < Formula
   url "https://github.com/carleft/gemini-task-acp/releases/download/v{{VERSION}}/gemini-task-acp-v{{VERSION}}-darwin-universal.tar.gz"
   version "{{VERSION}}"
   sha256 "{{SHA256}}"
+  license "MIT"
 
   depends_on macos: :sonoma
 
@@ -14,10 +15,16 @@ class GeminiTaskAcp < Formula
   def caveats
     <<~EOS
       gemini-task-acp drives the Gemini macOS app through Accessibility.
-      Grant access under System Settings > Privacy & Security > Accessibility,
-      then run:
+      Grant Accessibility permission under:
+        System Settings > Privacy & Security > Accessibility
+      to the host application that launches gemini-task-acp (such as T3 Code,
+      Terminal, or Zed), not gemini-task-acp itself.
 
+      On the first Keychain prompt for "Gemini Safe Storage", choose "Always Allow".
+
+      Then verify your setup:
         gemini-task-acp doctor
+        gemini-task-acp doctor --check-decrypt
     EOS
   end
 
