@@ -272,8 +272,11 @@ sign_bin() {
   local bin="$1"
   if [[ -z "$SIGN_IDENTITY" ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      echo "codesign: skipped (no --sign-identity)"
+      printf 'codesign --force --sign - --identifier %q %q\n' "$IDENTIFIER" "$bin"
+      return 0
     fi
+    codesign --force --sign - --identifier "$IDENTIFIER" "$bin"
+    codesign --verify --strict --verbose=2 "$bin"
     return 0
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -316,11 +319,9 @@ fi
 command -v swiftc >/dev/null 2>&1 || die "swiftc not found"
 command -v tar >/dev/null 2>&1 || die "tar not found"
 command -v shasum >/dev/null 2>&1 || die "shasum not found"
+command -v codesign >/dev/null 2>&1 || die "codesign not found"
 if [[ "$ARCH" == "universal" ]]; then
   command -v lipo >/dev/null 2>&1 || die "lipo not found"
-fi
-if [[ -n "$SIGN_IDENTITY" ]]; then
-  command -v codesign >/dev/null 2>&1 || die "codesign not found"
 fi
 if ! SDK="$(xcrun --show-sdk-path --sdk macosx)"; then
   die "unable to locate the macOS SDK (xcrun --show-sdk-path --sdk macosx)"

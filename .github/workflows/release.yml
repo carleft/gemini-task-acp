@@ -238,10 +238,18 @@ jobs:
         run: |
           set -euo pipefail
           ARCHIVE="dist/gemini-task-acp-v${VERSION}-darwin-universal.tar.gz"
+          EXTRACT_DIR="$(mktemp -d "${RUNNER_TEMP}/packaging-bin.XXXXXX")"
+          cleanup_extract() { rm -rf "$EXTRACT_DIR"; }
+          trap cleanup_extract EXIT
+          tar -xzf "$ARCHIVE" -C "$EXTRACT_DIR" gemini-task-acp
+          BIN="${EXTRACT_DIR}/gemini-task-acp"
           python3 scripts/render-packaging.py \
             --version "$VERSION" \
             --sha256 "$(cat "${ARCHIVE}.sha256")" \
+            --binary "$BIN" \
             --out dist/packaging
+          test -f dist/packaging/npm/vendor/gemini-task-acp
+          test -x dist/packaging/npm/vendor/gemini-task-acp
           {
             echo "## Release ${VERSION}"
             echo

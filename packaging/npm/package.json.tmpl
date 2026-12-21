@@ -1,11 +1,8 @@
 {
   "name": "gemini-task-acp",
   "version": "{{VERSION}}",
-  "geminiTaskAcp": {
-    "sha256": "{{SHA256}}"
-  },
   "description": "Agent Client Protocol server that drives the Gemini macOS app",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "keywords": [
     "acp",
     "agent-client-protocol",
@@ -24,18 +21,20 @@
   "os": [
     "darwin"
   ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
   "engines": {
     "node": ">=18"
   },
   "bin": {
     "gemini-task-acp": "bin/gemini-task-acp.js"
   },
-  "scripts": {
-    "postinstall": "node scripts/postinstall.js"
-  },
   "files": [
     "bin",
-    "scripts"
+    "vendor",
+    "LICENSE"
   ],
   "publishConfig": {
     "access": "public"
