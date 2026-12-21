@@ -20,7 +20,7 @@
 # Default --arch is universal. Default --out-dir is dist.
 # GEMINI_TASK_ACP_MACOS_TARGET overrides the deployment target (default 14.0).
 # The archive is <out-dir>/gemini-task-acp-v<version>-darwin-<arch>.tar.gz
-# plus <tarball>.sha256. The tarball contains a single gemini-task-acp binary.
+# plus <tarball>.sha256. The tarball contains gemini-task-acp and LICENSE.
 
 set -euo pipefail
 
@@ -133,6 +133,7 @@ PRODUCT_SWIFT="${KIT}/${PRODUCT_REL}"
 [[ -d "$KIT" ]] || die "missing ${KIT}"
 [[ -f "$MAIN_SWIFT" ]] || die "missing ${MAIN_SWIFT}"
 [[ -f "$PRODUCT_SWIFT" ]] || die "missing ${PRODUCT_SWIFT}"
+[[ -f "$ROOT/LICENSE" ]] || die "missing LICENSE: ${ROOT}/LICENSE"
 
 ARCHIVE_NAME="gemini-task-acp-v${VERSION}-darwin-${ARCH}.tar.gz"
 IDENTIFIER="com.github.carleft.gemini-task-acp"
@@ -369,9 +370,10 @@ case "$ARCH" in
 esac
 chmod 0755 "$FINAL"
 sign_bin "$FINAL"
+cp "$ROOT/LICENSE" "$STAGE/LICENSE"
 
 ARCHIVE="${OUT_DIR}/${ARCHIVE_NAME}"
-COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE" gemini-task-acp
+COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE" gemini-task-acp LICENSE
 digest="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
 printf '%s  %s\n' "$digest" "$(basename "$ARCHIVE")" > "${ARCHIVE}.sha256"
 echo "$ARCHIVE"
