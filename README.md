@@ -179,7 +179,7 @@ flowchart LR
 
 可选内容追踪（`GEMINI_TASK_ACP_TRACE_CONTENT=1` 或 `<logDir>/trace-content.enabled`）写入 `last-trace.jsonl` / `traces/*.jsonl`。除 `turn_begin`、`observation_change`、`diff_decision`、`acp_send` 外，新版 schema 增加 **`engine_event`**（阶段/失败/权限）与 **`presenter_decision`**（emit/drop 及 reason）。
 
-`AcpSessionServer` 在 `initialize` 之后处理 `session/new`、`session/prompt`、`session/resume`、`session/list`、`session/set_title`、`session/set_config_option`、`session/close`、模型切换和 `session/cancel`；`session/set_mode` 忽略并原样回显。`session/load` 关闭（`loadSession: false`），已有会话用 `session/resume`。会话表写在 `SessionStore` 的 `sessions.json`（含向后兼容的 `threadId` 与 `clientKind` 字段）；写入通过同目录 `sessions.lock` 的 POSIX `flock` 串行化，并在锁内重新读取磁盘后合并写回。`session/close` 默认自动删除已关闭的 T3 子任务对话（`GEMINI_TASK_ACP_DELETE_ON_CLOSE=delegated`）并清理空壳记录，同时保留主对话记录供 `session/resume` 使用；删除失败时保留记录交由 `gc-chats` 扫尾，不令 `session/close` 报错。`session/set_title` 只更新本地会话标题，不改 Gemini 侧栏。同一时刻只有一个 turn 占用 Gemini 的前台窗口。建议在没有活跃任务时执行 `gemini-task-acp gc-chats --apply`，避免与运行中的 ACP 进程争抢 `sessions.json` 和 Gemini 前台窗口。
+`AcpSessionServer` 在 `initialize` 之后处理 `session/new`、`session/prompt`、`session/resume`、`session/list`、`session/set_title`、`session/set_config_option`、`session/close`、模型切换和 `session/cancel`；`session/set_mode` 忽略并原样回显。`session/load` 关闭（`loadSession: false`），已有会话用 `session/resume`。会话表写在 `SessionStore` 的 `sessions.json`（含向后兼容的 `threadId`、`clientKind` 与 `closedAt` 字段）；写入通过同目录 `sessions.lock` 的 POSIX `flock` 串行化，并在锁内重新读取磁盘后合并写回。`session/close` 默认仅释放 driver 并对非空 T3 子任务对话标记待删（`GEMINI_TASK_ACP_DELETE_ON_CLOSE=off`，零 AX、零焦点抢占）同时清理空壳记录、保留主对话记录供 `session/resume` 使用；由用户显式运行 `gemini-task-acp gc-chats --apply` 统一清理（带 `closedAt` 的已关闭待删记录不受 `--older-than` 限制；非子任务记录需附加 `--all`）。也可通过 `delegated` / `all` 显式开启自动删除（会触发 Gemini 删除确认弹窗短暂抢焦点）；删除失败时标记待删并保留记录交由 `gc-chats` 扫尾（子任务提示 `gc-chats --apply`，非子任务提示 `gc-chats --all --apply`），不令 `session/close` 报错。`session/set_title` 只更新本地会话标题，不改 Gemini 侧栏。同一时刻只有一个 turn 占用 Gemini 的前台窗口。建议在没有活跃任务时执行 `gemini-task-acp gc-chats --apply`，避免与运行中的 ACP 进程争抢 `sessions.json` 和 Gemini 前台窗口。
 
 审批卡片的中英文文案录在 [`docs/gemini-ui-catalog.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/gemini-ui-catalog.md)，运行时匹配在 `GeminiUICatalog`。
 
@@ -239,9 +239,9 @@ T3 adapter 在 generic 行为之外自动加上：
 | `gemini-task-acp` | 启动 ACP v1 stdio 服务 |
 | `gemini-task-acp acp` | 同上 |
 | `--mock` | 与上面两种启动方式组合。不碰 Gemini，供协议测试 |
-| `gemini-task-acp doctor [--json] [--check-decrypt]` | 检查辅助功能、Gemini.app、登录、锁屏、显示器休眠、账号、`ChatInfo2.store`、已授权目录、当前模型与 `sessions.json` 只读清理统计（可回收空壳、DB 已消失仅需清记录、DB 仍存在的过期子任务对话数；只读 DB 不可读时降级并明确标注未校验）。默认不访问 Keychain。`--check-decrypt` 会读取密钥并试解密最新助手行，**只输出元数据**（字符数、`comp=` 等，无正文）。`--json` 同字段；`--check-decrypt` 失败时退出码 `1` |
+| `gemini-task-acp doctor [--json] [--check-decrypt]` | 检查辅助功能、Gemini.app、登录、锁屏、显示器休眠、账号、`ChatInfo2.store`、已授权目录、当前模型与 `sessions.json` 只读清理统计（可回收空壳、DB 已消失仅需清记录、DB 仍存在的已关闭/过期待清理子任务对话数；只读 DB 不可读时降级并明确标注未校验）。默认不访问 Keychain。`--check-decrypt` 会读取密钥并试解密最新助手行，**只输出元数据**（字符数、`comp=` 等，无正文）。`--json` 同字段；`--check-decrypt` 失败时退出码 `1` |
 | `gemini-task-acp probe-db [flags]` | 只读采样 `ChatInfo2.store` 最新助手行的解密元数据时间线（`pk`、`chars`、`comp=`、`thChars=` 等），**不输出正文** |
-| `gemini-task-acp gc-chats [--apply] [--delegated-only\|--all] [--older-than <seconds>] [--json]` | 清理 `sessions.json` 中的过期空壳记录与孤儿 Gemini 对话。默认 dry-run 只预览不修改；默认 `--delegated-only` 仅清理空壳与显式标记的子任务对话，跳过主对话与升级前未标记的历史记录。`--apply` 执行清理；`--help` / `-h` 打印帮助并退出 `0`。建议无活跃任务时执行 `--apply` |
+| `gemini-task-acp gc-chats [--apply] [--delegated-only\|--all] [--older-than <seconds>] [--json]` | 清理 `sessions.json` 中的过期空壳记录与孤儿 Gemini 对话。默认 dry-run 只预览不修改；默认 `--delegated-only` 仅清理空壳与显式标记的子任务对话，跳过主对话与升级前未标记的历史记录；带 `closedAt` 的已关闭待删记录不受 `--older-than` 限制，`--all` 可一并清理主对话与未标记历史记录。`--apply` 执行清理；`--help` / `-h` 打印帮助并退出 `0`。建议无活跃任务时执行 `--apply` |
 | `gemini-task-acp --version` / `-v` | 打印 `gemini-task-acp <version>` |
 | `gemini-task-acp --help` / `-h` | 打印用法 |
 
@@ -280,9 +280,9 @@ T3 adapter 在 generic 行为之外自动加上：
 | `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` | 开 | `0` / `false` / `no` 禁止交互式 Keychain 授权（headless / CI 探针用） |
 | `GEMINI_TASK_ACP_TURN_TIMEOUT` | 不限 | 整轮超时秒数。未设置、非数字或 ≤ 0 表示不封顶 |
 | `GEMINI_TASK_ACP_ERROR_GRACE` | `15` | 观察错误持续这么多秒后结束本轮。`0` 表示第一次错误采样就失败。负数或非法值回到 15 秒 |
-| `GEMINI_TASK_ACP_DELETE_ON_CLOSE` | `delegated` | `session/close` 自动删除策略：`delegated`（默认，仅删子任务对话）、`off`（仅释放不删对话）、`all`（关闭时删除所有有 `chatUUID` 的对话）。未知值告警并回退为 `delegated` |
-| `GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT` | `8` | `session/close` 删除对话与 DB 消失确认超时秒数，范围 `1...30`（默认 `8`，低于客户端 10s 关闭超时） |
-| `GEMINI_TASK_ACP_GC_MIN_AGE` | `3600` | `gc-chats` 与 `doctor` 判定记录过期的默认最小年龄秒数（非负，默认 `3600`） |
+| `GEMINI_TASK_ACP_DELETE_ON_CLOSE` | `off` | `session/close` 自动删除策略：`off`（默认，仅释放并将非空子任务对话标记待删，交由 `gc-chats --apply` 清理，零焦点抢占）；`delegated` / `all` 为 opt-in 自动删除（分别仅删子任务或所有有 `chatUUID` 的对话，会触发 Gemini 删除确认弹窗短暂抢焦点）。未知值告警并回退为 `off` |
+| `GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT` | `12` | `session/close` 删除对话与 DB 消失确认超时秒数，范围 `1...30`（默认 `12`） |
+| `GEMINI_TASK_ACP_GC_MIN_AGE` | `3600` | `gc-chats` 与 `doctor` 判定记录过期的默认最小年龄秒数（非负，默认 `3600`；带 `closedAt` 的已关闭待删记录不受此限制） |
 | `GEMINI_TASK_ACP_STATE_DIR` | `~/.config/gemini-task-acp` | `sessions.json` 所在目录 |
 | `GEMINI_TASK_ACP_LOG_DIR` | `~/.config/gemini-task-acp` | turn 日志目录：写入 `last-turn.log` 与 `turns/` 下按时间戳归档的每轮日志，保留最近 30 份。仅元数据，不写 prompt 正文 |
 | `GEMINI_TASK_ACP_LOG` | `（见 LOG_DIR）/last-turn.log` | 覆盖 `last-turn.log` 路径；未设 `LOG_DIR` 时从其父目录推导日志目录。每轮开始时截断 `last-turn.log`，单文件最多 200 行。不写 stdout |

@@ -1244,7 +1244,8 @@ final class AXSelfHealTests {
         var lookups = 0
         guardr.frontmostPIDProvider = {
             lookups += 1
-            return lookups == 1 ? prev : gemini
+            if lookups == 1 { return prev }
+            return lookups == 2 ? gemini : prev
         }
         guardr.activatePIDHandler = { activated.append($0) }
         guardr.focusedElementProvider = { pid in pid == prev ? dummyFocused : nil }
