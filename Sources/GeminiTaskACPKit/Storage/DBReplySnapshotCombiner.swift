@@ -54,19 +54,52 @@ enum DBReplySnapshotCombiner {
         }
         let anyStreaming = rows.contains { $0.completionSignal == .streaming }
         let anyConsent = rows.contains(where: \.hasToolConsentBlock)
+        let latestClearedBlock = latest.completionSignal == .complete
+            && (latest.goalStatus == .done
+                || (rows.count > 1
+                    && !latest.hasToolConsentBlock
+                    && latest.completenessLabel == "complete"
+                    && latest.goalStatus != .blocked))
+        if latestClearedBlock && goalStatus == .blocked {
+            goalStatus = latest.goalStatus
+        }
+        let effectiveConsentFlag: Bool
+        if latestClearedBlock {
+            effectiveConsentFlag = latest.hasToolConsentBlock
+        } else if latest.hasElicitationsBlock && !latest.hasToolConsentBlock {
+            effectiveConsentFlag = false
+        } else {
+            effectiveConsentFlag = anyConsent
+        }
+        let activeConsent = ToolConsentBlockState.isActive(
+            hasToolConsentBlock: effectiveConsentFlag,
+            goalStatus: goalStatus,
+            remyTaskComplete: latest.remyTaskComplete,
+            wasStopped: latest.wasStopped,
+            isComplete: latest.completenessLabel == "complete"
+        )
         let combinedWaiting = Self.combinedWaitingForUser(
             markdown: markdown,
             rows: rows,
             latest: latest,
-            goalStatus: goalStatus
+            goalStatus: goalStatus,
+            activeConsent: activeConsent
         )
         let completionSignal: DBCompletionSignal
-        if anyStreaming || combinedWaiting || anyConsent {
+        if latest.wasStopped || latest.completionSignal == .stopped {
+            completionSignal = .stopped
+        } else if latest.remyTaskComplete
+            && !latest.browserWaitingForUser
+            && latest.completionSignal == .complete
+            && !combinedWaiting
+            && !activeConsent {
+            completionSignal = .complete
+        } else if latestClearedBlock && !combinedWaiting && !activeConsent {
+            completionSignal = .complete
+        } else if anyStreaming || combinedWaiting || activeConsent {
             completionSignal = .streaming
         } else if latest.completionSignal == .complete {
             completionSignal = .complete
-        } else if latest.completionSignal == .stopped {
-            completionSignal = .stopped
         } else {
             completionSignal = latest.completionSignal
         }
@@ -97,7 +130,7 @@ enum DBReplySnapshotCombiner {
             deliveryFailureRetryable: rows.last(where: \.hasDeliveryFailure)?.deliveryFailureRetryable ?? false,
             hasNonUserAbort: rows.contains(where: \.hasNonUserAbort),
             waitingForUser: combinedWaiting,
-            hasToolConsentBlock: rows.contains(where: \.hasToolConsentBlock),
+            hasToolConsentBlock: effectiveConsentFlag,
             hasElicitationsBlock: rows.contains(where: \.hasElicitationsBlock),
             goalStatusLabel: goalStatus.label,
             modelName: latest.modelName,
@@ -109,7 +142,7 @@ enum DBReplySnapshotCombiner {
             remyTaskComplete: latest.remyTaskComplete,
             chatUUID: latest.chatUUID,
             messageUUID: latest.messageUUID,
-            actionCards: latest.actionCards,
+            actionCards: Self.inheritedActionCards(rows: rows, latest: latest),
             followUpSuggestions: followUpSuggestions ?? latest.followUpSuggestions,
             documentArtifacts: documentArtifacts,
             webSources: webSources,
@@ -120,6 +153,32 @@ enum DBReplySnapshotCombiner {
             toolCallsDisplayTruncated: rows.contains(where: \.toolCallsDisplayTruncated),
             topLevelFieldsTruncated: rows.contains(where: \.topLevelFieldsTruncated)
         )
+    }
+
+    private static func inheritedActionCards(
+        rows: [CachedDecodedRow],
+        latest: CachedDecodedRow
+    ) -> [DecodedActionCard] {
+        guard let cardRowIdx = rows.lastIndex(where: { !$0.actionCards.isEmpty }) else {
+            return latest.actionCards
+        }
+        if cardRowIdx == rows.count - 1 {
+            return rows[cardRowIdx].actionCards
+        }
+        let cardRowHasF13 = rows[cardRowIdx].actionCards.contains { $0.source == .toolConsentF13 }
+        let trailing = rows[(cardRowIdx + 1)...]
+        let progressedPastCard = trailing.contains { row in
+            row.goalStatus == .running
+                || row.goalStatus == .done
+                || row.remyTaskComplete
+                || row.wasStopped
+                || row.hasElicitationsBlock
+                || (row.hasToolConsentBlock && !cardRowHasF13)
+                || (!row.hasToolConsentBlock
+                    && row.completenessLabel == "complete"
+                    && row.goalStatus != .blocked)
+        }
+        return progressedPastCard ? latest.actionCards : rows[cardRowIdx].actionCards
     }
 
     static func deliveryStatusCode(_ status: ChatMessageDeliveryStatus) -> Int? {
@@ -146,10 +205,11 @@ enum DBReplySnapshotCombiner {
         markdown: String,
         rows: [CachedDecodedRow],
         latest: CachedDecodedRow,
-        goalStatus: RemyGoalStatus
+        goalStatus: RemyGoalStatus,
+        activeConsent: Bool
     ) -> Bool {
         if latest.browserWaitingForUser { return true }
-        if rows.contains(where: \.hasToolConsentBlock) { return true }
+        if activeConsent { return true }
         let hasElicit = rows.contains(where: \.hasElicitationsBlock)
         guard hasElicit, !latest.remyTaskComplete, !latest.wasStopped else { return false }
         if goalStatus == .blocked || latest.goalStatus == .blocked { return true }

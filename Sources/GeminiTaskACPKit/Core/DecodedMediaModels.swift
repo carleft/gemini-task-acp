@@ -98,7 +98,53 @@ public struct DecodedToolCall: Equatable, Sendable {
     }
 }
 
-/// One `f19.f1.f24` action / consent card decoded from an assistant chat row.
+/// Origin block for a decoded consent/action card.
+public enum DecodedActionCardSource: String, Equatable, Sendable {
+    case actionCardF24
+    case toolConsentF13
+}
+
+/// Permission semantics derived strictly from DB `source` and `f13.f4.f1[].actionField`.
+public enum ToolConsentActionSemantics: String, Equatable, Sendable {
+    /// Normal in-task tool / folder / command authorization (`f24` or `f13` with `allowActionField == nil`).
+    case inTaskTool
+    /// `f13.f4.f1[].f4` (`showConsentDialogAction`).
+    case showConsentDialog
+    /// `f13.f4.f1[].f8` (`connectAction`).
+    case connectExternalApp
+    /// `f13.f4.f1[].f10` (`updateSettingsAction`).
+    case updateSettings
+
+    public var isHostLevelConsent: Bool {
+        switch self {
+        case .inTaskTool:
+            return false
+        case .showConsentDialog, .connectExternalApp, .updateSettings:
+            return true
+        }
+    }
+
+    public static func resolve(
+        source: DecodedActionCardSource,
+        allowActionField: UInt64?
+    ) -> ToolConsentActionSemantics {
+        guard source == .toolConsentF13, let field = allowActionField else {
+            return .inTaskTool
+        }
+        switch field {
+        case 4:
+            return .showConsentDialog
+        case 8:
+            return .connectExternalApp
+        case 10:
+            return .updateSettings
+        default:
+            return .inTaskTool
+        }
+    }
+}
+
+/// One `f19.f1.f24` action / consent card or `f19.f1.f13` tool consent block decoded from an assistant chat row.
 public struct DecodedActionCard: Equatable, Sendable {
     public var cardID: String
     public var title: String
@@ -111,6 +157,17 @@ public struct DecodedActionCard: Equatable, Sendable {
     public var iconName: String?
     public var actionKindCode: Int?
     public var targetPath: String?
+    public var source: DecodedActionCardSource
+    /// 0-based button index in `f13.f4.f1[]`, corresponding to `ToolConsentActionButton_<index>`.
+    public var allowButtonIndex: Int?
+    /// 0-based button index in `f13.f4.f1[]`, corresponding to `ToolConsentActionButton_<index>`.
+    public var denyButtonIndex: Int?
+    /// Protobuf `oneof action` field number (`4` / `8` / `10` etc.) for the allow button in `f13.f4.f1[]`.
+    public var allowActionField: UInt64?
+
+    public var actionSemantics: ToolConsentActionSemantics {
+        ToolConsentActionSemantics.resolve(source: source, allowActionField: allowActionField)
+    }
 
     public init(
         cardID: String = "",
@@ -123,7 +180,11 @@ public struct DecodedActionCard: Equatable, Sendable {
         detailText: String? = nil,
         iconName: String? = nil,
         actionKindCode: Int? = nil,
-        targetPath: String? = nil
+        targetPath: String? = nil,
+        source: DecodedActionCardSource = .actionCardF24,
+        allowButtonIndex: Int? = nil,
+        denyButtonIndex: Int? = nil,
+        allowActionField: UInt64? = nil
     ) {
         self.cardID = cardID
         self.title = title
@@ -136,6 +197,10 @@ public struct DecodedActionCard: Equatable, Sendable {
         self.iconName = iconName
         self.actionKindCode = actionKindCode
         self.targetPath = targetPath
+        self.source = source
+        self.allowButtonIndex = allowButtonIndex
+        self.denyButtonIndex = denyButtonIndex
+        self.allowActionField = allowActionField
     }
 }
 

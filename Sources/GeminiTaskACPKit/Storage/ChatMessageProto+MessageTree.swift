@@ -20,7 +20,8 @@ extension ChatMessageProto {
         _ data: Data,
         depth: Int,
         imagesBlockOrdinal: inout Int,
-        generationBlockOrdinal: inout Int
+        generationBlockOrdinal: inout Int,
+        decodeF13Consent: Bool = RuntimeConfig.decodeF13Consent()
     ) -> MessageTreeFlags? {
         var flags = MessageTreeFlags()
         var blockCount = 0
@@ -53,6 +54,11 @@ extension ChatMessageProto {
                       let nested = ChatMessageProtoWire.nestedSlice(block, range: nestedRange) else { return }
                 if blockField == 24 {
                     if let card = decodeActionCardBlock(nested, depth: depth + 2) {
+                        blockFlags.actionCards.append(card)
+                    }
+                } else if blockField == 13 {
+                    if decodeF13Consent,
+                       let card = decodeToolConsentBlock(nested, depth: depth + 2) {
                         blockFlags.actionCards.append(card)
                     }
                 } else if blockField == 2 {
@@ -110,6 +116,233 @@ extension ChatMessageProto {
             }
         }
         return ok ? flags : nil
+    }
+
+    private struct ToolConsentToolData {
+        var name: String = ""
+        var title: String = ""
+        var description: String = ""
+    }
+
+    private struct ToolConsentActionButton {
+        var index: Int
+        var buttonType: UInt64 = 0
+        var label: String = ""
+        var actionField: UInt64? = nil
+    }
+
+    private struct ToolConsentActionsPayload {
+        var title: String = ""
+        var body: String = ""
+        var buttons: [ToolConsentActionButton] = []
+    }
+
+    /// `BlockNode.f13` (`ROBINToolConsentBlock`): app / extension tool consent card.
+    /// Returns `nil` for non-interactive or unknown shapes so callers safely fall back to the 4s grace.
+    private static func decodeToolConsentBlock(_ data: Data, depth: Int) -> DecodedActionCard? {
+        var workspaceDenied = false
+        var hasNetworkReauth = false
+        var toolData: ToolConsentToolData?
+        var actions: ToolConsentActionsPayload?
+        let parsed = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 2:
+                if case .varint(let raw) = value, raw != 0 {
+                    workspaceDenied = true
+                }
+            case 3:
+                guard case .bytes(let range) = value,
+                      let nested = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+                toolData = decodeToolData(nested, depth: depth + 1)
+            case 4:
+                guard case .bytes(let range) = value,
+                      let nested = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+                actions = decodeToolConsentActions(nested, depth: depth + 1)
+            case 6:
+                hasNetworkReauth = true
+            default:
+                break
+            }
+        }
+        guard parsed, !workspaceDenied, !hasNetworkReauth, let actions else { return nil }
+
+        let explicitAllowActions: Set<UInt64> = [4, 8, 10]
+        let nonConsentActions: Set<UInt64> = [5, 6, 7, 9, 11]
+
+        let allowButton = actions.buttons.first { btn in
+            guard let action = btn.actionField else { return false }
+            return explicitAllowActions.contains(action)
+        } ?? actions.buttons.first { btn in
+            let isPrimary = btn.buttonType == 1 || btn.buttonType == 3
+            guard isPrimary else { return false }
+            guard let action = btn.actionField else { return true }
+            return !nonConsentActions.contains(action)
+        }
+
+        guard let allowButton else { return nil }
+        let allowLabel = allowButton.label.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let denyButton = actions.buttons.first { btn in
+            btn.index != allowButton.index && btn.actionField == 6
+        } ?? actions.buttons.first { btn in
+            guard btn.index != allowButton.index, btn.buttonType == 2 else { return false }
+            return btn.actionField == nil
+        }
+        guard let denyButton else { return nil }
+        let denyLabel = denyButton.label.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let toolTitle = toolData?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let toolName = toolData?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let toolDesc = toolData?.description.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let title = firstNonEmpty([actions.title, toolTitle, toolName])?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty else {
+            return nil
+        }
+        let body = firstNonEmpty([actions.body, toolDesc])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetPath = firstNonEmpty([toolTitle, toolName])?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cardID = "f13:\(toolName.isEmpty ? title : toolName)"
+        return DecodedActionCard(
+            cardID: cardID,
+            title: title,
+            body: body,
+            allowLabel: allowLabel,
+            denyLabel: denyLabel,
+            targetPath: targetPath,
+            source: .toolConsentF13,
+            allowButtonIndex: allowButton.index,
+            denyButtonIndex: denyButton.index,
+            allowActionField: allowButton.actionField
+        )
+    }
+
+    private static func decodeToolData(_ data: Data, depth: Int) -> ToolConsentToolData? {
+        var name = ""
+        var title = ""
+        var description = ""
+        var shortDescription = ""
+        var prefToolName = ""
+        var displayName = ""
+        var displayDesc = ""
+        var displayToolName = ""
+        let parsed = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
+                    name = string
+                }
+            case 2:
+                if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
+                    title = string
+                }
+            case 3:
+                if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
+                    description = string
+                }
+            case 13:
+                guard case .bytes(let range) = value,
+                      let payload = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+                _ = ChatMessageProtoWire.parseNested(payload, depth: depth + 1) { pField, pValue in
+                    switch pField {
+                    case 1:
+                        if case .bytes(let stringRange) = pValue,
+                           let string = ChatMessageProtoWire.bestEffortUTF8(payload, range: stringRange) {
+                            prefToolName = string
+                        }
+                    case 3:
+                        guard case .bytes(let propsRange) = pValue,
+                              let props = ChatMessageProtoWire.nestedSlice(payload, range: propsRange) else { return }
+                        _ = ChatMessageProtoWire.parseNested(props, depth: depth + 2) { propField, propValue in
+                            guard case .bytes(let stringRange) = propValue,
+                                  let string = ChatMessageProtoWire.bestEffortUTF8(props, range: stringRange) else { return }
+                            switch propField {
+                            case 1: displayName = string
+                            case 2: displayDesc = string
+                            case 4: displayToolName = string
+                            default: break
+                            }
+                        }
+                    default:
+                        break
+                    }
+                }
+            case 29:
+                if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
+                    shortDescription = string
+                }
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        return ToolConsentToolData(
+            name: firstNonEmpty([name, prefToolName, displayToolName]) ?? "",
+            title: firstNonEmpty([title, displayName]) ?? "",
+            description: firstNonEmpty([description, shortDescription, displayDesc]) ?? ""
+        )
+    }
+
+    private static func decodeToolConsentActions(_ data: Data, depth: Int) -> ToolConsentActionsPayload? {
+        var title = ""
+        var body = ""
+        var buttons: [ToolConsentActionButton] = []
+        var buttonIndex = 0
+        let parsed = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                let currentIndex = buttonIndex
+                buttonIndex += 1
+                guard case .bytes(let range) = value,
+                      let nested = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+                if let button = decodeToolConsentActionButton(nested, index: currentIndex, depth: depth + 1) {
+                    buttons.append(button)
+                }
+            case 2:
+                if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
+                    title = string
+                }
+            case 3:
+                if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
+                    body = string
+                }
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        return ToolConsentActionsPayload(title: title, body: body, buttons: buttons)
+    }
+
+    private static func decodeToolConsentActionButton(
+        _ data: Data,
+        index: Int,
+        depth: Int
+    ) -> ToolConsentActionButton? {
+        var buttonType: UInt64 = 0
+        var label = ""
+        var actionField: UInt64? = nil
+        let parsed = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+            switch field {
+            case 1:
+                if case .varint(let raw) = value {
+                    buttonType = raw
+                }
+            case 2:
+                if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
+                    label = string
+                }
+            case 4...11:
+                actionField = field
+            default:
+                break
+            }
+        }
+        guard parsed else { return nil }
+        return ToolConsentActionButton(
+            index: index,
+            buttonType: buttonType,
+            label: label,
+            actionField: actionField
+        )
     }
 
     /// `BlockNode.f24` action_card_block: `f1` payload with card UI and optional metadata.

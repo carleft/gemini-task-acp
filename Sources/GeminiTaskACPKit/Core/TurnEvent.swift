@@ -16,7 +16,7 @@ enum TurnEvent: Equatable {
     case phaseChanged(from: TurnPhase, to: TurnPhase, reason: String)
     case thoughtDelta(line: String, isAppend: Bool)
     case activityStatus(lines: [String], goalStatus: RemyGoalStatus)
-    case toolCall(call: DecodedToolCall, isUpdate: Bool, status: String, obsSeq: Int)
+    case toolCall(call: DecodedToolCall, isUpdate: Bool, status: String, obsSeq: Int, failureReason: String? = nil)
     case imageGenerated(image: DecodedGeneratedImage, obsSeq: Int)
     case followUpSuggestions(DecodedFollowUpSuggestions)
     case documentArtifacts([DecodedDocumentArtifact])

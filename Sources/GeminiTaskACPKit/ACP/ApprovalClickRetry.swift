@@ -67,13 +67,170 @@ enum ApprovalClickPollAction: Equatable {
     case failTurn(message: String)
 }
 
-/// Pure decision logic for permission-click retries across poll cycles.
+/// Tracks post-click DB convergence for permission clicks (host-level inline denies,
+/// unexpected secondary dialogs, and normal clicks whose approval stays stuck).
+/// While active, inline buttons MUST NOT be retried.
+struct PostClickConvergence: Equatable {
+    static let defaultFastSettleCalmPeriod: TimeInterval = 1.5
+
+    var dedupKey: String
+    var clickedAt: TimeInterval
+    var startedAt: TimeInterval
+    var reasonCode: String
+    var failureDetail: String
+    var noticeText: String
+    var baselineMarkdown: String
+    var allowActionField: UInt64?
+    var semantics: String
+    var hasObservedNewReply: Bool = false
+    var isHostLevelDeny: Bool = false
+    var declinedOrGoneSince: TimeInterval? = nil
+    var lastPostClickCardState: PostClickCardState? = nil
+    var lastPostClickStopAX: Bool? = nil
+    var lastSecondaryOutcome: SecondaryDialogOutcome? = nil
+    /// Latest observed probe outcome (sticky audit field above is kept separately).
+    var lastObservedProbeSecondaryOutcome: SecondaryDialogOutcome? = nil
+    var fastSettled: Bool = false
+
+    init(
+        dedupKey: String,
+        clickedAt: TimeInterval,
+        startedAt: TimeInterval? = nil,
+        reasonCode: String,
+        failureDetail: String,
+        noticeText: String,
+        baselineMarkdown: String,
+        allowActionField: UInt64?,
+        semantics: String,
+        hasObservedNewReply: Bool = false,
+        isHostLevelDeny: Bool = false,
+        declinedOrGoneSince: TimeInterval? = nil,
+        lastPostClickCardState: PostClickCardState? = nil,
+        lastPostClickStopAX: Bool? = nil,
+        lastSecondaryOutcome: SecondaryDialogOutcome? = nil,
+        lastObservedProbeSecondaryOutcome: SecondaryDialogOutcome? = nil,
+        fastSettled: Bool = false
+    ) {
+        self.dedupKey = dedupKey
+        self.clickedAt = clickedAt
+        self.startedAt = startedAt ?? clickedAt
+        self.reasonCode = reasonCode
+        self.failureDetail = failureDetail
+        self.noticeText = noticeText
+        self.baselineMarkdown = baselineMarkdown
+        self.allowActionField = allowActionField
+        self.semantics = semantics
+        self.hasObservedNewReply = hasObservedNewReply
+        self.isHostLevelDeny = isHostLevelDeny
+        self.declinedOrGoneSince = declinedOrGoneSince
+        self.lastPostClickCardState = lastPostClickCardState
+        self.lastPostClickStopAX = lastPostClickStopAX
+        self.lastSecondaryOutcome = lastSecondaryOutcome
+        self.lastObservedProbeSecondaryOutcome = lastObservedProbeSecondaryOutcome
+        self.fastSettled = fastSettled
+    }
+
+    func matches(_ approval: ApprovalRequest) -> Bool {
+        dedupKey == approval.dedupKey
+    }
+
+    func hasNewReplyText(currentMarkdown: String) -> Bool {
+        let current = currentMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseline = baselineMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !current.isEmpty else { return false }
+        return current != baseline
+    }
+
+    func settleModeToken(at now: TimeInterval, timeout: TimeInterval) -> String {
+        if fastSettled {
+            return "ax-fast"
+        }
+        if isTotalCapExceeded(at: now, timeout: timeout) {
+            return "total-cap"
+        }
+        return "timeout"
+    }
+
+    /// Updates post-click AX state and returns `true` once card is declined/gone and AX stop is hidden
+    /// for at least `calmPeriod` seconds without intervening reply progress.
+    mutating func recordPostClickProbe(
+        _ probe: PostClickAXProbe,
+        at now: TimeInterval,
+        calmPeriod: TimeInterval = Self.defaultFastSettleCalmPeriod
+    ) -> Bool {
+        lastPostClickCardState = probe.cardState
+        lastPostClickStopAX = probe.stopVisibleAX
+        lastObservedProbeSecondaryOutcome = probe.secondaryDialogOutcome
+        if probe.secondaryDialogOutcome != .none {
+            lastSecondaryOutcome = probe.secondaryDialogOutcome
+            switch probe.secondaryDialogOutcome {
+            case .defensiveCancelledUnexpectedDialog:
+                reasonCode = "requires-user-consent"
+                failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗，已自动点击取消且未收到后续回复"
+                noticeText = "检测到未预期的二次确认弹窗，已自动点击取消但未收到后续回复；请在 Gemini 应用中手动处理后重试。"
+                // Give Gemini a fresh calm period after pressing Cancel on the delayed dialog.
+                declinedOrGoneSince = now
+                fastSettled = false
+                return false
+            case .unexpectedDialogCancelNotFound:
+                reasonCode = "requires-user-consent"
+                failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗且未找到明确取消按钮，未点击任何按钮"
+                noticeText = "检测到未预期的二次确认弹窗，为避免误操作未自动点击任何按钮；请在 Gemini 应用中手动确认或取消后重试。"
+            case .unexpectedDialogUntouched:
+                reasonCode = "requires-user-consent"
+                failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗且自动取消点击失败"
+                noticeText = "检测到未预期的二次确认弹窗，自动取消未生效；请在 Gemini 应用中手动确认或取消后重试。"
+            case .none, .pressedFolderSheet:
+                break
+            }
+        }
+        guard !probe.stopVisibleAX, probe.cardState == .declined || probe.cardState == .gone else {
+            declinedOrGoneSince = nil
+            fastSettled = false
+            return false
+        }
+        if let since = declinedOrGoneSince {
+            if (now - since) >= calmPeriod {
+                fastSettled = true
+                return true
+            }
+            return false
+        }
+        declinedOrGoneSince = now
+        if calmPeriod <= 0 {
+            fastSettled = true
+            return true
+        }
+        return false
+    }
+
+    func isTotalCapExceeded(at now: TimeInterval, timeout: TimeInterval) -> Bool {
+        let totalCap = max(timeout * 4, 60.0)
+        return now - startedAt >= totalCap
+    }
+
+    func isTimedOut(at now: TimeInterval, timeout: TimeInterval) -> Bool {
+        (now - clickedAt >= timeout) || isTotalCapExceeded(at: now, timeout: timeout)
+    }
+}
+
+/// Pure decision logic for permission-click retries and post-click convergence across poll cycles.
 struct ApprovalClickCoordinator {
     var retry: ApprovalClickRetryTracker?
+    var convergence: PostClickConvergence?
     let policy: ApprovalClickRetryPolicy
 
     mutating func clearRetry() {
         retry = nil
+    }
+
+    mutating func clearConvergence() {
+        convergence = nil
+    }
+
+    mutating func beginConvergence(_ state: PostClickConvergence) {
+        retry = nil
+        convergence = state
     }
 
     mutating func recordSuccessfulClick() {
@@ -93,6 +250,9 @@ struct ApprovalClickCoordinator {
         approval: ApprovalRequest,
         now: TimeInterval
     ) -> ApprovalClickPollAction {
+        if let convergence, convergence.matches(approval) {
+            return .idle
+        }
         guard let active = retry, active.matches(approval) else {
             return .idle
         }

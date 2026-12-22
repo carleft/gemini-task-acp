@@ -9,6 +9,10 @@ enum TestLog {
     }
 }
 
+func XCTFail(_ message: String = "", file: StaticString = #filePath, line: UInt = #line) {
+    TestLog.fail("\(file):\(line) \(message)")
+}
+
 func XCTAssertEqual<T: Equatable>(
     _ lhs: T,
     _ rhs: T,
@@ -18,6 +22,18 @@ func XCTAssertEqual<T: Equatable>(
 ) {
     if lhs != rhs {
         TestLog.fail("\(file):\(line) \(lhs) != \(rhs) \(message)")
+    }
+}
+
+func XCTAssertNotEqual<T: Equatable>(
+    _ lhs: T,
+    _ rhs: T,
+    _ message: String = "",
+    file: StaticString = #filePath,
+    line: UInt = #line
+) {
+    if lhs == rhs {
+        TestLog.fail("\(file):\(line) \(lhs) == \(rhs) \(message)")
     }
 }
 

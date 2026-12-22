@@ -29,13 +29,30 @@ struct TurnFinalizationCoordinator {
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
         finishEnded: (String) -> TurnExecutor.TurnOutcome
     ) -> TurnFinalizationStep {
-        if finalSample.blocksFinish || finalSample.approval != nil || finalSample.waitingForInput || permissions.blocksFinish(
-            cardVisible: finalSample.approval != nil,
-            stopVisible: finalSample.stopVisible,
-            answer: finalSample.markdown,
-            byteSize: finalSample.byteSize,
-            now: finalNow
-        ) {
+        let changed = TurnPollPolicy.hasMaterialChange(from: previousSample, to: finalSample)
+        let wasUnresolvedConsentReady = engine.isUnresolvedConsentBlockReady(sample: previousSample, now: finalNow)
+        let unresolvedConsentFinish = engine.isUnresolvedConsentBlockReady(sample: finalSample, now: finalNow)
+        if finalSample.blocksFinish
+            || finalSample.approval != nil
+            || finalSample.pendingActionCard != nil
+            || (finalSample.waitingForInput && !unresolvedConsentFinish)
+            || permissions.blocksFinish(
+                cardVisible: finalSample.approval != nil,
+                stopVisible: finalSample.stopVisible,
+                answer: finalSample.markdown,
+                byteSize: finalSample.byteSize,
+                now: finalNow
+            ) {
+            return .continuePolling
+        }
+        if (wasUnresolvedConsentReady || unresolvedConsentFinish) && (changed || !unresolvedConsentFinish) {
+            let stepOutput = engine.process(TurnEngineInput(
+                observation: finalSample,
+                obsSeq: obsSeq,
+                now: finalNow,
+                interrupt: finalSample.waitingForInput ? .waitingForUser : nil
+            ))
+            dispatch(stepOutput)
             return .continuePolling
         }
         var finalOutput = engine.finish(TurnEngineInput(
@@ -84,7 +101,6 @@ struct TurnFinalizationCoordinator {
             recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
             return .finish(finishEnded("reflow"))
         }
-        let changed = TurnPollPolicy.hasMaterialChange(from: previousSample, to: finalSample)
         if changed || !finalOutput.readyToFinish {
             return .continuePolling
         }

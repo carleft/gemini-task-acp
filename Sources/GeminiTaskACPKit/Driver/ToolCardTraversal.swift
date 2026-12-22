@@ -44,9 +44,51 @@ enum ToolCardTraversal {
     }
 }
 
+enum SecondaryDialogOutcome: Equatable, Sendable {
+    case none
+    case pressedFolderSheet
+    case defensiveCancelledUnexpectedDialog(viaIdentifier: Bool)
+    case unexpectedDialogCancelNotFound
+    case unexpectedDialogUntouched
+
+    var logToken: String {
+        switch self {
+        case .none:
+            return "none"
+        case .pressedFolderSheet:
+            return "folder-sheet"
+        case .defensiveCancelledUnexpectedDialog(let viaIdentifier):
+            return viaIdentifier ? "defensive-cancel-id" : "defensive-cancel-label"
+        case .unexpectedDialogCancelNotFound:
+            return "unexpected-cancel-not-found"
+        case .unexpectedDialogUntouched:
+            return "unexpected-untouched"
+        }
+    }
+}
+
+enum PostClickCardState: String, Equatable, Sendable {
+    case present
+    case declined
+    case gone
+}
+
+struct PostClickAXProbe: Equatable, Sendable {
+    var cardState: PostClickCardState
+    var stopVisibleAX: Bool
+    var secondaryDialogOutcome: SecondaryDialogOutcome = .none
+    var secondaryChecked: Bool = false
+}
+
 struct ToolCardResolveResult: Equatable {
     var ok: Bool
     var reason: String
+    var secondaryDialogOutcome: SecondaryDialogOutcome = .none
+    var secondaryChecked: Bool = false
+    var allowActionField: UInt64? = nil
+    var actionSemantics: String = ToolConsentActionSemantics.inTaskTool.rawValue
+    var clickedButtonID: String? = nil
+    var clickedMatchPriority: Int? = nil
 
     static let success = ToolCardResolveResult(ok: true, reason: "ok")
 

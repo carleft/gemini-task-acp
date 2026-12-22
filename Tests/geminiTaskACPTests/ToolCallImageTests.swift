@@ -788,7 +788,7 @@ final class ToolCallImageTests {
         answered.dbCompletion = .complete
         let out4 = engine.process(TurnEngineInput(observation: answered, obsSeq: 4, now: 4))
         XCTAssertTrue(out4.events.contains {
-            if case .toolCall(_, _, let status, _) = $0 { return status == "completed" }
+            if case .toolCall(_, _, let status, _, _) = $0 { return status == "completed" }
             return false
         })
 
@@ -796,7 +796,7 @@ final class ToolCallImageTests {
         _ = stopEngine.process(TurnEngineInput(observation: first, obsSeq: 1, now: 1))
         let stopped = stopEngine.markStopped(reason: "client")
         XCTAssertTrue(stopped.events.contains {
-            if case .toolCall(_, _, let status, _) = $0 { return status == "cancelled" }
+            if case .toolCall(_, _, let status, _, _) = $0 { return status == "cancelled" }
             return false
         })
 
@@ -804,7 +804,7 @@ final class ToolCallImageTests {
         _ = failEngine.process(TurnEngineInput(observation: first, obsSeq: 1, now: 1))
         let failed = failEngine.markFailed(reason: "error")
         XCTAssertTrue(failed.events.contains {
-            if case .toolCall(_, _, let status, _) = $0 { return status == "failed" }
+            if case .toolCall(_, _, let status, _, _) = $0 { return status == "failed" }
             return false
         })
     }
@@ -1270,8 +1270,8 @@ final class ToolCallImageTests {
             )
         ]
         let out2 = engine.process(TurnEngineInput(observation: poll2, obsSeq: 2, now: 2))
-        XCTAssertFalse(out2.events.contains(where: { if case .toolCall(_, let isUpdate, _, _) = $0, !isUpdate { return true }; return false }))
-        XCTAssertTrue(out2.events.contains(where: { if case .toolCall(_, let isUpdate, _, _) = $0, isUpdate { return true }; return false }))
+        XCTAssertFalse(out2.events.contains(where: { if case .toolCall(_, let isUpdate, _, _, _) = $0, !isUpdate { return true }; return false }))
+        XCTAssertTrue(out2.events.contains(where: { if case .toolCall(_, let isUpdate, _, _, _) = $0, isUpdate { return true }; return false }))
 
         var poll3 = poll2
         poll3.remyToolCalls = poll2.remyToolCalls + [
@@ -1452,7 +1452,7 @@ final class ToolCallImageTests {
             DecodedToolCall(toolExecutionId: sharedExec, name: "read_file", explanation: "Read more")
         ]
         let out2 = engine.process(TurnEngineInput(observation: poll2, obsSeq: 2, now: 2))
-        XCTAssertFalse(out2.events.contains(where: { if case .toolCall(_, let isUpdate, _, _) = $0, !isUpdate { return true }; return false }))
+        XCTAssertFalse(out2.events.contains(where: { if case .toolCall(_, let isUpdate, _, _, _) = $0, !isUpdate { return true }; return false }))
 
         var poll3 = poll1
         poll3.remyToolCalls = [call1, call2]
@@ -1468,7 +1468,7 @@ final class ToolCallImageTests {
             DecodedToolCall(toolExecutionId: sharedExec, name: "read_file", explanation: "Read")
         ]
         let out4 = engine.process(TurnEngineInput(observation: poll4, obsSeq: 4, now: 4))
-        XCTAssertFalse(out4.events.contains(where: { if case .toolCall(_, let isUpdate, _, _) = $0, !isUpdate { return true }; return false }))
+        XCTAssertFalse(out4.events.contains(where: { if case .toolCall(_, let isUpdate, _, _, _) = $0, !isUpdate { return true }; return false }))
     }
 
     func testTurnEngineSameSnapshotProvisionalUpgradeAndSibling() {
@@ -1592,11 +1592,11 @@ final class ToolCallImageTests {
             )
         ]
         let out = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
-        let toolIdx = out.events.firstIndex { if case .toolCall(_, let isUpdate, _, _) = $0 { return !isUpdate }; return false }
+        let toolIdx = out.events.firstIndex { if case .toolCall(_, let isUpdate, _, _, _) = $0 { return !isUpdate }; return false }
         let thoughtIdx = out.events.firstIndex { if case .thoughtDelta = $0 { return true }; return false }
         let answerIdx = out.events.firstIndex { if case .answerDelta = $0 { return true }; return false }
         let completeIdx = out.events.firstIndex {
-            if case .toolCall(_, let isUpdate, let status, _) = $0 { return isUpdate && status == "completed" }
+            if case .toolCall(_, let isUpdate, let status, _, _) = $0 { return isUpdate && status == "completed" }
             return false
         }
         XCTAssertNotNil(toolIdx)
@@ -2025,11 +2025,11 @@ final class ToolCallImageTests {
         ]
         let out = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
         XCTAssertFalse(out.events.contains {
-            if case .toolCall(_, _, let status, _) = $0 { return status == "completed" }
+            if case .toolCall(_, _, let status, _, _) = $0 { return status == "completed" }
             return false
         })
         XCTAssertTrue(out.events.contains {
-            if case .toolCall(_, _, let status, _) = $0 { return status == "in_progress" }
+            if case .toolCall(_, _, let status, _, _) = $0 { return status == "in_progress" }
             return false
         })
     }

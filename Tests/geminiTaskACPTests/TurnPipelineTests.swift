@@ -18,6 +18,37 @@ final class TurnPipelineTests {
         testTurnEngineFinishEmitsCompleteAndTurnEnded()
         testApprovalClickRetryCoordinatorScenarios()
         testRunTurnApprovalClickRetryScenarios()
+        testUnresolvedConsentBlockConvergesAndFailsOpenToolCalls()
+        testBlockedThenPendingActionCardWithinGraceUsesPermissionFlow()
+        testUnresolvedConsentBlockResetsGraceOnProgressAndHandlesCancel()
+        testBrowserWaitingForUserDoesNotConvergeAsConsentBlock()
+        testF52ElicitationTakesPriorityOverUnresolvedConsentBlock()
+        testStickyConsentBlockWithRunningGoalDoesNotConverge()
+        testConfirmReadMaterialChangePreventsPrematureConsentFinish()
+        testFallbackToolCallFailurePreservesIDTitleAndShowsFailureReason()
+        testMixedOpenAndCompletedToolsIdempotentFinishAndTimeout()
+        testHostLevelConsentSkipsPermissionRequestAndPassesThroughReply()
+        testHostLevelConsentConvergenceTimeoutEndsCleanlyWithStructuredReason()
+        testUnexpectedSecondaryDialogCancelNotFoundConvergesWithoutRetry()
+        testSameApprovalNewReplyTextDoesNotClearConvergenceAndSettlesCleanly()
+        testNormalSuccessClickStuckBlockedConvergesAndTimesOut()
+        testCrossCardSwitchClearsOldConvergenceAndRetry()
+        testPermissionConvergenceTimeoutBoundaries()
+        testDefensiveCancelledUnexpectedDialogEndToEnd()
+        testPostClickReplySettledEndToEndWithActiveApproval()
+        testHostLevelDenyRetryKeepsAllowFalseAndSkipsPermissionRequest()
+        testUnexpectedDialogUntouchedConvergesAndTimesOut()
+        testTurnTraceRecorderLogsRedactedPermissionClickFields()
+        testPostClickConvergenceTotalCapAndJitterRegression()
+        testHostLevelDenyBlindIDBlockedDoesNotRetryInfinitely()
+        testHostLevelDenyPostClickAXDeclinedFastSettles()
+        testHostLevelDenyPostClickAXStopVisibleWaitsForReply()
+        testHostLevelDenyPostClickAXFastSettleEndToEnd()
+        testPostClickConvergenceCalmPeriodReset()
+        testPostClickProbeSecondaryDialogOutcomes()
+        testMaybeBeginConvergencePreservesInitialSecondaryDialogOutcome()
+        testPostClickProbeSecondaryDialogChangeLogsOnce()
+        testRetryClickHostLevelDenyBlindIDBlockedDoesNotRetry()
     }
 
     func testNormalStreamingPhases() {
@@ -699,6 +730,2046 @@ final class TurnPipelineTests {
         XCTAssertTrue(driver.stopCalls >= 1)
     }
 
+    func testUnresolvedConsentBlockConvergesAndFailsOpenToolCalls() {
+        let engine = TurnEngine(
+            thoughtPrefix: "thought-unresolved",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 4.0
+        )
+        let gitCall = DecodedToolCall(
+            toolCallId: "tc-git-1",
+            name: "git_status",
+            summary: "Checking git status",
+            explanation: "Checking git status"
+        )
+        var initial = obs(thought: "Inspecting repository", markdown: "", stop: true, completion: .streaming, bytes: 1)
+        initial.remyToolCalls = [gitCall]
+        initial.goalStatus = .running
+        let out1 = engine.process(TurnEngineInput(observation: initial, obsSeq: 1, now: 1.0))
+        XCTAssertTrue(out1.events.contains {
+            if case .toolCall(let call, false, "in_progress", _, _) = $0 { return call.toolCallId == "tc-git-1" }
+            return false
+        })
+
+        // Hint markdown arrives while blocked without a pendingActionCard:
+        // open tool call must NOT be mis-marked as completed.
+        var blocked = initial
+        blocked.markdown = "请手动开启 Git app 以继续。"
+        blocked.hasToolConsentBlock = true
+        blocked.goalStatus = .blocked
+        blocked.pendingActionCard = nil
+        blocked.approval = nil
+        blocked.byteSize = 30
+        let out2 = engine.process(TurnEngineInput(observation: blocked, obsSeq: 2, now: 2.0))
+        XCTAssertFalse(out2.readyToFinish)
+        XCTAssertFalse(out2.events.contains {
+            if case .toolCall(_, true, "completed", _, _) = $0 { return true }
+            return false
+        })
+        XCTAssertFalse(out2.events.contains {
+            if case .permissionRequired = $0 { return true }
+            return false
+        })
+
+        // Still inside grace window (2.0 + 3.0 < 6.0).
+        let out3 = engine.process(TurnEngineInput(observation: blocked, obsSeq: 3, now: 5.0))
+        XCTAssertFalse(out3.readyToFinish)
+        XCTAssertFalse(out3.events.contains {
+            if case .toolCall(_, true, "completed", _, _) = $0 { return true }
+            return false
+        })
+
+        // Past grace window (6.5 - 2.0 >= 4.0): ready to converge with unresolved-consent-block.
+        let out4 = engine.process(TurnEngineInput(observation: blocked, obsSeq: 4, now: 6.5))
+        XCTAssertTrue(out4.readyToFinish)
+        XCTAssertEqual(out4.because, TurnEngine.unresolvedConsentBlockReason)
+        XCTAssertFalse(out4.needsReconcile)
+
+        let finished = engine.finish(TurnEngineInput(observation: blocked, obsSeq: 5, now: 6.6, commitFinal: true))
+        XCTAssertTrue(finished.canFinish)
+        XCTAssertEqual(finished.phase, .complete)
+        XCTAssertEqual(finished.because, TurnEngine.unresolvedConsentBlockReason)
+        XCTAssertTrue(finished.events.contains {
+            if case .toolCall(let call, true, "failed", _, let failureReason) = $0 {
+                return call.toolCallId == "tc-git-1"
+                    && call.explanation == "Checking git status"
+                    && failureReason == TurnEngine.unresolvedConsentToolFailureReason
+            }
+            return false
+        })
+        XCTAssertFalse(finished.events.contains {
+            if case .toolCall(_, true, "completed", _, _) = $0 { return true }
+            return false
+        })
+        let emittedAnswers = finished.events.compactMap { event -> String? in
+            if case .answerDelta(let text, _, _) = event { return text }
+            return nil
+        }.joined()
+        XCTAssertTrue(emittedAnswers.contains(TurnEngine.unresolvedConsentNotice), emittedAnswers)
+        XCTAssertTrue(finished.update.emitted.contains(TurnEngine.unresolvedConsentNotice), finished.update.emitted)
+        XCTAssertTrue(engine.emittedAnswer.contains(TurnEngine.unresolvedConsentNotice), engine.emittedAnswer)
+        XCTAssertTrue(engine.authoritativeAnswer.contains(TurnEngine.unresolvedConsentNotice), engine.authoritativeAnswer)
+        XCTAssertTrue(finished.events.contains {
+            if case .turnEnded(let reason) = $0 { return reason == TurnEngine.unresolvedConsentBlockReason }
+            return false
+        })
+    }
+
+    func testBareBlockedGoalWithoutToolConsentDoesNotTriggerUnresolvedConsentBlock() {
+        // f24 folder consent can write goal=blocked before its action card arrives (>4s).
+        // Without hasToolConsentBlock, the bare blocked goal must not trip the 4s fallback.
+        let engine = TurnEngine(
+            thoughtPrefix: "thought-bare-blocked",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 4.0
+        )
+        var sample = obs(markdown: "Connecting folders", stop: true, completion: .streaming, bytes: 18)
+        sample.goalStatus = .blocked
+        sample.hasToolConsentBlock = false
+        sample.pendingActionCard = nil
+        sample.approval = nil
+
+        _ = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1.0))
+        let out = engine.process(TurnEngineInput(observation: sample, obsSeq: 2, now: 6.0))
+        XCTAssertFalse(out.readyToFinish)
+        XCTAssertNotEqual(out.because, TurnEngine.unresolvedConsentBlockReason)
+        XCTAssertFalse(engine.isUnresolvedConsentBlockReady(sample: sample, now: 6.0))
+    }
+
+    func testBlockedGoalWithToolConsentBlockStillTriggersUnresolvedConsentBlock() {
+        let engine = TurnEngine(
+            thoughtPrefix: "thought-consent-blocked",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 4.0
+        )
+        var sample = obs(markdown: "Waiting for consent", stop: true, completion: .streaming, bytes: 20)
+        sample.goalStatus = .blocked
+        sample.hasToolConsentBlock = true
+        sample.pendingActionCard = nil
+        sample.approval = nil
+
+        _ = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1.0))
+        let out = engine.process(TurnEngineInput(observation: sample, obsSeq: 2, now: 6.0))
+        XCTAssertTrue(out.readyToFinish)
+        XCTAssertEqual(out.because, TurnEngine.unresolvedConsentBlockReason)
+        XCTAssertTrue(engine.isUnresolvedConsentBlockReady(sample: sample, now: 6.0))
+    }
+
+    func testBlockedThenPendingActionCardWithinGraceUsesPermissionFlow() {
+        let engine = TurnEngine(
+            thoughtPrefix: "thought-late-card",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 4.0
+        )
+        let gitCall = DecodedToolCall(
+            toolCallId: "tc-cmd-1",
+            name: "run_command",
+            summary: "Running git status"
+        )
+        var blocked = obs(markdown: "Waiting for approval", stop: true, completion: .streaming, bytes: 20)
+        blocked.remyToolCalls = [gitCall]
+        blocked.hasToolConsentBlock = true
+        blocked.goalStatus = .blocked
+        blocked.pendingActionCard = nil
+        blocked.approval = nil
+
+        let out1 = engine.process(TurnEngineInput(observation: blocked, obsSeq: 1, now: 10.0))
+        XCTAssertFalse(out1.readyToFinish)
+        XCTAssertFalse(out1.events.contains {
+            if case .toolCall(_, true, "completed", _, _) = $0 { return true }
+            return false
+        })
+
+        // 1 second later, f24 pendingActionCard / approval arrives: must NOT abort early.
+        let card = DecodedActionCard(cardID: "http://googleusercontent.com/action_card_content/late")
+        let approval = ApprovalRequest(
+            kind: "command",
+            title: "运行命令",
+            target: "git status",
+            identity: "db-action-card:\(card.cardID)",
+            stableIdentity: "db-action-card:\(card.cardID)"
+        )
+        var withCard = blocked
+        withCard.pendingActionCard = card
+        withCard.approval = approval
+        withCard.blocksFinish = true
+
+        let out2 = engine.process(TurnEngineInput(
+            observation: withCard,
+            obsSeq: 2,
+            now: 11.0,
+            interrupt: .approval
+        ))
+        XCTAssertFalse(out2.readyToFinish)
+        XCTAssertEqual(out2.phase, .waitingPermission)
+        XCTAssertTrue(out2.events.contains {
+            if case .permissionRequired(let req) = $0 { return req.identity == approval.identity }
+            return false
+        })
+        XCTAssertFalse(out2.events.contains {
+            if case .toolCall(_, true, "completed", _, _) = $0 { return true }
+            return false
+        })
+        XCTAssertFalse(out2.events.contains {
+            if case .toolCall(_, true, "failed", _, _) = $0 { return true }
+            return false
+        })
+    }
+
+    func testUnresolvedConsentBlockResetsGraceOnProgressAndHandlesCancel() {
+        let engine = TurnEngine(
+            thoughtPrefix: "thought-reset-cancel",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 3.0
+        )
+        var blocked = obs(markdown: "Waiting step 1", stop: true, completion: .streaming, bytes: 14)
+        blocked.hasToolConsentBlock = true
+        blocked.goalStatus = .blocked
+        blocked.remyToolCalls = [
+            DecodedToolCall(toolCallId: "tc-reset-1", name: "git_diff", summary: "diff"),
+        ]
+
+        _ = engine.process(TurnEngineInput(observation: blocked, obsSeq: 1, now: 1.0))
+        // New answer progress at t=3.5 resets the 3s grace timer.
+        var progressed = blocked
+        progressed.markdown = "Waiting step 1\nWaiting step 2"
+        progressed.byteSize = 30
+        let out2 = engine.process(TurnEngineInput(observation: progressed, obsSeq: 2, now: 3.5))
+        XCTAssertFalse(out2.readyToFinish)
+
+        // At t=5.0, only 1.5s elapsed since reset -> still NOT ready.
+        let out3 = engine.process(TurnEngineInput(observation: progressed, obsSeq: 3, now: 5.0))
+        XCTAssertFalse(out3.readyToFinish)
+
+        // Cancel during grace period marks open tools cancelled and ends stopped.
+        let stopped = engine.markStopped(reason: "client")
+        XCTAssertEqual(stopped.phase, .stopped)
+        XCTAssertTrue(stopped.events.contains {
+            if case .toolCall(_, true, "cancelled", _, _) = $0 { return true }
+            return false
+        })
+        XCTAssertTrue(stopped.events.contains {
+            if case .turnEnded(let reason) = $0 { return reason == "client" }
+            return false
+        })
+    }
+
+    func testBrowserWaitingForUserDoesNotConvergeAsConsentBlock() {
+        let engine = TurnEngine(
+            thoughtPrefix: "thought-browser-wait",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 1.0
+        )
+        var sample = obs(markdown: "Please complete login in browser", stop: true, completion: .streaming, bytes: 32)
+        sample.waitingForInput = true
+        sample.browserWaitingForUser = true
+        sample.goalStatus = .blocked
+
+        let out1 = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1.0))
+        XCTAssertFalse(out1.readyToFinish)
+        XCTAssertEqual(out1.phase, .waitingUser)
+
+        let out2 = engine.process(TurnEngineInput(observation: sample, obsSeq: 2, now: 10.0))
+        XCTAssertFalse(out2.readyToFinish)
+        XCTAssertNotEqual(out2.because, TurnEngine.unresolvedConsentBlockReason)
+        XCTAssertFalse(engine.isUnresolvedConsentBlockReady(sample: sample, now: 10.0))
+    }
+
+    func testF52ElicitationTakesPriorityOverUnresolvedConsentBlock() {
+        let suggestions = DecodedFollowUpSuggestions(
+            header: "Choose one",
+            items: [DecodedSuggestionItem(label: "Option A", prompt: "A")],
+            dedupKey: "f52-1"
+        )
+        for grace in [0.0, 4.0] {
+            let engine = TurnEngine(
+                thoughtPrefix: "thought-f52-\(grace)",
+                dbSettle: 0,
+                dbCompleteSettle: 0,
+                unresolvedConsentGrace: grace
+            )
+            var sample = obs(markdown: "Which option?", stop: false, completion: .streaming, bytes: 13)
+            sample.waitingForInput = true
+            sample.hasElicitationsBlock = true
+            sample.hasToolConsentBlock = false
+            sample.goalStatus = .blocked
+            sample.followUpSuggestions = suggestions
+
+            let out = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1.0))
+            XCTAssertTrue(out.readyToFinish)
+            XCTAssertEqual(out.because, "waitingForUser")
+            XCTAssertFalse(engine.isUnresolvedConsentBlockReady(sample: sample, now: 10.0))
+        }
+
+        // Empty-shell f52 (followUpSuggestions delayed) must NOT be misclassified as unresolved consent block.
+        let shellEngine = TurnEngine(
+            thoughtPrefix: "thought-f52-shell",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 1.0
+        )
+        var shell = obs(markdown: "", stop: true, completion: .streaming, bytes: 1)
+        shell.waitingForInput = true
+        shell.hasElicitationsBlock = true
+        shell.hasToolConsentBlock = false
+        shell.goalStatus = .blocked
+        shell.followUpSuggestions = nil
+
+        _ = shellEngine.process(TurnEngineInput(observation: shell, obsSeq: 1, now: 1.0))
+        let later = shellEngine.process(TurnEngineInput(observation: shell, obsSeq: 2, now: 10.0))
+        XCTAssertFalse(later.readyToFinish)
+        XCTAssertNotEqual(later.because, TurnEngine.unresolvedConsentBlockReason)
+        XCTAssertFalse(shellEngine.isUnresolvedConsentBlockReady(sample: shell, now: 10.0))
+    }
+
+    func testStickyConsentBlockWithRunningGoalDoesNotConverge() {
+        let engine = TurnEngine(
+            thoughtPrefix: "thought-sticky",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 1.0
+        )
+        var sample = obs(markdown: "", stop: true, completion: .streaming, bytes: 1)
+        sample.hasToolConsentBlock = true
+        sample.goalStatus = .running
+        sample.remyToolCalls = [
+            DecodedToolCall(toolCallId: "tc-long-cmd", name: "run_command", summary: "Running long command"),
+        ]
+
+        _ = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1.0))
+        let out2 = engine.process(TurnEngineInput(observation: sample, obsSeq: 2, now: 10.0))
+        XCTAssertFalse(out2.readyToFinish)
+        XCTAssertNotEqual(out2.because, TurnEngine.unresolvedConsentBlockReason)
+        XCTAssertFalse(engine.isUnresolvedConsentBlockReady(sample: sample, now: 10.0))
+        XCTAssertFalse(out2.events.contains {
+            if case .toolCall(_, true, "failed", _, _) = $0 { return true }
+            return false
+        })
+    }
+
+    func testConfirmReadMaterialChangePreventsPrematureConsentFinish() {
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("confirm-read-log-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let recorder = TurnTraceRecorder(turnLog: log)
+        let coordinator = TurnFinalizationCoordinator(turnLog: log, recorder: recorder)
+
+        let engine = TurnEngine(
+            thoughtPrefix: "thought-confirm",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 0
+        )
+        var prev = obs(markdown: "Waiting for Git app", stop: true, completion: .streaming, bytes: 19)
+        prev.hasToolConsentBlock = true
+        prev.goalStatus = .blocked
+        let readyOut = engine.process(TurnEngineInput(observation: prev, obsSeq: 1, now: 1.0))
+        XCTAssertTrue(readyOut.readyToFinish)
+        XCTAssertEqual(readyOut.because, TurnEngine.unresolvedConsentBlockReason)
+
+        // Case 1: finalSample gains a pendingActionCard -> continuePolling without finishing.
+        var withCard = prev
+        withCard.pendingActionCard = DecodedActionCard(cardID: "http://googleusercontent.com/action_card_content/confirm")
+        var permissions = PermissionGate()
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let cardStep = coordinator.confirmAndFinalize(
+            previousSample: prev,
+            finalSample: withCard,
+            finalNow: 1.1,
+            engine: engine,
+            trace: trace,
+            turnId: "t-confirm",
+            obsSeq: 2,
+            control: TurnControl(),
+            permissions: &permissions,
+            dispatch: { _ in },
+            finishClientCancel: { .stop("cancelled") },
+            finishEnded: { _ in .stop("end_turn") }
+        )
+        if case .continuePolling = cardStep {
+            XCTAssertNotEqual(engine.phase, .complete)
+        } else {
+            TestLog.fail("expected continuePolling when pendingActionCard appears during confirm-read")
+        }
+
+        // Case 2: finalSample has a material change (webSources / dbCompletion) with grace=0 ->
+        // engine.finish must NOT be called before continuePolling.
+        var changed = prev
+        changed.webSources = [DecodedWebSource(title: "Docs", url: "https://example.com", dedupKey: "ws-1")]
+        changed.dbCompletion = .complete
+        var dispatchedEvents: [TurnEvent] = []
+        let changeStep = coordinator.confirmAndFinalize(
+            previousSample: prev,
+            finalSample: changed,
+            finalNow: 1.2,
+            engine: engine,
+            trace: trace,
+            turnId: "t-confirm",
+            obsSeq: 3,
+            control: TurnControl(),
+            permissions: &permissions,
+            dispatch: { dispatchedEvents.append(contentsOf: $0.events) },
+            finishClientCancel: { .stop("cancelled") },
+            finishEnded: { _ in .stop("end_turn") }
+        )
+        if case .continuePolling = changeStep {
+            XCTAssertNotEqual(engine.phase, .complete)
+            XCTAssertFalse(dispatchedEvents.contains {
+                if case .turnEnded = $0 { return true }
+                return false
+            })
+        } else {
+            TestLog.fail("expected continuePolling when finalSample changes during confirm-read")
+        }
+    }
+
+    func testFallbackToolCallFailurePreservesIDTitleAndShowsFailureReason() {
+        let engine = TurnEngine(
+            thoughtPrefix: "thought-fallback",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 1.0
+        )
+        let presenter = BaseTurnPresenter(turnTag: "fallback")
+        let fallbackCall = DecodedToolCall(
+            toolCallId: "",
+            toolExecutionId: "",
+            name: "git_status",
+            summary: "Check status",
+            explanation: "Check status"
+        )
+        var blocked = obs(markdown: "Waiting for Git app", stop: true, completion: .streaming, bytes: 19)
+        blocked.hasToolConsentBlock = true
+        blocked.goalStatus = .blocked
+        blocked.remyToolCalls = [fallbackCall]
+
+        let out1 = engine.process(TurnEngineInput(observation: blocked, obsSeq: 1, now: 1.0))
+        let presented1 = presenter.present(out1.events, obsSeq: 1)
+        var startID = ""
+        var startTitle = ""
+        for event in presented1.events {
+            if case .toolCall(let id, let title, _, let status, false, _, _, _) = event, status == "in_progress" {
+                startID = id
+                startTitle = title
+            }
+        }
+        XCTAssertTrue(startID.hasPrefix("fallback:"), startID)
+        XCTAssertEqual(startTitle, "Check status")
+
+        _ = engine.process(TurnEngineInput(observation: blocked, obsSeq: 2, now: 2.5))
+        let finished = engine.finish(TurnEngineInput(observation: blocked, obsSeq: 3, now: 2.6, commitFinal: true))
+        let presented2 = presenter.present(finished.events, obsSeq: 3)
+        var endID = ""
+        var endTitle = ""
+        var endRawInput: [String: String] = [:]
+        var endContent: String?
+        for event in presented2.events {
+            if case .toolCall(let id, let title, _, let status, true, let rawInput, let contentText, _) = event,
+               status == "failed" {
+                endID = id
+                endTitle = title
+                endRawInput = rawInput
+                endContent = contentText
+            }
+        }
+        XCTAssertEqual(endID, startID)
+        XCTAssertEqual(endTitle, startTitle)
+        XCTAssertEqual(endRawInput["failureReason"], TurnEngine.unresolvedConsentToolFailureReason)
+        XCTAssertTrue(endContent?.contains(TurnEngine.unresolvedConsentToolFailureReason) ?? false)
+    }
+
+    func testMixedOpenAndCompletedToolsIdempotentFinishAndTimeout() {
+        let engine = TurnEngine(
+            thoughtPrefix: "thought-mixed",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 2.0
+        )
+        let doneCall = DecodedToolCall(toolCallId: "tc-done", name: "read_file", summary: "Read file")
+        var step1 = obs(markdown: "Read done.", stop: true, completion: .streaming, bytes: 10)
+        step1.remyToolCalls = [doneCall]
+        step1.goalStatus = .running
+        let out1 = engine.process(TurnEngineInput(observation: step1, obsSeq: 1, now: 1.0))
+        XCTAssertTrue(out1.events.contains {
+            if case .toolCall(let call, true, "completed", _, _) = $0 { return call.toolCallId == "tc-done" }
+            return false
+        })
+
+        let openA = DecodedToolCall(toolCallId: "tc-open-a", name: "git_status", summary: "Git status")
+        let openB = DecodedToolCall(toolCallId: "tc-open-b", name: "git_diff", summary: "Git diff")
+        var step2 = obs(markdown: "Read done.", stop: true, completion: .streaming, bytes: 10)
+        step2.remyToolCalls = [doneCall, openA, openB]
+        step2.hasToolConsentBlock = true
+        step2.goalStatus = .blocked
+        _ = engine.process(TurnEngineInput(observation: step2, obsSeq: 2, now: 2.0))
+        _ = engine.process(TurnEngineInput(observation: step2, obsSeq: 3, now: 4.5))
+
+        let finished = engine.finish(TurnEngineInput(observation: step2, obsSeq: 4, now: 4.6, commitFinal: true))
+        let failedIDs = finished.events.compactMap { event -> String? in
+            if case .toolCall(let call, true, "failed", _, _) = event { return call.toolCallId }
+            return nil
+        }
+        XCTAssertEqual(Set(failedIDs), Set(["tc-open-a", "tc-open-b"]))
+        XCTAssertFalse(failedIDs.contains("tc-done"))
+
+        // Duplicate finish is idempotent (no duplicate turnEnded).
+        let again = engine.finish(TurnEngineInput(observation: step2, obsSeq: 5, now: 4.7, commitFinal: true))
+        XCTAssertEqual(again.phase, .complete)
+        XCTAssertFalse(again.events.contains { if case .turnEnded = $0 { return true }; return false })
+
+        // Timeout during grace marks open tools failed and ends with timeout.
+        let timeoutEngine = TurnEngine(
+            thoughtPrefix: "thought-timeout",
+            dbSettle: 0,
+            dbCompleteSettle: 0,
+            unresolvedConsentGrace: 10.0
+        )
+        _ = timeoutEngine.process(TurnEngineInput(observation: step2, obsSeq: 1, now: 1.0))
+        let timedOut = timeoutEngine.markFailed(reason: "timeout")
+        XCTAssertEqual(timedOut.phase, .failed)
+        XCTAssertTrue(timedOut.events.contains {
+            if case .turnEnded(let reason) = $0 { return reason == "timeout" }
+            return false
+        })
+        let timeoutFailedIDs = timedOut.events.compactMap { event -> String? in
+            if case .toolCall(let call, true, "failed", _, _) = event { return call.toolCallId }
+            return nil
+        }
+        XCTAssertEqual(Set(timeoutFailedIDs), Set(["tc-done", "tc-open-a", "tc-open-b"]))
+    }
+
+    func testHostLevelConsentSkipsPermissionRequestAndPassesThroughReply() {
+        let neutralApproval = ApprovalRequest(
+            kind: "tool",
+            title: "Action",
+            target: "Tool",
+            identity: "db-action-card:f13:neutral_4",
+            stableIdentity: "db-action-card:f13:neutral_4",
+            allowLabel: "OK",
+            denyLabel: "Dismiss",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 4,
+            actionSemantics: .showConsentDialog
+        )
+        let driver = HostConsentScriptDriver(
+            approval: neutralApproval,
+            approvalPolls: 2,
+            afterApprovalReply: "Gemini declined and continued normally."
+        )
+        let transport = RecordingPermissionTransport()
+        let outcome = runHostConsentTurn(
+            driver: driver,
+            transport: transport,
+            convergenceTimeout: "12"
+        )
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(transport.permissionRequestCount, 0)
+        XCTAssertEqual(driver.recordedAllows, [false])
+        XCTAssertEqual(driver.stopCalls, 0)
+        let assistantText = transport.recordedMessageText()
+        XCTAssertTrue(assistantText.contains("Gemini declined and continued normally."), assistantText)
+        XCTAssertFalse(assistantText.contains("需要用户在 Gemini 应用中"))
+    }
+
+    func testHostLevelConsentConvergenceTimeoutEndsCleanlyWithStructuredReason() {
+        let cases: [(UInt64, ToolConsentActionSemantics, String)] = [
+            (4, .showConsentDialog, "requires-user-consent"),
+            (8, .connectExternalApp, "app-connection-required"),
+            (10, .updateSettings, "requires-user-consent"),
+        ]
+        for (field, semantics, expectedReason) in cases {
+            let approval = ApprovalRequest(
+                kind: "tool",
+                title: "Connect Tool",
+                target: "Tool",
+                identity: "db-action-card:f13:timeout_\(field)",
+                stableIdentity: "db-action-card:f13:timeout_\(field)",
+                allowLabel: "Continue",
+                denyLabel: "Not now",
+                allowButtonID: "ToolConsentActionButton_1",
+                denyButtonID: "ToolConsentActionButton_0",
+                allowActionField: field,
+                actionSemantics: semantics
+            )
+            let driver = HostConsentScriptDriver(
+                approval: approval,
+                approvalPolls: .max,
+                toolCalls: [DecodedToolCall(toolCallId: "tc-host-\(field)", name: "git_status", summary: "Git status")]
+            )
+            let transport = RecordingPermissionTransport()
+            let outcome = runHostConsentTurn(
+                driver: driver,
+                transport: transport,
+                convergenceTimeout: "0.08"
+            )
+            XCTAssertNil(outcome.failure)
+            XCTAssertEqual(outcome.stopReason, "end_turn")
+            XCTAssertEqual(transport.permissionRequestCount, 0)
+            XCTAssertEqual(driver.recordedAllows, [false])
+            XCTAssertEqual(driver.stopCalls, 1)
+            XCTAssertTrue(
+                transport.hasFailedToolCall(reasonSubstring: expectedReason),
+                "expected failed tool call with reason \(expectedReason)"
+            )
+        }
+    }
+
+    func testUnexpectedSecondaryDialogCancelNotFoundConvergesWithoutRetry() {
+        let inTaskApproval = ApprovalRequest(
+            kind: "tool",
+            title: "Run Action",
+            target: "Tool",
+            identity: "db-action-card:f13:unexpected_dialog",
+            stableIdentity: "db-action-card:f13:unexpected_dialog",
+            allowLabel: "Allow",
+            denyLabel: "Cancel",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: nil,
+            actionSemantics: .inTaskTool
+        )
+        let driver = HostConsentScriptDriver(
+            approval: inTaskApproval,
+            approvalPolls: .max,
+            toolCalls: [DecodedToolCall(toolCallId: "tc-unexpected", name: "git_status", summary: "Git status")]
+        )
+        driver.resolveResult = ToolCardResolveResult(
+            ok: true,
+            reason: "ok",
+            secondaryDialogOutcome: .unexpectedDialogCancelNotFound
+        )
+        let transport = RecordingPermissionTransport()
+        let outcome = runHostConsentTurn(
+            driver: driver,
+            transport: transport,
+            convergenceTimeout: "0.08"
+        )
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.recordedAllows, [true])
+        XCTAssertEqual(driver.stopCalls, 1)
+        XCTAssertTrue(transport.hasFailedToolCall(reasonSubstring: "requires-user-consent"))
+        let notice = transport.recordedMessageText()
+        XCTAssertTrue(notice.contains("未自动点击任何按钮"), notice)
+        XCTAssertFalse(notice.contains("已拒绝自动授权"), notice)
+    }
+
+    func testSameApprovalNewReplyTextDoesNotClearConvergenceAndSettlesCleanly() {
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Run Action",
+            target: "Tool",
+            identity: "db-action-card:f13:same_card_new_text",
+            stableIdentity: "db-action-card:f13:same_card_new_text",
+            allowLabel: "Allow",
+            denyLabel: "Cancel",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: nil,
+            actionSemantics: .inTaskTool
+        )
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("b1-conv-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let recorder = TurnTraceRecorder(turnLog: log)
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let driver = HostConsentScriptDriver(approval: approval, approvalPolls: .max)
+        let transport = RecordingPermissionTransport()
+        let flow = TurnPermissionFlow(driver: driver, transport: transport, turnLog: log, recorder: recorder)
+
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        let control = TurnControl()
+        var settledConvergence: PostClickConvergence?
+
+        let firstSample = TurnObservation(
+            thoughtText: "",
+            markdown: "partial",
+            stopVisible: true,
+            byteSize: 7,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .streaming,
+            goalStatus: .blocked
+        )
+        let step1 = flow.handleApprovalPoll(
+            approval: approval,
+            sample: firstSample,
+            sessionId: "s-b1",
+            chatUUID: "c-b1",
+            turnId: "t-b1",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: control,
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) },
+            finishConvergenceTimeout: { conv in
+                settledConvergence = conv
+                return .stop("end_turn")
+            }
+        )
+        if case .continueLoop = step1 {} else {
+            TestLog.fail("expected continueLoop after initial approval click")
+        }
+        XCTAssertNotNil(approvalClick.convergence)
+        XCTAssertFalse(approvalClick.convergence?.hasObservedNewReply ?? true)
+
+        var updatedSample = firstSample
+        updatedSample.markdown = "Gemini declined inline."
+        updatedSample.byteSize = updatedSample.markdown.count
+        let step2 = flow.handleApprovalPoll(
+            approval: approval,
+            sample: updatedSample,
+            sessionId: "s-b1",
+            chatUUID: "c-b1",
+            turnId: "t-b1",
+            obsSeq: 2,
+            turnDeadline: nil,
+            trace: trace,
+            control: control,
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) },
+            finishConvergenceTimeout: { conv in
+                settledConvergence = conv
+                return .stop("end_turn")
+            }
+        )
+        if case .continueLoop = step2 {} else {
+            TestLog.fail("expected continueLoop when same approval gets new reply text")
+        }
+        XCTAssertNotNil(approvalClick.convergence, "convergence must not be cleared while approval is still active")
+        XCTAssertTrue(approvalClick.convergence?.hasObservedNewReply ?? false)
+        XCTAssertEqual(approvalClick.convergence?.baselineMarkdown, "Gemini declined inline.")
+
+        // Once convergence timeout elapses with no further text, it settles via finishConvergenceTimeout
+        // with hasObservedNewReply == true so TurnExecutor ends cleanly without an error notice.
+        let step3 = flow.handleApprovalPoll(
+            approval: approval,
+            sample: updatedSample,
+            sessionId: "s-b1",
+            chatUUID: "c-b1",
+            turnId: "t-b1",
+            obsSeq: 3,
+            turnDeadline: nil,
+            trace: trace,
+            control: control,
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 0.0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) },
+            finishConvergenceTimeout: { conv in
+                settledConvergence = conv
+                return .stop("end_turn")
+            }
+        )
+        if case .finish = step3 {} else {
+            TestLog.fail("expected finish after convergence timeout on stalled approval")
+        }
+        XCTAssertNil(approvalClick.convergence)
+        XCTAssertTrue(settledConvergence?.hasObservedNewReply ?? false)
+    }
+
+    func testNormalSuccessClickStuckBlockedConvergesAndTimesOut() {
+        let inTaskApproval = ApprovalRequest(
+            kind: "tool",
+            title: "Run Tool",
+            target: "Tool",
+            identity: "db-action-card:f13:normal_stuck_blocked",
+            stableIdentity: "db-action-card:f13:normal_stuck_blocked",
+            allowLabel: "Allow",
+            denyLabel: "Cancel",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: nil,
+            actionSemantics: .inTaskTool
+        )
+        let driver = HostConsentScriptDriver(
+            approval: inTaskApproval,
+            approvalPolls: .max,
+            toolCalls: [DecodedToolCall(toolCallId: "tc-normal-stuck", name: "git_status", summary: "Git status")]
+        )
+        driver.resolveResult = .success
+        let transport = RecordingPermissionTransport()
+        let outcome = runHostConsentTurn(
+            driver: driver,
+            transport: transport,
+            convergenceTimeout: "0.08"
+        )
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.recordedAllows, [true])
+        XCTAssertEqual(driver.stopCalls, 1)
+        XCTAssertTrue(transport.hasFailedToolCall(reasonSubstring: "permission-not-converged"))
+        let notice = transport.recordedMessageText()
+        XCTAssertTrue(notice.contains("仍停留在等待确认状态"), notice)
+    }
+
+    func testCrossCardSwitchClearsOldConvergenceAndRetry() {
+        let approvalA = ApprovalRequest(
+            kind: "tool",
+            title: "Card A",
+            target: "ToolA",
+            identity: "db-action-card:f13:card_a",
+            stableIdentity: "db-action-card:f13:card_a",
+            allowLabel: "Allow",
+            denyLabel: "Cancel",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: nil,
+            actionSemantics: .inTaskTool
+        )
+        let approvalB = ApprovalRequest(
+            kind: "tool",
+            title: "Card B",
+            target: "ToolB",
+            identity: "db-action-card:f13:card_b",
+            stableIdentity: "db-action-card:f13:card_b",
+            allowLabel: "Allow",
+            denyLabel: "Cancel",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: nil,
+            actionSemantics: .inTaskTool
+        )
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("cross-card-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let recorder = TurnTraceRecorder(turnLog: log)
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let driver = HostConsentScriptDriver(approval: approvalA, approvalPolls: .max)
+        let transport = RecordingPermissionTransport()
+        let flow = TurnPermissionFlow(driver: driver, transport: transport, turnLog: log, recorder: recorder)
+
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        let control = TurnControl()
+
+        let sampleA = TurnObservation(
+            thoughtText: "",
+            markdown: "partial A",
+            stopVisible: true,
+            byteSize: 9,
+            approval: approvalA,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .streaming,
+            goalStatus: .blocked
+        )
+        _ = flow.handleApprovalPoll(
+            approval: approvalA,
+            sample: sampleA,
+            sessionId: "s-cross",
+            chatUUID: "c-cross",
+            turnId: "t-cross",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: control,
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        XCTAssertEqual(approvalClick.convergence?.dedupKey, approvalA.dedupKey)
+        // Seed a stale retry tracker for card A to ensure claiming card B clears both retry and convergence.
+        approvalClick.recordFirstClickFailure(approval: approvalA, allow: true, now: 1)
+        XCTAssertEqual(approvalClick.retry?.dedupKey, approvalA.dedupKey)
+
+        // Immediately switch to card B with no nil-approval poll in between.
+        let sampleB = TurnObservation(
+            thoughtText: "",
+            markdown: "partial B",
+            stopVisible: true,
+            byteSize: 9,
+            approval: approvalB,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .streaming,
+            goalStatus: .blocked
+        )
+        driver.resolveResult = .failure("card-not-found:s0/c0/o0")
+        _ = flow.handleApprovalPoll(
+            approval: approvalB,
+            sample: sampleB,
+            sessionId: "s-cross",
+            chatUUID: "c-cross",
+            turnId: "t-cross",
+            obsSeq: 2,
+            turnDeadline: nil,
+            trace: trace,
+            control: control,
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        XCTAssertEqual(transport.permissionRequestCount, 2, "card B must be claimed cleanly")
+        XCTAssertNil(approvalClick.convergence, "old convergence from card A must be cleared when switching to card B")
+        XCTAssertEqual(approvalClick.retry?.dedupKey, approvalB.dedupKey, "retry must belong to card B, not card A")
+    }
+
+    func testPermissionConvergenceTimeoutBoundaries() {
+        let key = "GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT"
+        let def = RuntimeConfig.defaultPermissionConvergenceTimeout
+        XCTAssertEqual(RuntimeConfig.permissionConvergenceTimeout(environment: [:]), def)
+        XCTAssertEqual(RuntimeConfig.permissionConvergenceTimeout(environment: [key: ""]), def)
+        XCTAssertEqual(RuntimeConfig.permissionConvergenceTimeout(environment: [key: "0"]), 0)
+        XCTAssertEqual(RuntimeConfig.permissionConvergenceTimeout(environment: [key: "2.5"]), 2.5)
+        XCTAssertEqual(RuntimeConfig.permissionConvergenceTimeout(environment: [key: "-1"]), def)
+        XCTAssertEqual(RuntimeConfig.permissionConvergenceTimeout(environment: [key: "abc"]), def)
+        XCTAssertEqual(RuntimeConfig.permissionConvergenceTimeout(environment: [key: "nan"]), def)
+        XCTAssertEqual(RuntimeConfig.permissionConvergenceTimeout(environment: [key: "inf"]), def)
+    }
+
+    func testDefensiveCancelledUnexpectedDialogEndToEnd() {
+        let inTaskApproval = ApprovalRequest(
+            kind: "tool",
+            title: "Run Action",
+            target: "Tool",
+            identity: "db-action-card:f13:defensive_cancel_e2e",
+            stableIdentity: "db-action-card:f13:defensive_cancel_e2e",
+            allowLabel: "Allow",
+            denyLabel: "Cancel",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: nil,
+            actionSemantics: .inTaskTool
+        )
+        let driver = HostConsentScriptDriver(
+            approval: inTaskApproval,
+            approvalPolls: .max,
+            toolCalls: [DecodedToolCall(toolCallId: "tc-defensive-cancel", name: "git_status", summary: "Git status")]
+        )
+        driver.resolveResult = ToolCardResolveResult(
+            ok: true,
+            reason: "ok",
+            secondaryDialogOutcome: .defensiveCancelledUnexpectedDialog(viaIdentifier: true)
+        )
+        let transport = RecordingPermissionTransport()
+        let outcome = runHostConsentTurn(
+            driver: driver,
+            transport: transport,
+            convergenceTimeout: "0.08"
+        )
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.recordedAllows, [true])
+        XCTAssertEqual(driver.stopCalls, 1)
+        XCTAssertTrue(transport.hasFailedToolCall(reasonSubstring: "requires-user-consent"))
+        let notice = transport.recordedMessageText()
+        XCTAssertTrue(notice.contains("已自动点击取消"), notice)
+    }
+
+    func testPostClickReplySettledEndToEndWithActiveApproval() {
+        let hostApproval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git",
+            target: "Git",
+            identity: "db-action-card:f13:b1_active_approval_reply",
+            stableIdentity: "db-action-card:f13:b1_active_approval_reply",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 8,
+            actionSemantics: .connectExternalApp
+        )
+        let driver = HostConsentScriptDriver(
+            approval: hostApproval,
+            approvalPolls: .max,
+            toolCalls: [DecodedToolCall(toolCallId: "tc-b1-git", name: "git_status", summary: "Git status")],
+            markdownAfterFirstPoll: "Git is not connected; I will continue without Git tools."
+        )
+        driver.stopVisibleWhileApproved = false
+        let transport = RecordingPermissionTransport()
+        let outcome = runHostConsentTurn(
+            driver: driver,
+            transport: transport,
+            convergenceTimeout: "0.08"
+        )
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(transport.permissionRequestCount, 0)
+        XCTAssertEqual(driver.recordedAllows, [false])
+        XCTAssertEqual(driver.stopCalls, 0, "should not call stopConversation when stopVisible is false")
+        let assistantText = transport.recordedMessageText()
+        XCTAssertTrue(assistantText.contains("Git is not connected; I will continue without Git tools."), assistantText)
+        XCTAssertFalse(assistantText.contains("未收到后续回复"), assistantText)
+        XCTAssertFalse(assistantText.contains("请在 Gemini 应用中"), assistantText)
+        XCTAssertTrue(
+            transport.hasFailedToolCall(reasonSubstring: "app-connection-required"),
+            "open tool call must be closed as failed instead of remaining in_progress"
+        )
+    }
+
+    func testHostLevelDenyRetryKeepsAllowFalseAndSkipsPermissionRequest() {
+        let hostApproval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git",
+            target: "Git",
+            identity: "db-action-card:f13:deny_retry_8",
+            stableIdentity: "db-action-card:f13:deny_retry_8",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 8,
+            actionSemantics: .connectExternalApp
+        )
+        let driver = HostConsentScriptDriver(
+            approval: hostApproval,
+            approvalPolls: 3,
+            afterApprovalReply: "Declined after retry."
+        )
+        driver.resolveScript = { callNumber in
+            callNumber == 1 ? .failure("card-not-found:s0/c0/o0") : .success
+        }
+        let transport = RecordingPermissionTransport()
+        let outcome = runHostConsentTurn(
+            driver: driver,
+            transport: transport,
+            convergenceTimeout: "12"
+        )
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(transport.permissionRequestCount, 0)
+        XCTAssertEqual(driver.recordedAllows, [false, false])
+        XCTAssertEqual(driver.stopCalls, 0)
+        let assistantText = transport.recordedMessageText()
+        XCTAssertTrue(assistantText.contains("Declined after retry."), assistantText)
+    }
+
+    func testUnexpectedDialogUntouchedConvergesAndTimesOut() {
+        let inTaskApproval = ApprovalRequest(
+            kind: "tool",
+            title: "Run Action",
+            target: "Tool",
+            identity: "db-action-card:f13:unexpected_untouched",
+            stableIdentity: "db-action-card:f13:unexpected_untouched",
+            allowLabel: "Allow",
+            denyLabel: "Cancel",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: nil,
+            actionSemantics: .inTaskTool
+        )
+        let driver = HostConsentScriptDriver(
+            approval: inTaskApproval,
+            approvalPolls: .max,
+            toolCalls: [DecodedToolCall(toolCallId: "tc-untouched", name: "git_status", summary: "Git status")]
+        )
+        driver.resolveResult = ToolCardResolveResult(
+            ok: true,
+            reason: "ok",
+            secondaryDialogOutcome: .unexpectedDialogUntouched
+        )
+        let transport = RecordingPermissionTransport()
+        let outcome = runHostConsentTurn(
+            driver: driver,
+            transport: transport,
+            convergenceTimeout: "0.08"
+        )
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.recordedAllows, [true])
+        XCTAssertEqual(driver.stopCalls, 1)
+        XCTAssertTrue(transport.hasFailedToolCall(reasonSubstring: "requires-user-consent"))
+        let notice = transport.recordedMessageText()
+        XCTAssertTrue(notice.contains("自动取消未生效"), notice)
+    }
+
+    func testTurnTraceRecorderLogsRedactedPermissionClickFields() {
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("trace-click-audit-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let logFile = URL(fileURLWithPath: logDir).appendingPathComponent("turn.log").path
+        let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: logDir)
+        let recorder = TurnTraceRecorder(turnLog: log)
+        let resolve = ToolCardResolveResult(
+            ok: true,
+            reason: "ok",
+            secondaryDialogOutcome: .defensiveCancelledUnexpectedDialog(viaIdentifier: true),
+            secondaryChecked: true,
+            allowActionField: 8,
+            actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            clickedButtonID: "ToolConsentActionButton_0",
+            clickedMatchPriority: 4
+        )
+        recorder.logPermissionClick(
+            allow: false,
+            resolve: resolve,
+            turnId: "t-audit",
+            obsSeq: 3,
+            decisionOverride: "deny-host-consent"
+        )
+        let content = (try? String(contentsOfFile: logFile, encoding: .utf8)) ?? ""
+        XCTAssertTrue(content.contains("decision=deny-host-consent"), content)
+        XCTAssertTrue(content.contains("actionField=8"), content)
+        XCTAssertTrue(content.contains("semantics=connectExternalApp"), content)
+        XCTAssertTrue(content.contains("buttonID=ToolConsentActionButton_0"), content)
+        XCTAssertTrue(content.contains("matchPrio=4"), content)
+        XCTAssertTrue(content.contains("allow=0"), content)
+        XCTAssertTrue(content.contains("secondary=defensive-cancel-id"), content)
+        XCTAssertTrue(content.contains("secondaryChecked=1"), content)
+
+        recorder.logPostClickProbe(
+            probe: PostClickAXProbe(
+                cardState: .declined,
+                stopVisibleAX: false,
+                secondaryDialogOutcome: .none,
+                secondaryChecked: true
+            ),
+            turnId: "t-audit",
+            obsSeq: 4
+        )
+        let afterProbe = (try? String(contentsOfFile: logFile, encoding: .utf8)) ?? ""
+        XCTAssertTrue(afterProbe.contains("postClickCard=declined"), afterProbe)
+        XCTAssertTrue(afterProbe.contains("postClickStopAX=0"), afterProbe)
+    }
+
+    func testHostLevelDenyBlindIDBlockedDoesNotRetryInfinitely() {
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git",
+            target: "Git",
+            identity: "db-action-card:f13:blind_id",
+            stableIdentity: "db-action-card:f13:blind_id",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 8,
+            actionSemantics: .connectExternalApp
+        )
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 5)
+        driver.resolveScript = { _ in
+            ToolCardResolveResult(
+                ok: false,
+                reason: "host-level-deny-blind-id-blocked",
+                allowActionField: 8,
+                actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+                clickedButtonID: "ToolConsentActionButton_0",
+                clickedMatchPriority: 2
+            )
+        }
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("blind-id-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let transport = RecordingPermissionTransport()
+        let recorder = TurnTraceRecorder(turnLog: log)
+        let flow = TurnPermissionFlow(driver: driver, transport: transport, turnLog: log, recorder: recorder)
+        let sample = TurnObservation(
+            thoughtText: "",
+            markdown: "waiting",
+            stopVisible: true,
+            byteSize: 7,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .streaming
+        )
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .production)
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        var failureMessage: String?
+        let step = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s-blind",
+            chatUUID: "c-blind",
+            turnId: "t-blind",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { msg in
+                failureMessage = msg
+                return .failure(msg)
+            }
+        )
+        guard case .finish(let outcome) = step else {
+            return XCTFail("expected immediate non-retryable failure")
+        }
+        XCTAssertEqual(driver.resolveCallCount, 1)
+        XCTAssertEqual(transport.permissionRequestCount, 0)
+        XCTAssertEqual(outcome.failure, failureMessage)
+        XCTAssertTrue(failureMessage?.contains("host-level-deny-blind-id-blocked") == true)
+    }
+
+    func testHostLevelDenyPostClickAXDeclinedFastSettles() {
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git",
+            target: "Git",
+            identity: "db-action-card:f13:fast_settle",
+            stableIdentity: "db-action-card:f13:fast_settle",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 8,
+            actionSemantics: .connectExternalApp
+        )
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 5)
+        driver.resolveScript = { _ in
+            ToolCardResolveResult(
+                ok: true,
+                reason: "ok",
+                secondaryDialogOutcome: .none,
+                secondaryChecked: true,
+                allowActionField: 8,
+                actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+                clickedButtonID: "ToolConsentActionButton_0",
+                clickedMatchPriority: 4
+            )
+        }
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("fast-settle-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let logFile = URL(fileURLWithPath: logDir).appendingPathComponent("turn.log").path
+        let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: logDir)
+        let transport = RecordingPermissionTransport()
+        let recorder = TurnTraceRecorder(turnLog: log)
+        let flow = TurnPermissionFlow(
+            driver: driver,
+            transport: transport,
+            turnLog: log,
+            recorder: recorder,
+            probePostClick: { _, _ in
+                PostClickAXProbe(cardState: .declined, stopVisibleAX: false, secondaryDialogOutcome: .none, secondaryChecked: true)
+            }
+        )
+        let sample = TurnObservation(
+            thoughtText: "",
+            markdown: "waiting",
+            stopVisible: true,
+            byteSize: 7,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .streaming
+        )
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+
+        // First poll: claims host-level approval and clicks deny.
+        let first = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s-fast",
+            chatUUID: "c-fast",
+            turnId: "t-fast",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            fastSettleCalmPeriod: 0.05,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        if case .finish = first {
+            return XCTFail("should not finish on initial click poll")
+        }
+
+        // Second poll starts the calm timer; third poll after calm period finishes immediately without waiting 12s.
+        var settledConvergence: PostClickConvergence?
+        let second = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s-fast",
+            chatUUID: "c-fast",
+            turnId: "t-fast",
+            obsSeq: 2,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            fastSettleCalmPeriod: 0.05,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) },
+            finishConvergenceTimeout: { conv in
+                settledConvergence = conv
+                return .stop("end_turn")
+            }
+        )
+        if case .finish = second {
+            return XCTFail("should wait for calm period before fast-settling")
+        }
+        Thread.sleep(forTimeInterval: 0.07)
+        let third = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s-fast",
+            chatUUID: "c-fast",
+            turnId: "t-fast",
+            obsSeq: 3,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            fastSettleCalmPeriod: 0.05,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) },
+            finishConvergenceTimeout: { conv in
+                settledConvergence = conv
+                return .stop("end_turn")
+            }
+        )
+        guard case .finish(let outcome) = third else {
+            return XCTFail("expected fast-settle finish after calm period")
+        }
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(settledConvergence?.lastPostClickCardState, .declined)
+        XCTAssertEqual(settledConvergence?.lastPostClickStopAX, false)
+        let content = (try? String(contentsOfFile: logFile, encoding: .utf8)) ?? ""
+        XCTAssertTrue(content.contains("postClickCard=declined"), content)
+        XCTAssertTrue(content.contains("postClickStopAX=0"), content)
+    }
+
+    func testHostLevelDenyPostClickAXStopVisibleWaitsForReply() {
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git",
+            target: "Git",
+            identity: "db-action-card:f13:stop_visible",
+            stableIdentity: "db-action-card:f13:stop_visible",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 8,
+            actionSemantics: .connectExternalApp
+        )
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 5)
+        driver.resolveScript = { _ in
+            ToolCardResolveResult(
+                ok: true,
+                reason: "ok",
+                secondaryDialogOutcome: .none,
+                secondaryChecked: true,
+                allowActionField: 8,
+                actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+                clickedButtonID: "ToolConsentActionButton_0",
+                clickedMatchPriority: 4
+            )
+        }
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("stop-visible-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let transport = RecordingPermissionTransport()
+        let recorder = TurnTraceRecorder(turnLog: log)
+        let flow = TurnPermissionFlow(
+            driver: driver,
+            transport: transport,
+            turnLog: log,
+            recorder: recorder,
+            probePostClick: { _, _ in
+                PostClickAXProbe(cardState: .gone, stopVisibleAX: true, secondaryDialogOutcome: .none, secondaryChecked: true)
+            }
+        )
+        let waitingSample = TurnObservation(
+            thoughtText: "",
+            markdown: "waiting",
+            stopVisible: true,
+            byteSize: 7,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .streaming
+        )
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+
+        _ = flow.handleApprovalPoll(
+            approval: approval,
+            sample: waitingSample,
+            sessionId: "s-stop",
+            chatUUID: "c-stop",
+            turnId: "t-stop",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            fastSettleCalmPeriod: 0.0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        let second = flow.handleApprovalPoll(
+            approval: approval,
+            sample: waitingSample,
+            sessionId: "s-stop",
+            chatUUID: "c-stop",
+            turnId: "t-stop",
+            obsSeq: 2,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            fastSettleCalmPeriod: 0.0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        if case .finish = second {
+            return XCTFail("must not fast-settle while real AX Stop is still visible")
+        }
+        XCTAssertEqual(approvalClick.convergence?.lastPostClickCardState, .gone)
+        XCTAssertEqual(approvalClick.convergence?.lastPostClickStopAX, true)
+        XCTAssertNil(approvalClick.convergence?.declinedOrGoneSince)
+
+        // When DB delivers new reply text, convergence tracks progress instead of timing out.
+        let replySample = TurnObservation(
+            thoughtText: "",
+            markdown: "Gemini follow-up reply after deny",
+            stopVisible: false,
+            byteSize: 33,
+            approval: approval,
+            blocksFinish: false,
+            replyFromDB: true,
+            dbCompletion: .complete
+        )
+        let third = flow.handleApprovalPoll(
+            approval: approval,
+            sample: replySample,
+            sessionId: "s-stop",
+            chatUUID: "c-stop",
+            turnId: "t-stop",
+            obsSeq: 3,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            fastSettleCalmPeriod: 0.0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        if case .finish = third {
+            return XCTFail("should keep waiting and pass through new reply text")
+        }
+        XCTAssertEqual(approvalClick.convergence?.hasObservedNewReply, true)
+        XCTAssertEqual(approvalClick.convergence?.baselineMarkdown, "Gemini follow-up reply after deny")
+    }
+
+    func testPostClickConvergenceTotalCapAndJitterRegression() {
+        // 1. Pure PostClickConvergence.isTotalCapExceeded / isTimedOut unit checks.
+        let conv = PostClickConvergence(
+            dedupKey: "k-cap",
+            clickedAt: 100.0,
+            startedAt: 100.0,
+            reasonCode: "requires-user-consent",
+            failureDetail: "detail",
+            noticeText: "notice",
+            baselineMarkdown: "A",
+            allowActionField: 8,
+            semantics: ToolConsentActionSemantics.connectExternalApp.rawValue
+        )
+        // timeout == 0 must NOT trip totalCap before 60s has elapsed.
+        XCTAssertFalse(conv.isTotalCapExceeded(at: 100.0, timeout: 0.0))
+        XCTAssertFalse(conv.isTotalCapExceeded(at: 159.9, timeout: 0.0))
+        XCTAssertTrue(conv.isTotalCapExceeded(at: 160.0, timeout: 0.0))
+        // totalCap scales as max(timeout * 4, 60.0) when timeout > 15s.
+        XCTAssertFalse(conv.isTotalCapExceeded(at: 179.9, timeout: 20.0))
+        XCTAssertTrue(conv.isTotalCapExceeded(at: 180.0, timeout: 20.0))
+        // Even if clickedAt was refreshed to `now`, isTimedOut still triggers once startedAt hits totalCap.
+        var refreshed = conv
+        refreshed.clickedAt = 160.0
+        XCTAssertTrue(refreshed.isTimedOut(at: 160.0, timeout: 12.0))
+        refreshed.clickedAt = 159.0
+        XCTAssertFalse(refreshed.isTimedOut(at: 159.0, timeout: 12.0))
+
+        // 2. Regression: per-poll markdown jitter ("A" <-> "B") must still hit totalCap in TurnPermissionFlow.
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git",
+            target: "Git",
+            identity: "db-action-card:f13:jitter_cap",
+            stableIdentity: "db-action-card:f13:jitter_cap",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 8,
+            actionSemantics: .connectExternalApp
+        )
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("jitter-cap-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let recorder = TurnTraceRecorder(turnLog: log)
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let driver = HostConsentScriptDriver(approval: approval, approvalPolls: .max)
+        let transport = RecordingPermissionTransport()
+        let flow = TurnPermissionFlow(driver: driver, transport: transport, turnLog: log, recorder: recorder)
+
+        var permissions = PermissionGate()
+        _ = permissions.claim(approval)
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        let now = Date().timeIntervalSince1970
+        approvalClick.beginConvergence(PostClickConvergence(
+            dedupKey: approval.dedupKey,
+            clickedAt: now,
+            startedAt: now,
+            reasonCode: "app-connection-required",
+            failureDetail: "detail",
+            noticeText: "notice",
+            baselineMarkdown: "A",
+            allowActionField: 8,
+            semantics: ToolConsentActionSemantics.connectExternalApp.rawValue
+        ))
+
+        let sampleB = TurnObservation(
+            thoughtText: "",
+            markdown: "B",
+            stopVisible: true,
+            byteSize: 1,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .streaming,
+            goalStatus: .blocked
+        )
+        var settled: PostClickConvergence?
+        // With fresh startedAt and timeout == 0.0, new reply text must NOT falsely trigger totalCap.
+        let freshStep = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sampleB,
+            sessionId: "s-jitter",
+            chatUUID: "c-jitter",
+            turnId: "t-jitter",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 0.0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) },
+            finishConvergenceTimeout: { conv in
+                settled = conv
+                return .stop("end_turn")
+            }
+        )
+        if case .continueLoop = freshStep {} else {
+            TestLog.fail("expected continueLoop when startedAt is fresh even if timeout == 0")
+        }
+        XCTAssertNotNil(approvalClick.convergence)
+        XCTAssertNil(settled)
+        XCTAssertTrue(approvalClick.convergence?.hasObservedNewReply ?? false)
+        XCTAssertEqual(approvalClick.convergence?.baselineMarkdown, "B")
+
+        // Backdate startedAt past the 60s total cap while keeping clickedAt fresh; jitter to "A" must finish.
+        var aged = approvalClick.convergence!
+        aged.startedAt = now - 61.0
+        aged.clickedAt = now
+        approvalClick.convergence = aged
+        var sampleA = sampleB
+        sampleA.markdown = "A"
+        let cappedStep = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sampleA,
+            sessionId: "s-jitter",
+            chatUUID: "c-jitter",
+            turnId: "t-jitter",
+            obsSeq: 2,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12.0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) },
+            finishConvergenceTimeout: { conv in
+                settled = conv
+                return .stop("end_turn")
+            }
+        )
+        if case .finish = cappedStep {} else {
+            TestLog.fail("expected finish when totalCap is exceeded during per-poll jitter")
+        }
+        XCTAssertNil(approvalClick.convergence)
+        XCTAssertNotNil(settled)
+        XCTAssertTrue(settled?.hasObservedNewReply ?? false)
+        XCTAssertEqual(settled?.baselineMarkdown, "A")
+    }
+
+    func testHostLevelDenyPostClickAXFastSettleEndToEnd() {
+        let hostApproval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git",
+            target: "Git",
+            identity: "db-action-card:f13:fast_settle_e2e",
+            stableIdentity: "db-action-card:f13:fast_settle_e2e",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 8,
+            actionSemantics: .connectExternalApp
+        )
+        let driver = HostConsentScriptDriver(
+            approval: hostApproval,
+            approvalPolls: .max,
+            toolCalls: [DecodedToolCall(toolCallId: "tc-fast-e2e", name: "git_status", summary: "Git status")]
+        )
+        driver.probePostClickHandler = { _, _ in
+            PostClickAXProbe(
+                cardState: .declined,
+                stopVisibleAX: false,
+                secondaryDialogOutcome: .none,
+                secondaryChecked: true
+            )
+        }
+        let transport = RecordingPermissionTransport()
+        var capturedLog = ""
+        let outcome = runHostConsentTurn(
+            driver: driver,
+            transport: transport,
+            convergenceTimeout: "12",
+            onLog: { capturedLog = $0 }
+        )
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertEqual(transport.permissionRequestCount, 0)
+        XCTAssertEqual(driver.recordedAllows, [false])
+        XCTAssertTrue(capturedLog.contains("postClickCard=declined"), capturedLog)
+        XCTAssertTrue(capturedLog.contains("postClickStopAX=0"), capturedLog)
+        XCTAssertTrue(capturedLog.contains("secondary=none"), capturedLog)
+        XCTAssertTrue(capturedLog.contains("settleMode=ax-fast"), capturedLog)
+    }
+
+    func testPostClickConvergenceCalmPeriodReset() {
+        var conv = PostClickConvergence(
+            dedupKey: "k-calm",
+            clickedAt: 10.0,
+            startedAt: 10.0,
+            reasonCode: "app-connection-required",
+            failureDetail: "detail",
+            noticeText: "notice",
+            baselineMarkdown: "waiting",
+            allowActionField: 8,
+            semantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            isHostLevelDeny: true
+        )
+        let declinedProbe = PostClickAXProbe(cardState: .declined, stopVisibleAX: false, secondaryDialogOutcome: .none, secondaryChecked: true)
+        let stopVisibleProbe = PostClickAXProbe(cardState: .gone, stopVisibleAX: true, secondaryDialogOutcome: .none, secondaryChecked: true)
+        let presentProbe = PostClickAXProbe(cardState: .present, stopVisibleAX: false, secondaryDialogOutcome: .none, secondaryChecked: true)
+
+        XCTAssertFalse(conv.recordPostClickProbe(declinedProbe, at: 10.0))
+        XCTAssertEqual(conv.declinedOrGoneSince, 10.0)
+
+        XCTAssertFalse(conv.recordPostClickProbe(stopVisibleProbe, at: 10.8))
+        XCTAssertNil(conv.declinedOrGoneSince)
+        XCTAssertFalse(conv.fastSettled)
+
+        XCTAssertFalse(conv.recordPostClickProbe(declinedProbe, at: 11.0))
+        XCTAssertEqual(conv.declinedOrGoneSince, 11.0)
+
+        XCTAssertFalse(conv.recordPostClickProbe(presentProbe, at: 11.9))
+        XCTAssertNil(conv.declinedOrGoneSince)
+        XCTAssertFalse(conv.fastSettled)
+
+        XCTAssertFalse(conv.recordPostClickProbe(declinedProbe, at: 12.0))
+        XCTAssertEqual(conv.declinedOrGoneSince, 12.0)
+        XCTAssertFalse(conv.recordPostClickProbe(declinedProbe, at: 13.4))
+        XCTAssertTrue(conv.recordPostClickProbe(declinedProbe, at: 13.5))
+        XCTAssertTrue(conv.fastSettled)
+        XCTAssertEqual(conv.settleModeToken(at: 13.5, timeout: 12.0), "ax-fast")
+    }
+
+    func testPostClickProbeSecondaryDialogOutcomes() {
+        var conv = PostClickConvergence(
+            dedupKey: "k-secondary",
+            clickedAt: 10.0,
+            startedAt: 10.0,
+            reasonCode: "app-connection-required",
+            failureDetail: "initial",
+            noticeText: "initial",
+            baselineMarkdown: "waiting",
+            allowActionField: 8,
+            semantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            isHostLevelDeny: true
+        )
+        let declined = PostClickAXProbe(cardState: .declined, stopVisibleAX: false, secondaryDialogOutcome: .none, secondaryChecked: true)
+        XCTAssertFalse(conv.recordPostClickProbe(declined, at: 10.0))
+        XCTAssertEqual(conv.declinedOrGoneSince, 10.0)
+
+        // Even after calm period elapsed, a delayed defensive Cancel resets declinedOrGoneSince and does not settle immediately.
+        let delayedCancel = PostClickAXProbe(
+            cardState: .declined,
+            stopVisibleAX: false,
+            secondaryDialogOutcome: .defensiveCancelledUnexpectedDialog(viaIdentifier: true),
+            secondaryChecked: true
+        )
+        XCTAssertFalse(conv.recordPostClickProbe(delayedCancel, at: 12.0))
+        XCTAssertEqual(conv.declinedOrGoneSince, 12.0)
+        XCTAssertFalse(conv.fastSettled)
+        XCTAssertEqual(conv.lastSecondaryOutcome, .defensiveCancelledUnexpectedDialog(viaIdentifier: true))
+        XCTAssertEqual(conv.reasonCode, "requires-user-consent")
+        XCTAssertTrue(conv.failureDetail.contains("已自动点击取消"), conv.failureDetail)
+        XCTAssertTrue(conv.noticeText.contains("已自动点击取消"), conv.noticeText)
+
+        XCTAssertFalse(conv.recordPostClickProbe(declined, at: 13.0))
+        XCTAssertTrue(conv.recordPostClickProbe(declined, at: 13.5))
+        XCTAssertTrue(conv.fastSettled)
+
+        // unexpectedDialogCancelNotFound updates reasonCode, failureDetail, noticeText, and lastSecondaryOutcome.
+        var notFoundConv = PostClickConvergence(
+            dedupKey: "k-not-found",
+            clickedAt: 10.0,
+            startedAt: 10.0,
+            reasonCode: "app-connection-required",
+            failureDetail: "initial",
+            noticeText: "initial",
+            baselineMarkdown: "waiting",
+            allowActionField: 8,
+            semantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            isHostLevelDeny: true
+        )
+        let cancelNotFound = PostClickAXProbe(
+            cardState: .present,
+            stopVisibleAX: false,
+            secondaryDialogOutcome: .unexpectedDialogCancelNotFound,
+            secondaryChecked: true
+        )
+        XCTAssertFalse(notFoundConv.recordPostClickProbe(cancelNotFound, at: 10.5))
+        XCTAssertEqual(notFoundConv.lastSecondaryOutcome, .unexpectedDialogCancelNotFound)
+        XCTAssertEqual(notFoundConv.reasonCode, "requires-user-consent")
+        XCTAssertTrue(notFoundConv.failureDetail.contains("未找到明确取消按钮"), notFoundConv.failureDetail)
+        XCTAssertTrue(notFoundConv.noticeText.contains("未自动点击任何按钮"), notFoundConv.noticeText)
+
+        // unexpectedDialogUntouched updates failureDetail and noticeText.
+        let untouched = PostClickAXProbe(
+            cardState: .present,
+            stopVisibleAX: false,
+            secondaryDialogOutcome: .unexpectedDialogUntouched,
+            secondaryChecked: true
+        )
+        XCTAssertFalse(notFoundConv.recordPostClickProbe(untouched, at: 10.6))
+        XCTAssertEqual(notFoundConv.lastSecondaryOutcome, .unexpectedDialogUntouched)
+        XCTAssertTrue(notFoundConv.failureDetail.contains("自动取消点击失败"), notFoundConv.failureDetail)
+        XCTAssertTrue(notFoundConv.noticeText.contains("自动取消未生效"), notFoundConv.noticeText)
+    }
+
+    func testMaybeBeginConvergencePreservesInitialSecondaryDialogOutcome() {
+        let hostApproval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git",
+            target: "Git",
+            identity: "db-action-card:f13:initial_secondary",
+            stableIdentity: "db-action-card:f13:initial_secondary",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 8,
+            actionSemantics: .connectExternalApp
+        )
+        let driver = HostConsentScriptDriver(
+            approval: hostApproval,
+            approvalPolls: .max,
+            toolCalls: [DecodedToolCall(toolCallId: "tc-initial-secondary", name: "git_status", summary: "Git status")]
+        )
+        driver.resolveResult = ToolCardResolveResult(
+            ok: true,
+            reason: "ok",
+            secondaryDialogOutcome: .defensiveCancelledUnexpectedDialog(viaIdentifier: true)
+        )
+        let transport = RecordingPermissionTransport()
+        var capturedLog = ""
+        let outcome = runHostConsentTurn(
+            driver: driver,
+            transport: transport,
+            convergenceTimeout: "0.08",
+            onLog: { capturedLog = $0 }
+        )
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertTrue(capturedLog.contains("consent_convergence_timeout"), capturedLog)
+        XCTAssertTrue(capturedLog.contains("secondary=defensive-cancel-id"), capturedLog)
+        XCTAssertFalse(capturedLog.contains("secondary=none"), capturedLog)
+    }
+
+    func testPostClickProbeSecondaryDialogChangeLogsOnce() {
+        let hostApproval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git",
+            target: "Git",
+            identity: "db-action-card:f13:probe_dedup",
+            stableIdentity: "db-action-card:f13:probe_dedup",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 8,
+            actionSemantics: .connectExternalApp
+        )
+        let driver = HostConsentScriptDriver(
+            approval: hostApproval,
+            approvalPolls: .max,
+            toolCalls: [DecodedToolCall(toolCallId: "tc-probe-dedup", name: "git_status", summary: "Git status")]
+        )
+        var probeCalls = 0
+        driver.probePostClickHandler = { _, _ in
+            probeCalls += 1
+            switch probeCalls {
+            case 1:
+                return PostClickAXProbe(
+                    cardState: .declined,
+                    stopVisibleAX: false,
+                    secondaryDialogOutcome: .none,
+                    secondaryChecked: true
+                )
+            case 2:
+                return PostClickAXProbe(
+                    cardState: .declined,
+                    stopVisibleAX: false,
+                    secondaryDialogOutcome: .defensiveCancelledUnexpectedDialog(viaIdentifier: true),
+                    secondaryChecked: true
+                )
+            default:
+                return PostClickAXProbe(
+                    cardState: .declined,
+                    stopVisibleAX: false,
+                    secondaryDialogOutcome: .none,
+                    secondaryChecked: true
+                )
+            }
+        }
+        let transport = RecordingPermissionTransport()
+        var capturedLog = ""
+        let outcome = runHostConsentTurn(
+            driver: driver,
+            transport: transport,
+            convergenceTimeout: "0.4",
+            onLog: { capturedLog = $0 }
+        )
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.stopReason, "end_turn")
+        XCTAssertGreaterThan(probeCalls, 3, "expected repeated post-click probes before convergence timeout")
+        let probeLines = capturedLog
+            .components(separatedBy: "\n")
+            .filter { $0.contains("post_click_probe") }
+        XCTAssertEqual(probeLines.count, 3, capturedLog)
+        XCTAssertEqual(probeLines.filter { $0.contains("secondary=defensive-cancel-id") }.count, 1, capturedLog)
+        XCTAssertEqual(probeLines.filter { $0.contains("secondary=none") }.count, 2, capturedLog)
+    }
+
+    func testRetryClickHostLevelDenyBlindIDBlockedDoesNotRetry() {
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git",
+            target: "Git",
+            identity: "db-action-card:f13:retry_blind_id",
+            stableIdentity: "db-action-card:f13:retry_blind_id",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            allowActionField: 8,
+            actionSemantics: .connectExternalApp
+        )
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 5)
+        driver.resolveScript = { call in
+            if call == 1 {
+                return .failure("card-not-found:s0/c0/o0")
+            }
+            return ToolCardResolveResult(
+                ok: false,
+                reason: "host-level-deny-blind-id-blocked",
+                allowActionField: 8,
+                actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+                clickedButtonID: "ToolConsentActionButton_0",
+                clickedMatchPriority: 2
+            )
+        }
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-blind-id-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let transport = RecordingPermissionTransport()
+        let recorder = TurnTraceRecorder(turnLog: log)
+        let flow = TurnPermissionFlow(driver: driver, transport: transport, turnLog: log, recorder: recorder)
+        let sample = TurnObservation(
+            thoughtText: "",
+            markdown: "waiting",
+            stopVisible: true,
+            byteSize: 7,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .streaming
+        )
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        var failureMessage: String?
+
+        let first = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s-retry-blind",
+            chatUUID: "c-retry-blind",
+            turnId: "t-retry-blind",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { msg in
+                failureMessage = msg
+                return .failure(msg)
+            }
+        )
+        if case .finish = first {
+            return XCTFail("expected first transient card-not-found to schedule retry")
+        }
+        XCTAssertNotNil(approvalClick.retry)
+
+        let second = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s-retry-blind",
+            chatUUID: "c-retry-blind",
+            turnId: "t-retry-blind",
+            obsSeq: 2,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { msg in
+                failureMessage = msg
+                return .failure(msg)
+            }
+        )
+        guard case .finish(let outcome) = second else {
+            return XCTFail("expected immediate non-retryable failure on retryClick")
+        }
+        XCTAssertEqual(driver.resolveCallCount, 2)
+        XCTAssertNil(approvalClick.retry)
+        XCTAssertNil(approvalClick.convergence)
+        XCTAssertEqual(outcome.failure, failureMessage)
+        XCTAssertTrue(failureMessage?.contains("host-level-deny-blind-id-blocked") == true)
+    }
+
+    private func runHostConsentTurn(
+        driver: HostConsentScriptDriver,
+        transport: RecordingPermissionTransport,
+        convergenceTimeout: String,
+        onLog: ((String) -> Void)? = nil
+    ) -> AcpSessionServer.TurnOutcome {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("host-consent-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("scratch")
+        try? FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        let logFile = root.appendingPathComponent("last-turn.log").path
+        var outcome = AcpSessionServer.TurnOutcome.failure("not run")
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("home").path,
+            "GEMINI_TASK_ACP_LOG": logFile,
+            "GEMINI_TASK_ACP_DB_SETTLE": "0",
+            "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0",
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+            "GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT": convergenceTimeout,
+        ]) {
+            let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: store,
+                mock: false,
+                transport: transport
+            )
+            let now = Date().timeIntervalSince1970
+            let record = SessionRecord(
+                sessionId: "host-consent-session",
+                chatUUID: "",
+                cwd: cwd.path,
+                mountDir: nil,
+                model: "Neon",
+                title: "",
+                createdAt: now,
+                updatedAt: now,
+                turnCount: 0
+            )
+            store.upsert(record)
+            outcome = server.runTurn(
+                record: record,
+                text: "hi",
+                control: TurnControl(),
+                approvalClickRetryPolicy: ApprovalClickRetryPolicy(
+                    maxPollRounds: 2,
+                    pollBackoff: 0,
+                    intraRoundAttempts: 1,
+                    intraRoundDelay: 0
+                )
+            )
+        }
+        if let onLog {
+            let text = (try? String(contentsOfFile: logFile, encoding: .utf8)) ?? ""
+            onLog(text)
+        }
+        return outcome
+    }
+
     private func runApprovalClickTurn(
         driver: ScriptPermissionDriver,
         transport: PermissionAllowTransport,
@@ -839,5 +2910,182 @@ private final class ScriptPermissionDriver: AgentDriver {
         stopCalls += 1
         lock.unlock()
         return true
+    }
+}
+
+private final class HostConsentScriptDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    private let lock = NSLock()
+    private var polls = 0
+    let approval: ApprovalRequest
+    let approvalPolls: Int
+    let afterApprovalReply: String
+    let toolCalls: [DecodedToolCall]
+    let markdownAfterFirstPoll: String?
+    var stopVisibleWhileApproved: Bool = true
+    var recordedAllows: [Bool] = []
+    var stopCalls = 0
+    var resolveResult: ToolCardResolveResult = .success
+    var resolveScript: ((Int) -> ToolCardResolveResult)? = nil
+    var probePostClickHandler: ((String, ApprovalRequest) -> PostClickAXProbe?)? = nil
+
+    init(
+        approval: ApprovalRequest,
+        approvalPolls: Int,
+        afterApprovalReply: String = "",
+        toolCalls: [DecodedToolCall] = [],
+        markdownAfterFirstPoll: String? = nil
+    ) {
+        self.approval = approval
+        self.approvalPolls = approvalPolls
+        self.afterApprovalReply = afterApprovalReply
+        self.toolCalls = toolCalls
+        self.markdownAfterFirstPoll = markdownAfterFirstPoll
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        polls = 0
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_host_consent" : existingChatUUID
+    }
+
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        polls += 1
+        let poll = polls
+        lock.unlock()
+        if poll <= approvalPolls {
+            let md = (poll >= 2 ? markdownAfterFirstPoll : nil) ?? "partial"
+            return TurnObservation(
+                thoughtText: "",
+                markdown: md,
+                stopVisible: stopVisibleWhileApproved,
+                byteSize: md.count,
+                approval: approval,
+                blocksFinish: true,
+                replyFromDB: true,
+                dbCompletion: .streaming,
+                remyToolCalls: toolCalls,
+                goalStatus: .blocked
+            )
+        }
+        return TurnObservation(
+            thoughtText: "",
+            markdown: afterApprovalReply,
+            stopVisible: false,
+            byteSize: afterApprovalReply.count,
+            replyFromDB: true,
+            dbCompletion: .complete,
+            remyToolCalls: toolCalls,
+            goalStatus: .done
+        )
+    }
+
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        _ = chatUUID
+        _ = expected
+        lock.lock()
+        recordedAllows.append(allow)
+        let callNumber = recordedAllows.count
+        lock.unlock()
+        if let script = resolveScript {
+            return script(callNumber)
+        }
+        return resolveResult
+    }
+
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        lock.lock()
+        stopCalls += 1
+        lock.unlock()
+        return true
+    }
+
+    func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
+        probePostClickHandler?(chatUUID, expected)
+    }
+}
+
+private final class RecordingPermissionTransport: AcpTransport {
+    private let lock = NSLock()
+    private var updates: [[String: Any]] = []
+    var permissionRequestCount = 0
+
+    func readMessage() -> [String: Any]? { nil }
+    func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+    func respond(id: Any, result: Any) {}
+    func respondError(id: Any, code: Int, message: String) {}
+
+    func notify(method: String, params: [String: Any]) {
+        lock.lock()
+        updates.append(["method": method, "params": params])
+        lock.unlock()
+    }
+
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
+        _ = params
+        _ = timeout
+        guard method == "session/request_permission" else { return nil }
+        lock.lock()
+        permissionRequestCount += 1
+        lock.unlock()
+        return [
+            "result": [
+                "outcome": [
+                    "outcome": "selected",
+                    "optionId": "allow-once",
+                ],
+            ],
+        ]
+    }
+
+    func recordedMessageText() -> String {
+        lock.lock()
+        let snapshot = updates
+        lock.unlock()
+        return snapshot.compactMap { item -> String? in
+            let params = item["params"] as? [String: Any]
+            let update = params?["update"] as? [String: Any]
+            guard update?["sessionUpdate"] as? String == "agent_message_chunk" else { return nil }
+            let content = update?["content"] as? [String: Any]
+            return content?["text"] as? String
+        }.joined()
+    }
+
+    func hasFailedToolCall(reasonSubstring: String) -> Bool {
+        lock.lock()
+        let snapshot = updates
+        lock.unlock()
+        return snapshot.contains { item in
+            guard let params = item["params"] as? [String: Any],
+                  let update = params["update"] as? [String: Any],
+                  update["sessionUpdate"] as? String == "tool_call_update",
+                  update["status"] as? String == "failed" else {
+                return false
+            }
+            if let rawInput = update["rawInput"] as? [String: Any],
+               let reason = rawInput["failureReason"] as? String,
+               reason.contains(reasonSubstring) {
+                return true
+            }
+            if let content = update["content"] as? [[String: Any]] {
+                for entry in content {
+                    if let inner = entry["content"] as? [String: Any],
+                       let text = inner["text"] as? String,
+                       text.contains(reasonSubstring) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
     }
 }

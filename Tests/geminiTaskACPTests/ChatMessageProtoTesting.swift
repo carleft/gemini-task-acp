@@ -644,6 +644,101 @@ extension ChatMessageProto {
         return canvas
     }
 
+    static func encodeToolConsentBlockForTesting(
+        toolName: String? = nil,
+        toolTitle: String? = nil,
+        toolDescription: String? = nil,
+        toolShortDescription: String? = nil,
+        preferenceToolName: String? = nil,
+        preferenceDisplayName: String? = nil,
+        preferenceDescription: String? = nil,
+        preferenceDisplayToolName: String? = nil,
+        workspaceDeniedByEecc: Bool = false,
+        includeNetworkReauth: Bool = false,
+        includePreferenceOnly: Bool = false,
+        actionsTitle: String? = nil,
+        actionsDescription: String? = nil,
+        buttons: [(buttonType: UInt64, label: String, actionField: UInt64?)]? = nil
+    ) -> Data {
+        var consent = Data()
+        if includePreferenceOnly {
+            ProtobufWireWriter.appendBytes(1, Data(), to: &consent)
+        }
+        if workspaceDeniedByEecc {
+            ProtobufWireWriter.appendVarintField(2, 1, to: &consent)
+        }
+        if toolName != nil || toolTitle != nil || toolDescription != nil || toolShortDescription != nil
+            || preferenceToolName != nil || preferenceDisplayName != nil || preferenceDescription != nil || preferenceDisplayToolName != nil {
+            var toolData = Data()
+            if let toolName {
+                ProtobufWireWriter.appendString(1, toolName, to: &toolData)
+            }
+            if let toolTitle {
+                ProtobufWireWriter.appendString(2, toolTitle, to: &toolData)
+            }
+            if let toolDescription {
+                ProtobufWireWriter.appendString(3, toolDescription, to: &toolData)
+            }
+            if preferenceToolName != nil || preferenceDisplayName != nil || preferenceDescription != nil || preferenceDisplayToolName != nil {
+                var pref = Data()
+                if let preferenceToolName {
+                    ProtobufWireWriter.appendString(1, preferenceToolName, to: &pref)
+                }
+                if preferenceDisplayName != nil || preferenceDescription != nil || preferenceDisplayToolName != nil {
+                    var props = Data()
+                    if let preferenceDisplayName {
+                        ProtobufWireWriter.appendString(1, preferenceDisplayName, to: &props)
+                    }
+                    if let preferenceDescription {
+                        ProtobufWireWriter.appendString(2, preferenceDescription, to: &props)
+                    }
+                    if let preferenceDisplayToolName {
+                        ProtobufWireWriter.appendString(4, preferenceDisplayToolName, to: &props)
+                    }
+                    ProtobufWireWriter.appendBytes(3, props, to: &pref)
+                }
+                ProtobufWireWriter.appendBytes(13, pref, to: &toolData)
+            }
+            if let toolShortDescription {
+                ProtobufWireWriter.appendString(29, toolShortDescription, to: &toolData)
+            }
+            ProtobufWireWriter.appendBytes(3, toolData, to: &consent)
+        }
+        if actionsTitle != nil || actionsDescription != nil || buttons != nil {
+            var actions = Data()
+            if let buttons {
+                for btn in buttons {
+                    var buttonMsg = Data()
+                    if btn.buttonType != 0 {
+                        ProtobufWireWriter.appendVarintField(1, btn.buttonType, to: &buttonMsg)
+                    }
+                    if !btn.label.isEmpty {
+                        ProtobufWireWriter.appendString(2, btn.label, to: &buttonMsg)
+                    }
+                    if let actionField = btn.actionField {
+                        ProtobufWireWriter.appendBytes(actionField, Data(), to: &buttonMsg)
+                    }
+                    ProtobufWireWriter.appendBytes(1, buttonMsg, to: &actions)
+                }
+            }
+            if let actionsTitle {
+                ProtobufWireWriter.appendString(2, actionsTitle, to: &actions)
+            }
+            if let actionsDescription {
+                ProtobufWireWriter.appendString(3, actionsDescription, to: &actions)
+            }
+            ProtobufWireWriter.appendBytes(4, actions, to: &consent)
+        }
+        if includeNetworkReauth {
+            ProtobufWireWriter.appendBytes(6, Data(), to: &consent)
+        }
+        var block = Data()
+        ProtobufWireWriter.appendBytes(13, consent, to: &block)
+        var tree = Data()
+        ProtobufWireWriter.appendBytes(1, block, to: &tree)
+        return tree
+    }
+
     static func encodeUnknownMessageTreeFieldForTesting(fieldNumber: UInt64, payload: Data = Data()) -> Data {
         var block = Data()
         ProtobufWireWriter.appendBytes(fieldNumber, payload, to: &block)
