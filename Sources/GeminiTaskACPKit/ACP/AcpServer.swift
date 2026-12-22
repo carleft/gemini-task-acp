@@ -30,10 +30,15 @@ final class AcpSessionServer {
     private var releaseAfterTurn: Set<String> = []
     /// Sessions with a queued `session/close` waiting for an active turn to exit.
     private var pendingCloseSessions: Set<String> = []
+    /// Tracks queued and in-flight `session/close` cleanup work for bounded EOF draining.
+    private let closeGroup = DispatchGroup()
+    private var inFlightCloseCount = 0
     /// Last known chatUUID preserved across `deliver` for a pending close.
     private var closedTurnChatUUIDs: [String: String] = [:]
     /// Unknown delete-on-close policy values already warned on this server instance.
     private var warnedUnknownDeletePolicies: Set<String> = []
+    /// Whether the one-time stderr hint for pending gc-chats cleanup has been emitted.
+    private var emittedPendingCleanupHint = false
     private var keychainNoticeSessionId: String?
     private var keychainNoticeMessageId: String?
     let turnLog: TurnLog
@@ -77,7 +82,21 @@ final class AcpSessionServer {
         while let message = transport.readMessage() {
             handle(message)
         }
+        drainPendingCloseSessionsOnEOF()
         return 0
+    }
+
+    private func drainPendingCloseSessionsOnEOF() {
+        lock.lock()
+        let hasPending = !pendingCloseSessions.isEmpty || inFlightCloseCount > 0
+        lock.unlock()
+        guard hasPending else { return }
+        let timeout = RuntimeConfig.deleteOnCloseTimeout(environment: runtimeEnvironment)
+        if closeGroup.wait(timeout: .now() + timeout) == .timedOut {
+            StderrLog.write(
+                "serve: EOF drain timed out waiting for session/close cleanup after \(String(format: "%.1f", timeout))s"
+            )
+        }
     }
 
     func handle(_ message: [String: Any]) {
@@ -255,6 +274,7 @@ final class AcpSessionServer {
         maybeUpgradeAdapter(params: params, prompt: "")
         record = applyIdentityBackfill(record, params: params)
         record.updatedAt = Date().timeIntervalSince1970
+        record.closedAt = nil
         if record.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             record.model = preferredModel(requested: "")
         }
@@ -273,13 +293,15 @@ final class AcpSessionServer {
             transport.respondError(id: id, code: -32602, message: "session/set_config_option 需要模型 value")
             return
         }
-        guard var record = storedSession(params) else {
+        guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
             transport.respondError(id: id, code: -32002, message: "未知会话")
             return
         }
-        record.model = model
-        record.updatedAt = Date().timeIntervalSince1970
-        sessions.upsert(record)
+        let now = Date().timeIntervalSince1970
+        sessions.mutate(sessionId) { record in
+            record.model = model
+            record.updatedAt = now
+        }
         let state = ModelCatalog.state(selected: model)
         transport.respond(id: id, result: ["configOptions": state.configOptions, "models": state.models])
     }
@@ -289,19 +311,16 @@ final class AcpSessionServer {
             transport.respondError(id: id, code: -32602, message: "需要 modelId")
             return
         }
-        guard var record = storedSession(params) else {
+        guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
             transport.respondError(id: id, code: -32002, message: "未知会话")
             return
         }
-        record.model = model
-        record.updatedAt = Date().timeIntervalSince1970
-        sessions.upsert(record)
+        let now = Date().timeIntervalSince1970
+        sessions.mutate(sessionId) { record in
+            record.model = model
+            record.updatedAt = now
+        }
         transport.respond(id: id, result: [:])
-    }
-
-    private func storedSession(_ params: [String: Any]) -> SessionRecord? {
-        guard let sessionId = params["sessionId"] as? String else { return nil }
-        return sessions.get(sessionId)
     }
 
     private func configValue(_ params: [String: Any]) -> String? {
@@ -434,6 +453,21 @@ final class AcpSessionServer {
     }
 
     private func deliver(_ outcome: TurnOutcome, id: Any, sessionId: String) {
+        lock.lock()
+        let trackedBeforeClear = (turnChatUUIDs[sessionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.unlock()
+        if !trackedBeforeClear.isEmpty,
+           let existing = sessions.get(sessionId),
+           existing.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            let now = Date().timeIntervalSince1970
+            sessions.mutate(sessionId) { record in
+                if record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    record.chatUUID = trackedBeforeClear
+                    record.updatedAt = now
+                }
+            }
+        }
         lock.lock()
         active[sessionId] = nil
         let pendingRelease = releaseAfterTurn.remove(sessionId) != nil
@@ -621,6 +655,9 @@ final class AcpSessionServer {
                 sessions.remove(sessionId)
             } else {
                 driver.releaseSession(chatUUID: target.chatUUID)
+                if target.policy == .off && target.record?.isDelegated == true {
+                    markPendingCleanup(sessionId: sessionId, chatUUID: target.chatUUID)
+                }
             }
             if let id {
                 transport.respond(id: id, result: [:])
@@ -631,7 +668,9 @@ final class AcpSessionServer {
         let timeout = RuntimeConfig.deleteOnCloseTimeout(environment: runtimeEnvironment)
         let closeDeadline = CFAbsoluteTimeGetCurrent() + timeout
 
+        closeGroup.enter()
         lock.lock()
+        inFlightCloseCount += 1
         if targetActive {
             releaseAfterTurn.insert(sessionId)
         }
@@ -643,6 +682,12 @@ final class AcpSessionServer {
 
         // Strong capture: the response and cleanup must never be dropped with `self`.
         turnQueue.async {
+            defer {
+                self.lock.lock()
+                self.inFlightCloseCount -= 1
+                self.lock.unlock()
+                self.closeGroup.leave()
+            }
             self.finalizeCloseSession(sessionId: sessionId, closeDeadline: closeDeadline)
             if let id {
                 self.transport.respond(id: id, result: [:])
@@ -652,7 +697,7 @@ final class AcpSessionServer {
 
     private func closeTarget(
         sessionId: String
-    ) -> (record: SessionRecord?, chatUUID: String, tracked: String, shouldDelete: Bool) {
+    ) -> (record: SessionRecord?, chatUUID: String, tracked: String, policy: DeleteOnClosePolicy, shouldDelete: Bool) {
         lock.lock()
         let tracked = closedTurnChatUUIDs[sessionId] ?? turnChatUUIDs[sessionId] ?? ""
         lock.unlock()
@@ -661,7 +706,7 @@ final class AcpSessionServer {
         let chatUUID = storedChatUUID.isEmpty ? tracked.trimmingCharacters(in: .whitespacesAndNewlines) : storedChatUUID
         let policy = deleteOnClosePolicy()
         let shouldDelete = record.map { policy.shouldDelete(record: $0) } ?? (policy == .all)
-        return (record, chatUUID, tracked, shouldDelete)
+        return (record, chatUUID, tracked, policy, shouldDelete)
     }
 
     private func deleteOnClosePolicy() -> DeleteOnClosePolicy {
@@ -673,7 +718,44 @@ final class AcpSessionServer {
             self.lock.unlock()
             if shouldWarn {
                 StderrLog.write(
-                    "session/close: 未知的 GEMINI_TASK_ACP_DELETE_ON_CLOSE=\(unknown)，已安全回退为 delegated"
+                    "session/close: 未知的 GEMINI_TASK_ACP_DELETE_ON_CLOSE=\(unknown)，已安全回退为 off"
+                )
+            }
+        }
+    }
+
+    private func markPendingCleanup(sessionId: String, chatUUID: String?) {
+        let now = Date().timeIntervalSince1970
+        let cleanedChatUUID = chatUUID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var newlyMarked = false
+        var isDelegated = false
+        sessions.mutate(sessionId) { record in
+            if record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !cleanedChatUUID.isEmpty
+            {
+                record.chatUUID = cleanedChatUUID
+            }
+            if record.closedAt == nil {
+                record.closedAt = now
+                newlyMarked = true
+            }
+            isDelegated = record.isDelegated
+        }
+        guard newlyMarked else { return }
+        lock.lock()
+        let shouldHint = !emittedPendingCleanupHint
+        if shouldHint {
+            emittedPendingCleanupHint = true
+        }
+        lock.unlock()
+        if shouldHint {
+            if isDelegated {
+                StderrLog.write(
+                    "session/close: 子任务对话已标记待清理，运行 \(Product.name) gc-chats --apply 清理"
+                )
+            } else {
+                StderrLog.write(
+                    "session/close: 对话已标记待清理，运行 \(Product.name) gc-chats --all --apply 清理"
                 )
             }
         }
@@ -712,8 +794,11 @@ final class AcpSessionServer {
             let remaining = closeDeadline - CFAbsoluteTimeGetCurrent()
             if remaining <= 0.5 {
                 driver.releaseSession(chatUUID: chatUUID)
+                if record != nil {
+                    markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID)
+                }
                 StderrLog.write(
-                    "session/close: close_delete_budget_exhausted sessionId=\(sessionId) chatUUID=\(chatUUID) remaining=\(String(format: "%.2f", remaining))s"
+                    "session/close: close_delete_budget_exhausted sessionId=\(sessionId) chatUUID=\(chatUUID) remaining=\(String(format: "%.2f", remaining))s，已标记待删并保留记录供 gc-chats 清理"
                 )
                 return
             }
@@ -722,15 +807,21 @@ final class AcpSessionServer {
             if deleted {
                 sessions.remove(sessionId)
             } else {
+                if record != nil {
+                    markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID)
+                }
                 StderrLog.write(
-                    "session/close: 删除对话失败或超时，保留记录供 gc-chats 清理 sessionId=\(sessionId) chatUUID=\(chatUUID)"
+                    "session/close: 删除对话失败或超时，已标记待删并保留记录供 gc-chats 清理 sessionId=\(sessionId) chatUUID=\(chatUUID)"
                 )
             }
             return
         }
 
-        // 3. Policy preserves chat (e.g. t3-main under default delegated): release driver and keep record for session/resume.
+        // 3. Policy preserves chat: release driver; under default `off`, mark delegated records as pending cleanup.
         driver.releaseSession(chatUUID: chatUUID)
+        if policy == .off && record?.isDelegated == true {
+            markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID)
+        }
     }
 }
 

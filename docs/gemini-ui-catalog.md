@@ -349,7 +349,7 @@ Setting `AXValue` on the sidebar bar is a write. A read-only probe should only *
 
 Conversation buttons (`AXButton`, `AXIdentifier = sidebar.conversation.<ZCHATUUID>`) advertise `AXShowMenu` and `AXPress`. There is no persistent `...` overflow button on the conversation row in the live tree; `AXShowMenu` is the overflow path.
 
-**Temporary Chat boundary (live verified on `1.159.4.1815`):** Task mode has no Temporary Chat entry point; entering Temporary Chat from Chat mode removes `chat-input-mode-toggle` and disables `View → Switch to Task` (`AXEnabled=false`). Automated cleanup therefore uses `session/close` AX deletion + `gc-chats` sweep rather than Temporary Chat.
+**Temporary Chat boundary (live verified on `1.159.4.1815`):** Task mode has no Temporary Chat entry point; entering Temporary Chat from Chat mode removes `chat-input-mode-toggle` and disables `View → Switch to Task` (`AXEnabled=false`). Cleanup therefore relies on explicit `gc-chats --apply` sweeps rather than Temporary Chat: by default (`GEMINI_TASK_ACP_DELETE_ON_CLOSE=off`), `session/close` marks non-empty delegated records with `closedAt` (zero AX, zero focus steal) so `gc-chats` reclaims them immediately; opt-in `delegated` / `all` enables automatic AX deletion on `session/close` (falling back to `closedAt` if deletion fails or exceeds budget).
 
 **Verified AX deletion flow (`1.159.4.1815`):**
 

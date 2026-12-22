@@ -352,10 +352,7 @@ enum GeminiUICatalog {
     }
 
     static func isDeleteMenuItem(identifier: String = "", title: String, description: String = "") -> Bool {
-        let cleanID = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanID.isEmpty && cleanID != "performAction" {
-            return false
-        }
+        _ = identifier
         let cleanTitle = stripUnicodeBidiFormatting(title).trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDesc = stripUnicodeBidiFormatting(description).trimmingCharacters(in: .whitespacesAndNewlines)
         let foldedTitle = cleanTitle.lowercased()

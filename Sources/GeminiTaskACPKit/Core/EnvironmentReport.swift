@@ -114,12 +114,12 @@ struct SessionCleanupReport: Equatable {
 
     func text() -> String {
         if !dbReadable && unverifiedDelegatedChats > 0 {
-            return "会话清理: 共 \(totalSessions) 条记录，可回收空壳 \(reclaimableEmptyShells) 条；只读 DB 不可读，\(unverifiedDelegatedChats) 条过期子任务对话未能校验（运行 `\(Product.name) gc-chats` 预览）"
+            return "会话清理: 共 \(totalSessions) 条记录，可回收空壳 \(reclaimableEmptyShells) 条；只读 DB 不可读，\(unverifiedDelegatedChats) 条已关闭/过期待清理子任务对话未能校验（运行 `\(Product.name) gc-chats` 预览）"
         }
         if reclaimableTotal == 0 {
-            return "会话清理: 共 \(totalSessions) 条记录，暂无超过 \(minAgeSeconds)s 的可回收空壳、失效记录或子任务对话"
+            return "会话清理: 共 \(totalSessions) 条记录，暂无可回收的空壳、失效记录或已关闭/超过 \(minAgeSeconds)s 的子任务对话"
         }
-        return "会话清理: 共 \(totalSessions) 条记录，可回收空壳 \(reclaimableEmptyShells) 条、DB 已消失仅需清记录 \(staleRegistryCount) 条、DB 仍存在的过期子任务对话 \(reclaimableDelegatedChats) 条（运行 `\(Product.name) gc-chats` 预览）"
+        return "会话清理: 共 \(totalSessions) 条记录，可回收空壳 \(reclaimableEmptyShells) 条、DB 已消失仅需清记录 \(staleRegistryCount) 条、DB 仍存在的已关闭/过期待清理子任务对话 \(reclaimableDelegatedChats) 条（运行 `\(Product.name) gc-chats` 预览）"
     }
 }
 

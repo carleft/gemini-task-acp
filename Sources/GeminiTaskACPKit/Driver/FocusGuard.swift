@@ -9,17 +9,96 @@ struct GeminiWindowVisibilityState: Equatable {
     var wasMinimized: Bool = false
 }
 
+struct FocusSnapshot {
+    let previousPID: pid_t
+    let focusedElement: AXUIElement?
+    let geminiWindowState: GeminiWindowVisibilityState
+}
+
 /// Restores the user's frontmost app, keyboard focus element, and Gemini window visibility when AX work disturbs them.
 final class FocusGuard {
     static let shared = FocusGuard()
 
     private let lock = NSLock()
-    var frontmostPIDProvider: () -> pid_t? = {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier
+    static func defaultSetAXFrontmost(_ pid: pid_t) -> Bool {
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.3)
+        return AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success
     }
-    var activatePIDHandler: (pid_t) -> Void = { pid in
+
+    static func defaultFrontmostPID() -> pid_t? {
+        liveFrontmostPID()
+    }
+
+    static func liveFrontmostPID() -> pid_t? {
+        lsappinfoFrontPID()
+    }
+
+    static func lsappinfoFrontPID() -> pid_t? {
+        guard let asn = runCommand("/usr/bin/lsappinfo", ["front"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !asn.isEmpty else { return nil }
+        guard let info = runCommand("/usr/bin/lsappinfo", ["info", "-only", "pid", asn]) else { return nil }
+        for token in info.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "=" }) {
+            if let pid = pid_t(token), pid > 0 { return pid }
+        }
+        return nil
+    }
+
+    private static func runCommand(_ path: String, _ args: [String]) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: path)
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func defaultActivateApp(_ pid: pid_t) {
         _ = NSRunningApplication(processIdentifier: pid)?.activate()
     }
+
+    static func activatePID(
+        _ pid: pid_t,
+        setAXFrontmost: (pid_t) -> Bool = defaultSetAXFrontmost,
+        frontmostPID: () -> pid_t? = defaultFrontmostPID,
+        confirmTimeoutMs: UInt32 = 40,
+        confirmIntervalMs: UInt32 = 5,
+        activateApp: (pid_t) -> Void = defaultActivateApp
+    ) {
+        if setAXFrontmost(pid) {
+            if frontmostPID() == pid {
+                return
+            }
+            if confirmTimeoutMs > 0 {
+                let intervalUs = max(1, confirmIntervalMs) * 1000
+                let deadline = CFAbsoluteTimeGetCurrent() + Double(confirmTimeoutMs) / 1000.0
+                while CFAbsoluteTimeGetCurrent() < deadline {
+                    usleep(intervalUs)
+                    if frontmostPID() == pid {
+                        return
+                    }
+                }
+            }
+        }
+        activateApp(pid)
+    }
+
+    var frontmostPIDProvider: () -> pid_t? = {
+        FocusGuard.liveFrontmostPID()
+    }
+    var activatePIDHandler: (pid_t) -> Void = { pid in
+        FocusGuard.activatePID(pid)
+    }
+    var restoreConfirmTimeoutMs: UInt32 = 100
+    var restoreConfirmIntervalMs: UInt32 = 10
     var focusedElementProvider: (pid_t) -> AXUIElement? = { pid in
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.3)
@@ -68,10 +147,50 @@ final class FocusGuard {
         }
     }
 
+    func frontmostPID() -> pid_t? {
+        lock.lock()
+        let provider = frontmostPIDProvider
+        lock.unlock()
+        return provider()
+    }
+
+    func captureSnapshot(geminiPID: pid_t) -> FocusSnapshot? {
+        guard enabled else { return nil }
+        lock.lock()
+        let frontmost = frontmostPIDProvider
+        let focusedProvider = focusedElementProvider
+        let geminiStateProvider = geminiWindowStateProvider
+        lock.unlock()
+        guard let prevPID = frontmost(), prevPID != geminiPID else { return nil }
+        return FocusSnapshot(
+            previousPID: prevPID,
+            focusedElement: focusedProvider(prevPID),
+            geminiWindowState: geminiStateProvider(geminiPID)
+        )
+    }
+
+    func restoreIfGeminiStoleFocus(
+        geminiPID: pid_t,
+        snapshot: FocusSnapshot,
+        label: String,
+        settleMs: UInt32 = 60
+    ) {
+        restoreIfGeminiStoleFocus(
+            geminiPID: geminiPID,
+            prevPID: snapshot.previousPID,
+            prevFocused: snapshot.focusedElement,
+            prevGeminiState: snapshot.geminiWindowState,
+            label: label,
+            settleMs: settleMs,
+            watchMs: 0
+        )
+    }
+
     func withPreservedFocus<T>(
         geminiPID: pid_t,
         label: String,
         settleMs: UInt32 = 25,
+        watchMs: UInt32 = 0,
         _ body: () throws -> T
     ) rethrows -> T {
         if !enabled {
@@ -96,7 +215,9 @@ final class FocusGuard {
                     prevPID: prevPID,
                     prevFocused: prevFocused,
                     prevGeminiState: prevGeminiState,
-                    settleMs: settleMs
+                    label: label,
+                    settleMs: settleMs,
+                    watchMs: watchMs
                 )
             }
         }
@@ -126,13 +247,17 @@ final class FocusGuard {
         prevPID: pid_t,
         prevFocused: AXUIElement?,
         prevGeminiState: GeminiWindowVisibilityState,
-        settleMs: UInt32
+        label: String,
+        settleMs: UInt32,
+        watchMs: UInt32 = 0
     ) {
         lock.lock()
         let frontmost = frontmostPIDProvider
         let activate = activatePIDHandler
         let restoreFocus = restoreFocusedElementHandler
         let restoreGemini = restoreGeminiWindowStateHandler
+        let confirmTimeoutMs = restoreConfirmTimeoutMs
+        let confirmIntervalMs = restoreConfirmIntervalMs
         lock.unlock()
 
         func maybeRestore() {
@@ -142,15 +267,40 @@ final class FocusGuard {
                     restoreGemini(geminiPID, prevGeminiState)
                 }
                 activate(prevPID)
-                if let prevFocused {
+                var currentFront = frontmost()
+                if currentFront != prevPID && confirmTimeoutMs > 0 {
+                    let intervalUs = max(1, confirmIntervalMs) * 1000
+                    let deadline = CFAbsoluteTimeGetCurrent() + Double(confirmTimeoutMs) / 1000.0
+                    while currentFront != prevPID && CFAbsoluteTimeGetCurrent() < deadline {
+                        if let pid = currentFront, pid != geminiPID {
+                            break
+                        }
+                        usleep(intervalUs)
+                        currentFront = frontmost()
+                    }
+                }
+                if currentFront == prevPID, let prevFocused {
                     restoreFocus(prevFocused)
                 }
             }
         }
         maybeRestore()
+        if watchMs > 0, frontmost() == prevPID {
+            let watchDeadline = CFAbsoluteTimeGetCurrent() + Double(watchMs) / 1000.0
+            while CFAbsoluteTimeGetCurrent() < watchDeadline {
+                usleep(50_000)
+                guard let now = frontmost(), now == prevPID else { break }
+            }
+            maybeRestore()
+        }
         if settleMs > 0 {
             usleep(settleMs * 1000)
             maybeRestore()
+        }
+        if frontmost() == geminiPID {
+            StderrLog.write(
+                "focus_guard: restore incomplete label=\(label) prevPID=\(prevPID) geminiPID=\(geminiPID)"
+            )
         }
     }
 }
@@ -159,6 +309,7 @@ extension LiveGeminiAXDriver {
     func preservingFocus<T>(
         _ label: String,
         settleMs: UInt32 = 25,
+        watchMs: UInt32 = 0,
         _ body: () throws -> T
     ) rethrows -> T {
         let pid: pid_t
@@ -173,6 +324,7 @@ extension LiveGeminiAXDriver {
             geminiPID: pid,
             label: label,
             settleMs: settleMs,
+            watchMs: watchMs,
             body
         )
     }

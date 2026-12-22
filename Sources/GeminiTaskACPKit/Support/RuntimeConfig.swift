@@ -80,34 +80,34 @@ enum RuntimeConfig {
     static let deleteOnCloseTimeoutKey = "GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT"
     static let gcMinAgeKey = "GEMINI_TASK_ACP_GC_MIN_AGE"
 
-    static let defaultDeleteOnCloseTimeout: TimeInterval = 8
+    static let defaultDeleteOnCloseTimeout: TimeInterval = 12
     static let minDeleteOnCloseTimeout: TimeInterval = 1
     static let maxDeleteOnCloseTimeout: TimeInterval = 30
     static let defaultGCMinAge: TimeInterval = 3600
 
-    /// `GEMINI_TASK_ACP_DELETE_ON_CLOSE` — `delegated` (default) | `off` | `all`.
-    /// Empty string is treated as unset. Unknown values fall back to `.delegated` and invoke `onUnknown`.
+    /// `GEMINI_TASK_ACP_DELETE_ON_CLOSE` — `off` (default) | `delegated` | `all`.
+    /// Empty string is treated as unset. Unknown values fall back to `.off` and invoke `onUnknown`.
     static func deleteOnClosePolicy(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         onUnknown: ((String) -> Void)? = nil
     ) -> DeleteOnClosePolicy {
         guard let raw = cleaned(environment[deleteOnCloseKey]) else {
-            return .delegated
+            return .off
         }
         switch raw.lowercased() {
-        case "delegated":
-            return .delegated
         case "off":
             return .off
+        case "delegated":
+            return .delegated
         case "all":
             return .all
         default:
             onUnknown?(raw)
-            return .delegated
+            return .off
         }
     }
 
-    /// `GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT` in seconds (default 8, clamped to 1...30).
+    /// `GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT` in seconds (default 12, clamped to 1...30).
     static func deleteOnCloseTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = cleaned(environment[deleteOnCloseTimeoutKey]),
               let seconds = TimeInterval(raw),
@@ -130,8 +130,12 @@ enum RuntimeConfig {
     }
 }
 
+/// `session/close` 自动删除策略。
+/// - `off`（默认）：不触发 Gemini AX 删除；仅释放 driver，并对非空子任务对话标记 `closedAt` 待 `gc-chats` 清理。
+/// - `delegated`（opt-in）：关闭时自动通过 AX 删除子任务对话（会触发 Gemini 确认弹窗短暂抢焦点）。
+/// - `all`（opt-in）：关闭时自动通过 AX 删除所有有 `chatUUID` 的对话（会触发 Gemini 确认弹窗短暂抢焦点）。
 enum DeleteOnClosePolicy: String, Equatable {
-    case delegated
     case off
+    case delegated
     case all
 }

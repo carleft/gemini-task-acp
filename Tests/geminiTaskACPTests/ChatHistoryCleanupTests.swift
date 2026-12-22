@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import SQLite3
 
@@ -18,6 +19,16 @@ final class ChatHistoryCleanupTests {
         try testDoctorReadOnlySessionCleanupSummary()
         try testChatStoreReaderChatExists()
         testGeminiUICatalogDeleteMatching()
+        testDeleteMenuAttemptCoordinatorBackgroundFirstAndFallback()
+        testShowMenuHandleSynchronizationAndSettling()
+        try testServeDrainsPendingCloseSessionOnEOF()
+        try testSessionRecordClosedAtRoundTripAndReactivationClearsClosedAt()
+        try testGCChatsAndDoctorTreatClosedAtAsImmediatelyReclaimable()
+        try testSessionCloseDefaultOffDuringActiveTurnMarksClosedAtWithoutDelete()
+        try testSessionCloseDuringFirstTurnSubmitCancelBackfillsChatUUID()
+        try testSessionCloseRepeatedDefaultOffPreservesClosedAtWithoutDelete()
+        try testGCChatsAllReclaimsRecentClosedNonDelegatedRecord()
+        try testFirstTurnCancelBeforeSessionClosePersistsChatUUIDAndIsReclaimable()
     }
 
     // 1. AcpCodec advertises sessionCapabilities.close
@@ -51,6 +62,7 @@ final class ChatHistoryCleanupTests {
         XCTAssertEqual(decodedLegacy.chatUUID, "chat-legacy-1")
         XCTAssertNil(decodedLegacy.threadId)
         XCTAssertNil(decodedLegacy.clientKind)
+        XCTAssertNil(decodedLegacy.closedAt)
         XCTAssertFalse(decodedLegacy.isDelegated)
 
         XCTAssertEqual(
@@ -310,15 +322,17 @@ final class ChatHistoryCleanupTests {
     func testSessionCloseFullMatrix() throws {
         // Policy parsing & unknown fallback
         var unknownWarnings: [String] = []
-        XCTAssertEqual(RuntimeConfig.deleteOnClosePolicy(environment: [:]), .delegated)
+        XCTAssertEqual(RuntimeConfig.deleteOnClosePolicy(environment: [:]), .off)
+        XCTAssertEqual(RuntimeConfig.deleteOnClosePolicy(environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": ""]), .off)
         XCTAssertEqual(RuntimeConfig.deleteOnClosePolicy(environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "OFF"]), .off)
+        XCTAssertEqual(RuntimeConfig.deleteOnClosePolicy(environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated"]), .delegated)
         XCTAssertEqual(RuntimeConfig.deleteOnClosePolicy(environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "All"]), .all)
         XCTAssertEqual(
             RuntimeConfig.deleteOnClosePolicy(environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "weird"]) { unknownWarnings.append($0) },
-            .delegated
+            .off
         )
         XCTAssertEqual(unknownWarnings, ["weird"])
-        XCTAssertEqual(RuntimeConfig.deleteOnCloseTimeout(environment: [:]), 8)
+        XCTAssertEqual(RuntimeConfig.deleteOnCloseTimeout(environment: [:]), 12)
         XCTAssertEqual(RuntimeConfig.deleteOnCloseTimeout(environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT": "0.5"]), 1)
         XCTAssertEqual(RuntimeConfig.deleteOnCloseTimeout(environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT": "99"]), 30)
         XCTAssertEqual(RuntimeConfig.gcMinAge(environment: [:]), 3600)
@@ -335,10 +349,10 @@ final class ChatHistoryCleanupTests {
             return store
         }
 
-        // 4a. Default policy ("delegated"):
+        // 4a. Opt-in policy ("delegated"):
         // - empty chatUUID shell -> removed directly without calling deleteConversation
         // - t3Delegated -> deleted & removed from sessions.json
-        // - t3Main -> NOT deleted, kept in sessions.json for session/resume
+        // - t3Main -> NOT deleted, NOT marked closedAt, kept in sessions.json for session/resume
         do {
             let driver = MockAgentDriver()
             let store = makeStore("delegated", records: [
@@ -347,7 +361,13 @@ final class ChatHistoryCleanupTests {
                 SessionRecord(sessionId: "s_main", chatUUID: "chat-main", cwd: "/tmp", mountDir: nil, model: "Neon", title: "", createdAt: 1, updatedAt: 1, turnCount: 1, threadId: "thread:main-1", clientKind: .t3Main),
             ])
             let transport = RecordingTransport()
-            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: [:])
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: store,
+                mock: false,
+                transport: transport,
+                environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated"]
+            )
             server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
 
             server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/close", "params": ["sessionId": "s_shell"]])
@@ -369,6 +389,7 @@ final class ChatHistoryCleanupTests {
             XCTAssertNotNil(closeMain)
             XCTAssertNil(closeMain?["error"])
             XCTAssertNotNil(store.get("s_main"))
+            XCTAssertNil(store.get("s_main")?.closedAt)
             XCTAssertEqual(driver.recordedDeletedChatUUIDs(), ["chat-del"])
 
             // Main session remains resumable
@@ -376,11 +397,13 @@ final class ChatHistoryCleanupTests {
             XCTAssertNil(transport.response(id: 5)?["error"])
         }
 
-        // 4b. Policy "off": delegated chat is NOT deleted and stays in sessions.json
+        // 4b. Default policy ("off"): zero AX delete; empty shell removed; delegated marked closedAt; t3Main untouched
         do {
             let driver = MockAgentDriver()
-            let store = makeStore("off", records: [
+            let store = makeStore("off-default", records: [
+                SessionRecord(sessionId: "s_shell", chatUUID: "", cwd: "/tmp", mountDir: nil, model: "Neon", title: "", createdAt: 1, updatedAt: 1, turnCount: 0, threadId: nil, clientKind: .t3Delegated),
                 SessionRecord(sessionId: "s_del", chatUUID: "chat-del", cwd: "/tmp", mountDir: nil, model: "Neon", title: "", createdAt: 1, updatedAt: 1, turnCount: 1, threadId: "thread:delegated-task:1", clientKind: .t3Delegated),
+                SessionRecord(sessionId: "s_main", chatUUID: "chat-main", cwd: "/tmp", mountDir: nil, model: "Neon", title: "", createdAt: 1, updatedAt: 1, turnCount: 1, threadId: "thread:main-1", clientKind: .t3Main),
             ])
             let transport = RecordingTransport()
             let server = AcpSessionServer(
@@ -388,12 +411,29 @@ final class ChatHistoryCleanupTests {
                 sessions: store,
                 mock: false,
                 transport: transport,
-                environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "off"]
+                environment: [:]
             )
-            server.handle(["jsonrpc": "2.0", "id": 1, "method": "session/close", "params": ["sessionId": "s_del"]])
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "session/close", "params": ["sessionId": "s_shell"]])
+            XCTAssertNotNil(transport.response(id: 1))
             XCTAssertNil(transport.response(id: 1)?["error"])
+            XCTAssertNil(store.get("s_shell"))
+
+            server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/close", "params": ["sessionId": "s_del"]])
+            XCTAssertNotNil(transport.response(id: 2))
+            XCTAssertNil(transport.response(id: 2)?["error"])
             XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
-            XCTAssertNotNil(store.get("s_del"))
+            let closedDel = store.get("s_del")
+            XCTAssertNotNil(closedDel)
+            XCTAssertNotNil(closedDel?.closedAt)
+            XCTAssertEqual(closedDel?.updatedAt, 1)
+
+            server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/close", "params": ["sessionId": "s_main"]])
+            XCTAssertNotNil(transport.response(id: 3))
+            XCTAssertNil(transport.response(id: 3)?["error"])
+            XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
+            let keptMain = store.get("s_main")
+            XCTAssertNotNil(keptMain)
+            XCTAssertNil(keptMain?.closedAt)
         }
 
         // 4c. Policy "all": main chat IS deleted and removed
@@ -418,7 +458,7 @@ final class ChatHistoryCleanupTests {
             XCTAssertNil(store.get("s_main"))
         }
 
-        // 4d. Delete failure keeps record in sessions.json for gc-chats and does NOT return JSON-RPC error
+        // 4d. Delete failure under explicit delegated keeps record with closedAt for gc-chats and does NOT return JSON-RPC error
         do {
             let driver = MockAgentDriver()
             driver.setMockDeleteResult(false)
@@ -426,14 +466,22 @@ final class ChatHistoryCleanupTests {
                 SessionRecord(sessionId: "s_del", chatUUID: "chat-fail", cwd: "/tmp", mountDir: nil, model: "Neon", title: "", createdAt: 1, updatedAt: 1, turnCount: 1, threadId: "thread:delegated-task:fail", clientKind: .t3Delegated),
             ])
             let transport = RecordingTransport()
-            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: [:])
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: store,
+                mock: false,
+                transport: transport,
+                environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated"]
+            )
             server.handle(["jsonrpc": "2.0", "id": 1, "method": "session/close", "params": ["sessionId": "s_del"]])
             let closeFail = transport.waitForResponse(id: 1, timeout: 2)
             XCTAssertNotNil(closeFail)
             XCTAssertNil(closeFail?["error"])
             XCTAssertNotNil(closeFail?["result"])
             XCTAssertEqual(driver.recordedDeletedChatUUIDs(), ["chat-fail"])
-            XCTAssertNotNil(store.get("s_del"))
+            let failedRecord = store.get("s_del")
+            XCTAssertNotNil(failedRecord)
+            XCTAssertNotNil(failedRecord?.closedAt)
         }
     }
 
@@ -502,7 +550,10 @@ final class ChatHistoryCleanupTests {
             sessions: store,
             mock: false,
             transport: transport,
-            environment: ["GEMINI_TASK_ACP_LOG": root.appendingPathComponent("active.log").path]
+            environment: [
+                "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("active.log").path,
+                "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated",
+            ]
         )
         server.handle([
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -565,7 +616,13 @@ final class ChatHistoryCleanupTests {
             clientKind: .t3Delegated
         ))
         let transport = RecordingTransport()
-        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: [:])
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated"]
+        )
         server.handle(["jsonrpc": "2.0", "method": "session/close", "params": ["sessionId": "s_notif"]])
         let notifDeadline = Date().addingTimeInterval(2)
         while Date() < notifDeadline && store.get("s_notif") != nil {
@@ -600,7 +657,13 @@ final class ChatHistoryCleanupTests {
                 clientKind: .t3Delegated
             ))
             let transport = RecordingTransport()
-            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: [:])
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: store,
+                mock: false,
+                transport: transport,
+                environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated"]
+            )
 
             server.handle(["jsonrpc": "2.0", "id": 1, "method": "session/close", "params": ["sessionId": "s_del"]])
             let first = transport.waitForResponse(id: 1, timeout: 2)
@@ -696,6 +759,19 @@ final class ChatHistoryCleanupTests {
                 threadId: nil,
                 clientKind: .t3Main
             ))
+            store.upsert(SessionRecord(
+                sessionId: "s_del_fast",
+                chatUUID: "chat-del-fast",
+                cwd: "/tmp",
+                mountDir: nil,
+                model: "Neon",
+                title: "",
+                createdAt: 1,
+                updatedAt: 1,
+                turnCount: 1,
+                threadId: "thread:delegated-task:fast",
+                clientKind: .t3Delegated
+            ))
 
             server.handle([
                 "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
@@ -711,6 +787,16 @@ final class ChatHistoryCleanupTests {
             XCTAssertNil(fastResp?["error"])
             XCTAssertTrue(elapsed < 0.8, "fast path took \(elapsed)s")
             XCTAssertNil(store.get("s_shell"))
+
+            let delStarted = Date()
+            server.handle(["jsonrpc": "2.0", "id": 5, "method": "session/close", "params": ["sessionId": "s_del_fast"]])
+            let delFastResp = transport.waitForResponse(id: 5, timeout: 1)
+            let delElapsed = Date().timeIntervalSince(delStarted)
+            XCTAssertNotNil(delFastResp, "default off delegated close must use fast path")
+            XCTAssertNil(delFastResp?["error"])
+            XCTAssertTrue(delElapsed < 0.8, "delegated fast path took \(delElapsed)s")
+            XCTAssertNotNil(store.get("s_del_fast")?.closedAt)
+            XCTAssertEqual(store.get("s_del_fast")?.updatedAt, 1)
             XCTAssertEqual(driver.deletedChats(), [])
 
             driver.releaseObservation.signal()
@@ -786,6 +872,7 @@ final class ChatHistoryCleanupTests {
             transport: transport,
             environment: [
                 "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("slow.log").path,
+                "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated",
                 "GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT": "1",
             ]
         )
@@ -815,7 +902,9 @@ final class ChatHistoryCleanupTests {
         XCTAssertNil(closeResp?["error"])
         XCTAssertEqual(driver.deletedChats(), [], "budget exhaustion must skip AX delete")
         XCTAssertEqual(driver.releasedChats(), ["chat-slow"])
-        XCTAssertNotNil(store.get(sid), "record must be kept for gc-chats")
+        let kept = store.get(sid)
+        XCTAssertNotNil(kept, "record must be kept for gc-chats")
+        XCTAssertNotNil(kept?.closedAt, "budget-exhausted record must be marked closedAt for gc-chats")
     }
 
     // 5. gc-chats full scenarios
@@ -1155,8 +1244,8 @@ final class ChatHistoryCleanupTests {
         XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "performAction", title: "Rename", description: ""))
         XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "performAction", title: "Pin", description: ""))
         XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "performAction", title: "Delete all", description: ""))
-        XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "otherAction", title: "Delete", description: "Delete"))
-        XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "delete", title: "Delete", description: ""))
+        XCTAssertTrue(GeminiUICatalog.isDeleteMenuItem(identifier: "otherAction", title: "Delete", description: "Delete"))
+        XCTAssertTrue(GeminiUICatalog.isDeleteMenuItem(identifier: "delete", title: "Delete", description: ""))
 
         // Confirm sheet title matching
         XCTAssertTrue(GeminiUICatalog.isDeleteConfirmSheetTitle("Delete this chat?"))
@@ -1178,5 +1267,780 @@ final class ChatHistoryCleanupTests {
         XCTAssertFalse(GeminiUICatalog.isDeleteConfirmButton(identifier: "action-button-2", title: "Delete", description: "Delete"))
         XCTAssertFalse(GeminiUICatalog.isDeleteConfirmButton(identifier: "action-button-1", title: "Cancel", description: "Cancel"))
         XCTAssertFalse(GeminiUICatalog.isDeleteConfirmButton(identifier: "", title: "取消", description: ""))
+    }
+
+    // 7. DeleteMenuAttemptCoordinator: background-first, optional activation fallback
+    func testDeleteMenuAttemptCoordinatorBackgroundFirstAndFallback() {
+        var fallbackCalled = false
+        let bgSuccess = DeleteMenuAttemptCoordinator.run(
+            remaining: { 5.0 },
+            backgroundAttempt: { .confirmClicked },
+            activatedFallbackAttempt: { fallbackCalled = true; return .confirmClicked }
+        )
+        XCTAssertEqual(bgSuccess, .confirmClicked)
+        XCTAssertFalse(fallbackCalled, "background success must not trigger activation fallback")
+
+        fallbackCalled = false
+        let fgFallback = DeleteMenuAttemptCoordinator.run(
+            remaining: { 3.0 },
+            backgroundAttempt: { .menuNotFound(-25204) },
+            activatedFallbackAttempt: { fallbackCalled = true; return .confirmClicked }
+        )
+        XCTAssertEqual(fgFallback, .confirmClicked)
+        XCTAssertTrue(fallbackCalled, "sufficient budget after background miss should run fallback")
+
+        fallbackCalled = false
+        let lowBudget = DeleteMenuAttemptCoordinator.run(
+            remaining: { 1.0 },
+            backgroundAttempt: { .menuNotFound(-25204) },
+            activatedFallbackAttempt: { fallbackCalled = true; return .confirmClicked }
+        )
+        XCTAssertEqual(lowBudget, .failed("menu_not_found(ax=-25204)"))
+        XCTAssertFalse(fallbackCalled, "insufficient budget must skip activation fallback")
+
+        fallbackCalled = false
+        let postDeleteFail = DeleteMenuAttemptCoordinator.run(
+            remaining: { 5.0 },
+            backgroundAttempt: { .failed("confirm_sheet_not_found(menuPress=0)") },
+            activatedFallbackAttempt: { fallbackCalled = true; return .confirmClicked }
+        )
+        XCTAssertEqual(postDeleteFail, .failed("confirm_sheet_not_found(menuPress=0)"))
+        XCTAssertFalse(fallbackCalled, "failure after Delete click must not retry")
+    }
+
+    func testShowMenuHandleSynchronizationAndSettling() {
+        let handle = LiveGeminiAXDriver.ShowMenuHandle(maxTimeout: 0.5)
+        XCTAssertFalse(handle.isCompleted)
+        XCTAssertFalse(handle.wait(timeout: 0))
+        XCTAssertEqual(handle.axError, .success)
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.02) {
+            handle.finish(with: .cannotComplete)
+        }
+        XCTAssertTrue(handle.waitUntilSettled(remainingBudget: 1.0))
+        XCTAssertTrue(handle.isCompleted)
+        XCTAssertEqual(handle.axError, .cannotComplete)
+        XCTAssertTrue(handle.wait(timeout: 0), "subsequent waits must return immediately once settled")
+    }
+
+    // 8. serve() drains pending session/close cleanup on stdin EOF
+    func testServeDrainsPendingCloseSessionOnEOF() throws {
+        final class ScriptedTransport: AcpTransport {
+            private var messages: [[String: Any]]
+            private let lock = NSLock()
+            private var responses: [String: [String: Any]] = [:]
+
+            init(messages: [[String: Any]]) {
+                self.messages = messages
+            }
+
+            func readMessage() -> [String: Any]? {
+                guard !messages.isEmpty else { return nil }
+                return messages.removeFirst()
+            }
+            func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+            func respond(id: Any, result: Any) {
+                lock.lock()
+                responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
+                lock.unlock()
+            }
+            func respondError(id: Any, code: Int, message: String) {}
+            func notify(method: String, params: [String: Any]) {}
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? { nil }
+            func response(id: Any) -> [String: Any]? {
+                lock.lock()
+                defer { lock.unlock() }
+                return responses[JsonRpcTransport.idKey(id)]
+            }
+        }
+
+        final class DelayedDeleteDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let lock = NSLock()
+            private var deleted: [String] = []
+
+            func deletedChats() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return deleted
+            }
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String { "chat-eof" }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "ok", stopVisible: false, byteSize: 2, replyFromDB: true, dbCompletion: .complete)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
+                usleep(150_000)
+                lock.lock()
+                deleted.append(chatUUID)
+                lock.unlock()
+                return true
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("eof-drain-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        store.upsert(SessionRecord(
+            sessionId: "s_eof",
+            chatUUID: "chat-eof",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: 1,
+            updatedAt: 1,
+            turnCount: 1,
+            threadId: "thread:delegated-task:eof",
+            clientKind: .t3Delegated
+        ))
+        let driver = DelayedDeleteDriver()
+        let transport = ScriptedTransport(messages: [
+            ["jsonrpc": "2.0", "id": 1, "method": "session/close", "params": ["sessionId": "s_eof"]],
+        ])
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: [
+                "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated",
+                "GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT": "5",
+            ]
+        )
+        let code = server.serve()
+        XCTAssertEqual(code, 0)
+        XCTAssertEqual(driver.deletedChats(), ["chat-eof"], "serve() must drain pending session/close before returning on EOF")
+        XCTAssertNil(store.get("s_eof"))
+        XCTAssertNotNil(transport.response(id: 1))
+    }
+
+    // 9. SessionRecord closedAt round-trip and reactivation clears closedAt
+    func testSessionRecordClosedAtRoundTripAndReactivationClearsClosedAt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("closed-at-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Codable round-trip with closedAt set
+        let original = SessionRecord(
+            sessionId: "sess_closed_rt",
+            chatUUID: "chat-rt",
+            cwd: FolderAuthResolver.canonical(cwd.path),
+            mountDir: nil,
+            model: "Neon",
+            title: "Sub",
+            createdAt: 100,
+            updatedAt: 200,
+            turnCount: 1,
+            threadId: "thread:delegated-task:rt",
+            clientKind: .t3Delegated,
+            closedAt: 350.5
+        )
+        let encoded = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(SessionRecord.self, from: encoded)
+        XCTAssertEqual(decoded.closedAt, 350.5)
+
+        // Persist via SessionStore and reload
+        let stateDir = root.appendingPathComponent("state")
+        let store = SessionStore(directory: stateDir, environment: [:])
+        store.upsert(original)
+        let reloaded = SessionStore(directory: stateDir, environment: [:]).get("sess_closed_rt")
+        XCTAssertEqual(reloaded?.closedAt, 350.5)
+
+        // session/resume clears closedAt
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: MockAgentDriver(),
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: ["GEMINI_TASK_ACP_LOG": root.appendingPathComponent("reactivate.log").path]
+        )
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/resume", "params": ["sessionId": "sess_closed_rt"]])
+        XCTAssertNil(transport.response(id: 2)?["error"])
+        XCTAssertNil(store.get("sess_closed_rt")?.closedAt)
+
+        // Mark closedAt again and submit a new turn -> TurnSubmissionCoordinator clears closedAt
+        store.mutate("sess_closed_rt") { $0.closedAt = 400 }
+        XCTAssertEqual(store.get("sess_closed_rt")?.closedAt, 400)
+        server.handle([
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": ["sessionId": "sess_closed_rt", "prompt": [["type": "text", "text": "hello again"]]],
+        ])
+        let promptResp = transport.waitForResponse(id: 3, timeout: 5)
+        XCTAssertEqual((promptResp?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        XCTAssertNil(store.get("sess_closed_rt")?.closedAt)
+    }
+
+    // 10. gc-chats and inspectReclaimable treat closedAt records as immediately reclaimable (bypassing --older-than / minAge)
+    func testGCChatsAndDoctorTreatClosedAtAsImmediatelyReclaimable() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gc-closed-at-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let now: TimeInterval = 10_000
+        let recent: TimeInterval = now - 30
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        // Recent delegated with closedAt -> immediately eligible under delegated-only
+        store.upsert(SessionRecord(
+            sessionId: "s_del_closed",
+            chatUUID: "chat-del-closed",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: recent,
+            updatedAt: recent,
+            turnCount: 1,
+            threadId: "thread:delegated-task:closed",
+            clientKind: .t3Delegated,
+            closedAt: now - 5
+        ))
+        // Recent delegated WITHOUT closedAt -> still skipped by --older-than / minAge
+        store.upsert(SessionRecord(
+            sessionId: "s_del_active",
+            chatUUID: "chat-del-active",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: recent,
+            updatedAt: recent,
+            turnCount: 1,
+            threadId: "thread:delegated-task:active",
+            clientKind: .t3Delegated,
+            closedAt: nil
+        ))
+        // Recent main with closedAt -> still protected under --delegated-only scope
+        store.upsert(SessionRecord(
+            sessionId: "s_main_closed",
+            chatUUID: "chat-main-closed",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: recent,
+            updatedAt: recent,
+            turnCount: 1,
+            threadId: "thread:main-1",
+            clientKind: .t3Main,
+            closedAt: now - 5
+        ))
+        // Recent empty shell -> still subject to minAge / --older-than
+        store.upsert(SessionRecord(
+            sessionId: "s_shell_recent",
+            chatUUID: "",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: recent,
+            updatedAt: recent,
+            turnCount: 0,
+            threadId: nil,
+            clientKind: .t3Delegated,
+            closedAt: now - 5
+        ))
+
+        let liveDB: Set<String> = ["chat-del-closed", "chat-del-active", "chat-main-closed"]
+
+        // inspectReclaimable (doctor): closedAt delegated bypasses minAge; recent active & recent shell do not
+        let cleanup = GCChatsCommand.inspectReclaimable(
+            sessions: store,
+            now: now,
+            minAge: 3600,
+            chatExists: { liveDB.contains($0) }
+        )
+        XCTAssertEqual(cleanup.totalSessions, 4)
+        XCTAssertEqual(cleanup.reclaimableEmptyShells, 0)
+        XCTAssertEqual(cleanup.staleRegistryCount, 0)
+        XCTAssertEqual(cleanup.reclaimableDelegatedChats, 1)
+        XCTAssertEqual(cleanup.reclaimableTotal, 1)
+
+        // gc-chats dry-run: s_del_closed enters liveChat; s_del_active & s_shell_recent skipped as recent; s_main_closed skipped as non-delegated
+        var dryStdout = Data()
+        let dryCode = GCChatsCommand.run(
+            ["--json", "--older-than", "3600"],
+            sessions: store,
+            environment: [:],
+            now: now,
+            chatExists: { liveDB.contains($0) },
+            deleteChat: { _ in true },
+            writeStdout: { dryStdout.append($0) }
+        )
+        XCTAssertEqual(dryCode, 0)
+        let dryObj = (try? JSONSerialization.jsonObject(with: dryStdout)) as? [String: Any]
+        XCTAssertEqual(dryObj?["liveChatCount"] as? Int, 1)
+        XCTAssertEqual(dryObj?["skippedRecentCount"] as? Int, 2)
+        XCTAssertEqual(dryObj?["skippedNonDelegatedCount"] as? Int, 1)
+
+        // gc-chats --apply: deletes chat-del-closed and removes s_del_closed; keeps the other 3
+        var deletedChats: [String] = []
+        let applyCode = GCChatsCommand.run(
+            ["--apply", "--older-than", "3600"],
+            sessions: store,
+            environment: [:],
+            now: now,
+            chatExists: { liveDB.contains($0) },
+            deleteChat: { deletedChats.append($0); return true },
+            writeStdout: { _ in }
+        )
+        XCTAssertEqual(applyCode, 0)
+        XCTAssertEqual(deletedChats, ["chat-del-closed"])
+        XCTAssertNil(store.get("s_del_closed"))
+        XCTAssertNotNil(store.get("s_del_active"))
+        XCTAssertNotNil(store.get("s_main_closed"))
+        XCTAssertNotNil(store.get("s_shell_recent"))
+    }
+
+    // 11. Default off + active turn close (finalizeCloseSession): no AX delete, releases session, keeps record with closedAt
+    func testSessionCloseDefaultOffDuringActiveTurnMarksClosedAtWithoutDelete() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("close-active-off-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class ActiveOffDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            let sawObservation = DispatchSemaphore(value: 0)
+            let releaseObservation = DispatchSemaphore(value: 0)
+            private let lock = NSLock()
+            private var observed = false
+            private var deleted: [String] = []
+            private var released: [String] = []
+
+            func deletedChats() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return deleted
+            }
+            func releasedChats() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return released
+            }
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-active-off" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                lock.lock()
+                let first = !observed
+                observed = true
+                lock.unlock()
+                if first {
+                    sawObservation.signal()
+                    _ = releaseObservation.wait(timeout: .now() + 5)
+                }
+                return TurnObservation(markdown: "working", stopVisible: true, byteSize: 7, replyFromDB: true, dbCompletion: .streaming)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
+                lock.lock()
+                deleted.append(chatUUID)
+                lock.unlock()
+                return true
+            }
+            func releaseSession(chatUUID: String) {
+                lock.lock()
+                released.append(chatUUID)
+                lock.unlock()
+            }
+        }
+
+        let driver = ActiveOffDriver()
+        let stateDir = root.appendingPathComponent("state")
+        let store = SessionStore(directory: stateDir, environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: ["GEMINI_TASK_ACP_LOG": root.appendingPathComponent("active-off.log").path]
+        )
+        server.handle([
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+        ])
+        server.handle([
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": ["cwd": cwd.path, "threadId": "thread:delegated-task:active-off"],
+        ])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        XCTAssertFalse(sid.isEmpty)
+
+        server.handle([
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": ["sessionId": sid, "prompt": [["type": "text", "text": "go"]]],
+        ])
+        XCTAssertEqual(driver.sawObservation.wait(timeout: .now() + 3), .success)
+
+        server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sid]])
+        driver.releaseObservation.signal()
+
+        let promptResp = transport.waitForResponse(id: 3, timeout: 3)
+        XCTAssertEqual((promptResp?["result"] as? [String: Any])?["stopReason"] as? String, "cancelled")
+        let closeResp = transport.waitForResponse(id: 4, timeout: 3)
+        XCTAssertNotNil(closeResp)
+        XCTAssertNil(closeResp?["error"])
+
+        XCTAssertEqual(driver.deletedChats(), [])
+        XCTAssertEqual(driver.releasedChats(), ["chat-active-off"])
+        let kept = SessionStore(directory: stateDir, environment: [:]).get(sid)
+        XCTAssertEqual(kept?.chatUUID, "chat-active-off")
+        XCTAssertNotNil(kept?.closedAt)
+    }
+
+    // 12. First-turn submit blocked -> session/close cancels before upsert -> markPendingCleanup backfills chatUUID and closedAt
+    func testSessionCloseDuringFirstTurnSubmitCancelBackfillsChatUUID() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("close-submit-cancel-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class BlockingSubmitDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            let enteredSubmit = DispatchSemaphore(value: 0)
+            let releaseSubmit = DispatchSemaphore(value: 0)
+            private let lock = NSLock()
+            private var deleted: [String] = []
+            private var released: [String] = []
+
+            func deletedChats() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return deleted
+            }
+            func releasedChats() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return released
+            }
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                enteredSubmit.signal()
+                _ = releaseSubmit.wait(timeout: .now() + 5)
+                return "chat-first-submit-cancel"
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "", stopVisible: false, byteSize: 0, replyFromDB: true, dbCompletion: .complete)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
+                lock.lock()
+                deleted.append(chatUUID)
+                lock.unlock()
+                return true
+            }
+            func releaseSession(chatUUID: String) {
+                lock.lock()
+                released.append(chatUUID)
+                lock.unlock()
+            }
+        }
+
+        let driver = BlockingSubmitDriver()
+        let stateDir = root.appendingPathComponent("state")
+        let store = SessionStore(directory: stateDir, environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: ["GEMINI_TASK_ACP_LOG": root.appendingPathComponent("submit-cancel.log").path]
+        )
+        server.handle([
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+        ])
+        server.handle([
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": ["cwd": cwd.path, "threadId": "thread:delegated-task:submit-cancel"],
+        ])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        XCTAssertFalse(sid.isEmpty)
+        XCTAssertEqual(store.get(sid)?.chatUUID, "")
+
+        server.handle([
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": ["sessionId": sid, "prompt": [["type": "text", "text": "first turn"]]],
+        ])
+        XCTAssertEqual(driver.enteredSubmit.wait(timeout: .now() + 3), .success)
+
+        // Close while driver.submit is still in-flight -> sets control.cancel() so coordinator skips upsert
+        server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sid]])
+        driver.releaseSubmit.signal()
+
+        let promptResp = transport.waitForResponse(id: 3, timeout: 3)
+        XCTAssertEqual((promptResp?["result"] as? [String: Any])?["stopReason"] as? String, "cancelled")
+        let closeResp = transport.waitForResponse(id: 4, timeout: 3)
+        XCTAssertNotNil(closeResp)
+        XCTAssertNil(closeResp?["error"])
+
+        XCTAssertEqual(driver.deletedChats(), [])
+        XCTAssertEqual(driver.releasedChats(), ["chat-first-submit-cancel"])
+        let reloaded = SessionStore(directory: stateDir, environment: [:]).get(sid)
+        XCTAssertEqual(reloaded?.chatUUID, "chat-first-submit-cancel")
+        XCTAssertNotNil(reloaded?.closedAt)
+    }
+
+    // 13. Repeated/idempotent session/close under default off preserves original closedAt and zero AX deletes;
+    // set_config_option / set_model mutate without clobbering closedAt
+    func testSessionCloseRepeatedDefaultOffPreservesClosedAtWithoutDelete() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("close-repeat-off-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let stateDir = root.appendingPathComponent("state")
+        let store = SessionStore(directory: stateDir, environment: [:])
+        store.upsert(SessionRecord(
+            sessionId: "s_del_repeat",
+            chatUUID: "chat-del-repeat",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: 1,
+            updatedAt: 1,
+            turnCount: 1,
+            threadId: "thread:delegated-task:repeat",
+            clientKind: .t3Delegated
+        ))
+        let driver = MockAgentDriver()
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: [:]
+        )
+
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "session/close", "params": ["sessionId": "s_del_repeat"]])
+        XCTAssertNotNil(transport.response(id: 1))
+        XCTAssertNil(transport.response(id: 1)?["error"])
+        let firstClosedAt = store.get("s_del_repeat")?.closedAt
+        XCTAssertNotNil(firstClosedAt)
+        XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
+
+        usleep(30_000)
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/close", "params": ["sessionId": "s_del_repeat"]])
+        XCTAssertNotNil(transport.response(id: 2))
+        XCTAssertNil(transport.response(id: 2)?["error"])
+        XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
+        XCTAssertEqual(store.get("s_del_repeat")?.closedAt, firstClosedAt)
+        XCTAssertEqual(SessionStore(directory: stateDir, environment: [:]).get("s_del_repeat")?.closedAt, firstClosedAt)
+
+        // Non-active model updates must not clobber closedAt
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle([
+            "jsonrpc": "2.0", "id": 4, "method": "session/set_config_option",
+            "params": ["sessionId": "s_del_repeat", "configId": "model", "value": "Hydrogen"],
+        ])
+        XCTAssertNil(transport.response(id: 4)?["error"])
+        XCTAssertEqual(store.get("s_del_repeat")?.model, "Hydrogen")
+        XCTAssertEqual(store.get("s_del_repeat")?.closedAt, firstClosedAt)
+
+        server.handle([
+            "jsonrpc": "2.0", "id": 5, "method": "session/set_model",
+            "params": ["sessionId": "s_del_repeat", "modelId": "Neon"],
+        ])
+        XCTAssertNil(transport.response(id: 5)?["error"])
+        XCTAssertEqual(store.get("s_del_repeat")?.model, "Neon")
+        XCTAssertEqual(store.get("s_del_repeat")?.closedAt, firstClosedAt)
+    }
+
+    // 14. gc-chats --all reclaims recent non-delegated record when closedAt != nil, while still skipping active non-delegated
+    func testGCChatsAllReclaimsRecentClosedNonDelegatedRecord() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gc-all-closed-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let now: TimeInterval = 10_000
+        let recent: TimeInterval = now - 30
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        store.upsert(SessionRecord(
+            sessionId: "s_main_closed",
+            chatUUID: "chat-main-closed",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: recent,
+            updatedAt: recent,
+            turnCount: 1,
+            threadId: "thread:main-1",
+            clientKind: .t3Main,
+            closedAt: now - 5
+        ))
+        store.upsert(SessionRecord(
+            sessionId: "s_main_active",
+            chatUUID: "chat-main-active",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: recent,
+            updatedAt: recent,
+            turnCount: 1,
+            threadId: "thread:main-2",
+            clientKind: .t3Main,
+            closedAt: nil
+        ))
+
+        let liveDB: Set<String> = ["chat-main-closed", "chat-main-active"]
+        var deletedChats: [String] = []
+        var stdout = Data()
+        let code = GCChatsCommand.run(
+            ["--apply", "--all", "--older-than", "3600", "--json"],
+            sessions: store,
+            environment: [:],
+            now: now,
+            chatExists: { liveDB.contains($0) },
+            deleteChat: { deletedChats.append($0); return true },
+            writeStdout: { stdout.append($0) }
+        )
+        XCTAssertEqual(code, 0)
+        XCTAssertEqual(deletedChats, ["chat-main-closed"])
+        XCTAssertNil(store.get("s_main_closed"))
+        XCTAssertNotNil(store.get("s_main_active"))
+        let obj = (try? JSONSerialization.jsonObject(with: stdout)) as? [String: Any]
+        XCTAssertEqual(obj?["deletedChatCount"] as? Int, 1)
+        XCTAssertEqual(obj?["skippedRecentCount"] as? Int, 1)
+    }
+
+    // 15. First-turn submit succeeds -> session/cancel finishes turn -> later session/close (default off)
+    // must preserve chatUUID, mark closedAt without AX delete, and remain reclaimable by gc-chats --apply
+    func testFirstTurnCancelBeforeSessionClosePersistsChatUUIDAndIsReclaimable() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cancel-then-close-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class BlockingSubmitDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            let enteredSubmit = DispatchSemaphore(value: 0)
+            let releaseSubmit = DispatchSemaphore(value: 0)
+            private let lock = NSLock()
+            private var deleted: [String] = []
+            private var released: [String] = []
+
+            func recordedDeletedChatUUIDs() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return deleted
+            }
+            func releasedChats() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return released
+            }
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                enteredSubmit.signal()
+                _ = releaseSubmit.wait(timeout: .now() + 5)
+                return "chat-first-cancel-then-close"
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "", stopVisible: false, byteSize: 0, replyFromDB: true, dbCompletion: .complete)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
+                lock.lock()
+                deleted.append(chatUUID)
+                lock.unlock()
+                return true
+            }
+            func releaseSession(chatUUID: String) {
+                lock.lock()
+                released.append(chatUUID)
+                lock.unlock()
+            }
+        }
+
+        let driver = BlockingSubmitDriver()
+        let stateDir = root.appendingPathComponent("state")
+        let store = SessionStore(directory: stateDir, environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: ["GEMINI_TASK_ACP_LOG": root.appendingPathComponent("cancel-then-close.log").path]
+        )
+        server.handle([
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+        ])
+        server.handle([
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": ["cwd": cwd.path, "threadId": "thread:delegated-task:cancel-then-close"],
+        ])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        XCTAssertFalse(sid.isEmpty)
+        XCTAssertEqual(store.get(sid)?.chatUUID, "")
+
+        server.handle([
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": ["sessionId": sid, "prompt": [["type": "text", "text": "first turn"]]],
+        ])
+        XCTAssertEqual(driver.enteredSubmit.wait(timeout: .now() + 3), .success)
+
+        // Client cancels first and waits for the turn to deliver before sending session/close.
+        server.handle(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sid]])
+        driver.releaseSubmit.signal()
+
+        let promptResp = transport.waitForResponse(id: 3, timeout: 3)
+        XCTAssertEqual((promptResp?["result"] as? [String: Any])?["stopReason"] as? String, "cancelled")
+
+        let afterCancel = SessionStore(directory: stateDir, environment: [:]).get(sid)
+        XCTAssertEqual(afterCancel?.chatUUID, "chat-first-cancel-then-close")
+        XCTAssertEqual(afterCancel?.turnCount, 0)
+        XCTAssertNil(afterCancel?.closedAt)
+
+        // Later session/close under default off must preserve the record and mark closedAt.
+        server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sid]])
+        let closeResp = transport.waitForResponse(id: 4, timeout: 3)
+        XCTAssertNotNil(closeResp)
+        XCTAssertNil(closeResp?["error"])
+        XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
+        XCTAssertEqual(driver.releasedChats(), ["chat-first-cancel-then-close"])
+
+        let reloaded = SessionStore(directory: stateDir, environment: [:]).get(sid)
+        XCTAssertNotNil(reloaded, "cancelled first-turn session must not be removed as an empty shell")
+        XCTAssertEqual(reloaded?.chatUUID, "chat-first-cancel-then-close")
+        XCTAssertNotNil(reloaded?.closedAt)
+        XCTAssertEqual(reloaded?.turnCount, 0)
+
+        // Follow-up gc-chats --apply must reclaim the closed delegated chat.
+        var gcDeleted: [String] = []
+        let gcCode = GCChatsCommand.run(
+            ["--apply", "--older-than", "3600"],
+            sessions: SessionStore(directory: stateDir, environment: [:]),
+            environment: [:],
+            now: Date().timeIntervalSince1970,
+            chatExists: { $0 == "chat-first-cancel-then-close" },
+            deleteChat: { gcDeleted.append($0); return true },
+            writeStdout: { _ in }
+        )
+        XCTAssertEqual(gcCode, 0)
+        XCTAssertEqual(gcDeleted, ["chat-first-cancel-then-close"])
+        XCTAssertNil(SessionStore(directory: stateDir, environment: [:]).get(sid))
     }
 }

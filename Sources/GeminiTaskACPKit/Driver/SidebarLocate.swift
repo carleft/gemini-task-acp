@@ -113,4 +113,8 @@ enum SidebarLocate {
         }
         return maxGap
     }
+
+    static func shouldAcceptSelectedFastPath(hasVisibleButton: Bool, requireVisibleRow: Bool) -> Bool {
+        hasVisibleButton || !requireVisibleRow
+    }
 }
