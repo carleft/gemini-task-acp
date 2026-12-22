@@ -1,37 +1,147 @@
 import Foundation
 
-/// Model ids shown to ACP clients, backed by static tiers, env overrides, and Gemini's plist.
+/// Dynamic model catalog for ACP clients backed by explicit env override, observed
+/// DB/AX models, and Gemini's `seenNewModelBadgeIDs` plist entries (zero hardcoded model names).
 enum ModelCatalog {
-    /// Built-in fallback tiers used when `GEMINI_TASK_ACP_MODELS` is unset.
-    static let builtInTiers = ["Neon", "Hydrogen"]
-    static let remySelectedModeKeySuffix = "_remy_com.google.Gemini.selectedBardModeID"
-    static let selectedModeKeySuffix = "_com.google.Gemini.selectedBardModeID"
+    static let seenNewModelBadgeIDsKeySuffix = "_com.google.Gemini.seenNewModelBadgeIDs"
+    private static let seenNewModelBadgeIDsFallbackKey = "com.google.Gemini.seenNewModelBadgeIDs"
 
-    /// `GEMINI_TASK_ACP_MODELS` replaces `builtInTiers`.
-    /// The current model is always kept and placed first.
-    static func names(
+    /// Explicit model list from `GEMINI_TASK_ACP_MODELS`, or `nil` when unset/empty.
+    static func configuredModels(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String]? {
+        guard let raw = RuntimeConfig.first(["GEMINI_TASK_ACP_MODELS"], environment: environment)?.value else {
+            return nil
+        }
+        var ordered: [String] = []
+        for piece in raw.split(separator: ",") {
+            let normalized = ModelNameNormalizer.normalizeRaw(String(piece))
+            guard shouldDriveModelPicker(normalized) else { continue }
+            if ordered.contains(where: { $0.caseInsensitiveCompare(normalized) == .orderedSame }) {
+                continue
+            }
+            ordered.append(normalized)
+        }
+        return ordered.isEmpty ? nil : ordered
+    }
+
+    /// Parses one `seenNewModelBadgeIDs` entry (e.g. `"Neon4p0"`, `"Helium4p0"`) into a clean
+    /// switchable model name by stripping a trailing `\d+p\d+` version suffix and validating.
+    static func parseBadgeModelName(_ raw: String) -> String? {
+        let trimmed = ModelNameNormalizer.sanitize(raw)
+        guard !trimmed.isEmpty else { return nil }
+        let stripped: String
+        if let range = trimmed.range(of: #"\d+[pP]\d+$"#, options: .regularExpression) {
+            stripped = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            stripped = trimmed
+        }
+        guard !stripped.isEmpty else { return nil }
+        guard let first = stripped.unicodeScalars.first,
+              CharacterSet.letters.contains(first) else {
+            return nil
+        }
+        // Reject opaque hex ids (e.g. 16-char hex tokens).
+        if stripped.count >= 8,
+           stripped.range(of: #"^[0-9a-fA-F]+$"#, options: .regularExpression) != nil {
+            return nil
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " .-_"))
+        guard stripped.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return nil
+        }
+        let normalized = ModelNameNormalizer.normalizeRaw(stripped)
+        guard shouldDriveModelPicker(normalized) else { return nil }
+        return normalized
+    }
+
+    /// Pure plist dictionary parser for `<alias>_com.google.Gemini.seenNewModelBadgeIDs`.
+    static func badgeModelNames(
+        fromPlistDictionary dict: [String: Any],
+        alias: String?
+    ) -> [String] {
+        let key: String
+        if let cleanAlias = RuntimeConfig.cleaned(alias) {
+            key = cleanAlias + seenNewModelBadgeIDsKeySuffix
+        } else {
+            key = seenNewModelBadgeIDsFallbackKey
+        }
+        guard let rawEntries = dict[key] as? [String] else {
+            return []
+        }
+        var ordered: [String] = []
+        for entry in rawEntries {
+            guard let parsed = parseBadgeModelName(entry) else { continue }
+            if ordered.contains(where: { $0.caseInsensitiveCompare(parsed) == .orderedSame }) {
+                continue
+            }
+            ordered.append(parsed)
+        }
+        return ordered
+    }
+
+    /// Reads `seenNewModelBadgeIDs` from `com.google.GeminiMacOS.plist`.
+    static func badgeModelNames(
+        home: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        alias: String? = nil,
+        plistPath: String? = nil
+    ) -> [String] {
+        let file = plistPath ?? FolderAuthResolver.plistPath(home: home, environment: environment)
+        guard let rawDict = NSDictionary(contentsOfFile: file) as? [String: Any] else {
+            return []
+        }
+        let resolvedAlias = RuntimeConfig.cleaned(alias)
+            ?? AccountResolver.resolveStore(home: home, environment: environment).alias
+        return badgeModelNames(fromPlistDictionary: rawDict, alias: resolvedAlias)
+    }
+
+    /// Switchable model list shown in `availableModels` and `configOptions[model].options`.
+    /// - When `GEMINI_TASK_ACP_MODELS` is set: `current` (if switchable) + env list.
+    /// - Otherwise: `current` (if switchable) + recent DB models + plist badge models.
+    /// Non-switchable entries (`Auto`, `default`, external provider IDs) are excluded.
+    static func availableNames(
         current: String?,
+        recentDBModels: [String] = [],
+        badgeModels: [String] = [],
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String] {
         var ordered: [String] = []
         func append(_ raw: String) {
-            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { return }
-            if ordered.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) { return }
-            ordered.append(name)
+            let normalized = ModelNameNormalizer.normalizeRaw(raw)
+            guard shouldDriveModelPicker(normalized) else { return }
+            if ordered.contains(where: { $0.caseInsensitiveCompare(normalized) == .orderedSame }) {
+                return
+            }
+            ordered.append(normalized)
         }
         if let current { append(current) }
-        for name in configuredTiers(environment: environment) { append(name) }
-        if ordered.isEmpty { append(builtInTiers[0]) }
+        if let envModels = configuredModels(environment: environment) {
+            for name in envModels { append(name) }
+            return ordered
+        }
+        for name in recentDBModels { append(name) }
+        for name in badgeModels { append(name) }
         return ordered
     }
 
     static func state(
         selected: String,
+        recentDBModels: [String] = [],
+        badgeModels: [String] = [],
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> (configOptions: [[String: Any]], models: [String: Any]) {
-        let available = names(current: selected, environment: environment)
-        let current = available.first { $0.caseInsensitiveCompare(selected) == .orderedSame } ?? available[0]
+        let normalizedSelected = ModelNameNormalizer.normalizeRaw(selected)
+        let fallbackCurrent = normalizedSelected.isEmpty
+            ? ModelNameNormalizer.defaultPlaceholder
+            : normalizedSelected
+        let available = availableNames(
+            current: fallbackCurrent,
+            recentDBModels: recentDBModels,
+            badgeModels: badgeModels,
+            environment: environment
+        )
+        let current = available.first { $0.caseInsensitiveCompare(fallbackCurrent) == .orderedSame } ?? fallbackCurrent
         let choices: [[String: Any]] = available.map { ["value": $0, "name": $0] }
         let config: [String: Any] = [
             "id": "model",
@@ -48,101 +158,8 @@ enum ModelCatalog {
         return ([config], models)
     }
 
-    static func configuredTiers(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> [String] {
-        if let raw = RuntimeConfig.first(["GEMINI_TASK_ACP_MODELS"], environment: environment)?.value {
-            let names = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            if !names.isEmpty { return names }
-        }
-        return builtInTiers
-    }
-
-    /// Reads the active model from `com.google.GeminiMacOS.plist` without touching AX.
-    /// Prefers `<alias>_remy_com.google.Gemini.selectedBardModeID`, falling back to
-    /// `<alias>_com.google.Gemini.selectedBardModeID`. Returns `nil` when absent or unmapped.
-    static func currentModelFromPlist(
-        home: String = NSHomeDirectory(),
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        alias: String? = nil,
-        plistPath: String? = nil
-    ) -> String? {
-        let file = plistPath ?? FolderAuthResolver.plistPath(home: home, environment: environment)
-        guard let rawDict = NSDictionary(contentsOfFile: file) as? [String: Any] else {
-            return nil
-        }
-        let resolvedAlias = RuntimeConfig.cleaned(alias)
-            ?? AccountResolver.resolveStore(home: home, environment: environment).alias
-        return currentModel(fromPlistDictionary: rawDict, alias: resolvedAlias, environment: environment)
-    }
-
-    /// Pure plist dictionary parser for unit testing and zero-AX current-model lookup.
-    static func currentModel(
-        fromPlistDictionary dict: [String: Any],
-        alias: String?,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> String? {
-        let candidates = configuredTiers(environment: environment)
-        var lookupKeys: [String] = []
-        if let cleanAlias = RuntimeConfig.cleaned(alias) {
-            lookupKeys.append(cleanAlias + remySelectedModeKeySuffix)
-            lookupKeys.append(cleanAlias + selectedModeKeySuffix)
-        } else {
-            lookupKeys.append("remy_com.google.Gemini.selectedBardModeID")
-            lookupKeys.append("com.google.Gemini.selectedBardModeID")
-        }
-        for key in lookupKeys {
-            guard let raw = dict[key] as? String else { continue }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if let mapped = resolveModelName(fromModeID: trimmed, candidates: candidates) {
-                return mapped
-            }
-        }
-        return nil
-    }
-
-    /// Maps a plist `selectedBardModeID` string to a known `ModelCatalog` tier name.
-    /// Only exact (case-insensitive) model names are accepted. Gemini may store opaque
-    /// mode ids (for example `e6fa609c3fa255c0`); those return `nil` so callers fall back
-    /// to a read-only AX label read instead of guessing.
-    static func resolveModelName(fromModeID rawModeID: String, candidates: [String]) -> String? {
-        let trimmed = rawModeID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return candidates
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty && $0.caseInsensitiveCompare(trimmed) == .orderedSame }
-    }
-
     static func shouldDriveModelPicker(_ model: String) -> Bool {
-        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return false }
-        let folded = trimmed.lowercased()
-        if folded.contains("/") || folded.hasPrefix("group") || folded.hasPrefix("gpt")
-            || folded.hasPrefix("codex") || folded.hasPrefix("claude") {
-            return false
-        }
-        return true
-    }
-
-    /// True only when `model` is an explicit Gemini model we know about: a configured
-    /// tier (`GEMINI_TASK_ACP_MODELS` or built-ins) or the observed live model label.
-    static func isKnownGeminiModel(
-        _ model: String,
-        currentModel: String? = nil,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
-        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard shouldDriveModelPicker(trimmed) else { return false }
-        if configuredTiers(environment: environment).contains(where: {
-            $0.caseInsensitiveCompare(trimmed) == .orderedSame
-        }) {
-            return true
-        }
-        if let currentModel, modelMatches(currentModel, trimmed) {
-            return true
-        }
-        return false
+        ModelNameNormalizer.isSwitchable(model)
     }
 
     static func modelMatches(_ actual: String, _ target: String) -> Bool {
@@ -150,73 +167,5 @@ enum ModelCatalog {
         let right = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if left.isEmpty || right.isEmpty { return false }
         return left == right || left.contains(right) || right.contains(left)
-    }
-
-    /// Resolves the live model name without guessing: exact plist mapping first, then a
-    /// short-lived cache, then one read-only AX label read. Never presses Next Model.
-    static func resolveLiveModel(
-        plistModel: String?,
-        cachedModel: String?,
-        cachedAge: TimeInterval,
-        cacheTTL: TimeInterval = 5,
-        readAX: () -> String?
-    ) -> String? {
-        if let exact = RuntimeConfig.cleaned(plistModel) { return exact }
-        if let cached = RuntimeConfig.cleaned(cachedModel), cachedAge < cacheTTL { return cached }
-        return RuntimeConfig.cleaned(readAX())
-    }
-
-    /// The UI label is authoritative when readable; the plist is only a fallback because
-    /// Gemini flushes `selectedBardModeID` lazily after a manual model switch.
-    static func resolvedCurrentModelForSwitch(
-        uiModel: String?,
-        plistModel: String?,
-        cachedModel: String? = nil,
-        cachedAge: TimeInterval = .infinity,
-        cacheTTL: TimeInterval = 5
-    ) -> String? {
-        if let ui = RuntimeConfig.cleaned(uiModel) { return ui }
-        if let plist = RuntimeConfig.cleaned(plistModel) { return plist }
-        if let cached = RuntimeConfig.cleaned(cachedModel), cachedAge < cacheTTL { return cached }
-        return nil
-    }
-
-    /// Returns `true` only when the observed current model already matches `target`.
-    /// A stale plist claim must not suppress a switch when the UI shows another model.
-    static func shouldSkipModelSwitch(
-        target: String,
-        uiModel: String?,
-        plistModel: String?,
-        cachedModel: String? = nil,
-        cachedAge: TimeInterval = .infinity,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
-        let observed = resolvedCurrentModelForSwitch(
-            uiModel: uiModel,
-            plistModel: plistModel,
-            cachedModel: cachedModel,
-            cachedAge: cachedAge
-        )
-        guard isKnownGeminiModel(target, currentModel: observed, environment: environment) else {
-            return false
-        }
-        guard let observed else { return false }
-        return modelMatches(observed, target)
-    }
-
-    /// Returns `false` (skip AX switching) when no explicit known Gemini model was requested
-    /// or when the known current model already matches `target`.
-    static func shouldSwitchModel(
-        target: String,
-        currentKnownModel: String?,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
-        guard isKnownGeminiModel(target, currentModel: currentKnownModel, environment: environment) else {
-            return false
-        }
-        if let current = currentKnownModel, modelMatches(current, target) {
-            return false
-        }
-        return true
     }
 }

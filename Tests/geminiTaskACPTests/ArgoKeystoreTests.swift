@@ -60,6 +60,7 @@ final class ArgoKeystoreTests {
         try testScreenLockedBlocksFetch()
         try testReloadAfterCooldown()
         try testProbeLoadReturnsSortedVersions()
+        try testNonInteractiveLoadDoesNotLatchAndShortCircuitsWhenLoaded()
         try testScreenLockRecoversWithoutLatch()
         try testKeychainErrorLatchesUntilProbeClears()
         try testTooManyKeyEntriesRejected()
@@ -243,6 +244,47 @@ final class ArgoKeystoreTests {
         XCTAssertEqual(keystore.status().state, "loaded")
         XCTAssertEqual(keystore.status().loadedVersions, [1, 2])
         XCTAssertEqual(fetcher.fetchCount, 1)
+    }
+
+    func testNonInteractiveLoadDoesNotLatchAndShortCircuitsWhenLoaded() throws {
+        let v1 = Data(repeating: 0x11, count: 32)
+        let blob = ArgoKeystore.encodeKeystoreForTesting(keys: [
+            (keyID: 2, version: 1, payload: v1),
+        ])
+        var locked = false
+        let fetcher = MockKeychainFetcher(result: .failure(.keychainDenied(-25293)))
+        let keystore = ArgoKeystore(
+            fetcher: fetcher,
+            allowInteraction: true,
+            isScreenLockedCheck: { locked }
+        )
+
+        // Non-interactive denial must NOT latch so a later interactive load still succeeds.
+        switch keystore.loadNonInteractiveIfNeeded() {
+        case .success:
+            TestLog.fail("expected non-interactive load failure")
+        case .failure(let error):
+            XCTAssertEqual(error, .keychainDenied(-25293))
+        }
+        XCTAssertEqual(keystore.status().state, "unloaded")
+        XCTAssertEqual(fetcher.fetchCount, 1)
+
+        // Subsequent interactive load succeeds.
+        fetcher.result = .success(blob)
+        XCTAssertEqual(keyBytes(try keystore.key(keyID: 2, version: 1, allowReload: false)), v1)
+        XCTAssertEqual(fetcher.fetchCount, 2)
+        XCTAssertEqual(keystore.status().state, "loaded")
+
+        // Once loaded, loadNonInteractiveIfNeeded short-circuits without Keychain IPC even under screen lock.
+        locked = true
+        fetcher.result = .failure(.keychainDenied(-128))
+        switch keystore.loadNonInteractiveIfNeeded() {
+        case .success(let versions):
+            XCTAssertEqual(versions, [1])
+        case .failure(let error):
+            TestLog.fail("expected loaded short-circuit, got \(error)")
+        }
+        XCTAssertEqual(fetcher.fetchCount, 2)
     }
 
     func testScreenLockRecoversWithoutLatch() throws {

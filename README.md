@@ -274,7 +274,7 @@ T3 adapter 在 generic 行为之外自动加上：
 | `GEMINI_TASK_ACP_CLIENT_ADAPTER` | 按客户端自动选择 | `generic` 或 `t3`。其他值忽略 |
 | `GEMINI_TASK_ACP_T3_PROMPT_MODE` | `compact` | T3 客户端 prompt 裁剪模式：`compact`（默认，精细裁剪 T3 信封中的不可用工具与冗余自述，保留交互模式、用户正文与路径渲染规则）或 `raw`（原样透传）。未知值回退为 `compact` |
 | `GEMINI_TASK_ACP_SCRATCH_DIRS` | 空 | 冒号分隔的目录。cwd 等于或位于其中时，generic adapter 把该会话视为 scratch，首轮不注入 `[Working Directory: ...]` |
-| `GEMINI_TASK_ACP_MODELS` | `Neon,Hydrogen` | 逗号分隔的模型列表，替换内置列表。当前模型仍排在第一位。模型列表不再通过点击 UI 探测 |
+| `GEMINI_TASK_ACP_MODELS` | 空（动态发现） | 逗号分隔的模型列表，显式覆盖动态模型列表（未设置时不再内置写死模型名，改由当前观测模型 + DB 最近助手模型 + Gemini plist `seenNewModelBadgeIDs` 动态汇总）。当前可切换模型排在第一位；模型列表不通过点击 UI 探测 |
 | `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | DB 内容稳定多久后 flush（秒）。非法或非正数回到 2 |
 | `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE` | `0.15` | proto 报告 complete/stopped 后的 settle（秒）。非法或非正数回到 0.15 |
 | `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` | 开 | `0` / `false` / `no` 禁止交互式 Keychain 授权（headless / CI 探针用） |

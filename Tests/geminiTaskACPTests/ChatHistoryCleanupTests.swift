@@ -1820,6 +1820,7 @@ final class ChatHistoryCleanupTests {
             clientKind: .t3Delegated
         ))
         let driver = MockAgentDriver()
+        driver.setMockRecentModels(["Neon", "Helium"])
         let transport = RecordingTransport()
         let server = AcpSessionServer(
             driver: driver,
@@ -1848,10 +1849,10 @@ final class ChatHistoryCleanupTests {
         server.handle(["jsonrpc": "2.0", "id": 3, "method": "initialize", "params": ["protocolVersion": 1]])
         server.handle([
             "jsonrpc": "2.0", "id": 4, "method": "session/set_config_option",
-            "params": ["sessionId": "s_del_repeat", "configId": "model", "value": "Hydrogen"],
+            "params": ["sessionId": "s_del_repeat", "configId": "model", "value": "Helium"],
         ])
         XCTAssertNil(transport.response(id: 4)?["error"])
-        XCTAssertEqual(store.get("s_del_repeat")?.model, "Hydrogen")
+        XCTAssertEqual(store.get("s_del_repeat")?.model, "Helium")
         XCTAssertEqual(store.get("s_del_repeat")?.closedAt, firstClosedAt)
 
         server.handle([
