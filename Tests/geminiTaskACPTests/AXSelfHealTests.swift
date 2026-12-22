@@ -1895,6 +1895,272 @@ final class AXSelfHealTests {
         XCTAssertFalse(driver.confirmedUserRow(chatUUID: "c_backfill", baseline: unanchoredBaseline))
     }
 
+    func testHostLevelAllowBlockedAndDenyChecksSecondaryDialog() throws {
+        // Runtime guard: calling resolveToolImpl directly with allow == true for host-level
+        // consent (actionField 4/8/10) must be blocked before touching AX / requireApp().
+        let driver = LiveGeminiAXDriver()
+        let cases: [(UInt64, ToolConsentActionSemantics)] = [
+            (4, .showConsentDialog),
+            (8, .connectExternalApp),
+            (10, .updateSettings),
+        ]
+        for (field, semantics) in cases {
+            let approval = ApprovalRequest(
+                kind: "tool",
+                title: "Connect Tool",
+                target: "Tool",
+                identity: "db-action-card:f13:guard_\(field)",
+                stableIdentity: "db-action-card:f13:guard_\(field)",
+                allowActionField: field,
+                actionSemantics: semantics
+            )
+            let blocked = driver.resolveToolImpl(chatUUID: nil, allow: true, expected: approval)
+            XCTAssertFalse(blocked.ok)
+            XCTAssertEqual(blocked.reason, "host-level-allow-blocked")
+            XCTAssertEqual(blocked.allowActionField, field)
+            XCTAssertEqual(blocked.actionSemantics, semantics.rawValue)
+        }
+
+        // ToolCardResolveRunner must directly reject allow == true for host-level consent semantics.
+        var runnerScans = 0
+        var runnerPresses = 0
+        let runnerGuardOps = ToolCardResolveOps<String, String>(
+            isChatMatched: { _ in true },
+            invalidateSidebarCache: {},
+            focusTarget: { _ in (true, nil) },
+            refreshAndCheckChatMatched: { _ in true },
+            refreshWindowAfterMatch: {},
+            isAgentViewActive: { false },
+            scanCards: {
+                runnerScans += 1
+                return ToolCardScanOutcome(hasCard: true, allowButton: "allow", denyButton: "deny", detail: "ok")
+            },
+            refreshAndScanCards: { nil },
+            isButtonEnabled: { _ in true },
+            pressButton: { _ in runnerPresses += 1; return .success },
+            pressDecisionSheet: {},
+            restoreFocusArtifacts: { _ in },
+            recordHealth: { _, _ in },
+            waitUntil: Self.testWaitUntil
+        )
+        for (field, semantics) in cases {
+            let runnerBlocked = ToolCardResolveRunner.run(
+                chatUUID: "c_host",
+                allow: true,
+                allowActionField: field,
+                actionSemantics: semantics.rawValue,
+                timings: Self.fastToolCardTimings,
+                ops: runnerGuardOps
+            )
+            XCTAssertFalse(runnerBlocked.ok)
+            XCTAssertEqual(runnerBlocked.reason, "host-level-allow-blocked")
+            XCTAssertEqual(runnerBlocked.allowActionField, field)
+            XCTAssertEqual(runnerBlocked.actionSemantics, semantics.rawValue)
+        }
+        XCTAssertEqual(runnerScans, 0)
+        XCTAssertEqual(runnerPresses, 0)
+
+        // ToolCardResolveRunner must preserve allowActionField/actionSemantics on early failures.
+        let earlyFailOps = ToolCardResolveOps<String, String>(
+            isChatMatched: { _ in true },
+            invalidateSidebarCache: {},
+            focusTarget: { _ in (true, nil) },
+            refreshAndCheckChatMatched: { _ in true },
+            refreshWindowAfterMatch: {},
+            isAgentViewActive: { false },
+            scanCards: {
+                ToolCardScanOutcome(hasCard: false, allowButton: nil, denyButton: nil, detail: "card-not-found:s0/c0/o0")
+            },
+            refreshAndScanCards: { nil },
+            isButtonEnabled: { _ in true },
+            pressButton: { _ in .success },
+            pressDecisionSheet: {},
+            restoreFocusArtifacts: { _ in },
+            recordHealth: { _, _ in },
+            waitUntil: Self.testWaitUntil
+        )
+        let earlyFail = ToolCardResolveRunner.run(
+            chatUUID: "c_host",
+            allow: false,
+            allowActionField: 8,
+            actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            timings: Self.fastToolCardTimings,
+            ops: earlyFailOps
+        )
+        XCTAssertFalse(earlyFail.ok)
+        XCTAssertEqual(earlyFail.reason, "card-not-found:s0/c0/o0")
+        XCTAssertEqual(earlyFail.allowActionField, 8)
+        XCTAssertEqual(earlyFail.actionSemantics, ToolConsentActionSemantics.connectExternalApp.rawValue)
+
+        // ToolCardResolveRunner must still check secondary dialog snapshot/polling when allow == false.
+        var snapshots = 0
+        var secondaryChecks = 0
+        let ops = ToolCardResolveOps<String, String>(
+            isChatMatched: { _ in true },
+            invalidateSidebarCache: {},
+            focusTarget: { _ in (true, nil) },
+            refreshAndCheckChatMatched: { _ in true },
+            refreshWindowAfterMatch: {},
+            isAgentViewActive: { false },
+            scanCards: {
+                ToolCardScanOutcome(
+                    hasCard: true,
+                    allowButton: "allow",
+                    denyButton: "deny",
+                    detail: "ok",
+                    allowButtonID: "ToolConsentActionButton_1",
+                    denyButtonID: "ToolConsentActionButton_0",
+                    allowMatchPriority: 4,
+                    denyMatchPriority: 4
+                )
+            },
+            refreshAndScanCards: { nil },
+            isButtonEnabled: { _ in true },
+            pressButton: { _ in .success },
+            pressDecisionSheet: { secondaryChecks += 1 },
+            captureSecondaryDialogSnapshot: { snapshots += 1 },
+            pressDecisionSheetWithOutcome: {
+                secondaryChecks += 1
+                return .unexpectedDialogCancelNotFound
+            },
+            restoreFocusArtifacts: { _ in },
+            recordHealth: { _, _ in },
+            waitUntil: Self.testWaitUntil
+        )
+        let result = ToolCardResolveRunner.run(
+            chatUUID: "c_host",
+            allow: false,
+            allowActionField: 8,
+            actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            timings: Self.fastToolCardTimings,
+            ops: ops
+        )
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.secondaryDialogOutcome, .unexpectedDialogCancelNotFound)
+        XCTAssertTrue(result.secondaryChecked)
+        XCTAssertEqual(result.allowActionField, 8)
+        XCTAssertEqual(result.actionSemantics, ToolConsentActionSemantics.connectExternalApp.rawValue)
+        XCTAssertEqual(result.clickedButtonID, "ToolConsentActionButton_0")
+        XCTAssertEqual(result.clickedMatchPriority, 4)
+        XCTAssertEqual(snapshots, 1)
+        XCTAssertEqual(secondaryChecks, 1)
+    }
+
+    func testHostLevelDenyBlindIDBlocked() {
+        var presses = 0
+        var snapshots = 0
+        var secondaryChecks = 0
+        let blindOps = ToolCardResolveOps<String, String>(
+            isChatMatched: { _ in true },
+            invalidateSidebarCache: {},
+            focusTarget: { _ in (true, nil) },
+            refreshAndCheckChatMatched: { _ in true },
+            refreshWindowAfterMatch: {},
+            isAgentViewActive: { false },
+            scanCards: {
+                ToolCardScanOutcome(
+                    hasCard: true,
+                    allowButton: "allow",
+                    denyButton: "deny",
+                    detail: "ok",
+                    allowButtonID: "ToolConsentActionButton_1",
+                    denyButtonID: "ToolConsentActionButton_0",
+                    allowMatchPriority: 2,
+                    denyMatchPriority: 2,
+                    denyButtonTextEmpty: true
+                )
+            },
+            refreshAndScanCards: { nil },
+            isButtonEnabled: { _ in true },
+            pressButton: { _ in presses += 1; return .success },
+            pressDecisionSheet: { secondaryChecks += 1 },
+            captureSecondaryDialogSnapshot: { snapshots += 1 },
+            pressDecisionSheetWithOutcome: {
+                secondaryChecks += 1
+                return .none
+            },
+            restoreFocusArtifacts: { _ in },
+            recordHealth: { _, _ in },
+            waitUntil: Self.testWaitUntil
+        )
+        let blocked = ToolCardResolveRunner.run(
+            chatUUID: "c_host",
+            allow: false,
+            allowActionField: 8,
+            actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            timings: Self.fastToolCardTimings,
+            ops: blindOps
+        )
+        XCTAssertFalse(blocked.ok)
+        XCTAssertEqual(blocked.reason, "host-level-deny-blind-id-blocked")
+        XCTAssertEqual(blocked.clickedButtonID, "ToolConsentActionButton_0")
+        XCTAssertEqual(blocked.clickedMatchPriority, 2)
+        XCTAssertEqual(presses, 0)
+        XCTAssertEqual(snapshots, 0)
+        XCTAssertEqual(secondaryChecks, 0)
+
+        // Blind-ID check must fire BEFORE waiting on isButtonEnabled.
+        var enableChecks = 0
+        var disabledBlindOps = blindOps
+        disabledBlindOps.isButtonEnabled = { _ in enableChecks += 1; return false }
+        let disabledBlocked = ToolCardResolveRunner.run(
+            chatUUID: "c_host",
+            allow: false,
+            allowActionField: 8,
+            actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            timings: Self.fastToolCardTimings,
+            ops: disabledBlindOps
+        )
+        XCTAssertFalse(disabledBlocked.ok)
+        XCTAssertEqual(disabledBlocked.reason, "host-level-deny-blind-id-blocked")
+        XCTAssertEqual(enableChecks, 0)
+        XCTAssertEqual(presses, 0)
+
+        // When allow == false checks a host-level deny button with matchPrio == 2 but non-empty text, it proceeds normally.
+        var textBackedHostOps = blindOps
+        textBackedHostOps.scanCards = {
+            ToolCardScanOutcome(
+                hasCard: true,
+                allowButton: "allow",
+                denyButton: "deny",
+                detail: "ok",
+                allowButtonID: "ToolConsentActionButton_1",
+                denyButtonID: "ToolConsentActionButton_0",
+                allowMatchPriority: 2,
+                denyMatchPriority: 2,
+                denyButtonTextEmpty: false
+            )
+        }
+        let allowedHostText = ToolCardResolveRunner.run(
+            chatUUID: "c_host",
+            allow: false,
+            allowActionField: 8,
+            actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            timings: Self.fastToolCardTimings,
+            ops: textBackedHostOps
+        )
+        XCTAssertTrue(allowedHostText.ok)
+        XCTAssertTrue(allowedHostText.secondaryChecked)
+        XCTAssertEqual(presses, 1)
+        XCTAssertEqual(snapshots, 1)
+        XCTAssertEqual(secondaryChecks, 1)
+
+        // When allow == false checks a non-host-level deny button, it proceeds normally.
+        let allowedFallback = ToolCardResolveRunner.run(
+            chatUUID: "c_in_task",
+            allow: false,
+            allowActionField: nil,
+            actionSemantics: ToolConsentActionSemantics.inTaskTool.rawValue,
+            timings: Self.fastToolCardTimings,
+            ops: blindOps
+        )
+        XCTAssertTrue(allowedFallback.ok)
+        XCTAssertTrue(allowedFallback.secondaryChecked)
+        XCTAssertEqual(presses, 2)
+        XCTAssertEqual(snapshots, 2)
+        XCTAssertEqual(secondaryChecks, 2)
+    }
+
     func runAll() throws {
         testToolResolveCoordinatorMatchesImmediatelyWithoutFocus()
         testToolResolveCoordinatorSelfHealsOnMismatch()
@@ -1930,5 +2196,7 @@ final class AXSelfHealTests {
         try testConfirmedUserRowRejectsInvalidAndUnarmedBaseline()
         testCachedModelButtonValidationRejectsGhostAndKeepsWindowFallback()
         try testConfirmedUserRowRetainsBackfillToleranceWhenAnchoredByUserPK()
+        try testHostLevelAllowBlockedAndDenyChecksSecondaryDialog()
+        testHostLevelDenyBlindIDBlocked()
     }
 }

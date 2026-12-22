@@ -34,6 +34,10 @@ final class AcpServerTests {
         try testSessionCloseReleasesDriver()
         try testCloseDuringTurnDefersRelease()
         try testLocalSetTitleUpdatesSessionRecord()
+        try testUnresolvedConsentBlockEndsTurnWithoutPermissionRequest()
+        testUnresolvedConsentGraceConfiguration()
+        try testF13PermissionFlowPassesButtonIDsAndHandlesAllowAndReject()
+        try testF13PermissionFlowClickFailureDoesNotHang()
     }
 
     func testTurnTimeoutIsOptionalAndConfigurable() throws {
@@ -1771,6 +1775,521 @@ final class AcpServerTests {
             server.handle(["jsonrpc": "2.0", "id": 8, "method": "session/list", "params": [:]])
             let sessions = (transport.response(id: 8)?["result"] as? [String: Any])?["sessions"] as? [[String: Any]] ?? []
             XCTAssertEqual(sessions.first?["title"] as? String, "回合中标题")
+        }
+    }
+
+    func testUnresolvedConsentBlockEndsTurnWithoutPermissionRequest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("unresolved-consent-\(UUID().uuidString)")
+        let t3Home = root.appendingPathComponent("t3home")
+        let scratchCwd = t3Home.appendingPathComponent("scratch/2026-12-21-consent")
+        try FileManager.default.createDirectory(at: scratchCwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class CardlessBlockedDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let lock = NSLock()
+            private var resolveCalls = 0
+
+            func resolveCallCount() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return resolveCalls
+            }
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-git-blocked" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                _ = chatUUID
+                return TurnObservation(
+                    thoughtText: "Checking repository via Git app",
+                    markdown: "请先在 Gemini 中手动开启 Git app。",
+                    stopVisible: true,
+                    byteSize: 42,
+                    approval: nil,
+                    waitingForInput: true,
+                    blocksFinish: false,
+                    replyFromDB: true,
+                    dbCompletion: .streaming,
+                    hasToolConsentBlock: true,
+                    remyToolCalls: [
+                        DecodedToolCall(
+                            toolCallId: "tc-git-blocked",
+                            name: "git_status",
+                            summary: "Check git status"
+                        ),
+                    ],
+                    goalStatus: .blocked,
+                    actionCards: [],
+                    pendingActionCard: nil
+                )
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                lock.lock()
+                resolveCalls += 1
+                lock.unlock()
+                return .success
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        final class SpyPermissionTransport: AcpTransport {
+            private let lock = NSLock()
+            private var responses: [String: [String: Any]] = [:]
+            private var updates: [[String: Any]] = []
+            private var permissionRequests = 0
+            private let signal = DispatchSemaphore(value: 0)
+
+            func readMessage() -> [String: Any]? { nil }
+            func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+            func respond(id: Any, result: Any) {
+                lock.lock()
+                responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
+                lock.unlock()
+                signal.signal()
+            }
+            func respondError(id: Any, code: Int, message: String) {
+                lock.lock()
+                responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
+                lock.unlock()
+                signal.signal()
+            }
+            func notify(method: String, params: [String: Any]) {
+                lock.lock()
+                updates.append(["method": method, "params": params])
+                lock.unlock()
+            }
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
+                if method == "session/request_permission" {
+                    lock.lock()
+                    permissionRequests += 1
+                    lock.unlock()
+                }
+                return nil
+            }
+            func permissionRequestCount() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return permissionRequests
+            }
+            func recordedUpdates() -> [[String: Any]] {
+                lock.lock()
+                defer { lock.unlock() }
+                return updates
+            }
+            func response(id: Any) -> [String: Any]? {
+                lock.lock()
+                defer { lock.unlock() }
+                return responses[JsonRpcTransport.idKey(id)]
+            }
+            func waitForResponse(id: Any, timeout: TimeInterval) -> [String: Any]? {
+                let deadline = Date().addingTimeInterval(timeout)
+                while Date() < deadline {
+                    if let found = response(id: id) { return found }
+                    _ = signal.wait(timeout: .now() + 0.05)
+                }
+                return response(id: id)
+            }
+        }
+
+        withEnvironment([
+            "T3CODE_HOME": t3Home.path,
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_DB_SETTLE": "0",
+            "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0",
+            "GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE": "0.15",
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+        ]) {
+            let driver = CardlessBlockedDriver()
+            let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+            let transport = SpyPermissionTransport()
+            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+            server.handle([
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+            ])
+            server.handle([
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": ["cwd": scratchCwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            server.handle([
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "check git status"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 5.0)
+            XCTAssertNotNil(finished, "cardless blocked turn must finish instead of hanging")
+            XCTAssertEqual((finished?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+            XCTAssertEqual(transport.permissionRequestCount(), 0)
+            XCTAssertEqual(driver.resolveCallCount(), 0)
+
+            let updates = transport.recordedUpdates()
+            let toolUpdates = updates.compactMap { item -> [String: Any]? in
+                let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]
+                guard update?["sessionUpdate"] as? String == "tool_call_update" else { return nil }
+                return update
+            }
+            XCTAssertTrue(toolUpdates.contains {
+                let rawInput = $0["rawInput"] as? [String: Any]
+                return ($0["toolCallId"] as? String) == "tc-git-blocked"
+                    && ($0["status"] as? String) == "failed"
+                    && (rawInput?["failureReason"] as? String) == TurnEngine.unresolvedConsentToolFailureReason
+            }, "blocked tool call must be marked failed with failureReason on convergence")
+            XCTAssertFalse(toolUpdates.contains {
+                ($0["toolCallId"] as? String) == "tc-git-blocked"
+                    && ($0["status"] as? String) == "completed"
+            }, "blocked tool call must not be mis-marked completed")
+
+            let messageText = updates.compactMap { item -> String? in
+                let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]
+                guard update?["sessionUpdate"] as? String == "agent_message_chunk" else { return nil }
+                return (update?["content"] as? [String: Any])?["text"] as? String
+            }.joined()
+            XCTAssertTrue(messageText.contains(TurnEngine.unresolvedConsentNotice), messageText)
+        }
+    }
+
+    func testUnresolvedConsentGraceConfiguration() {
+        XCTAssertEqual(RuntimeConfig.unresolvedConsentGrace(environment: [:]), 4.0)
+        XCTAssertEqual(RuntimeConfig.unresolvedConsentGrace(environment: ["GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE": "3.5"]), 3.5)
+        XCTAssertEqual(RuntimeConfig.unresolvedConsentGrace(environment: ["GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE": "0"]), 0)
+        XCTAssertEqual(RuntimeConfig.unresolvedConsentGrace(environment: ["GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE": "-1"]), 4.0)
+        XCTAssertEqual(RuntimeConfig.unresolvedConsentGrace(environment: ["GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE": "abc"]), 4.0)
+        XCTAssertEqual(RuntimeConfig.unresolvedConsentGrace(environment: ["GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE": "inf"]), 4.0)
+        XCTAssertEqual(RuntimeConfig.unresolvedConsentGrace(environment: ["GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE": "nan"]), 4.0)
+    }
+
+    func testF13PermissionFlowPassesButtonIDsAndHandlesAllowAndReject() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("f13-perm-flow-\(UUID().uuidString)")
+        let t3Home = root.appendingPathComponent("t3home")
+        let scratchCwd = t3Home.appendingPathComponent("scratch/2026-12-22-f13")
+        try FileManager.default.createDirectory(at: scratchCwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class F13MockDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let lock = NSLock()
+            private var resolved = false
+            private var captured: [(allow: Bool, expected: ApprovalRequest?)] = []
+            private let approval: ApprovalRequest
+
+            init(approval: ApprovalRequest) {
+                self.approval = approval
+            }
+
+            func recordedResolutions() -> [(allow: Bool, expected: ApprovalRequest?)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return captured
+            }
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-f13-1" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                _ = chatUUID
+                lock.lock()
+                let isResolved = resolved
+                lock.unlock()
+                if isResolved {
+                    return TurnObservation(
+                        markdown: "done after consent",
+                        stopVisible: false,
+                        byteSize: 18,
+                        replyFromDB: true,
+                        dbCompletion: .complete,
+                        goalStatus: .done
+                    )
+                }
+                return TurnObservation(
+                    markdown: "",
+                    stopVisible: true,
+                    byteSize: 10,
+                    approval: approval,
+                    waitingForInput: true,
+                    blocksFinish: true,
+                    replyFromDB: true,
+                    dbCompletion: .streaming,
+                    hasToolConsentBlock: true,
+                    goalStatus: .blocked
+                )
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                _ = chatUUID
+                lock.lock()
+                captured.append((allow: allow, expected: expected))
+                resolved = true
+                lock.unlock()
+                return .success
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        final class PermissionDecisionTransport: AcpTransport {
+            private let lock = NSLock()
+            private var responses: [String: [String: Any]] = [:]
+            private var updates: [[String: Any]] = []
+            private var permissionParams: [[String: Any]] = []
+            private let optionId: String
+            private let signal = DispatchSemaphore(value: 0)
+
+            init(optionId: String) {
+                self.optionId = optionId
+            }
+
+            func readMessage() -> [String: Any]? { nil }
+            func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+            func respond(id: Any, result: Any) {
+                lock.lock()
+                responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
+                lock.unlock()
+                signal.signal()
+            }
+            func respondError(id: Any, code: Int, message: String) {
+                lock.lock()
+                responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
+                lock.unlock()
+                signal.signal()
+            }
+            func notify(method: String, params: [String: Any]) {
+                lock.lock()
+                updates.append(["method": method, "params": params])
+                lock.unlock()
+            }
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
+                _ = timeout
+                guard method == "session/request_permission" else { return nil }
+                lock.lock()
+                permissionParams.append(params)
+                lock.unlock()
+                return ["result": ["outcome": ["outcome": "selected", "optionId": optionId]]]
+            }
+            func recordedPermissionParams() -> [[String: Any]] {
+                lock.lock()
+                defer { lock.unlock() }
+                return permissionParams
+            }
+            func recordedUpdates() -> [[String: Any]] {
+                lock.lock()
+                defer { lock.unlock() }
+                return updates
+            }
+            func response(id: Any) -> [String: Any]? {
+                lock.lock()
+                defer { lock.unlock() }
+                return responses[JsonRpcTransport.idKey(id)]
+            }
+            func waitForResponse(id: Any, timeout: TimeInterval) -> [String: Any]? {
+                let deadline = Date().addingTimeInterval(timeout)
+                while Date() < deadline {
+                    if let found = response(id: id) { return found }
+                    _ = signal.wait(timeout: .now() + 0.05)
+                }
+                return response(id: id)
+            }
+        }
+
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Connect Git (desktop)",
+            target: "Git (desktop)",
+            identity: "db-action-card:f13:git_desktop",
+            stableIdentity: "db-action-card:f13:git_desktop",
+            allowLabel: "Continue",
+            denyLabel: "Not now",
+            allowButtonID: "ToolConsentActionButton_1",
+            denyButtonID: "ToolConsentActionButton_0",
+            body: "Allow Gemini to connect to Git (desktop)?"
+        )
+
+        for (optionId, expectedAllow) in [("allow-once", true), ("reject-once", false)] {
+            withEnvironment([
+                "T3CODE_HOME": t3Home.path,
+                "GEMINI_TASK_ACP_PLIST": plist.path,
+                "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+                "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn-\(optionId).log").path,
+                "GEMINI_TASK_ACP_DB_SETTLE": "0",
+                "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0",
+                "GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE": "0.05",
+                "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+            ]) {
+                let driver = F13MockDriver(approval: approval)
+                let store = SessionStore(directory: root.appendingPathComponent("state-\(optionId)"), environment: [:])
+                let transport = PermissionDecisionTransport(optionId: optionId)
+                let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+                server.handle([
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+                ])
+                server.handle([
+                    "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                    "params": ["cwd": scratchCwd.path, "mcpServers": []],
+                ])
+                let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+                XCTAssertFalse(sessionId.isEmpty)
+                server.handle([
+                    "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                    "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "check git status"]]],
+                ])
+                let finished = transport.waitForResponse(id: 3, timeout: 5.0)
+                XCTAssertEqual((finished?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+
+                let perms = transport.recordedPermissionParams()
+                XCTAssertEqual(perms.count, 1)
+                let toolCall = perms[0]["toolCall"] as? [String: Any]
+                XCTAssertEqual(toolCall?["kind"] as? String, "other")
+                XCTAssertEqual(toolCall?["title"] as? String, "Connect Git (desktop)")
+                let optionIDs = (perms[0]["options"] as? [[String: Any]] ?? []).compactMap { $0["optionId"] as? String }
+                XCTAssertEqual(optionIDs, ["allow-once", "reject-once"])
+
+                let resolutions = driver.recordedResolutions()
+                XCTAssertEqual(resolutions.count, 1)
+                XCTAssertEqual(resolutions[0].allow, expectedAllow)
+                XCTAssertEqual(resolutions[0].expected?.allowButtonID, "ToolConsentActionButton_1")
+                XCTAssertEqual(resolutions[0].expected?.denyButtonID, "ToolConsentActionButton_0")
+
+                let messageText = transport.recordedUpdates().compactMap { item -> String? in
+                    let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]
+                    guard update?["sessionUpdate"] as? String == "agent_message_chunk" else { return nil }
+                    return (update?["content"] as? [String: Any])?["text"] as? String
+                }.joined()
+                XCTAssertFalse(messageText.contains(TurnEngine.unresolvedConsentNotice), "f13 approval must not trigger 4s fallback")
+            }
+        }
+    }
+
+    func testF13PermissionFlowClickFailureDoesNotHang() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("f13-click-fail-\(UUID().uuidString)")
+        let t3Home = root.appendingPathComponent("t3home")
+        let scratchCwd = t3Home.appendingPathComponent("scratch/2026-12-22-f13-fail")
+        try FileManager.default.createDirectory(at: scratchCwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class FailingClickDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let approval = ApprovalRequest(
+                kind: "tool",
+                title: "Connect Git (desktop)",
+                target: "Git (desktop)",
+                identity: "db-action-card:f13:git_desktop",
+                stableIdentity: "db-action-card:f13:git_desktop",
+                allowLabel: "Continue",
+                denyLabel: "Not now",
+                allowButtonID: "ToolConsentActionButton_1",
+                denyButtonID: "ToolConsentActionButton_0"
+            )
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-f13-fail" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                _ = chatUUID
+                return TurnObservation(
+                    markdown: "",
+                    stopVisible: true,
+                    byteSize: 10,
+                    approval: approval,
+                    waitingForInput: true,
+                    blocksFinish: true,
+                    replyFromDB: true,
+                    dbCompletion: .streaming,
+                    hasToolConsentBlock: true,
+                    goalStatus: .blocked
+                )
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                _ = chatUUID; _ = allow; _ = expected
+                return .failure("button-disabled")
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        final class AllowOnceTransport: AcpTransport {
+            private let lock = NSLock()
+            private var responses: [String: [String: Any]] = [:]
+            private let signal = DispatchSemaphore(value: 0)
+            func readMessage() -> [String: Any]? { nil }
+            func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+            func respond(id: Any, result: Any) {
+                lock.lock()
+                responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
+                lock.unlock()
+                signal.signal()
+            }
+            func respondError(id: Any, code: Int, message: String) {
+                lock.lock()
+                responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
+                lock.unlock()
+                signal.signal()
+            }
+            func notify(method: String, params: [String: Any]) {}
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
+                _ = timeout
+                guard method == "session/request_permission" else { return nil }
+                return ["result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]]]
+            }
+            func response(id: Any) -> [String: Any]? {
+                lock.lock()
+                defer { lock.unlock() }
+                return responses[JsonRpcTransport.idKey(id)]
+            }
+            func waitForResponse(id: Any, timeout: TimeInterval) -> [String: Any]? {
+                let deadline = Date().addingTimeInterval(timeout)
+                while Date() < deadline {
+                    if let found = response(id: id) { return found }
+                    _ = signal.wait(timeout: .now() + 0.05)
+                }
+                return response(id: id)
+            }
+        }
+
+        withEnvironment([
+            "T3CODE_HOME": t3Home.path,
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn-fail.log").path,
+            "GEMINI_ACP_TEST_MODE": "1",
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+        ]) {
+            let driver = FailingClickDriver()
+            let store = SessionStore(directory: root.appendingPathComponent("state-fail"), environment: [:])
+            let transport = AllowOnceTransport()
+            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+            server.handle([
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+            ])
+            server.handle([
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": ["cwd": scratchCwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            server.handle([
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "check git status"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 4.0)
+            XCTAssertNotNil(finished, "failed f13 click must exit cleanly instead of hanging")
+            let errorMessage = (finished?["error"] as? [String: Any])?["message"] as? String ?? ""
+            XCTAssertTrue(
+                errorMessage.contains("failed to click the allow button"),
+                "expected click retry exhaustion error, got: \(errorMessage)"
+            )
         }
     }
 }

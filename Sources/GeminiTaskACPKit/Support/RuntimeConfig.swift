@@ -41,6 +41,35 @@ enum RuntimeConfig {
         return seconds
     }
 
+    /// `GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE` in seconds before an unresolved consent block
+    /// (without an `f24` action card and with no new progress) ends the turn cleanly.
+    /// Default is 4s; `0` ends on the first eligible poll; unset, negative, or invalid uses 4s.
+    static func unresolvedConsentGrace(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
+        guard let raw = first(
+            ["GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE"],
+            environment: environment
+        )?.value,
+        let seconds = TimeInterval(raw),
+        seconds.isFinite,
+        seconds >= 0 else { return 4.0 }
+        return seconds
+    }
+
+    static let permissionConvergenceTimeoutKey = "GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT"
+    static let defaultPermissionConvergenceTimeout: TimeInterval = 12.0
+
+    /// `GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT` in seconds before a post-click non-converging
+    /// host-level deny, unexpected secondary dialog, or normal click whose DB approval stays stuck
+    /// blocked triggers controlled turn completion.
+    /// Default is 12s; non-negative finite values are accepted.
+    static func permissionConvergenceTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
+        guard let raw = first([permissionConvergenceTimeoutKey], environment: environment)?.value,
+              let seconds = TimeInterval(raw),
+              seconds.isFinite,
+              seconds >= 0 else { return defaultPermissionConvergenceTimeout }
+        return seconds
+    }
+
     /// `GEMINI_TASK_ACP_DB_SETTLE` in seconds. DB flushes land every 0.7–2s, so the default is 2s.
     static func dbSettleInterval(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = first(
@@ -66,6 +95,19 @@ enum RuntimeConfig {
     /// `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` — `0` / `false` / `no` disables interactive Keychain prompts.
     static func keychainInteractionAllowed(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         guard let raw = first(["GEMINI_TASK_ACP_KEYCHAIN_INTERACTION"], environment: environment)?.value.lowercased() else {
+            return true
+        }
+        switch raw {
+        case "0", "false", "no":
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// `GEMINI_TASK_ACP_DECODE_F13_CONSENT` — default `true`. Set `0` / `false` / `no` to fall back to the 4s unresolved-consent grace.
+    static func decodeF13Consent(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        guard let raw = first(["GEMINI_TASK_ACP_DECODE_F13_CONSENT"], environment: environment)?.value.lowercased() else {
             return true
         }
         switch raw {

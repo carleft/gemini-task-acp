@@ -46,12 +46,13 @@ class BaseTurnPresenter: TurnPresenter {
                 handleThought(line: line, isAppend: isAppend, obsSeq: obsSeq, presented: &presented, decisions: &decisions)
             case .activityStatus(let lines, _):
                 handleStatus(lines: lines, obsSeq: obsSeq, presented: &presented, decisions: &decisions)
-            case .toolCall(let call, let isUpdate, let status, let eventSeq):
+            case .toolCall(let call, let isUpdate, let status, let eventSeq, let failureReason):
                 handleToolCall(
                     call: call,
                     isUpdate: isUpdate,
                     status: status,
                     obsSeq: eventSeq == 0 ? obsSeq : eventSeq,
+                    failureReason: failureReason,
                     presented: &presented,
                     decisions: &decisions
                 )
@@ -166,6 +167,7 @@ class BaseTurnPresenter: TurnPresenter {
         isUpdate: Bool,
         status: String,
         obsSeq: Int,
+        failureReason: String? = nil,
         presented: inout [AcpPresentedEvent],
         decisions: inout [PresenterDecision]
     ) {
@@ -194,6 +196,10 @@ class BaseTurnPresenter: TurnPresenter {
         }
         if !call.sourceURLs.isEmpty {
             contentParts.append(call.sourceURLs.joined(separator: "\n"))
+        }
+        if let failureReason, !failureReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawInput["failureReason"] = failureReason
+            contentParts.append(failureReason)
         }
         let contentText = contentParts.isEmpty ? nil : contentParts.joined(separator: "\n")
         presented.append(.toolCall(

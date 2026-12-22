@@ -599,7 +599,7 @@ Decoding rule: merge `f19.f1.f62` and top-level `f38` by `artifactID` (never emi
 
 - **`f19.f1.f52`** (verified on `pk=400, 374, 370`): post-answer follow-up suggestion chips on completed responses (`f3.f1` header + repeated `f1` `{f1.f1 label, f2 prompt}`), **NOT** blocking folder/command consent cards.
 - **`f19.f1.f4`** (verified on `pk=459, 456, 453, 450`): markdown bullet-list blocks, **NOT** consent cards.
-- **Legacy `f19.f1.f13`**: `ChatMessageProto.decodeMessageTree` also checks block field `13` (tool consent), which was **not present in any observed row**. Live folder/command consent cards use `f19.f1.f24` + `f31.f5.f1 = 2`.
+- **`f19.f1.f13` (`ROBINToolConsentBlock`, seen live)**: Verified via static protobuf metadata in `Gemini.app` and confirmed live in 4 Git-blocked turn trace logs (`goal=blocked`, `actionCards=0`, `consent=1`, `elicit=0`, `wait=1`, `unkF19=none`). Folder/command consent cards continue to use `f19.f1.f24` + `f31.f5.f1 = 2`; desktop/extension app consent cards (e.g. Git desktop) use `f19.f1.f13`. Static schema: `f1` `toolConsentPreference`, `f2` `workspaceDeniedByEecc` (bool, non-interactive), `f3` `toolData` (`f1` `name`, `f2` `title`, `f3` `description_p`, `f13` `toolPreferencePayload`, `f29` `shortDescription`), `f4` `toolConsentActions` (`f1[]` `ActionButton`: `f1` `buttonType`, `f2` `label`, `f4..f11` action `oneof` incl. `f4` `showConsentDialogAction`, `f5` `directOpenLinkAction`, `f6` `cancelAction`, `f8` `connectAction`, `f10` `updateSettingsAction`; `f2` `title`, `f3` `description_p`), `f6` `networkReauthRequiredAction` (non-app-consent).
 
 ### 3.6 ThinkingState f21
 
@@ -688,7 +688,7 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 | --- | --- | --- | --- |
 | Submitted | New user row (`Z_OPT = 1`), new chat row update (`Z_OPT` +1, `ZLASTUPDATEDTIME` refreshed) | — | `f1`/`f5` ids, `f3` prompt, `f9.f2.f1 = idx`, `f13` send time, `f25`/`f26` context links |
 | Thinking | Assistant row inserted (`Z_OPT = 1`, small `ZBYTESIZE`) | `f21` present (`f7.f3` steps), `f32 = 1` (partial) while streaming, `f31` progress blocks | — |
-| Tool consent / waiting user | Assistant row keeps growing; `Z_OPT` increments | `f19.f1.f24` (`action_card_content`) present **AND** `f31.f5.f1 = 2` (`blocked`) **AND** `!remyTaskComplete` **AND** `!wasStopped` (note: `f154.f10=1` persists on completed rows like `pk=62`; `f52` is post-answer follow-up chips, not consent; legacy `f13` unseen) | — |
+| Tool consent / waiting user | Assistant row keeps growing; `Z_OPT` increments | `f19.f1.f24` (`action_card_content`) or `f19.f1.f13` (`ROBINToolConsentBlock`, seen live in Git-blocked traces) present **AND** (`f31.f5.f1 = 2` (`blocked`) or `activeToolConsentBlock`, where `ToolConsentBlockState.isActive` requires `hasToolConsentBlock && !remyTaskComplete && !wasStopped && goalStatus != .running && goalStatus != .done`) **AND** `!remyTaskComplete` **AND** `!wasStopped` (note: `f154.f10=1` persists on completed rows like `pk=62`; `f52` is post-answer follow-up chips, not consent) | — |
 | Streaming | Repeated `0x90` updates on assistant row; `ZBYTESIZE`/`ZENCRYPTEDPROTOBYTES` grow; `Z_OPT` increments | `f32 = 1` (partial), `f21` updates, `f31` blocks accumulate; `f3` text grows | — |
 | Complete | Final `0x90` update; `Z_OPT` stops | `f32 = 2` (complete), `f31.f14 = 1` (taskComplete), `f31.f5.f1 = 1` (done), `f9` delivered | — |
 | Stopped | `Z_OPT` stops | `f29 = 1` (wasStopped) and/or `f41 = 1` (userStopped) | — |
@@ -705,7 +705,7 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 | ChatInfo `f10` | `ChatInfoProto.decodeTitle` | Chat title |
 | User/assistant `f1`, `f2`, `f3`, `f5`, `f9`, `f10`, `f13`, `f16`, `f28`, `f29`, `f32`, `f41`, `f47` | Core message fields (`DecodedChatMessage`) | UUIDs, sender/role, text, chat UUID, delivery status, timestamp, segment/completeness/abort state, `wasStopped`, model names |
 | Assistant `f19` block `f24` (`action_card_content`) | `DecodedActionCard` / pending check | Folder access (`f166.f1=5`) & command execution (`f166.f1=2`) consent card payload (`f2.f1`, `f154`, `f166`); pending iff paired with `f31.f5.f1 = 2` (`blocked`) + `!remyTaskComplete` + `!wasStopped` |
-| Assistant `f19` block `f13` / `f52` | Presence flags | `hasToolConsentBlock` (legacy `f13`, unseen live), `hasElicitationsBlock` (`f52` confirmed live as post-answer follow-up suggestion chips) |
+| Assistant `f19` block `f13` / `f52` | `DecodedActionCard` (`source: .toolConsentF13`) + presence flags | `f13` decoded behind `GEMINI_TASK_ACP_DECODE_F13_CONSENT` (default `true`) when `f4` `toolConsentActions` has both allow and deny buttons (`hasToolConsentBlock` always set; non-interactive/unknown shapes return `nil` and fall back to 4s grace); `hasElicitationsBlock` (`f52` confirmed live as post-answer follow-up suggestion chips) |
 | Assistant `f19.f2` (`Images`) / `f19.f21` (`ImageGenerationBlock`) | `DecodedGeneratedImage` | Generated/referenced images; `f19.f2` skips `ICON`/`TINTED_ICON` (`5`/`6`) and `error_code != 0`, preferring validated `full_size_url` over `url`; `f21.f1` carries `f10` (`im_...`) and `f11.f1` (`image_generation_content/...`) |
 | Assistant `f21` | `thinkingLines` | `f7.f3` step lines emitted as ACP thoughts; `f5` step lines from live planning; `f1`/`f2`/`f4` live status lines parsed internally (not emitted as separate ACP chunks) |
 | Assistant `f31.f1` | `DecodedToolCall` | Structured tool call -> ACP `tool_call` / `tool_call_update` (merged by `tool_call_id` f10; provisional f9 or stable `fallback:` disambiguation on shared f9; T3 emits `kind: "other"` + `rawInput["inferredKind"]`) |
@@ -721,7 +721,7 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 - **ChatInfo proto:** `f1`, `f3`, `f5`, `f9`, `f11`, `f12`, `f13`, `f16`, `f17`, `f18`, `f19`, `f20`, `f22` (only `f10` is decoded).
 - **User message:** `f4` (attachment/context envelope), `f25` (context pointers), `f26` (self reference), `f39` (flag).
 - **Assistant message:** `f22` (model/agent metadata and context image attachment references), `f25` (context pointers), `f26` (previous/self UUIDs), `f27` (capability flags), `f46` (constant triple).
-- **Nested `f19` blocks:** `f1`, `f3`, `f4` (bullet lists), `f5`, `f6`, `f10`, `f18`, `f31`, `f33`, `f38` (decoded: `f2`/`f21` images, `f24` action card, `f61` HTML canvas, `f62` Canvas stub merged with top-level `f38`; presence checks for `f13`/`f52`).
+- **Nested `f19` blocks:** `f1`, `f3`, `f4` (bullet lists), `f5`, `f6`, `f10`, `f18`, `f31`, `f33`, `f38` (decoded: `f2`/`f21` images, `f13` tool consent block, `f24` action card, `f61` HTML canvas, `f62` Canvas stub merged with top-level `f38`; presence checks for `f13`/`f52`).
 - **`f21`:** `f3`/`f7.f3` sub-steps are only partially read (`f1`/`f2`/`f4` live lines, `f7.f3` steps).
 - **`f31`:** `f2` (`accessed_workspace_files`), `f3` (`plan_tasks`), `f7` (`all_tools_used`), `f8` (`skill_status_update`), `f9` (`goal_title`), `f11` (`subagent_updates`), `f13` (`vm_command_execution_metadata`), `f15` (`response_segment_metadata`) are not decoded.
 

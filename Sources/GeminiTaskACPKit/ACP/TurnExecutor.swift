@@ -58,7 +58,10 @@ final class TurnExecutor {
             driver: driver,
             transport: transport,
             turnLog: turnLog,
-            recorder: recorder
+            recorder: recorder,
+            probePostClick: { [driver] uuid, req in
+                driver.probePostClickState(chatUUID: uuid, expected: req)
+            }
         )
         self.submissionCoordinator = TurnSubmissionCoordinator(
             driver: driver,
@@ -151,12 +154,14 @@ final class TurnExecutor {
         let engine = TurnEngine(
             thoughtPrefix: "thought-\(turnTag)",
             dbSettle: submitted.dbSettle,
-            dbCompleteSettle: submitted.dbCompleteSettle
+            dbCompleteSettle: submitted.dbCompleteSettle,
+            unresolvedConsentGrace: RuntimeConfig.unresolvedConsentGrace(environment: environment)
         )
         let presenter = selected.makeTurnPresenter(turnTag: turnTag)
         let imageExport = imageExportCoordinator.makeInitialState(chatUUID: chatUUID, firstTurn: firstTurn)
         var permissions = PermissionGate()
         let clickRetryPolicy = approvalClickRetryPolicy ?? ApprovalClickRetryPolicy.from(environment: environment)
+        let convergenceTimeout = RuntimeConfig.permissionConvergenceTimeout(environment: environment)
         var approvalClick = ApprovalClickCoordinator(policy: clickRetryPolicy)
         var lastLog = Date.distantPast
         let turnTimeout = RuntimeConfig.turnTimeout(environment: environment)
@@ -281,6 +286,7 @@ final class TurnExecutor {
                     control: control,
                     permissions: &permissions,
                     approvalClick: &approvalClick,
+                    convergenceTimeout: convergenceTimeout,
                     finishClientCancel: {
                         finishClientCancelTurn(
                             chatUUID: chatUUID,
@@ -336,6 +342,93 @@ final class TurnExecutor {
                             counters: &counters,
                             polls: polls
                         )
+                    },
+                    finishConvergenceTimeout: { convergence in
+                        let postClickCardToken = convergence.lastPostClickCardState?.rawValue ?? "-"
+                        let postClickStopToken = convergence.lastPostClickStopAX.map { $0 ? "1" : "0" } ?? "-"
+                        let secondaryToken = convergence.lastSecondaryOutcome?.logToken ?? "none"
+                        let settleModeToken = convergence.settleModeToken(at: Date().timeIntervalSince1970, timeout: convergenceTimeout)
+                        if convergence.hasObservedNewReply {
+                            if sample.stopVisible {
+                                _ = driver.stopConversation(chatUUID: chatUUID)
+                            }
+                            turnLog.layer(
+                                "engine",
+                                turnId: turnId,
+                                obsSeq: obsSeq,
+                                event: "consent_convergence_reply_settled",
+                                fields: "reason=\(convergence.reasonCode) actionField=\(convergence.allowActionField.map(String.init) ?? "none") semantics=\(convergence.semantics) comp=\(sample.dbCompletion.label) postClickCard=\(postClickCardToken) postClickStopAX=\(postClickStopToken) secondary=\(secondaryToken) settleMode=\(settleModeToken)"
+                            )
+                            trace.recordEngineEvent(event: "consent_convergence_reply_settled", obsSeq: obsSeq, reason: convergence.reasonCode)
+                            dispatch(
+                                output: engine.finishPostClickReplySettled(
+                                    observation: sample,
+                                    obsSeq: obsSeq,
+                                    now: now,
+                                    reason: "post-click-reply-settled",
+                                    openToolFailureReason: convergence.failureDetail
+                                ),
+                                presenter: presenter,
+                                sessionId: stored.sessionId,
+                                turnId: turnId,
+                                obsSeq: obsSeq,
+                                sample: sample,
+                                trace: trace,
+                                chatUUID: chatUUID,
+                                imageExport: imageExport,
+                                control: control,
+                                counters: &counters
+                            )
+                            return ended(
+                                &stored,
+                                because: "post-click-reply-settled",
+                                sample: sample,
+                                engine: engine,
+                                trace: trace,
+                                turnId: turnId,
+                                obsSeq: obsSeq,
+                                polls: polls,
+                                counters: counters
+                            )
+                        }
+                        _ = driver.stopConversation(chatUUID: chatUUID)
+                        turnLog.layer(
+                            "engine",
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            event: "consent_convergence_timeout",
+                            fields: "reason=\(convergence.reasonCode) actionField=\(convergence.allowActionField.map(String.init) ?? "none") semantics=\(convergence.semantics) postClickCard=\(postClickCardToken) postClickStopAX=\(postClickStopToken) secondary=\(secondaryToken) settleMode=\(settleModeToken)"
+                        )
+                        trace.recordEngineEvent(event: "consent_convergence_timeout", obsSeq: obsSeq, reason: convergence.reasonCode)
+                        dispatch(
+                            output: engine.finishWithControlledConsentFailure(
+                                obsSeq: obsSeq,
+                                reason: convergence.reasonCode,
+                                failureReason: convergence.failureDetail,
+                                notice: convergence.noticeText
+                            ),
+                            presenter: presenter,
+                            sessionId: stored.sessionId,
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            sample: sample,
+                            trace: trace,
+                            chatUUID: chatUUID,
+                            imageExport: imageExport,
+                            control: control,
+                            counters: &counters
+                        )
+                        return ended(
+                            &stored,
+                            because: convergence.reasonCode,
+                            sample: sample,
+                            engine: engine,
+                            trace: trace,
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            polls: polls,
+                            counters: counters
+                        )
                     }
                 )
                 switch step {
@@ -349,6 +442,7 @@ final class TurnExecutor {
                 }
             }
             approvalClick.clearRetry()
+            approvalClick.clearConvergence()
             permissions.cardHidden()
             let interrupt: TurnInterrupt? = sample.waitingForInput ? .waitingForUser : nil
             let output = engine.process(TurnEngineInput(
@@ -370,7 +464,11 @@ final class TurnExecutor {
                 control: control,
                 counters: &counters
             )
-            if sample.waitingForInput && !sample.browserWaitingForUser && engine.phase == .waitingUser && output.readyToFinish {
+            if sample.waitingForInput
+                && !sample.browserWaitingForUser
+                && engine.phase == .waitingUser
+                && output.readyToFinish
+                && output.because != TurnEngine.unresolvedConsentBlockReason {
                 let blockedOutput = engine.finish(TurnEngineInput(
                     observation: sample,
                     obsSeq: obsSeq,

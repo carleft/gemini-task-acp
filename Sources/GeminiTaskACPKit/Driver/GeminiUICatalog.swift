@@ -123,6 +123,66 @@ enum GeminiUICatalog {
         }
     }
 
+    /// Shared guardrail matching positive/host-level action labels that must never be
+    /// clicked when denying or defensively dismissing an unexpected secondary dialog.
+    static func isForbiddenHostPositiveButton(title: String, description: String, help: String = "") -> Bool {
+        let forbiddenLabels: Set<String> = [
+            "connect", "turn on", "manage access", "allow", "continue", "ok", "confirm",
+            "enable", "grant", "authorize", "accept", "yes", "open settings", "open system settings",
+            "sign in", "install", "learn more",
+            "关联", "连接", "开启", "启用", "打开", "授权", "同意", "确定",
+            "管理访问权限", "允许", "继续", "确认", "打开设置", "打开系统设置", "登录", "安装", "了解更多", "了解详情",
+        ]
+        let englishPrefixes = [
+            "connect ", "turn on ", "enable ", "open ", "manage ", "authorize ", "grant ",
+            "allow ", "install ", "sign in ",
+        ]
+        let chinesePrefixes = [
+            "关联", "连接", "开启", "启用", "打开", "授权", "管理访问权限",
+        ]
+        for raw in [title, description, help] {
+            let cleaned = stripButtonShortcut(raw).lowercased()
+            if cleaned.isEmpty { continue }
+            if forbiddenLabels.contains(cleaned) { return true }
+            if forbiddenLabels.contains(where: { label in
+                cleaned.hasPrefix(label + ",") || cleaned.hasPrefix(label + "，")
+            }) {
+                return true
+            }
+            if englishPrefixes.contains(where: { cleaned.hasPrefix($0) }) {
+                return true
+            }
+            if chinesePrefixes.contains(where: { cleaned.hasPrefix($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Priority for locating an explicit Cancel button inside an unexpected secondary dialog.
+    /// Does NOT classify permission semantics — strictly for defensive dismissal.
+    /// Returns 2 for stable cancel AXIdentifier, 1 for conservative exact Cancel/取消 label, 0 otherwise.
+    /// Positional IDs like `action-button-2` are intentionally excluded because they lack cancel semantics in unknown dialogs.
+    static func dialogCancelMatchPriority(id: String, title: String, description: String, help: String = "") -> Int {
+        if isAllow(id: id, title: title, description: description) {
+            return 0
+        }
+        if isForbiddenHostPositiveButton(title: title, description: description, help: help) {
+            return 0
+        }
+        let cleanTitle = stripButtonShortcut(title).lowercased()
+        let cleanDesc = stripButtonShortcut(description).lowercased()
+        let foldedID = stripUnicodeBidiFormatting(id).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cancelIDs: Set<String> = ["tab_stop_cancel", "tab_stop_取消"]
+        if cancelIDs.contains(foldedID) {
+            return 2
+        }
+        if cleanTitle == "cancel" || cleanTitle == "取消" || cleanDesc == "cancel" || cleanDesc == "取消" {
+            return 1
+        }
+        return 0
+    }
+
     /// Drops trailing keyboard-shortcut hints such as `⌘↵` or `Esc` before allow/deny matching.
     static func stripButtonShortcut(_ raw: String) -> String {
         var text = stripUnicodeBidiFormatting(raw).trimmingCharacters(in: .whitespacesAndNewlines)

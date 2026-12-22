@@ -394,6 +394,38 @@ enum GeminiAX {
         return nil
     }
 
+    struct SecondaryDialogCandidate {
+        var element: AXUIElement
+        var isSheet: Bool
+    }
+
+    /// Enumerates visible secondary dialogs: AXSheets attached to `mainWindow` and
+    /// independent visible windows (e.g. `NSPanel` like `BundledMcpConsentWindow`).
+    static func secondaryDialogCandidates(
+        in application: AXUIElement,
+        mainWindow: AXUIElement?
+    ) -> [SecondaryDialogCandidate] {
+        var candidates: [SecondaryDialogCandidate] = []
+        if let mainWindow,
+           let sheet = axFind(mainWindow, maxDepth: 5, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
+            candidates.append(SecondaryDialogCandidate(element: sheet, isSheet: true))
+        }
+        let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        for window in windows {
+            if let mainWindow, axSame(window, mainWindow) { continue }
+            let identifier = axString(window, "AXIdentifier")
+            if identifier == "open-panel" || identifier == sidebarSearchSheetID { continue }
+            if axString(window, kAXSubroleAttribute) == "AXStandardWindow" { continue }
+            guard let frame = axFrame(window),
+                  frame.size.width.isFinite, frame.size.height.isFinite,
+                  frame.size.width > 1, frame.size.height > 1 else {
+                continue
+            }
+            candidates.append(SecondaryDialogCandidate(element: window, isSheet: false))
+        }
+        return candidates
+    }
+
     static func splitPanes(in window: AXUIElement) -> [AXUIElement] {
         var splits: [AXUIElement] = []
         axFindAll(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSplitGroup" }, into: &splits)

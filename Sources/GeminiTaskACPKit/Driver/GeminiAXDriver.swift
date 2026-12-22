@@ -32,6 +32,30 @@ final class LiveGeminiAXDriver: AgentDriver {
     var cache = AXCache()
     var healthTracker = AXHealthTracker()
     var lastImageExportDiagnostics = ""
+    private let preClickDialogsLock = NSLock()
+    private var preClickDialogsByChat: [String: [AXUIElement]] = [:]
+
+    func setPreClickDialogs(_ dialogs: [AXUIElement], for chatUUID: String) {
+        let key = chatUUID.isEmpty ? "__default__" : chatUUID
+        preClickDialogsLock.lock()
+        preClickDialogsByChat[key] = dialogs
+        preClickDialogsLock.unlock()
+    }
+
+    func preClickDialogs(for chatUUID: String) -> [AXUIElement] {
+        let key = chatUUID.isEmpty ? "__default__" : chatUUID
+        preClickDialogsLock.lock()
+        let dialogs = preClickDialogsByChat[key] ?? []
+        preClickDialogsLock.unlock()
+        return dialogs
+    }
+
+    func removePreClickDialogs(for chatUUID: String) {
+        let key = chatUUID.isEmpty ? "__default__" : chatUUID
+        preClickDialogsLock.lock()
+        preClickDialogsByChat.removeValue(forKey: key)
+        preClickDialogsLock.unlock()
+    }
 
     func recordAXOperationHealth(op: String, elapsedMs: Int, timedOut: Bool) {
         switch healthTracker.record(elapsedMs: elapsedMs, timedOut: timedOut) {
@@ -140,6 +164,10 @@ final class LiveGeminiAXDriver: AgentDriver {
         sync { resolveToolImpl(chatUUID: chatUUID, allow: allow, expected: expected) }
     }
 
+    func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
+        sync { probePostClickStateImpl(chatUUID: chatUUID, expected: expected) }
+    }
+
     func stopConversation(chatUUID: String) -> Bool {
         eventMonitor.signal()
         return sync {
@@ -225,6 +253,7 @@ final class LiveGeminiAXDriver: AgentDriver {
             baselines.removeValue(forKey: chatUUID)
             lastSubmittedBaselineByChat.removeValue(forKey: chatUUID)
             turnReplyStates.removeValue(forKey: chatUUID)
+            removePreClickDialogs(for: chatUUID)
             decryptor.release(chatUUID: chatUUID)
             sessionRecency.removeAll { $0 == chatUUID }
             if cache.selectedChatUUID == chatUUID {
