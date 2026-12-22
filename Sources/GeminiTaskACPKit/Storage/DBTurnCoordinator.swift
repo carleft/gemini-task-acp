@@ -27,6 +27,9 @@ struct TurnBaseline: Equatable {
 
 struct TurnReplyState: Equatable {
     var emittedFromDB = false
+    /// True once any assistant row for this turn has been decrypted, even if it
+    /// only carries tool calls, activity, thoughts, or action cards.
+    var assistantRowObserved = false
     var lastDBSnapshot: DBReplySnapshot?
     var lastTransientLogAt: TimeInterval = 0
     var transientSince: TimeInterval?
@@ -91,6 +94,7 @@ enum DBTurnCoordinator {
         switch result {
         case .decrypted(let snapshot):
             state.transientSince = nil
+            state.assistantRowObserved = true
             state.userRowConfirmed = true
             if state.userRowConfirmedAt == nil {
                 state.userRowConfirmedAt = now
@@ -130,14 +134,21 @@ enum DBTurnCoordinator {
 
         case .noNewRow(let readUserConfirmed):
             state.transientSince = nil
-            if state.emittedFromDB, let held = state.lastDBSnapshot {
-                return dbObservation(
-                    snapshot: held,
-                    approval: holdPreservingApproval(approval, snapshot: held),
-                    stopVisible: true,
-                    blocksFinish: true,
-                    error: nil,
-                    diagnostic: held.diagnosticSummary
+            if state.emittedFromDB || state.assistantRowObserved {
+                if let held = state.lastDBSnapshot {
+                    return dbObservation(
+                        snapshot: held,
+                        approval: holdPreservingApproval(approval, snapshot: held),
+                        stopVisible: true,
+                        blocksFinish: true,
+                        error: nil,
+                        diagnostic: held.diagnosticSummary
+                    )
+                }
+                return pendingObservation(
+                    approval: approval,
+                    byteSize: baselineByteSize,
+                    diagnostic: "awaiting-assistant-row"
                 )
             }
             if readUserConfirmed || userRowConfirmed {
