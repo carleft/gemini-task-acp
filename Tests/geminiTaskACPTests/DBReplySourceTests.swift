@@ -474,6 +474,245 @@ private final class TailRewriteGrowDBDriver: AgentDriver {
     }
 }
 
+private final class PermissionRecordingTransport: AcpTransport {
+    private let lock = NSLock()
+    private var responses: [String: [String: Any]] = [:]
+    private var updates: [[String: Any]] = []
+    private var permissions = 0
+    private let signal = DispatchSemaphore(value: 0)
+
+    func readMessage() -> [String: Any]? { nil }
+    func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+
+    func respond(id: Any, result: Any) {
+        lock.lock()
+        responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
+        lock.unlock()
+        signal.signal()
+    }
+
+    func respondError(id: Any, code: Int, message: String) {
+        respondError(id: id, code: code, message: message, data: nil)
+    }
+
+    func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {
+        var errorObj: [String: Any] = ["code": code, "message": message]
+        if let data, !data.isEmpty {
+            errorObj["data"] = data
+        }
+        lock.lock()
+        responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": errorObj]
+        lock.unlock()
+        signal.signal()
+    }
+
+    func notify(method: String, params: [String: Any]) {
+        lock.lock()
+        updates.append(["method": method, "params": params])
+        lock.unlock()
+    }
+
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
+        _ = params
+        _ = timeout
+        guard method == "session/request_permission" else { return nil }
+        lock.lock()
+        permissions += 1
+        lock.unlock()
+        return [
+            "result": [
+                "outcome": [
+                    "outcome": "selected",
+                    "optionId": "allow-once",
+                ],
+            ],
+        ]
+    }
+
+    func permissionRequestCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return permissions
+    }
+
+    func recordedMessageText() -> String {
+        lock.lock()
+        let snapshot = updates
+        lock.unlock()
+        return snapshot.compactMap { item -> String? in
+            let params = item["params"] as? [String: Any]
+            let update = params?["update"] as? [String: Any]
+            guard update?["sessionUpdate"] as? String == "agent_message_chunk" else { return nil }
+            let content = update?["content"] as? [String: Any]
+            return content?["text"] as? String
+        }.joined()
+    }
+
+    func response(id: Any) -> [String: Any]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return responses[JsonRpcTransport.idKey(id)]
+    }
+
+    func waitForResponse(id: Any, timeout: TimeInterval) -> [String: Any]? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let found = response(id: id) { return found }
+            _ = signal.wait(timeout: .now() + 0.05)
+        }
+        return response(id: id)
+    }
+}
+
+private final class ToolPermissionGapDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.05
+    let fastPollInterval: TimeInterval = 0.05
+    private let lock = NSLock()
+    private var polls = 0
+    private var state = TurnReplyState()
+    var resolveCalls = 0
+    var stopCalls = 0
+    private let card = DecodedActionCard(
+        cardID: "http://googleusercontent.com/action_card_content/gap_card",
+        title: "运行命令",
+        body: "允许运行以下命令",
+        allowLabel: "允许",
+        denyLabel: "拒绝",
+        detailLabel: "命令",
+        detailText: "`echo ok`",
+        iconName: "shield_lock_rond100",
+        actionKindCode: 2
+    )
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        lock.lock()
+        polls = 0
+        state = TurnReplyState()
+        resolveCalls = 0
+        stopCalls = 0
+        lock.unlock()
+        return existingChatUUID.isEmpty ? "c_tool_perm_gap" : existingChatUUID
+    }
+
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        lock.lock()
+        polls += 1
+        let poll = polls
+        var currentState = state
+        lock.unlock()
+
+        let obs: TurnObservation
+        switch poll {
+        case 1:
+            let toolSnapshot = DBReplySnapshot(
+                markdown: "",
+                pk: 901,
+                opt: 1,
+                messageIndex: 1,
+                byteSize: 32,
+                rowCount: 1,
+                hasTaskArtifacts: false,
+                activityBlockCount: 1,
+                thoughtField19Count: 0,
+                thoughtField21Count: 0,
+                topLevelVarints: [:],
+                keyVersion: 1,
+                cipherBytes: 32,
+                plainBytes: 24,
+                thoughtText: "Planning tool run",
+                completionSignal: .streaming,
+                remyToolCalls: [
+                    DecodedToolCall(
+                        toolCallId: "call-gap-1",
+                        name: "run_shell",
+                        explanation: "Run command"
+                    ),
+                ],
+                goalStatus: .blocked,
+                actionCards: [card]
+            )
+            obs = DBTurnCoordinator.observation(
+                state: &currentState,
+                result: .decrypted(toolSnapshot),
+                now: 1_000,
+                log: { _ in }
+            )
+        case 2, 3:
+            let gapTime: TimeInterval = poll == 2 ? 1_150 : 1_250
+            obs = DBTurnCoordinator.observation(
+                state: &currentState,
+                result: .noNewRow(userRowConfirmed: true),
+                now: gapTime,
+                log: { _ in }
+            )
+        default:
+            let finalSnapshot = DBReplySnapshot(
+                markdown: "Tool completed successfully.",
+                pk: 902,
+                opt: 1,
+                messageIndex: 3,
+                byteSize: 64,
+                rowCount: 1,
+                hasTaskArtifacts: false,
+                activityBlockCount: 2,
+                thoughtField19Count: 0,
+                thoughtField21Count: 0,
+                topLevelVarints: [:],
+                keyVersion: 1,
+                cipherBytes: 64,
+                plainBytes: 48,
+                thoughtText: "Planning tool run",
+                completionSignal: .complete,
+                remyToolCalls: [
+                    DecodedToolCall(
+                        toolCallId: "call-gap-1",
+                        name: "run_shell",
+                        explanation: "Run command"
+                    ),
+                ],
+                goalStatus: .done,
+                remyTaskComplete: true,
+                actionCards: [card]
+            )
+            obs = DBTurnCoordinator.observation(
+                state: &currentState,
+                result: .decrypted(finalSnapshot),
+                now: 1_251,
+                log: { _ in }
+            )
+        }
+        lock.lock()
+        state = currentState
+        lock.unlock()
+        return obs
+    }
+
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        _ = chatUUID
+        _ = allow
+        _ = expected
+        lock.lock()
+        resolveCalls += 1
+        lock.unlock()
+        return .success
+    }
+
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        lock.lock()
+        stopCalls += 1
+        lock.unlock()
+        return true
+    }
+}
+
 private final class LateTailDBDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.05
     let fastPollInterval: TimeInterval = 0.05
@@ -562,6 +801,12 @@ final class DBReplySourceTests {
         try testMismatchedPairUUIDAndStaleTimestampRejected()
         try testTurnExecutorFinishesLongRemyF31Completion()
         try testCombinePassthroughDisplayTruncationFlags()
+        testToolOnlyRowSurvivesNoNewRowPastTimeout()
+        testActionCardOnlyRowPreservesSnapshotAndApprovalAcrossNoNewRow()
+        testEmptySkeletonActivityRowMarksObservedAndSkipsTimeout()
+        testEmittedFromDBSemanticsUnchanged()
+        try testSQLiteToolRowThenNewUserRowNoNewRowHoldsSnapshotUntilFinalReply()
+        try testProtocolToolPermissionGapDoesNotTimeoutOrReprompt()
     }
 
     func testPhase2RuntimeConfig() {
@@ -2460,6 +2705,463 @@ final class DBReplySourceTests {
         XCTAssertTrue(clean.diagnosticSummary.contains("truncR=0"))
         XCTAssertTrue(clean.diagnosticSummary.contains("truncT=0"))
         XCTAssertTrue(clean.diagnosticSummary.contains("truncF=0"))
+    }
+
+    func testToolOnlyRowSurvivesNoNewRowPastTimeout() {
+        var state = TurnReplyState()
+        let toolSnapshot = DBReplySnapshot(
+            markdown: "",
+            pk: 701,
+            opt: 1,
+            messageIndex: 1,
+            byteSize: 48,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 2,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 48,
+            plainBytes: 32,
+            thoughtText: "Inspecting workspace files",
+            completionSignal: .streaming,
+            remyToolCalls: [
+                DecodedToolCall(
+                    toolCallId: "call-tool-1",
+                    name: "list_dir",
+                    explanation: "List repository files"
+                ),
+            ],
+            goalStatus: .running
+        )
+
+        let first = DBTurnCoordinator.observation(
+            state: &state,
+            result: .decrypted(toolSnapshot),
+            baselineByteSize: 10,
+            now: 1_000,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertTrue(state.assistantRowObserved)
+        XCTAssertFalse(state.emittedFromDB)
+        XCTAssertEqual(first.remyToolCalls.count, 1)
+        XCTAssertEqual(first.thoughtText, "Inspecting workspace files")
+        XCTAssertNil(first.error)
+
+        let held = DBTurnCoordinator.observation(
+            state: &state,
+            result: .noNewRow(userRowConfirmed: true),
+            baselineByteSize: 10,
+            now: 1_200,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertTrue(state.assistantRowObserved)
+        XCTAssertFalse(state.emittedFromDB)
+        XCTAssertNil(held.error)
+        XCTAssertTrue(held.stopVisible)
+        XCTAssertTrue(held.blocksFinish)
+        XCTAssertEqual(held.latestRowPK, 701)
+        XCTAssertEqual(held.remyToolCalls.count, 1)
+        XCTAssertEqual(held.thoughtText, "Inspecting workspace files")
+        XCTAssertEqual(held.dbDiagnostic, toolSnapshot.diagnosticSummary)
+
+        let finalSnapshot = DBReplySnapshot(
+            markdown: "Finished inspecting workspace files.",
+            pk: 702,
+            opt: 2,
+            messageIndex: 3,
+            byteSize: 80,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 3,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 80,
+            plainBytes: 60,
+            thoughtText: "Inspecting workspace files",
+            completionSignal: .complete,
+            remyToolCalls: toolSnapshot.remyToolCalls,
+            goalStatus: .done,
+            remyTaskComplete: true
+        )
+        let done = DBTurnCoordinator.observation(
+            state: &state,
+            result: .decrypted(finalSnapshot),
+            baselineByteSize: 10,
+            now: 1_201,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertTrue(state.emittedFromDB)
+        XCTAssertNil(done.error)
+        XCTAssertFalse(done.stopVisible)
+        XCTAssertFalse(done.blocksFinish)
+        XCTAssertEqual(done.dbCompletion, .complete)
+        XCTAssertEqual(done.markdown, "Finished inspecting workspace files.")
+    }
+
+    func testActionCardOnlyRowPreservesSnapshotAndApprovalAcrossNoNewRow() {
+        let cardID = "http://googleusercontent.com/action_card_content/hold_card"
+        let card = DecodedActionCard(
+            cardID: cardID,
+            title: "关联文件夹",
+            body: "允许访问以下文件夹：\n• /tmp/demo",
+            allowLabel: "允许",
+            denyLabel: "跳过",
+            iconName: "folder_open",
+            actionKindCode: 5,
+            targetPath: "/tmp/demo"
+        )
+        let cardSnapshot = DBReplySnapshot(
+            markdown: "",
+            pk: 710,
+            opt: 1,
+            messageIndex: 1,
+            byteSize: 44,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 0,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 44,
+            plainBytes: 30,
+            completionSignal: .streaming,
+            goalStatus: .blocked,
+            actionCards: [card]
+        )
+
+        var state = TurnReplyState()
+        let first = DBTurnCoordinator.observation(
+            state: &state,
+            result: .decrypted(cardSnapshot),
+            now: 2_000,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertTrue(state.assistantRowObserved)
+        XCTAssertFalse(state.emittedFromDB)
+        XCTAssertEqual(first.approval?.identity, "db-action-card:\(cardID)")
+        XCTAssertTrue(first.blocksFinish)
+
+        let held = DBTurnCoordinator.observation(
+            state: &state,
+            result: .noNewRow(userRowConfirmed: true),
+            now: 2_200,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertNil(held.error)
+        XCTAssertTrue(held.stopVisible)
+        XCTAssertTrue(held.blocksFinish)
+        XCTAssertEqual(held.latestRowPK, 710)
+        XCTAssertEqual(held.actionCards.count, 1)
+        XCTAssertEqual(held.approval?.identity, "db-action-card:\(cardID)")
+        XCTAssertEqual(held.approval?.stableIdentity, "db-action-card:\(cardID)")
+        XCTAssertEqual(held.approval?.target, "/tmp/demo")
+    }
+
+    func testEmptySkeletonActivityRowMarksObservedAndSkipsTimeout() {
+        let skeleton = DBReplySnapshot(
+            markdown: "",
+            pk: 720,
+            opt: 1,
+            messageIndex: 1,
+            byteSize: 8,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 1,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 8,
+            plainBytes: 4,
+            completionSignal: .streaming
+        )
+        var state = TurnReplyState()
+        _ = DBTurnCoordinator.observation(
+            state: &state,
+            result: .decrypted(skeleton),
+            now: 3_000,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertTrue(state.assistantRowObserved)
+        XCTAssertFalse(state.emittedFromDB)
+
+        let held = DBTurnCoordinator.observation(
+            state: &state,
+            result: .noNewRow(userRowConfirmed: true),
+            now: 3_200,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertNil(held.error)
+        XCTAssertTrue(held.stopVisible)
+        XCTAssertTrue(held.blocksFinish)
+        XCTAssertEqual(held.latestRowPK, 720)
+        XCTAssertEqual(held.activityBlockCount, 1)
+    }
+
+    func testEmittedFromDBSemanticsUnchanged() {
+        let base = DBReplySnapshot(
+            markdown: "",
+            pk: 730,
+            opt: 1,
+            messageIndex: 1,
+            byteSize: 10,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 0,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 10,
+            plainBytes: 8,
+            completionSignal: .streaming
+        )
+
+        var toolOnly = base
+        toolOnly.remyToolCalls = [DecodedToolCall(toolCallId: "t1", name: "read_file")]
+        var toolState = TurnReplyState()
+        _ = DBTurnCoordinator.observation(state: &toolState, result: .decrypted(toolOnly), log: { _ in })
+        XCTAssertTrue(toolState.assistantRowObserved)
+        XCTAssertFalse(toolState.emittedFromDB)
+
+        var thoughtOnly = base
+        thoughtOnly.thoughtText = "Thinking through options"
+        var thoughtState = TurnReplyState()
+        _ = DBTurnCoordinator.observation(state: &thoughtState, result: .decrypted(thoughtOnly), log: { _ in })
+        XCTAssertTrue(thoughtState.assistantRowObserved)
+        XCTAssertFalse(thoughtState.emittedFromDB)
+
+        var cardOnly = base
+        cardOnly.actionCards = [DecodedActionCard(cardID: "c1", title: "Allow")]
+        var cardState = TurnReplyState()
+        _ = DBTurnCoordinator.observation(state: &cardState, result: .decrypted(cardOnly), log: { _ in })
+        XCTAssertTrue(cardState.assistantRowObserved)
+        XCTAssertFalse(cardState.emittedFromDB)
+
+        var withMarkdown = base
+        withMarkdown.markdown = "Hello"
+        var mdState = TurnReplyState()
+        _ = DBTurnCoordinator.observation(state: &mdState, result: .decrypted(withMarkdown), log: { _ in })
+        XCTAssertTrue(mdState.assistantRowObserved)
+        XCTAssertTrue(mdState.emittedFromDB)
+
+        var emptyFollowUp = base
+        emptyFollowUp.pk = 731
+        _ = DBTurnCoordinator.observation(state: &mdState, result: .decrypted(emptyFollowUp), log: { _ in })
+        XCTAssertTrue(mdState.emittedFromDB, "emittedFromDB must stay true after non-empty markdown")
+
+        var withImage = base
+        withImage.generatedImages = [DecodedGeneratedImage(dedupKey: "k1", url: "https://example.com/a.png", blockSource: "f19.f21")]
+        var imageState = TurnReplyState()
+        _ = DBTurnCoordinator.observation(state: &imageState, result: .decrypted(withImage), log: { _ in })
+        XCTAssertTrue(imageState.assistantRowObserved)
+        XCTAssertTrue(imageState.emittedFromDB)
+
+        _ = DBTurnCoordinator.observation(state: &imageState, result: .decrypted(emptyFollowUp), log: { _ in })
+        XCTAssertTrue(imageState.emittedFromDB, "emittedFromDB must stay true after generated image")
+    }
+
+    func testSQLiteToolRowThenNewUserRowNoNewRowHoldsSnapshotUntilFinalReply() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let chat = "c_tool_perm_sqlite"
+        let t0: TimeInterval = 1_797_760_000
+
+        try fixture.insertUser(
+            pk: 800,
+            chatUUID: chat,
+            index: 0,
+            messageUUID: "u_initial",
+            text: "Please check this",
+            timestamp: UInt64(t0)
+        )
+        let toolRemy = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            detailedToolCalls: [
+                DecodedToolCall(
+                    toolCallId: "call-sqlite-1",
+                    name: "run_shell",
+                    explanation: "Check status"
+                ),
+            ],
+            goalStatus: .blocked,
+            isTaskComplete: false
+        )
+        try fixture.insertAssistant(
+            pk: 801,
+            opt: 1,
+            chatUUID: chat,
+            index: 1,
+            text: "",
+            messageUUID: "a_tool_1",
+            completenessState: .partial,
+            remyProcessingStates: [toolRemy],
+            timestamp: UInt64(t0 + 1),
+            turnPairUserUUID: "u_initial"
+        )
+
+        let firstRead = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: nil,
+            excludingPK: nil,
+            afterUserIndex: nil,
+            excludingUserPK: nil,
+            requireNewUserRow: true,
+            turnStartedAt: t0
+        )
+        var state = TurnReplyState()
+        let firstObs = DBTurnCoordinator.observation(
+            state: &state,
+            result: firstRead,
+            now: t0,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertTrue(state.assistantRowObserved)
+        XCTAssertFalse(state.emittedFromDB)
+        XCTAssertEqual(firstObs.latestRowPK, 801)
+        XCTAssertEqual(firstObs.remyToolCalls.count, 1)
+
+        // Simulate clicking permission allow, which inserts a new user row at idx=2.
+        try fixture.insertUser(
+            pk: 802,
+            chatUUID: chat,
+            index: 2,
+            messageUUID: "u_after_allow",
+            text: "Allowed",
+            timestamp: UInt64(t0 + 5)
+        )
+        let gapRead = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: nil,
+            excludingPK: nil,
+            afterUserIndex: nil,
+            excludingUserPK: nil,
+            requireNewUserRow: true,
+            turnStartedAt: t0
+        )
+        XCTAssertEqual(gapRead, .noNewRow(userRowConfirmed: true))
+
+        let heldObs = DBTurnCoordinator.observation(
+            state: &state,
+            result: gapRead,
+            now: t0 + 200,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertNil(heldObs.error)
+        XCTAssertTrue(heldObs.stopVisible)
+        XCTAssertTrue(heldObs.blocksFinish)
+        XCTAssertEqual(heldObs.latestRowPK, 801)
+        XCTAssertEqual(heldObs.remyToolCalls.count, 1)
+
+        let doneRemy = ChatMessageProto.encodeRemyProcessingStateForTesting(
+            goalStatus: .done,
+            isTaskComplete: true
+        )
+        try fixture.insertAssistant(
+            pk: 803,
+            opt: 1,
+            chatUUID: chat,
+            index: 3,
+            text: "All done after permission click.",
+            messageUUID: "a_final_1",
+            completenessState: .complete,
+            remyProcessingStates: [doneRemy],
+            timestamp: UInt64(t0 + 10),
+            turnPairUserUUID: "u_after_allow"
+        )
+        let finalRead = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: nil,
+            excludingPK: nil,
+            afterUserIndex: nil,
+            excludingUserPK: nil,
+            requireNewUserRow: true,
+            turnStartedAt: t0
+        )
+        let finalObs = DBTurnCoordinator.observation(
+            state: &state,
+            result: finalRead,
+            now: t0 + 201,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertTrue(state.emittedFromDB)
+        XCTAssertNil(finalObs.error)
+        XCTAssertFalse(finalObs.stopVisible)
+        XCTAssertFalse(finalObs.blocksFinish)
+        XCTAssertEqual(finalObs.dbCompletion, .complete)
+        XCTAssertEqual(finalObs.latestRowPK, 803)
+        XCTAssertEqual(finalObs.markdown, "All done after permission click.")
+    }
+
+    func testProtocolToolPermissionGapDoesNotTimeoutOrReprompt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-tool-perm-gap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwd = root.appendingPathComponent("t3home/scratch/2026-12-22-tool-perm-gap")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        withEnvironment([
+            "T3CODE_HOME": root.appendingPathComponent("t3home").path,
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+            "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.15",
+        ]) {
+            let driver = ToolPermissionGapDriver()
+            let transport = PermissionRecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: false,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let sessionId = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "run command"]]],
+            ])
+            let finished = transport.waitForResponse(id: 3, timeout: 5)
+            XCTAssertNotNil(finished, "turn should finish without no-assistant-row-timeout")
+            XCTAssertNil(finished?["error"])
+            let result = finished?["result"] as? [String: Any]
+            XCTAssertEqual(result?["stopReason"] as? String, "end_turn")
+            XCTAssertEqual(transport.permissionRequestCount(), 1, "held approval during .noNewRow must not re-prompt")
+            XCTAssertEqual(driver.resolveCalls, 1)
+            XCTAssertEqual(driver.stopCalls, 0)
+            XCTAssertTrue(transport.recordedMessageText().contains("Tool completed successfully."))
+        }
     }
 
     private func makeCachedRow(
