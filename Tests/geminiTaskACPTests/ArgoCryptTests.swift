@@ -27,6 +27,7 @@ final class ArgoCryptTests {
         try testChatMessageThinkingState()
         try testChatMessageRemyProcessingStates()
         try testChatMessageTimestampAndModelName()
+        try testModelNameNormalizerAndProtoAttributionParsing()
         try testChatMessageMalformedNestedFields()
         try testChatMessagePhase2RegressionGuards()
         try testChatMessageSeparatesF21ThinkingFromF31RemyStatus()
@@ -1523,6 +1524,56 @@ final class ArgoCryptTests {
         let invalidDecoded = try ChatMessageProto.decode(invalidModels)
         XCTAssertEqual(invalidDecoded.text, "answer")
         XCTAssertEqual(invalidDecoded.modelName, "")
+    }
+
+    func testModelNameNormalizerAndProtoAttributionParsing() throws {
+        XCTAssertEqual(ModelNameNormalizer.normalizeRaw("Used auto model selection"), "Auto")
+        XCTAssertEqual(ModelNameNormalizer.normalizeRaw("  used AUTO model selection  "), "Auto")
+        XCTAssertEqual(ModelNameNormalizer.normalizeRaw("Used Helium model"), "Helium")
+        XCTAssertEqual(ModelNameNormalizer.normalizeRaw("Used Neon 2.5 Pro model"), "Neon 2.5 Pro")
+        XCTAssertEqual(ModelNameNormalizer.normalizeRaw("Used something unrecognized"), "")
+        XCTAssertEqual(ModelNameNormalizer.normalizeRaw("Display Model"), "Display Model")
+        XCTAssertEqual(
+            ModelNameNormalizer.normalize(displayName: "Neon", attributionName: "Used auto model selection"),
+            "Neon"
+        )
+        XCTAssertEqual(
+            ModelNameNormalizer.normalize(displayName: "", attributionName: "Used Helium model"),
+            "Helium"
+        )
+
+        let autoDecoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m-auto",
+            text: "answer",
+            chatUUID: "c",
+            modelAttributionName: "Used auto model selection"
+        ))
+        XCTAssertEqual(autoDecoded.modelName, "Auto")
+
+        let heliumDecoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m-helium",
+            text: "answer",
+            chatUUID: "c",
+            modelAttributionName: "Used Helium model"
+        ))
+        XCTAssertEqual(heliumDecoded.modelName, "Helium")
+
+        let rejectedUsed = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m-used",
+            text: "answer",
+            chatUUID: "c",
+            modelAttributionName: "Used custom unknown phrasing"
+        ))
+        XCTAssertEqual(rejectedUsed.modelName, "")
+
+        let displayWins = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m-both",
+            text: "answer",
+            chatUUID: "c",
+            modelAttributionName: "Used auto model selection",
+            modelDisplayName: "Neon"
+        ))
+        XCTAssertEqual(displayWins.modelName, "Neon")
     }
 
     func testChatMessageMalformedNestedFields() throws {

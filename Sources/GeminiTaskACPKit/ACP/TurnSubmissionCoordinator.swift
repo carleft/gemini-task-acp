@@ -45,7 +45,7 @@ struct TurnSubmissionCoordinator {
         unhandledPromptBlocks: [UnhandledPromptBlock],
         environment: [String: String]
     ) -> TurnSubmissionResult {
-        var stored = record
+        var stored = sessions.get(record.sessionId) ?? record
         let firstTurn = stored.chatUUID.isEmpty
         let selected = adapter ?? host.currentAdapter()
         let scratchFirstTurn = firstTurn && selected.isFolderlessSession(
@@ -81,11 +81,13 @@ struct TurnSubmissionCoordinator {
         )
         let chatUUID: String
         let sendStarted = Date()
+        let consumedRequestedModel = RuntimeConfig.cleaned(stored.requestedModel)
+        let requestedModel = consumedRequestedModel ?? ""
         do {
             chatUUID = try driver.submit(
                 existingChatUUID: stored.chatUUID,
                 mountDir: scratchFirstTurn ? "" : (firstTurn ? (stored.mountDir ?? "") : ""),
-                model: stored.model,
+                model: requestedModel,
                 prompt: prompt,
                 attachments: attachments
             )
@@ -94,11 +96,27 @@ struct TurnSubmissionCoordinator {
             host.recordTurnChatUUID(sessionId: stored.sessionId, chatUUID: chatUUID)
         } catch {
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
-            let isMaybeSent = (error as? DriverError)?.maybeSent == true
+            let driverError = error as? DriverError
+            let isMaybeSent = driverError?.maybeSent == true
+            let isUnavailableModel = driverError?.unavailableModel == true
+            if isUnavailableModel, let consumed = consumedRequestedModel {
+                let now = Date().timeIntervalSince1970
+                sessions.mutate(stored.sessionId) { record in
+                    if RuntimeConfig.cleaned(record.requestedModel) == consumed {
+                        record.requestedModel = nil
+                        record.updatedAt = now
+                    }
+                }
+            }
             let maybeSent = isMaybeSent ? 1 : 0
-            let errorData: [String: Any]? = isMaybeSent
-                ? ["code": "MAYBE_SENT", "maybeSent": true]
-                : nil
+            let errorData: [String: Any]?
+            if isMaybeSent {
+                errorData = ["code": "MAYBE_SENT", "maybeSent": true]
+            } else if isUnavailableModel {
+                errorData = ["code": "MODEL_UNAVAILABLE"]
+            } else {
+                errorData = nil
+            }
             turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=0 err=1 maybeSent=\(maybeSent)")
             trace.begin(
                 sessionId: stored.sessionId,
@@ -145,13 +163,17 @@ struct TurnSubmissionCoordinator {
         )
         if control.isCancelled() {
             let persistedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !persistedChatUUID.isEmpty {
-                let now = Date().timeIntervalSince1970
-                sessions.mutate(stored.sessionId) { record in
+            let now = Date().timeIntervalSince1970
+            sessions.mutate(stored.sessionId) { record in
+                if !persistedChatUUID.isEmpty {
                     record.chatUUID = persistedChatUUID
-                    record.updatedAt = now
-                    record.closedAt = nil
                 }
+                if let consumed = consumedRequestedModel,
+                   RuntimeConfig.cleaned(record.requestedModel) == consumed {
+                    record.requestedModel = nil
+                }
+                record.updatedAt = now
+                record.closedAt = nil
             }
             _ = driver.stopConversation(chatUUID: chatUUID)
             turnLog.layer("engine", turnId: turnId, obsSeq: 0, event: "cancel", fields: "because=client")
@@ -163,14 +185,33 @@ struct TurnSubmissionCoordinator {
             return .finished(.stop("cancelled"))
         }
         let now = Date().timeIntervalSince1970
-        stored.chatUUID = chatUUID
-        stored.turnCount += 1
-        stored.updatedAt = now
-        stored.closedAt = nil
-        if stored.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            stored.title = selected.extractPromptSummary(text, limit: 24)
+        let fallbackTitle = selected.extractPromptSummary(text, limit: 24)
+        if sessions.get(stored.sessionId) != nil {
+            sessions.mutate(stored.sessionId) { record in
+                record.chatUUID = chatUUID
+                if let consumed = consumedRequestedModel,
+                   RuntimeConfig.cleaned(record.requestedModel) == consumed {
+                    record.requestedModel = nil
+                }
+                record.turnCount += 1
+                record.updatedAt = now
+                record.closedAt = nil
+                if record.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    record.title = fallbackTitle
+                }
+            }
+            stored = sessions.get(stored.sessionId) ?? stored
+        } else {
+            stored.chatUUID = chatUUID
+            stored.requestedModel = nil
+            stored.turnCount += 1
+            stored.updatedAt = now
+            stored.closedAt = nil
+            if stored.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                stored.title = fallbackTitle
+            }
+            sessions.upsert(stored)
         }
-        sessions.upsert(stored)
         return .submitted(SubmittedTurn(
             stored: stored,
             selected: selected,

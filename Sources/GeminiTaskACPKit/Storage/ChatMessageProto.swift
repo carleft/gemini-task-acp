@@ -690,18 +690,7 @@ enum ChatMessageProto {
     }
 
     private static func sanitizeModelName(_ raw: String) -> String {
-        var cleaned = ""
-        cleaned.reserveCapacity(min(raw.count, 128))
-        for scalar in raw.unicodeScalars {
-            if scalar == "\n" || scalar == "\r" || CharacterSet.controlCharacters.contains(scalar) {
-                continue
-            }
-            cleaned.unicodeScalars.append(scalar)
-            if cleaned.count >= 128 {
-                break
-            }
-        }
-        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        ModelNameNormalizer.sanitize(raw)
     }
 
     private static func utf8String(

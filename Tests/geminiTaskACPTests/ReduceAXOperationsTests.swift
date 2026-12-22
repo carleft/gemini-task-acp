@@ -1,14 +1,15 @@
 import CryptoKit
 import Foundation
+import Security
 import SQLite3
 
 final class ReduceAXOperationsTests {
     func runAll() throws {
         try testP0UnauthorizedWorkspacePassesAndInjectsWorkingDirectory()
         try testP0SessionNewAndResumePerformZeroPrewarmOrAXBeforePrompt()
-        try testP1PlistModelResolutionPriorityFallbackAndGracefulDegradation()
-        try testP1OpaqueHexPlistTriggersReadOnlyAXFallback()
-        testP1ShouldSwitchModelSkipsWhenEmptyNonGeminiOrMatching()
+        try testP1BadgePlistModelDiscoveryAndParsing()
+        try testP1ReadOnlyAXCacheAndNonInteractiveDBModelLookup()
+        testP1ShouldDriveModelPickerFiltersNonSwitchableModels()
         try testP21StopConversationDBTerminalPrecheckSkipsAXAndFallsBackConservatively()
         try testP21FollowUpCancelRequiresNewUserAndTerminalAssistantBeyondBaseline()
         testP22SendConfirmCoordinatorOnlyDismissesBackupOnTimeout()
@@ -123,7 +124,7 @@ final class ReduceAXOperationsTests {
             chatUUID: "chat_old",
             cwd: FolderAuthResolver.canonical(cwd.path),
             mountDir: nil,
-            model: "Hydrogen",
+            model: "Helium",
             title: "Old",
             createdAt: 1,
             updatedAt: 1,
@@ -156,205 +157,142 @@ final class ReduceAXOperationsTests {
 
     // MARK: - P1
 
-    func testP1PlistModelResolutionPriorityFallbackAndGracefulDegradation() throws {
-        // 1. Exact model names: `<alias>_remy_...` wins over `<alias>_...`.
-        let both: [String: Any] = [
-            "u42_remy_com.google.Gemini.selectedBardModeID": "Hydrogen",
-            "u42_com.google.Gemini.selectedBardModeID": "Neon",
+    func testP1BadgePlistModelDiscoveryAndParsing() throws {
+        XCTAssertEqual(ModelCatalog.parseBadgeModelName("Neon4p0"), "Neon")
+        XCTAssertEqual(ModelCatalog.parseBadgeModelName("Helium4p0"), "Helium")
+        XCTAssertEqual(ModelCatalog.parseBadgeModelName("Argon3P5"), "Argon")
+        XCTAssertEqual(ModelCatalog.parseBadgeModelName("Pro"), "Pro")
+        XCTAssertNil(ModelCatalog.parseBadgeModelName("e6fa609c3fa255c0"))
+        XCTAssertNil(ModelCatalog.parseBadgeModelName("Auto"))
+        XCTAssertNil(ModelCatalog.parseBadgeModelName("default"))
+        XCTAssertNil(ModelCatalog.parseBadgeModelName("gpt-5"))
+        XCTAssertNil(ModelCatalog.parseBadgeModelName("12345"))
+        XCTAssertNil(ModelCatalog.parseBadgeModelName(""))
+
+        let dict: [String: Any] = [
+            "user1_com.google.Gemini.seenNewModelBadgeIDs": [
+                "Neon4p0",
+                "Helium4p0",
+                "neon4p1",
+                "e6fa609c3fa255c0",
+                "Auto",
+                "gpt-5",
+            ],
         ]
         XCTAssertEqual(
-            ModelCatalog.currentModel(fromPlistDictionary: both, alias: "u42", environment: [:]),
-            "Hydrogen"
+            ModelCatalog.badgeModelNames(fromPlistDictionary: dict, alias: "user1"),
+            ["Neon", "Helium"]
         )
+        XCTAssertEqual(ModelCatalog.badgeModelNames(fromPlistDictionary: dict, alias: "user2"), [])
 
-        // 2. Falls back to `<alias>_com...` when the remy key is absent.
-        let fallbackOnly: [String: Any] = [
-            "u42_com.google.Gemini.selectedBardModeID": "Neon",
-        ]
-        XCTAssertEqual(
-            ModelCatalog.currentModel(fromPlistDictionary: fallbackOnly, alias: "u42", environment: [:]),
-            "Neon"
-        )
-
-        // 3. Supports custom configured model list via GEMINI_TASK_ACP_MODELS.
-        let customPlist: [String: Any] = [
-            "u42_remy_com.google.Gemini.selectedBardModeID": "Helium",
-        ]
-        XCTAssertEqual(
-            ModelCatalog.currentModel(
-                fromPlistDictionary: customPlist,
-                alias: "u42",
-                environment: ["GEMINI_TASK_ACP_MODELS": "Neon, Helium"]
-            ),
-            "Helium"
-        )
-
-        // 4. Only exact names map; opaque hex and substring guesses return nil.
-        let opaqueHex: [String: Any] = [
-            "user1_remy_com.google.Gemini.selectedBardModeID": "e6fa609c3fa255c0",
-        ]
-        XCTAssertNil(ModelCatalog.currentModel(fromPlistDictionary: opaqueHex, alias: "user1", environment: [:]))
-        XCTAssertNil(ModelCatalog.resolveModelName(fromModeID: "e6fa609c3fa255c0", candidates: ["Neon", "Hydrogen"]))
-        for nonExact in [
-            "hydrogen_task_mode",
-            "neon_default",
-            "bard_mode_neon",
-            "xxneonxx",
-            "opaque_unknown_mode_999",
-        ] {
-            XCTAssertNil(
-                ModelCatalog.resolveModelName(fromModeID: nonExact, candidates: ["Neon", "Hydrogen"]),
-                "must not substring-match \(nonExact)"
-            )
-        }
-        XCTAssertEqual(ModelCatalog.resolveModelName(fromModeID: "hydrogen", candidates: ["Neon", "Hydrogen"]), "Hydrogen")
-        XCTAssertNil(ModelCatalog.currentModel(fromPlistDictionary: [:], alias: "u42", environment: [:]))
-        XCTAssertNil(ModelCatalog.currentModel(fromPlistDictionary: both, alias: "", environment: [:]))
-
-        // 5. End-to-end file read from custom plist path.
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p1-plist-\(UUID().uuidString)")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p1-badge-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let plistURL = root.appendingPathComponent("com.google.GeminiMacOS.plist")
-        let dict: NSDictionary = [
-            "u7_remy_com.google.Gemini.selectedBardModeID": "Hydrogen",
-            "u7_com.google.Gemini.selectedBardModeID": "Neon",
-        ]
-        XCTAssertTrue(dict.write(toFile: plistURL.path, atomically: true))
+        XCTAssertTrue((dict as NSDictionary).write(toFile: plistURL.path, atomically: true))
         XCTAssertEqual(
-            ModelCatalog.currentModelFromPlist(
-                environment: ["GEMINI_TASK_ACP_PLIST": plistURL.path, "GEMINI_TASK_ACP_USER_ALIAS": "u7"],
-                alias: "u7",
+            ModelCatalog.badgeModelNames(
+                environment: ["GEMINI_TASK_ACP_PLIST": plistURL.path, "GEMINI_TASK_ACP_USER_ALIAS": "user1"],
+                alias: "user1",
                 plistPath: plistURL.path
             ),
-            "Hydrogen"
+            ["Neon", "Helium"]
         )
-        XCTAssertNil(
-            ModelCatalog.currentModelFromPlist(
+        XCTAssertEqual(
+            ModelCatalog.badgeModelNames(
                 environment: [:],
-                alias: "u7",
+                alias: "user1",
                 plistPath: root.appendingPathComponent("missing.plist").path
-            )
+            ),
+            []
         )
     }
 
-    func testP1OpaqueHexPlistTriggersReadOnlyAXFallback() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p1-hex-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let plistURL = root.appendingPathComponent("com.google.GeminiMacOS.plist")
-        let dict: NSDictionary = [
-            "user1_remy_com.google.Gemini.selectedBardModeID": "e6fa609c3fa255c0",
-            "user1_com.google.Gemini.selectedBardModeID": "e6fa609c3fa255c0",
-        ]
-        XCTAssertTrue(dict.write(toFile: plistURL.path, atomically: true))
+    func testP1ReadOnlyAXCacheAndNonInteractiveDBModelLookup() throws {
+        // Driver currentModelName() returns the short AX cache without consulting plist.
+        let driver = LiveGeminiAXDriver()
+        driver.cache.cachedModelName = "Helium"
+        driver.cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
+        XCTAssertEqual(driver.currentModelName(), "Helium")
 
-        withEnvironment([
-            "GEMINI_TASK_ACP_PLIST": plistURL.path,
-            "GEMINI_TASK_ACP_USER_ALIAS": "user1",
-        ]) {
-            // The opaque hex cannot be mapped from the plist.
-            XCTAssertNil(ModelCatalog.currentModelFromPlist())
+        // Non-interactive DB model lookup reads normalized models when keystore is unlocked
+        // and silently degrades when keystore denies non-interactive access.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("reduce-ax-p1-db-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storePath = dir.appendingPathComponent("ChatInfo2.store").path
+        let key = SymmetricKey(size: .bits256)
+        try createStopTestStore(at: storePath)
+        try insertModelTestAssistant(path: storePath, pk: 1, chatUUID: "c_done", index: 0, key: key, modelAttribution: "Used Helium model")
+        try insertModelTestAssistant(path: storePath, pk: 2, chatUUID: "c_done", index: 1, key: key, modelAttribution: "Used auto model selection")
+        try insertModelTestAssistant(path: storePath, pk: 3, chatUUID: "c_stopped", index: 0, key: key, modelDisplay: "Neon")
+        // Chat-scoped backward scan: latest rows are corrupt / empty / unrecognized, must fall back to earlier valid row.
+        try insertModelTestAssistant(path: storePath, pk: 10, chatUUID: "c_scan", index: 0, key: key, modelDisplay: "Helium")
+        try insertModelTestAssistant(path: storePath, pk: 11, chatUUID: "c_scan", index: 1, key: key, modelAttribution: "Used some unknown custom routing")
+        try insertModelTestAssistant(path: storePath, pk: 12, chatUUID: "c_scan", index: 2, key: key)
+        try insertCorruptTestAssistant(path: storePath, pk: 13, chatUUID: "c_scan", index: 3)
+        // Strict single-row lookup: earlier row is valid Neon, latest row has empty model or NULL encrypted blob.
+        try insertModelTestAssistant(path: storePath, pk: 20, chatUUID: "c_strict_empty", index: 0, key: key, modelDisplay: "Neon")
+        try insertModelTestAssistant(path: storePath, pk: 21, chatUUID: "c_strict_empty", index: 1, key: key)
+        try insertModelTestAssistant(path: storePath, pk: 30, chatUUID: "c_strict_null", index: 0, key: key, modelDisplay: "Neon")
+        try insertNullBlobTestAssistant(path: storePath, pk: 31, chatUUID: "c_strict_null", index: 1)
 
-            // Pure fallback order: exact plist -> short cache -> one AX label read.
-            var axReads = 0
-            XCTAssertEqual(
-                ModelCatalog.resolveLiveModel(
-                    plistModel: "Neon",
-                    cachedModel: nil,
-                    cachedAge: .infinity,
-                    readAX: {
-                        axReads += 1
-                        return "Hydrogen"
-                    }
-                ),
-                "Neon"
-            )
-            XCTAssertEqual(axReads, 0)
+        let chatStore = PersistentChatStore(pathProvider: { storePath }, pathRefreshInterval: 60)
+        let decryptor = ChatMessageDecryptor(chatStore: chatStore, keystore: StaticTestKeystore(key: key))
+        XCTAssertEqual(decryptor.latestModelName(chatUUID: "c_done", allowInteraction: false), "Auto")
+        XCTAssertEqual(decryptor.latestModelName(chatUUID: "c_stopped", allowInteraction: false), "Neon")
+        XCTAssertEqual(decryptor.latestModelName(chatUUID: "c_stopped", allowFallback: false, allowInteraction: false), "Neon")
+        XCTAssertEqual(decryptor.latestModelName(chatUUID: "c_scan", allowInteraction: false), "Helium")
+        XCTAssertNil(decryptor.latestModelName(chatUUID: "c_scan", allowFallback: false, allowInteraction: false))
+        XCTAssertEqual(decryptor.latestModelName(chatUUID: "c_strict_empty", allowFallback: true, allowInteraction: false), "Neon")
+        XCTAssertNil(decryptor.latestModelName(chatUUID: "c_strict_empty", allowFallback: false, allowInteraction: false))
+        XCTAssertEqual(decryptor.latestModelName(chatUUID: "c_strict_null", allowFallback: true, allowInteraction: false), "Neon")
+        XCTAssertNil(decryptor.latestModelName(chatUUID: "c_strict_null", allowFallback: false, allowInteraction: false))
+        XCTAssertEqual(decryptor.latestModelName(chatUUID: nil, allowInteraction: false), "Neon")
+        XCTAssertEqual(decryptor.recentModelNames(limit: 10, allowInteraction: false), ["Neon", "Helium"])
 
-            XCTAssertEqual(
-                ModelCatalog.resolveLiveModel(
-                    plistModel: nil,
-                    cachedModel: "Hydrogen",
-                    cachedAge: 0.5,
-                    readAX: {
-                        axReads += 1
-                        return "Neon"
-                    }
-                ),
-                "Hydrogen"
-            )
-            XCTAssertEqual(axReads, 0)
-
-            XCTAssertEqual(
-                ModelCatalog.resolveLiveModel(
-                    plistModel: nil,
-                    cachedModel: nil,
-                    cachedAge: .infinity,
-                    readAX: {
-                        axReads += 1
-                        return "Hydrogen"
-                    }
-                ),
-                "Hydrogen"
-            )
-            XCTAssertEqual(axReads, 1)
-
-            // Driver currentModelName() falls back to the AX-populated short cache
-            // instead of returning nil when the plist holds opaque hex.
-            let driver = LiveGeminiAXDriver()
-            driver.cache.cachedModelName = "Hydrogen"
-            driver.cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
-            XCTAssertEqual(driver.currentModelName(), "Hydrogen")
+        final class LockedTestKeystore: KeyProviding {
+            var probeCalls: [Bool] = []
+            var nonInteractiveLoadCalls = 0
+            func key(keyID: UInt32, version: UInt32, allowReload: Bool) throws -> SymmetricKey {
+                throw KeystoreError.keychainDenied(errSecAuthFailed)
+            }
+            func status() -> KeystoreStatus {
+                KeystoreStatus(state: "denied", loadedVersions: [], failureReason: "locked")
+            }
+            func probeLoad(allowInteraction: Bool) -> Result<[UInt32], KeystoreError> {
+                probeCalls.append(allowInteraction)
+                return .failure(.keychainDenied(errSecAuthFailed))
+            }
+            func loadNonInteractiveIfNeeded() -> Result<[UInt32], KeystoreError> {
+                nonInteractiveLoadCalls += 1
+                return .failure(.interactionNotAllowed(errSecInteractionNotAllowed))
+            }
         }
+        let locked = LockedTestKeystore()
+        let lockedDecryptor = ChatMessageDecryptor(chatStore: chatStore, keystore: locked)
+        XCTAssertNil(lockedDecryptor.latestModelName(chatUUID: "c_done", allowInteraction: false))
+        XCTAssertEqual(lockedDecryptor.recentModelNames(limit: 10, allowInteraction: false), [])
+        XCTAssertEqual(locked.probeCalls, [])
+        XCTAssertEqual(locked.nonInteractiveLoadCalls, 2)
     }
 
-    func testP1ShouldSwitchModelSkipsWhenEmptyNonGeminiOrMatching() {
-        // Empty or non-Gemini model names never drive AX model picker.
-        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "", currentKnownModel: "Neon"))
-        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "   ", currentKnownModel: nil))
-        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "gpt-5", currentKnownModel: "Neon"))
-        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "claude-sonnet", currentKnownModel: "Neon"))
-        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "openai/gpt-4o", currentKnownModel: "Neon"))
-        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "unknown-model", currentKnownModel: "Neon"))
-        XCTAssertFalse(ModelCatalog.isKnownGeminiModel("unknown-model"))
-        XCTAssertTrue(ModelCatalog.isKnownGeminiModel("Neon"))
-        XCTAssertTrue(ModelCatalog.isKnownGeminiModel("hydrogen"))
+    func testP1ShouldDriveModelPickerFiltersNonSwitchableModels() {
+        XCTAssertFalse(ModelCatalog.shouldDriveModelPicker(""))
+        XCTAssertFalse(ModelCatalog.shouldDriveModelPicker("   "))
+        XCTAssertFalse(ModelCatalog.shouldDriveModelPicker("default"))
+        XCTAssertFalse(ModelCatalog.shouldDriveModelPicker("Auto"))
+        XCTAssertFalse(ModelCatalog.shouldDriveModelPicker("auto"))
+        XCTAssertFalse(ModelCatalog.shouldDriveModelPicker("gpt-5"))
+        XCTAssertFalse(ModelCatalog.shouldDriveModelPicker("claude-sonnet"))
+        XCTAssertFalse(ModelCatalog.shouldDriveModelPicker("openai/gpt-4o"))
+        XCTAssertFalse(ModelCatalog.shouldDriveModelPicker("group"))
 
-        // Target already matches known current model -> skip AX.
-        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "Neon", currentKnownModel: "Neon"))
-        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "neon", currentKnownModel: "Neon"))
-        XCTAssertFalse(ModelCatalog.shouldSwitchModel(target: "Hydrogen", currentKnownModel: "Hydrogen (Pro)"))
-
-        // Explicit different Gemini model -> needs AX switch.
-        XCTAssertTrue(ModelCatalog.shouldSwitchModel(target: "Hydrogen", currentKnownModel: "Neon"))
-        XCTAssertTrue(ModelCatalog.shouldSwitchModel(target: "Hydrogen", currentKnownModel: nil))
-
-        // A stale plist must not suppress a switch when the UI shows another model.
-        XCTAssertFalse(ModelCatalog.shouldSkipModelSwitch(
-            target: "Hydrogen",
-            uiModel: "Neon",
-            plistModel: "Hydrogen"
-        ))
-        XCTAssertTrue(ModelCatalog.shouldSkipModelSwitch(
-            target: "Hydrogen",
-            uiModel: "Hydrogen",
-            plistModel: "Neon"
-        ))
-        // Only when the UI label is unreadable may the plist decide.
-        XCTAssertTrue(ModelCatalog.shouldSkipModelSwitch(
-            target: "Hydrogen",
-            uiModel: nil,
-            plistModel: "Hydrogen"
-        ))
-        XCTAssertFalse(ModelCatalog.shouldSkipModelSwitch(
-            target: "Hydrogen",
-            uiModel: nil,
-            plistModel: "Neon"
-        ))
-        // Empty or non-Gemini targets never skip a switch.
-        XCTAssertFalse(ModelCatalog.shouldSkipModelSwitch(target: "", uiModel: "Neon", plistModel: "Neon"))
-        XCTAssertFalse(ModelCatalog.shouldSkipModelSwitch(target: "gpt-5", uiModel: "gpt-5", plistModel: "gpt-5"))
+        // Arbitrary non-external Gemini model names are accepted dynamically without a static whitelist.
+        XCTAssertTrue(ModelCatalog.shouldDriveModelPicker("Neon"))
+        XCTAssertTrue(ModelCatalog.shouldDriveModelPicker("Helium"))
+        XCTAssertTrue(ModelCatalog.shouldDriveModelPicker("Argon"))
+        XCTAssertTrue(ModelCatalog.shouldDriveModelPicker("Gemini 3 Pro"))
     }
 
     // MARK: - P2.1
@@ -954,5 +892,86 @@ private func insertStopTestAssistant(
     """
     guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
         throw NSError(domain: "ReduceAXOperationsTests", code: 6)
+    }
+}
+
+private func insertModelTestAssistant(
+    path: String,
+    pk: Int64,
+    chatUUID: String,
+    index: Int,
+    key: SymmetricKey,
+    modelAttribution: String? = nil,
+    modelDisplay: String? = nil
+) throws {
+    let proto = ChatMessageProto.encodeForTesting(
+        messageUUID: "mm\(pk)",
+        text: "reply \(pk)",
+        chatUUID: chatUUID,
+        completenessState: .complete,
+        modelAttributionName: modelAttribution,
+        modelDisplayName: modelDisplay
+    )
+    var nonce = Data(repeating: 0, count: 12)
+    nonce[0] = UInt8(truncatingIfNeeded: pk &+ 100)
+    let blob = try ArgoCrypt.encryptForTesting(plaintext: proto, key: key, nonce: nonce)
+    let hex = "X'" + blob.map { String(format: "%02X", $0) }.joined() + "'"
+    var db: OpaquePointer?
+    guard sqlite3_open(path, &db) == SQLITE_OK, let db else {
+        if let db { sqlite3_close(db) }
+        throw NSError(domain: "ReduceAXOperationsTests", code: 7)
+    }
+    defer { sqlite3_close(db) }
+    let sql = """
+    INSERT INTO ZCHATMESSAGESTOREDMODEL
+      (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+    VALUES (\(pk), 1, '\(chatUUID)', 0, \(index), \(blob.count), 'mm\(pk)', 0, \(hex));
+    """
+    guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+        throw NSError(domain: "ReduceAXOperationsTests", code: 8)
+    }
+}
+
+private func insertCorruptTestAssistant(
+    path: String,
+    pk: Int64,
+    chatUUID: String,
+    index: Int
+) throws {
+    var db: OpaquePointer?
+    guard sqlite3_open(path, &db) == SQLITE_OK, let db else {
+        if let db { sqlite3_close(db) }
+        throw NSError(domain: "ReduceAXOperationsTests", code: 9)
+    }
+    defer { sqlite3_close(db) }
+    let sql = """
+    INSERT INTO ZCHATMESSAGESTOREDMODEL
+      (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+    VALUES (\(pk), 1, '\(chatUUID)', 0, \(index), 4, 'corrupt\(pk)', 0, X'DEADBEEF');
+    """
+    guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+        throw NSError(domain: "ReduceAXOperationsTests", code: 10)
+    }
+}
+
+private func insertNullBlobTestAssistant(
+    path: String,
+    pk: Int64,
+    chatUUID: String,
+    index: Int
+) throws {
+    var db: OpaquePointer?
+    guard sqlite3_open(path, &db) == SQLITE_OK, let db else {
+        if let db { sqlite3_close(db) }
+        throw NSError(domain: "ReduceAXOperationsTests", code: 11)
+    }
+    defer { sqlite3_close(db) }
+    let sql = """
+    INSERT INTO ZCHATMESSAGESTOREDMODEL
+      (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+    VALUES (\(pk), 1, '\(chatUUID)', 0, \(index), 0, 'null\(pk)', 0, NULL);
+    """
+    guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+        throw NSError(domain: "ReduceAXOperationsTests", code: 12)
     }
 }

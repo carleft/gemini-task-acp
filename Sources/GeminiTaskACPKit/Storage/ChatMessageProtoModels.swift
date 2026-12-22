@@ -243,7 +243,10 @@ struct DecodedChatMessage: Equatable {
     var topLevelFieldsTruncated: Bool = false
 
     var modelName: String {
-        !modelDisplayName.isEmpty ? modelDisplayName : modelAttributionName
+        ModelNameNormalizer.normalize(
+            displayName: modelDisplayName,
+            attributionName: modelAttributionName
+        )
     }
 
     /// `f52` needs a user reply only when the turn is still blocked or unanswered.

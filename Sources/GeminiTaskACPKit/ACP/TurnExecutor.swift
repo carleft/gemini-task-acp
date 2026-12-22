@@ -528,8 +528,15 @@ final class TurnExecutor {
         polls: Int,
         counters: TurnDispatchCounters
     ) -> TurnOutcome {
-        stored.updatedAt = Date().timeIntervalSince1970
-        sessions.upsert(stored)
+        let now = Date().timeIntervalSince1970
+        stored.updatedAt = now
+        if sessions.get(stored.sessionId) != nil {
+            sessions.mutate(stored.sessionId) { record in
+                record.updatedAt = now
+            }
+        } else {
+            sessions.upsert(stored)
+        }
         recorder.logEnd(
             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "end_turn", because: because,
             sample: sample, engine: engine, polls: polls, counters: counters

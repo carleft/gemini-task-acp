@@ -73,30 +73,29 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func currentModelName() -> String? {
-        let plistModel = ModelCatalog.currentModelFromPlist()
-        if let exact = RuntimeConfig.cleaned(plistModel) { return exact }
-        return sync {
+        sync {
             let now = CFAbsoluteTimeGetCurrent()
-            var readFromAX = false
-            let resolved = ModelCatalog.resolveLiveModel(
-                plistModel: nil,
-                cachedModel: cache.cachedModelName,
-                cachedAge: now - cache.cachedModelAt,
-                readAX: {
-                    readFromAX = true
-                    guard let app = GeminiAX.runningApplication(),
-                          let (_, window) = self.cachedWindow(for: app) else {
-                        return nil
-                    }
-                    return self.readModelName(window: window)
-                }
-            )
-            if readFromAX, let live = RuntimeConfig.cleaned(resolved) {
-                cache.cachedModelName = live
-                cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
+            if let cached = RuntimeConfig.cleaned(cache.cachedModelName),
+               now - cache.cachedModelAt < 5 {
+                return cached
             }
-            return resolved
+            guard let app = GeminiAX.runningApplication(),
+                  let (_, window) = cachedWindow(for: app),
+                  let live = RuntimeConfig.cleaned(readModelName(window: window)) else {
+                return nil
+            }
+            cache.cachedModelName = live
+            cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
+            return live
         }
+    }
+
+    func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? {
+        sync { decryptor.latestModelName(chatUUID: chatUUID, allowFallback: allowFallback, allowInteraction: false) }
+    }
+
+    func recentModelNames(limit: Int) -> [String] {
+        sync { decryptor.recentModelNames(limit: limit, allowInteraction: false) }
     }
 
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
