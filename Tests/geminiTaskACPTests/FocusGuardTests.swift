@@ -87,6 +87,7 @@ final class FocusGuardTests {
         let prev: pid_t = 10
         let gemini: pid_t = 42
         let guardr = FocusGuard(enabled: true)
+        guardr.restoreConfirmTimeoutMs = 0
         var activated: [pid_t] = []
         var lookups = 0
         guardr.activatePIDHandler = { activated.append($0) }
@@ -131,6 +132,7 @@ final class FocusGuardTests {
         let prev: pid_t = 10
         let gemini: pid_t = 42
         let guardr = FocusGuard(enabled: true)
+        guardr.restoreConfirmTimeoutMs = 0
         var activated: [pid_t] = []
         var lookups = 0
         guardr.activatePIDHandler = { activated.append($0) }
@@ -168,6 +170,199 @@ final class FocusGuardTests {
         guardr.frontmostPIDProvider = { prev }
         guardr.withTemporaryActivation(geminiPID: gemini, label: "t", settleMs: 0) { }
         XCTAssertEqual(activated, [gemini])
+    }
+
+    func testFocusGuardActivatePIDPrefersAXFrontmostWithFallback() {
+        var axCalls: [pid_t] = []
+        var appCalls: [pid_t] = []
+        FocusGuard.activatePID(
+            10,
+            setAXFrontmost: { pid in axCalls.append(pid); return true },
+            frontmostPID: { 10 },
+            confirmTimeoutMs: 10,
+            confirmIntervalMs: 2,
+            activateApp: { pid in appCalls.append(pid) }
+        )
+        XCTAssertEqual(axCalls, [10])
+        XCTAssertTrue(appCalls.isEmpty)
+
+        FocusGuard.activatePID(
+            15,
+            setAXFrontmost: { pid in axCalls.append(pid); return true },
+            frontmostPID: { 42 },
+            confirmTimeoutMs: 10,
+            confirmIntervalMs: 2,
+            activateApp: { pid in appCalls.append(pid) }
+        )
+        XCTAssertEqual(axCalls, [10, 15])
+        XCTAssertEqual(appCalls, [15], "AX success without frontmost switch must fall back to activateApp")
+
+        FocusGuard.activatePID(
+            20,
+            setAXFrontmost: { pid in axCalls.append(pid); return false },
+            frontmostPID: { 42 },
+            confirmTimeoutMs: 10,
+            confirmIntervalMs: 2,
+            activateApp: { pid in appCalls.append(pid) }
+        )
+        XCTAssertEqual(axCalls, [10, 15, 20])
+        XCTAssertEqual(appCalls, [15, 20])
+    }
+
+    func testFocusGuardWaitsForPrevPIDBeforeRestoringFocus() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let guardr = FocusGuard(enabled: true)
+        guardr.restoreConfirmTimeoutMs = 200
+        guardr.restoreConfirmIntervalMs = 5
+        var activated: [pid_t] = []
+        var lookups = 0
+        var lookupsAtFocusRestore: Int?
+        let dummyElement = AXUIElementCreateApplication(prev)
+        guardr.activatePIDHandler = { activated.append($0) }
+        guardr.focusedElementProvider = { _ in dummyElement }
+        guardr.restoreFocusedElementHandler = { _ in
+            lookupsAtFocusRestore = lookups
+        }
+        guardr.frontmostPIDProvider = {
+            lookups += 1
+            if lookups == 1 { return prev }
+            if lookups <= 3 { return gemini }
+            return prev
+        }
+        guardr.withPreservedFocus(geminiPID: gemini, label: "wait-test", settleMs: 0) { }
+        XCTAssertEqual(activated, [prev])
+        XCTAssertNotNil(lookupsAtFocusRestore)
+        XCTAssertTrue((lookupsAtFocusRestore ?? 0) >= 4, "expected wait until prevPID became frontmost")
+    }
+
+    func testFocusGuardRestoreBreaksEarlyAndSkipsFocusRestoreOnThirdApp() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let third: pid_t = 99
+        let guardr = FocusGuard(enabled: true)
+        guardr.restoreConfirmTimeoutMs = 500
+        guardr.restoreConfirmIntervalMs = 5
+        var activated: [pid_t] = []
+        var lookups = 0
+        var restoreFocusCalled = false
+        let dummyElement = AXUIElementCreateApplication(prev)
+        guardr.activatePIDHandler = { activated.append($0) }
+        guardr.focusedElementProvider = { _ in dummyElement }
+        guardr.restoreFocusedElementHandler = { _ in restoreFocusCalled = true }
+        guardr.frontmostPIDProvider = {
+            lookups += 1
+            if lookups == 1 { return prev }
+            if lookups <= 3 { return gemini }
+            return third
+        }
+        let started = CFAbsoluteTimeGetCurrent()
+        guardr.withPreservedFocus(geminiPID: gemini, label: "third-app-test", settleMs: 0) { }
+        let elapsed = CFAbsoluteTimeGetCurrent() - started
+        XCTAssertEqual(activated, [prev])
+        XCTAssertFalse(restoreFocusCalled, "must not restoreFocus when frontmost switched to a third app")
+        XCTAssertTrue(elapsed < 0.25, "restore confirm loop should break early on third app, took \(elapsed)s")
+    }
+
+    func testFocusGuardSkipsRestoreFocusWhenGeminiRemainsFrontmost() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let guardr = FocusGuard(enabled: true)
+        guardr.restoreConfirmTimeoutMs = 0
+        var activated: [pid_t] = []
+        var lookups = 0
+        var restoreFocusCalled = false
+        let dummyElement = AXUIElementCreateApplication(prev)
+        guardr.activatePIDHandler = { activated.append($0) }
+        guardr.focusedElementProvider = { _ in dummyElement }
+        guardr.restoreFocusedElementHandler = { _ in restoreFocusCalled = true }
+        guardr.frontmostPIDProvider = {
+            lookups += 1
+            return lookups == 1 ? prev : gemini
+        }
+        guardr.withPreservedFocus(geminiPID: gemini, label: "still-gemini-test", settleMs: 0) { }
+        XCTAssertEqual(activated, [prev])
+        XCTAssertFalse(restoreFocusCalled, "must not restoreFocus when Gemini is still frontmost")
+    }
+
+    func testFocusGuardWatchRestoresWhenGeminiActivatesAfterBody() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let guardr = FocusGuard(enabled: true)
+        guardr.restoreConfirmTimeoutMs = 50
+        guardr.restoreConfirmIntervalMs = 5
+        let lock = NSLock()
+        var currentFront: pid_t = prev
+        func readFront() -> pid_t {
+            lock.lock()
+            defer { lock.unlock() }
+            return currentFront
+        }
+        var activated: [pid_t] = []
+        var restoredFocusCount = 0
+        let dummyElement = AXUIElementCreateApplication(prev)
+        guardr.frontmostPIDProvider = { readFront() }
+        guardr.focusedElementProvider = { _ in dummyElement }
+        guardr.restoreFocusedElementHandler = { _ in restoredFocusCount += 1 }
+        guardr.activatePIDHandler = { pid in
+            activated.append(pid)
+            lock.lock()
+            if pid == prev { currentFront = prev }
+            lock.unlock()
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            lock.lock()
+            currentFront = gemini
+            lock.unlock()
+        }
+        guardr.withPreservedFocus(geminiPID: gemini, label: "watch-test", settleMs: 0, watchMs: 300) { }
+        XCTAssertEqual(activated, [prev])
+        XCTAssertEqual(restoredFocusCount, 1)
+    }
+
+    func testCaptureSnapshotReturnsNilWhenGeminiAlreadyFrontmost() {
+        let gemini: pid_t = 42
+        let guardr = FocusGuard(enabled: true)
+        guardr.frontmostPIDProvider = { gemini }
+        XCTAssertNil(guardr.captureSnapshot(geminiPID: gemini))
+    }
+
+    func testCaptureSnapshotRecordsPreviousAppAndState() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let guardr = FocusGuard(enabled: true)
+        let dummyElement = AXUIElementCreateApplication(prev)
+        guardr.frontmostPIDProvider = { prev }
+        guardr.focusedElementProvider = { _ in dummyElement }
+        guardr.geminiWindowStateProvider = { _ in
+            GeminiWindowVisibilityState(wasHidden: false, wasMinimized: true)
+        }
+        let snapshot = guardr.captureSnapshot(geminiPID: gemini)
+        XCTAssertEqual(snapshot?.previousPID, prev)
+        XCTAssertNotNil(snapshot?.focusedElement)
+        XCTAssertEqual(snapshot?.geminiWindowState.wasMinimized, true)
+    }
+
+    func testRestoreIfGeminiStoleFocusActivatesPreviousApp() {
+        let prev: pid_t = 10
+        let gemini: pid_t = 42
+        let guardr = FocusGuard(enabled: true)
+        guardr.restoreConfirmTimeoutMs = 0
+        guardr.frontmostPIDProvider = { gemini }
+        var activated: [pid_t] = []
+        guardr.activatePIDHandler = { activated.append($0) }
+        let snapshot = FocusSnapshot(
+            previousPID: prev,
+            focusedElement: nil,
+            geminiWindowState: GeminiWindowVisibilityState()
+        )
+        guardr.restoreIfGeminiStoleFocus(
+            geminiPID: gemini,
+            snapshot: snapshot,
+            label: "verify-test",
+            settleMs: 0
+        )
+        XCTAssertEqual(activated, [prev])
     }
 
     func testStoreResolverUsesAliasAndOverride() {
@@ -222,6 +417,14 @@ final class FocusGuardTests {
         testTemporaryActivationEnabledRestoresWhenGeminiStillFrontmost()
         testTemporaryActivationEnabledLeavesThirdAppAlone()
         testTemporaryActivationDisabledDoesNotRestore()
+        testFocusGuardActivatePIDPrefersAXFrontmostWithFallback()
+        testFocusGuardWaitsForPrevPIDBeforeRestoringFocus()
+        testFocusGuardRestoreBreaksEarlyAndSkipsFocusRestoreOnThirdApp()
+        testFocusGuardSkipsRestoreFocusWhenGeminiRemainsFrontmost()
+        testFocusGuardWatchRestoresWhenGeminiActivatesAfterBody()
+        testCaptureSnapshotReturnsNilWhenGeminiAlreadyFrontmost()
+        testCaptureSnapshotRecordsPreviousAppAndState()
+        testRestoreIfGeminiStoleFocusActivatesPreviousApp()
         testStoreResolverUsesAliasAndOverride()
         try testReaderJoinsRobinToChatUUIDWithoutBlob()
     }

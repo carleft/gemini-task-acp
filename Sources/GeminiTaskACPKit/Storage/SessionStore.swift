@@ -36,6 +36,7 @@ struct SessionRecord: Codable, Equatable {
     var turnCount: Int
     var threadId: String? = nil
     var clientKind: SessionClientKind? = nil
+    var closedAt: Double? = nil
 
     var isDelegated: Bool {
         clientKind == .t3Delegated || SessionClientKind.isDelegatedThreadID(threadId)
@@ -52,7 +53,8 @@ struct SessionRecord: Codable, Equatable {
         updatedAt: Double,
         turnCount: Int,
         threadId: String? = nil,
-        clientKind: SessionClientKind? = nil
+        clientKind: SessionClientKind? = nil,
+        closedAt: Double? = nil
     ) {
         self.sessionId = sessionId
         self.chatUUID = chatUUID
@@ -65,6 +67,7 @@ struct SessionRecord: Codable, Equatable {
         self.turnCount = turnCount
         self.threadId = RuntimeConfig.cleaned(threadId)
         self.clientKind = clientKind
+        self.closedAt = closedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -85,6 +88,7 @@ struct SessionRecord: Codable, Equatable {
         } else {
             clientKind = nil
         }
+        closedAt = try container.decodeIfPresent(Double.self, forKey: .closedAt)
         var decodedTitle = try container.decode(String.self, forKey: .title)
         if decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let legacy = try container.decodeIfPresent(String.self, forKey: .lastSyncedTitle) {
@@ -109,6 +113,7 @@ struct SessionRecord: Codable, Equatable {
         try container.encode(turnCount, forKey: .turnCount)
         try container.encodeIfPresent(RuntimeConfig.cleaned(threadId), forKey: .threadId)
         try container.encodeIfPresent(clientKind, forKey: .clientKind)
+        try container.encodeIfPresent(closedAt, forKey: .closedAt)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -124,6 +129,7 @@ struct SessionRecord: Codable, Equatable {
         case lastSyncedTitle
         case threadId
         case clientKind
+        case closedAt
     }
 }
 
@@ -228,8 +234,10 @@ final class SessionStore {
         let fileLock = acquireFileLock()
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return }
-        guard var record = sessions[sessionId] else { return }
+        guard let existing = sessions[sessionId] else { return }
+        var record = existing
         body(&record)
+        guard record != existing else { return }
         sessions[sessionId] = record
         saveLocked()
     }

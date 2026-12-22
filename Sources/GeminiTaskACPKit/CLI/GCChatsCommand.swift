@@ -88,11 +88,11 @@ enum GCChatsCommand {
     用法: \(Product.name) gc-chats [--apply] [--delegated-only|--all] [--older-than <seconds>] [--json]
 
     清理 sessions.json 中的过期空壳记录与孤儿 Gemini 对话。
-    默认 dry-run（只预览不修改），默认仅清理空壳与显式标记的子任务对话。
+    默认 dry-run（只预览不修改），默认仅清理空壳与显式标记的子任务对话；带 closedAt（已关闭待删）的记录不受 --older-than 限制。
       --apply                  执行清理
       --delegated-only         仅清理空壳与子任务对话（默认）
-      --all                    清理所有过期记录（含主对话与未标记旧记录）
-      --older-than <seconds>   最小记录年龄（默认取 GEMINI_TASK_ACP_GC_MIN_AGE，默认 3600）
+      --all                    清理所有过期或已关闭待删记录（含主对话与未标记旧记录）
+      --older-than <seconds>   最小记录年龄（默认取 GEMINI_TASK_ACP_GC_MIN_AGE，默认 3600；已关闭待删记录不受此限制）
       --json                   输出 JSON
       -h, --help               显示本帮助
     退出码: 0 成功（含 --help），1 存在删除或读库失败，2 参数错误。
@@ -193,12 +193,13 @@ enum GCChatsCommand {
         var dbReadable = chatExists != nil
         var existenceCache: [String: Bool] = [:]
         for record in records {
-            guard now - record.updatedAt >= minAge else { continue }
             let chatUUID = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
             if chatUUID.isEmpty {
+                guard now - record.updatedAt >= minAge else { continue }
                 emptyShells += 1
                 continue
             }
+            guard record.closedAt != nil || now - record.updatedAt >= minAge else { continue }
             guard record.isDelegated else { continue }
             guard let chatExists, dbReadable else {
                 unverifiedDelegated += 1
@@ -263,18 +264,22 @@ enum GCChatsCommand {
         }
 
         for record in records {
-            if now - record.updatedAt < options.olderThan {
-                summary.skippedRecentCount += 1
-                continue
-            }
-
             let chatUUID = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
             if chatUUID.isEmpty {
+                if now - record.updatedAt < options.olderThan {
+                    summary.skippedRecentCount += 1
+                    continue
+                }
                 summary.emptyShellCount += 1
                 if options.apply {
                     sessions.remove(record.sessionId)
                     summary.deletedShellCount += 1
                 }
+                continue
+            }
+
+            if record.closedAt == nil && now - record.updatedAt < options.olderThan {
+                summary.skippedRecentCount += 1
                 continue
             }
 
