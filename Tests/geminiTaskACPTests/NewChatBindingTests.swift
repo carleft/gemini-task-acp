@@ -21,6 +21,8 @@ final class NewChatBindingTests {
         try testCaptureAXRequirementFullSidebarWhenNoDBCandidates()
         try testSidebarChatMetasBatchedLookup()
         testSidebarCandidatesKeepFirstSelected()
+        testAssistantRowObservedWithoutSnapshotFallsBackToPending()
+        testAssistantRowObservedSkipsStage2TimeoutWhenSnapshotPresent()
     }
 
     func testReaderLoadsAllChatUUIDsAndEmptyPlaceholders() throws {
@@ -668,6 +670,92 @@ final class NewChatBindingTests {
         XCTAssertEqual(assistantTimedOut.error, DBTurnCoordinator.noAssistantRowTimeoutError)
         XCTAssertFalse(assistantTimedOut.blocksFinish)
         XCTAssertFalse(assistantTimedOut.stopVisible)
+    }
+
+    func testAssistantRowObservedWithoutSnapshotFallsBackToPending() {
+        var unconfirmed = TurnReplyState()
+        unconfirmed.assistantRowObserved = true
+        let pendingUnconfirmed = DBTurnCoordinator.observation(
+            state: &unconfirmed,
+            result: .noNewRow(),
+            now: 1_500,
+            userRowConfirmed: false,
+            turnStartedAt: 1_000,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertEqual(pendingUnconfirmed.dbDiagnostic, "awaiting-assistant-row")
+        XCTAssertNil(pendingUnconfirmed.error)
+        XCTAssertTrue(pendingUnconfirmed.blocksFinish)
+        XCTAssertTrue(pendingUnconfirmed.stopVisible)
+
+        var confirmed = TurnReplyState()
+        confirmed.assistantRowObserved = true
+        confirmed.userRowConfirmed = true
+        confirmed.userRowConfirmedAt = 1_000
+        let pendingConfirmed = DBTurnCoordinator.observation(
+            state: &confirmed,
+            result: .noNewRow(userRowConfirmed: true),
+            now: 1_500,
+            userRowConfirmed: true,
+            turnStartedAt: 1_000,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertEqual(pendingConfirmed.dbDiagnostic, "awaiting-assistant-row")
+        XCTAssertNil(pendingConfirmed.error)
+        XCTAssertTrue(pendingConfirmed.blocksFinish)
+        XCTAssertTrue(pendingConfirmed.stopVisible)
+    }
+
+    func testAssistantRowObservedSkipsStage2TimeoutWhenSnapshotPresent() {
+        let toolOnly = DBReplySnapshot(
+            markdown: "",
+            pk: 99,
+            opt: 1,
+            messageIndex: 1,
+            byteSize: 12,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 1,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 12,
+            plainBytes: 8,
+            completionSignal: .streaming,
+            remyToolCalls: [DecodedToolCall(toolCallId: "c1", name: "list_dir")]
+        )
+        var state = TurnReplyState()
+        let first = DBTurnCoordinator.observation(
+            state: &state,
+            result: .decrypted(toolOnly),
+            now: 1_000,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertTrue(state.assistantRowObserved)
+        XCTAssertFalse(state.emittedFromDB)
+        XCTAssertNil(first.error)
+
+        let afterTimeout = DBTurnCoordinator.observation(
+            state: &state,
+            result: .noNewRow(userRowConfirmed: true),
+            now: 1_200,
+            userRowConfirmed: true,
+            noUserRowTimeout: 0.05,
+            noAssistantRowTimeout: 0.05,
+            log: { _ in }
+        )
+        XCTAssertEqual(afterTimeout.dbDiagnostic, toolOnly.diagnosticSummary)
+        XCTAssertNil(afterTimeout.error)
+        XCTAssertTrue(afterTimeout.blocksFinish)
+        XCTAssertTrue(afterTimeout.stopVisible)
+        XCTAssertEqual(afterTimeout.latestRowPK, 99)
     }
 
     private struct Fixture {
