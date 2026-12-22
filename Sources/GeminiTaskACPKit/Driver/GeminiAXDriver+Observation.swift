@@ -189,6 +189,7 @@ extension LiveGeminiAXDriver {
             baselines.removeValue(forKey: key)
             lastSubmittedBaselineByChat.removeValue(forKey: key)
             turnReplyStates.removeValue(forKey: key)
+            removePreClickDialogs(for: key)
             decryptor.release(chatUUID: key)
         }
         sessionRecency.removeFirst(overflow)

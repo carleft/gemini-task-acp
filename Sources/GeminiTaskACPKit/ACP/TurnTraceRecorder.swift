@@ -49,7 +49,7 @@ struct TurnTraceRecorder {
                 )
             case .answerDelta(_, let reflowed, _):
                 if reflowed { counters.reflows += 1 }
-            case .toolCall(let call, let isUpdate, let status, _):
+            case .toolCall(let call, let isUpdate, let status, _, _):
                 turnLog.layer(
                     "engine",
                     turnId: turnId,
@@ -75,14 +75,28 @@ struct TurnTraceRecorder {
         allow: Bool,
         resolve: ToolCardResolveResult,
         turnId: String,
-        obsSeq: Int
+        obsSeq: Int,
+        decisionOverride: String? = nil
     ) {
-        let decision = allow ? "allow" : "reject"
-        var fields = "decision=\(decision) result=\(resolve.logResultToken)"
+        let decision = decisionOverride ?? (allow ? "allow" : "reject")
+        let actionFieldToken = resolve.allowActionField.map(String.init) ?? "none"
+        let semanticsToken = sanitizeLogToken(resolve.actionSemantics)
+        let buttonIDToken = resolve.clickedButtonID.map { sanitizeLogToken($0) }.flatMap { $0.isEmpty ? nil : $0 } ?? "-"
+        let matchPriorityToken = resolve.clickedMatchPriority.map(String.init) ?? "-"
+        var fields = "decision=\(decision) allow=\(allow ? 1 : 0) result=\(resolve.logResultToken) actionField=\(actionFieldToken) semantics=\(semanticsToken.isEmpty ? "-" : semanticsToken) buttonID=\(buttonIDToken) matchPrio=\(matchPriorityToken) secondary=\(resolve.secondaryDialogOutcome.logToken) secondaryChecked=\(resolve.secondaryChecked ? 1 : 0)"
         if !resolve.ok {
             fields += " reason=\(resolve.reason)"
         }
         turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "click", fields: fields)
+    }
+
+    func logPostClickProbe(
+        probe: PostClickAXProbe,
+        turnId: String,
+        obsSeq: Int
+    ) {
+        let fields = "postClickCard=\(probe.cardState.rawValue) postClickStopAX=\(probe.stopVisibleAX ? 1 : 0) secondary=\(probe.secondaryDialogOutcome.logToken) secondaryChecked=\(probe.secondaryChecked ? 1 : 0)"
+        turnLog.layer("ax", turnId: turnId, obsSeq: obsSeq, event: "post_click_probe", fields: fields)
     }
 
     func logBaseline(chatUUID: String, sample: TurnObservation, turnId: String, obsSeq: Int) {

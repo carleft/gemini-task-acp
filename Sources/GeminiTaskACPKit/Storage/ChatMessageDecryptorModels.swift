@@ -54,10 +54,20 @@ struct DBReplySnapshot: Equatable {
     var toolCallsDisplayTruncated: Bool = false
     var topLevelFieldsTruncated: Bool = false
 
+    var activeToolConsentBlock: Bool {
+        ToolConsentBlockState.isActive(
+            hasToolConsentBlock: hasToolConsentBlock,
+            goalStatus: goalStatus,
+            remyTaskComplete: remyTaskComplete,
+            wasStopped: wasStopped,
+            isComplete: completenessLabel == "complete"
+        )
+    }
+
     /// Non-nil only while the latest action card is waiting on a user decision.
     var pendingActionCard: DecodedActionCard? {
         guard !actionCards.isEmpty else { return nil }
-        let blocked = goalStatus == .blocked || hasToolConsentBlock
+        let blocked = goalStatus == .blocked || activeToolConsentBlock
         guard blocked, !remyTaskComplete, !wasStopped else { return nil }
         return actionCards.last
     }

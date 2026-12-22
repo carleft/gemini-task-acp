@@ -18,6 +18,8 @@ protocol AgentDriver: AnyObject {
     func waitForNextPoll(timeout: TimeInterval)
     func endObservation()
     func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult
+    /// Lightweight post-click AX probe (card state, real AX stop button, unexpected secondary dialog).
+    func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe?
     func stopConversation(chatUUID: String) -> Bool
     /// Drops per-conversation AX/baseline state once a session is closed.
     func releaseSession(chatUUID: String)
@@ -151,6 +153,11 @@ extension AgentDriver {
         return nil
     }
     func lastImageExportLogFields() -> String { "" }
+    func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
+        _ = chatUUID
+        _ = expected
+        return nil
+    }
     func resolveToolCard(allow: Bool) -> ToolCardResolveResult {
         resolveToolCard(chatUUID: nil, allow: allow, expected: nil)
     }

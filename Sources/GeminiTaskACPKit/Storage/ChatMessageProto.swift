@@ -218,7 +218,8 @@ enum ChatMessageProto {
                             treeData,
                             depth: 1,
                             imagesBlockOrdinal: &imagesBlockOrdinal,
-                            generationBlockOrdinal: &generationBlockOrdinal
+                            generationBlockOrdinal: &generationBlockOrdinal,
+                            decodeF13Consent: limits.decodeF13Consent
                         ) {
                             if flags.hasToolConsentBlock {
                                 hasToolConsentBlock = true

@@ -11,17 +11,24 @@ struct TurnPermissionFlow {
     private let transport: AcpTransport
     private let turnLog: TurnLog
     private let recorder: TurnTraceRecorder
+    private let probePostClick: ((String, ApprovalRequest) -> PostClickAXProbe?)?
+
+    static func isNonRetryableReason(_ reason: String) -> Bool {
+        reason == "host-level-deny-blind-id-blocked" || reason == "host-level-allow-blocked"
+    }
 
     init(
         driver: AgentDriver,
         transport: AcpTransport,
         turnLog: TurnLog,
-        recorder: TurnTraceRecorder
+        recorder: TurnTraceRecorder,
+        probePostClick: ((String, ApprovalRequest) -> PostClickAXProbe?)? = nil
     ) {
         self.driver = driver
         self.transport = transport
         self.turnLog = turnLog
         self.recorder = recorder
+        self.probePostClick = probePostClick
     }
 
     func requestPermission(
@@ -134,17 +141,57 @@ struct TurnPermissionFlow {
         control: TurnControl,
         permissions: inout PermissionGate,
         approvalClick: inout ApprovalClickCoordinator,
+        convergenceTimeout: TimeInterval = RuntimeConfig.defaultPermissionConvergenceTimeout,
+        fastSettleCalmPeriod: TimeInterval = PostClickConvergence.defaultFastSettleCalmPeriod,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
         finishPermissionCancel: () -> TurnExecutor.TurnOutcome,
-        failPermissionClick: (String) -> TurnExecutor.TurnOutcome
+        failPermissionClick: (String) -> TurnExecutor.TurnOutcome,
+        finishConvergenceTimeout: (PostClickConvergence) -> TurnExecutor.TurnOutcome = { _ in .stop("end_turn") }
     ) -> TurnPermissionStepResult {
         let pollNow = Date().timeIntervalSince1970
         var skipDriverPollWait = false
         if permissions.claim(approval) {
+            approvalClick.clearRetry()
+            approvalClick.clearConvergence()
+            if approval.isHostLevelConsent {
+                // Host-level consent (DB actionField 4/8/10): skip session/request_permission
+                // so full-access clients never log a misleading allow-once, and deny inline directly.
+                let actionFieldToken = approval.allowActionField.map(String.init) ?? "none"
+                turnLog.layer(
+                    "acp",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "permission_skip",
+                    fields: "decision=deny-host-consent actionField=\(actionFieldToken) semantics=\(approval.actionSemantics.rawValue)"
+                )
+                trace.recordEngineEvent(
+                    event: "permission_skip",
+                    obsSeq: obsSeq,
+                    reason: "deny-host-consent:\(approval.actionSemantics.rawValue)"
+                )
+                if let outcome = applyPermissionClick(
+                    allow: false,
+                    decisionOverride: "deny-host-consent",
+                    approval: approval,
+                    sample: sample,
+                    chatUUID: chatUUID,
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    control: control,
+                    permissions: &permissions,
+                    approvalClick: &approvalClick,
+                    finishClientCancel: finishClientCancel,
+                    failPermissionClick: failPermissionClick
+                ) {
+                    return .finish(outcome)
+                }
+                return .continueLoop(skipDriverPollWait: false)
+            }
             switch requestPermission(sessionId: sessionId, approval: approval, turnId: turnId, obsSeq: obsSeq, trace: trace) {
             case .allow:
                 if let outcome = applyPermissionClick(
                     allow: true,
+                    decisionOverride: nil,
                     approval: approval,
                     sample: sample,
                     chatUUID: chatUUID,
@@ -161,6 +208,7 @@ struct TurnPermissionFlow {
             case .reject:
                 if let outcome = applyPermissionClick(
                     allow: false,
+                    decisionOverride: nil,
                     approval: approval,
                     sample: sample,
                     chatUUID: chatUUID,
@@ -176,9 +224,57 @@ struct TurnPermissionFlow {
                 }
             case .cancelled:
                 approvalClick.clearRetry()
+                approvalClick.clearConvergence()
                 return .finish(finishPermissionCancel())
             }
         } else {
+            if var convergence = approvalClick.convergence, convergence.matches(approval) {
+                if convergence.hasNewReplyText(currentMarkdown: sample.markdown) {
+                    // Never clear convergence while sample.approval is still active:
+                    // Gemini may append a short hint on the same row and then stall.
+                    // Refresh the progress timestamp so active streaming isn't cut short,
+                    // while enforcing the hard total cap against endless per-poll jitter.
+                    convergence.clickedAt = pollNow
+                    convergence.baselineMarkdown = sample.markdown
+                    convergence.hasObservedNewReply = true
+                    convergence.declinedOrGoneSince = nil
+                    approvalClick.convergence = convergence
+                    if convergence.isTotalCapExceeded(at: pollNow, timeout: convergenceTimeout) {
+                        approvalClick.clearConvergence()
+                        return .finish(finishConvergenceTimeout(convergence))
+                    }
+                    return .continueLoop(skipDriverPollWait: false)
+                }
+                if convergence.isHostLevelDeny {
+                    if let probe = probePostClick?(chatUUID, approval) {
+                        let prevCard = convergence.lastPostClickCardState
+                        let prevStop = convergence.lastPostClickStopAX
+                        let prevObservedSecondary = convergence.lastObservedProbeSecondaryOutcome ?? .none
+                        let fastSettled = convergence.recordPostClickProbe(
+                            probe,
+                            at: pollNow,
+                            calmPeriod: fastSettleCalmPeriod
+                        )
+                        approvalClick.convergence = convergence
+                        if prevCard != probe.cardState || prevStop != probe.stopVisibleAX || prevObservedSecondary != probe.secondaryDialogOutcome {
+                            recorder.logPostClickProbe(probe: probe, turnId: turnId, obsSeq: obsSeq)
+                        }
+                        if fastSettled {
+                            approvalClick.clearConvergence()
+                            return .finish(finishConvergenceTimeout(convergence))
+                        }
+                    } else {
+                        convergence.declinedOrGoneSince = nil
+                        convergence.fastSettled = false
+                        approvalClick.convergence = convergence
+                    }
+                }
+                if convergence.isTimedOut(at: pollNow, timeout: convergenceTimeout) {
+                    approvalClick.clearConvergence()
+                    return .finish(finishConvergenceTimeout(convergence))
+                }
+                return .continueLoop(skipDriverPollWait: false)
+            }
             switch approvalClick.pollAction(approval: approval, now: pollNow) {
             case .idle:
                 break
@@ -207,7 +303,8 @@ struct TurnPermissionFlow {
                     allow: allow,
                     resolve: resolve,
                     turnId: turnId,
-                    obsSeq: obsSeq
+                    obsSeq: obsSeq,
+                    decisionOverride: approval.isHostLevelConsent && !allow ? "deny-host-consent" : nil
                 )
                 let nowAfterClick = Date().timeIntervalSince1970
                 if resolve.ok {
@@ -217,6 +314,20 @@ struct TurnPermissionFlow {
                         byteSize: sample.byteSize,
                         answer: sample.markdown
                     )
+                    maybeBeginConvergence(
+                        approval: approval,
+                        allow: allow,
+                        resolve: resolve,
+                        sample: sample,
+                        now: nowAfterClick,
+                        approvalClick: &approvalClick
+                    )
+                } else if Self.isNonRetryableReason(resolve.reason) {
+                    approvalClick.clearRetry()
+                    approvalClick.clearConvergence()
+                    let message = "permission click blocked (\(resolve.reason)); please handle it manually in Gemini.app"
+                    StderrLog.write("ax: resolveToolCard non-retryable reason=\(resolve.reason) kind=\(approval.kind)")
+                    return .finish(failPermissionClick(message))
                 } else {
                     let action = approvalClick.recordRetryClickFailure(now: nowAfterClick)
                     if case .failTurn(let message) = action {
@@ -232,6 +343,7 @@ struct TurnPermissionFlow {
 
     private func applyPermissionClick(
         allow: Bool,
+        decisionOverride: String?,
         approval: ApprovalRequest,
         sample: TurnObservation,
         chatUUID: String,
@@ -253,12 +365,33 @@ struct TurnPermissionFlow {
         if control.isCancelled() {
             return finishClientCancel()
         }
-        recorder.logPermissionClick(allow: allow, resolve: resolve, turnId: turnId, obsSeq: obsSeq)
+        recorder.logPermissionClick(
+            allow: allow,
+            resolve: resolve,
+            turnId: turnId,
+            obsSeq: obsSeq,
+            decisionOverride: decisionOverride
+        )
         let nowAfterClick = Date().timeIntervalSince1970
         if resolve.ok {
             approvalClick.recordSuccessfulClick()
             permissions.resolved(now: nowAfterClick, byteSize: sample.byteSize, answer: sample.markdown)
+            maybeBeginConvergence(
+                approval: approval,
+                allow: allow,
+                resolve: resolve,
+                sample: sample,
+                now: nowAfterClick,
+                approvalClick: &approvalClick
+            )
             return nil
+        }
+        if Self.isNonRetryableReason(resolve.reason) {
+            approvalClick.clearRetry()
+            approvalClick.clearConvergence()
+            let message = "permission click blocked (\(resolve.reason)); please handle it manually in Gemini.app"
+            StderrLog.write("ax: resolveToolCard non-retryable reason=\(resolve.reason) kind=\(approval.kind)")
+            return failPermissionClick(message)
         }
         approvalClick.recordFirstClickFailure(approval: approval, allow: allow, now: nowAfterClick)
         if approvalClick.retry?.exhausted(policy: approvalClick.policy) == true {
@@ -270,6 +403,64 @@ struct TurnPermissionFlow {
         }
         StderrLog.write("ax: resolveToolCard will retry reason=\(resolve.reason) kind=\(approval.kind)")
         return nil
+    }
+
+    private func maybeBeginConvergence(
+        approval: ApprovalRequest,
+        allow: Bool,
+        resolve: ToolCardResolveResult,
+        sample: TurnObservation,
+        now: TimeInterval,
+        approvalClick: inout ApprovalClickCoordinator
+    ) {
+        let isHostDeny = approval.isHostLevelConsent && !allow
+        let reasonCode: String
+        let failureDetail: String
+        let noticeText: String
+
+        switch resolve.secondaryDialogOutcome {
+        case .unexpectedDialogCancelNotFound:
+            reasonCode = "requires-user-consent"
+            failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗且未找到明确取消按钮，未点击任何按钮"
+            noticeText = "检测到未预期的二次确认弹窗，为避免误操作未自动点击任何按钮；请在 Gemini 应用中手动确认或取消后重试。"
+        case .unexpectedDialogUntouched:
+            reasonCode = "requires-user-consent"
+            failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗且自动取消点击失败"
+            noticeText = "检测到未预期的二次确认弹窗，自动取消未生效；请在 Gemini 应用中手动确认或取消后重试。"
+        case .defensiveCancelledUnexpectedDialog:
+            reasonCode = "requires-user-consent"
+            failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗，已自动点击取消且未收到后续回复"
+            noticeText = "检测到未预期的二次确认弹窗，已自动点击取消但未收到后续回复；请在 Gemini 应用中手动处理后重试。"
+        case .none, .pressedFolderSheet:
+            if isHostDeny {
+                if approval.actionSemantics == .connectExternalApp {
+                    reasonCode = "app-connection-required"
+                    failureDetail = "app-connection-required: 需要用户在 Gemini 应用中手动连接外部应用"
+                    noticeText = "该操作需要在 Gemini 应用中手动连接外部应用并确认授权，当前会话已拒绝自动授权且未收到后续回复；请在 Gemini 应用中完成连接后重试。"
+                } else {
+                    reasonCode = "requires-user-consent"
+                    failureDetail = "requires-user-consent: 需要用户在 Gemini 应用中手动确认授权"
+                    noticeText = "该操作需要在 Gemini 应用中手动确认授权，当前会话已拒绝自动授权且未收到后续回复；请在 Gemini 应用中手动处理后重试。"
+                }
+            } else {
+                // Cover normal clicks returning .success where DB stays stuck on the same dedupKey + goal=blocked.
+                reasonCode = "requires-user-consent"
+                failureDetail = "permission-not-converged: 权限按钮点击返回成功，但会话仍停留在阻塞态"
+                noticeText = "已尝试点击权限按钮，但 Gemini 应用仍停留在等待确认状态且未收到后续回复；请在 Gemini 应用中手动处理后重试。"
+            }
+        }
+        approvalClick.beginConvergence(PostClickConvergence(
+            dedupKey: approval.dedupKey,
+            clickedAt: now,
+            reasonCode: reasonCode,
+            failureDetail: failureDetail,
+            noticeText: noticeText,
+            baselineMarkdown: sample.markdown,
+            allowActionField: approval.allowActionField,
+            semantics: approval.actionSemantics.rawValue,
+            isHostLevelDeny: isHostDeny,
+            lastSecondaryOutcome: resolve.secondaryDialogOutcome == .none ? nil : resolve.secondaryDialogOutcome
+        ))
     }
 
     private func waitForApprovalClickRetry(
@@ -298,7 +489,7 @@ struct TurnPermissionFlow {
         for attempt in 0..<attempts {
             if control.isCancelled() { return .failure("cancelled") }
             let resolve = driver.resolveToolCard(chatUUID: chatUUID, allow: allow, expected: approval)
-            if resolve.ok { return resolve }
+            if resolve.ok || Self.isNonRetryableReason(resolve.reason) { return resolve }
             last = resolve
             if attempt + 1 < attempts, policy.intraRoundDelay > 0 {
                 Thread.sleep(forTimeInterval: policy.intraRoundDelay)

@@ -28,6 +28,11 @@ struct TurnEngineOutput: Equatable {
 
 /// Client-independent turn state machine. Owns thought dedup, answer diffs, and settle.
 final class TurnEngine {
+    static let unresolvedConsentBlockReason = "unresolved-consent-block"
+    static let unresolvedConsentToolFailureReason = "等待应用授权（未解析授权卡）"
+    static let unresolvedConsentNotice =
+        "Gemini 正在等待应用或扩展授权，当前会话无法自动处理该授权卡片；请在 Gemini 应用中手动确认后重试。"
+
     private(set) var phase: TurnPhase = .pending
     private var hasEnded = false
     private var thoughts: ThoughtStream
@@ -38,6 +43,10 @@ final class TurnEngine {
     private var lastApprovalIdentity: String?
     private let dbSettle: TimeInterval
     private let dbCompleteSettle: TimeInterval
+    private let unresolvedConsentGrace: TimeInterval
+    private var unresolvedConsentSince: TimeInterval?
+    private var unresolvedConsentFingerprint = ""
+    private var emittedConsentNotice = false
     private var lastUpdate: StreamUpdate
     private var lastObsSeq = 0
     private var trackedToolCalls: [String: TrackedToolCall] = [:]
@@ -69,13 +78,15 @@ final class TurnEngine {
         thoughtPrefix: String = "thought",
         dbSettle: TimeInterval = RuntimeConfig.dbSettleInterval(),
         dbCompleteSettle: TimeInterval = RuntimeConfig.dbCompleteSettleInterval(),
-        emptyWait: TimeInterval = 6
+        emptyWait: TimeInterval = 6,
+        unresolvedConsentGrace: TimeInterval = RuntimeConfig.unresolvedConsentGrace()
     ) {
         thoughts = ThoughtStream(idPrefix: thoughtPrefix, dedupAcrossTurn: true)
         answer = StreamingDiffEngine()
         gate = TurnEndGate(emptyWait: emptyWait)
         self.dbSettle = dbSettle
         self.dbCompleteSettle = dbCompleteSettle
+        self.unresolvedConsentGrace = unresolvedConsentGrace
         lastUpdate = StreamUpdate(
             delta: "",
             emitted: "",
@@ -85,8 +96,8 @@ final class TurnEngine {
         )
     }
 
-    var emittedAnswer: String { answer.emitted }
-    var authoritativeAnswer: String { answer.authoritative }
+    var emittedAnswer: String { emittedConsentNotice ? lastUpdate.emitted : answer.emitted }
+    var authoritativeAnswer: String { emittedConsentNotice ? lastUpdate.authoritative : answer.authoritative }
     var thoughtHistory: String { thoughts.history }
 
     func process(_ input: TurnEngineInput) -> TurnEngineOutput {
@@ -106,7 +117,15 @@ final class TurnEngine {
             lastApprovalIdentity = nil
         }
 
-        let update = pushAnswer(sample, now: input.now, commitFinal: input.commitFinal, forceFlush: shouldFlush(sample, interrupt: input.interrupt))
+        let consentFP = isUnresolvedConsentBlocked(sample) ? consentBlockProgressFingerprint(sample) : nil
+        updateUnresolvedConsentTimer(fingerprint: consentFP, now: input.now)
+        let consentReady = isUnresolvedConsentBlockReady(fingerprint: consentFP, now: input.now)
+        let update = pushAnswer(
+            sample,
+            now: input.now,
+            commitFinal: input.commitFinal,
+            forceFlush: shouldFlush(sample, interrupt: input.interrupt, consentReady: consentReady)
+        )
         lastUpdate = update
         emitDiff(update, into: &events)
         if !update.delta.isEmpty {
@@ -115,9 +134,14 @@ final class TurnEngine {
         emitImages(sample, obsSeq: input.obsSeq, into: &events)
 
         let answerTextStarted = !sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let blockedOnConsent = sample.goalStatus == .blocked
+            || (sample.hasToolConsentBlock && sample.goalStatus != .running && sample.goalStatus != .done)
+            || sample.pendingActionCard != nil
+            || sample.approval != nil
+            || sample.waitingForInput
         if sample.remyTaskComplete
             || (sample.dbCompletion == .complete && !sample.stopVisible)
-            || answerTextStarted {
+            || (answerTextStarted && !blockedOnConsent) {
             completeOpenToolCalls(status: "completed", obsSeq: input.obsSeq, into: &events)
         }
 
@@ -131,8 +155,8 @@ final class TurnEngine {
         }
 
         let reconcile = needsReconcile(update)
-        let ready = readyToFinish(sample, update: update, now: input.now)
-        let because = finishBecause(sample)
+        let ready = readyToFinish(sample, update: update, now: input.now, consentReady: consentReady)
+        let because = finishBecause(sample, consentReady: consentReady)
         return TurnEngineOutput(
             phase: phase,
             events: events,
@@ -146,15 +170,24 @@ final class TurnEngine {
     }
 
     func finish(_ input: TurnEngineInput) -> TurnEngineOutput {
+        if hasEnded {
+            return frozenTerminalOutput()
+        }
         var committed = input
         committed.commitFinal = true
         var output = process(committed)
-        if hasEnded {
-            output.phase = .complete
-            return output
-        }
         if output.canFinish {
-            completeOpenToolCalls(status: "completed", obsSeq: input.obsSeq, into: &output.events)
+            if output.because == Self.unresolvedConsentBlockReason {
+                completeOpenToolCalls(
+                    status: "failed",
+                    obsSeq: input.obsSeq,
+                    failureReason: Self.unresolvedConsentToolFailureReason,
+                    into: &output.events
+                )
+                emitUnresolvedConsentNoticeIfNeeded(update: &output.update, into: &output.events)
+            } else {
+                completeOpenToolCalls(status: "completed", obsSeq: input.obsSeq, into: &output.events)
+            }
             emitFollowUpIfNeeded(into: &output.events)
             emitFinalRichMediaIfNeeded(into: &output.events)
             let previousPhase = phase
@@ -188,6 +221,104 @@ final class TurnEngine {
         let previousPhase = phase
         phase = .failed
         return terminalOutput(reason: reason, phase: .failed, previousPhase: previousPhase, toolStatus: "failed")
+    }
+
+    /// Controlled completion when post-click convergence times out (e.g. host-level deny or unexpected dialog).
+    /// Marks open tool calls as `failed` with a structured reason, appends a clear user-facing notice,
+    /// and completes the turn with `.complete` so ACP returns `stopReason: "end_turn"` instead of `-32603`.
+    func finishWithControlledConsentFailure(
+        obsSeq: Int,
+        reason: String,
+        failureReason: String,
+        notice: String
+    ) -> TurnEngineOutput {
+        if hasEnded || phase == .complete {
+            return frozenTerminalOutput()
+        }
+        lastObsSeq = obsSeq
+        var events: [TurnEvent] = []
+        completeOpenToolCalls(
+            status: "failed",
+            obsSeq: obsSeq,
+            failureReason: failureReason,
+            into: &events
+        )
+        var update = lastUpdate
+        emitConsentNoticeIfNeeded(notice, update: &update, into: &events)
+        emitFollowUpIfNeeded(into: &events)
+        emitFinalRichMediaIfNeeded(into: &events)
+        let previousPhase = phase
+        if previousPhase != .complete {
+            events.append(.phaseChanged(from: previousPhase, to: .complete, reason: reason))
+        }
+        phase = .complete
+        if !hasEnded {
+            events.append(.turnEnded(reason: reason))
+            hasEnded = true
+        }
+        return TurnEngineOutput(
+            phase: .complete,
+            events: events,
+            update: update,
+            readyToFinish: false,
+            needsReconcile: false,
+            needsConfirmRead: false,
+            canFinish: false,
+            because: reason
+        )
+    }
+
+    /// Controlled terminal completion when post-click convergence observes new reply text on the
+    /// same row and then stalls while `sample.approval` remains non-nil.
+    /// Flushes any trailing reply verbatim without appending an error notice, closes open tool
+    /// calls as `failed` (since the approval never cleared), and transitions to `.complete`.
+    func finishPostClickReplySettled(
+        observation: TurnObservation,
+        obsSeq: Int,
+        now: TimeInterval,
+        reason: String,
+        openToolFailureReason: String
+    ) -> TurnEngineOutput {
+        if hasEnded || phase == .complete {
+            return frozenTerminalOutput()
+        }
+        lastObsSeq = obsSeq
+        rememberRichMedia(observation)
+        var events: [TurnEvent] = []
+        emitImages(observation, obsSeq: obsSeq, into: &events)
+        let update = pushAnswer(observation, now: now, commitFinal: true, forceFlush: true)
+        lastUpdate = update
+        emitDiff(update, into: &events)
+        if !update.delta.isEmpty {
+            events.append(.answerDelta(text: update.delta, reflowed: update.reflowed, update: update))
+        }
+        completeOpenToolCalls(
+            status: "failed",
+            obsSeq: obsSeq,
+            failureReason: openToolFailureReason,
+            into: &events
+        )
+        emitFollowUpIfNeeded(into: &events)
+        emitFinalRichMediaIfNeeded(into: &events)
+        let previousPhase = phase
+        if previousPhase != .complete {
+            events.append(.phaseChanged(from: previousPhase, to: .complete, reason: reason))
+        }
+        phase = .complete
+        if !hasEnded {
+            events.append(.turnEnded(reason: reason))
+            hasEnded = true
+        }
+        return TurnEngineOutput(
+            phase: .complete,
+            events: events,
+            update: update,
+            readyToFinish: false,
+            needsReconcile: false,
+            needsConfirmRead: false,
+            canFinish: false,
+            because: reason
+        )
     }
 
     private func frozenTerminalOutput() -> TurnEngineOutput {
@@ -419,14 +550,140 @@ final class TurnEngine {
         concreteExecOwners[execKey] = owners
     }
 
-    private func completeOpenToolCalls(status: String, obsSeq: Int, into events: inout [TurnEvent]) {
+    private func completeOpenToolCalls(
+        status: String,
+        obsSeq: Int,
+        failureReason: String? = nil,
+        into events: inout [TurnEvent]
+    ) {
         for id in toolCallOrder {
             guard var tracked = trackedToolCalls[id], tracked.open else { continue }
             tracked.open = false
             tracked.status = status
+            if tracked.call.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                tracked.call.toolCallId = id
+            }
             trackedToolCalls[id] = tracked
-            events.append(.toolCall(call: tracked.call, isUpdate: true, status: status, obsSeq: obsSeq))
+            events.append(.toolCall(
+                call: tracked.call,
+                isUpdate: true,
+                status: status,
+                obsSeq: obsSeq,
+                failureReason: failureReason
+            ))
         }
+    }
+
+    private func isF52Elicitation(_ sample: TurnObservation, requireSuggestions: Bool = false) -> Bool {
+        guard sample.waitingForInput,
+              !sample.browserWaitingForUser,
+              sample.hasElicitationsBlock,
+              !sample.hasToolConsentBlock,
+              sample.approval == nil else {
+            return false
+        }
+        if requireSuggestions {
+            return !(sample.followUpSuggestions?.isEmpty ?? true)
+        }
+        return true
+    }
+
+    private func isUnresolvedConsentBlocked(_ sample: TurnObservation) -> Bool {
+        guard !sample.browserWaitingForUser else { return false }
+        guard !sample.blocksFinish else { return false }
+        guard sample.pendingActionCard == nil && sample.approval == nil else { return false }
+        if sample.remyTaskComplete || sample.wasStopped { return false }
+        if sample.hasElicitationsBlock && !sample.hasToolConsentBlock { return false }
+        let hasBlockSignal = sample.hasToolConsentBlock
+            && sample.goalStatus != .running
+            && sample.goalStatus != .done
+        return hasBlockSignal
+    }
+
+    private func consentBlockProgressFingerprint(_ sample: TurnObservation) -> String {
+        let toolSig = sample.remyToolCalls.map {
+            "\($0.toolCallId)|\($0.toolExecutionId)|\($0.name)|\($0.displayTitle)|\($0.summary)|\($0.explanation)|\($0.action)|\($0.toolCallType)|\($0.sourceURLs.joined(separator: ","))|\($0.phaseId)|\($0.permissionNamespace ?? "")|\($0.permissionName ?? "")"
+        }.joined(separator: ";")
+        let mediaSig = sample.generatedImages.map {
+            let dataHash = $0.data.map { DecodedMediaSupport.sha256Hex16($0) } ?? ""
+            return "\($0.dedupKey)|\($0.url ?? "")|\($0.mimeType ?? "")|\(dataHash)|\($0.altText ?? "")|\($0.widthPx.map(String.init) ?? "")|\($0.heightPx.map(String.init) ?? "")|\($0.blockSource)|\($0.urlKey ?? "")|\($0.localSlotKey ?? "")|\($0.slotKey ?? "")|\($0.blockOrdinal.map(String.init) ?? "")|\($0.itemIndex.map(String.init) ?? "")"
+        }.joined(separator: ";")
+        let followUpSig = sample.followUpSuggestions.map { suggestions in
+            let items = suggestions.items.map { "\($0.label)|\($0.prompt)|\($0.description)" }.joined(separator: ",")
+            return "\(suggestions.dedupKey)|\(suggestions.header)|\(suggestions.isMultiSelect ? "1" : "0")|\(items)"
+        } ?? ""
+        let artifactSig = sample.documentArtifacts.map {
+            "\($0.dedupKey)|\($0.artifactID)|\($0.title)|\($0.category)|\($0.contentByteCount)|\($0.inlineContent.count)|\($0.isHTML ? "1" : "0")|\($0.statusCode.map(String.init) ?? "")|\($0.fileExtension ?? "")|\($0.externalURL ?? "")"
+        }.joined(separator: ";")
+        let sourceSig = sample.webSources.map {
+            "\($0.dedupKey)|\($0.url)|\($0.title)|\($0.siteName)|\($0.domain)"
+        }.joined(separator: ";")
+        let unhandledSig = sample.unhandledMessageTreeFields.map {
+            "\($0.fieldNumber):\($0.wireType):\($0.byteSize)"
+        }.joined(separator: ";")
+        return [
+            sample.markdown,
+            sample.thoughtText,
+            sample.thoughts.joined(separator: "\n"),
+            sample.dbCompletion.rawValue,
+            sample.goalStatus.label,
+            sample.hasToolConsentBlock ? "1" : "0",
+            sample.remyStatusLines.joined(separator: "\n"),
+            toolSig,
+            mediaSig,
+            followUpSig,
+            artifactSig,
+            sourceSig,
+            unhandledSig,
+        ].joined(separator: "\u{1E}")
+    }
+
+    private func updateUnresolvedConsentTimer(fingerprint: String?, now: TimeInterval) {
+        guard let fp = fingerprint else {
+            unresolvedConsentSince = nil
+            unresolvedConsentFingerprint = ""
+            return
+        }
+        if unresolvedConsentSince == nil || fp != unresolvedConsentFingerprint {
+            unresolvedConsentSince = now
+            unresolvedConsentFingerprint = fp
+        }
+    }
+
+    private func isUnresolvedConsentBlockReady(fingerprint: String?, now: TimeInterval) -> Bool {
+        guard let fp = fingerprint, let since = unresolvedConsentSince else { return false }
+        guard fp == unresolvedConsentFingerprint else { return false }
+        return now - since >= unresolvedConsentGrace
+    }
+
+    func isUnresolvedConsentBlockReady(sample: TurnObservation, now: TimeInterval) -> Bool {
+        let fp = isUnresolvedConsentBlocked(sample) ? consentBlockProgressFingerprint(sample) : nil
+        return isUnresolvedConsentBlockReady(fingerprint: fp, now: now)
+    }
+
+    private func emitUnresolvedConsentNoticeIfNeeded(update: inout StreamUpdate, into events: inout [TurnEvent]) {
+        emitConsentNoticeIfNeeded(Self.unresolvedConsentNotice, update: &update, into: &events)
+    }
+
+    private func emitConsentNoticeIfNeeded(
+        _ notice: String,
+        update: inout StreamUpdate,
+        into events: inout [TurnEvent]
+    ) {
+        guard !emittedConsentNotice else { return }
+        emittedConsentNotice = true
+        guard !update.emitted.contains(notice) else { return }
+        let prefix = update.emitted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "\n\n"
+        let noticeText = prefix + notice
+        var synthetic = update
+        synthetic.delta = noticeText
+        synthetic.emitted += noticeText
+        synthetic.authoritative = synthetic.emitted
+        synthetic.finished = true
+        synthetic.reflowed = false
+        update = synthetic
+        lastUpdate = synthetic
+        events.append(.answerDelta(text: noticeText, reflowed: false, update: synthetic))
     }
 
     private func rememberRichMedia(_ sample: TurnObservation) {
@@ -493,8 +750,9 @@ final class TurnEngine {
             || previous.sourceURLs != merged.sourceURLs
     }
 
-    private func shouldFlush(_ sample: TurnObservation, interrupt: TurnInterrupt?) -> Bool {
+    private func shouldFlush(_ sample: TurnObservation, interrupt: TurnInterrupt?, consentReady: Bool) -> Bool {
         if sample.approval != nil || sample.waitingForInput { return true }
+        if consentReady { return true }
         switch interrupt {
         case .approval, .waitingForUser, .clientCancel, .observationError:
             return true
@@ -545,15 +803,17 @@ final class TurnEngine {
         !update.authoritative.isEmpty && update.emitted != update.authoritative
     }
 
-    private func readyToFinish(_ sample: TurnObservation, update: StreamUpdate, now: TimeInterval) -> Bool {
+    private func readyToFinish(
+        _ sample: TurnObservation,
+        update: StreamUpdate,
+        now: TimeInterval,
+        consentReady: Bool
+    ) -> Bool {
         if needsReconcile(update) { return false }
-        if sample.waitingForInput
-            && !sample.browserWaitingForUser
-            && sample.hasElicitationsBlock
-            && !sample.hasToolConsentBlock
-            && sample.approval == nil,
-            let suggestions = sample.followUpSuggestions,
-            !suggestions.isEmpty {
+        if isF52Elicitation(sample, requireSuggestions: true) {
+            return true
+        }
+        if consentReady {
             return true
         }
         let empty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -635,13 +895,12 @@ final class TurnEngine {
         }
     }
 
-    private func finishBecause(_ sample: TurnObservation) -> String {
-        if sample.waitingForInput
-            && !sample.browserWaitingForUser
-            && sample.hasElicitationsBlock
-            && !sample.hasToolConsentBlock
-            && sample.approval == nil {
+    private func finishBecause(_ sample: TurnObservation, consentReady: Bool) -> String {
+        if isF52Elicitation(sample) {
             return "waitingForUser"
+        }
+        if consentReady {
+            return Self.unresolvedConsentBlockReason
         }
         let emptyMarkdown = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasMedia = !sample.generatedImages.isEmpty || hasEmittedImages

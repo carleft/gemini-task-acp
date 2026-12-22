@@ -3,6 +3,235 @@ import ApplicationServices
 import Darwin
 import Foundation
 
+/// Pure AX-free matching and scoring helpers for tool consent cards.
+enum ToolCardMatching {
+    static let maxConsentCardTextLength = 420
+
+    struct ButtonSnapshot: Equatable {
+        var identifier: String
+        var title: String
+        var description: String
+        var help: String = ""
+
+        var hasTitleOrDescription: Bool {
+            !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        var hasVisibleText: Bool {
+            hasTitleOrDescription
+                || !help.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    /// Fills empty `title`/`description`/`help` from shallow child `AXStaticText` values so
+    /// `matchPriority` can still evaluate exact labels and reverse mutual exclusion.
+    static func applyChildTextFallback(
+        to snapshot: ButtonSnapshot,
+        childTexts: [String]
+    ) -> ButtonSnapshot {
+        var updated = snapshot
+        let cleaned = childTexts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var seen = Set<String>()
+        var unique: [String] = []
+        for text in cleaned where seen.insert(text).inserted {
+            unique.append(text)
+        }
+        guard !unique.isEmpty else { return updated }
+        if updated.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.title = unique[0]
+        }
+        if updated.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           unique.count >= 2 {
+            updated.description = unique[1]
+        }
+        if updated.help.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           unique.count >= 3 {
+            updated.help = unique[2]
+        }
+        return updated
+    }
+
+    /// Classifies a post-click consent card observation for host-level deny convergence.
+    /// Matches only button labels (exact after shortcut/bidi stripping), never arbitrary body substrings.
+    static func classifyPostClickCardState(
+        hasCard: Bool,
+        denyEnabled: Bool?,
+        buttonLabels: [String]
+    ) -> PostClickCardState {
+        guard hasCard else { return .gone }
+        if denyEnabled == false {
+            return .declined
+        }
+        for raw in buttonLabels where isPostClickDeclinedLabel(raw) {
+            return .declined
+        }
+        return .present
+    }
+
+    /// Exact post-click status label match: shortcut/bidi stripped, trimmed, lowercased.
+    /// Never performs body substring matching.
+    static func isPostClickDeclinedLabel(_ raw: String) -> Bool {
+        let normalized = GeminiUICatalog.stripButtonShortcut(raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return normalized == "declined" || normalized == "已拒绝"
+    }
+
+    /// Post-click-only residual card classification. After a deny, Gemini may remove the
+    /// Allow button and leave only a disabled button or an exact "Declined"/"已拒绝" button
+    /// (often without an AXIdentifier). Pre-click gating (`collectCards` / `card(from:)`)
+    /// stays strict and never calls this.
+    static func residualPostClickCardState(
+        buttonLabels: [String],
+        buttonEnabledStates: [Bool]
+    ) -> PostClickCardState? {
+        guard !buttonEnabledStates.isEmpty else { return nil }
+        if buttonLabels.contains(where: isPostClickDeclinedLabel) {
+            return .declined
+        }
+        if buttonEnabledStates.allSatisfy({ !$0 }) {
+            return .declined
+        }
+        return nil
+    }
+
+    /// Returns match priority with reverse mutual exclusion:
+    /// 4 = AXIdentifier + expectedLabel, 3 = expectedLabel exact, 2 = AXIdentifier, 1 = catalog fallback, 0 = none/conflict.
+    static func matchPriority(
+        button: ButtonSnapshot,
+        allow: Bool,
+        expected: ApprovalRequest?
+    ) -> Int {
+        let trimmedIdentifier = button.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedTitle = GeminiUICatalog.stripButtonShortcut(button.title)
+        let strippedDescription = GeminiUICatalog.stripButtonShortcut(button.description)
+        let strippedHelp = GeminiUICatalog.stripButtonShortcut(button.help)
+
+        func labelMatches(_ rawLabel: String?) -> Bool {
+            guard let label = rawLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty else {
+                return false
+            }
+            return strippedTitle == label || strippedDescription == label || strippedHelp == label
+        }
+
+        // Reverse mutual-exclusion gate: never match an opposite-polarity button even if AXIdentifier collides.
+        let oppositeLabel = allow ? expected?.denyLabel : expected?.allowLabel
+        let oppositeCatalogMatched = allow
+            ? ToolConfirmation.isDeny(id: button.identifier, title: button.title, description: button.description)
+            : ToolConfirmation.isAllow(id: button.identifier, title: button.title, description: button.description)
+        let forbiddenHostPositive = !allow && GeminiUICatalog.isForbiddenHostPositiveButton(
+            title: button.title,
+            description: button.description,
+            help: button.help
+        )
+        if labelMatches(oppositeLabel) || oppositeCatalogMatched || forbiddenHostPositive {
+            return 0
+        }
+
+        let expectedID = (allow ? expected?.allowButtonID : expected?.denyButtonID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let idMatched = !expectedID.isEmpty && trimmedIdentifier == expectedID
+        let expectedLabel = allow ? expected?.allowLabel : expected?.denyLabel
+        let exactLabelMatched = labelMatches(expectedLabel)
+
+        if idMatched && exactLabelMatched {
+            return 4
+        }
+        if exactLabelMatched {
+            return 3
+        }
+        if idMatched {
+            return 2
+        }
+        let catalogMatched = allow
+            ? ToolConfirmation.isAllow(id: button.identifier, title: button.title, description: button.description)
+            : ToolConfirmation.isDeny(id: button.identifier, title: button.title, description: button.description)
+        return catalogMatched ? 1 : 0
+    }
+
+    /// Selects a unique explicit Cancel button inside an unexpected secondary dialog.
+    /// Returns nil when no clear cancel button exists or multiple buttons tie at the top priority.
+    static func selectUnexpectedDialogCancelButton(
+        buttons: [ButtonSnapshot]
+    ) -> (index: Int, viaIdentifier: Bool)? {
+        var bestPriority = 0
+        var bestIndices: [Int] = []
+        for (index, button) in buttons.enumerated() {
+            let priority = GeminiUICatalog.dialogCancelMatchPriority(
+                id: button.identifier,
+                title: button.title,
+                description: button.description,
+                help: button.help
+            )
+            if priority == 0 { continue }
+            if priority > bestPriority {
+                bestPriority = priority
+                bestIndices = [index]
+            } else if priority == bestPriority {
+                bestIndices.append(index)
+            }
+        }
+        guard bestIndices.count == 1, let chosen = bestIndices.first else {
+            return nil
+        }
+        return (chosen, bestPriority == 2)
+    }
+
+    /// Selects the highest-priority allow and deny buttons so weaker matches never overwrite exact IDs.
+    static func selectBestButtons(
+        buttons: [ButtonSnapshot],
+        expected: ApprovalRequest?
+    ) -> (allowIndex: Int?, denyIndex: Int?) {
+        var bestAllow: (index: Int, priority: Int)?
+        var bestDeny: (index: Int, priority: Int)?
+        for (index, button) in buttons.enumerated() {
+            let allowPriority = matchPriority(button: button, allow: true, expected: expected)
+            let denyPriority = matchPriority(button: button, allow: false, expected: expected)
+            if allowPriority > 0, allowPriority >= denyPriority {
+                if bestAllow == nil || allowPriority > bestAllow!.priority {
+                    bestAllow = (index, allowPriority)
+                }
+            } else if denyPriority > 0 {
+                if bestDeny == nil || denyPriority > bestDeny!.priority {
+                    bestDeny = (index, denyPriority)
+                }
+            }
+        }
+        return (bestAllow?.index, bestDeny?.index)
+    }
+
+    static func toolConsentCardMatches(text: String, expected: ApprovalRequest) -> Bool {
+        let normText = GeminiUICatalog.stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normText.isEmpty, normText.count <= maxConsentCardTextLength else { return false }
+        let expectedTitle = GeminiUICatalog.stripUnicodeBidiFormatting(expected.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedTarget = GeminiUICatalog.stripUnicodeBidiFormatting(expected.target).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !expectedTitle.isEmpty, normText.contains(expectedTitle) {
+            return true
+        }
+        if !expectedTarget.isEmpty, normText.contains(expectedTarget) {
+            return true
+        }
+        return false
+    }
+
+    /// When DB already identified a structured `f13` tool consent card (`kind == "tool"`),
+    /// prefer it over legacy `parseApproval` so phrases like "Allow Gemini to use..." or
+    /// "Allow access to..." don't misclassify it into `browser`/`folder`.
+    static func resolveCardRequest(
+        text: String,
+        expected: ApprovalRequest?,
+        fallbackParse: (String) -> ApprovalRequest?
+    ) -> ApprovalRequest? {
+        if let expected, expected.kind == "tool", toolConsentCardMatches(text: text, expected: expected) {
+            return expected
+        }
+        return fallbackParse(text)
+    }
+}
+
 /// Pure decision helper for tool-card chat alignment & self-healing focus before clicking.
 enum ToolResolveCoordinator {
     enum AlignmentOutcome: Equatable {
@@ -45,6 +274,11 @@ struct ToolCardScanOutcome<Button> {
     var allowButton: Button?
     var denyButton: Button?
     var detail: String
+    var allowButtonID: String? = nil
+    var denyButtonID: String? = nil
+    var allowMatchPriority: Int? = nil
+    var denyMatchPriority: Int? = nil
+    var denyButtonTextEmpty: Bool = false
 }
 
 struct ToolCardResolveOps<Button, FocusArtifact> {
@@ -59,6 +293,8 @@ struct ToolCardResolveOps<Button, FocusArtifact> {
     var isButtonEnabled: (Button) -> Bool
     var pressButton: (Button) -> AXError
     var pressDecisionSheet: () -> Void
+    var captureSecondaryDialogSnapshot: () -> Void = {}
+    var pressDecisionSheetWithOutcome: (() -> SecondaryDialogOutcome)? = nil
     var restoreFocusArtifacts: (FocusArtifact) -> Void
     var recordHealth: (_ elapsedMs: Int, _ timedOut: Bool) -> Void
     var waitUntil: (_ timeout: TimeInterval, _ intervalUs: useconds_t, _ body: () -> Bool) -> Bool
@@ -68,9 +304,24 @@ enum ToolCardResolveRunner {
     static func run<Button, FocusArtifact>(
         chatUUID: String?,
         allow: Bool,
+        allowActionField: UInt64? = nil,
+        actionSemantics: String = ToolConsentActionSemantics.inTaskTool.rawValue,
         timings: ToolCardResolveTimings = .default,
         ops: ToolCardResolveOps<Button, FocusArtifact>
     ) -> ToolCardResolveResult {
+        func fail(_ reason: String, clickedButtonID: String? = nil, clickedMatchPriority: Int? = nil) -> ToolCardResolveResult {
+            ToolCardResolveResult(
+                ok: false,
+                reason: reason,
+                allowActionField: allowActionField,
+                actionSemantics: actionSemantics,
+                clickedButtonID: clickedButtonID,
+                clickedMatchPriority: clickedMatchPriority
+            )
+        }
+        if allow, ToolConsentActionSemantics(rawValue: actionSemantics)?.isHostLevelConsent == true {
+            return fail("host-level-allow-blocked")
+        }
         let startedAt = CFAbsoluteTimeGetCurrent()
         var deferredArtifact: FocusArtifact?
         var didSwitchChat = false
@@ -111,12 +362,12 @@ enum ToolCardResolveRunner {
             case .focusedAndMatched:
                 ops.refreshWindowAfterMatch()
             case .focusFailed:
-                return .failure("chat-mismatch:focus-failed")
+                return fail("chat-mismatch:focus-failed")
             case .stillMismatched:
                 if ops.isAgentViewActive() {
-                    return .failure("chat-mismatch:agent-view")
+                    return fail("chat-mismatch:agent-view")
                 }
-                return .failure("chat-mismatch")
+                return fail("chat-mismatch")
             }
         }
 
@@ -130,27 +381,60 @@ enum ToolCardResolveRunner {
             }
         }
         guard scan.hasCard else {
-            return .failure(scan.detail)
+            return fail(scan.detail)
         }
         let button = allow ? scan.allowButton : scan.denyButton
-        guard let button else { return .failure("missing-button") }
+        guard let button else { return fail("missing-button") }
+        let clickedButtonID = allow ? scan.allowButtonID : scan.denyButtonID
+        let clickedMatchPriority = allow ? scan.allowMatchPriority : scan.denyMatchPriority
+        let isHostLevel = ToolConsentActionSemantics(rawValue: actionSemantics)?.isHostLevelConsent == true
+        if isHostLevel && !allow && clickedMatchPriority == 2 && scan.denyButtonTextEmpty {
+            return fail(
+                "host-level-deny-blind-id-blocked",
+                clickedButtonID: clickedButtonID,
+                clickedMatchPriority: clickedMatchPriority
+            )
+        }
         if !ops.isButtonEnabled(button) {
             let becameEnabled = ops.waitUntil(timings.buttonEnableTimeout, timings.buttonEnableIntervalUs) {
                 ops.isButtonEnabled(button)
             }
             if !becameEnabled {
-                return .failure("button-disabled")
+                return fail("button-disabled")
             }
         }
+        ops.captureSecondaryDialogSnapshot()
         let pressErr = ops.pressButton(button)
         guard pressErr == .success else {
             if axIsTimeoutError(pressErr) {
                 timedOut = true
             }
-            return .failure("ax-press-failed:axErr=\(pressErr.rawValue)")
+            return fail(
+                "ax-press-failed:axErr=\(pressErr.rawValue)",
+                clickedButtonID: clickedButtonID,
+                clickedMatchPriority: clickedMatchPriority
+            )
         }
-        ops.pressDecisionSheet()
-        return .success
+        let secondaryOutcome: SecondaryDialogOutcome
+        let secondaryChecked: Bool
+        if let withOutcome = ops.pressDecisionSheetWithOutcome {
+            secondaryOutcome = withOutcome()
+            secondaryChecked = true
+        } else {
+            ops.pressDecisionSheet()
+            secondaryOutcome = .none
+            secondaryChecked = false
+        }
+        return ToolCardResolveResult(
+            ok: true,
+            reason: "ok",
+            secondaryDialogOutcome: secondaryOutcome,
+            secondaryChecked: secondaryChecked,
+            allowActionField: allowActionField,
+            actionSemantics: actionSemantics,
+            clickedButtonID: clickedButtonID,
+            clickedMatchPriority: clickedMatchPriority
+        )
     }
 }
 
@@ -160,18 +444,36 @@ extension LiveGeminiAXDriver {
         var allow: AXUIElement?
         var deny: AXUIElement?
         var anchor: AXUIElement
+        var allowButtonID: String? = nil
+        var denyButtonID: String? = nil
+        var allowMatchPriority: Int? = nil
+        var denyMatchPriority: Int? = nil
+        var denyButtonTextEmpty: Bool = false
     }
 
     func resolveToolImpl(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        let actionField = expected?.allowActionField
+        let semantics = expected?.actionSemantics.rawValue ?? ToolConsentActionSemantics.inTaskTool.rawValue
+        func fail(_ reason: String) -> ToolCardResolveResult {
+            ToolCardResolveResult(
+                ok: false,
+                reason: reason,
+                allowActionField: actionField,
+                actionSemantics: semantics
+            )
+        }
+        if allow, expected?.isHostLevelConsent == true {
+            return fail("host-level-allow-blocked")
+        }
         let context: AppContext
         do {
             context = try requireApp()
         } catch {
-            if GeminiAX.runningApplication() == nil { return .failure("no-app") }
-            if isScreenLocked() { return .failure("screen-locked") }
-            if isDisplayAsleep() { return .failure("display-asleep") }
+            if GeminiAX.runningApplication() == nil { return fail("no-app") }
+            if isScreenLocked() { return fail("screen-locked") }
+            if isDisplayAsleep() { return fail("display-asleep") }
             StderrLog.write("resolveTool requireApp failed err=\(error)")
-            return .failure("no-window")
+            return fail("no-window")
         }
         return preservingFocus("resolveToolImpl", settleMs: 40) {
             let application = context.application
@@ -207,9 +509,16 @@ extension LiveGeminiAXDriver {
                     hasCard: selected != nil,
                     allowButton: selected?.allow,
                     denyButton: selected?.deny,
-                    detail: detail
+                    detail: detail,
+                    allowButtonID: selected?.allowButtonID,
+                    denyButtonID: selected?.denyButtonID,
+                    allowMatchPriority: selected?.allowMatchPriority,
+                    denyMatchPriority: selected?.denyMatchPriority,
+                    denyButtonTextEmpty: selected?.denyButtonTextEmpty ?? false
                 )
             }
+
+            var preClickDialogs: [AXUIElement] = []
 
             let ops = ToolCardResolveOps<AXUIElement, ScrollSearch>(
                 isChatMatched: { targetUUID in
@@ -266,8 +575,18 @@ extension LiveGeminiAXDriver {
                 pressButton: { button in
                     axPress(button)
                 },
-                pressDecisionSheet: {
-                    self.pressDecisionSheetImpl(application: application, allow: allow, expected: expected)
+                pressDecisionSheet: {},
+                captureSecondaryDialogSnapshot: {
+                    preClickDialogs = GeminiAX.secondaryDialogCandidates(in: application, mainWindow: window).map(\.element)
+                    self.setPreClickDialogs(preClickDialogs, for: chatUUID ?? "")
+                },
+                pressDecisionSheetWithOutcome: {
+                    self.pressDecisionSheetImpl(
+                        application: application,
+                        allow: allow,
+                        expected: expected,
+                        preClickDialogs: preClickDialogs
+                    )
                 },
                 restoreFocusArtifacts: { search in
                     self.restoreFocusArtifacts(application: application, search: search)
@@ -282,6 +601,8 @@ extension LiveGeminiAXDriver {
             return ToolCardResolveRunner.run(
                 chatUUID: chatUUID,
                 allow: allow,
+                allowActionField: expected?.allowActionField,
+                actionSemantics: expected?.actionSemantics.rawValue ?? ToolConsentActionSemantics.inTaskTool.rawValue,
                 timings: .default,
                 ops: ops
             )
@@ -291,26 +612,77 @@ extension LiveGeminiAXDriver {
     /// A folder Allow can open a second AXSheet. Apply the same decision when that sheet shows up.
     func pressDecisionSheet(application: AXUIElement, allow: Bool, expected: ApprovalRequest? = nil) {
         preservingFocus("pressDecisionSheet", settleMs: 40) {
-            pressDecisionSheetImpl(application: application, allow: allow, expected: expected)
+            _ = pressDecisionSheetImpl(application: application, allow: allow, expected: expected, preClickDialogs: [])
         }
     }
 
-    private func pressDecisionSheetImpl(application: AXUIElement, allow: Bool, expected: ApprovalRequest?) {
-        let deadline = Date().addingTimeInterval(1.0)
-        var quiet = 0
-        while Date() < deadline && quiet < 8 {
-            guard let window = GeminiAX.mainWindow(in: application),
-                  let sheet = axFind(window, maxDepth: 5, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) else {
-                quiet += 1
+    private func pressDecisionSheetImpl(
+        application: AXUIElement,
+        allow: Bool,
+        expected: ApprovalRequest?,
+        preClickDialogs: [AXUIElement]
+    ) -> SecondaryDialogOutcome {
+        let startedAt = Date()
+        let initialWindow: TimeInterval
+        if !allow {
+            initialWindow = 0.4
+        } else if expected?.kind == "command" || expected?.kind == "execute" {
+            initialWindow = 0.4
+        } else {
+            initialWindow = 1.0
+        }
+        var deadline = startedAt.addingTimeInterval(initialWindow)
+        let dialogRenderDeadline = startedAt.addingTimeInterval(1.0)
+        var sawUnexpectedDialog = false
+        var sawFailedCancelPress = false
+        while Date() < deadline {
+            let currentMain = GeminiAX.mainWindow(in: application)
+            let candidates = GeminiAX.secondaryDialogCandidates(in: application, mainWindow: currentMain)
+            let newDialogs = candidates.filter { candidate in
+                !preClickDialogs.contains(where: { axSame($0, candidate.element) })
+            }
+            if newDialogs.isEmpty {
                 usleep(50_000)
                 continue
             }
-            guard let button = axFind(sheet, maxDepth: 6, where: { element in
-                buttonMatchesAllowDeny(element, allow: allow, expected: expected)
-            }) else { return }
-            _ = axPress(button)
-            return
+            // Once any new dialog appears, allow up to the full 1.0s window for its buttons to render.
+            if deadline < dialogRenderDeadline {
+                deadline = dialogRenderDeadline
+            }
+            for dialog in newDialogs {
+                if expected?.kind == "folder", dialog.isSheet {
+                    if let button = axFind(dialog.element, maxDepth: 6, where: { element in
+                        buttonMatchesAllowDeny(element, allow: allow, expected: expected)
+                    }) {
+                        if axPress(button) == .success {
+                            return .pressedFolderSheet
+                        }
+                    }
+                    continue
+                }
+                // Defensive fallback for unexpected secondary dialogs (e.g. BundledMcpConsentWindow NSPanel):
+                // NEVER click Connect or any positive button; only press an explicit unique Cancel button.
+                sawUnexpectedDialog = true
+                var buttons: [AXUIElement] = []
+                axFindAll(dialog.element, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
+                if buttons.isEmpty {
+                    continue
+                }
+                let snapshots = buttons.map(buttonSnapshot)
+                if let match = ToolCardMatching.selectUnexpectedDialogCancelButton(buttons: snapshots) {
+                    let err = axPress(buttons[match.index])
+                    if err == .success {
+                        return .defensiveCancelledUnexpectedDialog(viaIdentifier: match.viaIdentifier)
+                    }
+                    sawFailedCancelPress = true
+                }
+            }
+            usleep(50_000)
         }
+        if sawFailedCancelPress {
+            return .unexpectedDialogUntouched
+        }
+        return sawUnexpectedDialog ? .unexpectedDialogCancelNotFound : .none
     }
 
     /// Window-level overlays outside the content pane, excluding the sidebar outline.
@@ -360,20 +732,258 @@ extension LiveGeminiAXDriver {
         }
         var buttons: [AXUIElement] = []
         axFindAll(element, maxDepth: 6, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
-        var allow: AXUIElement?
-        var deny: AXUIElement?
-        for button in buttons {
-            if buttonMatchesAllowDeny(button, allow: true, expected: expected) {
-                allow = button
-            } else if buttonMatchesAllowDeny(button, allow: false, expected: expected) {
-                deny = button
+        let snapshots = buttons.map(buttonSnapshot)
+        let matched = ToolCardMatching.selectBestButtons(buttons: snapshots, expected: expected)
+        let allowIndex = matched.allowIndex
+        let denyIndex = matched.denyIndex
+        let denyPriority = denyIndex.map {
+            ToolCardMatching.matchPriority(button: snapshots[$0], allow: false, expected: expected)
+        }
+        // For host-level consent cards, allow inline deny even if the allow button label localized differently,
+        // provided the deny button matched with high confidence (priority >= 3).
+        let allowHostDenyOnly = expected?.isHostLevelConsent == true && denyIndex != nil && (denyPriority ?? 0) >= 3
+        guard allowHostDenyOnly || (allowIndex != nil && denyIndex != nil) else {
+            return nil
+        }
+        let allow = allowIndex.map { buttons[$0] }
+        let deny = denyIndex.map { buttons[$0] }
+        let allowSnapshot = allowIndex.map { snapshots[$0] }
+        let denySnapshot = denyIndex.map { snapshots[$0] }
+        let text = GeminiUICatalog.stripUnicodeBidiFormatting(approvalText(element, depth: 0))
+        guard let request = ToolCardMatching.resolveCardRequest(
+            text: text,
+            expected: expected,
+            fallbackParse: { ToolConfirmation.parseApproval($0) ?? self.overlayConsentRequest($0) }
+        ) else {
+            return nil
+        }
+        return ToolCard(
+            request: request,
+            allow: allow,
+            deny: deny,
+            anchor: element,
+            allowButtonID: allowSnapshot.flatMap { $0.identifier.isEmpty ? nil : $0.identifier },
+            denyButtonID: denySnapshot.flatMap { $0.identifier.isEmpty ? nil : $0.identifier },
+            allowMatchPriority: allowSnapshot.map { ToolCardMatching.matchPriority(button: $0, allow: true, expected: expected) },
+            denyMatchPriority: denyPriority,
+            denyButtonTextEmpty: denySnapshot.map { !$0.hasTitleOrDescription } ?? false
+        )
+    }
+
+    private func buttonSnapshot(_ button: AXUIElement) -> ToolCardMatching.ButtonSnapshot {
+        let base = ToolCardMatching.ButtonSnapshot(
+            identifier: axString(button, "AXIdentifier"),
+            title: axString(button, kAXTitleAttribute),
+            description: axString(button, kAXDescriptionAttribute),
+            help: axString(button, "AXHelp")
+        )
+        guard !base.hasTitleOrDescription else {
+            return base
+        }
+        var staticTexts: [AXUIElement] = []
+        axFindAll(
+            button,
+            maxDepth: 3,
+            where: { axString($0, kAXRoleAttribute) == "AXStaticText" },
+            into: &staticTexts
+        )
+        var childTexts: [String] = []
+        for node in staticTexts {
+            for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+                let value = axString(node, attr).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty {
+                    childTexts.append(value)
+                }
             }
         }
-        guard allow != nil, deny != nil else { return nil }
+        return ToolCardMatching.applyChildTextFallback(to: base, childTexts: childTexts)
+    }
+
+    func probePostClickStateImpl(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
+        guard let application = GeminiAX.runningApplication(),
+              let (axApp, window) = cachedWindow(for: application) else {
+            return nil
+        }
+        guard chatUUID.isEmpty || activeChatMatchesForExport(chatUUID, in: window) else {
+            return nil
+        }
+        let baselineDialogs = preClickDialogs(for: chatUUID)
+        var secondaryOutcome: SecondaryDialogOutcome = .none
+        let candidates = GeminiAX.secondaryDialogCandidates(in: axApp, mainWindow: window)
+        let newDialogs = candidates.filter { candidate in
+            !baselineDialogs.contains(where: { axSame($0, candidate.element) })
+        }
+        if !newDialogs.isEmpty {
+            var sawUnexpectedDialog = false
+            var sawFailedCancelPress = false
+            for dialog in newDialogs {
+                if expected.kind == "folder", dialog.isSheet { continue }
+                sawUnexpectedDialog = true
+                var buttons: [AXUIElement] = []
+                axFindAll(dialog.element, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
+                if buttons.isEmpty { continue }
+                let snapshots = buttons.map(buttonSnapshot)
+                if let match = ToolCardMatching.selectUnexpectedDialogCancelButton(buttons: snapshots) {
+                    let pressErr = preservingFocus("probePostClickCancel", settleMs: 40) {
+                        axPress(buttons[match.index])
+                    }
+                    if pressErr == .success {
+                        secondaryOutcome = .defensiveCancelledUnexpectedDialog(viaIdentifier: match.viaIdentifier)
+                        break
+                    }
+                    sawFailedCancelPress = true
+                }
+            }
+            if secondaryOutcome == .none, sawUnexpectedDialog {
+                secondaryOutcome = sawFailedCancelPress ? .unexpectedDialogUntouched : .unexpectedDialogCancelNotFound
+            }
+        }
+
+        let sidebar = cachedSidebarContainer(in: window)
+        let content = cachedContentContainer(in: window)
+        let stopVisibleAX = findStopFast(in: window, content: content) != nil
+
+        let overlaySkip = ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
+        let contentSkip = ToolCardTraversal.contentScanSkip(content: content, sidebar: sidebar)
+        var found: [ToolCard] = []
+        if let sheet = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
+            collectCards(sheet, depth: 0, skip: overlaySkip, expected: expected, into: &found)
+        }
+        if found.isEmpty {
+            collectCards(content, depth: 0, skip: contentSkip, expected: expected, into: &found)
+            if !axSame(content, window) {
+                collectWindowOverlayCards(window, sidebar: sidebar, skip: overlaySkip, expected: expected, into: &found)
+            }
+        }
+        let selected = selectToolCard(from: found, expected: expected)
+        let cardState: PostClickCardState
+        if let selected {
+            let denyEnabled = selected.deny.map { axBool($0, kAXEnabledAttribute) != false }
+            var cardButtons: [AXUIElement] = []
+            axFindAll(selected.anchor, maxDepth: 6, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &cardButtons)
+            var buttonLabels: [String] = []
+            if let denyButton = selected.deny {
+                let snap = buttonSnapshot(denyButton)
+                buttonLabels.append(contentsOf: [snap.title, snap.description, snap.help])
+            }
+            for btn in cardButtons {
+                if let denyButton = selected.deny, axSame(btn, denyButton) { continue }
+                let snap = buttonSnapshot(btn)
+                buttonLabels.append(contentsOf: [snap.title, snap.description, snap.help])
+            }
+            cardState = ToolCardMatching.classifyPostClickCardState(
+                hasCard: true,
+                denyEnabled: denyEnabled,
+                buttonLabels: buttonLabels
+            )
+        } else {
+            cardState = probeResidualPostClickCardState(
+                window: window,
+                content: content,
+                overlaySkip: overlaySkip,
+                contentSkip: contentSkip,
+                expected: expected
+            ) ?? .gone
+        }
+        return PostClickAXProbe(
+            cardState: cardState,
+            stopVisibleAX: stopVisibleAX,
+            secondaryDialogOutcome: secondaryOutcome,
+            secondaryChecked: true
+        )
+    }
+
+    /// Lightweight post-click-only residual card scan. Gemini may remove the Allow button
+    /// after a deny and leave only a disabled or exact "Declined"/"已拒绝" button (often
+    /// without an AXIdentifier). Pre-click gating (`collectCards` / `card(from:)`) is
+    /// intentionally untouched.
+    private func probeResidualPostClickCardState(
+        window: AXUIElement,
+        content: AXUIElement,
+        overlaySkip: [AXUIElement],
+        contentSkip: [AXUIElement],
+        expected: ApprovalRequest
+    ) -> PostClickCardState? {
+        var states: [PostClickCardState] = []
+        if let sheet = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
+            collectResidualPostClickCardStates(sheet, depth: 0, skip: overlaySkip, expected: expected, into: &states)
+        }
+        if states.isEmpty {
+            // Skip the content root itself so unrelated disabled chrome buttons never look like a card.
+            for child in axChildren(content) {
+                collectResidualPostClickCardStates(child, depth: 0, skip: contentSkip, expected: expected, into: &states)
+            }
+            if !axSame(content, window) {
+                for child in axChildren(window) {
+                    if overlaySkip.contains(where: { axSame(child, $0) }) { continue }
+                    let role = axString(child, kAXRoleAttribute)
+                    if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { continue }
+                    if role == "AXDialog" || role == "AXPopover" || role == "AXSheet" || role == "AXGroup" {
+                        collectResidualPostClickCardStates(child, depth: 0, skip: overlaySkip, expected: expected, into: &states)
+                    }
+                }
+            }
+        }
+        return states.first
+    }
+
+    private func collectResidualPostClickCardStates(
+        _ element: AXUIElement,
+        depth: Int,
+        skip: [AXUIElement],
+        expected: ApprovalRequest,
+        into found: inout [PostClickCardState]
+    ) {
+        if depth > 24 { return }
+        for skipped in skip where axSame(element, skipped) { return }
+        let role = axString(element, kAXRoleAttribute)
+        if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return }
+        var nested = false
+        for child in axChildren(element) {
+            let before = found.count
+            collectResidualPostClickCardStates(child, depth: depth + 1, skip: skip, expected: expected, into: &found)
+            if found.count > before { nested = true }
+        }
+        if nested { return }
+        if let state = residualPostClickCardState(from: element, expected: expected) {
+            found.append(state)
+        }
+    }
+
+    private func residualPostClickCardState(
+        from element: AXUIElement,
+        expected: ApprovalRequest
+    ) -> PostClickCardState? {
+        let role = axString(element, kAXRoleAttribute)
+        guard role == "AXGroup" || role == "AXSheet" || role == "AXDialog" || role == "AXPopover" else {
+            return nil
+        }
+        var buttons: [AXUIElement] = []
+        axFindAll(element, maxDepth: 6, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
+        guard !buttons.isEmpty else { return nil }
+        var labels: [String] = []
+        var enabledStates: [Bool] = []
+        for button in buttons {
+            let snap = buttonSnapshot(button)
+            labels.append(contentsOf: [snap.title, snap.description, snap.help])
+            enabledStates.append(axBool(button, kAXEnabledAttribute) != false)
+        }
+        guard let state = ToolCardMatching.residualPostClickCardState(
+            buttonLabels: labels,
+            buttonEnabledStates: enabledStates
+        ) else {
+            return nil
+        }
+        // Only treat it as our residual card when the container still names the expected request.
         let text = GeminiUICatalog.stripUnicodeBidiFormatting(approvalText(element, depth: 0))
-        let request = ToolConfirmation.parseApproval(text) ?? overlayConsentRequest(text)
-        guard let request else { return nil }
-        return ToolCard(request: request, allow: allow, deny: deny, anchor: element)
+        guard let request = ToolCardMatching.resolveCardRequest(
+            text: text,
+            expected: expected,
+            fallbackParse: { ToolConfirmation.parseApproval($0) ?? self.overlayConsentRequest($0) }
+        ), requestMatchesExpected(request, expected: expected) else {
+            return nil
+        }
+        return state
     }
 
     private func buttonMatchesAllowDeny(
@@ -381,26 +991,7 @@ extension LiveGeminiAXDriver {
         allow: Bool,
         expected: ApprovalRequest?
     ) -> Bool {
-        let identifier = axString(button, "AXIdentifier")
-        let title = axString(button, kAXTitleAttribute)
-        let description = axString(button, kAXDescriptionAttribute)
-        let help = axString(button, "AXHelp")
-        let strippedTitle = GeminiUICatalog.stripButtonShortcut(title)
-        let strippedDescription = GeminiUICatalog.stripButtonShortcut(description)
-        let strippedHelp = GeminiUICatalog.stripButtonShortcut(help)
-        if allow, let label = expected?.allowLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-            if strippedTitle == label || strippedDescription == label || strippedHelp == label {
-                return true
-            }
-        }
-        if !allow, let label = expected?.denyLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-            if strippedTitle == label || strippedDescription == label || strippedHelp == label {
-                return true
-            }
-        }
-        return allow
-            ? ToolConfirmation.isAllow(id: identifier, title: title, description: description)
-            : ToolConfirmation.isDeny(id: identifier, title: title, description: description)
+        ToolCardMatching.matchPriority(button: buttonSnapshot(button), allow: allow, expected: expected) > 0
     }
 
     private func selectToolCard(from found: [ToolCard], expected: ApprovalRequest?) -> ToolCard? {

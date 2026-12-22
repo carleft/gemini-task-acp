@@ -264,9 +264,19 @@ struct DecodedChatMessage: Equatable {
     }
 
     /// Non-nil only while this row is blocked on a user decision for the latest action card.
+    var activeToolConsentBlock: Bool {
+        ToolConsentBlockState.isActive(
+            hasToolConsentBlock: hasToolConsentBlock,
+            goalStatus: latestGoalStatus,
+            remyTaskComplete: remyTaskComplete,
+            wasStopped: wasStopped,
+            isComplete: completenessState == .complete
+        )
+    }
+
     var pendingActionCard: DecodedActionCard? {
         guard !actionCards.isEmpty else { return nil }
-        let blocked = latestGoalStatus == .blocked || hasToolConsentBlock
+        let blocked = latestGoalStatus == .blocked || activeToolConsentBlock
         guard blocked, !remyTaskComplete, !wasStopped else { return nil }
         return actionCards.last
     }
@@ -304,7 +314,7 @@ struct DecodedChatMessage: Equatable {
         if completenessState == .partial || segmentType == .partial {
             return .streaming
         }
-        if waitingForUserFromDB || hasToolConsentBlock {
+        if waitingForUserFromDB || activeToolConsentBlock {
             return .streaming
         }
         if latestGoalStatus == .running || latestGoalStatus == .blocked {
@@ -346,6 +356,25 @@ struct ChatMessageDecodeLimits: Equatable {
     var maxTopLevelFields: Int = 65_536
     var maxDecodedRemyInstances: Int = 8_192
     var maxToolCalls: Int = DecodedMediaSupport.maxToolCallsPerRow
+    var decodeF13Consent: Bool = RuntimeConfig.decodeF13Consent()
 
-    static let `default` = ChatMessageDecodeLimits()
+    static var `default`: ChatMessageDecodeLimits { ChatMessageDecodeLimits() }
+}
+
+/// Shared active-state rule for `BlockNode.f13` (`ToolConsentBlock`).
+/// Historical `f13` blocks stay persisted in DB rows after Allow/Reject/completion/stop,
+/// so running, done, stopped, or task-complete states release it.
+enum ToolConsentBlockState {
+    static func isActive(
+        hasToolConsentBlock: Bool,
+        goalStatus: RemyGoalStatus,
+        remyTaskComplete: Bool,
+        wasStopped: Bool,
+        isComplete: Bool
+    ) -> Bool {
+        _ = isComplete
+        guard hasToolConsentBlock, !remyTaskComplete, !wasStopped else { return false }
+        if goalStatus == .running || goalStatus == .done { return false }
+        return true
+    }
 }
