@@ -144,6 +144,15 @@ struct TurnSubmissionCoordinator {
             writeTurnLog: false
         )
         if control.isCancelled() {
+            let persistedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !persistedChatUUID.isEmpty {
+                let now = Date().timeIntervalSince1970
+                sessions.mutate(stored.sessionId) { record in
+                    record.chatUUID = persistedChatUUID
+                    record.updatedAt = now
+                    record.closedAt = nil
+                }
+            }
             _ = driver.stopConversation(chatUUID: chatUUID)
             turnLog.layer("engine", turnId: turnId, obsSeq: 0, event: "cancel", fields: "because=client")
             trace.recordEngineEvent(event: "cancel", obsSeq: 0, reason: "client")
@@ -157,6 +166,7 @@ struct TurnSubmissionCoordinator {
         stored.chatUUID = chatUUID
         stored.turnCount += 1
         stored.updatedAt = now
+        stored.closedAt = nil
         if stored.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             stored.title = selected.extractPromptSummary(text, limit: 24)
         }

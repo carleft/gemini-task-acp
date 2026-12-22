@@ -209,7 +209,8 @@ extension LiveGeminiAXDriver {
     func findConversation(
         _ chatUUID: String,
         application: AXUIElement,
-        deadline: CFAbsoluteTime? = nil
+        deadline: CFAbsoluteTime? = nil,
+        requireVisibleRow: Bool = false
     ) -> ScrollSearch {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let locate = resolveLocateContext(chatUUID)
@@ -248,18 +249,28 @@ extension LiveGeminiAXDriver {
             return result
         }
         result.sidebarWasCollapsed = isSidebarCollapsed(window)
+        var initialVisibleChecked = false
+        var initialVisible: AXUIElement?
         if isSelectedChat(
             candidateIDs: locate.candidateIDs,
             in: window,
             preferredChatUUID: locate.chatUUID
         ) {
-            result.item = sidebarButton(window, candidateIDs: locate.candidateIDs)
-                ?? cache.selectedSidebarButton
-            result.alreadySelected = true
-            result.hitTier = "selected"
-            return result
+            initialVisible = sidebarButton(window, candidateIDs: locate.candidateIDs)
+            initialVisibleChecked = true
+            if SidebarLocate.shouldAcceptSelectedFastPath(
+                hasVisibleButton: initialVisible != nil,
+                requireVisibleRow: requireVisibleRow
+            ) {
+                result.item = initialVisible ?? cache.selectedSidebarButton
+                result.alreadySelected = true
+                result.hitTier = "selected"
+                return result
+            }
         }
-        if let visible = sidebarButton(window, candidateIDs: locate.candidateIDs) {
+        if let visible = initialVisibleChecked
+            ? initialVisible
+            : sidebarButton(window, candidateIDs: locate.candidateIDs) {
             result.item = visible
             result.before = sidebarScroll(window)
             result.hitTier = "visible"
@@ -279,18 +290,28 @@ extension LiveGeminiAXDriver {
                 window = current
                 updateCachedWindow(current)
             }
+            var expandedVisibleChecked = false
+            var expandedVisible: AXUIElement?
             if isSelectedChat(
                 candidateIDs: locate.candidateIDs,
                 in: window,
                 preferredChatUUID: locate.chatUUID
             ) {
-                result.item = sidebarButton(window, candidateIDs: locate.candidateIDs)
-                    ?? cache.selectedSidebarButton
-                result.alreadySelected = true
-                result.hitTier = "expanded"
-                return result
+                expandedVisible = sidebarButton(window, candidateIDs: locate.candidateIDs)
+                expandedVisibleChecked = true
+                if SidebarLocate.shouldAcceptSelectedFastPath(
+                    hasVisibleButton: expandedVisible != nil,
+                    requireVisibleRow: requireVisibleRow
+                ) {
+                    result.item = expandedVisible ?? cache.selectedSidebarButton
+                    result.alreadySelected = true
+                    result.hitTier = "expanded"
+                    return result
+                }
             }
-            if let visible = sidebarButton(window, candidateIDs: locate.candidateIDs) {
+            if let visible = expandedVisibleChecked
+                ? expandedVisible
+                : sidebarButton(window, candidateIDs: locate.candidateIDs) {
                 result.item = visible
                 result.before = sidebarScroll(window)
                 result.hitTier = "expanded"
@@ -323,7 +344,7 @@ extension LiveGeminiAXDriver {
                 candidateIDs: locate.candidateIDs,
                 keyword: title,
                 deadline: deadline
-            ) {
+            ), (!requireVisibleRow || jumped.item != nil) {
                 result.item = jumped.item
                 result.switchedViaSearch = jumped.switched
                 result.alreadySelected = jumped.switched

@@ -12,6 +12,7 @@ final class SidebarLocateTests {
         try testSessionStoreTitleLookup()
         try testSessionStoreTitleDeterminism()
         try testChatExistsTreatsPlaceholderRowsAsPresent()
+        testRequireVisibleRowRejectsCollapsedOrHiddenSelectedCache()
     }
 
     func testSidebarRankOrderingAndPlaceholders() throws {
@@ -322,6 +323,13 @@ final class SidebarLocateTests {
         let placeholder = try reader.sidebarRank(matching: "c_placeholder")
         XCTAssertNil(placeholder?.rank)
         XCTAssertEqual(placeholder?.zOpt, 1 as Int?)
+    }
+
+    func testRequireVisibleRowRejectsCollapsedOrHiddenSelectedCache() {
+        XCTAssertFalse(SidebarLocate.shouldAcceptSelectedFastPath(hasVisibleButton: false, requireVisibleRow: true))
+        XCTAssertTrue(SidebarLocate.shouldAcceptSelectedFastPath(hasVisibleButton: true, requireVisibleRow: true))
+        XCTAssertTrue(SidebarLocate.shouldAcceptSelectedFastPath(hasVisibleButton: false, requireVisibleRow: false))
+        XCTAssertTrue(SidebarLocate.shouldAcceptSelectedFastPath(hasVisibleButton: true, requireVisibleRow: false))
     }
 
     private func assertNoSkippedGaps(_ values: [Double], maxGap: Double) {
