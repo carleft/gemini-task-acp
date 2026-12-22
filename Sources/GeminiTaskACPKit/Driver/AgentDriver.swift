@@ -4,8 +4,14 @@ protocol AgentDriver: AnyObject {
     var pollInterval: TimeInterval { get }
     var fastPollInterval: TimeInterval { get }
     func health() -> EnvironmentReport
-    /// The model currently selected in Gemini (read from plist / cache; never presses Next Model).
+    /// The model currently selected in Gemini (read-only AX / short cache; never presses Next Model).
     func currentModelName() -> String?
+    /// Non-interactive DB lookup of the latest valid observed model for `chatUUID` (or globally if nil).
+    /// When `allowFallback` is `false`, only the newest assistant row for `chatUUID` is inspected
+    /// (returns `nil` instead of scanning older rows if the newest row has no valid observed model).
+    func latestModelName(chatUUID: String?, allowFallback: Bool) -> String?
+    /// Non-interactive DB lookup of deduplicated recent switchable assistant model names.
+    func recentModelNames(limit: Int) -> [String]
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String, attachments: [PromptAttachment]) throws -> String
     func observation(chatUUID: String) -> TurnObservation
@@ -47,6 +53,21 @@ protocol AgentDriver: AnyObject {
 }
 
 extension AgentDriver {
+    func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? {
+        _ = chatUUID
+        _ = allowFallback
+        return nil
+    }
+
+    func latestModelName(chatUUID: String?) -> String? {
+        latestModelName(chatUUID: chatUUID, allowFallback: true)
+    }
+
+    func recentModelNames(limit: Int) -> [String] {
+        _ = limit
+        return []
+    }
+
     func setKeychainInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?) {
         _ = handler
     }

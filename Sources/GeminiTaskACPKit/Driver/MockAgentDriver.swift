@@ -18,6 +18,7 @@ final class MockAgentDriver: AgentDriver {
     private var keychainInteractionHandler: ((KeychainInteractionPhase) -> Void)?
     private(set) var observationError: String?
     private(set) var submissions: [(mountDir: String, prompt: String)] = []
+    private(set) var submittedModels: [String] = []
     private(set) var submittedAttachments: [[PromptAttachment]] = []
 
     func recordedSubmittedAttachments() -> [[PromptAttachment]] {
@@ -25,7 +26,22 @@ final class MockAgentDriver: AgentDriver {
         defer { lock.unlock() }
         return submittedAttachments
     }
+
+    func recordedSubmittedModels() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return submittedModels
+    }
+    private enum MockStrictModelOverride {
+        case none
+        case value(String)
+    }
+
     private var mockCurrentModel: String? = "Neon"
+    private var mockGlobalLatestModel: String? = nil
+    private var mockLatestModelsByChat: [String: String] = [:]
+    private var mockStrictLatestModelsByChat: [String: MockStrictModelOverride] = [:]
+    private var mockRecentModels: [String] = []
 
     func health() -> EnvironmentReport {
         var report = EnvironmentReport()
@@ -55,6 +71,60 @@ final class MockAgentDriver: AgentDriver {
         lock.unlock()
     }
 
+    func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let clean = RuntimeConfig.cleaned(chatUUID) {
+            if !allowFallback, let override = mockStrictLatestModelsByChat[clean] {
+                switch override {
+                case .none: return nil
+                case .value(let model): return model
+                }
+            }
+            return mockLatestModelsByChat[clean]
+        }
+        return mockGlobalLatestModel
+    }
+
+    func setMockLatestModel(_ model: String?, forChatUUID chatUUID: String? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let clean = RuntimeConfig.cleaned(chatUUID) {
+            mockStrictLatestModelsByChat.removeValue(forKey: clean)
+            if let model {
+                mockLatestModelsByChat[clean] = model
+            } else {
+                mockLatestModelsByChat.removeValue(forKey: clean)
+            }
+        } else {
+            mockGlobalLatestModel = model
+        }
+    }
+
+    func setMockStrictLatestModel(_ model: String?, forChatUUID chatUUID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let clean = RuntimeConfig.cleaned(chatUUID) else { return }
+        if let model {
+            mockStrictLatestModelsByChat[clean] = .value(model)
+        } else {
+            mockStrictLatestModelsByChat[clean] = MockStrictModelOverride.none
+        }
+    }
+
+    func recentModelNames(limit: Int) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard limit > 0 else { return [] }
+        return Array(mockRecentModels.prefix(limit))
+    }
+
+    func setMockRecentModels(_ models: [String]) {
+        lock.lock()
+        mockRecentModels = models
+        lock.unlock()
+    }
+
     func submit(
         existingChatUUID: String,
         mountDir: String,
@@ -65,7 +135,7 @@ final class MockAgentDriver: AgentDriver {
         lock.lock()
         submittedAttachments.append(attachments)
         lock.unlock()
-        return try submitCore(existingChatUUID: existingChatUUID, mountDir: mountDir, prompt: prompt)
+        return try submitCore(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model, prompt: prompt)
     }
 
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
@@ -78,10 +148,11 @@ final class MockAgentDriver: AgentDriver {
         )
     }
 
-    private func submitCore(existingChatUUID: String, mountDir: String, prompt: String) throws -> String {
+    private func submitCore(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
         lock.lock()
         defer { lock.unlock() }
         submissions.append((mountDir: mountDir, prompt: prompt))
+        submittedModels.append(model)
         if existingChatUUID.isEmpty {
             chatUUID = "c_" + String(UUID().uuidString.prefix(8)).lowercased()
         } else {

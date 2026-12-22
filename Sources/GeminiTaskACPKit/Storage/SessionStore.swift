@@ -30,6 +30,7 @@ struct SessionRecord: Codable, Equatable {
     var cwd: String
     var mountDir: String?
     var model: String
+    var requestedModel: String? = nil
     var title: String
     var createdAt: Double
     var updatedAt: Double
@@ -48,6 +49,7 @@ struct SessionRecord: Codable, Equatable {
         cwd: String,
         mountDir: String? = nil,
         model: String,
+        requestedModel: String? = nil,
         title: String,
         createdAt: Double,
         updatedAt: Double,
@@ -61,6 +63,7 @@ struct SessionRecord: Codable, Equatable {
         self.cwd = cwd
         self.mountDir = mountDir
         self.model = model
+        self.requestedModel = RuntimeConfig.cleaned(requestedModel)
         self.title = title
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -77,6 +80,7 @@ struct SessionRecord: Codable, Equatable {
         cwd = try container.decode(String.self, forKey: .cwd)
         mountDir = try container.decodeIfPresent(String.self, forKey: .mountDir)
         model = try container.decode(String.self, forKey: .model)
+        requestedModel = RuntimeConfig.cleaned(try container.decodeIfPresent(String.self, forKey: .requestedModel))
         createdAt = try container.decode(Double.self, forKey: .createdAt)
         updatedAt = try container.decode(Double.self, forKey: .updatedAt)
         turnCount = try container.decode(Int.self, forKey: .turnCount)
@@ -107,6 +111,7 @@ struct SessionRecord: Codable, Equatable {
         try container.encode(cwd, forKey: .cwd)
         try container.encodeIfPresent(mountDir, forKey: .mountDir)
         try container.encode(model, forKey: .model)
+        try container.encodeIfPresent(RuntimeConfig.cleaned(requestedModel), forKey: .requestedModel)
         try container.encode(title, forKey: .title)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)
@@ -122,6 +127,7 @@ struct SessionRecord: Codable, Equatable {
         case cwd
         case mountDir
         case model
+        case requestedModel
         case title
         case createdAt
         case updatedAt
@@ -210,6 +216,7 @@ final class SessionStore {
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return }
         var incoming = record
+        incoming.requestedModel = RuntimeConfig.cleaned(incoming.requestedModel)
         incoming.threadId = RuntimeConfig.cleaned(incoming.threadId)
         if let existing = sessions[record.sessionId] {
             let storedTitle = existing.title.trimmingCharacters(in: .whitespacesAndNewlines)

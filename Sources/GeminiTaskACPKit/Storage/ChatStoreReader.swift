@@ -193,4 +193,8 @@ final class ChatStoreReader {
     func latestEncryptedAssistantRow(chatUUID: String? = nil) throws -> EncryptedAssistantRow? {
         try messageQuery.latestEncryptedAssistantRow(chatUUID: chatUUID)
     }
+
+    func recentEncryptedAssistantRows(chatUUID: String? = nil, limit: Int) throws -> [EncryptedAssistantRow] {
+        try messageQuery.recentEncryptedAssistantRows(chatUUID: chatUUID, limit: limit)
+    }
 }

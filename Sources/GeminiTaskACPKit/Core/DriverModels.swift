@@ -169,5 +169,7 @@ struct DriverError: Error, CustomStringConvertible {
     var message: String
     /// True when the send action was triggered and could not be confirmed, so upper layers must not auto-resend.
     var maybeSent: Bool = false
+    /// True when the requested model is unavailable in Gemini's picker and retrying it would keep failing.
+    var unavailableModel: Bool = false
     var description: String { message }
 }

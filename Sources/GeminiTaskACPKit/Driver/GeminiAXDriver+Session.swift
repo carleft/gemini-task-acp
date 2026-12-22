@@ -190,7 +190,6 @@ extension LiveGeminiAXDriver {
         report.storePath = location.path
         report.replySourceMode = "db"
         report.connectedFolders = FolderAuthResolver.connectedFolders()
-        report.model = ModelCatalog.currentModelFromPlist()
         if !report.accessibilityTrusted {
             report.notes.append("辅助功能未授权，AX 读写会失败。")
         }
@@ -203,6 +202,7 @@ extension LiveGeminiAXDriver {
                 report.geminiSignedIn = false
                 report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
             }
+            report.model = decryptor.latestModelName(chatUUID: nil, allowInteraction: false)
             report.storeReadable = readableStore(location.path, into: &report)
             return report
         }
@@ -210,9 +210,7 @@ extension LiveGeminiAXDriver {
         let application = GeminiAX.applicationElement(pid: app.processIdentifier)
         if let window = GeminiAX.mainWindow(in: application) {
             report.mainWindow = true
-            if report.model == nil {
-                report.model = readModelName(window: window)
-            }
+            report.model = RuntimeConfig.cleaned(readModelName(window: window))
             if signInScreenVisible(application: application, window: window) {
                 report.geminiSignedIn = false
                 report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
@@ -229,6 +227,9 @@ extension LiveGeminiAXDriver {
             report.notes.append(reason)
         } else {
             report.notes.append("Gemini 在运行，但没有可读的标准主窗口。")
+        }
+        if report.model == nil {
+            report.model = decryptor.latestModelName(chatUUID: nil, allowInteraction: false)
         }
         report.storeReadable = readableStore(location.path, into: &report)
         if report.connectedFolders.isEmpty {
@@ -553,34 +554,15 @@ extension LiveGeminiAXDriver {
     private func selectModelIfNeededImpl(application: AXUIElement, window: AXUIElement, target: String) throws {
         guard ModelCatalog.shouldDriveModelPicker(target) else { return }
         let now = CFAbsoluteTimeGetCurrent()
-        let cacheAge = now - cache.cachedModelAt
-        let cachedCurrent = cacheAge < 5 ? cache.cachedModelName : nil
-        let plistCurrent = ModelCatalog.currentModelFromPlist()
-        guard ModelCatalog.isKnownGeminiModel(target, currentModel: cachedCurrent ?? plistCurrent) else {
-            return
-        }
-        // Read the actual UI label first. The plist flushes lazily after a manual model
-        // switch, so it must never be the sole reason to skip a requested switch.
-        let uiCurrent = readModelName(window: window)
-        if let uiCurrent = RuntimeConfig.cleaned(uiCurrent) {
+        let uiCurrent = RuntimeConfig.cleaned(readModelName(window: window))
+        if let uiCurrent {
             cache.cachedModelName = uiCurrent
             cache.cachedModelAt = now
+            if ModelCatalog.modelMatches(uiCurrent, target) {
+                return
+            }
         }
-        if ModelCatalog.shouldSkipModelSwitch(
-            target: target,
-            uiModel: uiCurrent,
-            plistModel: plistCurrent,
-            cachedModel: cachedCurrent,
-            cachedAge: cacheAge
-        ) {
-            return
-        }
-        let initialSeen = ModelCatalog.resolvedCurrentModelForSwitch(
-            uiModel: uiCurrent,
-            plistModel: plistCurrent,
-            cachedModel: cachedCurrent,
-            cachedAge: cacheAge
-        ) ?? ""
+        let initialSeen = uiCurrent ?? ""
         guard axAttr(application, kAXMenuBarAttribute) != nil else {
             throw DriverError(message: "没有菜单栏，不能切换模型")
         }
@@ -612,9 +594,9 @@ extension LiveGeminiAXDriver {
                 cache.composerContainer = nil
                 return
             }
-            if seen == initialSeen { break }
+            if !initialSeen.isEmpty && seen == initialSeen { break }
         }
-        throw DriverError(message: "模型选择器里没有「\(target)」，当前是「\(seen)」")
+        throw DriverError(message: "模型选择器里没有「\(target)」，当前是「\(seen)」", unavailableModel: true)
     }
     static let modelLabelAttributes: CFArray = [
         kAXDescriptionAttribute,
