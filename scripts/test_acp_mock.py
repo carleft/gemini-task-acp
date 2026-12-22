@@ -169,9 +169,13 @@ def assert_chunks(updates, require_thought=False):
                 "agent_thought_chunk",
                 "tool_call",
                 "tool_call_update",
+                "config_option_update",
             ),
             message,
         )
+        if session_update == "config_option_update":
+            check(isinstance(update.get("configOptions"), list), message)
+            continue
         if session_update in ("tool_call", "tool_call_update"):
             check(isinstance(update.get("toolCallId"), str) and update["toolCallId"], message)
             check(isinstance(update.get("title"), str) and update["title"], message)
@@ -308,7 +312,7 @@ def decide_folder(server, message, kind, counter):
     return True
 
 
-def assert_model_config(result):
+def assert_model_config(result, expected_models=None):
     options = result["configOptions"]
     model_option = next(item for item in options if item.get("category") == "model")
     check(model_option["id"] == "model", result)
@@ -318,6 +322,11 @@ def assert_model_config(result):
     models = result["models"]
     check(models["currentModelId"] == model_option["currentValue"], result)
     check(models["availableModels"], result)
+    if expected_models is not None:
+        model_ids = [item["modelId"] for item in models["availableModels"]]
+        option_values = [item["value"] for item in model_option["options"]]
+        check(model_ids == expected_models, result)
+        check(option_values == expected_models, result)
     return model_option
 
 
@@ -329,10 +338,14 @@ def main():
         authorized = os.path.realpath(auth.name)
         plist_path = os.path.join(plist_dir.name, "Gemini.plist")
         with open(plist_path, "wb") as handle:
-            plistlib.dump({"test_connected_folders": [authorized]}, handle)
+            plistlib.dump({
+                "test_connected_folders": [authorized],
+                "user9_com.google.Gemini.seenNewModelBadgeIDs": ["Neon4p0", "Helium4p0"],
+            }, handle)
         shared_env = {
             "GEMINI_TASK_ACP_PLIST": plist_path,
             "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_MODELS": None,
         }
         server = Server(extra_env=shared_env)
         try:
@@ -379,15 +392,15 @@ def run_protocol(server, authorized):
     probed = server.request("session/new", {"cwd": "/tmp", "mcpServers": []}, 3)
     probe_id = probed["result"]["sessionId"]
     check(isinstance(probe_id, str) and probe_id, probed)
-    assert_model_config(probed["result"])
+    assert_model_config(probed["result"], expected_models=["Neon", "Helium"])
 
     switched = server.request("session/set_config_option", {
         "sessionId": probe_id,
         "configId": "model",
-        "value": "Hydrogen",
+        "value": "Helium",
     }, 4)
-    current = assert_model_config(switched["result"])
-    check(current["currentValue"] == "Hydrogen", switched)
+    current = assert_model_config(switched["result"], expected_models=["Helium", "Neon"])
+    check(current["currentValue"] == "Helium", switched)
 
     unlisted = server.request("session/prompt", {
         "sessionId": probe_id,
@@ -399,7 +412,7 @@ def run_protocol(server, authorized):
     created = server.request("session/new", {"cwd": authorized, "mcpServers": []}, 6)
     session_id = created["result"]["sessionId"]
     check(isinstance(session_id, str) and session_id, created)
-    assert_model_config(created["result"])
+    assert_model_config(created["result"], expected_models=["Neon", "Helium"])
 
     server.send({
         "id": 7,

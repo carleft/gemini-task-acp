@@ -375,6 +375,64 @@ struct ChatStoreMessageQuery {
         )
     }
 
+    func recentEncryptedAssistantRows(chatUUID: String? = nil, limit: Int) throws -> [EncryptedAssistantRow] {
+        let capped = max(1, min(limit, 256))
+        let columns = """
+        SELECT Z_PK, IFNULL(Z_OPT, 0), IFNULL(ZMESSAGEINDEX, 0), IFNULL(ZBYTESIZE, 0),
+               IFNULL(ZMESSAGEUUID, ''), IFNULL(ZHASTASKARTIFACTS, 0), ZENCRYPTEDPROTOBYTES,
+               IFNULL(ZCHATUUID, ''), IFNULL(ZISUSERTURN, 0)
+        FROM ZCHATMESSAGESTOREDMODEL
+        """
+        let cleanChat = RuntimeConfig.cleaned(chatUUID)
+        let sql: String
+        if cleanChat != nil {
+            sql = columns + """
+
+            WHERE ZCHATUUID = ?1 AND ZISUSERTURN = 0
+              AND ZENCRYPTEDPROTOBYTES IS NOT NULL AND length(ZENCRYPTEDPROTOBYTES) > 0
+            ORDER BY ZMESSAGEINDEX DESC, Z_PK DESC
+            LIMIT ?2
+            """
+        } else {
+            sql = columns + """
+
+            WHERE ZISUSERTURN = 0
+              AND ZENCRYPTEDPROTOBYTES IS NOT NULL AND length(ZENCRYPTEDPROTOBYTES) > 0
+            ORDER BY Z_PK DESC
+            LIMIT ?1
+            """
+        }
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        if let cleanChat {
+            sqlite.bind(cleanChat, to: statement, at: 1)
+            sqlite.bindInt(capped, to: statement, at: 2)
+        } else {
+            sqlite.bindInt(capped, to: statement, at: 1)
+        }
+        var rows: [EncryptedAssistantRow] = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else {
+                throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+            }
+            guard let blob = sqlite.columnBlob(statement, 6), !blob.isEmpty else { continue }
+            rows.append(EncryptedAssistantRow(
+                pk: sqlite.columnInt64(statement, 0),
+                opt: sqlite.columnInt(statement, 1),
+                messageIndex: sqlite.columnInt(statement, 2),
+                byteSize: sqlite.columnInt(statement, 3),
+                messageUUID: sqlite.columnText(statement, 4),
+                hasTaskArtifacts: sqlite.columnInt(statement, 5) != 0,
+                encryptedBytes: blob,
+                chatUUID: sqlite.columnText(statement, 7),
+                isUser: sqlite.columnInt(statement, 8) != 0
+            ))
+        }
+        return rows
+    }
+
     private func prepare(_ sql: String) throws -> OpaquePointer? {
         do {
             return try sqlite.prepare(sql)

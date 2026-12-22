@@ -11,7 +11,18 @@ final class AcpServerTests {
         testNewEnvPrefixWins()
         testTurnTimeoutAndErrorGraceConfiguration()
         testModelCatalogOrderAndOverride()
-        try testNewAndResumeReturnStaticCatalogWithoutPrewarm()
+        try testNewAndResumeDynamicDiscoveryWithoutPrewarm()
+        try testSessionServerPropagatesRuntimeEnvironmentToModelCatalog()
+        try testSessionNewAndResumeObservedModelFallbackChain()
+        try testRequestedModelVsObservedModelAndTurnSubmission()
+        try testPostTurnDBModelSyncEmitsConfigOptionUpdate()
+        try testPostTurnSyncDoesNotFallBackToEarlierRowWhileResumeDoes()
+        try testSessionNewRejectsPlaceholderAndExternalModelParams()
+        try testSessionResumeFullFallbackChain()
+        try testModelSwitchDuringActiveTurnPreservedForNextTurn()
+        try testConcurrentModelSwitchForQueuedCrossSessionTurnUsesFreshStore()
+        try testSetModelRejectsUnknownAndClearsUnavailableModelOnFailure()
+        try testFailedTurnSyncsObservedModelAndEmptyRecentDBNotCached()
         testAcpNegotiationAndPromptText()
         testPermissionDecision()
         testDoctorReportsSignedOutState()
@@ -285,27 +296,50 @@ final class AcpServerTests {
     }
 
     func testModelCatalogOrderAndOverride() {
-        XCTAssertEqual(ModelCatalog.names(current: "Neon", environment: [:]), ["Neon", "Hydrogen"])
-        XCTAssertEqual(ModelCatalog.names(current: "Hydrogen", environment: [:]), ["Hydrogen", "Neon"])
-        XCTAssertEqual(ModelCatalog.names(current: "Fast", environment: [:]), ["Fast", "Neon", "Hydrogen"])
+        // Zero hardcoded built-in models when no dynamic sources or env override are provided.
+        XCTAssertEqual(ModelCatalog.availableNames(current: nil, environment: [:]), [])
+        XCTAssertEqual(ModelCatalog.availableNames(current: "default", environment: [:]), [])
+        XCTAssertEqual(ModelCatalog.availableNames(current: "Auto", environment: [:]), [])
         XCTAssertEqual(
-            ModelCatalog.names(current: "Neon", environment: ["GEMINI_TASK_ACP_MODELS": "Flash, Neon, flash"]),
+            ModelCatalog.availableNames(
+                current: "Neon",
+                recentDBModels: ["Helium", "Auto", "neon", "gpt-5"],
+                badgeModels: ["Argon", "Helium"],
+                environment: [:]
+            ),
+            ["Neon", "Helium", "Argon"]
+        )
+        // Explicit GEMINI_TASK_ACP_MODELS overrides DB/badge discovery.
+        XCTAssertEqual(
+            ModelCatalog.availableNames(
+                current: "Neon",
+                recentDBModels: ["IgnoredDB"],
+                badgeModels: ["IgnoredBadge"],
+                environment: ["GEMINI_TASK_ACP_MODELS": "Flash, Neon, flash, Auto, gpt-5"]
+            ),
             ["Neon", "Flash"]
         )
         XCTAssertEqual(
-            ModelCatalog.names(current: nil, environment: ["GEMINI_TASK_ACP_MODELS": "Pro"]),
+            ModelCatalog.availableNames(current: nil, environment: ["GEMINI_TASK_ACP_MODELS": "Pro"]),
             ["Pro"]
         )
-        let state = ModelCatalog.state(selected: "Hydrogen", environment: [:])
-        let option = state.configOptions[0]
-        XCTAssertEqual(option["id"] as? String, "model")
-        XCTAssertEqual(option["category"] as? String, "model")
-        XCTAssertEqual(option["type"] as? String, "select")
-        XCTAssertEqual(option["currentValue"] as? String, "Hydrogen")
-        XCTAssertEqual(state.models["currentModelId"] as? String, "Hydrogen")
+        // Auto is displayed as currentValue / currentModelId but excluded from switchable options.
+        let autoState = ModelCatalog.state(
+            selected: "Auto",
+            recentDBModels: ["Neon", "Helium"],
+            environment: [:]
+        )
+        let autoOption = autoState.configOptions[0]
+        XCTAssertEqual(autoOption["id"] as? String, "model")
+        XCTAssertEqual(autoOption["category"] as? String, "model")
+        XCTAssertEqual(autoOption["type"] as? String, "select")
+        XCTAssertEqual(autoOption["currentValue"] as? String, "Auto")
+        XCTAssertEqual(autoState.models["currentModelId"] as? String, "Auto")
+        let autoAvailable = (autoState.models["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+        XCTAssertEqual(autoAvailable, ["Neon", "Helium"])
     }
 
-    func testNewAndResumeReturnStaticCatalogWithoutPrewarm() throws {
+    func testNewAndResumeDynamicDiscoveryWithoutPrewarm() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-prepare-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -325,12 +359,22 @@ final class AcpServerTests {
         ]) {
             let driver = MockAgentDriver()
             driver.setMockCurrentModel("Neon")
+            driver.setMockRecentModels(["Helium", "Neon"])
             let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
             let transport = RecordingTransport()
-            let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport)
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: store,
+                mock: false,
+                transport: transport,
+                environment: [
+                    "GEMINI_TASK_ACP_PLIST": plist.path,
+                    "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+                ]
+            )
             server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
 
-            // 1. session/new returns static catalog immediately with zero AX/prewarm.
+            // 1. session/new returns dynamically discovered catalog immediately with zero AX submit/prewarm.
             server.handle([
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -342,17 +386,19 @@ final class AcpServerTests {
             let newSessionId = createdResult?["sessionId"] as? String ?? ""
             XCTAssertFalse(newSessionId.isEmpty)
             let createdModels = (createdResult?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
-            XCTAssertEqual(createdModels.compactMap { $0["modelId"] as? String }, ["Neon", "Hydrogen"])
+            XCTAssertEqual(createdModels.compactMap { $0["modelId"] as? String }, ["Neon", "Helium"])
             XCTAssertEqual((createdResult?["models"] as? [String: Any])?["currentModelId"] as? String, "Neon")
+            XCTAssertNil(store.get(newSessionId)?.requestedModel)
             XCTAssertEqual(driver.recordedSubmissions().count, 0)
 
-            // 2. session/resume on an existing chat returns static catalog with zero AX/prewarm.
+            // 2. session/resume returns dynamic catalog with zero AX submit/prewarm.
             let existing = SessionRecord(
                 sessionId: "sess_existing",
                 chatUUID: "chat-abc-123",
                 cwd: FolderAuthResolver.canonical(workspaceCwd.path),
                 mountDir: nil,
                 model: "Neon",
+                requestedModel: "Helium",
                 title: "Existing",
                 createdAt: 1,
                 updatedAt: 1,
@@ -368,20 +414,915 @@ final class AcpServerTests {
             let resumed = transport.response(id: 4)
             let resumedResult = resumed?["result"] as? [String: Any]
             let resumedModels = (resumedResult?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
-            XCTAssertEqual(resumedModels.compactMap { $0["modelId"] as? String }, ["Neon", "Hydrogen"])
+            XCTAssertEqual(resumedModels.compactMap { $0["modelId"] as? String }, ["Neon", "Helium"])
+            XCTAssertNil(store.get("sess_existing")?.requestedModel)
             XCTAssertEqual(driver.recordedSubmissions().count, 0)
 
-            // 3. session/set_config_option switches active model cleanly.
+            // 3. session/set_config_option switches active model cleanly and records requestedModel.
             server.handle([
                 "jsonrpc": "2.0",
                 "id": 5,
                 "method": "session/set_config_option",
-                "params": ["sessionId": "sess_existing", "configId": "model", "value": "Hydrogen"],
+                "params": ["sessionId": "sess_existing", "configId": "model", "value": "Helium"],
             ])
             let switched = transport.response(id: 5)
             let switchedModels = ((switched?["result"] as? [String: Any])?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
-            XCTAssertEqual(switchedModels.compactMap { $0["modelId"] as? String }, ["Hydrogen", "Neon"])
+            XCTAssertEqual(switchedModels.compactMap { $0["modelId"] as? String }, ["Helium", "Neon"])
+            XCTAssertEqual(store.get("sess_existing")?.requestedModel, "Helium")
         }
+    }
+
+    func testSessionServerPropagatesRuntimeEnvironmentToModelCatalog() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-model-env-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        withEnvironment(["GEMINI_TASK_ACP_MODELS": "ProcessEnvOnly"]) {
+            let driver = MockAgentDriver()
+            driver.setMockCurrentModel("Helium")
+            let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: driver,
+                sessions: store,
+                mock: false,
+                transport: transport,
+                environment: ["GEMINI_TASK_ACP_MODELS": "Argon,Helium"]
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+
+            // 1. session/new with no explicit model resolves Helium from live AX
+            // and uses the injected runtimeEnvironment instead of ProcessInfo.processInfo.environment.
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let createdResult = transport.response(id: 2)?["result"] as? [String: Any]
+            let sessionId = createdResult?["sessionId"] as? String ?? ""
+            XCTAssertFalse(sessionId.isEmpty)
+            let createdModels = createdResult?["models"] as? [String: Any]
+            XCTAssertEqual(createdModels?["currentModelId"] as? String, "Helium")
+            let createdAvailable = (createdModels?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+            XCTAssertEqual(createdAvailable, ["Helium", "Argon"])
+
+            // 2. session/set_config_option propagates runtimeEnvironment to ModelCatalog.state.
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": ["sessionId": sessionId, "configId": "model", "value": "Argon"],
+            ])
+            let switchedResult = transport.response(id: 3)?["result"] as? [String: Any]
+            let switchedModels = switchedResult?["models"] as? [String: Any]
+            XCTAssertEqual(switchedModels?["currentModelId"] as? String, "Argon")
+            let switchedAvailable = (switchedModels?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+            XCTAssertEqual(switchedAvailable, ["Argon", "Helium"])
+
+            // 3. session/resume prefers live AX over record.model, and falls back to record.model when AX is nil.
+            driver.setMockCurrentModel(nil)
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/resume",
+                "params": ["sessionId": sessionId],
+            ])
+            let resumedResult = transport.response(id: 4)?["result"] as? [String: Any]
+            let resumedModels = resumedResult?["models"] as? [String: Any]
+            XCTAssertEqual(resumedModels?["currentModelId"] as? String, "Argon")
+            let resumedAvailable = (resumedModels?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+            XCTAssertEqual(resumedAvailable, ["Argon", "Helium"])
+
+            // 4. preferredModel falls back to runtimeEnvironment when driver.currentModelName() and DB are nil.
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "mcpServers": []],
+            ])
+            let fallbackResult = transport.response(id: 5)?["result"] as? [String: Any]
+            let fallbackModels = fallbackResult?["models"] as? [String: Any]
+            XCTAssertEqual(fallbackModels?["currentModelId"] as? String, "Argon")
+            let fallbackAvailable = (fallbackModels?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+            XCTAssertEqual(fallbackAvailable, ["Argon", "Helium"])
+        }
+    }
+
+    func testSessionNewAndResumeObservedModelFallbackChain() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-fallback-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+        ]
+        let driver = MockAgentDriver()
+        driver.setMockCurrentModel(nil)
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        // Pre-seed an unrelated session in sessions.json to prove availableModels never aggregates from sessions.json.
+        store.upsert(SessionRecord(
+            sessionId: "sess_other",
+            chatUUID: "chat_other",
+            cwd: FolderAuthResolver.canonical(cwd.path),
+            mountDir: nil,
+            model: "StaleSessionOnlyModel",
+            title: "Other",
+            createdAt: 1,
+            updatedAt: 1,
+            turnCount: 1
+        ))
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+
+        // 1. session/new with no AX, no DB, no env -> "default" placeholder and empty availableModels.
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let r2 = transport.response(id: 2)?["result"] as? [String: Any]
+        XCTAssertEqual((r2?["models"] as? [String: Any])?["currentModelId"] as? String, "default")
+        let avail2 = ((r2?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+        XCTAssertEqual(avail2, [])
+        XCTAssertFalse(avail2.contains("StaleSessionOnlyModel"))
+
+        // 2. session/new falls back to global DB latest model when AX is nil.
+        driver.setMockLatestModel("Helium", forChatUUID: nil)
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let r3 = transport.response(id: 3)?["result"] as? [String: Any]
+        XCTAssertEqual((r3?["models"] as? [String: Any])?["currentModelId"] as? String, "Helium")
+
+        // 3. session/new prefers read-only AX over DB global latest.
+        driver.setMockCurrentModel("Neon")
+        server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let r4 = transport.response(id: 4)?["result"] as? [String: Any]
+        XCTAssertEqual((r4?["models"] as? [String: Any])?["currentModelId"] as? String, "Neon")
+
+        // 4. session/new prefers explicit model param over AX and sets requestedModel.
+        server.handle(["jsonrpc": "2.0", "id": 5, "method": "session/new", "params": ["cwd": cwd.path, "model": "Argon", "mcpServers": []]])
+        let r5 = transport.response(id: 5)?["result"] as? [String: Any]
+        let s5 = r5?["sessionId"] as? String ?? ""
+        XCTAssertEqual((r5?["models"] as? [String: Any])?["currentModelId"] as? String, "Argon")
+        XCTAssertEqual(store.get(s5)?.requestedModel, "Argon")
+
+        // 5. session/resume prioritizes DB chatUUID > AX > record.model.
+        store.upsert(SessionRecord(
+            sessionId: "sess_legacy",
+            chatUUID: "chat_legacy",
+            cwd: FolderAuthResolver.canonical(cwd.path),
+            mountDir: nil,
+            model: "LegacyModel",
+            title: "Legacy",
+            createdAt: 1,
+            updatedAt: 1,
+            turnCount: 1
+        ))
+        driver.setMockLatestModel("Auto", forChatUUID: "chat_legacy")
+        server.handle(["jsonrpc": "2.0", "id": 6, "method": "session/resume", "params": ["sessionId": "sess_legacy"]])
+        let r6 = transport.response(id: 6)?["result"] as? [String: Any]
+        XCTAssertEqual((r6?["models"] as? [String: Any])?["currentModelId"] as? String, "Auto")
+
+        // When chat DB has no model and AX is nil, resume keeps record.model without hardcoding.
+        driver.setMockLatestModel(nil, forChatUUID: "chat_legacy")
+        driver.setMockCurrentModel(nil)
+        store.mutate("sess_legacy") { $0.model = "LegacyModel" }
+        server.handle(["jsonrpc": "2.0", "id": 7, "method": "session/resume", "params": ["sessionId": "sess_legacy"]])
+        let r7 = transport.response(id: 7)?["result"] as? [String: Any]
+        XCTAssertEqual((r7?["models"] as? [String: Any])?["currentModelId"] as? String, "LegacyModel")
+        XCTAssertNil(store.get("sess_legacy")?.requestedModel)
+    }
+
+    func testRequestedModelVsObservedModelAndTurnSubmission() throws {
+        // 1. SessionRecord Codable backward compatibility (legacy JSON without requestedModel).
+        let legacyJSON = """
+        {"sessionId":"s1","chatUUID":"c1","cwd":"/tmp","model":"LegacyModel","title":"","createdAt":1,"updatedAt":1,"turnCount":1}
+        """
+        let decoded = try JSONDecoder().decode(SessionRecord.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.model, "LegacyModel")
+        XCTAssertNil(decoded.requestedModel)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-req-model-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+        ]
+        let driver = MockAgentDriver()
+        driver.setMockCurrentModel("Neon")
+        driver.setMockRecentModels(["Neon", "Helium"])
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+
+        // 2. session/new without explicit model does NOT pass observedModel to driver.submit.
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let sessionId = (transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String ?? ""
+        server.handle([
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "turn 1"]]],
+        ])
+        XCTAssertEqual((transport.waitForResponse(id: 3, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        XCTAssertEqual(driver.recordedSubmittedModels(), [""])
+
+        // 3. session/set_model sets requestedModel; next turn passes it and clears requestedModel on success.
+        server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/set_model", "params": ["sessionId": sessionId, "modelId": "Helium"]])
+        XCTAssertEqual(store.get(sessionId)?.requestedModel, "Helium")
+        server.handle([
+            "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+            "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "turn 2"]]],
+        ])
+        XCTAssertEqual((transport.waitForResponse(id: 5, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        XCTAssertEqual(driver.recordedSubmittedModels(), ["", "Helium"])
+        XCTAssertNil(store.get(sessionId)?.requestedModel)
+
+        // 4. Subsequent turn without set_model passes "" again.
+        server.handle([
+            "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+            "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "turn 3"]]],
+        ])
+        XCTAssertEqual((transport.waitForResponse(id: 6, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        XCTAssertEqual(driver.recordedSubmittedModels(), ["", "Helium", ""])
+
+        // 5. Failed submit preserves requestedModel for retry.
+        final class FailingSubmitDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            var submittedModels: [String] = []
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func recentModelNames(limit: Int) -> [String] { ["Neon", "Helium"] }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                submittedModels.append(model)
+                throw DriverError(message: "submit failed")
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+        let failDriver = FailingSubmitDriver()
+        let failStore = SessionStore(directory: root.appendingPathComponent("fail-state"), environment: [:])
+        let failTransport = RecordingTransport()
+        let failServer = AcpSessionServer(driver: failDriver, sessions: failStore, mock: false, transport: failTransport, environment: env)
+        failServer.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        failServer.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let failSid = (failTransport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String ?? ""
+        failServer.handle(["jsonrpc": "2.0", "id": 3, "method": "session/set_config_option", "params": ["sessionId": failSid, "configId": "model", "value": "Helium"]])
+        failServer.handle(["jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": ["sessionId": failSid, "prompt": [["type": "text", "text": "hi"]]]])
+        let failedResp = failTransport.waitForResponse(id: 4, timeout: 5)
+        XCTAssertNotNil(failedResp?["error"])
+        XCTAssertEqual(failDriver.submittedModels, ["Helium"])
+        XCTAssertEqual(failStore.get(failSid)?.requestedModel, "Helium")
+    }
+
+    func testPostTurnDBModelSyncEmitsConfigOptionUpdate() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-sync-model-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class SyncModelDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            var dbModel: String?
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? { dbModel }
+            func recentModelNames(limit: Int) -> [String] { ["Neon", "Helium"] }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-sync-1" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+        ]
+        let driver = SyncModelDriver()
+        driver.dbModel = "Helium"
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let sessionId = (transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String ?? ""
+        XCTAssertEqual(store.get(sessionId)?.model, "Neon")
+
+        // Turn 1: DB reports "Helium" != "Neon" -> updates SessionRecord.model and emits config_option_update.
+        server.handle([
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "hello"]]],
+        ])
+        XCTAssertEqual((transport.waitForResponse(id: 3, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        XCTAssertEqual(store.get(sessionId)?.model, "Helium")
+        let configUpdates1 = transport.recordedUpdates().filter { item in
+            let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]
+            return update?["sessionUpdate"] as? String == "config_option_update"
+        }
+        XCTAssertEqual(configUpdates1.count, 1)
+        let opts = ((configUpdates1[0]["params"] as? [String: Any])?["update"] as? [String: Any])?["configOptions"] as? [[String: Any]] ?? []
+        XCTAssertEqual(opts.first?["currentValue"] as? String, "Helium")
+
+        // Turn 2: DB still reports "Helium" -> no duplicate config_option_update emitted.
+        server.handle([
+            "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+            "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "second"]]],
+        ])
+        XCTAssertEqual((transport.waitForResponse(id: 4, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        let configUpdates2 = transport.recordedUpdates().filter { item in
+            let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]
+            return update?["sessionUpdate"] as? String == "config_option_update"
+        }
+        XCTAssertEqual(configUpdates2.count, 1)
+    }
+
+    func testPostTurnSyncDoesNotFallBackToEarlierRowWhileResumeDoes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-strict-sync-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class StrictVsFallbackModelDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let lock = NSLock()
+            var liveModel: String? = "Helium"
+            private var queries: [(chatUUID: String?, allowFallback: Bool)] = []
+
+            func recordedQueries() -> [(chatUUID: String?, allowFallback: Bool)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return queries
+            }
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { liveModel }
+            func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? {
+                lock.lock()
+                queries.append((chatUUID: chatUUID, allowFallback: allowFallback))
+                lock.unlock()
+                guard chatUUID == "chat-strict-1" else { return nil }
+                // Earlier assistant row has valid Neon, but the newest row has no valid model.
+                return allowFallback ? "Neon" : nil
+            }
+            func recentModelNames(limit: Int) -> [String] { ["Helium", "Neon"] }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-strict-1" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+        ]
+        let driver = StrictVsFallbackModelDriver()
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        store.upsert(SessionRecord(
+            sessionId: "sess_strict",
+            chatUUID: "chat-strict-1",
+            cwd: FolderAuthResolver.canonical(cwd.path),
+            mountDir: nil,
+            model: "Helium",
+            requestedModel: nil,
+            title: "Strict",
+            createdAt: 1,
+            updatedAt: 1,
+            turnCount: 1
+        ))
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+
+        // Post-turn sync uses strict lookup (allowFallback: false): latest row is invalid, so it must
+        // NOT fall back to the earlier Neon row, must keep record.model == Helium, and must not emit config_option_update.
+        server.handle([
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": ["sessionId": "sess_strict", "prompt": [["type": "text", "text": "hello"]]],
+        ])
+        XCTAssertEqual((transport.waitForResponse(id: 2, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        XCTAssertEqual(store.get("sess_strict")?.model, "Helium")
+        XCTAssertNil(store.get("sess_strict")?.requestedModel)
+        let configUpdates = transport.recordedUpdates().filter { item in
+            let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]
+            return update?["sessionUpdate"] as? String == "config_option_update"
+        }
+        XCTAssertEqual(configUpdates.count, 0)
+        let postTurnQueries = driver.recordedQueries()
+        XCTAssertEqual(postTurnQueries.count, 1)
+        XCTAssertEqual(postTurnQueries[0].chatUUID, "chat-strict-1")
+        XCTAssertEqual(postTurnQueries[0].allowFallback, false)
+
+        // session/resume retains multi-row fallback (allowFallback: true) and recovers Neon from the earlier row.
+        driver.liveModel = nil
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/resume", "params": ["sessionId": "sess_strict"]])
+        let resumed = transport.response(id: 3)?["result"] as? [String: Any]
+        XCTAssertEqual((resumed?["models"] as? [String: Any])?["currentModelId"] as? String, "Neon")
+        XCTAssertEqual(store.get("sess_strict")?.model, "Neon")
+        let allQueries = driver.recordedQueries()
+        XCTAssertEqual(allQueries.count, 2)
+        XCTAssertEqual(allQueries[1].chatUUID, "chat-strict-1")
+        XCTAssertEqual(allQueries[1].allowFallback, true)
+    }
+
+    func testSessionNewRejectsPlaceholderAndExternalModelParams() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-new-reject-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+        ]
+        let driver = MockAgentDriver()
+        driver.setMockCurrentModel("Neon")
+        driver.setMockLatestModel("Helium", forChatUUID: nil)
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+
+        for (offset, badModel) in ["default", "gpt-5", "openai/gpt-4o"].enumerated() {
+            let reqId = 10 + offset
+            server.handle([
+                "jsonrpc": "2.0",
+                "id": reqId,
+                "method": "session/new",
+                "params": ["cwd": cwd.path, "model": badModel, "mcpServers": []],
+            ])
+            let result = transport.response(id: reqId)?["result"] as? [String: Any]
+            let sid = result?["sessionId"] as? String ?? ""
+            XCTAssertEqual((result?["models"] as? [String: Any])?["currentModelId"] as? String, "Neon")
+            XCTAssertEqual(store.get(sid)?.model, "Neon")
+            XCTAssertNil(store.get(sid)?.requestedModel)
+        }
+
+        // When AX is nil, external ID still falls back to global DB latest model.
+        driver.setMockCurrentModel(nil)
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "session/new",
+            "params": ["cwd": cwd.path, "model": "gpt-5", "mcpServers": []],
+        ])
+        let dbResult = transport.response(id: 20)?["result"] as? [String: Any]
+        let dbSid = dbResult?["sessionId"] as? String ?? ""
+        XCTAssertEqual((dbResult?["models"] as? [String: Any])?["currentModelId"] as? String, "Helium")
+        XCTAssertNil(store.get(dbSid)?.requestedModel)
+    }
+
+    func testSessionResumeFullFallbackChain() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-resume-chain-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        let driver = MockAgentDriver()
+        driver.setMockCurrentModel(nil)
+        driver.setMockLatestModel(nil, forChatUUID: "chat_chain")
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        store.upsert(SessionRecord(
+            sessionId: "sess_chain",
+            chatUUID: "chat_chain",
+            cwd: FolderAuthResolver.canonical(cwd.path),
+            mountDir: nil,
+            model: "default",
+            requestedModel: "StaleIntent",
+            title: "Chain",
+            createdAt: 1,
+            updatedAt: 1,
+            turnCount: 1
+        ))
+
+        // 1. chat DB, AX, record.model all unavailable -> falls back to global DB latest.
+        driver.setMockLatestModel("Helium", forChatUUID: nil)
+        let baseEnv = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+        ]
+        let t1 = RecordingTransport()
+        let s1 = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: t1, environment: baseEnv)
+        s1.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        s1.handle(["jsonrpc": "2.0", "id": 2, "method": "session/resume", "params": ["sessionId": "sess_chain"]])
+        let r1 = t1.response(id: 2)?["result"] as? [String: Any]
+        XCTAssertEqual((r1?["models"] as? [String: Any])?["currentModelId"] as? String, "Helium")
+        XCTAssertNil(store.get("sess_chain")?.requestedModel)
+
+        // 2. Global DB also unavailable and record.model invalid -> falls back to GEMINI_TASK_ACP_MODELS first entry.
+        driver.setMockLatestModel(nil, forChatUUID: nil)
+        store.mutate("sess_chain") { $0.model = "gpt-5" }
+        var envWithModels = baseEnv
+        envWithModels["GEMINI_TASK_ACP_MODELS"] = "Argon,Neon"
+        let t2 = RecordingTransport()
+        let s2 = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: t2, environment: envWithModels)
+        s2.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        s2.handle(["jsonrpc": "2.0", "id": 2, "method": "session/resume", "params": ["sessionId": "sess_chain"]])
+        let r2 = t2.response(id: 2)?["result"] as? [String: Any]
+        XCTAssertEqual((r2?["models"] as? [String: Any])?["currentModelId"] as? String, "Argon")
+
+        // 3. Env also absent and record.model placeholder -> falls back to "default".
+        store.mutate("sess_chain") { $0.model = "default" }
+        let t3 = RecordingTransport()
+        let s3 = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: t3, environment: baseEnv)
+        s3.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        s3.handle(["jsonrpc": "2.0", "id": 2, "method": "session/resume", "params": ["sessionId": "sess_chain"]])
+        let r3 = t3.response(id: 2)?["result"] as? [String: Any]
+        XCTAssertEqual((r3?["models"] as? [String: Any])?["currentModelId"] as? String, "default")
+    }
+
+    func testModelSwitchDuringActiveTurnPreservedForNextTurn() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-active-switch-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class ActiveTurnSwitchDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let lock = NSLock()
+            private var submitted: [String] = []
+            private var blockedFirst = false
+            let sawTurn1Observation = DispatchSemaphore(value: 0)
+            let releaseTurn1Observation = DispatchSemaphore(value: 0)
+
+            func submittedModels() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return submitted
+            }
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? { "Neon" }
+            func recentModelNames(limit: Int) -> [String] { ["Neon", "Helium", "Argon"] }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                lock.lock()
+                submitted.append(model)
+                lock.unlock()
+                return existingChatUUID.isEmpty ? "chat-active-1" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                lock.lock()
+                let shouldBlock = !blockedFirst
+                blockedFirst = true
+                lock.unlock()
+                if shouldBlock {
+                    sawTurn1Observation.signal()
+                    _ = releaseTurn1Observation.wait(timeout: .now() + 5)
+                }
+                return TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+        ]
+        let driver = ActiveTurnSwitchDriver()
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let sessionId = (transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String ?? ""
+
+        // Select Helium for turn 1 and launch turn 1.
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/set_model", "params": ["sessionId": sessionId, "modelId": "Helium"]])
+        server.handle([
+            "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+            "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "turn 1"]]],
+        ])
+        XCTAssertEqual(driver.sawTurn1Observation.wait(timeout: .now() + 3), .success)
+
+        // While turn 1 is blocked in observation, switch model to Argon.
+        server.handle(["jsonrpc": "2.0", "id": 5, "method": "session/set_model", "params": ["sessionId": sessionId, "modelId": "Argon"]])
+        XCTAssertNil(transport.response(id: 5)?["error"])
+        XCTAssertEqual(store.get(sessionId)?.model, "Argon")
+        XCTAssertEqual(store.get(sessionId)?.requestedModel, "Argon")
+
+        // Release turn 1: syncObservedModelAfterTurn must NOT revert model to Neon because requestedModel == "Argon".
+        driver.releaseTurn1Observation.signal()
+        XCTAssertEqual((transport.waitForResponse(id: 4, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        XCTAssertEqual(store.get(sessionId)?.model, "Argon")
+        XCTAssertEqual(store.get(sessionId)?.requestedModel, "Argon")
+        let updatesAfterTurn1 = transport.recordedUpdates().filter { item in
+            let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]
+            return update?["sessionUpdate"] as? String == "config_option_update"
+        }
+        XCTAssertEqual(updatesAfterTurn1.count, 0)
+
+        // After turn 1 completes, send turn 2 and verify it submits Argon and clears requestedModel on success.
+        server.handle([
+            "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+            "params": ["sessionId": sessionId, "prompt": [["type": "text", "text": "turn 2"]]],
+        ])
+        XCTAssertEqual((transport.waitForResponse(id: 6, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        XCTAssertEqual(driver.submittedModels(), ["Helium", "Argon"])
+        XCTAssertNil(store.get(sessionId)?.requestedModel)
+    }
+
+    func testConcurrentModelSwitchForQueuedCrossSessionTurnUsesFreshStore() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-queued-cross-switch-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class CrossSessionQueuedSwitchDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let lock = NSLock()
+            private var nextChatSeq = 0
+            private var chatAToBlock: String?
+            private var blockedChatA = false
+            private var submissions: [(chatUUID: String, model: String)] = []
+            let sawSessionAObservation = DispatchSemaphore(value: 0)
+            let releaseSessionAObservation = DispatchSemaphore(value: 0)
+
+            func recordedSubmissions() -> [(chatUUID: String, model: String)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return submissions
+            }
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? { nil }
+            func recentModelNames(limit: Int) -> [String] { ["Neon", "Helium", "Argon"] }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                lock.lock()
+                let assignedChat: String
+                if existingChatUUID.isEmpty {
+                    nextChatSeq += 1
+                    assignedChat = "chat-cross-\(nextChatSeq)"
+                } else {
+                    assignedChat = existingChatUUID
+                }
+                if chatAToBlock == nil {
+                    chatAToBlock = assignedChat
+                }
+                submissions.append((chatUUID: assignedChat, model: model))
+                lock.unlock()
+                return assignedChat
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                lock.lock()
+                let shouldBlock = (chatUUID == chatAToBlock && !blockedChatA)
+                if shouldBlock {
+                    blockedChatA = true
+                }
+                lock.unlock()
+                if shouldBlock {
+                    sawSessionAObservation.signal()
+                    _ = releaseSessionAObservation.wait(timeout: .now() + 5)
+                }
+                return TurnObservation(markdown: "done-\(chatUUID)", stopVisible: false, byteSize: 8, replyFromDB: true, dbCompletion: .complete)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+        ]
+        let driver = CrossSessionQueuedSwitchDriver()
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let sessionA = (transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String ?? ""
+        let sessionB = (transport.response(id: 3)?["result"] as? [String: Any])?["sessionId"] as? String ?? ""
+        XCTAssertFalse(sessionA.isEmpty)
+        XCTAssertFalse(sessionB.isEmpty)
+        XCTAssertTrue(sessionA != sessionB)
+        XCTAssertNil(store.get(sessionB)?.requestedModel)
+
+        // Session A occupies turnQueue and blocks inside observation.
+        server.handle([
+            "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+            "params": ["sessionId": sessionA, "prompt": [["type": "text", "text": "turn A"]]],
+        ])
+        XCTAssertEqual(driver.sawSessionAObservation.wait(timeout: .now() + 3), .success)
+
+        // Session B enqueues a prompt behind session A (captured snapshot has requestedModel == nil),
+        // then concurrently switches session B's model to Argon while queued.
+        server.handle([
+            "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+            "params": ["sessionId": sessionB, "prompt": [["type": "text", "text": "turn B"]]],
+        ])
+        XCTAssertNil(transport.response(id: 5))
+        server.handle(["jsonrpc": "2.0", "id": 6, "method": "session/set_model", "params": ["sessionId": sessionB, "modelId": "Argon"]])
+        XCTAssertNil(transport.response(id: 6)?["error"])
+        XCTAssertEqual(store.get(sessionB)?.requestedModel, "Argon")
+
+        // Release session A: session B must re-read SessionStore in TurnSubmissionCoordinator
+        // and submit Argon instead of the stale empty requestedModel snapshot from enqueue time.
+        driver.releaseSessionAObservation.signal()
+        XCTAssertEqual((transport.waitForResponse(id: 4, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        XCTAssertEqual((transport.waitForResponse(id: 5, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        let submissions = driver.recordedSubmissions()
+        XCTAssertEqual(submissions.count, 2)
+        XCTAssertEqual(submissions[0].model, "")
+        XCTAssertEqual(submissions[1].model, "Argon")
+        XCTAssertTrue(submissions[0].chatUUID != submissions[1].chatUUID)
+        XCTAssertNil(store.get(sessionB)?.requestedModel)
+    }
+
+    func testSetModelRejectsUnknownAndClearsUnavailableModelOnFailure() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-unavail-model-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+        ]
+
+        // 1. set_config_option / set_model reject models outside switchable candidates.
+        let mockDriver = MockAgentDriver()
+        mockDriver.setMockCurrentModel("Neon")
+        mockDriver.setMockRecentModels(["Neon", "Helium"])
+        let store1 = SessionStore(directory: root.appendingPathComponent("state1"), environment: [:])
+        let transport1 = RecordingTransport()
+        let server1 = AcpSessionServer(driver: mockDriver, sessions: store1, mock: false, transport: transport1, environment: env)
+        server1.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server1.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let sid1 = (transport1.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String ?? ""
+
+        for (idx, rejected) in ["RetiredModel", "Auto", "default", "gpt-5"].enumerated() {
+            let id = 10 + idx
+            server1.handle([
+                "jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+                "params": ["sessionId": sid1, "configId": "model", "value": rejected],
+            ])
+            XCTAssertEqual((transport1.response(id: id)?["error"] as? [String: Any])?["code"] as? Int, -32602)
+        }
+        server1.handle(["jsonrpc": "2.0", "id": 20, "method": "session/set_model", "params": ["sessionId": sid1, "modelId": "RetiredModel"]])
+        XCTAssertEqual((transport1.response(id: 20)?["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertNil(store1.get(sid1)?.requestedModel)
+
+        // Case-insensitive match canonicalizes to catalog entry.
+        server1.handle(["jsonrpc": "2.0", "id": 21, "method": "session/set_model", "params": ["sessionId": sid1, "modelId": "helium"]])
+        XCTAssertNil(transport1.response(id: 21)?["error"])
+        XCTAssertEqual(store1.get(sid1)?.requestedModel, "Helium")
+
+        // 2. Execution-time unavailable model clears requestedModel if unchanged, but preserves concurrent new choice.
+        final class UnavailableModelDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            var onSubmit: (() -> Void)?
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func recentModelNames(limit: Int) -> [String] { ["Neon", "RetiredX", "Helium"] }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                onSubmit?()
+                throw DriverError(message: "找不到模型选项 \(model)", unavailableModel: true)
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        let unavailDriver = UnavailableModelDriver()
+        let store2 = SessionStore(directory: root.appendingPathComponent("state2"), environment: [:])
+        let transport2 = RecordingTransport()
+        let server2 = AcpSessionServer(driver: unavailDriver, sessions: store2, mock: false, transport: transport2, environment: env)
+        server2.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server2.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let sid2 = (transport2.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String ?? ""
+
+        // Case A: no concurrent switch -> requestedModel cleared so session isn't stuck.
+        server2.handle(["jsonrpc": "2.0", "id": 3, "method": "session/set_model", "params": ["sessionId": sid2, "modelId": "RetiredX"]])
+        XCTAssertEqual(store2.get(sid2)?.requestedModel, "RetiredX")
+        server2.handle([
+            "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+            "params": ["sessionId": sid2, "prompt": [["type": "text", "text": "try retired"]]],
+        ])
+        let respA = transport2.waitForResponse(id: 4, timeout: 5)
+        let errA = respA?["error"] as? [String: Any]
+        XCTAssertEqual((errA?["data"] as? [String: Any])?["code"] as? String, "MODEL_UNAVAILABLE")
+        XCTAssertNil(store2.get(sid2)?.requestedModel)
+
+        // Case B: concurrent switch to Helium during failing submit -> requestedModel preserves Helium.
+        server2.handle(["jsonrpc": "2.0", "id": 5, "method": "session/set_model", "params": ["sessionId": sid2, "modelId": "RetiredX"]])
+        unavailDriver.onSubmit = {
+            server2.handle(["jsonrpc": "2.0", "id": 7, "method": "session/set_model", "params": ["sessionId": sid2, "modelId": "Helium"]])
+        }
+        server2.handle([
+            "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+            "params": ["sessionId": sid2, "prompt": [["type": "text", "text": "try retired concurrently"]]],
+        ])
+        _ = transport2.waitForResponse(id: 6, timeout: 5)
+        XCTAssertEqual(store2.get(sid2)?.requestedModel, "Helium")
+    }
+
+    func testFailedTurnSyncsObservedModelAndEmptyRecentDBNotCached() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-fail-sync-cache-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class DynamicDBDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            var recentModels: [String] = []
+            var observedDBModel: String? = "Helium"
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? {
+                chatUUID == "chat-fail-sync" ? observedDBModel : nil
+            }
+            func recentModelNames(limit: Int) -> [String] { recentModels }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                "chat-fail-sync"
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "Gemini 异常")
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+            "GEMINI_TASK_ACP_ERROR_GRACE": "0.05",
+        ]
+        let driver = DynamicDBDriver()
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+
+        // 1. Empty recentDBModels (e.g. Keychain locked) must NOT be cached for 10s.
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let r2 = transport.response(id: 2)?["result"] as? [String: Any]
+        let sid = r2?["sessionId"] as? String ?? ""
+        let availLocked = ((r2?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+        XCTAssertEqual(availLocked, ["Neon"])
+
+        driver.recentModels = ["Helium", "Argon"]
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+        let r3 = transport.response(id: 3)?["result"] as? [String: Any]
+        let availUnlocked = ((r3?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+        XCTAssertEqual(availUnlocked, ["Neon", "Helium", "Argon"])
+
+        // 2. Failed turn with known chatUUID still syncs observed DB model and emits config_option_update.
+        server.handle([
+            "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+            "params": ["sessionId": sid, "prompt": [["type": "text", "text": "fail turn"]]],
+        ])
+        let failedResp = transport.waitForResponse(id: 4, timeout: 5)
+        XCTAssertNotNil(failedResp?["error"])
+        XCTAssertEqual(store.get(sid)?.model, "Helium")
+        let configUpdates = transport.recordedUpdates().filter { item in
+            let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]
+            return update?["sessionUpdate"] as? String == "config_option_update"
+        }
+        XCTAssertEqual(configUpdates.count, 1)
     }
 
     func testAcpNegotiationAndPromptText() {

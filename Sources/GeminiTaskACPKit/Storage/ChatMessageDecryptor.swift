@@ -298,6 +298,110 @@ final class ChatMessageDecryptor {
         }
     }
 
+    /// Non-interactive DB lookup for the latest valid observed model name (for a specific
+    /// `chatUUID` or globally across recent assistant rows when `chatUUID` is nil/empty).
+    /// When `allowFallback` is `false`, only the newest assistant row is inspected (returning `nil`
+    /// if that row is missing encrypted bytes, corrupt, or has no valid observed model, without
+    /// scanning earlier rows).
+    /// Uses a non-latching, short-circuiting keystore load and degrades silently when keys are unavailable.
+    func latestModelName(
+        chatUUID: String?,
+        allowFallback: Bool = true,
+        allowInteraction: Bool = false
+    ) -> String? {
+        let loadResult = allowInteraction
+            ? keystore.probeLoad(allowInteraction: true)
+            : keystore.loadNonInteractiveIfNeeded()
+        guard case .success = loadResult else {
+            return nil
+        }
+        let cleanChat = RuntimeConfig.cleaned(chatUUID)
+        let rows: [EncryptedAssistantRow]
+        do {
+            guard let fetched = try chatStore.withReader({ reader -> [EncryptedAssistantRow] in
+                if !allowFallback, let cleanChat {
+                    guard let latestMeta = try reader.latestAssistantMeta(chatUUID: cleanChat),
+                          let row = try reader.encryptedAssistantRow(pk: latestMeta.pk) else {
+                        return []
+                    }
+                    return [row]
+                }
+                return try reader.recentEncryptedAssistantRows(
+                    chatUUID: cleanChat,
+                    limit: allowFallback ? 20 : 1
+                )
+            }) else {
+                return nil
+            }
+            rows = fetched
+        } catch {
+            return nil
+        }
+        invalidateCacheIfStoreChanged()
+        for row in rows {
+            let decoded: CachedDecodedRow
+            if let cached = rowCache.row(pk: row.pk, opt: row.opt) {
+                decoded = cached
+            } else {
+                let targetChat = cleanChat ?? row.chatUUID
+                guard let fresh = try? decryptAndDecode(row, chatUUID: targetChat, allowReload: false) else {
+                    continue
+                }
+                rowCache.store(fresh)
+                decoded = fresh
+            }
+            let normalized = ModelNameNormalizer.normalizeRaw(decoded.modelName)
+            if ModelNameNormalizer.isObservedModel(normalized) {
+                return normalized
+            }
+        }
+        return nil
+    }
+
+    /// Non-interactive DB lookup of deduplicated recent switchable assistant model names.
+    /// Uses a non-latching, short-circuiting keystore load and degrades silently to `[]` if unavailable.
+    func recentModelNames(limit: Int = 20, allowInteraction: Bool = false) -> [String] {
+        guard limit > 0 else { return [] }
+        let loadResult = allowInteraction
+            ? keystore.probeLoad(allowInteraction: true)
+            : keystore.loadNonInteractiveIfNeeded()
+        guard case .success = loadResult else {
+            return []
+        }
+        let rows: [EncryptedAssistantRow]
+        do {
+            guard let fetched = try chatStore.withReader({ reader in
+                try reader.recentEncryptedAssistantRows(limit: limit)
+            }) else {
+                return []
+            }
+            rows = fetched
+        } catch {
+            return []
+        }
+        invalidateCacheIfStoreChanged()
+        var ordered: [String] = []
+        for row in rows {
+            let decoded: CachedDecodedRow
+            if let cached = rowCache.row(pk: row.pk, opt: row.opt) {
+                decoded = cached
+            } else {
+                guard let fresh = try? decryptAndDecode(row, chatUUID: row.chatUUID, allowReload: false) else {
+                    continue
+                }
+                rowCache.store(fresh)
+                decoded = fresh
+            }
+            let normalized = ModelNameNormalizer.normalizeRaw(decoded.modelName)
+            guard ModelNameNormalizer.isSwitchable(normalized) else { continue }
+            if ordered.contains(where: { $0.caseInsensitiveCompare(normalized) == .orderedSame }) {
+                continue
+            }
+            ordered.append(normalized)
+        }
+        return ordered
+    }
+
     static func combine(_ rows: [CachedDecodedRow]) -> DBReplySnapshot {
         DBReplySnapshotCombiner.combine(rows)
     }
@@ -338,9 +442,13 @@ final class ChatMessageDecryptor {
         DBReplySnapshotCombiner.unknownVarintsSummary(varints)
     }
 
-    private func decryptAndDecode(_ row: EncryptedAssistantRow, chatUUID: String) throws -> CachedDecodedRow {
+    private func decryptAndDecode(
+        _ row: EncryptedAssistantRow,
+        chatUUID: String,
+        allowReload: Bool = true
+    ) throws -> CachedDecodedRow {
         let opened = try ArgoCrypt.decrypt(row.encryptedBytes) { keyID, version in
-            try self.keystore.key(keyID: keyID, version: version, allowReload: true)
+            try self.keystore.key(keyID: keyID, version: version, allowReload: allowReload)
         }
         let decoded = try ChatMessageProto.decode(opened.plaintext)
         if !chatUUID.isEmpty && !decoded.chatUUID.isEmpty && decoded.chatUUID != chatUUID {

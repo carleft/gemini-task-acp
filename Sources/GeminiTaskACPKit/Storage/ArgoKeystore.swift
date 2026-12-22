@@ -56,10 +56,20 @@ protocol KeyProviding: AnyObject {
     func key(keyID: UInt32, version: UInt32, allowReload: Bool) throws -> SymmetricKey
     func status() -> KeystoreStatus
     func probeLoad(allowInteraction: Bool) -> Result<[UInt32], KeystoreError>
+    /// Non-interactive, non-latching read-only load; short-circuits when keys are already loaded.
+    func loadNonInteractiveIfNeeded() -> Result<[UInt32], KeystoreError>
     func setInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?)
 }
 
 extension KeyProviding {
+    func loadNonInteractiveIfNeeded() -> Result<[UInt32], KeystoreError> {
+        let current = status()
+        if current.state == "loaded", !current.loadedVersions.isEmpty {
+            return .success(current.loadedVersions)
+        }
+        return probeLoad(allowInteraction: false)
+    }
+
     func setInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?) {
         _ = handler
     }
@@ -267,6 +277,31 @@ final class ArgoKeystore: KeyProviding {
             allowInteraction: allowInteraction,
             isAutoLoad: false,
             latchOnFailure: latchOnFailure
+        )
+        switch result {
+        case .success(let loaded):
+            latchedFailure = nil
+            lastReloadAttempt = now()
+            return .success(loaded.keys.sorted())
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    func loadNonInteractiveIfNeeded() -> Result<[UInt32], KeystoreError> {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if case .loaded = loadState {
+            return .success(keys.keys.sorted())
+        }
+        if let latchedFailure {
+            return .failure(latchedFailure)
+        }
+        let result = performLoadLocked(
+            allowInteraction: false,
+            isAutoLoad: false,
+            latchOnFailure: false
         )
         switch result {
         case .success(let loaded):
