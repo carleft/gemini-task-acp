@@ -228,7 +228,8 @@ def self_test() -> int:
         package = json.loads((npm_dir / "package.json").read_text(encoding="utf-8"))
         expect(package["name"] == "gemini-task-acp", "package name")
         expect(package["version"] == version, "package version")
-        expect(package.get("license") == "MIT", "package license")
+        expect(package.get("license") == "SEE LICENSE IN LICENSE", "package license")
+        expect(package.get("author") == "Carl Zuo", "package author")
         expect("geminiTaskAcp" not in package, "unexpected geminiTaskAcp field")
         expect("scripts" not in package, "unexpected scripts field")
         expect(package["os"] == ["darwin"], "package os")
@@ -245,6 +246,7 @@ def self_test() -> int:
         expect(stat.S_IMODE(vendor_bin.stat().st_mode) == 0o755, "vendor binary mode must be 0755")
         expect(not (npm_dir / "scripts").exists(), "unexpected npm scripts directory")
         expect((npm_dir / "LICENSE").is_file(), "missing LICENSE in npm package")
+        expect("MITNC-1.0" in (npm_dir / "LICENSE").read_text(encoding="utf-8"), "LICENSE must contain MITNC-1.0")
         expect((npm_dir / "README.md").is_file(), "missing README.md in npm package")
 
         wrapper = npm_dir / "bin" / "gemini-task-acp.js"

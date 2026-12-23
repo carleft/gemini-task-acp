@@ -2,7 +2,9 @@
 
 Contributions are welcome. `gemini-task-acp` is a zero-dependency Swift macOS binary compiled directly with `swiftc`.
 
-Before changing code, read [`AGENTS.md`](AGENTS.md) (project contract, layer DAG, design red lines), [`docs/README.md`](docs/README.md) (documentation index) and [`docs/architecture.md`](docs/architecture.md) (current architecture).
+Before changing code, read [`AGENTS.md`](AGENTS.md) (project contract, layer DAG, design red lines), [`docs/README.md`](docs/README.md) (documentation index), [`docs/architecture.md`](docs/architecture.md) (current architecture), and our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). For usage help or bug reports, see [`SUPPORT.md`](SUPPORT.md) and use the repository issue templates (never paste chat content, prompts, decrypted replies, secrets, or Keychain details in public issues).
+
+By contributing, you agree that your contributions are licensed under the project's [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). This repository is source-available, not OSI-approved open source.
 
 ## Local Development
 
