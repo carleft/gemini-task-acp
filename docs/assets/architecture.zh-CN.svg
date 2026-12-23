@@ -1,0 +1,351 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-labelledby="svg-title svg-desc" xml:lang="zh-CN">
+  <title id="svg-title">gemini-task-acp 本地架构实体图</title>
+  <desc id="svg-desc">gemini-task-acp 的 macOS 本地架构：ACP 客户端（T3 Code、Zed、Neovim、JetBrains）通过 stdio JSON-RPC 连接本地桥接进程；控制面经 macOS 辅助功能驱动官方 Gemini.app，数据面经钥匙串授权只读解密本地数据库，所有登录与云端流量严格留在官方 Gemini.app 内。</desc>
+
+  <defs>
+    <!-- Subtle canvas dot grid -->
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#CBD5E1" opacity="0.55"/>
+    </pattern>
+
+    <!-- Soft card shadow -->
+    <filter id="card-shadow" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.07"/>
+    </filter>
+
+    <!-- Header gradients -->
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#F1F5F9"/>
+    </linearGradient>
+    <linearGradient id="bridge-hdr" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="gemini-hdr" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#DBEAFE"/>
+      <stop offset="100%" stop-color="#E0E7FF"/>
+    </linearGradient>
+
+    <!-- Arrow markers -->
+    <marker id="arr-purple-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arr-purple-start" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 9 1.5 L 1 5 L 9 8.5 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arr-blue-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arr-green-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-slate-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748B"/>
+    </marker>
+    <marker id="arr-amber-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="arr-amber-start" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 9 1.5 L 1 5 L 9 8.5 z" fill="#D97706"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="0" y="0" width="1440" height="900" rx="20" fill="url(#bg-grad)"/>
+  <rect x="0" y="0" width="1440" height="900" rx="20" fill="url(#dot-grid)"/>
+
+  <!-- Header -->
+  <g id="header">
+    <text x="32" y="54" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="26" font-weight="700" fill="#0F172A">gemini-task-acp — 本地架构实体图</text>
+    <text x="32" y="80" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="14" fill="#475569">连接 ACP 客户端与本机已登录 Gemini.app 的纯本地桥接 · 零网络请求 · 无代码注入 · 只读本地库</text>
+
+    <rect x="1126" y="34" width="284" height="36" rx="18" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.25"/>
+    <circle cx="1148" cy="52" r="5" fill="#10B981"/>
+    <text x="1274" y="57" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="600" fill="#334155">ACP v1 · macOS 14+ · 纯本地运行</text>
+  </g>
+
+  <!-- Dashed Group Boundary 1: Local macOS Machine -->
+  <g id="zone-local">
+    <rect x="28" y="108" width="1128" height="686" rx="18" fill="#FFFFFF" fill-opacity="0.72" stroke="#94A3B8" stroke-width="1.75" stroke-dasharray="8 6"/>
+    <rect x="48" y="94" width="290" height="28" rx="14" fill="#0F172A"/>
+    <!-- Laptop icon (small) -->
+    <g transform="translate(62, 100)" stroke="#38BDF8" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1" y="1" width="14" height="10" rx="1.5"/>
+      <line x1="-1" y1="14" x2="17" y2="14"/>
+    </g>
+    <text x="88" y="113" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#F8FAFC">本机 macOS 环境（同一台 Mac）</text>
+  </g>
+
+  <!-- Dashed Group Boundary 2: Google Cloud -->
+  <g id="zone-cloud">
+    <rect x="1212" y="108" width="200" height="686" rx="18" fill="#FFFBEB" fill-opacity="0.72" stroke="#F59E0B" stroke-width="1.75" stroke-dasharray="8 6"/>
+    <rect x="1232" y="94" width="160" height="28" rx="14" fill="#D97706"/>
+    <!-- Cloud icon (small) -->
+    <g transform="translate(1245, 100)" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4.5 13h9a3.2 3.2 0 0 0 .4-6.38A4.8 4.8 0 0 0 4.5 5.4 3.4 3.4 0 0 0 4.5 13z"/>
+    </g>
+    <text x="1269" y="113" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.5" fill="#FFFFFF">GOOGLE 云端</text>
+  </g>
+
+  <!-- COLUMN 1: ACP Client -->
+  <g id="card-acp-client" filter="url(#card-shadow)">
+    <rect x="52" y="154" width="240" height="486" rx="16" fill="#FFFFFF" stroke="#7C3AED" stroke-width="2"/>
+    <path d="M 68 154 H 276 A 16 16 0 0 1 292 170 V 214 H 52 V 170 A 16 16 0 0 1 68 154 Z" fill="#F5F3FF"/>
+    <line x1="52" y1="214" x2="292" y2="214" stroke="#DDD6FE" stroke-width="1"/>
+    <!-- Laptop icon -->
+    <g transform="translate(68, 169)" stroke="#6D28D9" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="3" y="3" width="22" height="15" rx="2"/>
+      <line x1="0" y1="22" x2="28" y2="22"/>
+    </g>
+    <text x="108" y="184" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="17" font-weight="700" fill="#4C1D95">ACP 客户端</text>
+    <text x="108" y="203" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12" fill="#6D28D9">编辑器 / 宿主应用</text>
+
+    <!-- Client badges 2x2 -->
+    <rect x="68" y="232" width="99" height="32" rx="8" fill="#EDE9FE" stroke="#8B5CF6" stroke-width="1.25"/>
+    <text x="117.5" y="253" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="700" fill="#5B21B6">T3 Code</text>
+
+    <rect x="177" y="232" width="99" height="32" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.25"/>
+    <text x="226.5" y="253" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="600" fill="#334155">Zed</text>
+
+    <rect x="68" y="274" width="99" height="32" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.25"/>
+    <text x="117.5" y="295" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="600" fill="#334155">Neovim</text>
+
+    <rect x="177" y="274" width="99" height="32" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.25"/>
+    <text x="226.5" y="295" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="600" fill="#334155">JetBrains</text>
+
+    <line x1="68" y1="326" x2="276" y2="326" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="68" y="352" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.5" fill="#6D28D9">客户端接收的输出</text>
+    <text x="68" y="369" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11" fill="#64748B">ACP v1 流式更新与权限转发</text>
+    <rect x="68" y="382" width="208" height="36" rx="8" fill="#FAF5FF" stroke="#E9D5FF" stroke-width="1"/>
+    <circle cx="84" cy="400" r="4.5" fill="#7C3AED"/>
+    <text x="98" y="405" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="500" fill="#1E293B">流式正文回复</text>
+    <rect x="68" y="427" width="208" height="36" rx="8" fill="#FAF5FF" stroke="#E9D5FF" stroke-width="1"/>
+    <circle cx="84" cy="445" r="4.5" fill="#8B5CF6"/>
+    <text x="98" y="450" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="500" fill="#1E293B">实时思考过程</text>
+    <rect x="68" y="472" width="208" height="36" rx="8" fill="#FAF5FF" stroke="#E9D5FF" stroke-width="1"/>
+    <circle cx="84" cy="490" r="4.5" fill="#D97706"/>
+    <text x="98" y="495" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="500" fill="#1E293B">原生权限审批卡片</text>
+    <rect x="68" y="517" width="208" height="36" rx="8" fill="#FAF5FF" stroke="#E9D5FF" stroke-width="1"/>
+    <circle cx="84" cy="535" r="4.5" fill="#2563EB"/>
+    <text x="98" y="540" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="500" fill="#1E293B">动态模型列表</text>
+    <rect x="68" y="562" width="208" height="36" rx="8" fill="#FAF5FF" stroke="#E9D5FF" stroke-width="1"/>
+    <circle cx="84" cy="580" r="4.5" fill="#059669"/>
+    <text x="98" y="585" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="500" fill="#1E293B">会话状态与历史</text>
+  </g>
+
+  <!-- COLUMN 2: gemini-task-acp Local Bridge -->
+  <g id="card-bridge" filter="url(#card-shadow)">
+    <rect x="424" y="154" width="300" height="486" rx="16" fill="#F8FAFC" stroke="#334155" stroke-width="2"/>
+    <path d="M 440 154 H 708 A 16 16 0 0 1 724 170 V 218 H 424 V 170 A 16 16 0 0 1 440 154 Z" fill="url(#bridge-hdr)"/>
+    <!-- Bridge/Server icon -->
+    <g transform="translate(442, 169)" stroke="#38BDF8" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="2" width="24" height="9" rx="2"/>
+      <rect x="2" y="15" width="24" height="9" rx="2"/>
+      <circle cx="7" cy="6.5" r="1.2" fill="#38BDF8"/>
+      <circle cx="7" cy="19.5" r="1.2" fill="#34D399"/>
+      <line x1="12" y1="6.5" x2="21" y2="6.5"/>
+      <line x1="12" y1="19.5" x2="21" y2="19.5"/>
+    </g>
+    <text x="480" y="185" font-family="'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace" font-size="17" font-weight="700" fill="#FFFFFF">gemini-task-acp</text>
+    <text x="480" y="205" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12" fill="#94A3B8">本地桥接进程</text>
+
+    <!-- Sub-card A: Control Plane -->
+    <rect x="442" y="236" width="264" height="182" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.75"/>
+    <rect x="456" y="250" width="166" height="24" rx="12" fill="#2563EB"/>
+    <text x="539" y="266" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11" font-weight="700" letter-spacing="0.4" fill="#FFFFFF">控制面 Control Plane</text>
+    <!-- Cursor/Control icon -->
+    <g transform="translate(670, 250)" stroke="#2563EB" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 3l12 7-5 1.5L9.5 17 4 3z"/>
+    </g>
+    <text x="458" y="302" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="14" font-weight="700" fill="#1E3A8A">界面操作驱动</text>
+    <text x="458" y="336" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#1E3A8A">•  发送提示词与切换会话</text>
+    <text x="458" y="362" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#1E3A8A">•  点击允许 / 拒绝 / 停止</text>
+    <text x="458" y="388" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#1E3A8A">•  绝不抓取窗口回复正文</text>
+
+    <!-- Plane separation divider -->
+    <line x1="452" y1="431" x2="696" y2="431" stroke="#CBD5E1" stroke-width="1.25" stroke-dasharray="4 4"/>
+
+    <!-- Sub-card B: Data Plane -->
+    <rect x="442" y="444" width="264" height="180" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.75"/>
+    <rect x="456" y="458" width="154" height="24" rx="12" fill="#059669"/>
+    <text x="533" y="474" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11" font-weight="700" letter-spacing="0.4" fill="#FFFFFF">数据面 Data Plane</text>
+    <!-- Eye/Read-only icon -->
+    <g transform="translate(668, 459)" stroke="#059669" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2 10s4-6 10-6 10 6 10 6-4 6-10 6-10-6-10-6z"/>
+      <circle cx="12" cy="10" r="2.5"/>
+    </g>
+    <text x="458" y="508" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="14" font-weight="700" fill="#064E3B">只读数据观察</text>
+    <text x="458" y="538" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#064E3B">•  经钥匙串授权在内存解密</text>
+    <text x="458" y="564" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#064E3B">•  流式读取回复与思考过程</text>
+    <text x="458" y="590" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#064E3B">•  严格只读模式（mode=ro）</text>
+  </g>
+
+  <!-- COLUMN 3: Official Gemini.app, Local DB, Keychain -->
+  <!-- 3A: Official Gemini.app -->
+  <g id="card-gemini-app" filter="url(#card-shadow)">
+    <rect x="890" y="154" width="242" height="218" rx="16" fill="#FFFFFF" stroke="#2563EB" stroke-width="2"/>
+    <path d="M 906 154 H 1116 A 16 16 0 0 1 1132 170 V 218 H 890 V 170 A 16 16 0 0 1 906 154 Z" fill="url(#gemini-hdr)"/>
+    <line x1="890" y1="218" x2="1132" y2="218" stroke="#BFDBFE" stroke-width="1"/>
+    <!-- Spark / Brain icon -->
+    <g transform="translate(906, 170)" fill="#2563EB">
+      <path d="M13 1 C13.6 7.5 16.5 10.4 23 11 C16.5 11.6 13.6 14.5 13 21 C12.4 14.5 9.5 11.6 3 11 C9.5 10.4 12.4 7.5 13 1 Z"/>
+      <circle cx="22" cy="20" r="2" fill="#6366F1"/>
+    </g>
+    <text x="942" y="185" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="16" font-weight="700" fill="#1E3A8A">官方 Gemini.app</text>
+    <text x="942" y="205" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12" fill="#1D4ED8">已登录 · Task 模式</text>
+    <text x="908" y="258" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#334155">•  保持你的 Google 登录态</text>
+    <text x="908" y="285" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#334155">•  执行模型推理与原生工具</text>
+    <text x="908" y="312" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#334155">•  弹出原生权限审批卡片</text>
+    <text x="908" y="339" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#334155">•  独占写入本地数据库</text>
+  </g>
+
+  <!-- 3B: Local Gemini DB -->
+  <g id="card-local-db" filter="url(#card-shadow)">
+    <rect x="890" y="432" width="242" height="106" rx="14" fill="#FFFFFF" stroke="#059669" stroke-width="2"/>
+    <!-- Database icon -->
+    <g transform="translate(908, 452)" stroke="#059669" stroke-width="1.9" fill="#ECFDF5" stroke-linecap="round" stroke-linejoin="round">
+      <ellipse cx="12" cy="5" rx="10" ry="4"/>
+      <path d="M2 5v14c0 2.2 4.5 4 10 4s10-1.8 10-4V5"/>
+      <path d="M2 12c0 2.2 4.5 4 10 4s10-1.8 10-4" fill="none"/>
+    </g>
+    <text x="944" y="464" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="15" font-weight="700" fill="#064E3B">Gemini 本地数据库</text>
+    <rect x="944" y="473" width="132" height="22" rx="6" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+    <text x="1010" y="488" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#047857">ChatInfo2.store</text>
+    <text x="908" y="520" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12" fill="#475569">加密 SQLite · 桥接层仅只读</text>
+  </g>
+
+  <!-- 3C: macOS Keychain -->
+  <g id="card-keychain" filter="url(#card-shadow)">
+    <rect x="890" y="556" width="242" height="92" rx="14" fill="#FFFBEB" stroke="#D97706" stroke-width="1.75"/>
+    <!-- Key icon -->
+    <g transform="translate(908, 574)" stroke="#D97706" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="10" r="5"/>
+      <path d="M13 10h11m-4 0v4m4-4v3"/>
+    </g>
+    <text x="944" y="584" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="14.5" font-weight="700" fill="#92400E">macOS 钥匙串</text>
+    <rect x="944" y="592" width="154" height="22" rx="6" fill="#FEF3C7" stroke="#FCD34D" stroke-width="1"/>
+    <text x="1021" y="607" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#92400E">Gemini Safe Storage</text>
+    <text x="908" y="635" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12" fill="#78350F">用户授权的本地解密密钥</text>
+  </g>
+
+  <!-- COLUMN 4: Google Cloud -->
+  <g id="card-google-cloud" filter="url(#card-shadow)">
+    <rect x="1230" y="154" width="164" height="218" rx="16" fill="#FFFFFF" stroke="#D97706" stroke-width="2"/>
+    <path d="M 1246 154 H 1378 A 16 16 0 0 1 1394 170 V 218 H 1230 V 170 A 16 16 0 0 1 1246 154 Z" fill="#FEF3C7"/>
+    <line x1="1230" y1="218" x2="1394" y2="218" stroke="#FDE68A" stroke-width="1"/>
+    <!-- Cloud icon -->
+    <g transform="translate(1242, 173)" fill="none" stroke="#B45309" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6.5 18h13a4.5 4.5 0 0 0 .6-8.95A6.5 6.5 0 0 0 6.5 7.4 4.8 4.8 0 0 0 6.5 18z"/>
+    </g>
+    <text x="1276" y="185" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="15" font-weight="700" fill="#92400E">Google 云端</text>
+    <text x="1276" y="204" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" fill="#B45309">Gemini 服务</text>
+    <text x="1246" y="268" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#78350F">•  Google 账号登录</text>
+    <text x="1246" y="295" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#78350F">•  云端模型推理</text>
+    <text x="1246" y="322" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" fill="#78350F">•  仅官方通道通信</text>
+  </g>
+
+  <!-- Cloud isolation note -->
+  <g id="card-cloud-isolation">
+    <rect x="1230" y="432" width="164" height="162" rx="14" fill="#FEF3C7" stroke="#F59E0B" stroke-width="1.5"/>
+    <!-- Lock icon -->
+    <g transform="translate(1300, 446)" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="10" width="16" height="11" rx="2"/>
+      <path d="M7 10V7a5 5 0 0 1 10 0v3"/>
+    </g>
+    <text x="1312" y="486" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="700" fill="#92400E">严格网络隔离</text>
+    <text x="1312" y="508" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12.5" fill="#92400E">所有登录与云端流量</text>
+    <text x="1312" y="528" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12.5" fill="#92400E">均严格留在官方</text>
+    <text x="1312" y="548" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12.5" fill="#92400E">Gemini.app 内部，</text>
+    <text x="1312" y="568" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12.5" fill="#92400E">桥接进程绝不联网。</text>
+  </g>
+
+  <!-- SECURITY BOUNDARY BANNER -->
+  <g id="card-security-boundary">
+    <rect x="52" y="684" width="1080" height="86" rx="14" fill="#F0FDFA" stroke="#0F766E" stroke-width="1.75" stroke-dasharray="6 4"/>
+    <!-- Shield/Lock icon -->
+    <g transform="translate(72, 707)" stroke="#0F766E" stroke-width="2" fill="#CCFBF1" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M18 2L4 8v10c0 9 6 16.5 14 20 8-3.5 14-11 14-20V8L18 2z"/>
+      <rect x="13" y="18" width="10" height="8" rx="1.5" fill="#0F766E" stroke="none"/>
+      <path d="M15 18v-3a3 3 0 0 1 6 0v3" fill="none" stroke="#0F766E" stroke-width="2"/>
+    </g>
+    <text x="118" y="722" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="14" font-weight="700" letter-spacing="0.4" fill="#0F766E">本地安全边界</text>
+    <text x="118" y="743" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12" fill="#115E59">由本地桥接层严格保障</text>
+    <rect x="298" y="698" width="194" height="58" rx="10" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.25"/>
+    <circle cx="316" cy="719" r="5" fill="#0F766E"/>
+    <path d="M 313.5 719 L 315.3 720.8 L 318.8 717.2" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="328" y="723" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="600" fill="#0F172A">零网络请求</text>
+    <text x="312" y="744" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" fill="#475569">桥接进程不发起联网</text>
+    <rect x="504" y="698" width="194" height="58" rx="10" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.25"/>
+    <circle cx="522" cy="719" r="5" fill="#0F766E"/>
+    <path d="M 519.5 719 L 521.3 720.8 L 524.8 717.2" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="534" y="723" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="600" fill="#0F172A">无代码注入</text>
+    <text x="518" y="744" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" fill="#475569">绝不修改官方应用</text>
+    <rect x="710" y="698" width="194" height="58" rx="10" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.25"/>
+    <circle cx="728" cy="719" r="5" fill="#0F766E"/>
+    <path d="M 725.5 719 L 727.3 720.8 L 730.8 717.2" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="740" y="723" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="600" fill="#0F172A">数据库只读</text>
+    <text x="724" y="744" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" fill="#475569">绝不写入本地存储</text>
+    <rect x="916" y="698" width="194" height="58" rx="10" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.25"/>
+    <circle cx="934" cy="719" r="5" fill="#0F766E"/>
+    <path d="M 931.5 719 L 933.3 720.8 L 936.8 717.2" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="946" y="723" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="13" font-weight="600" fill="#0F172A">默认仅元数据日志</text>
+    <text x="930" y="744" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" fill="#475569">不记录提示词与正文</text>
+  </g>
+
+  <!-- ARROWS & CONNECTORS -->
+  <g id="connectors">
+    <!-- 1. ACP Client <-> gemini-task-acp (stdio JSON-RPC) -->
+    <line x1="296" y1="396" x2="420" y2="396" stroke="#7C3AED" stroke-width="2.75" marker-start="url(#arr-purple-start)" marker-end="url(#arr-purple-end)"/>
+    <rect x="303" y="346" width="110" height="40" rx="8" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1"/>
+    <text x="358" y="363" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12" font-weight="700" fill="#6D28D9">ACP v1</text>
+    <text x="358" y="379" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#4C1D95">stdio JSON-RPC</text>
+    <text x="358" y="416" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" font-weight="500" fill="#64748B">无需开放端口</text>
+
+    <!-- 2. Control Plane -> Official Gemini.app (macOS Accessibility) -->
+    <line x1="724" y1="312" x2="885" y2="312" stroke="#2563EB" stroke-width="2.75" marker-end="url(#arr-blue-end)"/>
+    <rect x="735" y="264" width="142" height="38" rx="8" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1"/>
+    <text x="806" y="280" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12" font-weight="700" fill="#1D4ED8">macOS 辅助功能</text>
+    <text x="806" y="295" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11" fill="#475569">控制操作指令</text>
+
+    <!-- 3. Official Gemini.app -> Local Gemini DB (writes own DB) -->
+    <line x1="1011" y1="372" x2="1011" y2="427" stroke="#64748B" stroke-width="2.25" stroke-dasharray="5 4" marker-end="url(#arr-slate-end)"/>
+    <rect x="1022" y="388" width="102" height="24" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="1073" y="404" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" font-weight="600" fill="#475569">写入本地库</text>
+
+    <!-- 4. Local Gemini DB -> Data Plane (Read-only stream) -->
+    <line x1="890" y1="490" x2="729" y2="490" stroke="#059669" stroke-width="2.75" marker-end="url(#arr-green-end)"/>
+    <rect x="739" y="442" width="136" height="38" rx="8" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1"/>
+    <text x="807" y="458" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12" font-weight="700" fill="#047857">只读流式读取</text>
+    <text x="807" y="473" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11" fill="#475569">回复与思考内容</text>
+
+    <!-- 5. macOS Keychain -> Data Plane (Decrypt key) -->
+    <line x1="890" y1="596" x2="729" y2="596" stroke="#059669" stroke-width="2.25" stroke-dasharray="5 4" marker-end="url(#arr-green-end)"/>
+    <rect x="752" y="564" width="110" height="24" rx="6" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1"/>
+    <text x="807" y="580" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="11.5" font-weight="600" fill="#92400E">本地解密密钥</text>
+
+    <!-- 6. Official Gemini.app <-> Google Cloud -->
+    <line x1="1137" y1="264" x2="1225" y2="264" stroke="#D97706" stroke-width="2.75" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber-end)"/>
+    <rect x="1142" y="220" width="78" height="34" rx="8" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1"/>
+    <text x="1181" y="235" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#B45309">HTTPS</text>
+    <text x="1181" y="249" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="10.5" fill="#92400E">官方云端流量</text>
+  </g>
+
+  <!-- FOOTER LEGEND -->
+  <g id="legend">
+    <rect x="28" y="814" width="1384" height="62" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.25"/>
+    <text x="52" y="850" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12" font-weight="700" letter-spacing="0.8" fill="#64748B">图例</text>
+    <line x1="110" y1="830" x2="110" y2="860" stroke="#E2E8F0" stroke-width="1.25"/>
+    <line x1="128" y1="846" x2="166" y2="846" stroke="#7C3AED" stroke-width="2.5" marker-start="url(#arr-purple-start)" marker-end="url(#arr-purple-end)"/>
+    <text x="176" y="850" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12.5" font-weight="500" fill="#334155">ACP stdio JSON-RPC</text>
+    <line x1="370" y1="846" x2="408" y2="846" stroke="#2563EB" stroke-width="2.5" marker-end="url(#arr-blue-end)"/>
+    <text x="418" y="850" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12.5" font-weight="500" fill="#334155">控制面（辅助功能）</text>
+    <line x1="646" y1="846" x2="684" y2="846" stroke="#059669" stroke-width="2.5" marker-end="url(#arr-green-end)"/>
+    <text x="694" y="850" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12.5" font-weight="500" fill="#334155">只读数据观察</text>
+    <line x1="916" y1="846" x2="954" y2="846" stroke="#64748B" stroke-width="2.5" stroke-dasharray="5 4" marker-end="url(#arr-slate-end)"/>
+    <text x="964" y="850" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12.5" font-weight="500" fill="#334155">Gemini.app 写入本地库</text>
+    <line x1="1152" y1="846" x2="1190" y2="846" stroke="#D97706" stroke-width="2.5" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber-end)"/>
+    <text x="1200" y="850" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'SF Pro Display', sans-serif" font-size="12.5" font-weight="500" fill="#334155">官方应用云端流量</text>
+  </g>
+</svg>

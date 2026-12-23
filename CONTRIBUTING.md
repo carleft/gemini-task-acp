@@ -20,7 +20,54 @@ make test
 python3 scripts/render-packaging.py --self-test
 ```
 
-`make test` runs, in order: local code signing (`scripts/codesign-local.sh`), `scripts/check_architecture_dag.py` (8-layer dependency allowlist), `scripts/check_design_guards.py` (read-only SQLite entry point, no network API, no bare `print(`, no T3 leakage outside `Adapters/`, default `delete-on-close=off`, zero third-party dependency manifests), the Swift unit tests, and `scripts/test_acp_mock.py`. New files must belong to an existing layer; reverse or cross-layer dependencies outside the DAG fail the check.
+`make test` runs, in order: local code signing (`scripts/codesign-local.sh`), `scripts/check_architecture_dag.py` (8-layer dependency allowlist), `scripts/check_design_guards.py` (read-only SQLite entry point, no network API, no bare `print(`, no T3 leakage outside `Adapters/`, default `delete-on-close=off`, zero third-party dependency manifests), the Swift unit tests, and `scripts/test_acp_mock.py`. Checks and tests **do not access Keychain or launch Gemini.app**, making them suitable for CI and day-to-day regression. New files must belong to an existing layer; reverse or cross-layer dependencies outside the DAG fail the check.
+
+`make restart` compiles, then restarts T3's `acpRegistry_acp` provider via `scripts/restart-gemini-task-acp.mjs` and confirms the ACP probe succeeds (the restart script requires Node.js 22+). `make clean` removes `.build/`.
+
+### Live E2E: `scripts/test_acp_live.py`
+
+Requires a locally built `.build/gemini-task-acp`, a running `Gemini.app`, and Keychain authorization. Runs the six cases **T1–T6** serially:
+
+| Case | Name |
+| --- | --- |
+| T1 | Short reply + fast settle |
+| T2 | Rich Markdown streaming |
+| T3 | Multi-turn follow-up |
+| T4 | Thought streaming |
+| T5 | Permission approval |
+| T6 | Cancel and recover |
+
+Each run archives `run.log`, `rpc-trace.jsonl`, `stderr.log`, `summary.json`, `replay-trace.json`, and `turn-logs/` under `/tmp/gemini-acp-e2e/<timestamp>-<runId>/`. Offline self-test (built-in mock server, does not touch Gemini):
+
+```sh
+python3 scripts/test_acp_live.py --self-test
+```
+
+### Local `.tgz` Testing
+
+Package and install a self-contained npm test package without a public release (bundles a universal native binary, ad-hoc signed by default to match the external user environment):
+
+```sh
+make npm-pack                              # generates dist/gemini-task-acp-0.0.0-dev.1.tgz by default
+npm i -g ./dist/gemini-task-acp-0.0.0-dev.1.tgz
+```
+
+Use `NPM_VERSION=<semver>` to specify the test version (does not modify `Product.version` in source).
+
+### Local Code Signing (Reducing Keychain Prompts on Rebuild)
+
+macOS Keychain checks both the **Designated Requirement (DR)** and the **Partition ID**. A self-signed certificate can only stabilize the DR; with `TeamIdentifier=not set`, the Partition ID still falls back to the changing `cdhash`. An **Apple Development** certificate from Xcode (a free Apple ID works) carries a stable `teamid:` and avoids a Keychain prompt on every rebuild:
+
+```sh
+security find-identity -v -p codesigning   # find the "Apple Development: ..." identity name
+export GEMINI_TASK_ACP_CODESIGN_IDENTITY="Apple Development: Your Name (XXXXXXXXXX)"
+make
+# or: make CODESIGN_IDENTITY="Apple Development: Your Name (XXXXXXXXXX)"
+
+scripts/codesign-local.sh --check         # inspect signature and DR
+```
+
+`make`, `make test`, and `make restart` all check the signature before running; whenever `CODESIGN_IDENTITY` / `GEMINI_TASK_ACP_CODESIGN_IDENTITY` is non-empty, they re-sign with the specified identity automatically. In the `Makefile`, a non-empty `CODESIGN_IDENTITY` takes precedence when both are set; direct `scripts/codesign-local.sh` calls read `GEMINI_TASK_ACP_CODESIGN_IDENTITY`. When unset, they fall back to ad-hoc and print a warning; each rebuild will still re-trigger Keychain authorization. Click "Always Allow" once the first time you run with a new identity.
 
 ## Git & Commit Conventions
 
