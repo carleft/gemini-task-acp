@@ -39,6 +39,7 @@ $(TEST_BIN): $(KIT) $(TESTS)
 
 test: sign $(TEST_BIN)
 	python3 scripts/check_architecture_dag.py
+	python3 scripts/check_design_guards.py
 	$(TEST_BIN)
 	python3 scripts/test_acp_mock.py
 

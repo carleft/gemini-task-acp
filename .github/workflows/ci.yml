@@ -4,13 +4,14 @@ on:
   push:
     branches:
       - main
-      - "feat/**"
   pull_request:
+    branches:
+      - main
 
 permissions:
   contents: read
 
-# Push to feat/** and the pull_request event both run this workflow. Group them
+# Pull requests targeting main and pushes to main run this workflow. Group them
 # by the head branch so the duplicate run is cancelled.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
