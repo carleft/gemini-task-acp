@@ -6725,7 +6725,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 2
 
         env = build_env(ctx)
-        command = [str(binary_path), "acp"]
+        command = [str(binary_path)]
         results = run_suite(ctx, command, env, case_ids)
         summary = build_summary(ctx, results, preflight)
         write_artifacts(ctx, results, summary)

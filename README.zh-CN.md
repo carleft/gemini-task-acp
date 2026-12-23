@@ -30,7 +30,7 @@ cd gemini-task-acp && make
 
 - **单个 Swift 二进制。** `swiftc` 直接链接系统框架 `Cocoa`、`ApplicationServices`、`Security`、`LocalAuthentication` 和 `libsqlite3`。
 - **纯 DB 回复路径。** 助手正文与 thought 一律来自只读 `ChatInfo2.store` + 内存 AES-256-GCM 解密（仅解析 `key_id == 2` / USER_DATA）。Accessibility (AX) 只负责发 prompt、扫描停止/审批控制面并点击允许或停止，不读窗口正文。
-- **隐私边界。** 只读 SQLite（`mode=ro`，`PRAGMA query_only = ON`）；读取 `Gemini Keys` blob 到内存后仅解析 `key_id == 2`（不提取/不使用 `key_id == 1` 凭据），内存缓冲使用 `memset_s` 清零；默认不把解密内容写入日志、`doctor --check-decrypt` 或 `probe-db`；无网络、MITM 或注入。注意该路径依赖 Gemini.app 私有本地存储格式，Gemini 更新后可能失效。
+- **隐私边界。** 只读 SQLite（`mode=ro`，`PRAGMA query_only = ON`）；读取 `Gemini Keys` blob 到内存后仅解析 `key_id == 2`（不提取/不使用 `key_id == 1` 凭据），内存缓冲使用 `memset_s` 清零；不把解密内容写入日志或 `doctor --check-decrypt` 输出；无网络、MITM 或注入。注意该路径依赖 Gemini.app 私有本地存储格式，Gemini 更新后可能失效。
 - **权限原样转发。** Gemini 弹出审批卡片时，`AcpSessionServer`（`TurnExecutor.swift`）向客户端发送 `session/request_permission`（`allow_once` / `reject_once`），由客户端决定允许或拒绝。
 - **可替换的 `ClientAdapter`。** 默认 `GenericClientAdapter`。识别到 T3 Code 时改用 `T3CodeClientAdapter`，也可用环境变量显式指定。
 
@@ -162,7 +162,7 @@ flowchart LR
 <a id="clients"></a>
 ## 接入指南
 
-客户端把本程序当作 ACP agent 拉起，stdio 即协议。无参数和 `acp` 子命令都会启动服务。
+客户端把本程序当作 ACP agent 拉起，stdio 即协议。无参数运行即启动服务。
 
 ### 通用 ACP / Zed
 
@@ -208,34 +208,15 @@ T3 adapter 在 generic 行为之外自动加上：
 <a id="commands"></a>
 ## 命令
 
-`--help` / `-h` 可出现在参数中的任意位置。`--mock` 会先被剥掉，再分发其余参数。
-
 | 调用 | 作用 |
 | --- | --- |
-| `gemini-task-acp` | 启动 ACP v1 stdio 服务 |
-| `gemini-task-acp acp` | 同上 |
-| `--mock` | 与上面两种启动方式组合。不碰 Gemini，供协议测试 |
+| `gemini-task-acp` | 启动 ACP v1 stdio 服务（默认） |
 | `gemini-task-acp doctor [--json] [--check-decrypt]` | 检查辅助功能、Gemini.app、登录、锁屏、显示器休眠、账号、`ChatInfo2.store`、已授权目录、当前模型与 `sessions.json` 只读清理统计（可回收空壳、DB 已消失仅需清记录、DB 仍存在的已关闭/过期待清理子任务对话数；只读 DB 不可读时降级并明确标注未校验）。默认不访问 Keychain。`--check-decrypt` 会读取密钥并试解密最新助手行，**只输出元数据**（字符数、`comp=` 等，无正文）。`--json` 同字段；`--check-decrypt` 失败时退出码 `1` |
-| `gemini-task-acp probe-db [flags]` | 只读采样 `ChatInfo2.store` 最新助手行的解密元数据时间线（`pk`、`chars`、`comp=`、`thChars=` 等），**不输出正文** |
 | `gemini-task-acp gc-chats [--apply] [--delegated-only\|--all] [--older-than <seconds>] [--json]` | 清理 `sessions.json` 中的过期空壳记录与孤儿 Gemini 对话。默认 dry-run 只预览不修改；默认 `--delegated-only` 仅清理空壳与显式标记的子任务对话，跳过主对话与升级前未标记的历史记录；带 `closedAt` 的已关闭待删记录不受 `--older-than` 限制，`--all` 可一并清理主对话与未标记历史记录。`--apply` 执行清理；`--help` / `-h` 打印帮助并退出 `0`。建议无活跃任务时执行 `--apply` |
-| `gemini-task-acp --version` / `-v` | 打印 `gemini-task-acp <version>` |
+| `gemini-task-acp --version` / `-v` / `-V` | 打印 `gemini-task-acp <version>` |
 | `gemini-task-acp --help` / `-h` | 打印用法 |
 
-`probe-db` 与 `gc-chats` 退出码：`0` 成功，`1` 执行/读库/删除失败，`2` 参数错误。未知子命令退出 `2`。
-
-<details>
-<summary><strong>probe-db flags</strong></summary>
-
-| Flag | 作用 |
-| --- | --- |
-| `--json` | 机器可读报告（含 `keystore` 与 `samples`） |
-| `--watch` | 按间隔重复采样。未给 `--samples` 时采 8 次 |
-| `--samples N` | 采样次数，1–60。非 watch 时默认 1 |
-| `--interval-ms N` | 采样间隔，默认 250，允许 50–5000 |
-| `--chat <uuid>` | 指定 `ZCHATUUID`；省略时用当前活跃会话 |
-| `--no-interaction` | 禁止交互式 Keychain 弹窗（等同运行时 `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0`） |
-
-</details>
+退出码：`0` 成功（含 `--help` 与 `--version`），`1` 执行/检查失败，`2` 参数错误。维护与调试命令见 [`CONTRIBUTING.md`](CONTRIBUTING.md#maintainer--debugging-commands)。
 
 <a id="env"></a>
 ## 环境变量
@@ -341,7 +322,7 @@ scripts/codesign-local.sh --check         # 查看签名与 DR
 
 ACP 回合在等待用户授权 Keychain 时，会通过 `session/update` 的 `agent_message_chunk` 发出一条「正在等待你授予 Keychain 访问权限」提示；授权或拒绝后会追加对应结果，避免看起来像卡死。
 
-无交互环境（探针 / CI）可设 `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0` 或 `probe-db --no-interaction`；此时需已用「始终允许」授过权。
+无交互环境（探针 / CI）可设 `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0`；此时需已用「始终允许」授过权。
 
 ### Gatekeeper 与未公证构建
 

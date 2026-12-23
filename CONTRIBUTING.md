@@ -35,6 +35,28 @@ python3 scripts/render-packaging.py --self-test
 - Verify `make test` and `python3 scripts/render-packaging.py --self-test` pass before opening a PR.
 - Avoid committing personal paths, local machine identifiers, or real chat/Keychain data in tests or fixtures.
 
+## Maintainer / Debugging Commands
+
+The following commands and flags are intentionally hidden from end-user `--help` and `README.md`, but remain available for development, testing, and compatibility:
+
+| Invocation | Purpose |
+| --- | --- |
+| `--mock` | Starts the fake ACP server without touching Gemini.app or Keychain. Used by `scripts/test_acp_mock.py` and `scripts/test_acp_live.py --self-test`. |
+| `gemini-task-acp probe-db [flags]` | Read-only decryption metadata timeline for the latest assistant row in `ChatInfo2.store` (`pk`, `chars`, `comp=`, `thChars=`, etc.). Exit codes: `0` success, `1` execution/DB error, `2` invalid arguments. |
+
+`probe-db` flags:
+
+| Flag | Description |
+| --- | --- |
+| `--json` | Machine-readable report (includes `keystore` and `samples`) |
+| `--watch` | Repeat sampling at the interval. Samples 8 times when `--samples` is omitted |
+| `--samples N` | Number of samples, 1–60. Defaults to 1 when not watching |
+| `--interval-ms N` | Sampling interval in milliseconds, default `250`, allowed `50`–`5000` |
+| `--chat <uuid>` | Specify `ZCHATUUID`; uses the currently active session when omitted |
+| `--pk <N>` | Inspect metadata for a single row primary key |
+| `--dump-proto` | Requires `--pk`. Prints protobuf wire structure (field numbers, types, and byte lengths only — no decrypted string content) |
+| `--no-interaction` | Disables interactive Keychain prompts (equivalent to `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0`) |
+
 ## Release Maintenance
 
 Maintainers do not edit `Product.version` by hand when releasing. `scripts/build-release.sh` copies the sources to a temporary directory, rewrites the version there, and then compiles, without modifying `Sources/` or writing into `.build/`:
