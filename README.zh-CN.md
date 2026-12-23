@@ -52,7 +52,7 @@ cd gemini-task-acp && make
 ## 安装与升级
 
 > [!NOTE]
-> 首次公开发布前，请使用「本地 `.tgz` 内测」或「从源码」。下面的 npm 和 Homebrew 章节描述的是发布后的安装方式。
+> 首次公开发布前，请使用「本地 `.tgz` 内测」或「从源码」。下面的 npm 章节描述的是发布后的安装方式。
 
 ### 本地 `.tgz` 内测
 
@@ -79,15 +79,6 @@ npm update -g gemini-task-acp
 
 npm 包声明 `"os": ["darwin"]` 与 `"cpu": ["arm64", "x64"]`，非 macOS 平台安装会被包管理器拒绝；若绕过限制，包装脚本在非 darwin 上会以退出码 `1` 退出。设置环境变量 `GEMINI_TASK_ACP_BIN` 可覆盖包内二进制路径，指向本地自编二进制。
 
-### Homebrew（发布后可用）
-
-```sh
-brew install carleft/tap/gemini-task-acp
-brew upgrade gemini-task-acp
-```
-
-Homebrew formula 从公开的 GitHub Release 下载 `gemini-task-acp-v<version>-darwin-universal.tar.gz`，要求 macOS 14 (Sonoma) 或更新。在维护者创建公开 tap、配置 `HOMEBREW_TAP_REPO` 并发布稳定版之前，Homebrew 命令不可用；请使用本地 `.tgz` 或源码构建。
-
 ### 从源码
 
 仓库没有 SwiftPM 依赖，`Makefile` 用 `swiftc` 编译：
@@ -112,7 +103,7 @@ make test
    ```
    确认 `doctor` 报告里的「就绪」为「是」，且 `--check-decrypt` 返回退出码 `0`。
 
-发布维护（签名、公证、npm、Homebrew tap）见 [CONTRIBUTING.md](CONTRIBUTING.md#release-maintenance)。
+发布维护（签名、公证、npm）见 [CONTRIBUTING.md](CONTRIBUTING.md#release-maintenance)。
 
 <a id="architecture"></a>
 ## 架构
@@ -190,6 +181,22 @@ Zed、Neovim、JetBrains 以及其他报了明确非 T3 名字的客户端使用
 唯一例外是 cwd 等于或位于 `GEMINI_TASK_ACP_SCRATCH_DIRS`（冒号分隔）中的某一项：这类 scratch 会话首轮不注入 `[Working Directory: ...]`。
 
 ### T3 Code
+
+#### 在 T3 Code 中接入
+
+`gemini-task-acp` 是一个 stdio ACP 服务，必须由 T3 Code 作为 provider 拉起。它不在官方 ACP Registry 里（Registry 只收录带 ACP `authMethods` 的 agent，而本服务复用 Gemini.app 的登录状态），所以在 T3 Code 里手动添加一次本地 ACP 命令：
+
+1. 安装（见[安装与升级](#install)）：
+   ```sh
+   npm i -g gemini-task-acp
+   ```
+2. 打开 T3 Code → **Settings → Providers → Add provider → Show more → Local ACP command**。
+3. 填写：
+   - **Command**：`gemini-task-acp`。从桌面启动的 T3 Code 可能读不到 npm 全局 bin 目录；如果提示找不到命令，先在终端运行 `which gemini-task-acp`（或 `npm prefix -g` 查看 npm 全局 bin 目录），把得到的绝对路径填进来；或用 `npx`，参数填 `-y` 和 `gemini-task-acp`（每行一个）。
+   - **Arguments**：用全局命令时留空（参数按字面传入，每行一个，不走 shell 展开）。
+   - **Display name**：`Gemini Task ACP`。
+4. 添加并启用。首次拉起时 macOS 会要求给 **T3 Code** 辅助功能权限（系统设置 → 隐私与安全性 → 辅助功能）；首次会话读取 `Gemini Safe Storage` 时选择 **「始终允许」**。
+5. 在 T3 Code 里选择 Gemini Task ACP 这个 agent，发消息即可。
 
 客户端名或标题匹配 `t3 code` / `t3code` / `t3-code` / `t3_code`，或单独的 `t3` 时，自动使用 `T3CodeClientAdapter`。`chat3`、`git3` 不算。未具名客户端若带有 `T3CODE_THREAD_ID` 或 `T3CODE_HOME`，同样走 T3 adapter。强制指定：
 
@@ -305,7 +312,7 @@ JSON 字段包括 `ok`、`ready`、`accessibilityTrusted`、`geminiInstalled`、
 
 首次解密需 macOS 弹出 **Keychain** 访问 `Gemini Safe Storage`（`Gemini Keys`）。建议在对话框选 **「始终允许」**，避免每个 turn 都打断。
 
-二进制路径或签名在变时会重新触发 ACL——常见场景包括 Homebrew Cellar 升级、`npx` / `pnpm` 换新 vendor、或仅 ad-hoc 签名的 `make` 重编译（每次 `cdhash` 不同）。
+二进制路径或签名在变时会重新触发 ACL——常见场景包括 `npm update -g`、`npx` / `pnpm` 换新 vendor、或仅 ad-hoc 签名的 `make` 重编译（每次 `cdhash` 不同）。
 
 macOS Keychain 会同时检查 **Designated Requirement** 和 **Partition ID**。自签证书只能稳定 DR，`TeamIdentifier=not set` 时 Partition ID 仍会退回每次变化的 `cdhash`；Xcode 提供的 **Apple Development** 证书（免费 Apple ID 也可以）带有稳定 `teamid:`，才能真正避免每次重编译都弹窗：
 
@@ -326,14 +333,14 @@ ACP 回合在等待用户授权 Keychain 时，会通过 `session/update` 的 `a
 
 ### Gatekeeper 与未公证构建
 
-建议通过 **npm** 或 **Homebrew** 安装，而不是用浏览器手动下载未公证的归档（浏览器下载的文件会带 `com.apple.quarantine` 隔离属性）。
+建议通过 **npm** 安装，而不是用浏览器手动下载未公证的归档（浏览器下载的文件会带 `com.apple.quarantine` 隔离属性）。
 
 在未使用 Apple Developer ID 签名与公证的情况下，发布包里的二进制采用 ad-hoc 签名：每个新版本的二进制哈希（`cdhash`）不同，因此升级到新版本后 Keychain 会重新弹一次访问授权；在同一版本上点击一次 **「始终允许」** 后，该版本后续不再弹窗。
 
 ### 辅助功能授权与升级
 
 > [!NOTE]
-> macOS 的 TCC 辅助功能权限绑定的是**启动 `gemini-task-acp` 的宿主应用**（例如 T3 Code、终端、Zed），而不是 `gemini-task-acp` 二进制本身。升级 `gemini-task-acp`（如 `npm update`、`brew upgrade` 或重新编译）**不会**让宿主应用的辅助功能权限失效；升级影响的是上文提到的 **Keychain ACL**。只有在宿主应用自身重装/更新签名，或更换了另一个宿主启动时，才需要在「系统设置 → 隐私与安全性 → 辅助功能」里重新确认对应宿主应用的勾选状态。
+> macOS 的 TCC 辅助功能权限绑定的是**启动 `gemini-task-acp` 的宿主应用**（例如 T3 Code、终端、Zed），而不是 `gemini-task-acp` 二进制本身。升级 `gemini-task-acp`（如 `npm update` 或重新编译）**不会**让宿主应用的辅助功能权限失效；升级影响的是上文提到的 **Keychain ACL**。只有在宿主应用自身重装/更新签名，或更换了另一个宿主启动时，才需要在「系统设置 → 隐私与安全性 → 辅助功能」里重新确认对应宿主应用的勾选状态。
 
 <details>
 <summary><strong>锁屏、休眠、未登录</strong></summary>

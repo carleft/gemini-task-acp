@@ -13,12 +13,10 @@ name: Release
 #   APPLE_NOTARY_PASSWORD
 #   APPLE_NOTARY_TEAM_ID
 #   NPM_TOKEN                         npm publish; skipped when unset
-#   HOMEBREW_TAP_TOKEN                contents permission on the tap
-#   HOMEBREW_TAP_REPO                 owner/name; formula is always uploaded as a release asset
 #
 # A prerelease is a SemVer prerelease identifier (the hyphen before '+'), not a
 # hyphen inside build metadata. Prereleases publish a GitHub prerelease and an
-# npm dist-tag of next. Homebrew tap updates run for stable versions only.
+# npm dist-tag of next.
 
 on:
   push:
@@ -247,7 +245,6 @@ jobs:
           BIN="${EXTRACT_DIR}/gemini-task-acp"
           python3 scripts/render-packaging.py \
             --version "$VERSION" \
-            --sha256 "$(cat "${ARCHIVE}.sha256")" \
             --binary "$BIN" \
             --out dist/packaging
           test -f dist/packaging/npm/vendor/gemini-task-acp
@@ -271,55 +268,8 @@ jobs:
           files: |
             dist/gemini-task-acp-v${{ steps.version.outputs.version }}-darwin-universal.tar.gz
             dist/gemini-task-acp-v${{ steps.version.outputs.version }}-darwin-universal.tar.gz.sha256
-            dist/packaging/homebrew/gemini-task-acp.rb
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push Homebrew formula
-        if: steps.version.outputs.is_prerelease != 'true'
-        env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          HOMEBREW_TAP_REPO: ${{ secrets.HOMEBREW_TAP_REPO }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" || -z "${HOMEBREW_TAP_REPO:-}" ]]; then
-            echo "HOMEBREW_TAP_TOKEN or HOMEBREW_TAP_REPO is unset; the formula stays a release asset only."
-            exit 0
-          fi
-          HOMEBREW_TAP_REPO="${HOMEBREW_TAP_REPO%.git}"
-          if [[ ! "$HOMEBREW_TAP_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
-            echo "HOMEBREW_TAP_REPO must look like owner/repo" >&2
-            exit 1
-          fi
-          umask 077
-          ASKPASS="$RUNNER_TEMP/git-askpass.sh"
-          TAP="$RUNNER_TEMP/homebrew-tap"
-          cleanup_tap() {
-            rm -f "$ASKPASS"
-            rm -rf "$TAP"
-          }
-          trap cleanup_tap EXIT
-          printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$HOMEBREW_TAP_TOKEN"' > "$ASKPASS"
-          chmod 700 "$ASKPASS"
-          export GIT_ASKPASS="$ASKPASS"
-          export GIT_TERMINAL_PROMPT=0
-          # Drop the runner checkout credential so the tap token is the one used.
-          git -c credential.helper= -c http.extraheader= -c http.https://github.com/.extraheader= \
-            clone "https://x-access-token@github.com/${HOMEBREW_TAP_REPO}.git" "$TAP"
-          mkdir -p "$TAP/Formula"
-          cp dist/packaging/homebrew/gemini-task-acp.rb "$TAP/Formula/gemini-task-acp.rb"
-          git -C "$TAP" add Formula/gemini-task-acp.rb
-          if git -C "$TAP" diff --cached --quiet; then
-            echo "Homebrew formula already matches ${VERSION}."
-            exit 0
-          fi
-          git -C "$TAP" \
-            -c user.name="github-actions[bot]" \
-            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -m "gemini-task-acp ${VERSION}"
-          git -c credential.helper= -c http.extraheader= -c http.https://github.com/.extraheader= \
-            -C "$TAP" push origin HEAD
 
       - name: Publish npm package
         env:

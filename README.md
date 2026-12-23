@@ -52,7 +52,7 @@ Protocol: JSON-RPC 2.0 over stdin/stdout (one frame per line, with `"jsonrpc": "
 ## Installation and Upgrades
 
 > [!NOTE]
-> Before the first public release, use "Local `.tgz` testing" or "From source". The npm and Homebrew sections below describe installation after release.
+> Before the first public release, use "Local `.tgz` testing" or "From source". The npm section below describes installation after release.
 
 ### Local `.tgz` Testing
 
@@ -79,15 +79,6 @@ Before the first `npm publish`, use the local `.tgz` above or the source build b
 
 The npm package declares `"os": ["darwin"]` and `"cpu": ["arm64", "x64"]`, so installation on non-macOS platforms is rejected by the package manager; if you bypass that, the wrapper script exits with code `1` on non-darwin. Set `GEMINI_TASK_ACP_BIN` to override the bundled binary path and point to a locally built binary.
 
-### Homebrew (Available After Release)
-
-```sh
-brew install carleft/tap/gemini-task-acp
-brew upgrade gemini-task-acp
-```
-
-The Homebrew formula downloads `gemini-task-acp-v<version>-darwin-universal.tar.gz` from public GitHub Releases and requires macOS 14 (Sonoma) or later. The Homebrew commands are unavailable until a maintainer creates the public tap, configures `HOMEBREW_TAP_REPO`, and publishes a stable release; use the local `.tgz` or source build instead.
-
 ### From Source
 
 The repo has no SwiftPM dependencies; the `Makefile` builds with `swiftc`:
@@ -112,7 +103,7 @@ make test
    ```
    Confirm the `doctor` report indicates ready (or `doctor --json` shows `"ready": true`) and `--check-decrypt` exits with code `0`.
 
-Release maintenance (signing, notarization, npm, Homebrew tap) is in [CONTRIBUTING.md](https://github.com/carleft/gemini-task-acp/blob/main/CONTRIBUTING.md#release-maintenance).
+Release maintenance (signing, notarization, npm) is in [CONTRIBUTING.md](https://github.com/carleft/gemini-task-acp/blob/main/CONTRIBUTING.md#release-maintenance).
 
 <a id="architecture"></a>
 ## Architecture
@@ -190,6 +181,22 @@ All workspaces are allowed by default: the cwd no longer has to be under a Gemin
 The only exception is when cwd equals or is inside an entry of `GEMINI_TASK_ACP_SCRATCH_DIRS` (colon-separated): these scratch sessions do not inject `[Working Directory: ...]` on the first turn.
 
 ### T3 Code
+
+#### Connect in T3 Code
+
+`gemini-task-acp` is a stdio ACP server, so T3 Code has to launch it as a provider. It is not in the official ACP Registry (the registry only lists agents with ACP `authMethods`, while this server reuses your Gemini.app sign-in), so add it once as a local ACP command:
+
+1. Install the package (see [Install](#install)):
+   ```sh
+   npm i -g gemini-task-acp
+   ```
+2. Open T3 Code → **Settings → Providers → Add provider → Show more → Local ACP command**.
+3. Fill in:
+   - **Command**: `gemini-task-acp`. T3 Code started from the desktop may not see the npm global bin directory; if the command is not found, run `which gemini-task-acp` in a terminal (or `npm prefix -g` to find the npm global bin directory) and paste the resulting absolute path, or use `npx` with arguments `-y` and `gemini-task-acp` (one per row).
+   - **Arguments**: leave empty when using the global command (arguments are passed literally, one per row, without shell expansion).
+   - **Display name**: `Gemini Task ACP`.
+4. Add and enable the provider. On first launch macOS asks for Accessibility permission for **T3 Code** (System Settings → Privacy & Security → Accessibility); on the first session, choose **Always Allow** when macOS asks for access to `Gemini Safe Storage`.
+5. Pick the Gemini Task ACP agent in T3 Code and send a prompt.
 
 When the client name or title matches `t3 code` / `t3code` / `t3-code` / `t3_code`, or is exactly `t3`, `T3CodeClientAdapter` is used automatically. `chat3` and `git3` do not count. An unnamed client carrying `T3CODE_THREAD_ID` or `T3CODE_HOME` also uses the T3 adapter. Force it with:
 
@@ -305,7 +312,7 @@ JSON fields include `ok`, `ready`, `accessibilityTrusted`, `geminiInstalled`, `g
 
 The first decryption triggers a macOS **Keychain** prompt for `Gemini Safe Storage` (`Gemini Keys`). Choose **"Always Allow"** in the dialog to avoid interrupting every turn.
 
-The binary path or signature changing triggers ACL again—common cases include Homebrew Cellar upgrades, `npx` / `pnpm` pulling a new vendor copy, or an ad-hoc-signed `make` rebuild (a different `cdhash` each time).
+The binary path or signature changing triggers ACL again—common cases include `npm update -g`, `npx` / `pnpm` pulling a new vendor copy, or an ad-hoc-signed `make` rebuild (a different `cdhash` each time).
 
 macOS Keychain checks both the **Designated Requirement** and the **Partition ID**. A self-signed certificate can only stabilize the DR; with `TeamIdentifier=not set`, the Partition ID still falls back to the changing `cdhash`. An **Apple Development** certificate from Xcode (a free Apple ID works) carries a stable `teamid:` and is what truly avoids a prompt on every rebuild:
 
@@ -326,14 +333,14 @@ For non-interactive environments (probes / CI), set `GEMINI_TASK_ACP_KEYCHAIN_IN
 
 ### Gatekeeper and Unnotarized Builds
 
-Prefer installing via **npm** or **Homebrew** rather than manually downloading unnotarized archives in a browser (browser downloads carry the `com.apple.quarantine` attribute).
+Prefer installing via **npm** rather than manually downloading unnotarized archives in a browser (browser downloads carry the `com.apple.quarantine` attribute).
 
 Without Apple Developer ID signing and notarization, the binary in release packages is ad-hoc signed: each new version has a different binary hash (`cdhash`), so Keychain prompts for access again after upgrading to a new version; after clicking **"Always Allow"** once on a given version, that version will not prompt again.
 
 ### Accessibility Authorization and Upgrades
 
 > [!NOTE]
-> macOS TCC Accessibility permission is bound to **the host app that launches `gemini-task-acp`** (e.g., T3 Code, Terminal, Zed), not the `gemini-task-acp` binary itself. Upgrading `gemini-task-acp` (e.g., `npm update`, `brew upgrade`, or rebuilding) **does not** invalidate the host app's Accessibility permission; upgrades affect the **Keychain ACL** described above. You only need to re-confirm the host app's checkbox in System Settings → Privacy & Security → Accessibility when the host app itself is reinstalled/its signature changes, or when you switch to a different host to launch it.
+> macOS TCC Accessibility permission is bound to **the host app that launches `gemini-task-acp`** (e.g., T3 Code, Terminal, Zed), not the `gemini-task-acp` binary itself. Upgrading `gemini-task-acp` (e.g., `npm update`, or rebuilding) **does not** invalidate the host app's Accessibility permission; upgrades affect the **Keychain ACL** described above. You only need to re-confirm the host app's checkbox in System Settings → Privacy & Security → Accessibility when the host app itself is reinstalled/its signature changes, or when you switch to a different host to launch it.
 
 <details>
 <summary><strong>Screen lock, sleep, signed out</strong></summary>
