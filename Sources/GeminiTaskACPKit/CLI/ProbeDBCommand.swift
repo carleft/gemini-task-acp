@@ -280,12 +280,10 @@ enum ProbeDBCommand {
                             truncated: &truncated,
                             into: &lines
                         )
-                    } else if let str = utf8 {
-                        lines.append("\(prefix)f\(fieldNumber) (str, \(copy.count)B) = \"\(formatPreview(str, maxChars: 160))\"")
+                    } else if utf8 != nil {
+                        lines.append("\(prefix)f\(fieldNumber) (str, \(copy.count)B)")
                     } else {
-                        let preview = copy.prefix(24).map { String(format: "%02x", $0) }.joined()
-                        let suffix = copy.count > 24 ? "..." : ""
-                        lines.append("\(prefix)f\(fieldNumber) (bytes, \(copy.count)B) 0x\(preview)\(suffix)")
+                        lines.append("\(prefix)f\(fieldNumber) (bytes, \(copy.count)B)")
                     }
                 }
             }
@@ -319,19 +317,6 @@ enum ProbeDBCommand {
             if v < 0x20 || v == 0x7F { return nil }
         }
         return str
-    }
-
-    private static func formatPreview(_ string: String, maxChars: Int) -> String {
-        let escaped = string
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\n")
-            .replacingOccurrences(of: "\r", with: "\\r")
-            .replacingOccurrences(of: "\t", with: "\\t")
-        if escaped.count <= maxChars {
-            return escaped
-        }
-        return String(escaped.prefix(maxChars)) + "...(\(string.count) chars)"
     }
 
     private static func emitReport(

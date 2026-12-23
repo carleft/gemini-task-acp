@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay ACP v1 against `gemini-task-acp acp --mock`."""
+"""Replay ACP v1 against `gemini-task-acp --mock`."""
 
 import json
 import os
@@ -68,7 +68,7 @@ class Server:
                     env[key] = value
         self.env = env
         self.proc = subprocess.Popen(
-            [BIN] + (args if args is not None else ["acp", "--mock"]),
+            [BIN] + (args if args is not None else ["--mock"]),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -332,6 +332,7 @@ def assert_model_config(result, expected_models=None):
 
 def main():
     check(os.path.isfile(BIN), f"missing {BIN}; run make first")
+    run_cli_help_check()
     auth = tempfile.TemporaryDirectory(prefix="gemini-task-acp-auth-")
     plist_dir = tempfile.TemporaryDirectory(prefix="gemini-task-acp-plist-")
     try:
@@ -383,6 +384,37 @@ def main():
         auth.cleanup()
         plist_dir.cleanup()
     print("acp mock protocol ok")
+
+
+def run_cli_help_check():
+    help_run = subprocess.run([BIN, "--help"], capture_output=True, text=True, timeout=10)
+    check(help_run.returncode == 0, f"--help exit={help_run.returncode}: {help_run.stderr}")
+    for expected in ("gemini-task-acp", "doctor", "gc-chats", "--version", "--help"):
+        check(expected in help_run.stdout, f"--help missing {expected!r}: {help_run.stdout!r}")
+    for hidden in ("probe-db", "--mock"):
+        check(hidden not in help_run.stdout, f"--help should hide {hidden!r}: {help_run.stdout!r}")
+    check(
+        re.search(r"(?:^|\s)acp(?:\s|$)", help_run.stdout) is None,
+        f"--help should hide 'acp' alias: {help_run.stdout!r}",
+    )
+    acp_run = subprocess.run([BIN, "acp"], capture_output=True, text=True, timeout=10)
+    check(acp_run.returncode == 2, f"removed 'acp' command exit={acp_run.returncode}")
+    unknown_run = subprocess.run([BIN, "bogus-command"], capture_output=True, text=True, timeout=10)
+    check(unknown_run.returncode == 2, f"unknown command exit={unknown_run.returncode}")
+    for flag in ("--version", "-V"):
+        version_run = subprocess.run([BIN, flag], capture_output=True, text=True, timeout=10)
+        check(
+            version_run.returncode == 0 and version_run.stdout.startswith("gemini-task-acp "),
+            f"{flag} unexpected: {version_run.stdout!r}",
+        )
+    doctor_help = subprocess.run([BIN, "doctor", "--help"], capture_output=True, text=True, timeout=10)
+    check(doctor_help.returncode == 0, f"doctor --help exit={doctor_help.returncode}: {doctor_help.stderr}")
+    check("doctor" in doctor_help.stdout, f"doctor --help missing 'doctor': {doctor_help.stdout!r}")
+    check("Commands:" not in doctor_help.stdout and "Usage:\n" not in doctor_help.stdout, f"doctor --help printed top-level help: {doctor_help.stdout!r}")
+    gc_help = subprocess.run([BIN, "gc-chats", "--help"], capture_output=True, text=True, timeout=10)
+    check(gc_help.returncode == 0, f"gc-chats --help exit={gc_help.returncode}: {gc_help.stderr}")
+    check("gc-chats" in gc_help.stdout, f"gc-chats --help missing 'gc-chats': {gc_help.stdout!r}")
+    check("Commands:" not in gc_help.stdout and "Usage:\n" not in gc_help.stdout, f"gc-chats --help printed top-level help: {gc_help.stdout!r}")
 
 
 def run_protocol(server, authorized):

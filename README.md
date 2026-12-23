@@ -30,7 +30,7 @@ cd gemini-task-acp && make
 
 - **Single Swift binary.** `swiftc` links directly against the system frameworks `Cocoa`, `ApplicationServices`, `Security`, `LocalAuthentication`, and `libsqlite3`.
 - **DB-only reply path.** Assistant text and thoughts always come from the read-only `ChatInfo2.store` plus in-memory AES-256-GCM decryption (only `key_id == 2` / USER_DATA is parsed). Accessibility (AX) only sends prompts, scans the stop/approval control plane, and clicks allow or stop; it never reads reply text from the window.
-- **Privacy boundary.** Read-only SQLite (`mode=ro`, `PRAGMA query_only = ON`); after reading the `Gemini Keys` blob into memory, only `key_id == 2` is parsed (`key_id == 1` credentials are neither extracted nor used), and in-memory buffers are zeroed with `memset_s`; decrypted content is not written to logs, `doctor --check-decrypt`, or `probe-db` by default; no network, MITM, or injection. Note that this path depends on Gemini.app's private local storage format and may break after a Gemini update.
+- **Privacy boundary.** Read-only SQLite (`mode=ro`, `PRAGMA query_only = ON`); after reading the `Gemini Keys` blob into memory, only `key_id == 2` is parsed (`key_id == 1` credentials are neither extracted nor used), and in-memory buffers are zeroed with `memset_s`; decrypted content is not written to logs or `doctor --check-decrypt` output; no network, MITM, or injection. Note that this path depends on Gemini.app's private local storage format and may break after a Gemini update.
 - **Permissions forwarded as-is.** When Gemini shows an approval card, `AcpSessionServer` (`TurnExecutor.swift`) sends `session/request_permission` (`allow_once` / `reject_once`) to the client, and the client decides to allow or reject.
 - **Pluggable `ClientAdapter`.** Defaults to `GenericClientAdapter`. Switches to `T3CodeClientAdapter` when T3 Code is detected; you can also select it explicitly with an environment variable.
 
@@ -162,7 +162,7 @@ Chinese and English approval card strings are catalogued in [`docs/gemini-ui-cat
 <a id="clients"></a>
 ## Clients
 
-Clients launch this program as an ACP agent; stdio is the protocol. Both no arguments and the `acp` subcommand start the server.
+Clients launch this program as an ACP agent; stdio is the protocol. Running it with no arguments starts the server.
 
 ### Generic ACP / Zed
 
@@ -208,34 +208,15 @@ On top of generic behavior, the T3 adapter adds:
 <a id="commands"></a>
 ## Commands
 
-`--help` / `-h` may appear anywhere in the arguments. `--mock` is stripped first, then the remaining arguments are dispatched.
-
 | Invocation | Description |
 | --- | --- |
-| `gemini-task-acp` | Start the ACP v1 stdio server |
-| `gemini-task-acp acp` | Same as above |
-| `--mock` | Combine with either startup mode. Does not touch Gemini; for protocol tests |
+| `gemini-task-acp` | Start the ACP v1 stdio server (default) |
 | `gemini-task-acp doctor [--json] [--check-decrypt]` | Checks Accessibility, Gemini.app, sign-in, screen lock, display sleep, account, `ChatInfo2.store`, authorized folders, current model, and `sessions.json` read-only cleanup stats (reclaimable empty shells, DB-gone records needing only cleanup, and closed/expired pending-cleanup delegated conversations whose DB still exists; degrades and explicitly marks unverified if the read-only DB is unreadable). Does not access Keychain by default. `--check-decrypt` reads the key and tries decrypting the latest assistant row, **outputting metadata only** (character count, `comp=`, etc., no text). `--json` uses the same fields; `--check-decrypt` exits `1` on failure |
-| `gemini-task-acp probe-db [flags]` | Read-only sample of the decryption metadata timeline for the latest assistant row in `ChatInfo2.store` (`pk`, `chars`, `comp=`, `thChars=`, etc.), **no text output** |
 | `gemini-task-acp gc-chats [--apply] [--delegated-only\|--all] [--older-than <seconds>] [--json]` | Cleans expired empty-shell records and orphan Gemini conversations from `sessions.json`. Dry-run by default (preview only); default `--delegated-only` cleans only empty shells and explicitly marked delegated conversations, skipping main conversations and unmarked legacy records; closed pending-deletion records with `closedAt` are not subject to `--older-than`; `--all` also cleans main conversations and unmarked legacy records. `--apply` executes cleanup; `--help` / `-h` prints help and exits `0`. Run `--apply` when no tasks are active |
-| `gemini-task-acp --version` / `-v` | Prints `gemini-task-acp <version>` |
+| `gemini-task-acp --version` / `-v` / `-V` | Prints `gemini-task-acp <version>` |
 | `gemini-task-acp --help` / `-h` | Prints usage |
 
-`probe-db` and `gc-chats` exit codes: `0` success, `1` execution/DB read/deletion failure, `2` argument error. Unknown subcommands exit `2`.
-
-<details>
-<summary><strong>probe-db flags</strong></summary>
-
-| Flag | Description |
-| --- | --- |
-| `--json` | Machine-readable report (includes `keystore` and `samples`) |
-| `--watch` | Repeat sampling at the interval. Samples 8 times when `--samples` is omitted |
-| `--samples N` | Number of samples, 1–60. Defaults to 1 when not watching |
-| `--interval-ms N` | Sampling interval, default 250, allowed 50–5000 |
-| `--chat <uuid>` | Specify `ZCHATUUID`; uses the currently active session when omitted |
-| `--no-interaction` | Disables interactive Keychain prompts (same as runtime `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0`) |
-
-</details>
+Exit codes: `0` success (including `--help` and `--version`), `1` execution/check failure, `2` invalid arguments. For maintainer/debugging commands, see [`CONTRIBUTING.md`](https://github.com/carleft/gemini-task-acp/blob/main/CONTRIBUTING.md#maintainer--debugging-commands).
 
 <a id="env"></a>
 ## Environment Variables
@@ -341,7 +322,7 @@ scripts/codesign-local.sh --check         # inspect signature and DR
 
 While an ACP turn waits for the user to authorize Keychain, it emits an `agent_message_chunk` via `session/update` telling the user that Keychain access is awaited (the message text is localized); after authorization or denial it appends the corresponding result so it does not look stuck.
 
-For non-interactive environments (probes / CI), set `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0` or `probe-db --no-interaction`; authorization must already have been granted via "Always Allow".
+For non-interactive environments (probes / CI), set `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0`; authorization must already have been granted via "Always Allow".
 
 ### Gatekeeper and Unnotarized Builds
 

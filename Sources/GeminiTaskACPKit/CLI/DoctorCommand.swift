@@ -1,9 +1,28 @@
 import Foundation
 
 enum DoctorCommand {
-    private static let knownFlags: Set<String> = ["--json", "--check-decrypt"]
+    private static let knownFlags: Set<String> = ["--json", "--check-decrypt", "--help", "-h"]
+
+    static let helpText = """
+    Usage: \(Product.name) doctor [--json] [--check-decrypt]
+
+    Check Accessibility, Gemini.app, sign-in, screen lock, display, account,
+    ChatInfo2.store, authorized folders, current model, and session cleanup status.
+    Does not access Keychain unless --check-decrypt is specified.
+
+    Options:
+      --json           Output machine-readable JSON report
+      --check-decrypt  Read key and decrypt the latest assistant row (metadata only)
+      -h, --help       Show this help message
+
+    Exit codes: 0 ready (or without --check-decrypt), 1 --check-decrypt failed, 2 invalid arguments.
+    """
 
     static func run(_ arguments: [String]) -> Int32 {
+        if arguments.contains("--help") || arguments.contains("-h") {
+            FileHandle.standardOutput.write(Data((helpText + "\n").utf8))
+            return 0
+        }
         let sessions = SessionStore()
         let driver = LiveGeminiAXDriver(sessions: sessions)
         let chatStore = PersistentChatStore()
@@ -32,6 +51,10 @@ enum DoctorCommand {
         sessionCleanupProvider: (() -> SessionCleanupReport)? = nil,
         writeStdout: @escaping (Data) -> Void
     ) -> Int32 {
+        if arguments.contains("--help") || arguments.contains("-h") {
+            writeStdout(Data((helpText + "\n").utf8))
+            return 0
+        }
         for argument in arguments where argument.hasPrefix("-") {
             if !knownFlags.contains(argument) {
                 StderrLog.write("未知参数 \(argument)", prefixed: false)
