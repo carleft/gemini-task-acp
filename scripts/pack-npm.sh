@@ -84,7 +84,6 @@ BIN="${WORK}/gemini-task-acp"
 
 python3 "$ROOT/scripts/render-packaging.py" \
   --version "$VERSION" \
-  --sha256 "$(cat "$SHA_FILE")" \
   --binary "$BIN" \
   --out "${OUT_ABS}/packaging"
 

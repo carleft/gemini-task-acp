@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Render the self-contained npm package and Homebrew formula from packaging templates."""
+"""Render the self-contained npm package from packaging templates."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -20,7 +19,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 NPM_SRC = ROOT / "packaging" / "npm"
-FORMULA_TMPL = ROOT / "packaging" / "homebrew" / "gemini-task-acp.rb.tmpl"
 ROOT_LICENSE = ROOT / "LICENSE"
 ROOT_README = ROOT / "README.md"
 # SemVer 2.0.0. Hyphens are allowed inside prerelease and build identifiers.
@@ -31,9 +29,6 @@ VERSION_RE = re.compile(
     r"(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
     r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?"
 )
-SHA_RE = re.compile(r"[0-9a-f]{64}")
-
-
 def die(message: str) -> None:
     raise SystemExit("render-packaging: " + message)
 
@@ -45,16 +40,6 @@ def normalize_version(raw: str) -> str:
     if VERSION_RE.fullmatch(version) is None:
         die("version must be semver, got %r" % (raw,))
     return version
-
-
-def normalize_sha256(raw: str) -> str:
-    token = raw.strip().split()
-    if not token:
-        die("missing sha256")
-    digest = token[0].lower()
-    if SHA_RE.fullmatch(digest) is None:
-        die("sha256 must be 64 hex characters")
-    return digest
 
 
 def validate_binary(path: Path) -> Path:
@@ -104,8 +89,8 @@ def validate_macos_binary(path: Path) -> Path:
     return path
 
 
-def render_text(template: str, version: str, sha256: str) -> str:
-    rendered = template.replace("{{VERSION}}", version).replace("{{SHA256}}", sha256)
+def render_text(template: str, version: str) -> str:
+    rendered = template.replace("{{VERSION}}", version)
     if "{{" in rendered or "}}" in rendered:
         die("unreplaced template placeholder")
     return rendered
@@ -117,9 +102,7 @@ def reset_dir(path: Path) -> None:
     path.mkdir(parents=True)
 
 
-def render_tree(
-    out: Path, version: str, sha256: str, binary: Path, validate_macos: bool = True
-) -> None:
+def render_tree(out: Path, version: str, binary: Path, validate_macos: bool = True) -> None:
     src_bin = validate_binary(binary)
     if validate_macos:
         validate_macos_binary(src_bin)
@@ -129,12 +112,10 @@ def render_tree(
         die("missing root README.md file: %s" % (ROOT_README,))
 
     npm_out = out / "npm"
-    brew_out = out / "homebrew"
     reset_dir(npm_out)
-    reset_dir(brew_out)
 
     package_json = render_text(
-        (NPM_SRC / "package.json.tmpl").read_text(encoding="utf-8"), version, sha256
+        (NPM_SRC / "package.json.tmpl").read_text(encoding="utf-8"), version
     )
     json.loads(package_json)
     (npm_out / "package.json").write_text(package_json, encoding="utf-8")
@@ -151,9 +132,6 @@ def render_tree(
 
     shutil.copyfile(ROOT_LICENSE, npm_out / "LICENSE")
     shutil.copyfile(ROOT_README, npm_out / "README.md")
-
-    formula = render_text(FORMULA_TMPL.read_text(encoding="utf-8"), version, sha256)
-    (brew_out / "gemini-task-acp.rb").write_text(formula, encoding="utf-8")
 
 
 def expect(condition: bool, message: str) -> None:
@@ -239,14 +217,12 @@ def self_test() -> int:
         # Intentionally leave source non-executable to confirm render_tree sets 0o755.
         bundled_fixture.chmod(0o644)
         rejects_macos_binary(bundled_fixture, "Mach-O")
-        digest = hashlib.sha256(bundled_fixture.read_bytes()).hexdigest()
-
         out = root / "out"
-        render_tree(out, version, digest, bundled_fixture, validate_macos=False)
-        stale = out / "homebrew" / "stale.rb"
+        render_tree(out, version, bundled_fixture, validate_macos=False)
+        stale = out / "npm" / "stale.txt"
         stale.write_text("stale\n", encoding="utf-8")
-        render_tree(out, version, digest, bundled_fixture, validate_macos=False)
-        expect(not stale.exists(), "brew_out was not cleaned before rendering")
+        render_tree(out, version, bundled_fixture, validate_macos=False)
+        expect(not stale.exists(), "npm_out was not cleaned before rendering")
 
         npm_dir = out / "npm"
         package = json.loads((npm_dir / "package.json").read_text(encoding="utf-8"))
@@ -270,17 +246,6 @@ def self_test() -> int:
         expect(not (npm_dir / "scripts").exists(), "unexpected npm scripts directory")
         expect((npm_dir / "LICENSE").is_file(), "missing LICENSE in npm package")
         expect((npm_dir / "README.md").is_file(), "missing README.md in npm package")
-
-        formula = (out / "homebrew" / "gemini-task-acp.rb").read_text(encoding="utf-8")
-        expect(version in formula and digest in formula, "formula substitutions")
-        expect('license "MIT"' in formula, "formula license")
-        expect("{{" not in formula, "leftover formula placeholder")
-        expect("depends_on macos: :sonoma" in formula, "depends_on macos: :sonoma")
-        expect('bin.install "gemini-task-acp"' in formula, "bin.install")
-        expect('prefix.install "LICENSE"' in formula, "formula license install")
-        expect("gemini-task-acp doctor" in formula, "doctor caveat")
-        expect("doctor --check-decrypt" in formula, "check-decrypt caveat")
-        expect("test do" in formula and "--version" in formula, "formula test")
 
         wrapper = npm_dir / "bin" / "gemini-task-acp.js"
         subprocess.run(["node", "--check", str(wrapper)], check=True)
@@ -459,11 +424,10 @@ def self_test() -> int:
 
 
 def parse_args(argv: list) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Render npm and Homebrew packaging.")
+    parser = argparse.ArgumentParser(description="Render npm packaging.")
     parser.add_argument("--version", help="semver, with or without a leading v")
-    parser.add_argument("--sha256", help="hex SHA256 of the universal tarball, or a shasum line")
     parser.add_argument("--binary", help="path to the built gemini-task-acp binary to bundle in npm")
-    parser.add_argument("--out", help="output directory (writes npm/ and homebrew/)")
+    parser.add_argument("--out", help="output directory (writes npm/)")
     parser.add_argument(
         "--self-test",
         action="store_true",
@@ -476,12 +440,11 @@ def main(argv: list) -> int:
     args = parse_args(argv)
     if args.self_test:
         return self_test()
-    if not args.version or not args.sha256 or not args.binary or not args.out:
-        die("require --version, --sha256, --binary, and --out (or pass --self-test)")
+    if not args.version or not args.binary or not args.out:
+        die("require --version, --binary, and --out (or pass --self-test)")
     render_tree(
         Path(args.out),
         normalize_version(args.version),
-        normalize_sha256(args.sha256),
         Path(args.binary),
     )
     print(args.out)
