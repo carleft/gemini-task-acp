@@ -26,7 +26,7 @@ on:
     inputs:
       version:
         description: "Release version (semver, leading v optional)"
-        required: false
+        required: true
         type: string
 
 permissions:
@@ -255,6 +255,33 @@ jobs:
             echo "- \`dist/${ARCHIVE#dist/}\`"
             echo "- sha256 \`$(awk '{print $1}' "${ARCHIVE}.sha256")\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test release artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="dist/gemini-task-acp-v${VERSION}-darwin-universal.tar.gz"
+          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP}/release-smoke.XXXXXX")"
+          cleanup_smoke() { rm -rf "$SMOKE_DIR"; }
+          trap cleanup_smoke EXIT
+          tar -xzf "$ARCHIVE" -C "$SMOKE_DIR" gemini-task-acp LICENSE
+          test -x "$SMOKE_DIR/gemini-task-acp"
+          test -f "$SMOKE_DIR/LICENSE"
+          archive_ver="$(env -u GEMINI_TASK_ACP_BIN "$SMOKE_DIR/gemini-task-acp" --version)"
+          echo "Archive --version: ${archive_ver}"
+          [[ "$archive_ver" == "gemini-task-acp ${VERSION}" ]] || {
+            echo "Unexpected archive --version output: ${archive_ver}" >&2
+            exit 1
+          }
+          npm_ver="$(env -u GEMINI_TASK_ACP_BIN node dist/packaging/npm/bin/gemini-task-acp.js --version)"
+          echo "npm --version: ${npm_ver}"
+          [[ "$npm_ver" == "gemini-task-acp ${VERSION}" ]] || {
+            echo "Unexpected npm --version output: ${npm_ver}" >&2
+            exit 1
+          }
+          test -f dist/packaging/npm/LICENSE
+          node -e 'const pkg = require("./dist/packaging/npm/package.json"); if (pkg.license !== "SEE LICENSE IN LICENSE") { console.error("Unexpected license:", pkg.license); process.exit(1); }'
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

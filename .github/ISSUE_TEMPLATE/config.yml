@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/carleft/gemini-task-acp/blob/main/README.md
+    about: Read installation, configuration, and troubleshooting guides first.
+  - name: Security Policy
+    url: https://github.com/carleft/gemini-task-acp/blob/main/SECURITY.md
+    about: Report security vulnerabilities privately (do not open a public issue).

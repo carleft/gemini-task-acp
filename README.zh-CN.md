@@ -9,7 +9,7 @@
 [![npm](https://img.shields.io/npm/v/gemini-task-acp?style=flat-square)](https://www.npmjs.com/package/gemini-task-acp)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black?style=flat-square)](https://github.com/carleft/gemini-task-acp)
 [![ACP v1](https://img.shields.io/badge/ACP-v1-0969da?style=flat-square)](https://agentclientprotocol.com)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-orange?style=flat-square)](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE)
 
 ```sh
 npm i -g gemini-task-acp
@@ -19,7 +19,7 @@ npm i -g gemini-task-acp
 
 </div>
 
-> **非官方项目声明：** `gemini-task-acp` 是独立开源项目，与 Google 或 Gemini 官方没有任何关联或背书。它仅在本机驱动你自己已安装并登录的 `Gemini.app`。
+> **非官方项目声明：** `gemini-task-acp` 是独立项目，与 Google 或 Gemini 官方没有任何关联或背书。它仅在本机驱动你自己已安装并登录的 `Gemini.app`。
 
 <a id="what-it-does"></a>
 ## 功能概览
@@ -161,5 +161,7 @@ npm update -g gemini-task-acp   # 后续升级
 - 架构与设计决策：[`docs/architecture.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/architecture.md) · [`docs/decisions.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/decisions.md)
 - 完整配置参考：[`docs/configuration.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/configuration.md)
 - 安全策略：[`SECURITY.md`](https://github.com/carleft/gemini-task-acp/blob/main/SECURITY.md)
+- 变更日志：[`CHANGELOG.md`](https://github.com/carleft/gemini-task-acp/blob/main/CHANGELOG.md)
+- 支持与求助：[`SUPPORT.md`](https://github.com/carleft/gemini-task-acp/blob/main/SUPPORT.md)
 
-本项目采用 [MIT License](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE)，`Copyright (c) 2026 Carl Zuo`。
+`gemini-task-acp` 为源码可用（source-available）项目，采用 [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE)，`Copyright (c) 2026 Carl Zuo`。它向除 Anthropic, PBC、其关联方及其产品/代理（包括 Claude）以外的所有人授予类 MIT 权利。该许可并非 OSI 认证的开源许可证，完整条款请参阅 [`LICENSE`](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE)。
