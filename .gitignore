@@ -5,3 +5,10 @@
 DerivedData/
 .DS_Store
 dist/
+
+__pycache__/
+*.pyc
+node_modules/
+.env*
+*.log
+*.tar.gz

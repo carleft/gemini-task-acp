@@ -8,10 +8,83 @@
 - Run `npx strict-git-repo doctor` to audit repo hygiene; releases are a maintainer action via `npx strict-git-repo release patch|minor|major`.
 <!-- strict-git-repo:end -->
 
-## 交付前验证
+# gemini-task-acp Development Contract
 
-- 修改 `Sources/` 或影响 `.build/gemini-task-acp` 的构建配置后，最终回复前先运行 `make test`，再运行 `make restart`。
-- 本地固定签名环境需已导出 `GEMINI_TASK_ACP_CODESIGN_IDENTITY`，或在命令中传入 `CODESIGN_IDENTITY=…`；否则 `make` 会退回 ad-hoc 签名并可能重新触发 Keychain 弹窗。
-- `make restart` 会编译并重启 T3 的 `acpRegistry_acp` provider；以脚本报告 ACP probe Success 为准。
-- 重启失败或 T3 未运行时，必须在最终回复中明确说明，不能声称服务已生效。
-- 只改文档等不影响二进制与运行行为的文件时，无需重启。
+## Project Scope
+
+A zero-dependency, native macOS ACP v1 stdio server: it wraps the locally signed-in `Gemini.app` (Task mode) as a standard ACP agent that clients such as T3 Code, Zed, Neovim, and JetBrains can launch. Assistant body text is decrypted only from the read-only `ChatInfo2.store`; Accessibility (AX) is used for the control plane only.
+
+## Required Reading
+
+| Document | Content |
+| --- | --- |
+| `docs/README.md` | Documentation index and reading order |
+| `docs/architecture.md` | Current architecture: 8-layer responsibilities, turn data flow, log boundaries, session close and `gc-chats` |
+| `docs/decisions.md` | Key design decisions and trade-offs |
+| `docs/gemini-db-schema.md` | `ChatInfo2.store` schema and protobuf field handbook |
+| `docs/gemini-ui-catalog.md` | Gemini.app AX controls and English/Chinese copy catalog |
+
+## 8-Layer Layout and Dependency DAG
+
+`Sources/GeminiTaskACPKit/` is split into 8 layers, and dependencies may only flow downward in one direction; `scripts/check_architecture_dag.py` enforces an exact allowlist (as a `make test` check step), and `scripts/check_design_guards.py` enforces the design red lines below.
+
+| Layer | Allowed dependencies | Responsibility |
+| --- | --- | --- |
+| `Support` | — | Config parsing, paths, `StderrLog`/`TurnLog`, system state |
+| `Core` | Support | Domain models, `TurnEvent`, streaming diff, diagnostics structures |
+| `Storage` | Support, Core | Read-only DB, WAL, Keychain, Argo decryption, protobuf, `sessions.json` |
+| `Driver` | Support, Core, Storage | `AgentDriver` and the Gemini AX control plane, focus protection, deletion, export |
+| `Media` | Support, Core | Temporary input-image landing, generated artifacts and cleanup |
+| `Adapters` | Support, Core, Media | `ClientAdapter`/`TurnPresenter`, isolating client differences |
+| `ACP` | All of the above | stdio JSON-RPC, protocol encode/decode, serialized sessions, `TurnEngine`, `TurnTrace` |
+| `CLI` | All of the above | Command entry points and `doctor`/`gc-chats`/`probe-db` |
+
+## Design Red Lines
+
+1. **The DB is the only source of body text**: body text, thoughts, tool calls, and completion state are decrypted read-only from `ChatInfo2.store`; scraping reply body text from the AX tree as a fallback is forbidden.
+2. **AX is control plane only**: it is used only to send prompts, switch sessions, click authorization cards/stop/delete, export original images (the DB supplies image metadata and AX only triggers the native export button), and read the current model name; AX must not be used to scrape reply body text.
+3. **Read-only SQLite**: only `Storage/SQLiteSupport.swift` may call `sqlite3_open*`, and it must use `SQLITE_OPEN_READONLY` + `mode=ro` + `PRAGMA query_only = ON`; read-write/create modes are forbidden.
+4. **Do not log decrypted body text**: logs record only lengths/counts/state; only the opt-in `TurnTrace` may persist body text to disk (`0o700`/`0o600`, `O_NOFOLLOW`).
+5. **No network, no injection**: do not introduce `URLSession`/`Network`/sockets, and do not inject into or modify the Gemini process.
+6. **Single foreground turn, serialized**: all turns are serialized through `turnQueue`, concurrent `session/prompt` on the same session is forbidden, and AX operations go through `LiveGeminiAXDriver.queue`.
+7. **delete-on-close defaults to off**: `GEMINI_TASK_ACP_DELETE_ON_CLOSE` defaults to `.off`, and unknown values fall back to `.off`; the read-only DB must be confirmed readable before deletion.
+8. **Client differences stay in `Adapters/` only**: client detection, prompt envelopes, and presentation differences must not leak into Driver/Storage/Core/Support/Media/CLI/ACP (the only exception is test copy in `MockAgentDriver.swift`).
+9. **Zero third-party dependencies**: no `Package.swift`; only `swiftc` + system frameworks; scripts use only the standard library `python3`/`node`.
+10. **stdout carries only ACP JSON-RPC**: bare `print(` is forbidden; diagnostics go through `StderrLog`/`TurnLog`.
+
+## Where Changes Go
+
+| What you change | Where it lands |
+| --- | --- |
+| ACP protocol, methods, encode/decode, turn state machine | `Sources/GeminiTaskACPKit/ACP/` |
+| UI matching, selectors, copy | `Driver/GeminiUICatalog.swift` + `docs/gemini-ui-catalog.md` |
+| DB decryption, protobuf, schema | `Storage/` + `docs/gemini-db-schema.md` |
+| Client differences (T3/generic) | `Adapters/` (`ClientAdapter`, `*TurnPresenter`) |
+| Model display and catalog | `Driver/ModelCatalog.swift`, `Core/ModelNameNormalizer.swift`, `ACP/AcpServer.swift` (observation sync) |
+| Image and artifact landing | `Media/` |
+| CLI subcommands | `CLI/` |
+
+## Development Workflow
+
+- Decide which layer a new file belongs to before writing code; cross-layer references may only flow downward per the DAG, and reverse dependencies are rejected by `check_architecture_dag.py`.
+- Add unit tests (`Tests/`) or `scripts/test_acp_mock.py` cases alongside behavioral changes; for protocol changes, also run the corresponding Live E2E T1–T6.
+- Changing selectors/copy requires updating `docs/gemini-ui-catalog.md`; changing the schema or protobuf requires updating `docs/gemini-db-schema.md`.
+- When a design trade-off is disputed, write it into `docs/decisions.md` first; do not leave implicit conventions in code.
+- Avoid piling up ever-larger files: prefer splitting new logic into small types within their layer, keeping `TurnExecutor`, decryption, and presenters at readable boundaries.
+- Before delivery, run `make test` (signing + DAG + design guards + unit tests + mock); if runtime behavior is involved, also run `make restart`.
+
+## Prohibited
+
+- Writing T3-specific checks or identifiers in `Driver/`, `Storage/`, `Core/`, `Support/`, `Media/`, or `CLI/`.
+- Bypassing `ReadOnlySQLite` to open `ChatInfo2.store` directly, or accessing it in read-write mode.
+- Printing raw prompts, decrypted body text, or key fragments in logs, `doctor`, or `probe-db`.
+- Allowing concurrent `session/prompt` or changing the default deletion policy of `session/close`.
+- Editing version numbers by hand, pushing directly to `main`, bypassing hooks, or committing real chat/Keychain data.
+
+## Pre-delivery Verification
+
+- After modifying `Sources/` or any build configuration that affects `.build/gemini-task-acp`, run `make test` first and then `make restart` before your final reply.
+- A local fixed-signing environment requires `GEMINI_TASK_ACP_CODESIGN_IDENTITY` to be exported, or `CODESIGN_IDENTITY=…` to be passed on the command line; otherwise `make` falls back to an ad-hoc signature and may re-trigger Keychain prompts.
+- `make restart` compiles and restarts T3's `acpRegistry_acp` provider; the script reporting ACP probe Success is the criterion.
+- If the restart fails or T3 is not running, you must state this explicitly in your final reply and must not claim the service is in effect.
+- When only docs or other files that do not affect the binary or runtime behavior are changed, no restart is needed.
