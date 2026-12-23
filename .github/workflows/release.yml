@@ -28,7 +28,7 @@ on:
     inputs:
       version:
         description: "Release version (semver, leading v optional)"
-        required: false
+        required: true
         type: string
 
 permissions:
@@ -258,6 +258,24 @@ jobs:
             echo "- \`dist/${ARCHIVE#dist/}\`"
             echo "- sha256 \`$(awk '{print $1}' "${ARCHIVE}.sha256")\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test release artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="dist/packaging/npm/vendor/gemini-task-acp"
+          test -x "$BIN"
+          "$BIN" --version
+          "$BIN" --help >/dev/null
+          node dist/packaging/npm/bin/gemini-task-acp.js --version
+          PACK_DIR="$RUNNER_TEMP/npm-pack"
+          INSTALL_DIR="$RUNNER_TEMP/npm-install"
+          rm -rf "$PACK_DIR" "$INSTALL_DIR"
+          mkdir -p "$PACK_DIR"
+          TARBALL="$(cd dist/packaging/npm && npm pack --pack-destination "$PACK_DIR" | tail -n 1)"
+          npm install --prefix "$INSTALL_DIR" --no-audit --no-fund "${PACK_DIR}/${TARBALL}"
+          "$INSTALL_DIR/node_modules/.bin/gemini-task-acp" --version
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

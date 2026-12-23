@@ -8,6 +8,9 @@
 
 Zero-dependency macOS ACP v1 stdio server: read-only `ChatInfo2.store` decryption for assistant replies, with Accessibility (AX) for prompts, stop, and approvals on the signed-in Gemini.app.
 
+[![npm](https://img.shields.io/npm/v/gemini-task-acp?style=flat-square)](https://www.npmjs.com/package/gemini-task-acp)
+[![CI](https://github.com/carleft/gemini-task-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/carleft/gemini-task-acp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black?style=flat-square)](https://github.com/carleft/gemini-task-acp)
 [![Swift 5](https://img.shields.io/badge/Swift-5-F05138?style=flat-square)](https://github.com/carleft/gemini-task-acp)
 [![ACP v1](https://img.shields.io/badge/ACP-v1-0969da?style=flat-square)](https://agentclientprotocol.com)
@@ -15,8 +18,9 @@ Zero-dependency macOS ACP v1 stdio server: read-only `ChatInfo2.store` decryptio
 [![JSON-RPC 2.0](https://img.shields.io/badge/JSON--RPC-2.0-6e40c9?style=flat-square)](https://github.com/carleft/gemini-task-acp)
 
 ```sh
-git clone https://github.com/carleft/gemini-task-acp.git
-cd gemini-task-acp && make
+npm i -g gemini-task-acp
+# or
+brew install carleft/tap/gemini-task-acp
 ```
 
 [Install](#install) · [Requirements](#requirements) · [Architecture](#architecture) · [Clients](#clients) · [Commands](#commands) · [Environment Variables](#env) · [Testing](#testing) · [Troubleshooting](#troubleshooting)
@@ -24,7 +28,7 @@ cd gemini-task-acp && make
 </div>
 
 > [!NOTE]
-> **Unofficial project notice:** `gemini-task-acp` is an independent open-source project with no affiliation or endorsement from Google or Gemini. It only drives the user's own installed and signed-in `Gemini.app` on the local machine.
+> **Unofficial project notice:** `gemini-task-acp` is an independent open-source project with no affiliation with, endorsement by, or sponsorship from Google. Gemini is a trademark of Google LLC; the name is used nominatively to describe interoperability with the locally installed `Gemini.app`. The MIT license does not grant any trademark rights. This project only drives the user's own installed and signed-in `Gemini.app` on the local machine.
 
 `gemini-task-acp` is a zero-dependency native macOS **ACP v1 (Agent Client Protocol)** stdio server. Zed, T3 Code, Neovim, JetBrains, or your own CLI can launch it as an ACP agent.
 
@@ -42,6 +46,7 @@ Protocol: JSON-RPC 2.0 over stdin/stdout (one frame per line, with `"jsonrpc": "
 > [!IMPORTANT]
 > Requires macOS 14 (Sonoma) or later, a signed-in and running `/Applications/Gemini.app`, and Accessibility permission for the host application. Run `gemini-task-acp doctor` first and confirm the report indicates ready (use `doctor --json` and check `"ready": true` for a language-neutral check).
 
+- **Per install method:** npm / npx / pnpm need Node.js 18+; Homebrew needs nothing beyond macOS 14+; building from source needs Xcode Command Line Tools (`swiftc`), plus Python 3 and Node.js 18+ for `make test` (Node.js 22+ only for the local T3 `make restart` helper).
 - The release binary's deployment target is 14.0.
 - Gemini.app's bundle id is `com.google.GeminiMacOS`. When Launch Services can find it by bundle id, that copy is preferred.
 - The host running this binary (Terminal, Zed, T3 Code, Node) has Accessibility permission: System Settings → Privacy & Security → Accessibility. Check the application that launches this process.
@@ -51,42 +56,32 @@ Protocol: JSON-RPC 2.0 over stdin/stdout (one frame per line, with `"jsonrpc": "
 <a id="install"></a>
 ## Installation and Upgrades
 
-> [!NOTE]
-> Before the first public release, use "Local `.tgz` testing" or "From source". The npm and Homebrew sections below describe installation after release.
-
-### Local `.tgz` Testing
-
-Package and install a self-contained npm test package without a public release (bundles a universal native binary, ad-hoc signed by default to match the external user environment):
-
-```sh
-make npm-pack                              # generates dist/gemini-task-acp-0.0.0-dev.1.tgz by default
-npm i -g ./dist/gemini-task-acp-0.0.0-dev.1.tgz
-```
-
-Use `NPM_VERSION=<semver>` to specify the test version (does not modify `Product.version` in source).
-
-### npm (Available After Release)
+### npm
 
 Requires Node.js 18+. The npm package **self-contains** a macOS universal (`arm64` + `x64`) native binary (`vendor/gemini-task-acp`), with **no `postinstall` hook or extra network download**, and works with `npm`, `npx`, and `pnpm`. The command itself is a lightweight Node wrapper that launches the bundled `vendor/gemini-task-acp` and inherits stdio verbatim; ACP frames still flow over stdin/stdout:
 
 ```sh
 npm i -g gemini-task-acp
-npx gemini-task-acp
+gemini-task-acp --version
+gemini-task-acp doctor --json
+
+npx -y gemini-task-acp --version   # one-off check without a global install
 npm update -g gemini-task-acp
 ```
 
-Before the first `npm publish`, use the local `.tgz` above or the source build below.
+`npx` downloads the package once on first use (npm notices go to stderr; stdout stays ACP JSON-RPC). Running bare `npx gemini-task-acp` starts the stdio server, which looks idle in a terminal — use `--version` or `doctor` to smoke-test.
 
 The npm package declares `"os": ["darwin"]` and `"cpu": ["arm64", "x64"]`, so installation on non-macOS platforms is rejected by the package manager; if you bypass that, the wrapper script exits with code `1` on non-darwin. Set `GEMINI_TASK_ACP_BIN` to override the bundled binary path and point to a locally built binary.
 
-### Homebrew (Available After Release)
+### Homebrew
 
 ```sh
 brew install carleft/tap/gemini-task-acp
+gemini-task-acp --version
 brew upgrade gemini-task-acp
 ```
 
-The Homebrew formula downloads `gemini-task-acp-v<version>-darwin-universal.tar.gz` from public GitHub Releases and requires macOS 14 (Sonoma) or later. The Homebrew commands are unavailable until a maintainer creates the public tap, configures `HOMEBREW_TAP_REPO`, and publishes a stable release; use the local `.tgz` or source build instead.
+The Homebrew formula downloads `gemini-task-acp-v<version>-darwin-universal.tar.gz` from public GitHub Releases and requires macOS 14 (Sonoma) or later. The tap lives at `carleft/homebrew-tap` and is updated by the release workflow on stable releases; if the tap is not reachable yet, use npm or From Source.
 
 ### From Source
 
@@ -111,6 +106,20 @@ make test
    gemini-task-acp doctor --check-decrypt
    ```
    Confirm the `doctor` report indicates ready (or `doctor --json` shows `"ready": true`) and `--check-decrypt` exits with code `0`.
+
+<details>
+<summary><strong>Local <code>.tgz</code> testing (maintainers)</strong></summary>
+
+Package and install a self-contained npm test package without publishing (bundles a universal native binary, ad-hoc signed by default to match the external user environment):
+
+```sh
+make npm-pack                              # generates dist/gemini-task-acp-0.0.0-dev.1.tgz by default
+npm i -g ./dist/gemini-task-acp-0.0.0-dev.1.tgz
+```
+
+Use `NPM_VERSION=<semver>` to specify the test version (does not modify `Product.version` in source).
+
+</details>
 
 Release maintenance (signing, notarization, npm, Homebrew tap) is in [CONTRIBUTING.md](https://github.com/carleft/gemini-task-acp/blob/main/CONTRIBUTING.md#release-maintenance).
 
@@ -175,6 +184,20 @@ Generic configuration goes in each client's ACP agent definition: `agent_servers
   "command": "gemini-task-acp"
 }
 ```
+
+Zed example (`settings.json`):
+
+```json
+{
+  "agent_servers": {
+    "gemini-task-acp": {
+      "command": "gemini-task-acp"
+    }
+  }
+}
+```
+
+Neovim and JetBrains use the same `command` / `args` fields inside their ACP agent definition; see your plugin's docs for the exact key names. T3 Code is the primary tested client; report an issue if another client behaves differently.
 
 When not installed globally:
 
@@ -349,6 +372,8 @@ Prefer installing via **npm** or **Homebrew** rather than manually downloading u
 
 Without Apple Developer ID signing and notarization, the binary in release packages is ad-hoc signed: each new version has a different binary hash (`cdhash`), so Keychain prompts for access again after upgrading to a new version; after clicking **"Always Allow"** once on a given version, that version will not prompt again.
 
+If you downloaded the release archive manually in a browser, clear the quarantine attribute before first run: `xattr -d com.apple.quarantine gemini-task-acp`.
+
 ### Accessibility Authorization and Upgrades
 
 > [!NOTE]
@@ -360,6 +385,37 @@ Without Apple Developer ID signing and notarization, the binary in release packa
 `doctor` reports screen lock and display sleep. When the screen is locked, WindowServer does not hand the main window to Accessibility; when the display is asleep, the main window is temporarily unreadable. If Gemini is on the sign-in window, the report indicates that Gemini is not signed in: sign in to Gemini.app first. This program will not open Gemini for you.
 
 </details>
+
+## Privacy and Data Handling
+
+- No telemetry, no network calls, and no injection. The server reads `ChatInfo2.store` read-only (`mode=ro`, `PRAGMA query_only = ON`) and parses only the `key_id == 2` (USER_DATA) entry from the `Gemini Keys` Keychain item, zeroing in-memory buffers with `memset_s`.
+- Local state is limited to `~/.config/gemini-task-acp/sessions.json` and metadata-only turn logs (`last-turn.log`, `turns/`). Decrypted text is not logged by default.
+- Opt-in content tracing (`GEMINI_TASK_ACP_TRACE_CONTENT=1` or `trace-content.enabled`) writes decrypted text to `last-trace.jsonl` / `traces/*.jsonl`; enable it only for local debugging and never share those files.
+- Prompts are sent through your local Gemini.app to Google's Gemini service under your own account and its terms; this project does not proxy or store them.
+- Metadata is read from `~/Library/Preferences/com.google.GeminiMacOS.plist` and `account_config` for alias and connected-folder information.
+
+## Known Limitations
+
+- macOS 14+ only (no Linux or Windows); requires an installed, running, and signed-in `/Applications/Gemini.app`. This process does not launch Gemini.
+- One foreground turn at a time; screen lock or display sleep blocks Accessibility; `session/close` defaults to `off` (run `gemini-task-acp gc-chats --apply` to clean up).
+- Depends on Gemini.app's private local storage format and UI copy, so a Gemini update may break it.
+- No ACP `authenticate`; `session/load` is disabled (use `session/resume`).
+- Release binaries are ad-hoc signed unless Apple Developer ID signing and notarization secrets are configured: expect a Keychain re-prompt after each version upgrade, and prefer npm or Homebrew over browser downloads to avoid quarantine prompts.
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](https://github.com/carleft/gemini-task-acp/blob/main/CONTRIBUTING.md), [AGENTS.md](https://github.com/carleft/gemini-task-acp/blob/main/AGENTS.md), and the [documentation index](https://github.com/carleft/gemini-task-acp/blob/main/docs/README.md).
+
+## Security
+
+Report vulnerabilities privately through GitHub Security Advisories as described in [SECURITY.md](https://github.com/carleft/gemini-task-acp/blob/main/SECURITY.md). Do not paste chat content, prompts, decrypted replies, or unredacted logs into public issues.
+
+## Uninstall
+
+```sh
+npm uninstall -g gemini-task-acp    # or: brew uninstall gemini-task-acp
+rm -rf ~/.config/gemini-task-acp    # sessions and local turn logs
+```
 
 ## License
 

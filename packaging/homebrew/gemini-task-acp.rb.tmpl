@@ -1,5 +1,5 @@
 class GeminiTaskAcp < Formula
-  desc "Agent Client Protocol server that drives the Gemini macOS app"
+  desc "Unofficial Agent Client Protocol server that drives the Gemini macOS app"
   homepage "https://github.com/carleft/gemini-task-acp"
   url "https://github.com/carleft/gemini-task-acp/releases/download/v{{VERSION}}/gemini-task-acp-v{{VERSION}}-darwin-universal.tar.gz"
   version "{{VERSION}}"
@@ -15,6 +15,8 @@ class GeminiTaskAcp < Formula
 
   def caveats
     <<~EOS
+      Unofficial project; not affiliated with, endorsed by, or sponsored by Google.
+
       gemini-task-acp drives the Gemini macOS app through Accessibility.
       Grant Accessibility permission under:
         System Settings > Privacy & Security > Accessibility

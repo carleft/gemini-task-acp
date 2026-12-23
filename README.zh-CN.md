@@ -8,6 +8,9 @@
 
 零依赖的 macOS ACP v1 stdio 服务器：只读解密 `ChatInfo2.store` 获取助手回复，通过辅助功能（AX）在已登录的 Gemini.app 上发送 prompt、停止与审批。
 
+[![npm](https://img.shields.io/npm/v/gemini-task-acp?style=flat-square)](https://www.npmjs.com/package/gemini-task-acp)
+[![CI](https://github.com/carleft/gemini-task-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/carleft/gemini-task-acp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black?style=flat-square)](https://github.com/carleft/gemini-task-acp)
 [![Swift 5](https://img.shields.io/badge/Swift-5-F05138?style=flat-square)](https://github.com/carleft/gemini-task-acp)
 [![ACP v1](https://img.shields.io/badge/ACP-v1-0969da?style=flat-square)](https://agentclientprotocol.com)
@@ -15,8 +18,9 @@
 [![JSON-RPC 2.0](https://img.shields.io/badge/JSON--RPC-2.0-6e40c9?style=flat-square)](https://github.com/carleft/gemini-task-acp)
 
 ```sh
-git clone https://github.com/carleft/gemini-task-acp.git
-cd gemini-task-acp && make
+npm i -g gemini-task-acp
+# 或
+brew install carleft/tap/gemini-task-acp
 ```
 
 [安装](#install) · [前置条件](#requirements) · [架构](#architecture) · [接入](#clients) · [命令](#commands) · [环境变量](#env) · [测试](#testing) · [排查](#troubleshooting)
@@ -24,7 +28,7 @@ cd gemini-task-acp && make
 </div>
 
 > [!NOTE]
-> **非官方项目声明：** `gemini-task-acp` 是独立开源项目，与 Google 或 Gemini 官方没有任何关联或背书。它仅在本机驱动用户自己已安装并登录的 `Gemini.app`。
+> **非官方项目声明：** `gemini-task-acp` 是独立开源项目，与 Google 没有任何关联、背书或赞助关系。Gemini 是 Google LLC 的商标，本项目的名称仅用于描述与本机已安装的 `Gemini.app` 的互操作性。MIT 许可证不授予任何商标权。本项目仅在本机驱动用户自己已安装并登录的 `Gemini.app`。
 
 `gemini-task-acp` 是一个零第三方依赖的 macOS 原生 **ACP v1 (Agent Client Protocol)** stdio server。Zed、T3 Code、Neovim、JetBrains，或自己写的 CLI，都可以把它当作 ACP agent 拉起。
 
@@ -42,6 +46,7 @@ cd gemini-task-acp && make
 > [!IMPORTANT]
 > 需要 macOS 14 (Sonoma) 或更新、已登录且正在运行的 `/Applications/Gemini.app`，以及宿主应用的辅助功能权限。先跑 `gemini-task-acp doctor`，确认报告里的「就绪」为「是」。
 
+- **各安装方式的前置条件：** npm / npx / pnpm 需要 Node.js 18+；Homebrew 除 macOS 14+ 外无额外依赖；从源码构建需要 Xcode Command Line Tools（`swiftc`），`make test` 另需 Python 3 与 Node.js 18+（仅本地 T3 的 `make restart` 需要 Node.js 22+）。
 - 发布二进制的 deployment target 是 14.0。
 - Gemini.app 的 bundle id 是 `com.google.GeminiMacOS`。Launch Services 能按 bundle id 找到时优先用那一份。
 - 运行本二进制的宿主（终端、Zed、T3 Code、Node）已获得辅助功能权限：系统设置 → 隐私与安全性 → 辅助功能。勾选的是启动本进程的那个应用。
@@ -51,42 +56,32 @@ cd gemini-task-acp && make
 <a id="install"></a>
 ## 安装与升级
 
-> [!NOTE]
-> 首次公开发布前，请使用「本地 `.tgz` 内测」或「从源码」。下面的 npm 和 Homebrew 章节描述的是发布后的安装方式。
-
-### 本地 `.tgz` 内测
-
-无需公开发布即可打包并安装自包含的 npm 测试包（内置 universal 原生二进制，默认 ad-hoc 签名以贴近外部用户环境）：
-
-```sh
-make npm-pack                              # 默认生成 dist/gemini-task-acp-0.0.0-dev.1.tgz
-npm i -g ./dist/gemini-task-acp-0.0.0-dev.1.tgz
-```
-
-可通过 `NPM_VERSION=<semver>` 指定测试版本号（不修改源码里的 `Product.version`）。
-
-### npm（发布后可用）
+### npm
 
 需要 Node.js 18+。npm 包**自包含** macOS universal（`arm64` + `x64`）原生二进制（`vendor/gemini-task-acp`），**没有 `postinstall` 钩子或额外网络下载**，支持 `npm`、`npx` 和 `pnpm` 直接使用。命令本身是轻量 Node 包装，拉起包内 `vendor/gemini-task-acp` 并原样继承 stdio，ACP 帧仍在 stdin/stdout：
 
 ```sh
 npm i -g gemini-task-acp
-npx gemini-task-acp
+gemini-task-acp --version
+gemini-task-acp doctor --json
+
+npx -y gemini-task-acp --version   # 不全局安装，一次性检查
 npm update -g gemini-task-acp
 ```
 
-首次 `npm publish` 之前请使用上方本地 `.tgz` 或下方源码构建。
+`npx` 首次运行会下载包（npm 提示走 stderr，stdout 仍保持 ACP JSON-RPC）。直接跑 `npx gemini-task-acp` 会启动 stdio 服务，在终端里看起来像卡住——用 `--version` 或 `doctor` 做冒烟检查。
 
 npm 包声明 `"os": ["darwin"]` 与 `"cpu": ["arm64", "x64"]`，非 macOS 平台安装会被包管理器拒绝；若绕过限制，包装脚本在非 darwin 上会以退出码 `1` 退出。设置环境变量 `GEMINI_TASK_ACP_BIN` 可覆盖包内二进制路径，指向本地自编二进制。
 
-### Homebrew（发布后可用）
+### Homebrew
 
 ```sh
 brew install carleft/tap/gemini-task-acp
+gemini-task-acp --version
 brew upgrade gemini-task-acp
 ```
 
-Homebrew formula 从公开的 GitHub Release 下载 `gemini-task-acp-v<version>-darwin-universal.tar.gz`，要求 macOS 14 (Sonoma) 或更新。在维护者创建公开 tap、配置 `HOMEBREW_TAP_REPO` 并发布稳定版之前，Homebrew 命令不可用；请使用本地 `.tgz` 或源码构建。
+Homebrew formula 从公开的 GitHub Release 下载 `gemini-task-acp-v<version>-darwin-universal.tar.gz`，要求 macOS 14 (Sonoma) 或更新。tap 位于 `carleft/homebrew-tap`，由发布工作流在稳定版发布时更新；如果 tap 暂时还不可达，请先用 npm 或从源码构建。
 
 ### 从源码
 
@@ -111,6 +106,20 @@ make test
    gemini-task-acp doctor --check-decrypt
    ```
    确认 `doctor` 报告里的「就绪」为「是」，且 `--check-decrypt` 返回退出码 `0`。
+
+<details>
+<summary><strong>本地 <code>.tgz</code> 内测（维护者）</strong></summary>
+
+无需公开发布即可打包并安装自包含的 npm 测试包（内置 universal 原生二进制，默认 ad-hoc 签名以贴近外部用户环境）：
+
+```sh
+make npm-pack                              # 默认生成 dist/gemini-task-acp-0.0.0-dev.1.tgz
+npm i -g ./dist/gemini-task-acp-0.0.0-dev.1.tgz
+```
+
+可通过 `NPM_VERSION=<semver>` 指定测试版本号（不修改源码里的 `Product.version`）。
+
+</details>
 
 发布维护（签名、公证、npm、Homebrew tap）见 [CONTRIBUTING.md](CONTRIBUTING.md#release-maintenance)。
 
@@ -175,6 +184,20 @@ Zed、Neovim、JetBrains 以及其他报了明确非 T3 名字的客户端使用
   "command": "gemini-task-acp"
 }
 ```
+
+Zed 示例（`settings.json`）：
+
+```json
+{
+  "agent_servers": {
+    "gemini-task-acp": {
+      "command": "gemini-task-acp"
+    }
+  }
+}
+```
+
+Neovim 与 JetBrains 在各自的 ACP agent 定义里使用同样的 `command` / `args` 字段，具体键名以所用插件文档为准。T3 Code 是主要测试客户端；如果其他客户端表现不同，欢迎提 issue。
 
 未全局安装时：
 
@@ -349,6 +372,8 @@ ACP 回合在等待用户授权 Keychain 时，会通过 `session/update` 的 `a
 
 在未使用 Apple Developer ID 签名与公证的情况下，发布包里的二进制采用 ad-hoc 签名：每个新版本的二进制哈希（`cdhash`）不同，因此升级到新版本后 Keychain 会重新弹一次访问授权；在同一版本上点击一次 **「始终允许」** 后，该版本后续不再弹窗。
 
+如果手动从浏览器下载了发布归档，首次运行前先清除隔离属性：`xattr -d com.apple.quarantine gemini-task-acp`。
+
 ### 辅助功能授权与升级
 
 > [!NOTE]
@@ -360,6 +385,37 @@ ACP 回合在等待用户授权 Keychain 时，会通过 `session/update` 的 `a
 `doctor` 会报告锁屏和显示器休眠。锁屏时 WindowServer 不把主窗口交给辅助功能；显示器休眠时主窗口暂时不可读。Gemini 停在登录窗口时，报告写「未登录」：先在 Gemini.app 里登录。本程序不会替你打开 Gemini。
 
 </details>
+
+## 隐私与数据处理
+
+- 无遥测、无网络请求、无注入。服务器只读访问 `ChatInfo2.store`（`mode=ro`，`PRAGMA query_only = ON`），只解析 `Gemini Keys` Keychain 条目中的 `key_id == 2`（USER_DATA），并用 `memset_s` 清零内存缓冲。
+- 本地状态只有 `~/.config/gemini-task-acp/sessions.json` 和只含元数据的 turn log（`last-turn.log`、`turns/`）；默认不把解密正文写入日志。
+- 显式开启的内容追踪（`GEMINI_TASK_ACP_TRACE_CONTENT=1` 或 `trace-content.enabled`）会把解密正文写入 `last-trace.jsonl` / `traces/*.jsonl`；仅用于本地调试，切勿分享这些文件。
+- prompt 通过本机 Gemini.app 发送到 Google 的 Gemini 服务，使用你自己的账号并受其条款约束；本项目不代理、不存储这些内容。
+- 会读取 `~/Library/Preferences/com.google.GeminiMacOS.plist` 与 `account_config` 中的别名和已连接目录元数据。
+
+## 已知限制
+
+- 仅支持 macOS 14+（不支持 Linux / Windows）；需要已安装、运行中且已登录的 `/Applications/Gemini.app`，本进程不会拉起 Gemini。
+- 同一时间只能有一个前台回合；锁屏或显示器休眠会阻塞辅助功能；`session/close` 默认 `off`（需手动执行 `gemini-task-acp gc-chats --apply` 清理）。
+- 依赖 Gemini.app 的私有本地存储格式和界面文案，Gemini 更新后可能失效。
+- 未实现 ACP `authenticate`；`session/load` 已禁用（请用 `session/resume`）。
+- 若未配置 Apple Developer ID 签名与公证密钥，发布二进制为 ad-hoc 签名：每次升级都会重新触发 Keychain 授权，建议优先用 npm 或 Homebrew 安装，避免浏览器下载触发隔离提示。
+
+## 参与贡献
+
+欢迎贡献。请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)、[AGENTS.md](AGENTS.md) 和[文档索引](docs/README.md)。
+
+## 安全
+
+漏洞请按 [SECURITY.md](SECURITY.md) 通过 GitHub Security Advisories 私下报告。不要在公开 issue 中粘贴聊天内容、prompt、解密回复或未脱敏日志。
+
+## 卸载
+
+```sh
+npm uninstall -g gemini-task-acp    # 或：brew uninstall gemini-task-acp
+rm -rf ~/.config/gemini-task-acp    # 会话记录与本地 turn log
+```
 
 ## 许可证
 

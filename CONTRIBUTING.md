@@ -13,7 +13,7 @@ Requirements: macOS 14+ with Xcode Command Line Tools (`swiftc`), Python 3, and 
 make
 
 # Run local signing, layer DAG check, design-guard check, Swift unit tests and mock ACP protocol tests
-# (CI-safe; does not touch Gemini.app or Keychain)
+# (CI-safe; never touches Gemini.app; unset CODESIGN_IDENTITY / GEMINI_TASK_ACP_CODESIGN_IDENTITY to stay ad-hoc)
 make test
 
 # Run packaging template and wrapper self-tests

@@ -85,17 +85,17 @@ struct GCChatsSummary: Equatable {
 
 enum GCChatsCommand {
     static let helpText = """
-    用法: \(Product.name) gc-chats [--apply] [--delegated-only|--all] [--older-than <seconds>] [--json]
+    Usage: \(Product.name) gc-chats [--apply] [--delegated-only|--all] [--older-than <seconds>] [--json]
 
-    清理 sessions.json 中的过期空壳记录与孤儿 Gemini 对话。
-    默认 dry-run（只预览不修改），默认仅清理空壳与显式标记的子任务对话；带 closedAt（已关闭待删）的记录不受 --older-than 限制。
-      --apply                  执行清理
-      --delegated-only         仅清理空壳与子任务对话（默认）
-      --all                    清理所有过期或已关闭待删记录（含主对话与未标记旧记录）
-      --older-than <seconds>   最小记录年龄（默认取 GEMINI_TASK_ACP_GC_MIN_AGE，默认 3600；已关闭待删记录不受此限制）
-      --json                   输出 JSON
-      -h, --help               显示本帮助
-    退出码: 0 成功（含 --help），1 存在删除或读库失败，2 参数错误。
+    Clean up expired empty session records and orphan Gemini conversations in sessions.json.
+    Dry-run by default (preview only); only empty shells and explicitly marked delegated conversations by default. Records with closedAt (closed and pending deletion) ignore --older-than.
+      --apply                  Execute the cleanup
+      --delegated-only         Clean only empty shells and delegated conversations (default)
+      --all                    Clean all expired or closed-pending records (including main conversations and untagged old records)
+      --older-than <seconds>   Minimum record age (defaults to GEMINI_TASK_ACP_GC_MIN_AGE, default 3600; closed-pending records ignore this)
+      --json                   Output JSON
+      -h, --help               Show this help
+    Exit codes: 0 success (including --help), 1 deletion or database read failure, 2 argument error.
     """
 
     static func run(_ arguments: [String]) -> Int32 {

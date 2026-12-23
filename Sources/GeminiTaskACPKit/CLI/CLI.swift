@@ -23,33 +23,33 @@ public enum GeminiTaskACPCLI {
         case "gc-chats":
             return GCChatsCommand.run(Array(args.dropFirst()))
         default:
-            StderrLog.write("未知命令 \(args[0])。\(usage)", prefixed: false)
+            StderrLog.write("Unknown command \(args[0]). \(usage)", prefixed: false)
             return 2
         }
     }
 }
 
-private let usage = "用法: \(Product.name) [acp|--mock|doctor|probe-db|gc-chats|--version]"
+private let usage = "Usage: \(Product.name) [acp|--mock|doctor|probe-db|gc-chats|--version]"
 
 private let helpText = """
 \(usage)
 
 \(Product.name)
 \(Product.name) acp [--mock]
-  启动 ACP v1 stdio 服务。无参数时同样启动。--mock 不碰 Gemini，供协议测试使用。
+  Start the ACP v1 stdio server. Same as no arguments. --mock does not touch Gemini and is for protocol tests.
 \(Product.name) --version
-  输出 \(Product.cliVersionLine)。
+  Print \(Product.cliVersionLine).
 \(Product.name) doctor [--json] [--check-decrypt]
-  检查辅助功能、Gemini.app、账号、ChatInfo2.store、已授权目录、当前模型与会话清理状态。
-  默认不访问 Keychain。--check-decrypt 会读取密钥并解密最新一条助手消息，只输出元数据。
-  退出码: 0 就绪（或未加 --check-decrypt），1 --check-decrypt 失败，2 参数错误。
+  Check Accessibility, Gemini.app, account, ChatInfo2.store, authorized folders, current model, and session cleanup status.
+  Does not access Keychain by default. --check-decrypt reads the key and decrypts the latest assistant message, printing metadata only.
+  Exit codes: 0 ready (or no --check-decrypt), 1 --check-decrypt failed, 2 argument error.
 \(Product.name) probe-db [--json] [--no-interaction] [--watch] [--samples N] [--interval-ms 250] [--chat <uuid>] [--pk <N>] [--dump-proto]
-  只读采样 ChatInfo2.store 里最新助手行的解密元数据时间线，不输出正文。
-  --pk 只检查指定 Z_PK；可配合 --dump-proto 输出该行的解密 protobuf 结构（必须带 --pk）。
-  退出码: 0 成功，1 解密或数据库失败，2 参数错误。
+  Read-only sample of the decrypted metadata timeline for the latest assistant row in ChatInfo2.store; never prints body text.
+  --pk checks only the given Z_PK; combine with --dump-proto to dump that row's decrypted protobuf structure (requires --pk).
+  Exit codes: 0 success, 1 decryption or database failure, 2 argument error.
 \(Product.name) gc-chats [--apply] [--delegated-only|--all] [--older-than <seconds>] [--json]
-  清理过期的空壳会话记录与孤儿 Gemini 对话。默认 dry-run（只预览不修改），默认仅清理空壳与显式标记的子任务对话。
-  --older-than 默认取 GEMINI_TASK_ACP_GC_MIN_AGE（默认 3600 秒）。
-  退出码: 0 成功，1 存在删除或读库失败，2 参数错误。
+  Clean up expired empty session records and orphan Gemini conversations. Dry-run by default (preview only); only empty shells and explicitly marked delegated conversations by default.
+  --older-than defaults to GEMINI_TASK_ACP_GC_MIN_AGE (default 3600 seconds).
+  Exit codes: 0 success, 1 deletion or database read failure, 2 argument error.
 
 """
