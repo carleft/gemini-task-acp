@@ -3,11 +3,37 @@ import Foundation
 final class TurnControl {
     private let lock = NSLock()
     private var cancelled = false
+    private var cancelHandlers: [UUID: () -> Void] = [:]
+
+    @discardableResult
+    func addCancelHandler(_ handler: @escaping () -> Void) -> UUID {
+        let token = UUID()
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            handler()
+            return token
+        }
+        cancelHandlers[token] = handler
+        lock.unlock()
+        return token
+    }
+
+    func removeCancelHandler(_ token: UUID) {
+        lock.lock()
+        cancelHandlers.removeValue(forKey: token)
+        lock.unlock()
+    }
 
     func cancel() {
         lock.lock()
         cancelled = true
+        let handlers = Array(cancelHandlers.values)
+        cancelHandlers.removeAll()
         lock.unlock()
+        for handler in handlers {
+            handler()
+        }
     }
 
     func isCancelled() -> Bool {

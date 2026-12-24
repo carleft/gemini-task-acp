@@ -38,6 +38,7 @@ struct ReportSection: Equatable {
 struct EnvironmentReport: Equatable {
     var accessibilityTrusted = false
     var geminiInstalled = false
+    var geminiVersion: String? = nil
     var geminiRunning = false
     var mainWindow = false
     var geminiSignedIn: Bool?
@@ -69,6 +70,7 @@ struct EnvironmentReport: Equatable {
             "ok": ready && !checkDecryptFailed,
             "accessibilityTrusted": accessibilityTrusted,
             "geminiInstalled": geminiInstalled,
+            "geminiVersion": geminiVersion ?? NSNull(),
             "geminiRunning": geminiRunning,
             "mainWindow": mainWindow,
             "geminiSignedIn": geminiSignedIn ?? NSNull(),
@@ -140,7 +142,12 @@ struct EnvironmentReport: Equatable {
                 label: "Gemini.app",
                 status: geminiInstalled ? "PASS" : "FAIL",
                 detail: geminiInstalled
-                    ? L10n.pick(locale, en: "installed", zh: "已安装")
+                    ? {
+                        if let version = RuntimeConfig.cleaned(geminiVersion) {
+                            return L10n.pick(locale, en: "installed (v\(version))", zh: "已安装 (v\(version))")
+                        }
+                        return L10n.pick(locale, en: "installed", zh: "已安装")
+                    }()
                     : L10n.pick(locale, en: "not installed", zh: "未安装")
             ),
             ReportRow(

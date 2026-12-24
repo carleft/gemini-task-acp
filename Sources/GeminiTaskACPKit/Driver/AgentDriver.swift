@@ -14,6 +14,7 @@ protocol AgentDriver: AnyObject {
     func recentModelNames(limit: Int) -> [String]
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String, attachments: [PromptAttachment]) throws -> String
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String, attachments: [PromptAttachment], shouldCancel: (() -> Bool)?) throws -> String
     func observation(chatUUID: String) -> TurnObservation
     func waitForNextPoll(timeout: TimeInterval)
     func endObservation()
@@ -89,6 +90,24 @@ extension AgentDriver {
             mountDir: mountDir,
             model: model,
             prompt: prompt
+        )
+    }
+
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment],
+        shouldCancel: (() -> Bool)?
+    ) throws -> String {
+        _ = shouldCancel
+        return try submit(
+            existingChatUUID: existingChatUUID,
+            mountDir: mountDir,
+            model: model,
+            prompt: prompt,
+            attachments: attachments
         )
     }
 

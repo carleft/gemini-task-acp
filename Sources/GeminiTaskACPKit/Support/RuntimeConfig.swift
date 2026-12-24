@@ -105,6 +105,42 @@ enum RuntimeConfig {
         }
     }
 
+    /// `GEMINI_TASK_ACP_STATE_DIR` > `GEMDEX_STATE_DIR` > `~/.config/gemini-task-acp`.
+    static func stateDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if let override = first(["GEMINI_TASK_ACP_STATE_DIR", "GEMDEX_STATE_DIR"], environment: environment) {
+            return URL(fileURLWithPath: override.value, isDirectory: true)
+        }
+        return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent(".config/gemini-task-acp", isDirectory: true)
+    }
+
+    /// `GEMINI_TASK_ACP_AUTO_WAKE` — default `true`. Set `0` / `false` / `no` to skip `caffeinate` display wake.
+    static func autoWakeDisplay(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        guard let raw = first(["GEMINI_TASK_ACP_AUTO_WAKE"], environment: environment)?.value.lowercased() else {
+            return true
+        }
+        switch raw {
+        case "0", "false", "no":
+            return false
+        default:
+            return true
+        }
+    }
+
+    static let axLockTimeoutKey = "GEMINI_TASK_ACP_AX_LOCK_TIMEOUT"
+    static let defaultAXLockTimeout: TimeInterval = 30.0
+
+    /// `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT` in seconds (default `30.0`). Invalid, non-finite, or `<= 0` falls back to `30.0`.
+    static func axLockTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
+        guard let raw = first([axLockTimeoutKey], environment: environment)?.value,
+              let seconds = TimeInterval(raw),
+              seconds.isFinite,
+              seconds > 0 else {
+            return defaultAXLockTimeout
+        }
+        return seconds
+    }
+
     /// `GEMINI_TASK_ACP_DECODE_F13_CONSENT` — default `true`. Set `0` / `false` / `no` to fall back to the 4s unresolved-consent grace.
     static func decodeF13Consent(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         guard let raw = first(["GEMINI_TASK_ACP_DECODE_F13_CONSENT"], environment: environment)?.value.lowercased() else {

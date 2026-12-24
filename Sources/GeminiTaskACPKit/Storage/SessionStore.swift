@@ -151,17 +151,7 @@ final class SessionStore {
     private var lockURL: URL { directory.appendingPathComponent("sessions.lock") }
 
     init(directory: URL? = nil, environment: [String: String] = ProcessInfo.processInfo.environment) {
-        if let directory {
-            self.directory = directory
-        } else if let override = RuntimeConfig.first(
-            ["GEMINI_TASK_ACP_STATE_DIR", "GEMDEX_STATE_DIR"],
-            environment: environment
-        ) {
-            self.directory = URL(fileURLWithPath: override.value, isDirectory: true)
-        } else {
-            self.directory = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-                .appendingPathComponent(".config/gemini-task-acp", isDirectory: true)
-        }
+        self.directory = directory ?? RuntimeConfig.stateDirectory(environment: environment)
         _ = reloadFromDisk()
     }
 

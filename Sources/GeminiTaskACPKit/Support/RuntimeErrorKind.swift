@@ -15,4 +15,6 @@ enum RuntimeErrorKind: Equatable {
     case dbReplyReadFailed(reason: String)
     case dbBaselineInvalid
     case imageInputInvalid(detail: String)
+    case axLockTimeout(seconds: Int)
+    case axLockCancelled
 }

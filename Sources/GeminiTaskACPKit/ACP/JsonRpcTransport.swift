@@ -9,6 +9,13 @@ protocol AcpTransport: AnyObject {
     func respondError(id: Any, code: Int, message: String, data: [String: Any]?)
     func notify(method: String, params: [String: Any])
     func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]?
+    func sendReverseRequest(
+        method: String,
+        params: [String: Any],
+        timeout: TimeInterval,
+        control: TurnControl?
+    ) -> [String: Any]?
+    func cancelPendingReverseRequests()
 }
 
 extension AcpTransport {
@@ -16,17 +23,38 @@ extension AcpTransport {
         _ = data
         respondError(id: id, code: code, message: message)
     }
+
+    func sendReverseRequest(
+        method: String,
+        params: [String: Any],
+        timeout: TimeInterval,
+        control: TurnControl?
+    ) -> [String: Any]? {
+        if timeout <= 0 || control?.isCancelled() == true {
+            return nil
+        }
+        return sendReverseRequest(method: method, params: params, timeout: timeout)
+    }
+
+    func cancelPendingReverseRequests() {}
 }
 
 /// JSON-RPC 2.0 over stdio NDJSON. Every frame includes `"jsonrpc": "2.0"`.
 /// Logs go to stderr. A short read uses `Darwin.read` so a single line is not held
 /// until the buffer fills.
 final class JsonRpcTransport: AcpTransport {
+    private let inputFD: Int32
+    private let outputFD: Int32
     private let writeLock = NSLock()
     private let waitLock = NSLock()
-    private var waiters: [String: ([String: Any]) -> Void] = [:]
+    private var waiters: [String: ([String: Any]?) -> Void] = [:]
     private var buffer = Data()
     private var nextServerID = 0
+
+    init(inputFD: Int32 = STDIN_FILENO, outputFD: Int32 = STDOUT_FILENO) {
+        self.inputFD = inputFD
+        self.outputFD = outputFD
+    }
 
     func readMessage() -> [String: Any]? {
         var chunk = [UInt8](repeating: 0, count: 8192)
@@ -42,7 +70,7 @@ final class JsonRpcTransport: AcpTransport {
                 return object
             }
             let count = chunk.withUnsafeMutableBytes { raw in
-                Darwin.read(STDIN_FILENO, raw.baseAddress, raw.count)
+                Darwin.read(inputFD, raw.baseAddress, raw.count)
             }
             if count <= 0 { return nil }
             buffer.append(contentsOf: chunk[0..<count])
@@ -84,24 +112,76 @@ final class JsonRpcTransport: AcpTransport {
     }
 
     func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
+        sendReverseRequest(method: method, params: params, timeout: timeout, control: nil)
+    }
+
+    func sendReverseRequest(
+        method: String,
+        params: [String: Any],
+        timeout: TimeInterval,
+        control: TurnControl?
+    ) -> [String: Any]? {
+        if timeout <= 0 || control?.isCancelled() == true {
+            return nil
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        var payload: [String: Any]?
+        var signaled = false
+
         waitLock.lock()
         nextServerID += 1
         let id = "srv-\(nextServerID)"
-        let semaphore = DispatchSemaphore(value: 0)
-        var payload: [String: Any]?
         waiters[id] = { message in
-            payload = message
-            semaphore.signal()
+            if !signaled {
+                signaled = true
+                payload = message
+                semaphore.signal()
+            }
         }
         waitLock.unlock()
+
+        let cancelToken = control?.addCancelHandler { [weak self] in
+            self?.cancelWaiter(id: id)
+        }
+        defer {
+            if let cancelToken {
+                control?.removeCancelHandler(cancelToken)
+            }
+        }
+
+        if control?.isCancelled() == true {
+            cancelWaiter(id: id)
+            return nil
+        }
+
         send(["id": id, "method": method, "params": params])
         if semaphore.wait(timeout: .now() + timeout) == .timedOut {
             waitLock.lock()
-            waiters.removeValue(forKey: id)
+            let removed = waiters.removeValue(forKey: id)
             waitLock.unlock()
-            return nil
+            if removed != nil {
+                return nil
+            }
+            semaphore.wait()
         }
         return payload
+    }
+
+    private func cancelWaiter(id: String) {
+        waitLock.lock()
+        let waiter = waiters.removeValue(forKey: id)
+        waitLock.unlock()
+        waiter?(nil)
+    }
+
+    func cancelPendingReverseRequests() {
+        waitLock.lock()
+        let pending = Array(waiters.values)
+        waiters.removeAll()
+        waitLock.unlock()
+        for waiter in pending {
+            waiter(nil)
+        }
     }
 
     func send(_ object: [String: Any]) {
@@ -120,7 +200,7 @@ final class JsonRpcTransport: AcpTransport {
             guard let base = raw.baseAddress else { return }
             var offset = 0
             while offset < raw.count {
-                let wrote = Darwin.write(STDOUT_FILENO, base.advanced(by: offset), raw.count - offset)
+                let wrote = Darwin.write(outputFD, base.advanced(by: offset), raw.count - offset)
                 if wrote <= 0 { break }
                 offset += wrote
             }

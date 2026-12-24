@@ -132,6 +132,18 @@ extension L10n {
                     en: detail,
                     zh: localizedDetail
                 )
+            case .axLockTimeout(let seconds):
+                return pick(
+                    locale,
+                    en: "Timed out after \(seconds)s waiting for another Gemini bridge instance to release Accessibility control.",
+                    zh: "等待另一个 Gemini 桥接实例释放辅助功能控制超时（\(seconds) 秒）。"
+                )
+            case .axLockCancelled:
+                return pick(
+                    locale,
+                    en: "Cancelled while waiting for Gemini Accessibility control.",
+                    zh: "在等待 Gemini 辅助功能控制时已取消。"
+                )
             }
         }
 
@@ -220,6 +232,7 @@ extension L10n {
             "Task input box not found": "没有找到任务输入框",
             "Task input box still contains draft text": "任务输入框仍包含草稿文本",
             "Send button is unavailable": "发送按钮不可用",
+            "Selected conversation changed before sending; aborted to avoid sending to the wrong chat.": "发送前当前选中的会话已切换，为避免发错对话已中止发送。",
 
             // Image input (AX paste)
             "Gemini main window not found while attaching images": "附加图片时找不到 Gemini 主窗口",

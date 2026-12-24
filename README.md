@@ -36,8 +36,9 @@ npm i -g gemini-task-acp
 ![gemini-task-acp local architecture](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/architecture.svg)
 
 - **Standard ACP over stdio:** Your client (such as T3 Code or Zed) communicates with `gemini-task-acp` over local stdio using the Agent Client Protocol—no open ports or separate server needed.
-- **Accessibility as the control plane:** `gemini-task-acp` uses macOS Accessibility APIs to drive the official `Gemini.app` (sending prompts, switching chats, approving permission cards, and stopping turns).
-- **Read-only local replies:** Assistant replies and progress updates are read directly from Gemini's encrypted local database in read-only mode (decrypted locally with your macOS Keychain approval) without ever modifying Gemini's storage.
+- **Accessibility as the control plane:** `gemini-task-acp` uses macOS Accessibility APIs only to drive the official `Gemini.app`'s control surface: sending prompts, switching and creating sessions, selecting models, clicking permission cards and Stop, optional chat deletion (`delete-on-close` / `gc-chats`), attaching clipboard images, exporting original images, dismissing transient dialogs, and briefly waking an unlocked sleeping display via `/usr/bin/caffeinate -u -t 2` (opt out with `GEMINI_TASK_ACP_AUTO_WAKE=0`).
+- **Read-only local replies:** Reply body text, thoughts, tool calls, and completion state are decrypted only from Gemini's encrypted local database (`ChatInfo2.store`, opened read-only, decrypted locally with your macOS Keychain approval)—never scraped from the AX window—and Gemini's storage is never modified.
+- **Safe multi-instance queuing:** Multiple ACP bridge processes can run concurrently against the same `Gemini.app`. Logical AX critical sections are serialized across processes by an advisory `flock` on `<stateDir>/ax-ui.lock` (default `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT=30` seconds), while within one process turns serialize on `turnQueue` and DB streaming observation and client permission waits never hold the AX lock.
 - **No network or injection:** `gemini-task-acp` makes no network requests and never injects code into or patches `Gemini.app`. Your Google sign-in and all cloud traffic remain strictly inside the official app.
 
 <a id="requirements"></a>
@@ -47,7 +48,7 @@ npm i -g gemini-task-acp
 - **Node.js 18+** for installing via npm.
 - **Official `Gemini.app`** (`com.google.GeminiMacOS`) installed, signed in, and **running on the same Mac** (this bridge does not launch Gemini for you).
 - **Accessibility permission** granted to the **host app** launching `gemini-task-acp` (for example, `T3 Code`, `Terminal`, `iTerm2`, or `Zed`)—not to the binary itself.
-- **Unlocked screen and awake display** so macOS WindowServer exposes Gemini's main window to Accessibility.
+- **Unlocked screen and awake display** so macOS WindowServer exposes Gemini's main window to Accessibility. If the display is asleep (and the screen is unlocked), `gemini-task-acp` briefly wakes it with `/usr/bin/caffeinate -u -t 2`; set `GEMINI_TASK_ACP_AUTO_WAKE=0` to disable this. A locked screen cannot be driven.
 - **Keychain access to `Gemini Safe Storage`:** Because replies are read from Gemini's encrypted local database, macOS will ask to allow Keychain access to `Gemini Safe Storage`. You may need to enter your macOS login password or use Touch ID; choose **Always Allow** so the same version does not prompt again.
 
 <a id="quick-start"></a>
@@ -104,7 +105,7 @@ Non-T3 clients automatically use `GenericClientAdapter`. If your client cannot f
 
 - **Read-only local database:** Opens Gemini's local SQLite store strictly in read-only mode (`mode=ro`, `PRAGMA query_only = ON`) and never writes to it.
 - **Scoped in-memory decryption:** Reads `Gemini Keys` from Keychain only to parse user-data key `key_id == 2` (`key_id == 1` credentials are ignored), and zeroes key buffers with `memset_s` after use.
-- **Control plane only:** Accessibility only sends prompts, scans stop/approval controls, and clicks allow or stop. It never scrapes reply text from the window.
+- **Control plane only:** Accessibility is used strictly for control actions: sending prompts, switching and creating sessions, selecting models, clicking permission cards and Stop, optional chat deletion (`delete-on-close` / `gc-chats`), clipboard image attachment and original image export, dismissing transient dialogs, and briefly waking an unlocked sleeping display via `/usr/bin/caffeinate -u -t 2` (opt out with `GEMINI_TASK_ACP_AUTO_WAKE=0`). Reply body text, thoughts, tool calls, and completion state are decrypted only from read-only `ChatInfo2.store` and are never scraped from the AX window.
 - **No network or code injection:** Makes zero outbound network calls and never injects code into or modifies `Gemini.app`.
 - **Metadata-only logs by default:** Turn logs under `~/.config/gemini-task-acp/` (`last-turn.log` and `turns/`) and `doctor --check-decrypt` record only metadata (lengths, timings, event names)—never prompt or reply text.
 - **Opt-in tracing:** Content tracing (`TurnTrace`) is off by default and only enabled when you explicitly set `GEMINI_TASK_ACP_TRACE_CONTENT=1` or create `<LOG_DIR>/trace-content.enabled`.
@@ -113,8 +114,8 @@ Non-T3 clients automatically use `GenericClientAdapter`. If your client cannot f
 ## Limitations
 
 - **macOS only:** Relies on macOS Accessibility, Keychain, and the macOS `Gemini.app` (non-macOS installs are rejected by npm).
-- **One foreground turn at a time:** Only one active prompt can occupy `Gemini.app`'s foreground window simultaneously.
-- **Must stay running and unlocked:** `Gemini.app` must remain open and signed in, with the screen unlocked and display awake.
+- **One foreground turn at a time:** Only one active prompt can occupy `Gemini.app`'s foreground window simultaneously. Within one bridge process, turns serialize on `turnQueue`; multiple ACP bridge processes can run concurrently and safely queue their logical AX operations on `<stateDir>/ax-ui.lock`, while DB streaming observation and permission waits stay lock-free.
+- **Must stay running and unlocked:** `Gemini.app` must remain open and signed in, with the screen unlocked. An unlocked sleeping display is briefly woken via `/usr/bin/caffeinate -u -t 2` unless `GEMINI_TASK_ACP_AUTO_WAKE=0`; a locked screen cannot be driven.
 - **Manual T3 Code setup:** Not listed in the official ACP Registry; requires adding a Local ACP command once.
 - **Ad-hoc / unnotarized release signing:** Release binaries are currently ad-hoc signed, so each upgraded version has a new `cdhash` and will ask for Keychain authorization once again. (Upgrading does **not** invalidate your host app's Accessibility permission.)
 - **Private storage & UI fragility:** Depends on `Gemini.app`'s private local database schema and Accessibility labels, which may break after a `Gemini.app` update.
@@ -137,6 +138,8 @@ Common environment variables (empty strings are treated as unset):
 | `GEMINI_TASK_ACP_T3_PROMPT_MODE` | `compact` | T3 prompt envelope mode: `compact` or `raw` |
 | `GEMINI_TASK_ACP_DELETE_ON_CLOSE` | `off` | `session/close` behavior: `off` (mark for `gc-chats --apply`, no focus steal), `delegated`, or `all` |
 | `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` | on | Set `0` / `false` / `no` to disable interactive Keychain prompts |
+| `GEMINI_TASK_ACP_AUTO_WAKE` | on | Set `0` / `false` / `no` to disable briefly waking an unlocked sleeping display via `/usr/bin/caffeinate -u -t 2` |
+| `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT` | `30` | Seconds to wait for the cross-process AX queue lock `<stateDir>/ax-ui.lock` |
 | `GEMINI_TASK_ACP_SCRATCH_DIRS` | empty | Colon-separated dirs where generic adapter skips `[Working Directory: ...]` |
 | `GEMINI_TASK_ACP_MODELS` | dynamic | Comma-separated model list overriding dynamic discovery |
 | `GEMINI_TASK_ACP_TRACE_CONTENT` | off | `1` / `true` / `on` enables opt-in `TurnTrace` JSONL logs |
@@ -153,7 +156,7 @@ Output defaults to English; set `LANG=zh_CN.UTF-8` (or `LC_ALL=zh_CN.UTF-8`) for
 - **Command not found in T3 Code:** Desktop-launched T3 Code may not inherit your shell `PATH`. Run `which gemini-task-acp` in a terminal and paste the absolute path into **Command** (or use `npx` with `-y` and `gemini-task-acp` as a fallback).
 - **Repeated Keychain prompts:** Choose **Always Allow** in the macOS prompt for `Gemini Safe Storage`. Upgrading to a new ad-hoc-signed version or letting `npx` fetch a different cached copy changes the binary hash and triggers the prompt once again.
 - **Accessibility permission error:** Confirm **System Settings → Privacy & Security → Accessibility** is enabled for the **host app** launching the command (for example, `T3 Code` or `Terminal`), not the binary itself. Re-check after reinstalling or updating the host app.
-- **Screen locked, display asleep, or signed out:** Run `gemini-task-acp doctor --json`. WindowServer hides Gemini's window while locked or asleep, and this bridge does not open or sign into `Gemini.app` for you.
+- **Screen locked, display asleep, or signed out:** Run `gemini-task-acp doctor --json`. WindowServer hides Gemini's window while the screen is locked, and this bridge does not open or sign into `Gemini.app` for you. An unlocked sleeping display is briefly woken via `/usr/bin/caffeinate -u -t 2` unless `GEMINI_TASK_ACP_AUTO_WAKE=0`.
 - **Reply stuck or empty:** Inspect `~/.config/gemini-task-acp/last-turn.log` (metadata only) and run `gemini-task-acp doctor --check-decrypt`. If a recent `Gemini.app` update changed storage or UI strings, check open issues.
 - **Gatekeeper warning on downloaded archive:** Prefer `npm i -g gemini-task-acp` over manually downloading unnotarized archives in a browser (which add `com.apple.quarantine`).
 

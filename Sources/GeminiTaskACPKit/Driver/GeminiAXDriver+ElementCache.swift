@@ -25,6 +25,7 @@ extension LiveGeminiAXDriver {
         let wakeOutcome = DisplayWakeCoordinator.ensureDisplayReady(
             isLocked: isScreenLocked,
             isAsleep: isDisplayAsleep,
+            autoWakeEnabled: RuntimeConfig.autoWakeDisplay(),
             wake: wakeDisplayIfAsleep,
             waitUntilAwake: {
                 self.waitUntil(2.0, intervalUs: 100_000) {

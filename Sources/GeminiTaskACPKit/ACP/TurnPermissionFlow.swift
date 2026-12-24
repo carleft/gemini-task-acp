@@ -36,7 +36,9 @@ struct TurnPermissionFlow {
         approval: ApprovalRequest,
         turnId: String,
         obsSeq: Int,
-        trace: TurnTrace? = nil
+        trace: TurnTrace? = nil,
+        control: TurnControl? = nil,
+        turnDeadline: Date? = nil
     ) -> TurnExecutor.PermissionChoice {
         let callID = "call-" + String(UUID().uuidString.prefix(8)).lowercased()
         var rawInput = approval.rawInput
@@ -76,11 +78,19 @@ struct TurnPermissionFlow {
             fields: "kind=permission_request messageId=- textLen=0 cumulativeLen=0 reflowed=0 source=-"
         )
         trace?.recordAcpSend(kind: "permission_request", text: "[\(approval.acpKind)]", obsSeq: obsSeq)
+        let baseTimeout: TimeInterval = 600
+        let effectiveTimeout: TimeInterval
+        if let turnDeadline {
+            effectiveTimeout = min(baseTimeout, max(0, turnDeadline.timeIntervalSinceNow))
+        } else {
+            effectiveTimeout = baseTimeout
+        }
         let started = Date()
         let response = transport.sendReverseRequest(
             method: "session/request_permission",
             params: params,
-            timeout: 600
+            timeout: effectiveTimeout,
+            control: control
         )
         let elapsedMs = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
         let decision: String
@@ -189,7 +199,15 @@ struct TurnPermissionFlow {
                 }
                 return .continueLoop(skipDriverPollWait: false)
             }
-            switch requestPermission(sessionId: sessionId, approval: approval, turnId: turnId, obsSeq: obsSeq, trace: trace) {
+            switch requestPermission(
+                sessionId: sessionId,
+                approval: approval,
+                turnId: turnId,
+                obsSeq: obsSeq,
+                trace: trace,
+                control: control,
+                turnDeadline: turnDeadline
+            ) {
             case .allow:
                 if let outcome = applyPermissionClick(
                     allow: true,
@@ -229,6 +247,9 @@ struct TurnPermissionFlow {
             case .cancelled:
                 approvalClick.clearRetry()
                 approvalClick.clearConvergence()
+                if control.isCancelled() {
+                    return .finish(finishClientCancel())
+                }
                 return .finish(finishPermissionCancel())
             }
         } else {

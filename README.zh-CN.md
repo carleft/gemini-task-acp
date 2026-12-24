@@ -36,8 +36,9 @@ npm i -g gemini-task-acp
 ![gemini-task-acp 本地架构](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/architecture.zh-CN.svg)
 
 - **基于 stdio 的标准 ACP：** 客户端（如 T3 Code 或 Zed）通过本地 stdio 以 Agent Client Protocol 与 `gemini-task-acp` 通信，无需开放端口或单独启动服务。
-- **辅助功能作为控制面：** `gemini-task-acp` 通过 macOS 辅助功能 API 驱动官方 `Gemini.app`（发送提示词、切换会话、点击权限卡片、停止回合）。
-- **只读读取本地回复：** 助手回复与进度更新以只读模式直接读取 Gemini 加密的本地数据库（经你授权 macOS 钥匙串后在本地解密），绝不修改 Gemini 的存储。
+- **辅助功能作为控制面：** `gemini-task-acp` 仅通过 macOS 辅助功能 API 驱动官方 `Gemini.app` 的控制面：发送提示词、切换与新建会话、选择模型、点击权限卡片与停止按钮、可选的会话删除（`delete-on-close` / `gc-chats`）、附加剪贴板图片、导出原始图片、关闭临时弹窗，以及在屏幕未锁定时通过 `/usr/bin/caffeinate -u -t 2` 短暂唤醒休眠显示器（设置 `GEMINI_TASK_ACP_AUTO_WAKE=0` 可关闭）。
+- **只读读取本地回复：** 回复正文、思考过程、工具调用与完成状态只从 Gemini 加密的本地数据库（`ChatInfo2.store`，以只读方式打开，经你授权 macOS 钥匙串后在本地解密）解密获得，绝不从 AX 窗口抓取，也绝不修改 Gemini 的存储。
+- **多实例安全排队：** 多个 ACP 桥接进程可以同时运行并共享同一个 `Gemini.app`。跨进程的逻辑 AX 临界区通过 `<stateDir>/ax-ui.lock` 上的建议性 `flock` 串行化（默认 `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT=30` 秒）；在同一进程内，回合仍由 `turnQueue` 串行化，数据库流式观测与客户端权限等待不会持有 AX 锁。
 - **无网络、无注入：** `gemini-task-acp` 不发起任何网络请求，也不向 `Gemini.app` 注入或修改代码。你的 Google 登录与所有云端流量都严格留在官方应用内。
 
 <a id="requirements"></a>
@@ -47,7 +48,7 @@ npm i -g gemini-task-acp
 - **Node.js 18+**（用于通过 npm 安装）。
 - **官方 `Gemini.app`**（`com.google.GeminiMacOS`）已安装、已登录且**正在同一台 Mac 上运行**（本工具不会替你启动 Gemini）。
 - **辅助功能权限**授予给启动 `gemini-task-acp` 的**宿主应用**（如 `T3 Code`、`终端`、`iTerm2` 或 `Zed`），而不是二进制文件本身。
-- **屏幕未锁定且显示器保持唤醒**，以便 macOS WindowServer 将 Gemini 主窗口暴露给辅助功能。
+- **屏幕未锁定且显示器保持唤醒**，以便 macOS WindowServer 将 Gemini 主窗口暴露给辅助功能。若屏幕未锁定但显示器休眠，`gemini-task-acp` 会通过 `/usr/bin/caffeinate -u -t 2` 短暂唤醒；设置 `GEMINI_TASK_ACP_AUTO_WAKE=0` 可关闭此行为。锁屏状态无法驱动。
 - **钥匙串访问 `Gemini Safe Storage`：** 由于读取回复需要访问 Gemini 加密的本地数据库，macOS 会弹窗请求允许访问钥匙串中的 `Gemini Safe Storage`。你可能需要输入 macOS 登录密码或使用触控 ID（Touch ID）；选择 **「始终允许」** 后，同一版本不再重复弹窗。
 
 <a id="quick-start"></a>
@@ -104,7 +105,7 @@ npm update -g gemini-task-acp   # 后续升级
 
 - **只读本地数据库：** 以严格只读模式（`mode=ro`，`PRAGMA query_only = ON`）打开 Gemini 的本地 SQLite 数据库，绝不写入。
 - **最小化内存解密：** 从钥匙串读取 `Gemini Keys` 后仅解析用户数据密钥 `key_id == 2`（忽略 `key_id == 1` 凭据），用后通过 `memset_s` 清零内存缓冲。
-- **仅作控制面：** 辅助功能只负责发送提示词、扫描停止/审批控件并点击允许或停止，绝不从窗口抓取回复正文。
+- **仅作控制面：** 辅助功能严格只用于控制操作：发送提示词、切换与新建会话、选择模型、点击权限卡片与停止按钮、可选的会话删除（`delete-on-close` / `gc-chats`）、附加剪贴板图片与导出原始图片、关闭临时弹窗，以及在屏幕未锁定时通过 `/usr/bin/caffeinate -u -t 2` 短暂唤醒休眠显示器（设置 `GEMINI_TASK_ACP_AUTO_WAKE=0` 可关闭）。回复正文、思考过程、工具调用与完成状态只从只读的 `ChatInfo2.store` 解密获得，绝不从 AX 窗口抓取。
 - **无网络、无代码注入：** 不发起任何外部网络请求，也不向 `Gemini.app` 注入或修改代码。
 - **默认仅元数据日志：** `~/.config/gemini-task-acp/` 下的回合日志（`last-turn.log` 与 `turns/`）及 `doctor --check-decrypt` 仅记录元数据（字符数、耗时、事件名），不含提示词或回复正文。
 - **可选内容追踪：** `TurnTrace` 内容追踪默认关闭，仅在显式设置 `GEMINI_TASK_ACP_TRACE_CONTENT=1` 或创建 `<LOG_DIR>/trace-content.enabled` 时开启。
@@ -113,8 +114,8 @@ npm update -g gemini-task-acp   # 后续升级
 ## 局限性
 
 - **仅支持 macOS：** 依赖 macOS 辅助功能、钥匙串和 macOS 版 `Gemini.app`（npm 会拒绝非 macOS 安装）。
-- **同时仅一个前台回合：** 同一时刻只能有一个活跃回合占用 `Gemini.app` 前台窗口。
-- **需保持运行且未锁屏：** `Gemini.app` 必须保持打开且已登录，屏幕未锁定且显示器保持唤醒。
+- **同时仅一个前台回合：** 同一时刻只能有一个活跃回合占用 `Gemini.app` 前台窗口。同一进程内的回合由 `turnQueue` 串行化；多个 ACP 桥接进程可以同时运行，其逻辑 AX 操作会在 `<stateDir>/ax-ui.lock` 上安全排队，而数据库流式观测与权限等待不持锁。
+- **需保持运行且未锁屏：** `Gemini.app` 必须保持打开且已登录，屏幕未锁定。屏幕未锁定但显示器休眠时，会通过 `/usr/bin/caffeinate -u -t 2` 短暂唤醒，除非设置 `GEMINI_TASK_ACP_AUTO_WAKE=0`；锁屏状态无法驱动。
 - **T3 Code 需手动添加：** 未收录在官方 ACP Registry 中，需要手动配置一次 Local ACP command。
 - **ad-hoc / 未公证签名：** 当前发布包二进制采用 ad-hoc 签名，升级新版本后二进制哈希（`cdhash`）变化会重新触发一次钥匙串授权。（升级**不会**让宿主应用的辅助功能权限失效。）
 - **依赖私有存储与界面结构：** 依赖 `Gemini.app` 的私有本地数据库格式与辅助功能标签，`Gemini.app` 更新后可能需要适配。
@@ -137,6 +138,8 @@ npm update -g gemini-task-acp   # 后续升级
 | `GEMINI_TASK_ACP_T3_PROMPT_MODE` | `compact` | T3 提示词信封模式：`compact` 或 `raw` |
 | `GEMINI_TASK_ACP_DELETE_ON_CLOSE` | `off` | `session/close` 策略：`off`（仅标记待 `gc-chats --apply` 清理，不抢焦点）、`delegated` 或 `all` |
 | `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` | 开 | 设为 `0` / `false` / `no` 可禁用交互式钥匙串弹窗 |
+| `GEMINI_TASK_ACP_AUTO_WAKE` | 开 | 设为 `0` / `false` / `no` 可禁用通过 `/usr/bin/caffeinate -u -t 2` 短暂唤醒休眠显示器 |
+| `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT` | `30` | 等待跨进程 AX 队列锁 `<stateDir>/ax-ui.lock` 的秒数 |
 | `GEMINI_TASK_ACP_SCRATCH_DIRS` | 空 | 冒号分隔的目录列表，generic 适配器在这些目录跳过 `[Working Directory: ...]` |
 | `GEMINI_TASK_ACP_MODELS` | 动态发现 | 逗号分隔的模型列表，覆盖动态发现 |
 | `GEMINI_TASK_ACP_TRACE_CONTENT` | 关 | `1` / `true` / `on` 开启可选 `TurnTrace` JSONL 日志 |
@@ -153,7 +156,7 @@ npm update -g gemini-task-acp   # 后续升级
 - **T3 Code 提示找不到命令：** 从桌面启动的 T3 Code 可能未继承终端的 `PATH`。请在终端运行 `which gemini-task-acp` 并将绝对路径填入 **Command**（或退回使用 `npx` 加 `-y` 与 `gemini-task-acp`）。
 - **钥匙串反复弹窗：** 在 macOS 弹窗中为 `Gemini Safe Storage` 选择 **「始终允许」**。升级 ad-hoc 签名的新版本，或由 `npx` 拉取到不同缓存副本，都会因哈希变化重新触发一次授权。
 - **辅助功能权限报错：** 确认 **系统设置 → 隐私与安全性 → 辅助功能** 勾选的是启动本命令的**宿主应用**（如 `T3 Code` 或 `终端`），而非二进制本身。重装或更新宿主应用后请重新确认。
-- **锁屏、休眠或未登录：** 运行 `gemini-task-acp doctor --json`。锁屏或显示器休眠时 WindowServer 不会暴露主窗口，且本工具不会替你启动或登录 `Gemini.app`。
+- **锁屏、休眠或未登录：** 运行 `gemini-task-acp doctor --json`。锁屏时 WindowServer 不会暴露主窗口，且本工具不会替你启动或登录 `Gemini.app`。屏幕未锁定但显示器休眠时，会通过 `/usr/bin/caffeinate -u -t 2` 短暂唤醒，除非设置 `GEMINI_TASK_ACP_AUTO_WAKE=0`。
 - **回复卡住或为空：** 先查看 `~/.config/gemini-task-acp/last-turn.log`（仅元数据），再运行 `gemini-task-acp doctor --check-decrypt`。若近期升级过 `Gemini.app`，请留意仓库 Issue。
 - **下载归档触发 Gatekeeper 警告：** 请优先通过 `npm i -g gemini-task-acp` 安装，避免用浏览器手动下载带 `com.apple.quarantine` 属性的未公证归档。
 
