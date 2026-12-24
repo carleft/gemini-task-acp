@@ -78,6 +78,15 @@ scripts/codesign-local.sh --check         # inspect signature and DR
 - **Do not edit version fields by hand** (such as `Product.version` or `package.json`) and **do not create or move `v*` tags**. Release versioning and tagging are maintainer actions via `npx strict-git-repo release patch|minor|major`; the release workflow builds and publishes the resulting `v*` tag.
 - Do not bypass repository git hooks (`--no-verify`).
 
+## Localization
+
+- Route all human-facing text (CLI output, ACP client-visible messages, `BaseTurnPresenter` reply chrome, and user-visible errors) through `Sources/GeminiTaskACPKit/Support/L10n*.swift` using `L10n.pick(locale, en:zh:)`.
+- Keep **English** as the default locale. Do not add custom locale environment variables or read `AppleLanguages`.
+- In unit tests, pass an explicit `locale:` parameter to pure rendering functions instead of mutating process environment variables.
+- Keep JSON / `--json` payloads, JSON-RPC `code` and `data`, metadata keys, exit codes, `StderrLog` / `TurnLog` diagnostics, and `doctor` status badges invariant English.
+- AX matching must stay locale-independent: `GeminiUICatalog` matches English and Simplified Chinese unconditionally (identifier/role first, copy fallback second) and must never be gated on `L10n.current`.
+- Never translate UI-matching Chinese literals in `GeminiUICatalog.swift`, `ThinkingPlaceholder.swift`, `GeminiAXDriver+Folder.swift`, `GeminiAXDriver+ToolCard.swift`, or `ApprovalRequest.swift`—they match `Gemini.app`'s Chinese accessibility tree.
+
 ## Pull Requests
 
 - Keep changes focused and include unit tests for behavioral changes.

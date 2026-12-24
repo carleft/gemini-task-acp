@@ -143,6 +143,10 @@ npm update -g gemini-task-acp   # 后续升级
 
 完整环境变量表与适配器识别规则见 [`docs/configuration.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/configuration.md)。
 
+### 语言与区域设置
+
+输出默认为英文；设置 `LANG=zh_CN.UTF-8`（或 `LC_ALL=zh_CN.UTF-8`）可切换为简体中文。优先级遵循标准 POSIX/gettext 规则（`LC_ALL` > `LC_MESSAGES` > `LANG`，空值跳过，`C`/`POSIX` 强制英文并忽略 `LANGUAGE`，否则按冒号分隔的 `LANGUAGE` 列表中首个 `en*`/`zh*` 决定）。JSON 输出与日志保持英文不变，AX 控件匹配则自动同时兼容英文与简体中文，不受当前语言环境变量影响。详见 [`docs/configuration.md#language--locale`](https://github.com/carleft/gemini-task-acp/blob/main/docs/configuration.md#language--locale)。
+
 <a id="troubleshooting"></a>
 ## 排查
 

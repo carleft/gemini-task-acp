@@ -47,3 +47,40 @@ T3 clients also pass these two variables (with the `T3CODE_` prefix):
 - Clients whose name or title matches `t3 code` / `t3code` / `t3-code` / `t3_code`, or is exactly `t3`, automatically use `T3CodeClientAdapter` (`chat3` and `git3` do not match). Unnamed clients carrying `T3CODE_THREAD_ID` or `T3CODE_HOME` also select the T3 adapter.
 - Non-T3 clients that report their own name (such as Zed, Neovim, or JetBrains) stay on `GenericClientAdapter`, even if they inherit `T3CODE_HOME` or `T3CODE_THREAD_ID`.
 - On top of generic behavior, the T3 adapter treats `<T3CODE_HOME>/scratch` as folderless (skipping `[Working Directory: ...]`), derives local session titles from `<user_request>`, and trims the top-level T3 prompt envelope according to `GEMINI_TASK_ACP_T3_PROMPT_MODE`.
+
+## Language / Locale
+
+Output defaults to **English**. Simplified Chinese is selected only through standard POSIX/gettext locale environment variables—there is **no** custom `GEMINI_TASK_ACP_LANG` variable.
+
+### Resolution rules
+
+Implemented in `Sources/GeminiTaskACPKit/Support/L10n.swift`:
+
+1. Effective base locale: the first non-empty value in `LC_ALL` > `LC_MESSAGES` > `LANG` (set-but-empty and whitespace-only values are skipped).
+2. If the effective base locale normalizes to `C` or `POSIX` (including `C.UTF-8` or other `C.*` forms), output is forced to **English** and `LANGUAGE` is ignored.
+3. Otherwise, if `LANGUAGE` is non-empty, its colon-separated list takes precedence: unsupported entries are skipped and the first `en*` or `zh*` entry wins; if none match, output falls back to **English**.
+4. Without `LANGUAGE`, a base locale matching `zh` or `zh-*` (after stripping `@modifier` and `.encoding`, and normalizing `_` to `-`) selects **Simplified Chinese**; everything else falls back to **English**.
+5. macOS `AppleLanguages` is **not** read.
+
+Examples:
+
+```sh
+# Default English
+gemini-task-acp doctor
+
+# Simplified Chinese via standard POSIX locale
+LANG=zh_CN.UTF-8 gemini-task-acp doctor
+LC_ALL=zh_CN.UTF-8 gemini-task-acp
+
+# Force English even if LANGUAGE is set
+LC_ALL=C.UTF-8 LANGUAGE=zh_CN gemini-task-acp doctor
+```
+
+### What is localized vs. invariant English
+
+- **Localized** (follows resolved locale): human-readable CLI output (`doctor`, `gc-chats`, `probe-db`, `--help`), ACP client-visible messages, `BaseTurnPresenter` reply chrome labels, and user-visible errors (including error text surfaced in the T3 sidebar).
+- **Invariant English** (never localized): JSON / `--json` keys and values, JSON-RPC `code` and `data`, metadata keys, exit codes, `StderrLog` / `TurnLog` diagnostics, and `doctor` status badges (`PASS` / `WARN` / `FAIL` / `INFO` / `SKIP`).
+
+### Locale-independent AX matching
+
+Accessibility (AX) matching does **not** follow `L10n.current`. Because `Gemini.app`'s own UI language determines the strings exposed in the accessibility tree, `GeminiUICatalog` matches both **English and Simplified Chinese unconditionally**—preferring stable `AXIdentifier` / role / subrole first and falling back to localized copy only when identifiers are unavailable.
