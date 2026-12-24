@@ -803,7 +803,7 @@ extension LiveGeminiAXDriver {
         }
         if !leftover.menus.isEmpty || !leftover.sheets.isEmpty {
             StderrLog.write(
-                "delete_chat: 清理后仍残留模态 UI sheets=\(leftover.sheets.count) menus=\(leftover.menus.count)"
+                "delete_chat: residual modal UI after cleanup sheets=\(leftover.sheets.count) menus=\(leftover.menus.count)"
             )
         }
     }

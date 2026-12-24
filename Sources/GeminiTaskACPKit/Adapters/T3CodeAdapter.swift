@@ -54,8 +54,8 @@ final class T3CodeClientAdapter: ClientAdapter {
         return Self.compactPrompt(text)
     }
 
-    func makeTurnPresenter(turnTag: String) -> TurnPresenter {
-        T3CodeTurnPresenter(turnTag: turnTag)
+    func makeTurnPresenter(turnTag: String, locale: AppLocale) -> TurnPresenter {
+        T3CodeTurnPresenter(turnTag: turnTag, locale: locale)
     }
 
     static func resolvePromptMode(

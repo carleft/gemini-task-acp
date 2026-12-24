@@ -570,7 +570,7 @@ def run_protocol(server, authorized):
     check("gemini-task-acp" in message_text, folder_updates)
     check("Locating" not in message_text, folder_updates)
     check("Allow access" not in message_text, folder_updates)
-    check("查找" not in message_text, folder_updates)
+    check("Searching" not in message_text, folder_updates)
 
     def reject_folder(message):
         return decide_folder(server, message, "reject_once", reject_count)
@@ -688,13 +688,13 @@ def run_t3_client(server, authorized):
 
     titled = server.request(
         "session/set_title",
-        {"sessionId": session_id, "title": "协议本地标题"},
+        {"sessionId": session_id, "title": "Protocol Local Title"},
         4,
     )
     check("error" not in titled, titled)
-    check(titled["result"]["title"] == "协议本地标题", titled)
+    check(titled["result"]["title"] == "Protocol Local Title", titled)
     stored = load_session(server, session_id)
-    check(stored["title"] == "协议本地标题", stored)
+    check(stored["title"] == "Protocol Local Title", stored)
     check(not any("[ax]" in line and "rename" in line for line in server.stderr), server.stderr)
     check(not any("rename applied" in line for line in server.stderr), server.stderr)
 
@@ -724,17 +724,17 @@ def run_generic_client(server, cwd):
 
     titled = server.request(
         "session/set_title",
-        {"sessionId": session_id, "title": "  通用客户端标题  "},
+        {"sessionId": session_id, "title": "  Generic Client Title  "},
         4,
     )
     check("error" not in titled, titled)
-    check(titled["result"]["title"] == "通用客户端标题", titled)
+    check(titled["result"]["title"] == "Generic Client Title", titled)
     listed = server.request("session/list", {}, 5)
     rows = listed["result"]["sessions"]
     match = next(row for row in rows if row["sessionId"] == session_id)
-    check(match["title"] == "通用客户端标题", listed)
+    check(match["title"] == "Generic Client Title", listed)
     stored = load_session(server, session_id)
-    check(stored["title"] == "通用客户端标题", stored)
+    check(stored["title"] == "Generic Client Title", stored)
     check(not any("rename applied" in line for line in server.stderr), server.stderr)
 
     empty = server.request(

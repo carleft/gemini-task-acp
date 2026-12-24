@@ -143,6 +143,7 @@ struct TurnPermissionFlow {
         approvalClick: inout ApprovalClickCoordinator,
         convergenceTimeout: TimeInterval = RuntimeConfig.defaultPermissionConvergenceTimeout,
         fastSettleCalmPeriod: TimeInterval = PostClickConvergence.defaultFastSettleCalmPeriod,
+        locale: AppLocale = L10n.current,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
         finishPermissionCancel: () -> TurnExecutor.TurnOutcome,
         failPermissionClick: (String) -> TurnExecutor.TurnOutcome,
@@ -180,6 +181,7 @@ struct TurnPermissionFlow {
                     control: control,
                     permissions: &permissions,
                     approvalClick: &approvalClick,
+                    locale: locale,
                     finishClientCancel: finishClientCancel,
                     failPermissionClick: failPermissionClick
                 ) {
@@ -200,6 +202,7 @@ struct TurnPermissionFlow {
                     control: control,
                     permissions: &permissions,
                     approvalClick: &approvalClick,
+                    locale: locale,
                     finishClientCancel: finishClientCancel,
                     failPermissionClick: failPermissionClick
                 ) {
@@ -217,6 +220,7 @@ struct TurnPermissionFlow {
                     control: control,
                     permissions: &permissions,
                     approvalClick: &approvalClick,
+                    locale: locale,
                     finishClientCancel: finishClientCancel,
                     failPermissionClick: failPermissionClick
                 ) {
@@ -253,7 +257,8 @@ struct TurnPermissionFlow {
                         let fastSettled = convergence.recordPostClickProbe(
                             probe,
                             at: pollNow,
-                            calmPeriod: fastSettleCalmPeriod
+                            calmPeriod: fastSettleCalmPeriod,
+                            locale: locale
                         )
                         approvalClick.convergence = convergence
                         if prevCard != probe.cardState || prevStop != probe.stopVisibleAX || prevObservedSecondary != probe.secondaryDialogOutcome {
@@ -320,7 +325,8 @@ struct TurnPermissionFlow {
                         resolve: resolve,
                         sample: sample,
                         now: nowAfterClick,
-                        approvalClick: &approvalClick
+                        approvalClick: &approvalClick,
+                        locale: locale
                     )
                 } else if Self.isNonRetryableReason(resolve.reason) {
                     approvalClick.clearRetry()
@@ -352,6 +358,7 @@ struct TurnPermissionFlow {
         control: TurnControl,
         permissions: inout PermissionGate,
         approvalClick: inout ApprovalClickCoordinator,
+        locale: AppLocale = L10n.current,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
         failPermissionClick: (String) -> TurnExecutor.TurnOutcome
     ) -> TurnExecutor.TurnOutcome? {
@@ -382,7 +389,8 @@ struct TurnPermissionFlow {
                 resolve: resolve,
                 sample: sample,
                 now: nowAfterClick,
-                approvalClick: &approvalClick
+                approvalClick: &approvalClick,
+                locale: locale
             )
             return nil
         }
@@ -411,7 +419,8 @@ struct TurnPermissionFlow {
         resolve: ToolCardResolveResult,
         sample: TurnObservation,
         now: TimeInterval,
-        approvalClick: inout ApprovalClickCoordinator
+        approvalClick: inout ApprovalClickCoordinator,
+        locale: AppLocale = L10n.current
     ) {
         let isHostDeny = approval.isHostLevelConsent && !allow
         let reasonCode: String
@@ -421,32 +430,32 @@ struct TurnPermissionFlow {
         switch resolve.secondaryDialogOutcome {
         case .unexpectedDialogCancelNotFound:
             reasonCode = "requires-user-consent"
-            failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗且未找到明确取消按钮，未点击任何按钮"
-            noticeText = "检测到未预期的二次确认弹窗，为避免误操作未自动点击任何按钮；请在 Gemini 应用中手动确认或取消后重试。"
+            failureDetail = L10n.acpSecondaryDialogCancelNotFoundDetail(locale: locale)
+            noticeText = L10n.acpSecondaryDialogCancelNotFoundNotice(locale: locale)
         case .unexpectedDialogUntouched:
             reasonCode = "requires-user-consent"
-            failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗且自动取消点击失败"
-            noticeText = "检测到未预期的二次确认弹窗，自动取消未生效；请在 Gemini 应用中手动确认或取消后重试。"
+            failureDetail = L10n.acpSecondaryDialogUntouchedDetail(locale: locale)
+            noticeText = L10n.acpSecondaryDialogUntouchedNotice(locale: locale)
         case .defensiveCancelledUnexpectedDialog:
             reasonCode = "requires-user-consent"
-            failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗，已自动点击取消且未收到后续回复"
-            noticeText = "检测到未预期的二次确认弹窗，已自动点击取消但未收到后续回复；请在 Gemini 应用中手动处理后重试。"
+            failureDetail = L10n.acpSecondaryDialogCancelledDetail(locale: locale)
+            noticeText = L10n.acpSecondaryDialogCancelledNotice(locale: locale)
         case .none, .pressedFolderSheet:
             if isHostDeny {
                 if approval.actionSemantics == .connectExternalApp {
                     reasonCode = "app-connection-required"
-                    failureDetail = "app-connection-required: 需要用户在 Gemini 应用中手动连接外部应用"
-                    noticeText = "该操作需要在 Gemini 应用中手动连接外部应用并确认授权，当前会话已拒绝自动授权且未收到后续回复；请在 Gemini 应用中完成连接后重试。"
+                    failureDetail = L10n.acpHostDenyConnectExternalAppDetail(locale: locale)
+                    noticeText = L10n.acpHostDenyConnectExternalAppNotice(locale: locale)
                 } else {
                     reasonCode = "requires-user-consent"
-                    failureDetail = "requires-user-consent: 需要用户在 Gemini 应用中手动确认授权"
-                    noticeText = "该操作需要在 Gemini 应用中手动确认授权，当前会话已拒绝自动授权且未收到后续回复；请在 Gemini 应用中手动处理后重试。"
+                    failureDetail = L10n.acpHostDenyUserConsentDetail(locale: locale)
+                    noticeText = L10n.acpHostDenyUserConsentNotice(locale: locale)
                 }
             } else {
                 // Cover normal clicks returning .success where DB stays stuck on the same dedupKey + goal=blocked.
                 reasonCode = "requires-user-consent"
-                failureDetail = "permission-not-converged: 权限按钮点击返回成功，但会话仍停留在阻塞态"
-                noticeText = "已尝试点击权限按钮，但 Gemini 应用仍停留在等待确认状态且未收到后续回复；请在 Gemini 应用中手动处理后重试。"
+                failureDetail = L10n.acpPermissionNotConvergedDetail(locale: locale)
+                noticeText = L10n.acpPermissionNotConvergedNotice(locale: locale)
             }
         }
         approvalClick.beginConvergence(PostClickConvergence(

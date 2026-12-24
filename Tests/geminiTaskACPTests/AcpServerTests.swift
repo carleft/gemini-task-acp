@@ -26,6 +26,9 @@ final class AcpServerTests {
         testAcpNegotiationAndPromptText()
         testPermissionDecision()
         testDoctorReportsSignedOutState()
+        testDoctorNextStepPriority()
+        testDoctorSummaryLineCounts()
+        testDoctorDecryptCheckEmptyKeyVersionsDetail()
         try testTurnLogRollsAndReplaces()
         try testTurnLogSerializesConcurrentWrites()
         try testStoreMaxRowIDAndAfterRowID()
@@ -76,7 +79,7 @@ final class AcpServerTests {
             ])
             let finished = transport.waitForResponse(id: 3, timeout: 5)
             let message = (finished?["error"] as? [String: Any])?["message"] as? String ?? ""
-            XCTAssertTrue(message.contains("0.3 秒"), message)
+            XCTAssertTrue(message.contains("0.3 seconds"), message)
         }
     }
 
@@ -206,7 +209,7 @@ final class AcpServerTests {
             driver.simulateKeychainInteraction(.waitingForUser)
             XCTAssertTrue(waitForMessage(transport, containing: "Keychain", timeout: 2))
             driver.simulateKeychainInteraction(.authorized)
-            XCTAssertTrue(waitForMessage(transport, containing: "已获得 Keychain", timeout: 2))
+            XCTAssertTrue(waitForMessage(transport, containing: "Keychain access granted", timeout: 2))
 
             server.handle(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionId]])
             _ = transport.waitForResponse(id: 3, timeout: 3)
@@ -228,8 +231,8 @@ final class AcpServerTests {
             XCTAssertEqual(Set(keychainChunks.map(\.messageId)).count, 1)
             XCTAssertEqual(Set(keychainChunks.map(\.sessionId)), [sessionId])
             let text = keychainChunks.map(\.text).joined()
-            XCTAssertTrue(text.contains("等待"))
-            XCTAssertTrue(text.contains("已获得 Keychain 访问权限"))
+            XCTAssertTrue(text.contains("Waiting for you to grant Keychain access"))
+            XCTAssertTrue(text.contains("Keychain access granted"))
         }
     }
 
@@ -1387,10 +1390,136 @@ final class AcpServerTests {
         report.geminiSignedIn = false
         XCTAssertFalse(report.ready)
         XCTAssertEqual(report.jsonObject()["geminiSignedIn"] as? Bool, false)
-        XCTAssertTrue(report.text().contains("登录: 未登录"))
+        let signedOutText = report.text()
+        XCTAssertTrue(signedOutText.contains("not signed in"))
+        XCTAssertTrue(signedOutText.contains("Summary: not ready"))
+        XCTAssertFalse(signedOutText.contains("\u{1B}"))
         report.geminiSignedIn = true
         XCTAssertTrue(report.ready)
-        XCTAssertTrue(report.text().contains("登录: 已登录"))
+        let signedInText = report.text()
+        XCTAssertTrue(signedInText.contains("signed in"))
+        XCTAssertFalse(signedInText.contains("not signed in"))
+        XCTAssertTrue(signedInText.contains("Summary: ready"))
+        XCTAssertFalse(DoctorCommand.shouldUseColor(isTTY: false, environment: [:]))
+        XCTAssertTrue(DoctorCommand.shouldUseColor(isTTY: true, environment: ["TERM": "xterm-256color"]))
+        XCTAssertFalse(DoctorCommand.shouldUseColor(isTTY: true, environment: ["NO_COLOR": "1"]))
+        XCTAssertTrue(DoctorCommand.shouldUseColor(isTTY: true, environment: ["NO_COLOR": ""]))
+        XCTAssertFalse(DoctorCommand.shouldUseColor(isTTY: true, environment: ["TERM": "dumb"]))
+    }
+
+    func testDoctorNextStepPriority() {
+        func healthyReport() -> EnvironmentReport {
+            EnvironmentReport(
+                accessibilityTrusted: true,
+                geminiInstalled: true,
+                geminiRunning: true,
+                mainWindow: true,
+                geminiSignedIn: true,
+                storePath: "/tmp/hermetic-doctor.store",
+                storeReadable: true
+            )
+        }
+
+        var report = healthyReport()
+        XCTAssertEqual(report.nextStep(), "none.")
+
+        report.geminiSignedIn = false
+        report.mainWindow = false
+        XCTAssertEqual(report.nextStep(), "sign in to Gemini.app.")
+
+        report.screenLocked = true
+        XCTAssertEqual(report.nextStep(), "unlock the screen and re-run `\(Product.name) doctor`.")
+
+        report = healthyReport()
+        report.mainWindow = false
+        XCTAssertEqual(
+            report.nextStep(),
+            "open or focus a readable Gemini main window and re-run `\(Product.name) doctor`."
+        )
+
+        report.geminiSignedIn = nil
+        XCTAssertEqual(
+            report.nextStep(),
+            "open or focus a readable Gemini main window and re-run `\(Product.name) doctor`."
+        )
+
+        report = healthyReport()
+        report.decryptCheck = DecryptCheckReport(
+            ok: false,
+            mode: "auto",
+            alias: nil,
+            storePath: "/tmp/hermetic-doctor.store",
+            keystoreState: "unloaded",
+            loadedKeyVersions: [],
+            topLevelVarints: [:],
+            error: "keystore unavailable"
+        )
+        XCTAssertEqual(report.nextStep(), "inspect the decrypt check error above.")
+
+        report = healthyReport()
+        report.sessionCleanup = SessionCleanupReport(
+            totalSessions: 3,
+            reclaimableEmptyShells: 1,
+            staleRegistryCount: 0,
+            reclaimableDelegatedChats: 0,
+            unverifiedDelegatedChats: 0,
+            dbReadable: true,
+            minAgeSeconds: 60
+        )
+        XCTAssertEqual(report.nextStep(), "run `\(Product.name) gc-chats` to preview session cleanup.")
+    }
+
+    func testDoctorSummaryLineCounts() {
+        func healthyReport() -> EnvironmentReport {
+            EnvironmentReport(
+                accessibilityTrusted: true,
+                geminiInstalled: true,
+                geminiRunning: true,
+                mainWindow: true,
+                geminiSignedIn: true,
+                storePath: "/tmp/hermetic-doctor.store",
+                storeReadable: true
+            )
+        }
+
+        var report = healthyReport()
+        XCTAssertEqual(report.statusLineRow().status, "PASS")
+        XCTAssertEqual(report.summaryLine(), "ready (8 passed, 4 info)")
+
+        report.sessionCleanup = SessionCleanupReport(
+            totalSessions: 2,
+            reclaimableEmptyShells: 0,
+            staleRegistryCount: 0,
+            reclaimableDelegatedChats: 0,
+            unverifiedDelegatedChats: 1,
+            dbReadable: false,
+            minAgeSeconds: 60
+        )
+        XCTAssertEqual(report.summaryLine(), "ready (1 warning, 8 passed, 4 info)")
+        XCTAssertFalse(report.summaryLine().contains("warnings"))
+
+        report = healthyReport()
+        report.storeReadable = false
+        report.storeError = "ChatInfo2.store does not exist or is not readable"
+        XCTAssertEqual(report.summaryLine(), "not ready (1 failed, 7 passed, 5 info)")
+    }
+
+    func testDoctorDecryptCheckEmptyKeyVersionsDetail() {
+        let decrypt = DecryptCheckReport(
+            ok: false,
+            mode: "auto",
+            alias: nil,
+            storePath: "/tmp/hermetic-doctor.store",
+            keystoreState: "unloaded",
+            loadedKeyVersions: [],
+            topLevelVarints: [:],
+            error: "keystore unavailable"
+        )
+        guard let keystore = decrypt.rows().first(where: { $0.label == "keystore" }) else {
+            XCTFail("missing keystore row")
+            return
+        }
+        XCTAssertEqual(keystore.detail, "unloaded versions=-")
     }
 
     func testTurnLogRollsAndReplaces() throws {

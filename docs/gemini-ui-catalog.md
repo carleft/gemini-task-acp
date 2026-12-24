@@ -146,10 +146,10 @@ Use these in order. Any one expanded signal is enough; collapsed is the conjunct
 
 | State | Reliable predicates |
 | --- | --- |
-| **Expanded** | `AXOutline` with `AXDescription == "Sidebar"` exists; **or** `sidebar_header_search` exists; **or** any `sidebar.conversation.<uuid>` exists; **or** `AXSplitGroup` has two pane children and the first pane width is ~200–280 pt. |
-| **Collapsed** | no `AXOutline`; **and** no `sidebar_header_search`; **and** zero `sidebar.conversation.*`; **and** `sidebar_toggle` parent chain includes `AXToolbar`; **and** `AXSplitGroup` has one pane child whose width ≈ window width. |
+| **Expanded** | Any visible `sidebar.conversation.<uuid>` button (`frame > 1×1`); **or** `AXOutline` with `AXDescription == "Sidebar"` exists; **or** `sidebar_header_search` exists. (Observed layout also has two `AXSplitGroup` panes ~200–280 pt wide, though `isSidebarCollapsed` does not rely on pane width.) |
+| **Collapsed** | no visible `sidebar.conversation.*` button; **and** no `AXOutline` (`AXDescription == "Sidebar"`); **and** no `sidebar_header_search`; **and** `sidebar_toggle` parent chain includes `AXToolbar`. |
 
-`sidebar_toggle` itself stays `AXButton`, identifier `sidebar_toggle`, description `Toggle Sidebar` / `打开/关闭边栏` in both states. Location is the discriminator, not the identifier.
+`sidebar_toggle` itself stays `AXButton`, identifier `sidebar_toggle`, description `Toggle Sidebar` / `Show Sidebar` / `Hide Sidebar` (ZH: `切换边栏` / `显示边栏` / `隐藏边栏` / `打开/关闭边栏` / `边栏`). Location is the discriminator, not the identifier. `GeminiUICatalog` defines `isSidebarExpandTitle`, `isSidebarCollapseTitle`, and `isSidebarToggleTitle` (including bare `边栏`), wired in `LiveGeminiAXDriver` (`GeminiAXDriver+Sidebar.swift`).
 
 ---
 
@@ -216,14 +216,14 @@ Apple, Edit clipboard, Window tiling, and Help legal items follow system convent
 
 | Goal | First choice | Fallback |
 | --- | --- | --- |
-| New Chat | `File → New Chat` `⇧⌘O` | sidebar `New chat` |
+| New Chat | `File → New Chat` `⇧⌘O` | sidebar `New chat` (structural fallback **unverified**) |
 | Agent / Task surface | `File → Agent` `⇧⌘X` | sidebar `Agent` |
 | Chat surface | `View → Switch to Chat` `⌘.` | composer placeholder `Ask Gemini` |
-| Next / previous model | `Edit → Next Model` `⇧⌘]` / `Previous Model` `⇧⌘[` | `tab_stop_model_selector` |
-| Toggle sidebar | `View → Toggle Sidebar` `⌃⌘S` | `sidebar_toggle` |
+| Next / previous model | `Edit → Next Model` `⇧⌘]` / `Previous Model` `⇧⌘[` | `tab_stop_model_selector` (structural fallback **unverified**) |
+| Toggle sidebar | `View → Toggle Sidebar` `⌃⌘S` | `sidebar_toggle` (catalog includes `Toggle/Show/Hide Sidebar`, `切换/显示/隐藏边栏`, `打开/关闭边栏`, bare `边栏`; wired in `GeminiAXDriver+Sidebar.swift`) |
 | Search conversations | `Chats → Search` `⇧⌘F` | `sidebar_header_search` |
 | Find in current chat | `Edit → Find…` `⌘F` | — |
-| Stop generation | composer `stop_button` when present | label `Stop` / `停止` / `Stop response` |
+| Stop generation | composer `stop_button` when present | `isStopButton` exact fallback `Stop` / `停止` / `Stop response` / `停止回答` (never overrides `send_button`; wired in `GeminiAXDriver+ElementCache.swift`) |
 | Rename / Pin / Delete | conversation `AXShowMenu` | strings in §4.6 |
 | Connect folder | composer folder chip / Attach | `CHAT_INPUT_CONNECTED_FOLDER` = Folders / 文件夹 |
 
@@ -355,7 +355,7 @@ Conversation buttons (`AXButton`, `AXIdentifier = sidebar.conversation.<ZCHATUUI
 
 1. **Locate row:** `AXButton` with `AXIdentifier = sidebar.conversation.<ZCHATUUID>` (via `findConversation`).
 2. **Activate & open menu:** Activate `Gemini.app` inside `FocusGuard` / `preservingFocus`, then perform `AXShowMenu` asynchronously on the row button. On `1.159.4.1815`, `AXShowMenu` returns `kAXErrorCannotComplete` (`-25204`) even when the context menu opens normally—never treat `-25204` alone as failure; poll `AXApplication` for a visible `AXMenu`.
-3. **Click Delete item:** Match `AXMenuItem` with `AXIdentifier == "performAction"` and `AXTitle` matching `Delete` / `删除` (`SIDEBAR_ROW_ACTIONS_CHATS_DELETE_TITLE`), then `AXPress`.
+3. **Click Delete item:** `GeminiUICatalog.isDeleteMenuItem` requires `AXIdentifier` to be `"performAction"`, `"delete"`, or empty (rejecting known non-delete identifiers such as `"otherAction"` even if copy says `Delete`), and exact localized title/description `Delete` / `删除` (`SIDEBAR_ROW_ACTIONS_CHATS_DELETE_TITLE`), then `AXPress`.
 4. **Confirm sheet:** The confirmation dialog is an `AXSheet` (`AXDescription == "alert"`, not a separate `AXWindow`) containing `AXStaticText` `Delete this chat?` (also compatible with `Delete this task?` / `要删除此对话吗？` / `要删除此任务吗？`):
    - **Cancel button:** `AXButton`, `AXIdentifier = action-button-2`, `AXDescription = Cancel` (Chinese `取消`) — explicitly excluded.
    - **Confirm button:** `AXButton`, `AXIdentifier = action-button-1`, `AXDescription = Delete` (Chinese `删除`) — press to confirm.
@@ -450,15 +450,15 @@ Off-screen footer buttons keep identifiers but report frame `0×0`. Scroll the t
 
 | Control | Identifier | Role | Live / string predicate |
 | --- | --- | --- | --- |
-| Prompt field | *(none)* | `AXTextArea` inside `AXScrollArea` | Chat: `AXDescription` `Ask Gemini` / `问问 Gemini`. Agent/Task: `What’s next?` / `接下来做什么？`. Task strings also include `Assign a task` / `分配任务`. Help: `Enter your prompt for Gemini. Type @ for connectors, skills and more.` |
+| Prompt field | *(none)* | `AXTextArea` inside `AXScrollArea` | Chat: `AXDescription` `Ask Gemini` / `问问 Gemini`. Agent/Task: `What’s next?` / `What's next?` / `接下来做什么` (optional `？`), plus `Assign a task` / `分配任务`. Help: `Enter your prompt for Gemini. Type @ for connectors, skills and more.` |
 | Placeholder static text | — | `AXStaticText` | Same placeholder string when the field is empty. |
 | Attach | *(none)* | `AXButton` | `AXDescription=Attach`, help `Add files, screenshots, or photos` |
 | Mic | `mic_button` | `AXButton` | `Voice input`, help `Use microphone (⌘D)` |
-| Send | `send_button` | `AXButton` | **Not present** while the composer was empty. Strings: `Send`. |
-| Stop | `stop_button` | `AXButton` | **Not present** while idle. Strings: `Stop` / `停止`, `Stop response` / `停止回答`. |
-| Model | `tab_stop_model_selector` | `AXButton` | `AXDescription` matches `%@, Choose model` / `%@，选择模型`. |
+| Send | `send_button` | `AXButton` | **Not present** while empty. `isSendButton`: identifier first (rejects `stop_button`), then exact `Send` / `发送` (wired in `GeminiAXDriver+ComposerSend.swift` via `findSendButton`). |
+| Stop | `stop_button` | `AXButton` | **Not present** while idle. `isStopButton`: identifier first (rejects `send_button`), then exact `Stop` / `停止` / `Stop response` / `停止回答` (wired in `GeminiAXDriver+ElementCache.swift` via `findStopButton`/`cachedStopButton`). |
+| Model | `tab_stop_model_selector` | `AXButton` | `isModelSelector` matches `Choose model` / `Select model` / `选择模型` in description, or `Next model` / `下一个模型` in help. |
 | Folder chip | *(none)* | `AXButton` | Chip description is the folder basename. |
-| Remove folder | *(none)* | `AXButton` | `AXDescription=Remove`, `AXHelp=Remove this selection` / `移除此选择`. |
+| Remove folder | *(none)* | `AXButton` | `isRemoveFolder`: exact `Remove this selection` / `移除此选择`, `移除` + help containing `选择`, or EN fallback `Remove` (case-insensitive) + help containing `selection`. |
 | Share screen | *(none)* | `AXButton` | `Share screen` / `共享屏幕`. |
 | Mode toggle | `chat-input-mode-assign` | — | **Not in the live 1.159.4 tree.** |
 
@@ -646,7 +646,7 @@ Previously observed read-only on a logged-out Gemini.app window. Strings still m
 | Button (`CREATE_ACCOUNT_LINK_TITLE`) | `Create account` | `创建账号` |
 | Access denied (`LOGIN_ACCESS_DENIED_TITLE`) | `Gemini isn’t available for this account` | `此账号无法使用 Gemini` |
 
-There is no composer (`AXTextArea`) on the signed-out screen. `LiveGeminiAXDriver` checks for it before creating a task, so dispatch fails fast with `Gemini.app 尚未登录…` instead of the generic `新建对话后没有进入可输入状态`. `doctor` reports `登录: 未登录` and `ready: false`.
+There is no composer (`AXTextArea`) on the signed-out screen. `LiveGeminiAXDriver` checks for it before creating a task, so dispatch fails fast with `Gemini.app is not signed in. Open Gemini, sign in, and try again.` (tagged `.notSignedIn`; localized to `Gemini.app 尚未登录。请先打开 Gemini 并登录，再重试。` at the ACP/CLI boundary under `zh-Hans`) instead of the generic `New chat did not enter an editable state`. `doctor` reports `sign-in  FAIL  not signed in` and `ready: false`.
 
 ### 6.6 Generated image cards
 
@@ -725,20 +725,20 @@ Key hierarchy & timing details for Method E:
 | Target | Stable selector | Locale-dependent fallback | Notes |
 | --- | --- | --- | --- |
 | Main window | `AXSubrole=AXStandardWindow` and identifier ≠ `open-panel` and ≠ `janus.sidebarSearchSheet` | title prefix `Gemini` | Skip search sheet and open panel. |
-| Sidebar expanded | `AXOutline` desc `Sidebar` **or** `sidebar_header_search` | — | See §2.4. |
-| Sidebar collapsed | no outline **and** `sidebar_toggle` under `AXToolbar` | — | See §2.4. |
-| Toggle sidebar | `sidebar_toggle` | `Toggle Sidebar` / `打开/关闭边栏`; menu `⌃⌘S` | Identifier survives collapse. |
+| Sidebar expanded | visible `sidebar.conversation.*`, `AXOutline` desc `Sidebar`, **or** `sidebar_header_search` | — | See §2.4. |
+| Sidebar collapsed | no visible row, no outline, no search, **and** `sidebar_toggle` under `AXToolbar` | — | See §2.4. |
+| Toggle sidebar | `sidebar_toggle` | `Toggle/Show/Hide Sidebar`, `切换/显示/隐藏边栏`, `打开/关闭边栏`, bare `边栏`; menu `⌃⌘S` | Identifier survives collapse; catalog predicate wired in `GeminiAXDriver+Sidebar.swift`. |
 | Search chats | `sidebar_header_search` or sheet ids | `Search` / `搜索`; menu `⇧⌘F` | `⌘F` is in-chat find. |
 | Conversation | `sidebar.conversation.<uuid>` | — | UUID is the stable key. |
 | Current conversation | button `AXSelected` | window title | `AXSelectedRows` was empty. |
-| New chat | menu `⇧⌘O` | `New chat` / `发起新对话` | |
+| New chat | menu `⇧⌘O` | `New chat` / `发起新对话` | Structural fallback **unverified** (needs live AX check). |
 | Agent surface | menu `⇧⌘X`; sidebar `Agent` `AXSelected` | `Agent` | |
-| Chat vs Task | composer placeholder | `Ask Gemini` vs `What’s next?` | `chat-input-mode-assign` absent live. |
-| Model | `tab_stop_model_selector` | `<model>, Choose model`; menu `⇧⌘]` / `⇧⌘[` | |
+| Chat vs Task | composer placeholder | `Ask Gemini` vs `What’s next?` / `What's next?` / `接下来做什么` (optional `？`) | `chat-input-mode-assign` absent live. |
+| Model | `tab_stop_model_selector` | `<model>, Choose model` / `Select model` / `选择模型`; menu `⇧⌘]` / `⇧⌘[` | Next Model structural fallback **unverified** (needs live AX check). |
 | Composer | lowest `AXTextArea` whose description matches §5.3 | help mentions Gemini / `@` | Ignore code `AXTextArea`s. |
-| Send / Stop | `send_button` / `stop_button` | `Send` / `Stop` / `Stop response` | Absent when idle. |
+| Send / Stop | `send_button` / `stop_button` | `Send`/`发送`; `Stop`/`停止`/`Stop response`/`停止回答` | Absent when idle; copy fallback never overrides opposite id (wired in `GeminiAXDriver+ComposerSend.swift` / `GeminiAXDriver+ElementCache.swift`). |
 | Copy answer | `copy-button` + `Copy response` | `复制回答` | `Copy table` is a different button with the same id. |
-| Folder attached | help `Remove this selection` | `移除此选择` | Chip label is the folder name. |
+| Folder attached | help `Remove this selection` | `移除此选择`, `移除`+`选择`, or EN `Remove`+`selection` | Chip label is the folder name. |
 | Approval allow/deny | `tab_stop_*` ids | exact Allow/Cancel labels | Whole-label match. |
 
 ### 7.2 What disappears or degrades

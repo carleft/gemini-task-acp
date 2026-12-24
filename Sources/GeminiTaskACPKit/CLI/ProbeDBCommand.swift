@@ -103,20 +103,47 @@ struct ProbeDBSample: Equatable {
 
 enum ProbeDBCommand {
     static func run(_ arguments: [String]) -> Int32 {
-        switch parse(arguments) {
+        let locale = L10n.current
+        switch parse(arguments, locale: locale) {
         case .failure(let error):
             StderrLog.write(error.description, prefixed: false)
             return 2
         case .success(let options):
-            return probe(options)
+            return probe(options, locale: locale)
         }
     }
 
-    static func parseArguments(_ arguments: [String]) -> Result<ProbeDBOptions, ProbeDBParseError> {
-        parse(arguments)
+    static func parseArguments(
+        _ arguments: [String],
+        locale: AppLocale = L10n.current
+    ) -> Result<ProbeDBOptions, ProbeDBParseError> {
+        parse(arguments, locale: locale)
     }
 
-    private static func probe(_ options: ProbeDBOptions) -> Int32 {
+    static func renderReportText(
+        chatUUID: String?,
+        storePath: String,
+        keystoreStatus: KeystoreStatus,
+        keystoreError: String?,
+        samples: [ProbeDBSample],
+        locale: AppLocale = L10n.current
+    ) -> String {
+        let versionsText = keystoreStatus.loadedVersions.map(String.init).joined(separator: ",")
+        let keystoreLine = "\(L10n.probeDBLabelKeystore(locale: locale)): \(keystoreStatus.state) versions=\(versionsText.isEmpty ? "-" : versionsText)"
+        var lines = [
+            "\(Product.name) probe-db",
+            "\(L10n.probeDBLabelStore(locale: locale)): \(storePath)",
+            "\(L10n.probeDBLabelChat(locale: locale)): \(chatUUID ?? "-")",
+            keystoreLine,
+        ]
+        if let keystoreError {
+            lines.append("\(L10n.probeDBLabelError(locale: locale)): \(keystoreError)")
+        }
+        lines.append(contentsOf: samples.map { $0.text() })
+        return lines.joined(separator: "\n")
+    }
+
+    private static func probe(_ options: ProbeDBOptions, locale: AppLocale) -> Int32 {
         let chatStore = PersistentChatStore()
         let keystore = ArgoKeystore(allowInteraction: options.allowKeychainInteraction)
         let decryptor = ChatMessageDecryptor(chatStore: chatStore, keystore: keystore)
@@ -132,7 +159,8 @@ enum ProbeDBCommand {
                 storePath: chatStore.currentPath(),
                 keystoreStatus: keystoreStatus,
                 keystoreError: keystoreError.description,
-                samples: []
+                samples: [],
+                locale: locale
             )
         }
 
@@ -142,7 +170,8 @@ enum ProbeDBCommand {
                 pk: pk,
                 storePath: chatStore.currentPath(),
                 keystoreStatus: keystoreStatus,
-                decryptor: decryptor
+                decryptor: decryptor,
+                locale: locale
             )
         }
 
@@ -174,7 +203,8 @@ enum ProbeDBCommand {
             storePath: chatStore.currentPath(),
             keystoreStatus: keystoreStatus,
             keystoreError: nil,
-            samples: samples
+            samples: samples,
+            locale: locale
         )
     }
 
@@ -183,23 +213,24 @@ enum ProbeDBCommand {
         pk: Int64,
         storePath: String,
         keystoreStatus: KeystoreStatus,
-        decryptor: ChatMessageDecryptor
+        decryptor: ChatMessageDecryptor,
+        locale: AppLocale
     ) -> Int32 {
         let rawResult = decryptor.decryptRawProto(pk: pk)
         switch rawResult {
         case .notFound:
-            StderrLog.write("probe-db: pk=\(pk) not found or empty blob", prefixed: false)
+            StderrLog.write(L10n.probeDBPKNotFound(pk, locale: locale), prefixed: false)
             return 1
         case .failure(let reason):
-            StderrLog.write("probe-db: pk=\(pk) failed: \(reason)", prefixed: false)
+            StderrLog.write(L10n.probeDBPKFailed(pk, reason: reason, locale: locale), prefixed: false)
             return 1
         case .decrypted(let row, let keyVersion, let plaintext):
             let versionsText = keystoreStatus.loadedVersions.map(String.init).joined(separator: ",")
             var lines: [String] = [
                 "\(Product.name) probe-db",
-                "store: \(storePath)",
-                "row: pk=\(row.pk) opt=\(row.opt) chat=\(row.chatUUID) idx=\(row.messageIndex) isUser=\(row.isUser ? 1 : 0) uuid=\(row.messageUUID) byteSize=\(row.byteSize) hasArtifacts=\(row.hasTaskArtifacts ? 1 : 0) cipher=\(row.encryptedBytes.count) plain=\(plaintext.count) keyVersion=\(keyVersion)",
-                "keystore: \(keystoreStatus.state) versions=\(versionsText.isEmpty ? "-" : versionsText)",
+                "\(L10n.probeDBLabelStore(locale: locale)): \(storePath)",
+                "\(L10n.probeDBLabelRow(locale: locale)): pk=\(row.pk) opt=\(row.opt) chat=\(row.chatUUID) idx=\(row.messageIndex) isUser=\(row.isUser ? 1 : 0) uuid=\(row.messageUUID) byteSize=\(row.byteSize) hasArtifacts=\(row.hasTaskArtifacts ? 1 : 0) cipher=\(row.encryptedBytes.count) plain=\(plaintext.count) keyVersion=\(keyVersion)",
+                "\(L10n.probeDBLabelKeystore(locale: locale)): \(keystoreStatus.state) versions=\(versionsText.isEmpty ? "-" : versionsText)",
             ]
             if options.dumpProto {
                 lines.append("proto:")
@@ -216,12 +247,12 @@ enum ProbeDBCommand {
                     into: &lines
                 )
                 if truncated {
-                    lines.append("  ... (truncated at \(maxLines) lines)")
+                    lines.append(L10n.probeDBTruncated(maxLines, locale: locale))
                 }
             } else if let decoded = try? ChatMessageProto.decode(plaintext) {
                 let pairUser = decoded.turnPairUserUUID.isEmpty ? "-" : decoded.turnPairUserUUID
                 let tsText = decoded.timestamp.map(String.init) ?? "-"
-                lines.append("decoded: textChars=\(decoded.text.count) act=\(decoded.activityBlockCount) t19=\(decoded.thoughtField19Count) t21=\(decoded.thoughtField21Count) comp=\(decoded.completenessState.label) seg=\(decoded.segmentType.label) stopped=\(decoded.wasStopped ? 1 : 0) abort=\(decoded.abortReason.label) deliv=\(decoded.deliveryStatus.label) wait=\(decoded.waitingForUserFromDB ? 1 : 0) consent=\(decoded.hasToolConsentBlock ? 1 : 0) elicit=\(decoded.hasElicitationsBlock ? 1 : 0) goal=\(decoded.latestGoalStatus.label) taskComplete=\(decoded.remyTaskComplete ? 1 : 0) images=\(decoded.generatedImages.count) toolCalls=\(decoded.remyToolCalls.count) actionCards=\(decoded.actionCards.count) pendingCard=\(decoded.pendingActionCard == nil ? 0 : 1) pairUser=\(pairUser) ts=\(tsText)")
+                lines.append("\(L10n.probeDBLabelDecoded(locale: locale)): textChars=\(decoded.text.count) act=\(decoded.activityBlockCount) t19=\(decoded.thoughtField19Count) t21=\(decoded.thoughtField21Count) comp=\(decoded.completenessState.label) seg=\(decoded.segmentType.label) stopped=\(decoded.wasStopped ? 1 : 0) abort=\(decoded.abortReason.label) deliv=\(decoded.deliveryStatus.label) wait=\(decoded.waitingForUserFromDB ? 1 : 0) consent=\(decoded.hasToolConsentBlock ? 1 : 0) elicit=\(decoded.hasElicitationsBlock ? 1 : 0) goal=\(decoded.latestGoalStatus.label) taskComplete=\(decoded.remyTaskComplete ? 1 : 0) images=\(decoded.generatedImages.count) toolCalls=\(decoded.remyToolCalls.count) actionCards=\(decoded.actionCards.count) pendingCard=\(decoded.pendingActionCard == nil ? 0 : 1) pairUser=\(pairUser) ts=\(tsText)")
             }
             FileHandle.standardOutput.write(Data((lines.joined(separator: "\n") + "\n").utf8))
             return 0
@@ -326,10 +357,9 @@ enum ProbeDBCommand {
         storePath: String,
         keystoreStatus: KeystoreStatus,
         keystoreError: String?,
-        samples: [ProbeDBSample]
+        samples: [ProbeDBSample],
+        locale: AppLocale
     ) -> Int32 {
-        let versionsText = keystoreStatus.loadedVersions.map(String.init).joined(separator: ",")
-        let keystoreLine = "keystore: \(keystoreStatus.state) versions=\(versionsText.isEmpty ? "-" : versionsText)"
         if options.json {
             var payload: [String: Any] = [
                 "ok": ok,
@@ -347,25 +377,23 @@ enum ProbeDBCommand {
             }
             guard let data = try? JSONSerialization.data(
                 withJSONObject: payload,
-                options: [.prettyPrinted, .withoutEscapingSlashes]
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             ) else {
-                StderrLog.write("probe-db 无法编码")
+                StderrLog.write("probe-db failed to encode report")
                 return 1
             }
             FileHandle.standardOutput.write(data)
             FileHandle.standardOutput.write(Data("\n".utf8))
         } else {
-            var lines = [
-                "\(Product.name) probe-db",
-                "store: \(storePath)",
-                "chat: \(chatUUID ?? "-")",
-                keystoreLine,
-            ]
-            if let keystoreError {
-                lines.append("error: \(keystoreError)")
-            }
-            lines.append(contentsOf: samples.map { $0.text() })
-            FileHandle.standardOutput.write(Data((lines.joined(separator: "\n") + "\n").utf8))
+            let text = renderReportText(
+                chatUUID: chatUUID,
+                storePath: storePath,
+                keystoreStatus: keystoreStatus,
+                keystoreError: keystoreError,
+                samples: samples,
+                locale: locale
+            )
+            FileHandle.standardOutput.write(Data((text + "\n").utf8))
         }
         return ok ? 0 : 1
     }
@@ -454,7 +482,7 @@ enum ProbeDBCommand {
         }) ?? nil
     }
 
-    private static func parse(_ arguments: [String]) -> Result<ProbeDBOptions, ProbeDBParseError> {
+    private static func parse(_ arguments: [String], locale: AppLocale) -> Result<ProbeDBOptions, ProbeDBParseError> {
         var options = ProbeDBOptions()
         var index = 0
         while index < arguments.count {
@@ -467,25 +495,25 @@ enum ProbeDBCommand {
                 if options.samples == 1 { options.samples = 8 }
             case "--samples":
                 guard index + 1 < arguments.count, let value = Int(arguments[index + 1]), value > 0 else {
-                    return .failure(ProbeDBParseError("--samples 需要一个正整数"))
+                    return .failure(ProbeDBParseError(L10n.probeDBErrorSamplesInt(locale: locale)))
                 }
                 options.samples = value
                 index += 1
             case "--interval-ms":
                 guard index + 1 < arguments.count, let value = Int(arguments[index + 1]), value > 0 else {
-                    return .failure(ProbeDBParseError("--interval-ms 需要一个正整数"))
+                    return .failure(ProbeDBParseError(L10n.probeDBErrorIntervalInt(locale: locale)))
                 }
                 options.intervalMs = value
                 index += 1
             case "--chat":
                 guard index + 1 < arguments.count else {
-                    return .failure(ProbeDBParseError("--chat 需要一个会话 id"))
+                    return .failure(ProbeDBParseError(L10n.probeDBErrorChatID(locale: locale)))
                 }
                 options.chatUUID = arguments[index + 1]
                 index += 1
             case "--pk":
                 guard index + 1 < arguments.count, let value = Int64(arguments[index + 1]), value > 0 else {
-                    return .failure(ProbeDBParseError("--pk 需要一个正整数"))
+                    return .failure(ProbeDBParseError(L10n.probeDBErrorPKInt(locale: locale)))
                 }
                 options.pk = value
                 index += 1
@@ -494,18 +522,18 @@ enum ProbeDBCommand {
             case "--no-interaction":
                 options.allowKeychainInteraction = false
             default:
-                return .failure(ProbeDBParseError("无法识别的参数 \(argument)"))
+                return .failure(ProbeDBParseError(L10n.probeDBErrorUnknownArg(argument, locale: locale)))
             }
             index += 1
         }
         if options.samples < 1 || options.samples > 60 {
-            return .failure(ProbeDBParseError("--samples 需要在 1 到 60 之间"))
+            return .failure(ProbeDBParseError(L10n.probeDBErrorSamplesRange(locale: locale)))
         }
         if options.intervalMs < 50 || options.intervalMs > 5000 {
-            return .failure(ProbeDBParseError("--interval-ms 需要在 50 到 5000 之间"))
+            return .failure(ProbeDBParseError(L10n.probeDBErrorIntervalRange(locale: locale)))
         }
         if options.dumpProto, options.pk == nil {
-            return .failure(ProbeDBParseError("--dump-proto 需要同时指定 --pk"))
+            return .failure(ProbeDBParseError(L10n.probeDBErrorDumpProtoRequiresPK(locale: locale)))
         }
         return .success(options)
     }

@@ -68,7 +68,7 @@ enum AcpCodec {
         parsePrompt(value).text
     }
 
-    static func parsePrompt(_ value: Any?) -> ParsedPrompt {
+    static func parsePrompt(_ value: Any?, locale: AppLocale = L10n.current) -> ParsedPrompt {
         let blocks: [Any]
         if let array = value as? [Any] {
             blocks = array
@@ -91,7 +91,7 @@ enum AcpCodec {
                 append(object["text"] as? String, to: &parts)
 
             case "image":
-                parseInlineImage(object, into: &images, errors: &imageErrors)
+                parseInlineImage(object, into: &images, errors: &imageErrors, locale: locale)
 
             case "resource":
                 guard let resource = object["resource"] as? [String: Any] else { continue }
@@ -113,7 +113,7 @@ enum AcpCodec {
                 }
 
             case "resource_link":
-                parseResourceLink(object, textParts: &parts, images: &images, errors: &imageErrors)
+                parseResourceLink(object, textParts: &parts, images: &images, errors: &imageErrors, locale: locale)
 
             default:
                 let dataString = (object["data"] as? String) ?? (object["blob"] as? String)
@@ -198,40 +198,41 @@ enum AcpCodec {
     private static func parseInlineImage(
         _ object: [String: Any],
         into images: inout [PromptImageInput],
-        errors: inout [String]
+        errors: inout [String],
+        locale: AppLocale
     ) {
         if images.count >= DecodedMediaSupport.maxImagesPerMessage {
-            errors.append("图片数量超过上限（最多 \(DecodedMediaSupport.maxImagesPerMessage) 张）")
+            errors.append(L10n.acpImageTooMany(max: DecodedMediaSupport.maxImagesPerMessage, locale: locale))
             return
         }
         guard let rawData = object["data"] as? String else {
-            errors.append("图片块缺少 data 字段")
+            errors.append(L10n.acpImageMissingData(locale: locale))
             return
         }
         let trimmed = rawData.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            errors.append("图片数据为空")
+            errors.append(L10n.acpImageEmptyData(locale: locale))
             return
         }
         guard trimmed.utf8.count <= maxEncodedImageBytes else {
-            errors.append("图片体积超过上限（最大 \(DecodedMediaSupport.maxImageBytes / (1024 * 1024)) MB）")
+            errors.append(L10n.acpImageTooLarge(maxMB: DecodedMediaSupport.maxImageBytes / (1024 * 1024), locale: locale))
             return
         }
         guard let data = Data(base64Encoded: trimmed, options: .ignoreUnknownCharacters), !data.isEmpty else {
-            errors.append("图片 base64 数据无效")
+            errors.append(L10n.acpImageInvalidBase64(locale: locale))
             return
         }
         guard data.count <= DecodedMediaSupport.maxImageBytes else {
-            errors.append("图片体积超过上限（最大 \(DecodedMediaSupport.maxImageBytes / (1024 * 1024)) MB）")
+            errors.append(L10n.acpImageTooLarge(maxMB: DecodedMediaSupport.maxImageBytes / (1024 * 1024), locale: locale))
             return
         }
         guard let sniffed = DecodedMediaSupport.sniffMIME(data) else {
-            errors.append("不支持或损坏的图片格式（仅支持 PNG、JPEG、WebP、GIF）")
+            errors.append(L10n.acpImageUnsupportedFormat(locale: locale))
             return
         }
         if let declared = normalizeImageMIME(object["mimeType"] as? String), declared != sniffed {
             let safeDeclared = sanitizeMIME(declared) ?? "unknown"
-            errors.append("图片 MIME 类型不匹配（声明 \(safeDeclared)，实际 \(sniffed)）")
+            errors.append(L10n.acpImageMimeMismatch(declared: safeDeclared, actual: sniffed, locale: locale))
             return
         }
         images.append(.inline(data: data, mimeType: sniffed, byteCount: data.count))
@@ -241,7 +242,8 @@ enum AcpCodec {
         _ object: [String: Any],
         textParts: inout [String],
         images: inout [PromptImageInput],
-        errors: inout [String]
+        errors: inout [String],
+        locale: AppLocale
     ) {
         let name = (object["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let uri = (object["uri"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -267,30 +269,30 @@ enum AcpCodec {
         }
         let mode = st.st_mode & S_IFMT
         guard mode == S_IFREG else {
-            errors.append("本地图片路径不是常规文件（已拒绝符号链接或目录）")
+            errors.append(L10n.acpLocalImageNotRegularFile(locale: locale))
             return
         }
         guard access(path, R_OK) == 0 else {
-            errors.append("本地图片文件不可读")
+            errors.append(L10n.acpLocalImageUnreadable(locale: locale))
             return
         }
         let fileSize = st.st_size
         guard fileSize >= 1, fileSize <= Int64(DecodedMediaSupport.maxImageBytes) else {
-            errors.append("本地图片体积超出允许范围（1 B 至 \(DecodedMediaSupport.maxImageBytes / (1024 * 1024)) MB）")
+            errors.append(L10n.acpLocalImageSizeOutOfRange(maxMB: DecodedMediaSupport.maxImageBytes / (1024 * 1024), locale: locale))
             return
         }
         guard let header = readHeaderBytes(path: path, count: 16),
               let sniffed = DecodedMediaSupport.sniffMIME(header) else {
-            errors.append("本地图片文件头无效或格式不受支持（仅支持 PNG、JPEG、WebP、GIF）")
+            errors.append(L10n.acpLocalImageInvalidHeader(locale: locale))
             return
         }
         if let declaredMIME, declaredMIME != sniffed {
             let safeDeclared = sanitizeMIME(declaredMIME) ?? "unknown"
-            errors.append("本地图片 MIME 类型不匹配（声明 \(safeDeclared)，实际 \(sniffed)）")
+            errors.append(L10n.acpLocalImageMimeMismatch(declared: safeDeclared, actual: sniffed, locale: locale))
             return
         }
         if images.count >= DecodedMediaSupport.maxImagesPerMessage {
-            errors.append("图片数量超过上限（最多 \(DecodedMediaSupport.maxImagesPerMessage) 张）")
+            errors.append(L10n.acpImageTooMany(max: DecodedMediaSupport.maxImagesPerMessage, locale: locale))
             return
         }
         let displayName = name.isEmpty ? localURL.lastPathComponent : name

@@ -27,11 +27,18 @@ class BaseTurnPresenter: TurnPresenter {
     var hasEmittedRichMedia = false
     let mediaDirectory: String?
     let artifactDirectory: String?
+    let locale: AppLocale
 
-    init(turnTag: String, mediaDirectory: String? = nil, artifactDirectory: String? = nil) {
+    init(
+        turnTag: String,
+        mediaDirectory: String? = nil,
+        artifactDirectory: String? = nil,
+        locale: AppLocale = L10n.current
+    ) {
         self.turnTag = turnTag
         self.mediaDirectory = mediaDirectory
         self.artifactDirectory = artifactDirectory
+        self.locale = locale
     }
 
     var thoughtMessageID: String { "thought-\(turnTag)" }
@@ -471,7 +478,7 @@ class BaseTurnPresenter: TurnPresenter {
         decisions: inout [PresenterDecision]
     ) {
         guard !emittedFollowUp else { return }
-        let markdown = Self.renderFollowUpMarkdown(suggestions)
+        let markdown = Self.renderFollowUpMarkdown(suggestions, locale: locale)
         guard !markdown.isEmpty else { return }
         emittedFollowUp = true
         emitRichMedia(
@@ -502,7 +509,7 @@ class BaseTurnPresenter: TurnPresenter {
                 emittedArtifacts.insert(key)
                 emittedArtifactHasContent[key] = hasContent
             }
-            let markdown = renderArtifactMarkdown(artifact)
+            let markdown = renderArtifactMarkdown(artifact, locale: locale)
             guard !markdown.isEmpty else { continue }
             emitRichMedia(
                 markdown: markdown,
@@ -523,7 +530,7 @@ class BaseTurnPresenter: TurnPresenter {
         decisions: inout [PresenterDecision]
     ) {
         guard !emittedSources else { return }
-        let markdown = Self.renderWebSourcesMarkdown(sources, answerMarkdown: answerMarkdown)
+        let markdown = Self.renderWebSourcesMarkdown(sources, answerMarkdown: answerMarkdown, locale: locale)
         guard !markdown.isEmpty else { return }
         emittedSources = true
         emitRichMedia(
@@ -543,7 +550,7 @@ class BaseTurnPresenter: TurnPresenter {
         decisions: inout [PresenterDecision]
     ) {
         guard !emittedUnknownNote else { return }
-        let markdown = Self.renderUnknownF19Note(fields)
+        let markdown = Self.renderUnknownF19Note(fields, locale: locale)
         guard !markdown.isEmpty else { return }
         emittedUnknownNote = true
         emitRichMedia(
@@ -593,10 +600,13 @@ class BaseTurnPresenter: TurnPresenter {
         ))
     }
 
-    func renderArtifactMarkdown(_ artifact: DecodedDocumentArtifact) -> String {
+    func renderArtifactMarkdown(
+        _ artifact: DecodedDocumentArtifact,
+        locale: AppLocale = L10n.current
+    ) -> String {
         let title = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = DecodedMediaSupport.escapeMarkdownLinkTitle(
-            title.isEmpty ? "未命名文档" : title
+            title.isEmpty ? L10n.presenterUntitledDocument(locale: locale) : title
         )
         let byteCount = artifact.contentByteCount > 0 ? artifact.contentByteCount : artifact.inlineContent.utf8.count
         let resolvedExt = DocumentArtifactStore.fileExtension(
@@ -622,35 +632,38 @@ class BaseTurnPresenter: TurnPresenter {
                 let fileURL = DocumentArtifactStore.fileURL(for: path)
                 var parts = ["📄 **\(displayTitle)**"]
                 if !artifact.category.isEmpty {
-                    parts.append("分类：\(artifact.category)")
+                    parts.append(L10n.presenterCategoryLabel(artifact.category, locale: locale))
                 } else if isSVG {
                     parts.append("SVG")
                 }
                 parts.append(Self.byteSizeLabel(byteCount))
                 let link = DecodedMediaSupport.escapeMarkdownLinkURL(fileURL)
-                var actionLine = "[在本地打开](\(link))"
+                var actionLine = "[\(L10n.presenterOpenLocally(locale: locale))](\(link))"
                 if let externalURL = DecodedMediaSupport.validatedHTTPURL(artifact.externalURL) {
                     let extLink = DecodedMediaSupport.escapeMarkdownLinkURL(externalURL)
-                    actionLine += " · [在 Gemini 中打开](\(extLink))"
+                    actionLine += " · [\(L10n.presenterOpenInGemini(locale: locale))](\(extLink))"
                 }
                 return parts.joined(separator: " · ") + "\n" + actionLine
             }
-            return Self.inlineArtifactSaveFailedNotice(artifact)
+            return Self.inlineArtifactSaveFailedNotice(artifact, locale: locale)
         }
-        return Self.externalArtifactNotice(artifact)
+        return Self.externalArtifactNotice(artifact, locale: locale)
     }
 
-    static func renderFollowUpMarkdown(_ suggestions: DecodedFollowUpSuggestions) -> String {
+    static func renderFollowUpMarkdown(
+        _ suggestions: DecodedFollowUpSuggestions,
+        locale: AppLocale = L10n.current
+    ) -> String {
         var lines: [String] = []
         let header = suggestions.header.trimmingCharacters(in: .whitespacesAndNewlines)
         if !header.isEmpty {
             var headerLine = "**\(header)**"
             if suggestions.isMultiSelect {
-                headerLine += "（可多选）"
+                headerLine += L10n.presenterMultiSelectSuffix(locale: locale)
             }
             lines.append(headerLine)
         } else if suggestions.isMultiSelect {
-            lines.append("（可多选）")
+            lines.append(L10n.presenterMultiSelectStandalone(locale: locale))
         }
         var renderedIndex = 0
         for item in suggestions.items {
@@ -670,7 +683,11 @@ class BaseTurnPresenter: TurnPresenter {
         return lines.joined(separator: "\n")
     }
 
-    static func renderWebSourcesMarkdown(_ sources: [DecodedWebSource], answerMarkdown: String) -> String {
+    static func renderWebSourcesMarkdown(
+        _ sources: [DecodedWebSource],
+        answerMarkdown: String,
+        locale: AppLocale = L10n.current
+    ) -> String {
         let present = DecodedMediaSupport.urlsInMarkdown(answerMarkdown)
         let remaining = sources.filter { source in
             let key = DecodedMediaSupport.normalizedWebURL(source.url)
@@ -678,7 +695,7 @@ class BaseTurnPresenter: TurnPresenter {
         }
         guard !remaining.isEmpty else { return "" }
         let cap = DecodedMediaSupport.maxRenderedWebSources
-        var lines = ["**参考来源：**"]
+        var lines = [L10n.presenterWebSourcesHeading(locale: locale)]
         for source in remaining.prefix(cap) {
             let title = DecodedMediaSupport.escapeMarkdownLinkTitle(displaySourceTitle(source))
             let url = DecodedMediaSupport.escapeMarkdownLinkURL(source.url)
@@ -700,34 +717,40 @@ class BaseTurnPresenter: TurnPresenter {
         return source.url
     }
 
-    static func renderUnknownF19Note(_ fields: [UnhandledMessageTreeField]) -> String {
+    static func renderUnknownF19Note(
+        _ fields: [UnhandledMessageTreeField],
+        locale: AppLocale = L10n.current
+    ) -> String {
         let nums = Array(Set(fields.map(\.fieldNumber))).sorted()
         guard !nums.isEmpty else { return "" }
         let types = nums.map { "f19.f\($0)" }.joined(separator: ", ")
-        return "> 注：该回复包含当前尚未适配的 Gemini 富媒体内容（type: \(types)），请在 Gemini.app 中查看完整效果。"
+        return L10n.presenterUnknownRichMediaNote(types: types, locale: locale)
     }
 
-    static func inlineArtifactSaveFailedNotice(_ artifact: DecodedDocumentArtifact) -> String {
+    static func inlineArtifactSaveFailedNotice(
+        _ artifact: DecodedDocumentArtifact,
+        locale: AppLocale = L10n.current
+    ) -> String {
         let title = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayTitle = title.isEmpty ? "未命名文档" : title
-        return "> 📄 **\(displayTitle)** — 本地保存失败，请在 Gemini.app 中查看完整内容"
+        let displayTitle = title.isEmpty ? L10n.presenterUntitledDocument(locale: locale) : title
+        return L10n.presenterArtifactSaveFailed(title: displayTitle, locale: locale)
     }
 
-    static func externalArtifactNotice(_ artifact: DecodedDocumentArtifact) -> String {
+    static func externalArtifactNotice(
+        _ artifact: DecodedDocumentArtifact,
+        locale: AppLocale = L10n.current
+    ) -> String {
         let title = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayTitle = title.isEmpty ? "未命名文档" : title
-        var extras: [String] = []
-        if !artifact.category.isEmpty {
-            extras.append("分类：\(artifact.category)")
-        }
-        if !artifact.artifactID.isEmpty {
-            extras.append("ID：`\(artifact.artifactID)`")
-        }
-        let suffix = extras.isEmpty ? "" : "（\(extras.joined(separator: "，"))）"
-        var notice = "> 📄 **Canvas / 文档产物：\(displayTitle)**\(suffix)— 当前仅包含外部引用，请在 Gemini.app 中查看完整内容。"
+        let displayTitle = title.isEmpty ? L10n.presenterUntitledDocument(locale: locale) : title
+        var notice = L10n.presenterExternalArtifactNotice(
+            title: displayTitle,
+            category: artifact.category,
+            artifactID: artifact.artifactID,
+            locale: locale
+        )
         if let externalURL = DecodedMediaSupport.validatedHTTPURL(artifact.externalURL) {
             let extLink = DecodedMediaSupport.escapeMarkdownLinkURL(externalURL)
-            notice += " [在 Gemini 中打开](\(extLink))"
+            notice += " [\(L10n.presenterOpenInGemini(locale: locale))](\(extLink))"
         }
         return notice
     }

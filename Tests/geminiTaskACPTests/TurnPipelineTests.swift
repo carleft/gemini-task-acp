@@ -1276,7 +1276,7 @@ final class TurnPipelineTests {
         XCTAssertEqual(driver.stopCalls, 0)
         let assistantText = transport.recordedMessageText()
         XCTAssertTrue(assistantText.contains("Gemini declined and continued normally."), assistantText)
-        XCTAssertFalse(assistantText.contains("需要用户在 Gemini 应用中"))
+        XCTAssertFalse(assistantText.contains("manual authorization confirmation in Gemini.app"), assistantText)
     }
 
     func testHostLevelConsentConvergenceTimeoutEndsCleanlyWithStructuredReason() {
@@ -1359,8 +1359,8 @@ final class TurnPipelineTests {
         XCTAssertEqual(driver.stopCalls, 1)
         XCTAssertTrue(transport.hasFailedToolCall(reasonSubstring: "requires-user-consent"))
         let notice = transport.recordedMessageText()
-        XCTAssertTrue(notice.contains("未自动点击任何按钮"), notice)
-        XCTAssertFalse(notice.contains("已拒绝自动授权"), notice)
+        XCTAssertTrue(notice.contains("no button was clicked automatically"), notice)
+        XCTAssertFalse(notice.contains("Automatic authorization was declined"), notice)
     }
 
     func testSameApprovalNewReplyTextDoesNotClearConvergenceAndSettlesCleanly() {
@@ -1523,7 +1523,7 @@ final class TurnPipelineTests {
         XCTAssertEqual(driver.stopCalls, 1)
         XCTAssertTrue(transport.hasFailedToolCall(reasonSubstring: "permission-not-converged"))
         let notice = transport.recordedMessageText()
-        XCTAssertTrue(notice.contains("仍停留在等待确认状态"), notice)
+        XCTAssertTrue(notice.contains("remained waiting for confirmation"), notice)
     }
 
     func testCrossCardSwitchClearsOldConvergenceAndRetry() {
@@ -1684,7 +1684,7 @@ final class TurnPipelineTests {
         XCTAssertEqual(driver.stopCalls, 1)
         XCTAssertTrue(transport.hasFailedToolCall(reasonSubstring: "requires-user-consent"))
         let notice = transport.recordedMessageText()
-        XCTAssertTrue(notice.contains("已自动点击取消"), notice)
+        XCTAssertTrue(notice.contains("automatically cancelled"), notice)
     }
 
     func testPostClickReplySettledEndToEndWithActiveApproval() {
@@ -1721,8 +1721,8 @@ final class TurnPipelineTests {
         XCTAssertEqual(driver.stopCalls, 0, "should not call stopConversation when stopVisible is false")
         let assistantText = transport.recordedMessageText()
         XCTAssertTrue(assistantText.contains("Git is not connected; I will continue without Git tools."), assistantText)
-        XCTAssertFalse(assistantText.contains("未收到后续回复"), assistantText)
-        XCTAssertFalse(assistantText.contains("请在 Gemini 应用中"), assistantText)
+        XCTAssertFalse(assistantText.contains("no follow-up reply"), assistantText)
+        XCTAssertFalse(assistantText.contains("in Gemini.app"), assistantText)
         XCTAssertTrue(
             transport.hasFailedToolCall(reasonSubstring: "app-connection-required"),
             "open tool call must be closed as failed instead of remaining in_progress"
@@ -1803,7 +1803,7 @@ final class TurnPipelineTests {
         XCTAssertEqual(driver.stopCalls, 1)
         XCTAssertTrue(transport.hasFailedToolCall(reasonSubstring: "requires-user-consent"))
         let notice = transport.recordedMessageText()
-        XCTAssertTrue(notice.contains("自动取消未生效"), notice)
+        XCTAssertTrue(notice.contains("automatic cancellation did not take effect"), notice)
     }
 
     func testTurnTraceRecorderLogsRedactedPermissionClickFields() {
@@ -2459,8 +2459,8 @@ final class TurnPipelineTests {
         XCTAssertFalse(conv.fastSettled)
         XCTAssertEqual(conv.lastSecondaryOutcome, .defensiveCancelledUnexpectedDialog(viaIdentifier: true))
         XCTAssertEqual(conv.reasonCode, "requires-user-consent")
-        XCTAssertTrue(conv.failureDetail.contains("已自动点击取消"), conv.failureDetail)
-        XCTAssertTrue(conv.noticeText.contains("已自动点击取消"), conv.noticeText)
+        XCTAssertTrue(conv.failureDetail.contains("automatically clicked Cancel"), conv.failureDetail)
+        XCTAssertTrue(conv.noticeText.contains("automatically cancelled"), conv.noticeText)
 
         XCTAssertFalse(conv.recordPostClickProbe(declined, at: 13.0))
         XCTAssertTrue(conv.recordPostClickProbe(declined, at: 13.5))
@@ -2488,8 +2488,8 @@ final class TurnPipelineTests {
         XCTAssertFalse(notFoundConv.recordPostClickProbe(cancelNotFound, at: 10.5))
         XCTAssertEqual(notFoundConv.lastSecondaryOutcome, .unexpectedDialogCancelNotFound)
         XCTAssertEqual(notFoundConv.reasonCode, "requires-user-consent")
-        XCTAssertTrue(notFoundConv.failureDetail.contains("未找到明确取消按钮"), notFoundConv.failureDetail)
-        XCTAssertTrue(notFoundConv.noticeText.contains("未自动点击任何按钮"), notFoundConv.noticeText)
+        XCTAssertTrue(notFoundConv.failureDetail.contains("no explicit Cancel button was found"), notFoundConv.failureDetail)
+        XCTAssertTrue(notFoundConv.noticeText.contains("no button was clicked automatically"), notFoundConv.noticeText)
 
         // unexpectedDialogUntouched updates failureDetail and noticeText.
         let untouched = PostClickAXProbe(
@@ -2500,8 +2500,8 @@ final class TurnPipelineTests {
         )
         XCTAssertFalse(notFoundConv.recordPostClickProbe(untouched, at: 10.6))
         XCTAssertEqual(notFoundConv.lastSecondaryOutcome, .unexpectedDialogUntouched)
-        XCTAssertTrue(notFoundConv.failureDetail.contains("自动取消点击失败"), notFoundConv.failureDetail)
-        XCTAssertTrue(notFoundConv.noticeText.contains("自动取消未生效"), notFoundConv.noticeText)
+        XCTAssertTrue(notFoundConv.failureDetail.contains("automatic Cancel click failed"), notFoundConv.failureDetail)
+        XCTAssertTrue(notFoundConv.noticeText.contains("automatic cancellation did not take effect"), notFoundConv.noticeText)
     }
 
     func testMaybeBeginConvergencePreservesInitialSecondaryDialogOutcome() {

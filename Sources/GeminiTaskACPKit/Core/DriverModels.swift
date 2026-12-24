@@ -165,11 +165,14 @@ public struct ExportedGeneratedImage: Equatable, Sendable {
     }
 }
 
-struct DriverError: Error, CustomStringConvertible {
+struct DriverError: Error, LocalizedRuntimeError, CustomStringConvertible {
     var message: String
     /// True when the send action was triggered and could not be confirmed, so upper layers must not auto-resend.
     var maybeSent: Bool = false
     /// True when the requested model is unavailable in Gemini's picker and retrying it would keep failing.
     var unavailableModel: Bool = false
+    var kind: RuntimeErrorKind? = nil
     var description: String { message }
+    var errorKind: RuntimeErrorKind? { kind }
+    var invariantMessage: String { message }
 }

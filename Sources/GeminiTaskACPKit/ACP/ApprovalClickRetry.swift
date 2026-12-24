@@ -156,7 +156,8 @@ struct PostClickConvergence: Equatable {
     mutating func recordPostClickProbe(
         _ probe: PostClickAXProbe,
         at now: TimeInterval,
-        calmPeriod: TimeInterval = Self.defaultFastSettleCalmPeriod
+        calmPeriod: TimeInterval = Self.defaultFastSettleCalmPeriod,
+        locale: AppLocale = L10n.current
     ) -> Bool {
         lastPostClickCardState = probe.cardState
         lastPostClickStopAX = probe.stopVisibleAX
@@ -166,20 +167,20 @@ struct PostClickConvergence: Equatable {
             switch probe.secondaryDialogOutcome {
             case .defensiveCancelledUnexpectedDialog:
                 reasonCode = "requires-user-consent"
-                failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗，已自动点击取消且未收到后续回复"
-                noticeText = "检测到未预期的二次确认弹窗，已自动点击取消但未收到后续回复；请在 Gemini 应用中手动处理后重试。"
+                failureDetail = L10n.acpSecondaryDialogCancelledDetail(locale: locale)
+                noticeText = L10n.acpSecondaryDialogCancelledNotice(locale: locale)
                 // Give Gemini a fresh calm period after pressing Cancel on the delayed dialog.
                 declinedOrGoneSince = now
                 fastSettled = false
                 return false
             case .unexpectedDialogCancelNotFound:
                 reasonCode = "requires-user-consent"
-                failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗且未找到明确取消按钮，未点击任何按钮"
-                noticeText = "检测到未预期的二次确认弹窗，为避免误操作未自动点击任何按钮；请在 Gemini 应用中手动确认或取消后重试。"
+                failureDetail = L10n.acpSecondaryDialogCancelNotFoundDetail(locale: locale)
+                noticeText = L10n.acpSecondaryDialogCancelNotFoundNotice(locale: locale)
             case .unexpectedDialogUntouched:
                 reasonCode = "requires-user-consent"
-                failureDetail = "requires-user-consent: 检测到未预期的二次确认弹窗且自动取消点击失败"
-                noticeText = "检测到未预期的二次确认弹窗，自动取消未生效；请在 Gemini 应用中手动确认或取消后重试。"
+                failureDetail = L10n.acpSecondaryDialogUntouchedDetail(locale: locale)
+                noticeText = L10n.acpSecondaryDialogUntouchedNotice(locale: locale)
             case .none, .pressedFolderSheet:
                 break
             }

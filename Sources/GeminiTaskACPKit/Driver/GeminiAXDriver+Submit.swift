@@ -14,7 +14,7 @@ extension LiveGeminiAXDriver {
         StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mount=\(mountDir) attachments=\(attachments.count)")
         let context = try requireApp()
         if signInScreenVisible(application: context.application, window: context.window) {
-            throw DriverError(message: Self.signInMessage)
+            throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
         }
         ensureWALWatch()
 
@@ -109,8 +109,9 @@ extension LiveGeminiAXDriver {
                 StderrLog.write("new chat send unconfirmed MAYBE_SENT locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
                 recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
                 throw DriverError(
-                    message: "MAYBE_SENT: 新建任务点击发送后未确认发出（AX 与数据库均未确认），为避免重复发送不会自动重发。",
-                    maybeSent: true
+                    message: "MAYBE_SENT: New task send could not be confirmed (neither AX nor database confirmed). To avoid duplicate sending, it will not be retried automatically.",
+                    maybeSent: true,
+                    kind: .maybeSent
                 )
             }
             let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
@@ -215,8 +216,9 @@ extension LiveGeminiAXDriver {
         if followupOutcome == .maybeSent {
             StderrLog.write("followup send unconfirmed MAYBE_SENT chat=\(existingChatUUID) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
             throw DriverError(
-                message: "MAYBE_SENT: 续聊点击发送后未确认发出（AX 与数据库均未确认），为避免重复发送不会自动重发。",
-                maybeSent: true
+                message: "MAYBE_SENT: Follow-up send could not be confirmed (neither AX nor database confirmed). To avoid duplicate sending, it will not be retried automatically.",
+                maybeSent: true,
+                kind: .maybeSent
             )
         }
         let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())

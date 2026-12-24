@@ -29,9 +29,16 @@ struct TurnEngineOutput: Equatable {
 /// Client-independent turn state machine. Owns thought dedup, answer diffs, and settle.
 final class TurnEngine {
     static let unresolvedConsentBlockReason = "unresolved-consent-block"
-    static let unresolvedConsentToolFailureReason = "等待应用授权（未解析授权卡）"
-    static let unresolvedConsentNotice =
-        "Gemini 正在等待应用或扩展授权，当前会话无法自动处理该授权卡片；请在 Gemini 应用中手动确认后重试。"
+    static var unresolvedConsentToolFailureReason: String { L10n.acpUnresolvedConsentToolFailureReason() }
+    static var unresolvedConsentNotice: String { L10n.acpUnresolvedConsentNotice() }
+
+    private let locale: AppLocale
+    private var localizedUnresolvedConsentToolFailureReason: String {
+        L10n.acpUnresolvedConsentToolFailureReason(locale: locale)
+    }
+    private var localizedUnresolvedConsentNotice: String {
+        L10n.acpUnresolvedConsentNotice(locale: locale)
+    }
 
     private(set) var phase: TurnPhase = .pending
     private var hasEnded = false
@@ -79,7 +86,8 @@ final class TurnEngine {
         dbSettle: TimeInterval = RuntimeConfig.dbSettleInterval(),
         dbCompleteSettle: TimeInterval = RuntimeConfig.dbCompleteSettleInterval(),
         emptyWait: TimeInterval = 6,
-        unresolvedConsentGrace: TimeInterval = RuntimeConfig.unresolvedConsentGrace()
+        unresolvedConsentGrace: TimeInterval = RuntimeConfig.unresolvedConsentGrace(),
+        locale: AppLocale = L10n.current
     ) {
         thoughts = ThoughtStream(idPrefix: thoughtPrefix, dedupAcrossTurn: true)
         answer = StreamingDiffEngine()
@@ -87,6 +95,7 @@ final class TurnEngine {
         self.dbSettle = dbSettle
         self.dbCompleteSettle = dbCompleteSettle
         self.unresolvedConsentGrace = unresolvedConsentGrace
+        self.locale = locale
         lastUpdate = StreamUpdate(
             delta: "",
             emitted: "",
@@ -181,7 +190,7 @@ final class TurnEngine {
                 completeOpenToolCalls(
                     status: "failed",
                     obsSeq: input.obsSeq,
-                    failureReason: Self.unresolvedConsentToolFailureReason,
+                    failureReason: localizedUnresolvedConsentToolFailureReason,
                     into: &output.events
                 )
                 emitUnresolvedConsentNoticeIfNeeded(update: &output.update, into: &output.events)
@@ -662,7 +671,7 @@ final class TurnEngine {
     }
 
     private func emitUnresolvedConsentNoticeIfNeeded(update: inout StreamUpdate, into events: inout [TurnEvent]) {
-        emitConsentNoticeIfNeeded(Self.unresolvedConsentNotice, update: &update, into: &events)
+        emitConsentNoticeIfNeeded(localizedUnresolvedConsentNotice, update: &update, into: &events)
     }
 
     private func emitConsentNoticeIfNeeded(

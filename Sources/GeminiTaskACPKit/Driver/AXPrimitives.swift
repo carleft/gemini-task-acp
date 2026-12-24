@@ -318,10 +318,10 @@ func wakeDisplayIfAsleep() {
 
 func windowUnavailableReason() -> String? {
     if isScreenLocked() {
-        return "macOS 正在锁屏，WindowServer 不会把主窗口交给辅助功能。"
+        return "macOS is locked; WindowServer will not expose the main window to Accessibility."
     }
     if isDisplayAsleep() {
-        return "显示器正在休眠，主窗口暂时不可读。"
+        return "The display is asleep; the main window is temporarily unreadable."
     }
     return nil
 }

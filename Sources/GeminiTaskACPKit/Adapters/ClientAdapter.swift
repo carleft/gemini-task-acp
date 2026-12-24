@@ -7,7 +7,7 @@ protocol ClientAdapter: AnyObject {
     func isFolderlessSession(cwd: String, environment: [String: String], home: String) -> Bool
     func extractPromptSummary(_ prompt: String, limit: Int) -> String
     func preparePrompt(_ text: String) -> String
-    func makeTurnPresenter(turnTag: String) -> TurnPresenter
+    func makeTurnPresenter(turnTag: String, locale: AppLocale) -> TurnPresenter
 }
 
 extension ClientAdapter {
@@ -15,6 +15,10 @@ extension ClientAdapter {
 
     func preparePrompt(_ text: String) -> String {
         text
+    }
+
+    func makeTurnPresenter(turnTag: String) -> TurnPresenter {
+        makeTurnPresenter(turnTag: turnTag, locale: L10n.current)
     }
 }
 
@@ -33,8 +37,8 @@ final class GenericClientAdapter: ClientAdapter {
         Self.promptSnippet(prompt, limit: limit)
     }
 
-    func makeTurnPresenter(turnTag: String) -> TurnPresenter {
-        GenericTurnPresenter(turnTag: turnTag)
+    func makeTurnPresenter(turnTag: String, locale: AppLocale) -> TurnPresenter {
+        GenericTurnPresenter(turnTag: turnTag, locale: locale)
     }
 
     static func promptSnippet(_ prompt: String, limit: Int = 24) -> String {

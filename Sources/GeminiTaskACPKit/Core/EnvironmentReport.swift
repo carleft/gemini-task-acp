@@ -1,5 +1,40 @@
 import Foundation
 
+enum ReportLayout {
+    static let labelWidth = 18
+    static let statusWidth = 4
+
+    static func pad(_ text: String, to width: Int) -> String {
+        L10n.padDisplay(text, to: width)
+    }
+}
+
+struct ReportRow: Equatable {
+    var label: String
+    var status: String
+    var detail: String
+
+    func paddedLabel() -> String {
+        ReportLayout.pad(label, to: ReportLayout.labelWidth)
+    }
+
+    func paddedStatus() -> String {
+        ReportLayout.pad(status, to: ReportLayout.statusWidth)
+    }
+
+    func styledLine(
+        dim: (String) -> String = { $0 },
+        status: (String) -> String = { $0 }
+    ) -> String {
+        "  \(dim(paddedLabel())) \(status(paddedStatus()))   \(detail)"
+    }
+}
+
+struct ReportSection: Equatable {
+    var title: String
+    var rows: [ReportRow]
+}
+
 struct EnvironmentReport: Equatable {
     var accessibilityTrusted = false
     var geminiInstalled = false
@@ -23,6 +58,10 @@ struct EnvironmentReport: Equatable {
     var ready: Bool {
         accessibilityTrusted && geminiInstalled && geminiRunning && mainWindow
             && !screenLocked && !displayAsleep && storeReadable && geminiSignedIn != false
+    }
+
+    var overallOK: Bool {
+        ready && decryptCheck?.ok != false
     }
 
     func jsonObject(checkDecryptFailed: Bool = false) -> [String: Any] {
@@ -50,39 +89,245 @@ struct EnvironmentReport: Equatable {
         ]
     }
 
-    func text() -> String {
-        let signedInText: String
-        switch geminiSignedIn {
-        case .some(true): signedInText = "已登录"
-        case .some(false): signedInText = "未登录"
-        case .none: signedInText = "未知"
-        }
+    func text(locale: AppLocale = L10n.current) -> String {
+        renderedLines(locale: locale).joined(separator: "\n")
+    }
+
+    func renderedLines(
+        bold: (String) -> String = { $0 },
+        dim: (String) -> String = { $0 },
+        heading: (String) -> String = { $0 },
+        status: (String) -> String = { $0 },
+        locale: AppLocale = L10n.current
+    ) -> [String] {
         var lines = [
-            "\(Product.name) doctor",
-            "辅助功能: \(accessibilityTrusted ? "已授权" : "未授权")",
-            "Gemini.app: \(geminiInstalled ? "已安装" : "未安装") / \(geminiRunning ? "运行中" : "未运行") / 主窗口 \(mainWindow ? "可读" : "不可读")",
-            "登录: \(signedInText)",
-            "锁屏: \(screenLocked ? "是" : "否")  休眠: \(displayAsleep ? "是" : "否")",
-            "账号: \(alias ?? "(未知)")（\(aliasSource)）",
-            "数据库: \(storePath)  可读: \(storeReadable ? "是" : "否")",
-            "已授权目录: \(connectedFolders.isEmpty ? "无" : connectedFolders.joined(separator: ", "))",
-            "当前模型: \(model ?? "-")",
-            "回复源: \(replySourceMode)",
-            "就绪: \(ready ? "是" : "否")",
+            "\(bold("\(Product.name) doctor")) \(dim(L10n.doctorReadOnlyTag(locale: locale)))",
+            statusLineRow(locale: locale).styledLine(dim: dim, status: status),
+            "",
         ]
-        if let decryptCheck {
-            lines.append(decryptCheck.text())
+        for section in sections(locale: locale) {
+            lines.append(heading(section.title))
+            for row in section.rows {
+                lines.append(row.styledLine(dim: dim, status: status))
+            }
+            lines.append("")
         }
+        lines.append("\(bold(L10n.doctorSummaryHeading(locale: locale))) \(summaryLine(locale: locale))")
+        lines.append("\(bold(L10n.doctorNextStepHeading(locale: locale))) \(nextStep(locale: locale))")
+        return lines
+    }
+
+    func statusLineRow(locale: AppLocale = L10n.current) -> ReportRow {
+        ReportRow(
+            label: L10n.pick(locale, en: "status", zh: "状态"),
+            status: overallOK ? "PASS" : "FAIL",
+            detail: overallOK
+                ? L10n.pick(locale, en: "ready", zh: "就绪")
+                : L10n.pick(locale, en: "not ready", zh: "未就绪")
+        )
+    }
+
+    func sections(locale: AppLocale = L10n.current) -> [ReportSection] {
+        let runtimeRows: [ReportRow] = [
+            ReportRow(
+                label: L10n.pick(locale, en: "accessibility", zh: "辅助功能"),
+                status: accessibilityTrusted ? "PASS" : "FAIL",
+                detail: accessibilityTrusted
+                    ? L10n.pick(locale, en: "granted", zh: "已授权")
+                    : L10n.pick(locale, en: "not granted", zh: "未授权")
+            ),
+            ReportRow(
+                label: "Gemini.app",
+                status: geminiInstalled ? "PASS" : "FAIL",
+                detail: geminiInstalled
+                    ? L10n.pick(locale, en: "installed", zh: "已安装")
+                    : L10n.pick(locale, en: "not installed", zh: "未安装")
+            ),
+            ReportRow(
+                label: L10n.pick(locale, en: "gemini process", zh: "Gemini 进程"),
+                status: geminiRunning ? "PASS" : "FAIL",
+                detail: geminiRunning
+                    ? L10n.pick(locale, en: "running", zh: "运行中")
+                    : L10n.pick(locale, en: "not running", zh: "未运行")
+            ),
+            ReportRow(
+                label: L10n.pick(locale, en: "main window", zh: "主窗口"),
+                status: mainWindow ? "PASS" : "FAIL",
+                detail: mainWindow
+                    ? L10n.pick(locale, en: "readable", zh: "可读")
+                    : L10n.pick(locale, en: "unavailable", zh: "不可用")
+            ),
+            signedInRow(locale: locale),
+            ReportRow(
+                label: L10n.pick(locale, en: "screen lock", zh: "锁屏状态"),
+                status: screenLocked ? "FAIL" : "PASS",
+                detail: screenLocked
+                    ? L10n.pick(locale, en: "locked", zh: "已锁屏")
+                    : L10n.pick(locale, en: "unlocked", zh: "未锁屏")
+            ),
+            ReportRow(
+                label: L10n.pick(locale, en: "display", zh: "显示器"),
+                status: displayAsleep ? "FAIL" : "PASS",
+                detail: displayAsleep
+                    ? L10n.pick(locale, en: "asleep", zh: "已休眠")
+                    : L10n.pick(locale, en: "awake", zh: "已唤醒")
+            ),
+        ]
+        let unknown = L10n.pick(locale, en: "unknown", zh: "未知")
+        let aliasDetail: String
+        if let alias {
+            aliasDetail = aliasSource.isEmpty ? alias : "\(alias) (\(aliasSource))"
+        } else {
+            aliasDetail = aliasSource.isEmpty ? unknown : "\(unknown) (\(aliasSource))"
+        }
+        let accountRows: [ReportRow] = [
+            ReportRow(label: L10n.pick(locale, en: "account", zh: "账号"), status: "INFO", detail: aliasDetail),
+            ReportRow(
+                label: L10n.pick(locale, en: "store", zh: "存储"),
+                status: storeReadable ? "PASS" : "FAIL",
+                detail: storePath.isEmpty ? L10n.pick(locale, en: "(not configured)", zh: "（未配置）") : storePath
+            ),
+            ReportRow(
+                label: L10n.pick(locale, en: "authorized dirs", zh: "已授权目录"),
+                status: "INFO",
+                detail: connectedFolders.isEmpty ? L10n.pick(locale, en: "none", zh: "无") : connectedFolders.joined(separator: ", ")
+            ),
+        ]
+        let modelRows: [ReportRow] = [
+            ReportRow(label: L10n.pick(locale, en: "current model", zh: "当前模型"), status: "INFO", detail: model ?? "-"),
+            ReportRow(label: L10n.pick(locale, en: "reply source", zh: "回复来源"), status: "INFO", detail: replySourceMode),
+        ]
+        var result = [
+            ReportSection(title: L10n.pick(locale, en: "Runtime", zh: "运行环境"), rows: runtimeRows),
+            ReportSection(title: L10n.pick(locale, en: "Account & Store", zh: "账号与存储"), rows: accountRows),
+            ReportSection(title: L10n.pick(locale, en: "Model & Reply", zh: "模型与回复"), rows: modelRows),
+        ]
         if let sessionCleanup {
-            lines.append(sessionCleanup.text())
+            result.append(ReportSection(
+                title: L10n.pick(locale, en: "Session Cleanup", zh: "会话清理"),
+                rows: sessionCleanup.rows(locale: locale)
+            ))
         }
+        if let decryptCheck {
+            result.append(ReportSection(
+                title: L10n.pick(locale, en: "Decrypt Check", zh: "解密检查"),
+                rows: decryptCheck.rows(locale: locale)
+            ))
+        }
+        var diagnosticRows: [ReportRow] = []
         if let storeError, !storeError.isEmpty {
-            lines.append("数据库错误: \(storeError)")
+            diagnosticRows.append(ReportRow(
+                label: L10n.pick(locale, en: "store error", zh: "存储错误"),
+                status: "INFO",
+                detail: L10n.Errors.renderDoctorNote(storeError, locale: locale)
+            ))
         }
         for note in notes {
-            lines.append("说明: \(note)")
+            diagnosticRows.append(ReportRow(
+                label: L10n.pick(locale, en: "note", zh: "备注"),
+                status: "INFO",
+                detail: L10n.Errors.renderDoctorNote(note, locale: locale)
+            ))
         }
-        return lines.joined(separator: "\n")
+        if !diagnosticRows.isEmpty {
+            result.append(ReportSection(
+                title: L10n.pick(locale, en: "Diagnostics", zh: "诊断信息"),
+                rows: diagnosticRows
+            ))
+        }
+        return result
+    }
+
+    func summaryLine(locale: AppLocale = L10n.current) -> String {
+        var counts: [String: Int] = [:]
+        for section in sections(locale: locale) {
+            for row in section.rows {
+                counts[row.status, default: 0] += 1
+            }
+        }
+        return L10n.doctorSummaryLine(
+            overallOK: overallOK,
+            failed: counts["FAIL"] ?? 0,
+            warned: counts["WARN"] ?? 0,
+            passed: counts["PASS"] ?? 0,
+            info: counts["INFO"] ?? 0,
+            skipped: counts["SKIP"] ?? 0,
+            locale: locale
+        )
+    }
+
+    func nextStep(locale: AppLocale = L10n.current) -> String {
+        if !accessibilityTrusted {
+            return L10n.pick(
+                locale,
+                en: "grant Accessibility permission in System Settings > Privacy & Security > Accessibility.",
+                zh: "请在系统设置 > 隐私与安全性 > 辅助功能中授予辅助功能权限。"
+            )
+        }
+        if !geminiInstalled {
+            return L10n.pick(locale, en: "install Gemini.app.", zh: "请安装 Gemini.app。")
+        }
+        if !geminiRunning {
+            return L10n.pick(locale, en: "open Gemini.app.", zh: "请打开 Gemini.app。")
+        }
+        if screenLocked {
+            return L10n.pick(
+                locale,
+                en: "unlock the screen and re-run `\(Product.name) doctor`.",
+                zh: "请解锁屏幕并重新运行 `\(Product.name) doctor`。"
+            )
+        }
+        if displayAsleep {
+            return L10n.pick(
+                locale,
+                en: "wake the display and re-run `\(Product.name) doctor`.",
+                zh: "请唤醒显示器并重新运行 `\(Product.name) doctor`。"
+            )
+        }
+        if geminiSignedIn == false {
+            return L10n.pick(locale, en: "sign in to Gemini.app.", zh: "请登录 Gemini.app。")
+        }
+        if !mainWindow {
+            return L10n.pick(
+                locale,
+                en: "open or focus a readable Gemini main window and re-run `\(Product.name) doctor`.",
+                zh: "请打开或聚焦可读的 Gemini 主窗口并重新运行 `\(Product.name) doctor`。"
+            )
+        }
+        if !storeReadable {
+            return L10n.pick(
+                locale,
+                en: "check that ChatInfo2.store is readable.",
+                zh: "请检查 ChatInfo2.store 是否可读。"
+            )
+        }
+        if let decryptCheck, !decryptCheck.ok {
+            return L10n.pick(
+                locale,
+                en: "inspect the decrypt check error above.",
+                zh: "请查看上方的解密检查错误。"
+            )
+        }
+        if let sessionCleanup, sessionCleanup.reclaimableTotal > 0 {
+            return L10n.pick(
+                locale,
+                en: "run `\(Product.name) gc-chats` to preview session cleanup.",
+                zh: "运行 `\(Product.name) gc-chats` 预览会话清理。"
+            )
+        }
+        return L10n.pick(locale, en: "none.", zh: "无。")
+    }
+
+    private func signedInRow(locale: AppLocale) -> ReportRow {
+        let label = L10n.pick(locale, en: "sign-in", zh: "登录状态")
+        switch geminiSignedIn {
+        case .some(true):
+            return ReportRow(label: label, status: "PASS", detail: L10n.pick(locale, en: "signed in", zh: "已登录"))
+        case .some(false):
+            return ReportRow(label: label, status: "FAIL", detail: L10n.pick(locale, en: "not signed in", zh: "未登录"))
+        case .none:
+            return ReportRow(label: label, status: "INFO", detail: L10n.pick(locale, en: "unknown", zh: "未知"))
+        }
     }
 }
 
@@ -99,6 +344,11 @@ struct SessionCleanupReport: Equatable {
         reclaimableEmptyShells + staleRegistryCount + reclaimableDelegatedChats
     }
 
+    var status: String {
+        if !dbReadable && unverifiedDelegatedChats > 0 { return "WARN" }
+        return reclaimableTotal > 0 ? "INFO" : "PASS"
+    }
+
     func jsonObject() -> [String: Any] {
         [
             "totalSessions": totalSessions,
@@ -112,14 +362,23 @@ struct SessionCleanupReport: Equatable {
         ]
     }
 
-    func text() -> String {
-        if !dbReadable && unverifiedDelegatedChats > 0 {
-            return "会话清理: 共 \(totalSessions) 条记录，可回收空壳 \(reclaimableEmptyShells) 条；只读 DB 不可读，\(unverifiedDelegatedChats) 条已关闭/过期待清理子任务对话未能校验（运行 `\(Product.name) gc-chats` 预览）"
-        }
-        if reclaimableTotal == 0 {
-            return "会话清理: 共 \(totalSessions) 条记录，暂无可回收的空壳、失效记录或已关闭/超过 \(minAgeSeconds)s 的子任务对话"
-        }
-        return "会话清理: 共 \(totalSessions) 条记录，可回收空壳 \(reclaimableEmptyShells) 条、DB 已消失仅需清记录 \(staleRegistryCount) 条、DB 仍存在的已关闭/过期待清理子任务对话 \(reclaimableDelegatedChats) 条（运行 `\(Product.name) gc-chats` 预览）"
+    func text(locale: AppLocale = L10n.current) -> String {
+        L10n.doctorSessionCleanupText(
+            productName: Product.name,
+            totalSessions: totalSessions,
+            reclaimableEmptyShells: reclaimableEmptyShells,
+            staleRegistryCount: staleRegistryCount,
+            reclaimableDelegatedChats: reclaimableDelegatedChats,
+            unverifiedDelegatedChats: unverifiedDelegatedChats,
+            dbReadable: dbReadable,
+            minAgeSeconds: minAgeSeconds,
+            reclaimableTotal: reclaimableTotal,
+            locale: locale
+        )
+    }
+
+    func rows(locale: AppLocale = L10n.current) -> [ReportRow] {
+        [ReportRow(label: L10n.pick(locale, en: "sessions", zh: "会话"), status: status, detail: text(locale: locale))]
     }
 }
 
@@ -188,7 +447,7 @@ struct DecryptCheckReport: Equatable {
         ]
     }
 
-    func text() -> String {
+    func rows(locale: AppLocale = L10n.current) -> [ReportRow] {
         let varintsSummary: String
         if topLevelVarints.isEmpty {
             varintsSummary = "-"
@@ -197,23 +456,36 @@ struct DecryptCheckReport: Equatable {
                 "\(key):\(topLevelVarints[key] ?? 0)"
             }.joined(separator: ",")
         }
-        var lines = [
-            "decrypt-check: \(ok ? "ok" : "failed")",
-            "mode: \(mode)",
-            "alias: \(alias ?? "(未知)")",
-            "store: \(storePath)",
-            "keystore: \(keystoreState) versions=\(loadedKeyVersions.map(String.init).joined(separator: ","))",
-            "row: pk=\(pk.map(String.init) ?? "-") idx=\(messageIndex.map(String.init) ?? "-") keyVersion=\(keyVersion.map(String.init) ?? "-")",
-            "bytes: cipher=\(cipherBytes.map(String.init) ?? "-") plain=\(plainBytes.map(String.init) ?? "-") chars=\(textChars.map(String.init) ?? "-") act=\(activityBlockCount.map(String.init) ?? "-")",
-            "varints: \(varintsSummary)",
-            "phase2: comp=\(completenessState ?? "-") seg=\(segmentType ?? "-") signal=\(completionSignal ?? "-") stopped=\(flag(wasStopped)) abort=\(abortReason ?? "-") deliv=\(deliveryStatus ?? "-") wait=\(flag(waitingForUser)) consent=\(flag(hasToolConsentBlock)) elicit=\(flag(hasElicitationsBlock)) goal=\(goalStatus ?? "-") thChars=\(thoughtChars.map(String.init) ?? "-")",
+        let resultDetail: String
+        if ok {
+            resultDetail = L10n.pick(locale, en: "ok", zh: "正常")
+        } else if let error, !error.isEmpty {
+            resultDetail = L10n.pick(locale, en: "failed: \(error)", zh: "失败: \(error)")
+        } else {
+            resultDetail = L10n.pick(locale, en: "failed", zh: "失败")
+        }
+        var rows = [
+            ReportRow(label: L10n.pick(locale, en: "result", zh: "结果"), status: ok ? "PASS" : "FAIL", detail: resultDetail),
+            ReportRow(label: L10n.pick(locale, en: "mode", zh: "模式"), status: "INFO", detail: mode),
+            ReportRow(label: L10n.pick(locale, en: "alias", zh: "账号别名"), status: "INFO", detail: alias ?? L10n.pick(locale, en: "unknown", zh: "未知")),
+            ReportRow(label: L10n.pick(locale, en: "store", zh: "存储"), status: "INFO", detail: storePath),
+            ReportRow(label: L10n.pick(locale, en: "keystore", zh: "密钥库"), status: "INFO", detail: "\(keystoreState) versions=\(loadedKeyVersions.isEmpty ? "-" : loadedKeyVersions.map(String.init).joined(separator: ","))"),
+            ReportRow(label: L10n.pick(locale, en: "row", zh: "行"), status: "INFO", detail: "pk=\(pk.map(String.init) ?? "-") idx=\(messageIndex.map(String.init) ?? "-") keyVersion=\(keyVersion.map(String.init) ?? "-")"),
+            ReportRow(label: L10n.pick(locale, en: "bytes", zh: "字节"), status: "INFO", detail: "cipher=\(cipherBytes.map(String.init) ?? "-") plain=\(plainBytes.map(String.init) ?? "-") chars=\(textChars.map(String.init) ?? "-") act=\(activityBlockCount.map(String.init) ?? "-")"),
+            ReportRow(label: L10n.pick(locale, en: "varints", zh: "varints"), status: "INFO", detail: varintsSummary),
+            ReportRow(label: L10n.pick(locale, en: "phase2", zh: "phase2"), status: "INFO", detail: "comp=\(completenessState ?? "-") seg=\(segmentType ?? "-") signal=\(completionSignal ?? "-") stopped=\(flag(wasStopped)) abort=\(abortReason ?? "-") deliv=\(deliveryStatus ?? "-") wait=\(flag(waitingForUser)) consent=\(flag(hasToolConsentBlock)) elicit=\(flag(hasElicitationsBlock)) goal=\(goalStatus ?? "-") thChars=\(thoughtChars.map(String.init) ?? "-")"),
         ]
         if let modelName, !modelName.isEmpty {
-            lines.append("model: \(modelName)")
+            rows.append(ReportRow(label: L10n.pick(locale, en: "model", zh: "模型"), status: "INFO", detail: modelName))
         }
-        if let error, !error.isEmpty {
-            lines.append("error: \(error)")
+        if let error, !error.isEmpty, ok {
+            rows.append(ReportRow(label: L10n.pick(locale, en: "error", zh: "错误"), status: "WARN", detail: error))
         }
+        return rows
+    }
+
+    func text(locale: AppLocale = L10n.current) -> String {
+        let lines = rows(locale: locale).map { "\($0.label): \($0.detail)" }
         return lines.joined(separator: "\n")
     }
 

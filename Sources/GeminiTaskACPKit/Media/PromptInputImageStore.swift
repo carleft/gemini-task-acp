@@ -36,7 +36,8 @@ final class PromptInputImageStore {
                     guard !data.isEmpty,
                           data.count <= DecodedMediaSupport.maxImageBytes,
                           data.count == byteCount else {
-                        throw DriverError(message: "内联图片字节数无效")
+                        let detail = "Invalid inline image byte count"
+                        throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
                     }
                     try ensureSecureDirectory()
                     let ext = DecodedMediaSupport.fileExtension(for: mimeType)
@@ -110,14 +111,15 @@ final class PromptInputImageStore {
             }
         }
         let joined = types.joined(separator: ", ")
-        return "[注：客户端发送了当前未支持的内容块（type: \(joined)），未传递给 Gemini]"
+        return "[Note: client sent currently unsupported content blocks (type: \(joined)); not passed to Gemini]"
     }
 
     private func ensureSecureDirectory() throws {
         var st = stat()
         if lstat(baseDirectory, &st) == 0 {
             guard (st.st_mode & S_IFMT) == S_IFDIR else {
-                throw DriverError(message: "临时图片目录不是安全目录（已拒绝符号链接）")
+                let detail = "Temporary image directory is not safe (symlink rejected)"
+                throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
             }
         } else {
             do {
@@ -127,17 +129,20 @@ final class PromptInputImageStore {
                     attributes: [.posixPermissions: 0o700]
                 )
             } catch {
-                throw DriverError(message: "无法创建临时图片目录")
+                let detail = "Unable to create temporary image directory"
+                throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
             }
         }
         var after = stat()
         guard lstat(baseDirectory, &after) == 0,
               (after.st_mode & S_IFMT) == S_IFDIR else {
-            throw DriverError(message: "临时图片目录校验失败")
+            let detail = "Temporary image directory validation failed"
+            throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
         }
         let dirFD = open(baseDirectory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard dirFD >= 0 else {
-            throw DriverError(message: "无法打开临时图片目录")
+            let detail = "Unable to open temporary image directory"
+            throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
         }
         defer { close(dirFD) }
         _ = fchmod(dirFD, 0o700)
@@ -147,7 +152,8 @@ final class PromptInputImageStore {
         let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
         let fd = open(path, flags, 0o600)
         guard fd >= 0 else {
-            throw DriverError(message: "无法创建临时图片文件")
+            let detail = "Unable to create temporary image file"
+            throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
         }
         var closed = false
         defer {
@@ -169,11 +175,13 @@ final class PromptInputImageStore {
         }
         guard wrote else {
             unlink(path)
-            throw DriverError(message: "写入临时图片文件失败")
+            let detail = "Failed to write temporary image file"
+            throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
         }
         guard fsync(fd) == 0 else {
             unlink(path)
-            throw DriverError(message: "同步临时图片文件失败")
+            let detail = "Failed to sync temporary image file"
+            throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
         }
         close(fd)
         closed = true

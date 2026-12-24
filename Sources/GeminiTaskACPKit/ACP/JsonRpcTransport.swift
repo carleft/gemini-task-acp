@@ -36,7 +36,7 @@ final class JsonRpcTransport: AcpTransport {
                 buffer.removeSubrange(buffer.startIndex...newline)
                 if line.isEmpty { continue }
                 guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
-                    StderrLog.write("忽略无法解析的 JSON-RPC 行")
+                    StderrLog.write("Ignoring unparseable JSON-RPC line")
                     continue
                 }
                 return object
@@ -111,7 +111,7 @@ final class JsonRpcTransport: AcpTransport {
         }
         guard JSONSerialization.isValidJSONObject(payload),
               var data = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes]) else {
-            StderrLog.write("丢弃无法编码的 JSON-RPC 消息")
+            StderrLog.write("Dropping unencodable JSON-RPC message")
             return
         }
         data.append(0x0A)

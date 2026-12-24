@@ -47,7 +47,7 @@ enum DBTurnCoordinator {
     static let defaultTransientGrace: TimeInterval = 3.0
     static let defaultNoUserRowTimeout: TimeInterval = 18.0
     static let defaultNoAssistantRowTimeout: TimeInterval = 120.0
-    static let deliveryFailureError = "Gemini 消息发送/返回失败"
+    static let deliveryFailureError = "Gemini message send/response failed"
     static let noUserRowTimeoutError =
         "Timed out waiting for new user message in Gemini DB (no-user-row-timeout; chat may be misbound or send failed)"
     static let noAssistantRowTimeoutError =
@@ -202,7 +202,7 @@ enum DBTurnCoordinator {
                     snapshot: state.lastDBSnapshot,
                     approval: approval,
                     fallbackByteSize: baselineByteSize,
-                    error: "DB 回复暂不可用: \(reason)",
+                    error: "DB reply temporarily unavailable: \(reason)",
                     diagnostic: "transient-timeout"
                 )
             }
@@ -223,7 +223,7 @@ enum DBTurnCoordinator {
                 snapshot: state.lastDBSnapshot,
                 approval: approval,
                 fallbackByteSize: state.lastDBSnapshot?.byteSize ?? baselineByteSize,
-                error: "DB 回复读取失败: \(reason)",
+                error: "DB reply read failed: \(reason)",
                 diagnostic: "hard-failure"
             )
         }

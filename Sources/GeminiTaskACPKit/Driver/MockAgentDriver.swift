@@ -179,7 +179,7 @@ final class MockAgentDriver: AgentDriver {
         } else if prompt.contains("[mock-approval]") {
             pendingApproval = ApprovalRequest(
                 kind: "execute",
-                title: "要运行 \"echo hi\" 吗？",
+                title: "Run echo hi?",
                 target: "echo hi",
                 identity: "execute:echo hi"
             )
@@ -227,7 +227,7 @@ final class MockAgentDriver: AgentDriver {
         if let pendingApproval, streaming {
             return TurnObservation(
                 thoughtText: folder
-                    ? "Locating your ai folder to list your local engineering projects\n查找电脑上名为 ai 的文件夹"
+                    ? "Locating your ai folder to list your local engineering projects\nSearching your computer for an ai folder"
                     : "Thinking it through",
                 markdown: "",
                 stopVisible: true,

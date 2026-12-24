@@ -1625,7 +1625,7 @@ final class DBReplySourceTests {
             baselineByteSize: 3,
             log: { _ in }
         )
-        XCTAssertEqual(dbHard.error, "DB 回复读取失败: keystore disabled")
+        XCTAssertEqual(dbHard.error, "DB reply read failed: keystore disabled")
         XCTAssertTrue(dbHard.replyFromDB)
         XCTAssertTrue(dbHard.blocksFinish)
 
@@ -1681,7 +1681,7 @@ final class DBReplySourceTests {
             baselineByteSize: 40,
             log: { _ in }
         )
-        XCTAssertEqual(interrupted.error, "DB 回复读取失败: decryption failed")
+        XCTAssertEqual(interrupted.error, "DB reply read failed: decryption failed")
         XCTAssertEqual(interrupted.markdown, "db body")
         XCTAssertTrue(interrupted.replyFromDB)
     }
@@ -1705,7 +1705,7 @@ final class DBReplySourceTests {
             dbBaselineValid: false
         )
         let db = driver.dbAwareObservation(chatUUID: "c_bad")
-        XCTAssertEqual(db.error, "DB 基线无效，无法安全读取会话历史")
+        XCTAssertEqual(db.error, "DB baseline is invalid; cannot safely read conversation history")
         XCTAssertTrue(db.replyFromDB)
         XCTAssertEqual(fixture.keystore.keyCalls, 0)
         XCTAssertFalse(db.markdown.contains(secretPlaintext))
@@ -1784,7 +1784,7 @@ final class DBReplySourceTests {
             transientGrace: 5,
             log: { _ in }
         )
-        XCTAssertEqual(timedOut.error, "DB 回复暂不可用: database is locked")
+        XCTAssertEqual(timedOut.error, "DB reply temporarily unavailable: database is locked")
     }
 
     func testNoNewRowPendingLifecycle() {
@@ -2089,6 +2089,39 @@ final class DBReplySourceTests {
             0
         )
         XCTAssertEqual(decryptCalls, 0)
+        let plainText = String(data: stdout, encoding: .utf8) ?? ""
+        XCTAssertTrue(plainText.contains("doctor (read-only)"))
+        XCTAssertFalse(plainText.contains("\u{1B}"))
+
+        stdout = Data()
+        XCTAssertEqual(
+            DoctorCommand.run(
+                [],
+                healthProvider: { healthy },
+                decryptCheckProvider: { decryptCalls += 1; return okDecrypt },
+                colorEnabled: true,
+                writeStdout: writeStdout
+            ),
+            0
+        )
+        let coloredText = String(data: stdout, encoding: .utf8) ?? ""
+        XCTAssertTrue(coloredText.contains("\u{1B}[32m"))
+
+        stdout = Data()
+        XCTAssertEqual(
+            DoctorCommand.run(
+                ["--json"],
+                healthProvider: { healthy },
+                decryptCheckProvider: { decryptCalls += 1; return okDecrypt },
+                colorEnabled: true,
+                writeStdout: writeStdout
+            ),
+            0
+        )
+        let coloredJSONText = String(data: stdout, encoding: .utf8) ?? ""
+        XCTAssertFalse(coloredJSONText.contains("\u{1B}"))
+        let coloredJSON = try JSONSerialization.jsonObject(with: stdout) as? [String: Any]
+        XCTAssertEqual(coloredJSON?["ok"] as? Bool, true)
 
         XCTAssertEqual(
             DoctorCommand.run(

@@ -1163,7 +1163,7 @@ final class ChatHistoryCleanupTests {
         XCTAssertTrue(cleanup.dbReadable)
         XCTAssertEqual(cleanup.reclaimableTotal, 3)
         XCTAssertTrue(cleanup.text().contains("gc-chats"))
-        XCTAssertTrue(cleanup.text().contains("DB 已消失"))
+        XCTAssertTrue(cleanup.text().contains("missing from DB"))
 
         // DB unreadable: degrade safely and say so in the text.
         let degraded = GCChatsCommand.inspectReclaimable(
@@ -1174,7 +1174,7 @@ final class ChatHistoryCleanupTests {
         )
         XCTAssertFalse(degraded.dbReadable)
         XCTAssertEqual(degraded.unverifiedDelegatedChats, 2)
-        XCTAssertTrue(degraded.text().contains("只读 DB 不可读"))
+        XCTAssertTrue(degraded.text().contains("read-only DB unreadable"))
 
         var stdout = Data()
         let code = DoctorCommand.run(
@@ -1244,7 +1244,7 @@ final class ChatHistoryCleanupTests {
         XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "performAction", title: "Rename", description: ""))
         XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "performAction", title: "Pin", description: ""))
         XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "performAction", title: "Delete all", description: ""))
-        XCTAssertTrue(GeminiUICatalog.isDeleteMenuItem(identifier: "otherAction", title: "Delete", description: "Delete"))
+        XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "otherAction", title: "Delete", description: "Delete"))
         XCTAssertTrue(GeminiUICatalog.isDeleteMenuItem(identifier: "delete", title: "Delete", description: ""))
 
         // Confirm sheet title matching

@@ -143,6 +143,10 @@ Common environment variables (empty strings are treated as unset):
 
 See the full environment variable table and adapter detection rules in [`docs/configuration.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/configuration.md).
 
+### Language / Locale
+
+Output defaults to English; set `LANG=zh_CN.UTF-8` (or `LC_ALL=zh_CN.UTF-8`) for Simplified Chinese. Precedence follows standard POSIX/gettext rules (`LC_ALL` > `LC_MESSAGES` > `LANG`, empty values skipped, `C`/`POSIX` forces English and ignores `LANGUAGE`, otherwise colon-separated `LANGUAGE` wins on the first `en*`/`zh*` entry). JSON output and logs stay invariant English, and AX matching automatically supports both English and Simplified Chinese regardless of your locale. See [`docs/configuration.md#language--locale`](https://github.com/carleft/gemini-task-acp/blob/main/docs/configuration.md#language--locale) for details.
+
 <a id="troubleshooting"></a>
 ## Troubleshooting
 

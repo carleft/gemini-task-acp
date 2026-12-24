@@ -124,7 +124,7 @@ extension LiveGeminiAXDriver {
             return search
         }
         guard let item = search.item else {
-            throw DriverError(message: "侧栏没有会话 \(chatUUID)")
+            throw DriverError(message: "Conversation not found in sidebar: \(chatUUID)")
         }
         if axBool(item, kAXSelectedAttribute) == true {
             cache.clearConversationRefs()
@@ -170,7 +170,7 @@ extension LiveGeminiAXDriver {
             if let axErr = AXError(rawValue: rawErr), axIsTimeoutError(axErr) {
                 recordAXOperationHealth(op: "focus_press", elapsedMs: 0, timedOut: true)
             }
-            throw DriverError(message: "侧栏选中会话失败 (axErr=\(rawErr))")
+            throw DriverError(message: "Failed to select conversation in sidebar (axErr=\(rawErr))")
         }
         succeeded = true
         return search
@@ -513,9 +513,16 @@ extension LiveGeminiAXDriver {
     }
 
     func sidebarToggleButton(in window: AXUIElement) -> AXUIElement? {
-        axFind(window, maxDepth: 12, where: {
+        if let byID = axFind(window, maxDepth: 12, where: {
             axString($0, kAXRoleAttribute) == "AXButton"
                 && axString($0, "AXIdentifier") == "sidebar_toggle"
+        }) {
+            return byID
+        }
+        return axFind(window, maxDepth: 12, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+            return GeminiUICatalog.isSidebarToggleTitle(axString(element, kAXDescriptionAttribute))
+                || GeminiUICatalog.isSidebarToggleTitle(axString(element, kAXTitleAttribute))
         })
     }
 
@@ -543,7 +550,7 @@ extension LiveGeminiAXDriver {
             application: application,
             path: [
                 ["View", "显示"],
-                ["Toggle Sidebar", "Show Sidebar", "切换边栏", "显示边栏", "打开/关闭边栏"],
+                GeminiUICatalog.sidebarExpandTitles.all,
             ],
             deadline: deadline
         )
@@ -557,7 +564,7 @@ extension LiveGeminiAXDriver {
             application: application,
             path: [
                 ["View", "显示"],
-                ["Toggle Sidebar", "Hide Sidebar", "切换边栏", "隐藏边栏", "打开/关闭边栏"],
+                GeminiUICatalog.sidebarCollapseTitles.all,
             ]
         )
     }

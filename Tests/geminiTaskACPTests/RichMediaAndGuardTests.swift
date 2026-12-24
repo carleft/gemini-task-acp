@@ -130,7 +130,7 @@ final class RichMediaAndGuardTests {
             dedupKey: "k"
         )
         let markdown = BaseTurnPresenter.renderFollowUpMarkdown(suggestions)
-        XCTAssertTrue(markdown.contains("**接下来可以**（可多选）"), markdown)
+        XCTAssertTrue(markdown.contains("**接下来可以** (multi-select)"), markdown)
         XCTAssertTrue(markdown.contains("1. **方案 A** — 更稳妥"), markdown)
         XCTAssertTrue(markdown.contains("2. **方案 B** — 请展开方案 B"), markdown)
     }
@@ -178,7 +178,7 @@ final class RichMediaAndGuardTests {
             return nil
         }.joined()
         XCTAssertTrue(text.contains("月度消费与储蓄规划"), text)
-        XCTAssertTrue(text.contains("[在本地打开](file:"), text)
+        XCTAssertTrue(text.contains("[Open locally](file:"), text)
         XCTAssertFalse(text.contains("<!DOCTYPE html>"), text)
         XCTAssertEqual(presented.events.count, 1)
 
@@ -212,10 +212,10 @@ final class RichMediaAndGuardTests {
             dedupKey: "im_ext"
         )
         let notice = BaseTurnPresenter.externalArtifactNotice(external)
-        XCTAssertTrue(notice.contains("Canvas / 文档产物：External"), notice)
-        XCTAssertTrue(notice.contains("分类：docs"), notice)
-        XCTAssertTrue(notice.contains("ID：`im_ext`"), notice)
-        XCTAssertTrue(notice.contains("外部引用"), notice)
+        XCTAssertTrue(notice.contains("Canvas / Document artifact: External"), notice)
+        XCTAssertTrue(notice.contains("Category: docs"), notice)
+        XCTAssertTrue(notice.contains("ID: `im_ext`"), notice)
+        XCTAssertTrue(notice.contains("external reference"), notice)
     }
 
     func testWebSourceDecodeFallbackAndRender() throws {
@@ -274,7 +274,7 @@ final class RichMediaAndGuardTests {
             ],
             answerMarkdown: "See https://already.example/path for details."
         )
-        XCTAssertTrue(markdown.contains("**参考来源：**"), markdown)
+        XCTAssertTrue(markdown.contains("**Sources:**"), markdown)
         XCTAssertTrue(markdown.contains("[Example Title](https://example.com/a)"), markdown)
         XCTAssertFalse(markdown.contains("already.example"), markdown)
     }
@@ -333,7 +333,7 @@ final class RichMediaAndGuardTests {
         let note = BaseTurnPresenter.renderUnknownF19Note(multi.unhandledMessageTreeFields)
         XCTAssertEqual(
             note,
-            "> 注：该回复包含当前尚未适配的 Gemini 富媒体内容（type: f19.f38, f19.f99），请在 Gemini.app 中查看完整效果。"
+            "> Note: This reply includes Gemini rich media content that is not yet supported (type: f19.f38, f19.f99). Open Gemini.app to view the full result."
         )
     }
 
@@ -435,7 +435,7 @@ final class RichMediaAndGuardTests {
                 dedupKey: "big"
             )
         )
-        XCTAssertTrue(notice.contains("本地保存失败"), notice)
+        XCTAssertTrue(notice.contains("Failed to save locally"), notice)
 
         for index in 0..<(DecodedMediaSupport.maxArtifactFiles + 3) {
             _ = DocumentArtifactStore.save(content: "body-\(index)", isHTML: false, directory: dir)
@@ -568,9 +568,9 @@ final class RichMediaAndGuardTests {
         }.joined()
         XCTAssertTrue(rendered.contains("Neon Sunset"), rendered)
         XCTAssertTrue(rendered.contains(".svg)"), rendered)
-        XCTAssertTrue(rendered.contains("[在本地打开](file:"), rendered)
-        XCTAssertTrue(rendered.contains("[在 Gemini 中打开](\(externalURL))"), rendered)
-        XCTAssertFalse(rendered.contains("当前仅包含外部引用"), rendered)
+        XCTAssertTrue(rendered.contains("[Open locally](file:"), rendered)
+        XCTAssertTrue(rendered.contains("[Open in Gemini](\(externalURL))"), rendered)
+        XCTAssertFalse(rendered.contains("Only an external reference"), rendered)
         XCTAssertFalse(rendered.contains("```"), rendered)
 
         let savedFiles = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
