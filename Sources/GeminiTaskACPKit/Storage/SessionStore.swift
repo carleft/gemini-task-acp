@@ -274,7 +274,7 @@ final class SessionStore {
         }
         guard let raw = try? JSONSerialization.jsonObject(with: data),
               let array = raw as? [[String: Any]] else {
-            StderrLog.write("sessions.json 格式无法解析，保留内存中的会话表")
+            StderrLog.write("sessions.json could not be parsed; keeping in-memory session table")
             return false
         }
         var loaded: [String: SessionRecord] = [:]
@@ -294,17 +294,17 @@ final class SessionStore {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
-            StderrLog.write("创建会话目录失败 \(error)")
+            StderrLog.write("failed to create session directory \(error)")
             return nil
         }
         let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         guard fd >= 0 else {
-            StderrLog.write("打开 sessions.lock 失败 errno=\(errno)")
+            StderrLog.write("failed to open sessions.lock errno=\(errno)")
             return nil
         }
         while flock(fd, LOCK_EX) != 0 {
             if errno == EINTR { continue }
-            StderrLog.write("锁定 sessions.lock 失败 errno=\(errno)")
+            StderrLog.write("failed to lock sessions.lock errno=\(errno)")
             close(fd)
             return nil
         }
@@ -331,7 +331,7 @@ final class SessionStore {
                 try FileManager.default.moveItem(at: temporary, to: destination)
             }
         } catch {
-            StderrLog.write("写入 sessions.json 失败 \(error)")
+            StderrLog.write("failed to write sessions.json \(error)")
         }
     }
 }

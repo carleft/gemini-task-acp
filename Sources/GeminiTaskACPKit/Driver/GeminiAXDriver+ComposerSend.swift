@@ -39,13 +39,13 @@ extension LiveGeminiAXDriver {
     ) throws -> WriteSendReport {
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard hasText || hasAttachments else {
-            throw DriverError(message: "提示词和图片附件均为空")
+            throw DriverError(message: "Both prompt and image attachments are empty")
         }
         guard let (_, initialWindow) = cachedWindow(for: app) else {
-            throw DriverError(message: "没有找到任务输入框")
+            throw DriverError(message: "Task input box not found")
         }
         if signInScreenVisible(application: application, window: initialWindow) {
-            throw DriverError(message: Self.signInMessage)
+            throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
         }
 
         var activeWindow = initialWindow
@@ -127,12 +127,12 @@ extension LiveGeminiAXDriver {
                     recordAXOperationHealth(op: "write_composer", elapsedMs: totalLocateMs + totalWriteMs, timedOut: true)
                 }
                 StderrLog.write("writeComposer failed attempts=\(writeResult.attempts) locateComposerMs=\(totalLocateMs) writeMs=\(totalWriteMs) axErr=\(writeResult.lastErrorRaw) readBackLen=\(writeResult.lastReadBackLen)")
-                throw DriverError(message: "写入任务输入框失败 (axErr=\(writeResult.lastErrorRaw))")
+                throw DriverError(message: "Failed to write to task input box (axErr=\(writeResult.lastErrorRaw))")
             }
         } else {
             let tLocate = CFAbsoluteTimeGetCurrent()
             guard let foundComposer = cachedComposer(in: activeWindow) else {
-                throw DriverError(message: "没有找到任务输入框")
+                throw DriverError(message: "Task input box not found")
             }
             totalLocateMs = Int(((CFAbsoluteTimeGetCurrent() - tLocate) * 1000).rounded())
             activeComposer = foundComposer
@@ -143,17 +143,17 @@ extension LiveGeminiAXDriver {
                 recordAXOperationHealth(op: "clear_composer", elapsedMs: totalLocateMs, timedOut: true)
             }
             guard clearErr == .success else {
-                throw DriverError(message: "清空任务输入框失败 (axErr=\(clearErr.rawValue))")
+                throw DriverError(message: "Failed to clear task input box (axErr=\(clearErr.rawValue))")
             }
             let cleared = waitUntil(0.35, intervalUs: 15_000) {
                 axString(foundComposer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             totalWriteMs = Int(((CFAbsoluteTimeGetCurrent() - tWrite) * 1000).rounded())
-            guard cleared else { throw DriverError(message: "任务输入框仍包含草稿文本") }
+            guard cleared else { throw DriverError(message: "Task input box still contains draft text") }
         }
 
         guard activeComposer != nil else {
-            throw DriverError(message: "没有找到任务输入框")
+            throw DriverError(message: "Task input box not found")
         }
         var sendButton: AXUIElement?
         let content = cachedContentContainer(in: activeWindow)
@@ -172,15 +172,15 @@ extension LiveGeminiAXDriver {
                         && axHasAncestor($0, matching: content, maxHops: axDefaultAncestorMaxHops)
                 },
                 clearComposerContainer: { self.cache.composerContainer = nil },
-                findInContainer: { self.findIdentifier("send_button", in: $0, maxDepth: 8) },
-                findInContent: { self.findIdentifier("send_button", in: content, maxDepth: 18) },
+                findInContainer: { self.findSendButton(in: $0, maxDepth: 8) },
+                findInContent: { self.findSendButton(in: content, maxDepth: 18) },
                 storeSendButton: { sendButton = $0 }
             ) else {
                 return false
             }
             return axBool(button, kAXEnabledAttribute) ?? false
         }), let send = sendButton else {
-            throw DriverError(message: "发送按钮不可用")
+            throw DriverError(message: "Send button is unavailable")
         }
 
         let pressOutcome = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
@@ -197,7 +197,7 @@ extension LiveGeminiAXDriver {
                 self.cache.composerContainer = nil
                 activeComposer = self.cachedComposer(in: freshWin)
                 let freshContent = self.cachedContentContainer(in: freshWin)
-                guard let freshSend = self.findIdentifier("send_button", in: freshContent, maxDepth: 18),
+                guard let freshSend = self.findSendButton(in: freshContent, maxDepth: 18),
                       (axBool(freshSend, kAXEnabledAttribute) ?? false) else { return nil }
                 let err = axPress(freshSend)
                 if axIsTimeoutError(err) { sawTimeout = true }
@@ -208,7 +208,7 @@ extension LiveGeminiAXDriver {
             if sawTimeout {
                 recordAXOperationHealth(op: "press_send", elapsedMs: totalLocateMs + totalWriteMs, timedOut: true)
             }
-            throw DriverError(message: "点击发送失败 (axErr=\(rawErr))")
+            throw DriverError(message: "Failed to click send (axErr=\(rawErr))")
         }
 
         var lastDBCheckAt: CFAbsoluteTime = 0
@@ -293,8 +293,8 @@ extension LiveGeminiAXDriver {
                             && axHasAncestor($0, matching: currentContent, maxHops: axDefaultAncestorMaxHops)
                     },
                     clearComposerContainer: { self.cache.composerContainer = nil },
-                    findInContainer: { self.findIdentifier("send_button", in: $0, maxDepth: 8) },
-                    findInContent: { self.findIdentifier("send_button", in: currentContent, maxDepth: 18) },
+                    findInContainer: { self.findSendButton(in: $0, maxDepth: 8) },
+                    findInContent: { self.findSendButton(in: currentContent, maxDepth: 18) },
                     storeSendButton: { sendButton = $0 }
                 ) else {
                     return false
@@ -342,5 +342,21 @@ extension LiveGeminiAXDriver {
             writeAttempts: writeAttempts,
             timedOut: sawTimeout
         )
+    }
+
+    /// Locates the send button by identifier first, then falls back to localized AXButton copy.
+    /// Never lets copy override a known opposite identifier (`stop_button`).
+    func findSendButton(in root: AXUIElement, maxDepth: Int) -> AXUIElement? {
+        if let byID = findIdentifier("send_button", in: root, maxDepth: maxDepth) {
+            return byID
+        }
+        return axFind(root, maxDepth: maxDepth, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+            return GeminiUICatalog.isSendButton(
+                identifier: axString(element, "AXIdentifier"),
+                title: axString(element, kAXTitleAttribute),
+                description: axString(element, kAXDescriptionAttribute)
+            )
+        })
     }
 }

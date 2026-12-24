@@ -19,7 +19,9 @@ extension LiveGeminiAXDriver {
     }
 
     func requireApp() throws -> AppContext {
-        guard AXIsProcessTrusted() else { throw DriverError(message: "没有辅助功能权限") }
+        guard AXIsProcessTrusted() else {
+            throw DriverError(message: "Accessibility permission is not granted", kind: .accessibilityDenied)
+        }
         let wakeOutcome = DisplayWakeCoordinator.ensureDisplayReady(
             isLocked: isScreenLocked,
             isAsleep: isDisplayAsleep,
@@ -31,8 +33,10 @@ extension LiveGeminiAXDriver {
             }
         )
         switch wakeOutcome {
-        case .screenLocked, .stillAsleep:
-            throw DriverError(message: windowUnavailableReason() ?? "窗口不可用")
+        case .screenLocked:
+            throw DriverError(message: windowUnavailableReason() ?? "Window unavailable", kind: .screenLocked)
+        case .stillAsleep:
+            throw DriverError(message: windowUnavailableReason() ?? "Window unavailable", kind: .displayAsleep)
         case .wokeUp:
             StderrLog.write("display woke via caffeinate")
             cache.clearWindowRefs()
@@ -40,7 +44,7 @@ extension LiveGeminiAXDriver {
             break
         }
         guard let app = GeminiAX.runningApplication() else {
-            throw DriverError(message: "Gemini.app 没有在运行")
+            throw DriverError(message: "Gemini.app is not running", kind: .appNotRunning)
         }
         if wakeOutcome == .wokeUp {
             _ = waitUntil(2.0, intervalUs: 100_000) {
@@ -50,9 +54,15 @@ extension LiveGeminiAXDriver {
         guard let (application, window) = cachedWindow(for: app) else {
             let application = cache.application ?? GeminiAX.applicationElement(pid: app.processIdentifier)
             if anySignInWindow(in: application) {
-                throw DriverError(message: Self.signInMessage)
+                throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
             }
-            throw DriverError(message: windowUnavailableReason() ?? "没有 Gemini 主窗口")
+            if isScreenLocked() {
+                throw DriverError(message: windowUnavailableReason() ?? "No Gemini main window", kind: .screenLocked)
+            }
+            if isDisplayAsleep() {
+                throw DriverError(message: windowUnavailableReason() ?? "No Gemini main window", kind: .displayAsleep)
+            }
+            throw DriverError(message: "No Gemini main window", kind: .noMainWindow)
         }
         return AppContext(app: app, application: application, window: window)
     }
@@ -63,7 +73,7 @@ extension LiveGeminiAXDriver {
         }
         guard let window = GeminiAX.mainWindow(in: application) else {
             cache.clearWindowRefs()
-            throw DriverError(message: "主窗口在操作过程中消失了")
+            throw DriverError(message: "Main window disappeared during the operation", kind: .noMainWindow)
         }
         updateCachedWindow(window)
         return window
@@ -218,8 +228,22 @@ extension LiveGeminiAXDriver {
             cached: cache.stopButton,
             isCachedValidStopInContent: { cached in
                 let status = axAttrStatus(cached, "AXIdentifier", timeout: 0.4)
-                return status.error == .success
-                    && (status.value as? String) == "stop_button"
+                let identifier: String
+                switch status.error {
+                case .success:
+                    identifier = status.value as? String ?? ""
+                case .attributeUnsupported, .noValue:
+                    identifier = ""
+                default:
+                    return false
+                }
+                let matches = identifier == "stop_button"
+                    || GeminiUICatalog.isStopButton(
+                        identifier: identifier,
+                        title: axString(cached, kAXTitleAttribute),
+                        description: axString(cached, kAXDescriptionAttribute)
+                    )
+                return matches
                     && axIsLiveElement(cached, requireVisibleFrame: true)
                     && axHasAncestor(cached, matching: content, maxHops: axDefaultAncestorMaxHops)
             },
@@ -231,10 +255,10 @@ extension LiveGeminiAXDriver {
             },
             clearComposerContainer: { self.cache.composerContainer = nil },
             findInContainer: { container in
-                self.findIdentifier("stop_button", in: container, maxDepth: 6)
+                self.findStopButton(in: container, maxDepth: 6)
             },
             findInContent: {
-                self.findIdentifier("stop_button", in: content, maxDepth: 18)
+                self.findStopButton(in: content, maxDepth: 18)
             },
             storeStop: { self.cache.stopButton = $0 },
             storeContainerIfNil: { found in
@@ -243,6 +267,22 @@ extension LiveGeminiAXDriver {
                 }
             }
         )
+    }
+
+    /// Locates the stop button by identifier first, then falls back to localized AXButton copy.
+    /// Never lets copy override a known opposite identifier (`send_button`).
+    func findStopButton(in root: AXUIElement, maxDepth: Int) -> AXUIElement? {
+        if let byID = findIdentifier("stop_button", in: root, maxDepth: maxDepth) {
+            return byID
+        }
+        return axFind(root, maxDepth: maxDepth, where: { element in
+            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
+            return GeminiUICatalog.isStopButton(
+                identifier: axString(element, "AXIdentifier"),
+                title: axString(element, kAXTitleAttribute),
+                description: axString(element, kAXDescriptionAttribute)
+            )
+        })
     }
 
     func waitUntil(_ timeout: TimeInterval, intervalUs: useconds_t = 30_000, _ body: () -> Bool) -> Bool {

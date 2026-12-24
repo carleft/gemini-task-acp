@@ -92,10 +92,10 @@ extension LiveGeminiAXDriver {
         do {
             for (index, attachment) in attachments.enumerated() {
                 guard let (_, window) = cachedWindow(for: app) else {
-                    throw DriverError(message: "附加图片时找不到 Gemini 主窗口")
+                    throw DriverError(message: "Gemini main window not found while attaching images", kind: .noMainWindow)
                 }
                 guard let composer = cachedComposer(in: window) else {
-                    throw DriverError(message: "附加图片时找不到任务输入框")
+                    throw DriverError(message: "Task input box not found while attaching images")
                 }
                 let roots = composerAttachmentRoots(from: composer)
                 lastRoots = roots
@@ -107,7 +107,7 @@ extension LiveGeminiAXDriver {
                 let expectedBefore = lastExpectedChangeCount ?? snapshotChangeCount
                 if pasteboard.changeCount != expectedBefore {
                     foreignClipboardMutation = true
-                    throw DriverError(message: "剪贴板已被其他程序修改，为避免覆盖已中止图片粘贴")
+                    throw DriverError(message: "Clipboard was modified by another app; aborted image paste to avoid overwriting it")
                 }
                 pasteboard.clearContents()
                 let afterClearCount = pasteboard.changeCount
@@ -120,7 +120,7 @@ extension LiveGeminiAXDriver {
                         ImageExportSupport.restorePasteboard(pasteboard, snapshot: snapshot)
                     }
                     foreignClipboardMutation = true
-                    throw DriverError(message: "写入图片文件 URL 到剪贴板失败")
+                    throw DriverError(message: "Failed to write image file URL to clipboard")
                 }
 
                 try pasteViaComposerContextMenu(application: application, composer: composer)
@@ -132,7 +132,7 @@ extension LiveGeminiAXDriver {
                     settleTimeout: ImageInputSupport.uploadSettleTimeoutSeconds
                 )
                 guard appeared else {
-                    throw DriverError(message: "粘贴图片后未检测到附件 chip（第 \(index + 1)/\(attachments.count) 张）")
+                    throw DriverError(message: "No attachment chip detected after pasting image (\(index + 1)/\(attachments.count))")
                 }
                 addedChipCount += 1
             }
@@ -142,7 +142,7 @@ extension LiveGeminiAXDriver {
                     !self.hasBusyIndicator(in: lastRoots)
                 }
                 guard settled else {
-                    throw DriverError(message: "图片附件上传指示器未在时限内消失")
+                    throw DriverError(message: "Image attachment upload indicator did not disappear within the timeout")
                 }
             }
         } catch {
@@ -208,17 +208,17 @@ extension LiveGeminiAXDriver {
         let finishWait = ImageInputSupport.pasteMenuFinishWaitSeconds
         guard appeared, let menu = foundMenu else {
             _ = finished.wait(timeout: .now() + finishWait)
-            throw DriverError(message: "输入框右键菜单未出现，无法粘贴图片")
+            throw DriverError(message: "Input box context menu did not appear; cannot paste image")
         }
         guard let pasteItem = foundPasteItem else {
             _ = axCancel(menu)
             _ = finished.wait(timeout: .now() + finishWait)
-            throw DriverError(message: "输入框右键菜单里未找到 Paste 菜单项")
+            throw DriverError(message: "Paste menu item not found in input box context menu")
         }
         if axBool(pasteItem, kAXEnabledAttribute) == false {
             _ = axCancel(menu)
             _ = finished.wait(timeout: .now() + finishWait)
-            throw DriverError(message: "输入框右键菜单中的 Paste 不可用")
+            throw DriverError(message: "Paste menu item in input box context menu is disabled")
         }
         let pressStatus = axPress(pasteItem)
         if pressStatus != .success {
@@ -226,10 +226,10 @@ extension LiveGeminiAXDriver {
         }
         guard finished.wait(timeout: .now() + finishWait) == .success else {
             _ = axCancel(menu)
-            throw DriverError(message: "输入框右键菜单未在时限内关闭")
+            throw DriverError(message: "Input box context menu did not close within the timeout")
         }
         guard pressStatus == .success else {
-            throw DriverError(message: "触发输入框 Paste 菜单项失败")
+            throw DriverError(message: "Failed to press Paste menu item in input box context menu")
         }
     }
 

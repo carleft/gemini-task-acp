@@ -38,7 +38,7 @@ extension LiveGeminiAXDriver {
                 emptyChatUUIDs: captured.emptyChatUUIDs
             )
         }) else {
-            throw DriverError(message: "无法读取 Gemini 会话数据库快照。")
+            throw DriverError(message: "Unable to read Gemini session database snapshot.")
         }
         return snapshot
     }
@@ -160,8 +160,9 @@ extension LiveGeminiAXDriver {
             }
         }
         throw DriverError(
-            message: "MAYBE_SENT: 发送后没有看到新的 ZCHATUUID。为避免重复发送，没有再点一次发送。",
-            maybeSent: true
+            message: "MAYBE_SENT: No new ZCHATUUID was observed after sending. To avoid duplicate sending, send was not clicked again.",
+            maybeSent: true,
+            kind: .maybeSent
         )
     }
 

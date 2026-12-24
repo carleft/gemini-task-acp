@@ -5,7 +5,7 @@ extension LiveGeminiAXDriver {
         lastObservedGeneration = eventMonitor.currentGeneration()
         ensureWALWatch()
         guard GeminiAX.runningApplication() != nil else {
-            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "Gemini.app 没有在运行")
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: "Gemini.app is not running")
         }
         let observation = dbAwareObservation(chatUUID: chatUUID)
         if !chatUUID.isEmpty {
@@ -38,7 +38,7 @@ extension LiveGeminiAXDriver {
                 stopVisible: true,
                 byteSize: baseline.assistantByteSize,
                 blocksFinish: true,
-                error: "DB 基线无效，无法安全读取会话历史",
+                error: "DB baseline is invalid; cannot safely read conversation history",
                 replyFromDB: true,
                 dbDiagnostic: "invalid-baseline",
                 dbCompletion: .streaming

@@ -191,16 +191,16 @@ extension LiveGeminiAXDriver {
         report.replySourceMode = "db"
         report.connectedFolders = FolderAuthResolver.connectedFolders()
         if !report.accessibilityTrusted {
-            report.notes.append("辅助功能未授权，AX 读写会失败。")
+            report.notes.append("Accessibility permission is not granted; AX reads and writes will fail.")
         }
         if !report.geminiInstalled {
-            report.notes.append("没有找到 \(geminiURL.path)。\(Product.name) 不会启动它。")
+            report.notes.append("\(geminiURL.path) was not found. \(Product.name) will not launch it.")
         }
         guard let app = GeminiAX.runningApplication() else {
-            report.notes.append("Gemini.app 没有在运行。")
+            report.notes.append("Gemini.app is not running.")
             if case .signedOut = authStatus {
                 report.geminiSignedIn = false
-                report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
+                report.notes.append("Gemini is not signed in. Sign in to Gemini.app before dispatching tasks.")
             }
             report.model = decryptor.latestModelName(chatUUID: nil, allowInteraction: false)
             report.storeReadable = readableStore(location.path, into: &report)
@@ -213,33 +213,34 @@ extension LiveGeminiAXDriver {
             report.model = RuntimeConfig.cleaned(readModelName(window: window))
             if signInScreenVisible(application: application, window: window) {
                 report.geminiSignedIn = false
-                report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
+                report.notes.append("Gemini is not signed in. Sign in to Gemini.app before dispatching tasks.")
             } else if cachedComposer(in: window) != nil {
                 report.geminiSignedIn = true
             }
         } else if case .signedOut = authStatus {
             report.geminiSignedIn = false
-            report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
+            report.notes.append("Gemini is not signed in. Sign in to Gemini.app before dispatching tasks.")
         } else if anySignInWindow(in: application) {
             report.geminiSignedIn = false
-            report.notes.append("Gemini 尚未登录。请先在 Gemini.app 中登录，再派发任务。")
+            report.notes.append("Gemini is not signed in. Sign in to Gemini.app before dispatching tasks.")
         } else if let reason = windowUnavailableReason() {
             report.notes.append(reason)
         } else {
-            report.notes.append("Gemini 在运行，但没有可读的标准主窗口。")
+            report.notes.append("Gemini is running, but no readable standard main window is available.")
         }
         if report.model == nil {
             report.model = decryptor.latestModelName(chatUUID: nil, allowInteraction: false)
         }
         report.storeReadable = readableStore(location.path, into: &report)
         if report.connectedFolders.isEmpty {
-            report.notes.append("当前账号没有已授权的父目录。首轮仍会带上 Working Directory，并由 Gemini 按需弹出目录授权。")
+            report.notes.append("No parent directories are authorized for the current account. The first turn will still include the Working Directory, and Gemini will prompt for folder access as needed.")
         }
         return report
     }
+
     func readableStore(_ path: String, into report: inout EnvironmentReport) -> Bool {
         guard FileManager.default.isReadableFile(atPath: path) else {
-            report.storeError = "ChatInfo2.store 不存在或不可读"
+            report.storeError = "ChatInfo2.store does not exist or is not readable"
             return false
         }
         do {
@@ -339,7 +340,7 @@ extension LiveGeminiAXDriver {
 
     private func startNewTaskImpl(application: AXUIElement, window: AXUIElement) throws {
         if signInScreenVisible(application: application, window: window) {
-            throw DriverError(message: Self.signInMessage)
+            throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
         }
         dismissStaleDialogs(application: application, window: window)
 
@@ -411,7 +412,7 @@ extension LiveGeminiAXDriver {
                 triggered = true
             }
         }
-        guard triggered else { throw DriverError(message: "没有找到「发起新对话」") }
+        guard triggered else { throw DriverError(message: "Could not find \"New Chat\"", kind: .newChatNotFound) }
         cache.clearConversationRefs()
         cache.contentContainer = nil
         cache.clearSelectedChat(clearLastKnown: false)
@@ -498,14 +499,14 @@ extension LiveGeminiAXDriver {
         }) else {
             if let current = cache.window ?? GeminiAX.mainWindow(in: application),
                signInScreenVisible(application: application, window: current) {
-                throw DriverError(message: Self.signInMessage)
+                throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
             }
-            throw DriverError(message: "新建对话后没有进入可输入状态")
+            throw DriverError(message: "New chat did not enter an editable state")
         }
         if let failFastReason {
             let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - pressedAt) * 1000).rounded())
             StderrLog.write("newTask failFast reason=\(failFastReason) elapsedMs=\(elapsedMs)")
-            throw DriverError(message: "新建对话过渡无法确认（\(failFastReason)）")
+            throw DriverError(message: "Could not confirm new chat transition (\(failFastReason))")
         }
         if let current = cache.window ?? GeminiAX.mainWindow(in: application), !inTaskMode(current) {
             let root = cachedContentContainer(in: current)
@@ -520,9 +521,9 @@ extension LiveGeminiAXDriver {
             }) else {
                 if let win = cache.window ?? GeminiAX.mainWindow(in: application),
                    signInScreenVisible(application: application, window: win) {
-                    throw DriverError(message: Self.signInMessage)
+                    throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
                 }
-                throw DriverError(message: "没有切到任务模式")
+                throw DriverError(message: "Did not switch to Task mode")
             }
         }
         // Unconditionally clear stale conversation/composer references on exit so writeAndSend resolves fresh AX handles.
@@ -564,10 +565,10 @@ extension LiveGeminiAXDriver {
         }
         let initialSeen = uiCurrent ?? ""
         guard axAttr(application, kAXMenuBarAttribute) != nil else {
-            throw DriverError(message: "没有菜单栏，不能切换模型")
+            throw DriverError(message: "No menu bar available to switch models")
         }
         guard let next = nextModelMenuItem(application: application) else {
-            throw DriverError(message: "菜单栏没有「下一个模型」")
+            throw DriverError(message: "\"Next Model\" menu item not found")
         }
         var seen = initialSeen
         for _ in 0..<8 {
@@ -596,7 +597,11 @@ extension LiveGeminiAXDriver {
             }
             if !initialSeen.isEmpty && seen == initialSeen { break }
         }
-        throw DriverError(message: "模型选择器里没有「\(target)」，当前是「\(seen)」", unavailableModel: true)
+        throw DriverError(
+            message: "Model \"\(target)\" is not in the model picker; current model is \"\(seen)\"",
+            unavailableModel: true,
+            kind: .modelUnavailable(requested: target, current: seen)
+        )
     }
     static let modelLabelAttributes: CFArray = [
         kAXDescriptionAttribute,
