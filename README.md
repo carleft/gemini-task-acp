@@ -13,10 +13,6 @@
 
 ![gemini-task-acp bridging Gemini.app to T3 Code and other ACP clients](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/hero.jpg)
 
-```sh
-npm i -g gemini-task-acp
-```
-
 [Quick Start](#quick-start) · [What it does](#what-it-does) · [Requirements](#requirements) · [How it works & privacy](#privacy-and-safety) · [Configuration](#commands-and-common-configuration) · [Troubleshooting](#troubleshooting)
 
 </div>
@@ -30,7 +26,6 @@ npm i -g gemini-task-acp
 
 ```sh
 npm i -g gemini-task-acp
-npm update -g gemini-task-acp   # upgrade later
 ```
 
 A global install is recommended; use `npx` only as a fallback (details below).
@@ -44,6 +39,19 @@ Use `npx -y gemini-task-acp` only when T3 Code cannot find a global install and 
 
 ### 2. Connect T3 Code
 
+Recommended one-command setup:
+
+```sh
+gemini-task-acp setup t3
+```
+
+This registers a local ACP instance with ID `gemini` and display name `Gemini` (pass `--instance-id` to customize; `--dry-run` previews without writing). It resolves the absolute path of `gemini-task-acp` automatically and preserves existing `environment` / `commandArgs` / `displayName` on re-run. When T3 Code is running (with Node 22+ and the `t3` CLI), it updates via T3's local RPC and restarts/re-probes the provider automatically so the new version takes effect (`--no-restart` skips the toggle); when T3 Code is stopped, it backs up and atomically writes `~/.t3/userdata/settings.json` (start or restart T3 afterward).
+
+ACP v1 has no push "update available" notification, so after upgrading with `npm update -g gemini-task-acp`, re-run `gemini-task-acp setup t3` (or toggle/restart the provider in T3) so T3 loads the new binary and reads its updated version.
+
+<details>
+<summary>Or configure manually in the UI</summary>
+
 Add `gemini-task-acp` once as a local ACP command; the form values should look like this:
 
 ![T3 Code 0.1.17 Local ACP command setup in three steps](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/t3-setup-flow-en.png)
@@ -52,14 +60,14 @@ Add `gemini-task-acp` once as a local ACP command; the form values should look l
 2. Set **Executable** (older T3 Code versions may label this **Command**) to `gemini-task-acp`; if desktop-launched T3 Code cannot find it, run `which gemini-task-acp` and enter the absolute path. Leave **Arguments** empty for a global install (only for the `npx` fallback, add two rows: `-y` and `gemini-task-acp`). **Variables** is optional: add environment variables only as needed—the screenshot's `GEMINI_TASK_ACP_DELETE_ON_CLOSE` = `off` is just an example and can be omitted. Click **Next**.
 3. **Label** and **Instance ID** can be anything you like—they do not need to match the screenshot's `Gemini Task ACP` / `acpRegistry_gemini_task_acp` (for example, `Gemini`, or any name you will recognize; the instance ID is generated from the label and can be adjusted). Click **Add instance** to save and enable.
 
-Prefer adding through the UI. The equivalent `providerInstances` entry in `~/.t3/userdata/settings.json` is shown below; quit T3 Code before editing this file by hand to avoid overwriting your change. `environment` is an array, not an object map:
+The equivalent `providerInstances` entry in `~/.t3/userdata/settings.json` (using the `setup t3` default instance ID and label) is shown below; quit T3 Code before editing this file by hand to avoid overwriting your change. `environment` is an array, not an object map:
 
 ```json
 {
   "providerInstances": {
-    "gemini-task-acp": {
+    "gemini": {
       "driver": "acpRegistry",
-      "displayName": "Gemini Task ACP",
+      "displayName": "Gemini",
       "enabled": true,
       "config": {
         "agentId": "gemini-task-acp",
@@ -75,6 +83,8 @@ Prefer adding through the UI. The equivalent `providerInstances` entry in `~/.t3
 ```
 
 If desktop-launched T3 Code cannot find the command, set `commandPath` to the absolute path printed by `which gemini-task-acp` (for example `"/opt/homebrew/bin/gemini-task-acp"`). For the `npx` fallback, set `commandPath` to `"npx"` and add `"commandArgs": ["-y", "gemini-task-acp"]` under `config`.
+
+</details>
 
 ### 3. Grant first-run permissions and verify
 
@@ -127,7 +137,7 @@ Non-T3 clients automatically use `GenericClientAdapter`.
 
 - **Ad-hoc signed releases:** Each upgraded binary may require one Keychain reauthorization.
 - **One foreground turn at a time:** Only one active prompt can occupy `Gemini.app`'s foreground window.
-- **Manual T3 Code setup:** The project is not listed in the official ACP Registry and requires the local command configuration above.
+- **Not in the official ACP Registry:** Configure T3 Code locally with `gemini-task-acp setup t3` or the manual configuration above.
 - **Private storage and UI dependency:** Changes to `Gemini.app`'s local database schema or Accessibility labels may break the bridge.
 
 <a id="privacy-and-safety"></a>
@@ -157,6 +167,7 @@ Non-T3 clients automatically use `GenericClientAdapter`.
 | Command | Description |
 | --- | --- |
 | `gemini-task-acp` | Start the ACP v1 stdio server (default) |
+| `gemini-task-acp setup t3 [--instance-id <id>] [--dry-run] [--no-restart]` | Register or update the T3 Code provider instance (default `gemini`); updates a running T3 over local RPC and re-probes it, or backs up and atomically writes `settings.json` when T3 is stopped |
 | `gemini-task-acp doctor [--json] [--check-decrypt]` | Check Accessibility, `Gemini.app`, sign-in, screen lock, display, DB readability, and cleanup stats. Does not touch Keychain unless `--check-decrypt` is passed (metadata only) |
 | `gemini-task-acp gc-chats [--apply] [--delegated-only\|--all] [--older-than <sec>] [--json]` | Preview or clean expired empty shells and closed/orphan Gemini conversations from `sessions.json` (dry-run by default) |
 | `gemini-task-acp --version` / `--help` | Print version or usage |
