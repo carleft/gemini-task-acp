@@ -327,10 +327,10 @@ def detect_trace_base64_leaks(value: Any) -> list[str]:
     leaks: list[str] = []
     if isinstance(value, str):
         if _DATA_IMAGE_RE.search(value):
-            leaks.append("data:image/ 前缀")
+            leaks.append("data:image/ prefix")
         match = _BASE64_RUN_RE.search(value)
         if match:
-            leaks.append(f"超长 base64 串（{len(match.group(0))} 字符）")
+            leaks.append(f"overlong base64 string ({len(match.group(0))} chars)")
         return leaks
 
     def walk(item: Any, path: str = "") -> None:
@@ -339,13 +339,13 @@ def detect_trace_base64_leaks(value: Any) -> list[str]:
                 child_path = f"{path}.{key}" if path else str(key)
                 if isinstance(child, str):
                     if str(key) in _BASE64_KEYS and len(child) >= 32:
-                        leaks.append(f"{child_path}（{len(child)} 字符）")
+                        leaks.append(f"{child_path} ({len(child)} chars)")
                     if _DATA_IMAGE_RE.search(child):
-                        leaks.append(f"{child_path} 含 data:image/")
+                        leaks.append(f"{child_path} contains data:image/")
                     match = _BASE64_RUN_RE.search(child)
                     if match:
                         leaks.append(
-                            f"{child_path} 含超长 base64 串（{len(match.group(0))} 字符）"
+                            f"{child_path} contains overlong base64 string ({len(match.group(0))} chars)"
                         )
                 else:
                     walk(child, child_path)
@@ -1052,7 +1052,7 @@ def verify_turn_trace(
     if post_answer_thought_texts and is_t3_adapter:
         offending = post_answer_thought_texts[0]
         preview = offending.replace("\r", "").replace("\n", "↵")[:160]
-        suffix = "" if len(offending) <= 160 else f"…（共 {len(offending)} 字）"
+        suffix = "" if len(offending) <= 160 else f"... ({len(offending)} chars total)"
         result.errors.append(
             "no_post_answer_thought (post_answer_thought): agent_thought_chunk "
             "emitted after agent_message_chunk "

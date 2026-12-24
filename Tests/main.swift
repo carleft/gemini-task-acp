@@ -25,6 +25,7 @@ runSection("AXSelfHeal") { try AXSelfHealTests().runAll() }
 runSection("L10n") { try L10nTests().runAll() }
 runSection("CliLocalization") { try CliLocalizationTests().runAll() }
 runSection("AcpLocalization") { try AcpLocalizationTests().runAll() }
+runSection("GeminiUICatalogBilingual") { try GeminiUICatalogBilingualTests().runAll() }
 
 if TestLog.failures > 0 {
     FileHandle.standardError.write(Data("\(TestLog.failures) assertion(s) failed\n".utf8))

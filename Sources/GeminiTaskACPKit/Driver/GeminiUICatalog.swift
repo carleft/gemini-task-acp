@@ -1,9 +1,250 @@
 import Foundation
 
-/// Approval, waiting, and noise phrases taken from Gemini.app `en.lproj` and
-/// `zh_CN.lproj` `App.strings` / `Shared.strings` (there is no `.loctable`).
+/// A bilingual AX matching term table pairing English and Simplified Chinese literals.
+/// AX matching is intentionally locale-independent because Gemini.app's own UI language
+/// determines what appears in the accessibility tree.
+struct BilingualTerms: Equatable {
+    let name: String
+    let en: [String]
+    let zhHans: [String]
+
+    var all: [String] { en + zhHans }
+}
+
+/// Approval, status, and UI control matching helpers taken from Gemini.app `en.lproj`
+/// and `zh_CN.lproj` `App.strings` / `Shared.strings` (there is no `.loctable`).
 /// Button matching stays exact so a title like `Allow access to AI?` is not an Allow button.
 enum GeminiUICatalog {
+    static let allowLabels = BilingualTerms(
+        name: "allowLabels",
+        en: [
+            "Allow", "Allow once", "Allow for this chat", "Always allow",
+            "Continue", "Approve", "Submit", "Upload", "Download", "Confirm",
+        ],
+        zhHans: [
+            "允许", "允许一次", "在此对话中允许", "始终允许", "继续", "确认", "提交", "上传", "下载",
+        ]
+    )
+
+    static let denyLabels = BilingualTerms(
+        name: "denyLabels",
+        en: ["Skip", "Cancel", "Deny", "Decline", "Don't allow", "Don’t allow", "Not now"],
+        zhHans: ["跳过", "取消", "拒绝", "不允许", "以后再说"]
+    )
+
+    static let forbiddenHostPositiveLabels = BilingualTerms(
+        name: "forbiddenHostPositiveLabels",
+        en: [
+            "connect", "turn on", "manage access", "allow", "continue", "ok", "confirm",
+            "enable", "grant", "authorize", "accept", "yes", "open settings", "open system settings",
+            "sign in", "install", "learn more",
+        ],
+        zhHans: [
+            "关联", "连接", "开启", "启用", "打开", "授权", "同意", "确定",
+            "管理访问权限", "允许", "继续", "确认", "打开设置", "打开系统设置", "登录", "安装", "了解更多", "了解详情",
+        ]
+    )
+
+    static let forbiddenHostPositivePrefixes = BilingualTerms(
+        name: "forbiddenHostPositivePrefixes",
+        en: [
+            "connect ", "turn on ", "enable ", "open ", "manage ", "authorize ", "grant ",
+            "allow ", "install ", "sign in ",
+        ],
+        zhHans: [
+            "关联", "连接", "开启", "启用", "打开", "授权", "管理访问权限",
+        ]
+    )
+
+    static let signInWindowTitles = BilingualTerms(
+        name: "signInWindowTitles",
+        en: ["gemini sign in"],
+        zhHans: ["登录 gemini"]
+    )
+
+    static let signInWelcomeTexts = BilingualTerms(
+        name: "signInWelcomeTexts",
+        en: ["welcome to gemini"],
+        zhHans: ["欢迎使用 gemini"]
+    )
+
+    static let signInButtonLabels = BilingualTerms(
+        name: "signInButtonLabels",
+        en: ["sign in"],
+        zhHans: ["登录"]
+    )
+
+    static let createAccountButtonLabels = BilingualTerms(
+        name: "createAccountButtonLabels",
+        en: ["create account"],
+        zhHans: ["创建账号"]
+    )
+
+    static let newChatLabels = BilingualTerms(
+        name: "newChatLabels",
+        en: ["New Chat", "New chat"],
+        zhHans: ["发起新对话"]
+    )
+
+    static let nextModelTitles = BilingualTerms(
+        name: "nextModelTitles",
+        en: ["Next Model"],
+        zhHans: ["下一个模型"]
+    )
+
+    static let modelSelectorDescriptions = BilingualTerms(
+        name: "modelSelectorDescriptions",
+        en: ["select model", "choose model"],
+        zhHans: ["选择模型"]
+    )
+
+    static let modelSelectorHelps = BilingualTerms(
+        name: "modelSelectorHelps",
+        en: ["next model"],
+        zhHans: ["下一个模型"]
+    )
+
+    static let taskModeComposerTerms = BilingualTerms(
+        name: "taskModeComposerTerms",
+        en: ["assign", "task", "what’s next?", "what's next?"],
+        zhHans: ["分配任务", "接下来做什么"]
+    )
+
+    static let composerDescriptionTerms = BilingualTerms(
+        name: "composerDescriptionTerms",
+        en: ["assign", "ask", "what's next", "what’s next"],
+        zhHans: ["分配任务", "接下来做什么", "问问"]
+    )
+
+    static let folderButtonDescriptions = BilingualTerms(
+        name: "folderButtonDescriptions",
+        en: ["Folders", "Folder"],
+        zhHans: ["文件夹"]
+    )
+
+    static let removeFolderHelps = BilingualTerms(
+        name: "removeFolderHelps",
+        en: ["Remove this selection"],
+        zhHans: ["移除此选择"]
+    )
+
+    static let pasteMenuLabels = BilingualTerms(
+        name: "pasteMenuLabels",
+        en: ["paste"],
+        zhHans: ["粘贴"]
+    )
+
+    static let deleteMenuLabels = BilingualTerms(
+        name: "deleteMenuLabels",
+        en: ["delete"],
+        zhHans: ["删除"]
+    )
+
+    static let deleteConfirmSheetTitles = BilingualTerms(
+        name: "deleteConfirmSheetTitles",
+        en: ["delete this chat?", "delete this task?", "delete chat?", "delete task?"],
+        zhHans: ["要删除此对话吗？", "要删除此任务吗？", "删除此对话？", "删除此任务？"]
+    )
+
+    static let deleteCancelLabels = BilingualTerms(
+        name: "deleteCancelLabels",
+        en: ["cancel"],
+        zhHans: ["取消"]
+    )
+
+    static let deleteConfirmLabels = BilingualTerms(
+        name: "deleteConfirmLabels",
+        en: ["delete"],
+        zhHans: ["删除"]
+    )
+
+    static let attachmentPreviewLabels = BilingualTerms(
+        name: "attachmentPreviewLabels",
+        en: ["preview attachment"],
+        zhHans: ["预览附件"]
+    )
+
+    static let removeAttachmentLabels = BilingualTerms(
+        name: "removeAttachmentLabels",
+        en: ["remove attachment"],
+        zhHans: ["移除附件"]
+    )
+
+    static let copyResponseLabels = BilingualTerms(
+        name: "copyResponseLabels",
+        en: ["copy response", "copy button"],
+        zhHans: ["复制回复", "复制回答"]
+    )
+
+    static let auxiliaryCopyLabels = BilingualTerms(
+        name: "auxiliaryCopyLabels",
+        en: ["copy", "copy table", "copy code"],
+        zhHans: ["复制", "复制表格", "复制代码"]
+    )
+
+    static let sendButtonLabels = BilingualTerms(
+        name: "sendButtonLabels",
+        en: ["send"],
+        zhHans: ["发送"]
+    )
+
+    static let stopButtonLabels = BilingualTerms(
+        name: "stopButtonLabels",
+        en: ["stop", "stop response"],
+        zhHans: ["停止", "停止回答"]
+    )
+
+    static let sidebarExpandTitles = BilingualTerms(
+        name: "sidebarExpandTitles",
+        en: ["Toggle Sidebar", "Show Sidebar"],
+        zhHans: ["切换边栏", "显示边栏", "打开/关闭边栏", "边栏"]
+    )
+
+    static let sidebarCollapseTitles = BilingualTerms(
+        name: "sidebarCollapseTitles",
+        en: ["Toggle Sidebar", "Hide Sidebar"],
+        zhHans: ["切换边栏", "隐藏边栏", "打开/关闭边栏", "边栏"]
+    )
+
+    static let sidebarToggleTitles = BilingualTerms(
+        name: "sidebarToggleTitles",
+        en: ["Toggle Sidebar", "Show Sidebar", "Hide Sidebar"],
+        zhHans: ["切换边栏", "显示边栏", "隐藏边栏", "打开/关闭边栏", "边栏"]
+    )
+
+    static let allBilingualTerms: [BilingualTerms] = [
+        allowLabels,
+        denyLabels,
+        forbiddenHostPositiveLabels,
+        forbiddenHostPositivePrefixes,
+        signInWindowTitles,
+        signInWelcomeTexts,
+        signInButtonLabels,
+        createAccountButtonLabels,
+        newChatLabels,
+        nextModelTitles,
+        modelSelectorDescriptions,
+        modelSelectorHelps,
+        taskModeComposerTerms,
+        composerDescriptionTerms,
+        folderButtonDescriptions,
+        removeFolderHelps,
+        pasteMenuLabels,
+        deleteMenuLabels,
+        deleteConfirmSheetTitles,
+        deleteCancelLabels,
+        deleteConfirmLabels,
+        attachmentPreviewLabels,
+        removeAttachmentLabels,
+        copyResponseLabels,
+        auxiliaryCopyLabels,
+        sendButtonLabels,
+        stopButtonLabels,
+        sidebarExpandTitles,
+        sidebarCollapseTitles,
+        sidebarToggleTitles,
+    ]
+
     /// Strip Unicode bidi isolate/formatting characters Gemini.app wraps around folder names in AX text.
     static func stripUnicodeBidiFormatting(_ text: String) -> String {
         let filtered = text.unicodeScalars.filter { scalar in
@@ -94,12 +335,7 @@ enum GeminiUICatalog {
             "tab_stop_confirm", "tab_stop_submit", "tab_stop_upload", "tab_stop_download",
         ]
         if allowIDs.contains(folded) { return true }
-        let labels = [
-            "Allow", "Allow once", "Allow for this chat", "Always allow",
-            "Continue", "Approve", "Submit", "Upload", "Download", "Confirm",
-            "允许", "允许一次", "在此对话中允许", "始终允许", "继续", "确认", "提交", "上传", "下载",
-        ]
-        return labels.contains {
+        return allowLabels.all.contains {
             exact(stripButtonShortcut(title), $0) || exact(stripButtonShortcut(description), $0)
         }
     }
@@ -114,11 +350,7 @@ enum GeminiUICatalog {
             "tab_stop_skip", "tab_stop_跳过", "tab_stop_decline", "tab_stop_notnow",
         ]
         if denyIDs.contains(folded) { return true }
-        let labels = [
-            "Skip", "Cancel", "Deny", "Decline", "Don't allow", "Don’t allow", "Not now",
-            "跳过", "取消", "拒绝", "不允许", "以后再说",
-        ]
-        return labels.contains {
+        return denyLabels.all.contains {
             exact(stripButtonShortcut(title), $0) || exact(stripButtonShortcut(description), $0)
         }
     }
@@ -126,20 +358,9 @@ enum GeminiUICatalog {
     /// Shared guardrail matching positive/host-level action labels that must never be
     /// clicked when denying or defensively dismissing an unexpected secondary dialog.
     static func isForbiddenHostPositiveButton(title: String, description: String, help: String = "") -> Bool {
-        let forbiddenLabels: Set<String> = [
-            "connect", "turn on", "manage access", "allow", "continue", "ok", "confirm",
-            "enable", "grant", "authorize", "accept", "yes", "open settings", "open system settings",
-            "sign in", "install", "learn more",
-            "关联", "连接", "开启", "启用", "打开", "授权", "同意", "确定",
-            "管理访问权限", "允许", "继续", "确认", "打开设置", "打开系统设置", "登录", "安装", "了解更多", "了解详情",
-        ]
-        let englishPrefixes = [
-            "connect ", "turn on ", "enable ", "open ", "manage ", "authorize ", "grant ",
-            "allow ", "install ", "sign in ",
-        ]
-        let chinesePrefixes = [
-            "关联", "连接", "开启", "启用", "打开", "授权", "管理访问权限",
-        ]
+        let forbiddenLabels = Set(forbiddenHostPositiveLabels.all)
+        let englishPrefixes = forbiddenHostPositivePrefixes.en
+        let chinesePrefixes = forbiddenHostPositivePrefixes.zhHans
         for raw in [title, description, help] {
             let cleaned = stripButtonShortcut(raw).lowercased()
             if cleaned.isEmpty { continue }
@@ -177,7 +398,7 @@ enum GeminiUICatalog {
         if cancelIDs.contains(foldedID) {
             return 2
         }
-        if cleanTitle == "cancel" || cleanTitle == "取消" || cleanDesc == "cancel" || cleanDesc == "取消" {
+        if deleteCancelLabels.all.contains(cleanTitle) || deleteCancelLabels.all.contains(cleanDesc) {
             return 1
         }
         return 0
@@ -207,70 +428,6 @@ enum GeminiUICatalog {
         return text
     }
 
-    /// Exact status labels. A sentence that merely mentions waiting stays content.
-    static func isWaiting(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return false }
-        let folded = trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".。…"))
-        let latin: Set<String> = [
-            "waiting for input", "waiting for your input", "waiting for gemini response",
-            "needs input", "needs attention", "needs your help with this step",
-        ]
-        if latin.contains(folded) { return true }
-        if folded.hasPrefix("gemini needs your help") || folded.hasPrefix("waiting for your input") {
-            return true
-        }
-        let chinese: Set<String> = [
-            "正在等待输入", "正在等待你输入", "正在等待你输入内容", "需要输入内容", "需要注意", "等待输入",
-        ]
-        if chinese.contains(trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "。.…"))) { return true }
-        return trimmed.hasPrefix("Gemini 需要你协助") || trimmed.hasPrefix("正在等待你输入")
-    }
-
-    static func isDisclaimer(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.contains("```") { return false }
-        let folded = trimmed.lowercased()
-        let needles = [
-            "can make mistakes", "isn't human", "isn’t human",
-            "可能会出错", "可能会犯错", "未必正确无误", "并非真人", "不是真人",
-        ]
-        guard needles.contains(where: { folded.contains($0) }) else { return false }
-        // A long reply may quote the footer. Only the footer itself is noise.
-        if trimmed.count <= 500 { return true }
-        let openers = [
-            "gemini is ai", "gemini isn't", "gemini isn’t", "gemini can make mistakes",
-            "gemini 是一款", "gemini 并非", "gemini 不是",
-        ]
-        return openers.contains { folded.hasPrefix($0) }
-    }
-
-    /// Footer banners, backup notices, and toolbar chrome that must not become the answer.
-    static func isNoise(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return false }
-        if isDisclaimer(trimmed) { return true }
-        if isWaiting(trimmed) { return false }
-        let folded = trimmed.lowercased()
-        let prefixes = [
-            "files in your connected folders are backed up",
-            "files in connected folders and apps are backed up",
-            "files in connected folders are backed up",
-            "let gemini save a backup before changing files",
-            "已为本次任务备份",
-            "关联文件夹中的文件已备份",
-        ]
-        if prefixes.contains(where: { folded.hasPrefix($0) || trimmed.hasPrefix($0) }) { return true }
-        let exact = [
-            "view backups", "查看备份", "learn more", "了解更多", "了解详情",
-            "good response", "bad response", "copy response", "regenerate", "more actions",
-            "collapse", "expand", "collapsed", "expanded", "已收起", "已展开", "已折叠",
-            "copy", "复制", "复制回复", "重新生成", "更多",
-            "info", "info_outline",
-        ]
-        return exact.contains(folded) || exact.contains(trimmed)
-    }
-
     /// Gemini.app's signed-out window (`LOGIN_WINDOW_TITLE`, `LOGIN_WELCOME_MESSAGE`,
     /// `LOGIN_BUTTON_TITLE`, `CREATE_ACCOUNT_LINK_TITLE`). A real chat always has a composer.
     static func isSignInScreen(
@@ -281,12 +438,12 @@ enum GeminiUICatalog {
     ) -> Bool {
         if hasComposer { return false }
         let title = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if title == "gemini sign in" || title == "登录 gemini" { return true }
+        if signInWindowTitles.all.contains(title) { return true }
         let textSet = Set(texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
         let buttonSet = Set(buttons.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-        let hasWelcome = textSet.contains("welcome to gemini") || textSet.contains("欢迎使用 gemini")
-        let hasSignIn = buttonSet.contains("sign in") || buttonSet.contains("登录")
-        let hasCreate = buttonSet.contains("create account") || buttonSet.contains("创建账号")
+        let hasWelcome = signInWelcomeTexts.all.contains { textSet.contains($0) }
+        let hasSignIn = signInButtonLabels.all.contains { buttonSet.contains($0) }
+        let hasCreate = createAccountButtonLabels.all.contains { buttonSet.contains($0) }
         return (hasWelcome && hasSignIn) || (hasSignIn && hasCreate)
     }
 
@@ -348,20 +505,20 @@ enum GeminiUICatalog {
     }
 
     static func isNewChatLabel(_ text: String) -> Bool {
-        let exact: Set<String> = ["发起新对话", "New Chat", "New chat"]
+        let exact = Set(newChatLabels.all)
         return exact.contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     static func isNextModelTitle(_ text: String) -> Bool {
-        let exact: Set<String> = ["下一个模型", "Next Model"]
+        let exact = Set(nextModelTitles.all)
         return exact.contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     static func isModelSelector(description: String, help: String) -> Bool {
         let foldedDescription = description.lowercased()
         let foldedHelp = help.lowercased()
-        return foldedDescription.contains("选择模型") || foldedDescription.contains("select model")
-            || foldedHelp.contains("下一个模型") || foldedHelp.contains("next model")
+        return modelSelectorDescriptions.all.contains { foldedDescription.contains($0) }
+            || modelSelectorHelps.all.contains { foldedHelp.contains($0) }
     }
 
     static func stripModelSuffix(_ raw: String) -> String? {
@@ -382,64 +539,95 @@ enum GeminiUICatalog {
 
     static func isTaskModeComposer(_ description: String) -> Bool {
         let folded = description.lowercased()
-        return folded.contains("分配任务") || folded.contains("assign") || folded.contains("task")
+        return taskModeComposerTerms.all.contains { folded.contains($0) }
     }
 
     static func isComposerField(description: String, help: String) -> Bool {
         let folded = description.lowercased()
-        return description.contains("分配任务") || description.contains("接下来做什么") || description.contains("问问")
-            || folded.contains("assign") || folded.contains("ask") || folded.contains("what's next")
+        return composerDescriptionTerms.all.contains { folded.contains($0) }
             || help.contains("Gemini")
     }
 
     static func isFolderButton(identifier: String, description: String) -> Bool {
         if identifier == "ConnectedFolderNSMenu" || identifier.contains("ConnectedFolder") { return true }
-        return description == "文件夹" || description == "Folders" || description == "Folder"
+        return folderButtonDescriptions.all.contains(description)
     }
 
     static func isRemoveFolder(help: String, description: String) -> Bool {
-        help == "移除此选择" || help == "Remove this selection" || (description == "移除" && help.contains("选择"))
+        let cleanHelp = help.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDesc = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let foldedHelp = cleanHelp.lowercased()
+        let foldedDesc = cleanDesc.lowercased()
+        return removeFolderHelps.all.contains(cleanHelp)
+            || (cleanDesc == "移除" && cleanHelp.contains("选择"))
+            || (foldedDesc == "remove" && foldedHelp.contains("selection"))
+    }
+
+    static func isSendButton(identifier: String, title: String = "", description: String = "") -> Bool {
+        let foldedID = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if foldedID == "send_button" { return true }
+        if foldedID == "stop_button" { return false }
+        let cleanTitle = stripButtonShortcut(title).lowercased()
+        let cleanDesc = stripButtonShortcut(description).lowercased()
+        return sendButtonLabels.all.contains(cleanTitle) || sendButtonLabels.all.contains(cleanDesc)
+    }
+
+    static func isStopButton(identifier: String, title: String = "", description: String = "") -> Bool {
+        let foldedID = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if foldedID == "stop_button" { return true }
+        if foldedID == "send_button" { return false }
+        let cleanTitle = stripButtonShortcut(title).lowercased()
+        let cleanDesc = stripButtonShortcut(description).lowercased()
+        return stopButtonLabels.all.contains(cleanTitle) || stopButtonLabels.all.contains(cleanDesc)
+    }
+
+    static func isSidebarToggleTitle(_ text: String) -> Bool {
+        let trimmed = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        return sidebarToggleTitles.all.contains { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+    }
+
+    static func isSidebarExpandTitle(_ text: String) -> Bool {
+        let trimmed = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        return sidebarExpandTitles.all.contains { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+    }
+
+    static func isSidebarCollapseTitle(_ text: String) -> Bool {
+        let trimmed = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        return sidebarCollapseTitles.all.contains { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
     }
 
     static func isPasteMenuItem(identifier: String, title: String, description: String) -> Bool {
         if identifier.trimmingCharacters(in: .whitespacesAndNewlines) == "_NS:29" {
             return true
         }
-        let labels = ["paste", "粘贴"]
         let foldedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let foldedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return labels.contains(foldedTitle) || labels.contains(foldedDescription)
+        return pasteMenuLabels.all.contains(foldedTitle) || pasteMenuLabels.all.contains(foldedDescription)
     }
 
+    /// Matches the conversation context-menu Delete item per docs §4.6:
+    /// prefers `AXIdentifier == "performAction"` (also accepting empty or `"delete"`),
+    /// rejects known non-delete identifiers even if localized copy says Delete,
+    /// and matches exact localized `Delete`/`删除` title or description.
     static func isDeleteMenuItem(identifier: String = "", title: String, description: String = "") -> Bool {
-        _ = identifier
+        let foldedID = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !foldedID.isEmpty && foldedID != "performaction" && foldedID != "delete" {
+            return false
+        }
         let cleanTitle = stripUnicodeBidiFormatting(title).trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDesc = stripUnicodeBidiFormatting(description).trimmingCharacters(in: .whitespacesAndNewlines)
         let foldedTitle = cleanTitle.lowercased()
         let foldedDesc = cleanDesc.lowercased()
-        return foldedTitle == "delete" || cleanTitle == "删除"
-            || foldedDesc == "delete" || cleanDesc == "删除"
+        return deleteMenuLabels.all.contains(foldedTitle) || deleteMenuLabels.all.contains(foldedDesc)
     }
 
     static func isDeleteConfirmSheetTitle(_ text: String) -> Bool {
         let cleaned = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty { return false }
         let folded = cleaned.lowercased()
-        let english: Set<String> = [
-            "delete this chat?",
-            "delete this task?",
-            "delete chat?",
-            "delete task?",
-        ]
-        if english.contains(folded) { return true }
+        if deleteConfirmSheetTitles.en.contains(folded) { return true }
         let normalizedZh = cleaned.replacingOccurrences(of: "?", with: "？")
-        let chinese: Set<String> = [
-            "要删除此对话吗？",
-            "要删除此任务吗？",
-            "删除此对话？",
-            "删除此任务？",
-        ]
-        return chinese.contains(normalizedZh)
+        return deleteConfirmSheetTitles.zhHans.contains(normalizedZh)
     }
 
     static func isDeleteCancelButton(identifier: String, title: String, description: String) -> Bool {
@@ -449,8 +637,7 @@ enum GeminiUICatalog {
         }
         let cleanTitle = stripButtonShortcut(title).lowercased()
         let cleanDesc = stripButtonShortcut(description).lowercased()
-        return cleanTitle == "cancel" || cleanTitle == "取消"
-            || cleanDesc == "cancel" || cleanDesc == "取消"
+        return deleteCancelLabels.all.contains(cleanTitle) || deleteCancelLabels.all.contains(cleanDesc)
     }
 
     static func isDeleteConfirmButton(identifier: String, title: String, description: String) -> Bool {
@@ -463,29 +650,24 @@ enum GeminiUICatalog {
         }
         let cleanTitle = stripButtonShortcut(title).lowercased()
         let cleanDesc = stripButtonShortcut(description).lowercased()
-        return cleanTitle == "delete" || cleanTitle == "删除"
-            || cleanDesc == "delete" || cleanDesc == "删除"
+        return deleteConfirmLabels.all.contains(cleanTitle) || deleteConfirmLabels.all.contains(cleanDesc)
     }
 
     static func isAttachmentPreviewLabel(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let folded = trimmed.lowercased()
-        return folded == "preview attachment"
-            || folded.hasPrefix("preview attachment")
-            || trimmed == "预览附件"
-            || trimmed.hasPrefix("预览附件")
+        return attachmentPreviewLabels.all.contains { folded == $0 || folded.hasPrefix($0) }
     }
 
     static func isRemoveAttachmentLabel(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let folded = trimmed.lowercased()
-        return folded == "remove attachment" || trimmed == "移除附件"
+        let folded = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return removeAttachmentLabels.all.contains(folded)
     }
 
     static func rawActionHasRemoveAttachmentName(_ rawAction: String) -> Bool {
         for line in rawAction.split(whereSeparator: \.isNewline) {
             let lowered = String(line).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if lowered == "name:remove attachment" || lowered == "name:移除附件" {
+            if removeAttachmentLabels.all.contains(where: { lowered == "name:\($0)" }) {
                 return true
             }
         }
@@ -519,31 +701,12 @@ enum GeminiUICatalog {
 
     static func isCopyResponseLabel(_ text: String) -> Bool {
         let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return folded == "copy response"
-            || folded == "copy button"
-            || folded == "复制回复"
-            || folded == "复制回答"
+        return copyResponseLabels.all.contains(folded)
     }
 
     static func isAuxiliaryCopyLabel(_ text: String) -> Bool {
         let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return folded == "copy" || folded == "复制" || folded == "copy table" || folded == "复制表格"
-            || folded == "copy code" || folded == "复制代码"
-    }
-
-    static func isToolbarChrome(_ text: String) -> Bool {
-        let folded = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let labels = [
-            "good response", "bad response", "regenerate", "more actions", "copy response",
-            "thumb-up-unselected", "thumb-down-unselected", "重新生成", "更多",
-        ]
-        return labels.contains(folded)
-    }
-
-    static func isThoughtFold(_ value: String, expandedOnly: Bool = false) -> Bool {
-        let folded = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if expandedOnly { return folded == "expanded" || value == "已展开" }
-        return folded == "collapsed" || folded == "expanded" || value == "已折叠" || value == "已展开"
+        return auxiliaryCopyLabels.all.contains(folded)
     }
 
     /// A short single token such as `swift` or `python` painted above a code block.
