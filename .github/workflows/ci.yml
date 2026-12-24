@@ -53,6 +53,10 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         run: python3 scripts/render-packaging.py --self-test
 
+      - name: Test setup t3 script
+        if: steps.changes.outputs.code == 'true'
+        run: node --test scripts/test_setup_t3.mjs
+
   npm-smoke:
     name: npm smoke
     runs-on: macos-15
