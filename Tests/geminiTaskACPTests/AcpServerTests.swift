@@ -23,6 +23,8 @@ final class AcpServerTests {
         try testConcurrentModelSwitchForQueuedCrossSessionTurnUsesFreshStore()
         try testSetModelRejectsUnknownAndClearsUnavailableModelOnFailure()
         try testFailedTurnSyncsObservedModelAndEmptyRecentDBNotCached()
+        try testNanoBananaDBModelExcludedAndLegacySessionSanitized()
+        try testSessionNewStoresSanitizedModelMatchingClient()
         testAcpNegotiationAndPromptText()
         testPermissionDecision()
         testDoctorReportsSignedOutState()
@@ -307,24 +309,44 @@ final class AcpServerTests {
         XCTAssertEqual(ModelCatalog.availableNames(current: nil, environment: [:]), [])
         XCTAssertEqual(ModelCatalog.availableNames(current: "default", environment: [:]), [])
         XCTAssertEqual(ModelCatalog.availableNames(current: "Auto", environment: [:]), [])
+        // Picker models are authoritative and preserve picker order (ignoring badge fallback and non-switchable entries).
         XCTAssertEqual(
             ModelCatalog.availableNames(
                 current: "Neon",
-                recentDBModels: ["Helium", "Auto", "neon", "gpt-5"],
+                pickerModels: ["Helium", "Auto", "neon", "Neon", "gpt-5", "Carbon"],
                 badgeModels: ["Argon", "Helium"],
                 environment: [:]
             ),
-            ["Neon", "Helium", "Argon"]
+            ["Helium", "neon", "Carbon"]
         )
-        // Explicit GEMINI_TASK_ACP_MODELS overrides DB/badge discovery.
+        // Cold fallback when pickerModels is empty: live current + badgeModels.
         XCTAssertEqual(
             ModelCatalog.availableNames(
                 current: "Neon",
-                recentDBModels: ["IgnoredDB"],
+                pickerModels: [],
+                badgeModels: ["Argon", "Helium"],
+                environment: [:]
+            ),
+            ["Neon", "Argon", "Helium"]
+        )
+        // Explicit GEMINI_TASK_ACP_MODELS overrides picker/badge discovery.
+        XCTAssertEqual(
+            ModelCatalog.availableNames(
+                current: "Neon",
+                pickerModels: ["IgnoredPicker"],
                 badgeModels: ["IgnoredBadge"],
                 environment: ["GEMINI_TASK_ACP_MODELS": "Flash, Neon, flash, Auto, gpt-5"]
             ),
             ["Neon", "Flash"]
+        )
+        // Current is excluded from env override when not listed in GEMINI_TASK_ACP_MODELS.
+        XCTAssertEqual(
+            ModelCatalog.availableNames(
+                current: "OtherModel",
+                pickerModels: ["IgnoredPicker"],
+                environment: ["GEMINI_TASK_ACP_MODELS": "Flash, Neon"]
+            ),
+            ["Flash", "Neon"]
         )
         XCTAssertEqual(
             ModelCatalog.availableNames(current: nil, environment: ["GEMINI_TASK_ACP_MODELS": "Pro"]),
@@ -333,7 +355,7 @@ final class AcpServerTests {
         // Auto is displayed as currentValue / currentModelId but excluded from switchable options.
         let autoState = ModelCatalog.state(
             selected: "Auto",
-            recentDBModels: ["Neon", "Helium"],
+            pickerModels: ["Neon", "Helium"],
             environment: [:]
         )
         let autoOption = autoState.configOptions[0]
@@ -344,6 +366,15 @@ final class AcpServerTests {
         XCTAssertEqual(autoState.models["currentModelId"] as? String, "Auto")
         let autoAvailable = (autoState.models["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
         XCTAssertEqual(autoAvailable, ["Neon", "Helium"])
+        // Stale non-picker selected value is sanitized and never re-enters availableModels/currentModelId.
+        let sanitizedState = ModelCatalog.state(
+            selected: "Nano Banana 3",
+            pickerModels: ["Helium", "Neon", "Carbon"],
+            environment: [:]
+        )
+        XCTAssertEqual(sanitizedState.models["currentModelId"] as? String, "Helium")
+        let sanitizedAvailable = (sanitizedState.models["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+        XCTAssertEqual(sanitizedAvailable, ["Helium", "Neon", "Carbon"])
     }
 
     func testNewAndResumeDynamicDiscoveryWithoutPrewarm() throws {
@@ -366,7 +397,7 @@ final class AcpServerTests {
         ]) {
             let driver = MockAgentDriver()
             driver.setMockCurrentModel("Neon")
-            driver.setMockRecentModels(["Helium", "Neon"])
+            driver.setMockPickerModels(["Neon", "Helium"])
             let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
             let transport = RecordingTransport()
             let server = AcpSessionServer(
@@ -425,7 +456,7 @@ final class AcpServerTests {
             XCTAssertNil(store.get("sess_existing")?.requestedModel)
             XCTAssertEqual(driver.recordedSubmissions().count, 0)
 
-            // 3. session/set_config_option switches active model cleanly and records requestedModel.
+            // 3. session/set_config_option switches active model cleanly while preserving picker order.
             server.handle([
                 "jsonrpc": "2.0",
                 "id": 5,
@@ -433,8 +464,10 @@ final class AcpServerTests {
                 "params": ["sessionId": "sess_existing", "configId": "model", "value": "Helium"],
             ])
             let switched = transport.response(id: 5)
-            let switchedModels = ((switched?["result"] as? [String: Any])?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []
-            XCTAssertEqual(switchedModels.compactMap { $0["modelId"] as? String }, ["Helium", "Neon"])
+            let switchedModelsObj = (switched?["result"] as? [String: Any])?["models"] as? [String: Any]
+            XCTAssertEqual(switchedModelsObj?["currentModelId"] as? String, "Helium")
+            let switchedModels = switchedModelsObj?["availableModels"] as? [[String: Any]] ?? []
+            XCTAssertEqual(switchedModels.compactMap { $0["modelId"] as? String }, ["Neon", "Helium"])
             XCTAssertEqual(store.get("sess_existing")?.requestedModel, "Helium")
         }
     }
@@ -486,7 +519,7 @@ final class AcpServerTests {
             let switchedModels = switchedResult?["models"] as? [String: Any]
             XCTAssertEqual(switchedModels?["currentModelId"] as? String, "Argon")
             let switchedAvailable = (switchedModels?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
-            XCTAssertEqual(switchedAvailable, ["Argon", "Helium"])
+            XCTAssertEqual(switchedAvailable, ["Helium", "Argon"])
 
             // 3. session/resume prefers live AX over record.model, and falls back to record.model when AX is nil.
             driver.setMockCurrentModel(nil)
@@ -556,19 +589,20 @@ final class AcpServerTests {
         XCTAssertEqual(avail2, [])
         XCTAssertFalse(avail2.contains("StaleSessionOnlyModel"))
 
-        // 2. session/new falls back to global DB latest model when AX is nil.
+        // 2. Global DB latest is NOT used as fallback when AX/picker/badge/env are empty -> stays "default".
         driver.setMockLatestModel("Helium", forChatUUID: nil)
         server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
         let r3 = transport.response(id: 3)?["result"] as? [String: Any]
-        XCTAssertEqual((r3?["models"] as? [String: Any])?["currentModelId"] as? String, "Helium")
+        XCTAssertEqual((r3?["models"] as? [String: Any])?["currentModelId"] as? String, "default")
 
         // 3. session/new prefers read-only AX over DB global latest.
         driver.setMockCurrentModel("Neon")
+        driver.setMockPickerModels(["Neon", "Helium", "Argon"])
         server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
         let r4 = transport.response(id: 4)?["result"] as? [String: Any]
         XCTAssertEqual((r4?["models"] as? [String: Any])?["currentModelId"] as? String, "Neon")
 
-        // 4. session/new prefers explicit model param over AX and sets requestedModel.
+        // 4. session/new prefers explicit model param (in picker catalog) over AX and sets requestedModel.
         server.handle(["jsonrpc": "2.0", "id": 5, "method": "session/new", "params": ["cwd": cwd.path, "model": "Argon", "mcpServers": []]])
         let r5 = transport.response(id: 5)?["result"] as? [String: Any]
         let s5 = r5?["sessionId"] as? String ?? ""
@@ -592,13 +626,13 @@ final class AcpServerTests {
         let r6 = transport.response(id: 6)?["result"] as? [String: Any]
         XCTAssertEqual((r6?["models"] as? [String: Any])?["currentModelId"] as? String, "Auto")
 
-        // When chat DB has no model and AX is nil, resume keeps record.model without hardcoding.
+        // When chat DB has no model and AX is nil, stale record.model not in picker sanitizes to first picker model.
         driver.setMockLatestModel(nil, forChatUUID: "chat_legacy")
         driver.setMockCurrentModel(nil)
         store.mutate("sess_legacy") { $0.model = "LegacyModel" }
         server.handle(["jsonrpc": "2.0", "id": 7, "method": "session/resume", "params": ["sessionId": "sess_legacy"]])
         let r7 = transport.response(id: 7)?["result"] as? [String: Any]
-        XCTAssertEqual((r7?["models"] as? [String: Any])?["currentModelId"] as? String, "LegacyModel")
+        XCTAssertEqual((r7?["models"] as? [String: Any])?["currentModelId"] as? String, "Neon")
         XCTAssertNil(store.get("sess_legacy")?.requestedModel)
     }
 
@@ -625,7 +659,7 @@ final class AcpServerTests {
         ]
         let driver = MockAgentDriver()
         driver.setMockCurrentModel("Neon")
-        driver.setMockRecentModels(["Neon", "Helium"])
+        driver.setMockPickerModels(["Neon", "Helium"])
         let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
         let transport = RecordingTransport()
         let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
@@ -666,7 +700,7 @@ final class AcpServerTests {
             var submittedModels: [String] = []
             func health() -> EnvironmentReport { EnvironmentReport() }
             func currentModelName() -> String? { "Neon" }
-            func recentModelNames(limit: Int) -> [String] { ["Neon", "Helium"] }
+            func pickerModelNames(allowProbe: Bool) -> [String] { ["Neon", "Helium"] }
             func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
                 submittedModels.append(model)
                 throw DriverError(message: "submit failed")
@@ -706,7 +740,7 @@ final class AcpServerTests {
             func health() -> EnvironmentReport { EnvironmentReport() }
             func currentModelName() -> String? { "Neon" }
             func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? { dbModel }
-            func recentModelNames(limit: Int) -> [String] { ["Neon", "Helium"] }
+            func pickerModelNames(allowProbe: Bool) -> [String] { ["Neon", "Helium"] }
             func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
                 existingChatUUID.isEmpty ? "chat-sync-1" : existingChatUUID
             }
@@ -790,7 +824,7 @@ final class AcpServerTests {
                 // Earlier assistant row has valid Neon, but the newest row has no valid model.
                 return allowFallback ? "Neon" : nil
             }
-            func recentModelNames(limit: Int) -> [String] { ["Helium", "Neon"] }
+            func pickerModelNames(allowProbe: Bool) -> [String] { ["Helium", "Neon"] }
             func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
                 existingChatUUID.isEmpty ? "chat-strict-1" : existingChatUUID
             }
@@ -890,7 +924,7 @@ final class AcpServerTests {
             XCTAssertNil(store.get(sid)?.requestedModel)
         }
 
-        // When AX is nil, external ID still falls back to global DB latest model.
+        // When AX is nil, external ID does NOT fall back to global DB latest; falls back to "default".
         driver.setMockCurrentModel(nil)
         server.handle([
             "jsonrpc": "2.0",
@@ -900,7 +934,7 @@ final class AcpServerTests {
         ])
         let dbResult = transport.response(id: 20)?["result"] as? [String: Any]
         let dbSid = dbResult?["sessionId"] as? String ?? ""
-        XCTAssertEqual((dbResult?["models"] as? [String: Any])?["currentModelId"] as? String, "Helium")
+        XCTAssertEqual((dbResult?["models"] as? [String: Any])?["currentModelId"] as? String, "default")
         XCTAssertNil(store.get(dbSid)?.requestedModel)
     }
 
@@ -929,7 +963,7 @@ final class AcpServerTests {
             turnCount: 1
         ))
 
-        // 1. chat DB, AX, record.model all unavailable -> falls back to global DB latest.
+        // 1. chat DB, AX, record.model all unavailable -> global DB latest is NOT used; falls back to "default".
         driver.setMockLatestModel("Helium", forChatUUID: nil)
         let baseEnv = [
             "GEMINI_TASK_ACP_PLIST": plist.path,
@@ -940,7 +974,7 @@ final class AcpServerTests {
         s1.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
         s1.handle(["jsonrpc": "2.0", "id": 2, "method": "session/resume", "params": ["sessionId": "sess_chain"]])
         let r1 = t1.response(id: 2)?["result"] as? [String: Any]
-        XCTAssertEqual((r1?["models"] as? [String: Any])?["currentModelId"] as? String, "Helium")
+        XCTAssertEqual((r1?["models"] as? [String: Any])?["currentModelId"] as? String, "default")
         XCTAssertNil(store.get("sess_chain")?.requestedModel)
 
         // 2. Global DB also unavailable and record.model invalid -> falls back to GEMINI_TASK_ACP_MODELS first entry.
@@ -990,7 +1024,7 @@ final class AcpServerTests {
             func health() -> EnvironmentReport { EnvironmentReport() }
             func currentModelName() -> String? { "Neon" }
             func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? { "Neon" }
-            func recentModelNames(limit: Int) -> [String] { ["Neon", "Helium", "Argon"] }
+            func pickerModelNames(allowProbe: Bool) -> [String] { ["Neon", "Helium", "Argon"] }
             func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
                 lock.lock()
                 submitted.append(model)
@@ -1087,7 +1121,7 @@ final class AcpServerTests {
             func health() -> EnvironmentReport { EnvironmentReport() }
             func currentModelName() -> String? { "Neon" }
             func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? { nil }
-            func recentModelNames(limit: Int) -> [String] { ["Neon", "Helium", "Argon"] }
+            func pickerModelNames(allowProbe: Bool) -> [String] { ["Neon", "Helium", "Argon"] }
             func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
                 lock.lock()
                 let assignedChat: String
@@ -1188,7 +1222,7 @@ final class AcpServerTests {
         // 1. set_config_option / set_model reject models outside switchable candidates.
         let mockDriver = MockAgentDriver()
         mockDriver.setMockCurrentModel("Neon")
-        mockDriver.setMockRecentModels(["Neon", "Helium"])
+        mockDriver.setMockPickerModels(["Neon", "Helium"])
         let store1 = SessionStore(directory: root.appendingPathComponent("state1"), environment: [:])
         let transport1 = RecordingTransport()
         let server1 = AcpSessionServer(driver: mockDriver, sessions: store1, mock: false, transport: transport1, environment: env)
@@ -1219,7 +1253,7 @@ final class AcpServerTests {
             var onSubmit: (() -> Void)?
             func health() -> EnvironmentReport { EnvironmentReport() }
             func currentModelName() -> String? { "Neon" }
-            func recentModelNames(limit: Int) -> [String] { ["Neon", "RetiredX", "Helium"] }
+            func pickerModelNames(allowProbe: Bool) -> [String] { ["Neon", "RetiredX", "Helium"] }
             func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
                 onSubmit?()
                 throw DriverError(message: "找不到模型选项 \(model)", unavailableModel: true)
@@ -1274,14 +1308,14 @@ final class AcpServerTests {
 
         final class DynamicDBDriver: AgentDriver {
             let pollInterval: TimeInterval = 0.02
-            var recentModels: [String] = []
+            var pickerModels: [String] = []
             var observedDBModel: String? = "Helium"
             func health() -> EnvironmentReport { EnvironmentReport() }
             func currentModelName() -> String? { "Neon" }
             func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? {
                 chatUUID == "chat-fail-sync" ? observedDBModel : nil
             }
-            func recentModelNames(limit: Int) -> [String] { recentModels }
+            func pickerModelNames(allowProbe: Bool) -> [String] { pickerModels }
             func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
                 "chat-fail-sync"
             }
@@ -1304,20 +1338,20 @@ final class AcpServerTests {
         let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
         server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
 
-        // 1. Empty recentDBModels (e.g. Keychain locked) must NOT be cached for 10s.
+        // 1. Empty picker models fall back to live current; once populated, picker models are authoritative.
         server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
         let r2 = transport.response(id: 2)?["result"] as? [String: Any]
         let sid = r2?["sessionId"] as? String ?? ""
         let availLocked = ((r2?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
         XCTAssertEqual(availLocked, ["Neon"])
 
-        driver.recentModels = ["Helium", "Argon"]
+        driver.pickerModels = ["Helium", "Argon"]
         server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
         let r3 = transport.response(id: 3)?["result"] as? [String: Any]
         let availUnlocked = ((r3?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
-        XCTAssertEqual(availUnlocked, ["Neon", "Helium", "Argon"])
+        XCTAssertEqual(availUnlocked, ["Helium", "Argon"])
 
-        // 2. Failed turn with known chatUUID still syncs observed DB model and emits config_option_update.
+        // 2. Failed turn with known chatUUID still syncs valid observed DB model and emits config_option_update.
         server.handle([
             "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
             "params": ["sessionId": sid, "prompt": [["type": "text", "text": "fail turn"]]],
@@ -1330,6 +1364,134 @@ final class AcpServerTests {
             return update?["sessionUpdate"] as? String == "config_option_update"
         }
         XCTAssertEqual(configUpdates.count, 1)
+    }
+
+    func testNanoBananaDBModelExcludedAndLegacySessionSanitized() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-nano-banana-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
+        ]
+        let driver = MockAgentDriver()
+        driver.setMockCurrentModel("Helium")
+        driver.setMockPickerModels(["Helium", "Neon", "Carbon"])
+        driver.setMockRecentModels(["Nano Banana 3", "Helium", "Neon"])
+        driver.setMockLatestModel("Nano Banana 3", forChatUUID: nil)
+        driver.setMockLatestModel("Nano Banana 3", forChatUUID: "chat_legacy_nb")
+
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+
+        // 1. session/new excludes DB-observed "Nano Banana 3" and preserves picker order.
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": ["cwd": cwd.path, "model": "Nano Banana 3", "mcpServers": []],
+        ])
+        let r2 = transport.response(id: 2)?["result"] as? [String: Any]
+        let sid = r2?["sessionId"] as? String ?? ""
+        let avail2 = ((r2?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+        XCTAssertEqual(avail2, ["Helium", "Neon", "Carbon"])
+        XCTAssertFalse(avail2.contains("Nano Banana 3"))
+        XCTAssertEqual((r2?["models"] as? [String: Any])?["currentModelId"] as? String, "Helium")
+        XCTAssertEqual(store.get(sid)?.model, "Helium")
+        XCTAssertNil(store.get(sid)?.requestedModel)
+
+        // 2. set_model / set_config_option reject "Nano Banana 3".
+        server.handle([
+            "jsonrpc": "2.0", "id": 3, "method": "session/set_model",
+            "params": ["sessionId": sid, "modelId": "Nano Banana 3"],
+        ])
+        XCTAssertEqual((transport.response(id: 3)?["error"] as? [String: Any])?["code"] as? Int, -32602)
+        server.handle([
+            "jsonrpc": "2.0", "id": 4, "method": "session/set_config_option",
+            "params": ["sessionId": sid, "configId": "model", "value": "Nano Banana 3"],
+        ])
+        XCTAssertEqual((transport.response(id: 4)?["error"] as? [String: Any])?["code"] as? Int, -32602)
+
+        // 3. Legacy persisted session with model "Nano Banana 3" is sanitized on session/resume.
+        store.upsert(SessionRecord(
+            sessionId: "sess_legacy_nb",
+            chatUUID: "chat_legacy_nb",
+            cwd: FolderAuthResolver.canonical(cwd.path),
+            mountDir: nil,
+            model: "Nano Banana 3",
+            requestedModel: "Nano Banana 3",
+            title: "Legacy NB",
+            createdAt: 1,
+            updatedAt: 1,
+            turnCount: 1
+        ))
+        driver.setMockCurrentModel(nil)
+        server.handle([
+            "jsonrpc": "2.0", "id": 5, "method": "session/resume",
+            "params": ["sessionId": "sess_legacy_nb"],
+        ])
+        let r5 = transport.response(id: 5)?["result"] as? [String: Any]
+        let avail5 = ((r5?["models"] as? [String: Any])?["availableModels"] as? [[String: Any]] ?? []).compactMap { $0["modelId"] as? String }
+        XCTAssertEqual(avail5, ["Helium", "Neon", "Carbon"])
+        XCTAssertEqual((r5?["models"] as? [String: Any])?["currentModelId"] as? String, "Helium")
+        XCTAssertEqual(store.get("sess_legacy_nb")?.model, "Helium")
+        XCTAssertNil(store.get("sess_legacy_nb")?.requestedModel)
+
+        // 4. Post-turn DB sync returning "Nano Banana 3" is ignored (no store overwrite, no config_option_update).
+        server.handle([
+            "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+            "params": ["sessionId": "sess_legacy_nb", "prompt": [["type": "text", "text": "hello"]]],
+        ])
+        XCTAssertEqual((transport.waitForResponse(id: 6, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        XCTAssertEqual(store.get("sess_legacy_nb")?.model, "Helium")
+        let nbUpdates = transport.recordedUpdates().filter { item in
+            let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]
+            return update?["sessionUpdate"] as? String == "config_option_update"
+        }
+        XCTAssertEqual(nbUpdates.count, 0)
+    }
+
+    func testSessionNewStoresSanitizedModelMatchingClient() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-sanitize-new-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        let env = [
+            "GEMINI_TASK_ACP_PLIST": plist.path,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+        ]
+        let driver = MockAgentDriver()
+        // Live AX model is not yet in the picker list (fresh process, stale disk cache), and the
+        // explicit model is unknown to the picker. The persisted record.model must equal the
+        // sanitized value returned to the client as currentModelId.
+        driver.setMockCurrentModel("Carbon")
+        driver.setMockPickerModels(["Helium", "Neon"])
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: store, mock: false, transport: transport, environment: env)
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": ["cwd": cwd.path, "model": "Nano Banana 3", "mcpServers": []],
+        ])
+        let r2 = transport.response(id: 2)?["result"] as? [String: Any]
+        let sid = r2?["sessionId"] as? String ?? ""
+        let currentModelId = (r2?["models"] as? [String: Any])?["currentModelId"] as? String
+        XCTAssertEqual(currentModelId, "Helium")
+        XCTAssertEqual(store.get(sid)?.model, currentModelId)
+        XCTAssertNil(store.get(sid)?.requestedModel)
     }
 
     func testAcpNegotiationAndPromptText() {

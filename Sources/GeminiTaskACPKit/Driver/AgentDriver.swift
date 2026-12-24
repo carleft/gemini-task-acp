@@ -12,6 +12,8 @@ protocol AgentDriver: AnyObject {
     func latestModelName(chatUUID: String?, allowFallback: Bool) -> String?
     /// Non-interactive DB lookup of deduplicated recent switchable assistant model names.
     func recentModelNames(limit: Int) -> [String]
+    /// Switchable model names discovered from Gemini.app's Task-mode model picker (cached/probed).
+    func pickerModelNames(allowProbe: Bool) -> [String]
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String, attachments: [PromptAttachment]) throws -> String
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String, attachments: [PromptAttachment], shouldCancel: (() -> Bool)?) throws -> String
@@ -68,6 +70,11 @@ extension AgentDriver {
 
     func recentModelNames(limit: Int) -> [String] {
         _ = limit
+        return []
+    }
+
+    func pickerModelNames(allowProbe: Bool) -> [String] {
+        _ = allowProbe
         return []
     }
 

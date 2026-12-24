@@ -1820,7 +1820,7 @@ final class ChatHistoryCleanupTests {
             clientKind: .t3Delegated
         ))
         let driver = MockAgentDriver()
-        driver.setMockRecentModels(["Neon", "Helium"])
+        driver.setMockPickerModels(["Neon", "Helium"])
         let transport = RecordingTransport()
         let server = AcpSessionServer(
             driver: driver,

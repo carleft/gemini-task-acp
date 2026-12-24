@@ -568,31 +568,36 @@ extension LiveGeminiAXDriver {
                 return
             }
         }
-        let initialSeen = uiCurrent ?? ""
+        guard inTaskMode(window) else {
+            throw DriverError(message: "Cannot switch models: Gemini.app is not in Task mode")
+        }
+        guard !signInScreenVisible(application: application, window: window) else {
+            throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
+        }
+        let initialSeen = ModelNameNormalizer.normalizeRaw(uiCurrent ?? "")
+        guard !initialSeen.isEmpty else {
+            throw DriverError(message: "Cannot read current model before cycling; aborting Next Model switch.")
+        }
         guard axAttr(application, kAXMenuBarAttribute) != nil else {
             throw DriverError(message: "No menu bar available to switch models")
         }
         guard let next = nextModelMenuItem(application: application) else {
             throw DriverError(message: "\"Next Model\" menu item not found")
         }
-        var seen = initialSeen
+        var before = initialSeen
+        var cycleCapture = PickerCycleCapture(initial: initialSeen)
         for _ in 0..<8 {
-            preservingFocus("selectModelIfNeeded", settleMs: 60) {
-                _ = axPress(next)
+            guard let seen = stepNextModelLocked(
+                application: application,
+                nextItem: next,
+                before: before,
+                focusOp: "selectModelIfNeeded"
+            ) else {
+                break
             }
-            cache.cachedModelName = nil
-            cache.composer = nil
-            cache.composerContainer = nil
-            cache.contentContainer = nil
-            var updated = seen
-            _ = waitUntil(1.2, intervalUs: 25_000) {
-                guard let win = self.cache.window ?? GeminiAX.mainWindow(in: application),
-                      let name = self.readModelName(window: win),
-                      !name.isEmpty else { return false }
-                updated = name
-                return name != seen
-            }
-            seen = updated
+            before = seen
+            invalidateCycleCacheIfModelExpandedLocked(seen)
+            let step = cycleCapture.observe(seen)
             if ModelCatalog.modelMatches(seen, target) {
                 cache.cachedModelName = seen
                 cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
@@ -600,12 +605,23 @@ extension LiveGeminiAXDriver {
                 cache.composerContainer = nil
                 return
             }
-            if !initialSeen.isEmpty && seen == initialSeen { break }
+            if case .closedCycle(let ring, let returnedToInitial) = step {
+                recordPickerModels(ring, source: .cycle)
+                if !returnedToInitial {
+                    StderrLog.write(
+                        "selectModelIfNeeded cycle initial=\(initialSeen) unreachable_not_restored ring=\(ring.joined(separator: ","))"
+                    )
+                }
+                break
+            }
+        }
+        if cycleCapture.shouldInvalidateOnFailure {
+            invalidatePickerCache(preserveFreshCycle: true)
         }
         throw DriverError(
-            message: "Model \"\(target)\" is not in the model picker; current model is \"\(seen)\"",
+            message: "Model \"\(target)\" is not in the model picker; current model is \"\(before)\"",
             unavailableModel: true,
-            kind: .modelUnavailable(requested: target, current: seen)
+            kind: .modelUnavailable(requested: target, current: before)
         )
     }
     static let modelLabelAttributes: CFArray = [
@@ -621,7 +637,11 @@ extension LiveGeminiAXDriver {
             values?[1] as? String ?? "",
             values?[2] as? String ?? "",
         ].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
-        return GeminiUICatalog.stripModelSuffix(raw)
+        let parsed = GeminiUICatalog.stripModelSuffix(raw)
+        if let parsed {
+            markPickerCacheStaleIfUnknownModel(parsed)
+        }
+        return parsed
     }
     func modelButton(_ window: AXUIElement) -> AXUIElement? {
         let content = cachedContentContainer(in: window)

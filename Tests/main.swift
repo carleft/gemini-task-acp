@@ -30,6 +30,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("ErrorLocalization", { try ErrorLocalizationTests().runAll() }),
     ("PermissionCancel", { try PermissionCancelTests().runAll() }),
     ("AXProcessLock", { try AXProcessLockTests().runAll() }),
+    ("ModelPickerCache", { try ModelPickerCacheTests().runAll() }),
     ("EnvironmentReportVersion", { try EnvironmentReportVersionTests().runAll() }),
 ]
 

@@ -94,6 +94,49 @@ enum ModelNameNormalizer {
         return true
     }
 
+    /// Known non-model control labels that may appear in popover buttons (e.g. `"Thinking level"`).
+    private static let nonModelControls: Set<String> = [
+        "thinking level",
+        "thinking",
+        "model",
+        "models",
+        "settings",
+        "close",
+        "cancel",
+        "back",
+        "help",
+        "思考等级",
+        "思考程度",
+    ]
+
+    /// Parses a model name from a Gemini Task-mode picker popover button.
+    /// - Requires a `"<subtitle>, <ModelName>"` separator (splitting on the last ASCII `,` or full-width `，`).
+    /// - Uses `description` when non-empty and falls back to `title` only when `description` is empty.
+    /// - Rejects `"Auto"`, `"Thinking level"`, `"default"`, external IDs, and any no-comma label.
+    static func parsePickerOptionName(description: String, title: String = "") -> String? {
+        let cleanedDesc = sanitize(description)
+        let source = cleanedDesc.isEmpty ? sanitize(title) : cleanedDesc
+        guard let commaIndex = lastCommaIndex(in: source) else { return nil }
+        let afterComma = source[source.index(after: commaIndex)...]
+        let candidate = afterComma.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = normalizeRaw(candidate)
+        guard isSwitchable(normalized) else { return nil }
+        guard !nonModelControls.contains(normalized.lowercased()) else { return nil }
+        return normalized
+    }
+
+    private static func lastCommaIndex(in text: String) -> String.Index? {
+        var idx = text.endIndex
+        while idx > text.startIndex {
+            idx = text.index(before: idx)
+            let ch = text[idx]
+            if ch == "," || ch == "，" {
+                return idx
+            }
+        }
+        return nil
+    }
+
     /// Valid as a switchable Gemini picker option (excludes empty, `"default"`, `"Auto"`, external IDs).
     static func isSwitchable(_ raw: String) -> Bool {
         let normalized = normalizeRaw(raw)
