@@ -22,6 +22,8 @@ runSection("ImageInputAndPromptGuard") { try ImageInputAndPromptGuardTests().run
 runSection("ReduceAXOperations") { try ReduceAXOperationsTests().runAll() }
 runSection("ChatHistoryCleanup") { try ChatHistoryCleanupTests().runAll() }
 runSection("AXSelfHeal") { try AXSelfHealTests().runAll() }
+runSection("L10n") { try L10nTests().runAll() }
+runSection("CliLocalization") { try CliLocalizationTests().runAll() }
 
 if TestLog.failures > 0 {
     FileHandle.standardError.write(Data("\(TestLog.failures) assertion(s) failed\n".utf8))

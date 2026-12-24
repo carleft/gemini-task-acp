@@ -9,7 +9,7 @@ public enum GeminiTaskACPCLI {
         }
         switch args[0] {
         case "--help", "-h":
-            FileHandle.standardOutput.write(Data(helpText.utf8))
+            FileHandle.standardOutput.write(Data(helpText().utf8))
             return 0
         case "--version", "-v", "-V":
             FileHandle.standardOutput.write(Data((Product.cliVersionLine + "\n").utf8))
@@ -22,31 +22,14 @@ public enum GeminiTaskACPCLI {
             return GCChatsCommand.run(Array(args.dropFirst()))
         default:
             StderrLog.write(
-                "Unknown command '\(args[0])'. Run '\(Product.name) --help' for usage.",
+                L10n.cliUnknownCommand(args[0], productName: Product.name),
                 prefixed: false
             )
             return 2
         }
     }
+
+    static func helpText(locale: AppLocale = L10n.current) -> String {
+        L10n.cliHelpText(productName: Product.name, versionLine: Product.cliVersionLine, locale: locale)
+    }
 }
-
-private let helpText = """
-\(Product.cliVersionLine)
-macOS ACP v1 stdio server for local Gemini.app (Task mode).
-
-Usage:
-  \(Product.name)                     Start the ACP v1 stdio server (default)
-  \(Product.name) <command> [options]
-
-Commands:
-  doctor [--json] [--check-decrypt]   Check Accessibility, Gemini.app, store, and cleanup status
-  gc-chats [--apply] [options]        Preview or clean up expired/orphan Gemini sessions (dry-run by default)
-
-Options:
-  -h, --help                          Show this help message
-  -v, -V, --version                   Print version information
-
-Run '\(Product.name) <command> --help' for command-specific options.
-Exit codes: 0 success, 1 runtime/check failure, 2 invalid arguments.
-
-"""

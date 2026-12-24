@@ -57,57 +57,41 @@ struct GCChatsSummary: Equatable {
         ]
     }
 
-    func text() -> String {
-        let modeLabel = apply ? "apply" : "dry-run（仅预览，未修改）"
-        let scopeLabel = scope == "all" ? "all" : "delegated-only"
-        var lines = [
-            "\(Product.name) gc-chats [\(modeLabel)]",
-            "范围: \(scopeLabel)  最小年龄: \(olderThanSeconds)s  会话总数: \(totalSessions)",
-        ]
-        if apply {
-            lines.append(
-                "已清理空壳: \(deletedShellCount)/\(emptyShellCount)  已同步清理失效记录: \(deletedStaleRegistryCount)/\(staleRegistryCount)  已删对话: \(deletedChatCount)/\(liveChatCount)  失败: \(failedCount)"
-            )
-        } else {
-            lines.append(
-                "可清理空壳: \(emptyShellCount)  DB 已消失可清记录: \(staleRegistryCount)  待删对话: \(liveChatCount)  失败: \(failedCount)"
-            )
-        }
-        lines.append(
-            "跳过: 未达 --older-than 阈值 \(skippedRecentCount)  未标记旧记录 \(skippedUntaggedCount)  非子任务 \(skippedNonDelegatedCount)"
+    func text(locale: AppLocale = L10n.current) -> String {
+        L10n.gcChatsSummaryText(
+            productName: Product.name,
+            apply: apply,
+            scope: scope,
+            olderThanSeconds: olderThanSeconds,
+            totalSessions: totalSessions,
+            emptyShellCount: emptyShellCount,
+            staleRegistryCount: staleRegistryCount,
+            liveChatCount: liveChatCount,
+            deletedShellCount: deletedShellCount,
+            deletedStaleRegistryCount: deletedStaleRegistryCount,
+            deletedChatCount: deletedChatCount,
+            failedCount: failedCount,
+            skippedRecentCount: skippedRecentCount,
+            skippedUntaggedCount: skippedUntaggedCount,
+            skippedNonDelegatedCount: skippedNonDelegatedCount,
+            locale: locale
         )
-        if !apply && (emptyShellCount > 0 || staleRegistryCount > 0 || liveChatCount > 0) {
-            lines.append("提示: 确认无误后附加 --apply 执行清理。")
-        }
-        return lines.joined(separator: "\n")
     }
 }
 
 enum GCChatsCommand {
-    static let helpText = """
-    Usage: \(Product.name) gc-chats [--apply] [--delegated-only|--all] [--older-than <seconds>] [--json]
+    static func helpText(locale: AppLocale = L10n.current) -> String {
+        L10n.gcChatsHelpText(productName: Product.name, locale: locale)
+    }
 
-    Clean up expired empty-shell records and orphan Gemini conversations in sessions.json.
-    Runs in dry-run mode (preview only) by default and targets only empty shells and
-    explicitly marked delegated conversations. Closed records with closedAt are exempt
-    from --older-than.
-
-    Options:
-      --apply                  Execute cleanup
-      --delegated-only         Clean only empty shells and delegated conversations (default)
-      --all                    Clean all expired or closed pending-deletion records
-                               (including main and untagged legacy records)
-      --older-than <seconds>   Minimum record age (default: GEMINI_TASK_ACP_GC_MIN_AGE or 3600;
-                               closed pending-deletion records are exempt)
-      --json                   Output JSON
-      -h, --help               Show this help message
-
-    Exit codes: 0 success (including --help), 1 deletion or DB read failure, 2 invalid arguments.
-    """
+    static var helpText: String {
+        helpText(locale: L10n.current)
+    }
 
     static func run(_ arguments: [String]) -> Int32 {
+        let locale = L10n.current
         if arguments.contains("--help") || arguments.contains("-h") {
-            FileHandle.standardOutput.write(Data((helpText + "\n").utf8))
+            FileHandle.standardOutput.write(Data((helpText(locale: locale) + "\n").utf8))
             return 0
         }
         let environment = ProcessInfo.processInfo.environment
@@ -124,7 +108,7 @@ enum GCChatsCommand {
                 guard let exists = try chatStore.withReader({ reader in
                     try reader.chatExists(chatUUID: chatUUID)
                 }) else {
-                    throw DriverError(message: "无法只读打开 ChatInfo2.store")
+                    throw DriverError(message: "cannot open ChatInfo2.store read-only")
                 }
                 return exists
             },
@@ -133,13 +117,15 @@ enum GCChatsCommand {
                 driver.releaseSession(chatUUID: chatUUID)
                 return deleted
             },
+            locale: locale,
             writeStdout: { FileHandle.standardOutput.write($0) }
         )
     }
 
     static func parseArguments(
         _ arguments: [String],
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        locale: AppLocale = L10n.current
     ) -> Result<GCChatsOptions, GCChatsParseError> {
         var options = GCChatsOptions(olderThan: RuntimeConfig.gcMinAge(environment: environment))
         var sawDelegatedOnly = false
@@ -167,7 +153,7 @@ enum GCChatsCommand {
                       seconds.isFinite,
                       seconds >= 0
                 else {
-                    return .failure(GCChatsParseError("--older-than 需要一个非负秒数"))
+                    return .failure(GCChatsParseError(L10n.gcChatsErrorOlderThan(locale: locale)))
                 }
                 options.olderThan = seconds
                 index += 1
@@ -175,17 +161,17 @@ enum GCChatsCommand {
                 if arg.hasPrefix("--older-than=") {
                     let raw = String(arg.dropFirst("--older-than=".count))
                     guard let seconds = Double(raw), seconds.isFinite, seconds >= 0 else {
-                        return .failure(GCChatsParseError("--older-than 需要一个非负秒数"))
+                        return .failure(GCChatsParseError(L10n.gcChatsErrorOlderThan(locale: locale)))
                     }
                     options.olderThan = seconds
                 } else {
-                    return .failure(GCChatsParseError("无法识别的参数 \(arg)"))
+                    return .failure(GCChatsParseError(L10n.gcChatsErrorUnknownArg(arg, locale: locale)))
                 }
             }
             index += 1
         }
         if sawDelegatedOnly && sawAll {
-            return .failure(GCChatsParseError("--delegated-only 与 --all 不能同时指定"))
+            return .failure(GCChatsParseError(L10n.gcChatsErrorScopeConflict(locale: locale)))
         }
         return .success(options)
     }
@@ -310,7 +296,7 @@ enum GCChatsCommand {
             case .failure(let error):
                 summary.failedCount += 1
                 StderrLog.write(
-                    "gc-chats: 读取 ChatInfo2.store 失败，跳过删除 sessionId=\(record.sessionId) chatUUID=\(chatUUID) err=\(error)"
+                    "gc-chats: failed to read ChatInfo2.store; skipping delete sessionId=\(record.sessionId) chatUUID=\(chatUUID) err=\(error)"
                 )
             case .success(false):
                 summary.staleRegistryCount += 1
@@ -336,7 +322,7 @@ enum GCChatsCommand {
                         } else {
                             summary.failedCount += 1
                             StderrLog.write(
-                                "gc-chats: 删除对话失败，保留记录供下次重试 sessionId=\(record.sessionId) chatUUID=\(chatUUID)"
+                                "gc-chats: failed to delete conversation; keeping record for retry sessionId=\(record.sessionId) chatUUID=\(chatUUID)"
                             )
                         }
                     }
@@ -357,10 +343,11 @@ enum GCChatsCommand {
         now: TimeInterval = Date().timeIntervalSince1970,
         chatExists: (String) throws -> Bool,
         deleteChat: (String) -> Bool,
+        locale: AppLocale = L10n.current,
         writeStdout: (Data) -> Void
     ) -> Int32 {
         let options: GCChatsOptions
-        switch parseArguments(arguments, environment: environment) {
+        switch parseArguments(arguments, environment: environment, locale: locale) {
         case .failure(let error):
             StderrLog.write(error.description, prefixed: false)
             return 2
@@ -369,7 +356,7 @@ enum GCChatsCommand {
         }
 
         if options.help {
-            writeStdout(Data((helpText + "\n").utf8))
+            writeStdout(Data((helpText(locale: locale) + "\n").utf8))
             return 0
         }
 
@@ -386,13 +373,13 @@ enum GCChatsCommand {
                 withJSONObject: summary.jsonObject(),
                 options: [.prettyPrinted, .withoutEscapingSlashes]
             ) else {
-                StderrLog.write("gc-chats 无法编码")
+                StderrLog.write("gc-chats failed to encode summary")
                 return 1
             }
             writeStdout(data)
             writeStdout(Data("\n".utf8))
         } else {
-            writeStdout(Data((summary.text() + "\n").utf8))
+            writeStdout(Data((summary.text(locale: locale) + "\n").utf8))
         }
 
         return summary.failedCount == 0 ? 0 : 1

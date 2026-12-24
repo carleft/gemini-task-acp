@@ -1,0 +1,456 @@
+import Foundation
+
+extension L10n {
+    // MARK: - Display width (CJK/fullwidth = 2, combining/format/control = 0, other = 1)
+
+    static func displayWidth(_ text: String) -> Int {
+        var width = 0
+        for scalar in text.unicodeScalars {
+            width += scalarDisplayWidth(scalar)
+        }
+        return width
+    }
+
+    static func padDisplay(_ text: String, to targetWidth: Int) -> String {
+        let current = displayWidth(text)
+        guard current < targetWidth else { return text }
+        return text + String(repeating: " ", count: targetWidth - current)
+    }
+
+    private static func scalarDisplayWidth(_ scalar: Unicode.Scalar) -> Int {
+        let value = scalar.value
+        if value < 0x20 || (value >= 0x7F && value <= 0x9F) {
+            return 0
+        }
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .enclosingMark, .format:
+            return 0
+        default:
+            break
+        }
+        // Hangul Jamo medial vowels and final consonants
+        if value >= 0x1160 && value <= 0x11FF {
+            return 0
+        }
+        // Variation selectors (BMP & supplemental)
+        if (value >= 0xFE00 && value <= 0xFE0F) || (value >= 0xE0100 && value <= 0xE01EF) {
+            return 0
+        }
+        if isWideScalar(value) {
+            return 2
+        }
+        return 1
+    }
+
+    private static func isWideScalar(_ v: UInt32) -> Bool {
+        (v >= 0x1100 && v <= 0x115F)
+            || v == 0x2329 || v == 0x232A
+            || (v >= 0x2E80 && v <= 0x303E)
+            || (v >= 0x3040 && v <= 0xA4CF)
+            || (v >= 0xAC00 && v <= 0xD7A3)
+            || (v >= 0xF900 && v <= 0xFAFF)
+            || (v >= 0xFE10 && v <= 0xFE19)
+            || (v >= 0xFE30 && v <= 0xFE6F)
+            || (v >= 0xFF00 && v <= 0xFF60)
+            || (v >= 0xFFE0 && v <= 0xFFE6)
+            || (v >= 0x1F300 && v <= 0x1F64F)
+            || (v >= 0x1F900 && v <= 0x1F9FF)
+            || (v >= 0x1FA70 && v <= 0x1FAFF)
+            || (v >= 0x20000 && v <= 0x2FFFD)
+            || (v >= 0x30000 && v <= 0x3FFFD)
+    }
+
+    // MARK: - Top-level CLI
+
+    static func cliHelpText(
+        productName: String,
+        versionLine: String,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        pick(
+            locale,
+            en: """
+            \(versionLine)
+            macOS ACP v1 stdio server for local Gemini.app (Task mode).
+
+            Usage:
+              \(productName)                     Start the ACP v1 stdio server (default)
+              \(productName) <command> [options]
+
+            Commands:
+              doctor [--json] [--check-decrypt]   Check Accessibility, Gemini.app, store, and cleanup status
+              gc-chats [--apply] [options]        Preview or clean up expired/orphan Gemini sessions (dry-run by default)
+
+            Options:
+              -h, --help                          Show this help message
+              -v, -V, --version                   Print version information
+
+            Run '\(productName) <command> --help' for command-specific options.
+            Exit codes: 0 success, 1 runtime/check failure, 2 invalid arguments.
+
+            """,
+            zh: """
+            \(versionLine)
+            用于本地 Gemini.app（任务模式）的 macOS ACP v1 stdio 服务。
+
+            用法:
+              \(productName)                     启动 ACP v1 stdio 服务（默认）
+              \(productName) <command> [options]
+
+            命令:
+              doctor [--json] [--check-decrypt]   检查辅助功能、Gemini.app、存储与清理状态
+              gc-chats [--apply] [options]        预览或清理过期/孤儿 Gemini 会话（默认仅预览）
+
+            选项:
+              -h, --help                          显示此帮助信息
+              -v, -V, --version                   打印版本信息
+
+            运行 '\(productName) <command> --help' 查看命令专属选项。
+            退出码: 0 成功, 1 运行时/检查失败, 2 参数无效。
+
+            """
+        )
+    }
+
+    static func cliUnknownCommand(
+        _ command: String,
+        productName: String,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        pick(
+            locale,
+            en: "Unknown command '\(command)'. Run '\(productName) --help' for usage.",
+            zh: "未知命令 '\(command)'。运行 '\(productName) --help' 查看用法。"
+        )
+    }
+
+    // MARK: - doctor
+
+    static func doctorHelpText(
+        productName: String,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        pick(
+            locale,
+            en: """
+            Usage: \(productName) doctor [--json] [--check-decrypt]
+
+            Check Accessibility, Gemini.app, sign-in, screen lock, display, account,
+            ChatInfo2.store, authorized folders, current model, and session cleanup status.
+            Does not access Keychain unless --check-decrypt is specified.
+
+            Options:
+              --json           Output machine-readable JSON report
+              --check-decrypt  Read key and decrypt the latest assistant row (metadata only)
+              -h, --help       Show this help message
+
+            Exit codes: 0 ready (or without --check-decrypt), 1 --check-decrypt failed, 2 invalid arguments.
+            """,
+            zh: """
+            用法: \(productName) doctor [--json] [--check-decrypt]
+
+            检查辅助功能、Gemini.app、登录状态、锁屏、显示器、账号、
+            ChatInfo2.store、已授权目录、当前模型及会话清理状态。
+            除非指定 --check-decrypt，否则不会访问钥匙串。
+
+            选项:
+              --json           输出机器可读的 JSON 报告
+              --check-decrypt  读取密钥并解密最新助手消息行（仅输出元数据）
+              -h, --help       显示此帮助信息
+
+            退出码: 0 就绪（或未指定 --check-decrypt）, 1 --check-decrypt 失败, 2 参数无效。
+            """
+        )
+    }
+
+    static func doctorUnknownArgument(_ argument: String, locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "unknown argument \(argument)",
+            zh: "无法识别的参数 \(argument)"
+        )
+    }
+
+    static func doctorReadOnlyTag(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "(read-only)", zh: "（只读）")
+    }
+
+    static func doctorSummaryHeading(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "Summary:", zh: "摘要:")
+    }
+
+    static func doctorNextStepHeading(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "Next step:", zh: "下一步:")
+    }
+
+    static func doctorSummaryLine(
+        overallOK: Bool,
+        failed: Int,
+        warned: Int,
+        passed: Int,
+        info: Int,
+        skipped: Int,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        var parts: [String] = []
+        if failed > 0 {
+            parts.append(pick(locale, en: "\(failed) failed", zh: "\(failed) 项失败"))
+        }
+        if warned > 0 {
+            parts.append(pick(
+                locale,
+                en: warned == 1 ? "1 warning" : "\(warned) warnings",
+                zh: "\(warned) 项警告"
+            ))
+        }
+        if passed > 0 {
+            parts.append(pick(locale, en: "\(passed) passed", zh: "\(passed) 项通过"))
+        }
+        if info > 0 {
+            parts.append(pick(locale, en: "\(info) info", zh: "\(info) 项信息"))
+        }
+        if skipped > 0 {
+            parts.append(pick(locale, en: "\(skipped) skipped", zh: "\(skipped) 项跳过"))
+        }
+        let state = overallOK
+            ? pick(locale, en: "ready", zh: "就绪")
+            : pick(locale, en: "not ready", zh: "未就绪")
+        guard !parts.isEmpty else { return state }
+        let separator = pick(locale, en: ", ", zh: "，")
+        return pick(locale, en: "\(state) (\(parts.joined(separator: separator)))", zh: "\(state)（\(parts.joined(separator: separator))）")
+    }
+
+    static func doctorSessionCleanupText(
+        productName: String,
+        totalSessions: Int,
+        reclaimableEmptyShells: Int,
+        staleRegistryCount: Int,
+        reclaimableDelegatedChats: Int,
+        unverifiedDelegatedChats: Int,
+        dbReadable: Bool,
+        minAgeSeconds: Int,
+        reclaimableTotal: Int,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        if !dbReadable && unverifiedDelegatedChats > 0 {
+            return pick(
+                locale,
+                en: "\(totalSessions) tracked; empty shells: \(reclaimableEmptyShells); read-only DB unreadable; \(unverifiedDelegatedChats) closed/stale delegated chats could not be verified (run `\(productName) gc-chats` to preview)",
+                zh: "已记录 \(totalSessions) 个；空壳: \(reclaimableEmptyShells)；只读 DB 不可读；\(unverifiedDelegatedChats) 个已关闭/过期子任务对话无法校验（运行 `\(productName) gc-chats` 预览）"
+            )
+        }
+        if reclaimableTotal == 0 {
+            return pick(
+                locale,
+                en: "\(totalSessions) tracked; no reclaimable empty shells, stale entries, or closed delegated chats older than \(minAgeSeconds)s",
+                zh: "已记录 \(totalSessions) 个；没有超过 \(minAgeSeconds)s 的可清理空壳、失效记录或已关闭子任务对话"
+            )
+        }
+        return pick(
+            locale,
+            en: "\(totalSessions) tracked; empty shells: \(reclaimableEmptyShells), missing from DB: \(staleRegistryCount), closed/stale delegated chats still in DB: \(reclaimableDelegatedChats) (run `\(productName) gc-chats` to preview)",
+            zh: "已记录 \(totalSessions) 个；空壳: \(reclaimableEmptyShells)，DB 已消失: \(staleRegistryCount)，仍在 DB 中的已关闭/过期子任务对话: \(reclaimableDelegatedChats)（运行 `\(productName) gc-chats` 预览）"
+        )
+    }
+
+    // MARK: - gc-chats
+
+    static func gcChatsHelpText(
+        productName: String,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        pick(
+            locale,
+            en: """
+            Usage: \(productName) gc-chats [--apply] [--delegated-only|--all] [--older-than <seconds>] [--json]
+
+            Clean up expired empty-shell records and orphan Gemini conversations in sessions.json.
+            Runs in dry-run mode (preview only) by default and targets only empty shells and
+            explicitly marked delegated conversations. Closed records with closedAt are exempt
+            from --older-than.
+
+            Options:
+              --apply                  Execute cleanup
+              --delegated-only         Clean only empty shells and delegated conversations (default)
+              --all                    Clean all expired or closed pending-deletion records
+                                       (including main and untagged legacy records)
+              --older-than <seconds>   Minimum record age (default: GEMINI_TASK_ACP_GC_MIN_AGE or 3600;
+                                       closed pending-deletion records are exempt)
+              --json                   Output JSON
+              -h, --help               Show this help message
+
+            Exit codes: 0 success (including --help), 1 deletion or DB read failure, 2 invalid arguments.
+            """,
+            zh: """
+            用法: \(productName) gc-chats [--apply] [--delegated-only|--all] [--older-than <seconds>] [--json]
+
+            清理 sessions.json 中过期的空壳记录和孤儿 Gemini 对话。
+            默认以 dry-run 模式（仅预览）运行，且仅处理空壳和显式标记的子任务对话。
+            带 closedAt 的已关闭记录不受 --older-than 限制。
+
+            选项:
+              --apply                  执行清理
+              --delegated-only         仅清理空壳和子任务对话（默认）
+              --all                    清理所有过期或已关闭的待删记录（包括主会话及未标记旧记录）
+              --older-than <seconds>   最小记录年龄（默认: GEMINI_TASK_ACP_GC_MIN_AGE 或 3600；
+                                       已关闭待删记录不受限制）
+              --json                   输出 JSON
+              -h, --help               显示此帮助信息
+
+            退出码: 0 成功（含 --help）, 1 删除或 DB 读取失败, 2 参数无效。
+            """
+        )
+    }
+
+    static func gcChatsErrorOlderThan(locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "--older-than requires a non-negative number of seconds",
+            zh: "--older-than 需要一个非负秒数"
+        )
+    }
+
+    static func gcChatsErrorUnknownArg(_ arg: String, locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "unrecognized argument \(arg)",
+            zh: "无法识别的参数 \(arg)"
+        )
+    }
+
+    static func gcChatsErrorScopeConflict(locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "--delegated-only and --all cannot be specified together",
+            zh: "--delegated-only 与 --all 不能同时指定"
+        )
+    }
+
+    static func gcChatsSummaryText(
+        productName: String,
+        apply: Bool,
+        scope: String,
+        olderThanSeconds: Int,
+        totalSessions: Int,
+        emptyShellCount: Int,
+        staleRegistryCount: Int,
+        liveChatCount: Int,
+        deletedShellCount: Int,
+        deletedStaleRegistryCount: Int,
+        deletedChatCount: Int,
+        failedCount: Int,
+        skippedRecentCount: Int,
+        skippedUntaggedCount: Int,
+        skippedNonDelegatedCount: Int,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        let modeLabel = apply
+            ? pick(locale, en: "apply", zh: "apply")
+            : pick(locale, en: "dry-run (preview only, no changes)", zh: "dry-run（仅预览，未修改）")
+        let scopeLabel = scope == "all" ? "all" : "delegated-only"
+        var lines = [
+            "\(productName) gc-chats [\(modeLabel)]",
+            pick(
+                locale,
+                en: "scope: \(scopeLabel)  min age: \(olderThanSeconds)s  total sessions: \(totalSessions)",
+                zh: "范围: \(scopeLabel)  最小年龄: \(olderThanSeconds)s  会话总数: \(totalSessions)"
+            ),
+        ]
+        if apply {
+            lines.append(pick(
+                locale,
+                en: "cleaned shells: \(deletedShellCount)/\(emptyShellCount)  cleaned stale entries: \(deletedStaleRegistryCount)/\(staleRegistryCount)  deleted chats: \(deletedChatCount)/\(liveChatCount)  failed: \(failedCount)",
+                zh: "已清理空壳: \(deletedShellCount)/\(emptyShellCount)  已同步清理失效记录: \(deletedStaleRegistryCount)/\(staleRegistryCount)  已删对话: \(deletedChatCount)/\(liveChatCount)  失败: \(failedCount)"
+            ))
+        } else {
+            lines.append(pick(
+                locale,
+                en: "reclaimable shells: \(emptyShellCount)  missing from DB: \(staleRegistryCount)  chats to delete: \(liveChatCount)  failed: \(failedCount)",
+                zh: "可清理空壳: \(emptyShellCount)  DB 已消失可清记录: \(staleRegistryCount)  待删对话: \(liveChatCount)  失败: \(failedCount)"
+            ))
+        }
+        lines.append(pick(
+            locale,
+            en: "skipped: below --older-than \(skippedRecentCount)  untagged legacy \(skippedUntaggedCount)  non-delegated \(skippedNonDelegatedCount)",
+            zh: "跳过: 未达 --older-than 阈值 \(skippedRecentCount)  未标记旧记录 \(skippedUntaggedCount)  非子任务 \(skippedNonDelegatedCount)"
+        ))
+        if !apply && (emptyShellCount > 0 || staleRegistryCount > 0 || liveChatCount > 0) {
+            lines.append(pick(
+                locale,
+                en: "Tip: pass --apply to execute cleanup once verified.",
+                zh: "提示: 确认无误后附加 --apply 执行清理。"
+            ))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - probe-db
+
+    static func probeDBErrorSamplesInt(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "--samples requires a positive integer", zh: "--samples 需要一个正整数")
+    }
+
+    static func probeDBErrorSamplesRange(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "--samples must be between 1 and 60", zh: "--samples 需要在 1 到 60 之间")
+    }
+
+    static func probeDBErrorIntervalInt(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "--interval-ms requires a positive integer", zh: "--interval-ms 需要一个正整数")
+    }
+
+    static func probeDBErrorIntervalRange(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "--interval-ms must be between 50 and 5000", zh: "--interval-ms 需要在 50 到 5000 之间")
+    }
+
+    static func probeDBErrorChatID(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "--chat requires a chat id", zh: "--chat 需要一个会话 id")
+    }
+
+    static func probeDBErrorPKInt(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "--pk requires a positive integer", zh: "--pk 需要一个正整数")
+    }
+
+    static func probeDBErrorDumpProtoRequiresPK(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "--dump-proto requires --pk", zh: "--dump-proto 需要同时指定 --pk")
+    }
+
+    static func probeDBErrorUnknownArg(_ argument: String, locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "unrecognized argument \(argument)", zh: "无法识别的参数 \(argument)")
+    }
+
+    static func probeDBPKNotFound(_ pk: Int64, locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "probe-db: pk=\(pk) not found or empty blob", zh: "probe-db: pk=\(pk) 未找到或数据为空")
+    }
+
+    static func probeDBPKFailed(_ pk: Int64, reason: String, locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "probe-db: pk=\(pk) failed: \(reason)", zh: "probe-db: pk=\(pk) 失败: \(reason)")
+    }
+
+    static func probeDBLabelStore(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "store", zh: "存储")
+    }
+
+    static func probeDBLabelChat(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "chat", zh: "会话")
+    }
+
+    static func probeDBLabelKeystore(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "keystore", zh: "密钥库")
+    }
+
+    static func probeDBLabelRow(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "row", zh: "行")
+    }
+
+    static func probeDBLabelDecoded(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "decoded", zh: "解码")
+    }
+
+    static func probeDBLabelError(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "error", zh: "错误")
+    }
+
+    static func probeDBTruncated(_ maxLines: Int, locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "  ... (truncated at \(maxLines) lines)", zh: "  ...（已在 \(maxLines) 行处截断）")
+    }
+}
