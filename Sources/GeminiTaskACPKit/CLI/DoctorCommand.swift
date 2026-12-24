@@ -102,7 +102,7 @@ enum DoctorCommand {
         if json {
             guard let data = try? JSONSerialization.data(
                 withJSONObject: report.jsonObject(checkDecryptFailed: checkDecrypt && report.decryptCheck?.ok == false),
-                options: [.prettyPrinted, .withoutEscapingSlashes]
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             ) else {
                 StderrLog.write("doctor failed to encode report")
                 return 1

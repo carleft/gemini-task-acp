@@ -377,7 +377,7 @@ enum ProbeDBCommand {
             }
             guard let data = try? JSONSerialization.data(
                 withJSONObject: payload,
-                options: [.prettyPrinted, .withoutEscapingSlashes]
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             ) else {
                 StderrLog.write("probe-db failed to encode report")
                 return 1

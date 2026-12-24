@@ -371,7 +371,7 @@ enum GCChatsCommand {
         if options.json {
             guard let data = try? JSONSerialization.data(
                 withJSONObject: summary.jsonObject(),
-                options: [.prettyPrinted, .withoutEscapingSlashes]
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             ) else {
                 StderrLog.write("gc-chats failed to encode summary")
                 return 1
