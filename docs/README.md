@@ -15,6 +15,16 @@ This directory holds the long-lived documentation that maintainers and contribut
 | [`gemini-db-schema.md`](gemini-db-schema.md) | `ChatInfo2.store` schema, protobuf fields, and decryption basis | When modifying `Storage/`, decryption, field mapping, or adapting to a Gemini upgrade |
 | [`gemini-ui-catalog.md`](gemini-ui-catalog.md) | Gemini.app AX controls, English/Chinese copy, and selector catalog | When modifying `Driver/GeminiUICatalog.swift` or UI matching logic |
 
+## README Visual Assets (`docs/assets/`)
+
+All README images live under `docs/assets/` and are referenced via GitHub raw URLs so they render on both GitHub and npm.
+
+| Asset | Purpose | Maintenance note |
+| --- | --- | --- |
+| `hero.jpg` | Top-of-README hero shared by English and Simplified Chinese, showing `gemini-task-acp` bridging `Gemini.app` alongside other ACP providers (Codex, Claude, Antigravity) in T3 Code and other clients | One shared `1344×756` image referenced by both READMEs; regenerate from the master artwork when the overview changes |
+| `t3-setup-flow-en.png` / `t3-setup-flow.png` | Sanitized real T3 Code `0.1.17` three-step `Local ACP command` setup screenshots (`Executable`, `Arguments` / `Variables`, `Label` & `Instance ID`) | Re-shoot and re-composite both languages whenever T3 Code form labels or recommended defaults change; keep device names blurred and the cursor hidden |
+| `architecture.svg` / `architecture.zh-CN.svg` | Local architecture diagram covering the ACP stdio boundary, AX control plane, and read-only DB data plane | Keep English and Chinese layouts and technical labels strictly synchronized; update when layer boundaries, locking, or storage/control paths change |
+
 ## Reading Order
 
 1. New contributors: `AGENTS.md` → `docs/architecture.md` → `CONTRIBUTING.md`.
