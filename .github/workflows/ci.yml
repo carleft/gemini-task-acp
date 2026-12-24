@@ -17,6 +17,11 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
+# Keep required check `make test` always reporting a conclusion (never pending)
+# by using step-level `if:` instead of workflow-level `paths-ignore`.
+# The docs-only allowlist must stay strictly disjoint from packaging/test inputs:
+# README.md and LICENSE are bundled into the npm package; VERSION, scripts/,
+# packaging/, Sources/, Tests/, Makefile, .github/, and config files are never skipped.
 jobs:
   test:
     name: make test
@@ -25,14 +30,53 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
+
+      - name: Detect non-docs changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/ci_detect_docs_only.sh
+
+      - name: Docs-only PR notice
+        if: steps.changes.outputs.code != 'true'
+        run: echo "Docs-only PR detected; skipping code tests and packaging self-test."
 
       - name: Run tests
+        if: steps.changes.outputs.code == 'true'
         run: make test
 
       - name: Check packaging scripts
+        if: steps.changes.outputs.code == 'true'
         run: python3 scripts/render-packaging.py --self-test
 
+  npm-smoke:
+    name: npm smoke
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
+
+      - name: Detect non-docs changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/ci_detect_docs_only.sh
+
+      - name: Docs-only PR notice
+        if: steps.changes.outputs.code != 'true'
+        run: echo "Docs-only PR detected; skipping npm smoke test."
+
       - name: Smoke test npm package
+        if: steps.changes.outputs.code == 'true'
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/gemini-task-acp-pack"

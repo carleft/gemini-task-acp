@@ -14,17 +14,20 @@ Requirements: macOS 14+ with Xcode Command Line Tools (`swiftc`), Python 3, and 
 # Build .build/gemini-task-acp
 make
 
-# Run local signing, layer DAG check, design-guard check, Swift unit tests and mock ACP protocol tests
-# (CI-safe; does not touch Gemini.app or Keychain)
+# Run layer DAG check, design-guard check, Swift unit tests and mock ACP protocol tests
+# (debug builds; CI-safe; does not touch Gemini.app or Keychain)
 make test
+
+# Run a single unit test suite (or a comma-separated list) for quick local iteration
+make test-suite SUITE=AcpServer
 
 # Run packaging template and wrapper self-tests
 python3 scripts/render-packaging.py --self-test
 ```
 
-`make test` runs, in order: local code signing (`scripts/codesign-local.sh`), `scripts/check_architecture_dag.py` (8-layer dependency allowlist), `scripts/check_design_guards.py` (read-only SQLite entry point, no network API, no bare `print(`, no T3 leakage outside `Adapters/`, default `delete-on-close=off`, zero third-party dependency manifests), the Swift unit tests, and `scripts/test_acp_mock.py`. Checks and tests **do not access Keychain or launch Gemini.app**, making them suitable for CI and day-to-day regression. New files must belong to an existing layer; reverse or cross-layer dependencies outside the DAG fail the check.
+`make test` runs, in order: `scripts/check_architecture_dag.py` (8-layer dependency allowlist), `scripts/check_design_guards.py` (read-only SQLite entry point, no network API, no bare `print(`, no T3 leakage outside `Adapters/`, default `delete-on-close=off`, zero third-party dependency manifests), incremental debug builds of `.build/gemini-task-acp-tests` and `.build/gemini-task-acp-debug`, then the Swift unit tests and `scripts/test_acp_mock.py --binary .build/gemini-task-acp-debug` in parallel. The unit suites are sharded across parallel processes by `scripts/run_unit_shards.py` (longest-first); the mock scenarios (CLI help, protocol, T3 client, generic client) also run concurrently, and the script enforces a 90-second total timeout. `make test-suite SUITE=AcpServer` runs one unit suite (or a comma-separated list) against `.build/gemini-task-acp-tests` for quick local iteration. The optimized `.build/gemini-task-acp` is built and signed only by `make sign` / `make restart`. Checks and tests **do not access Keychain or launch Gemini.app**, making them suitable for CI and day-to-day regression. New files must belong to an existing layer; reverse or cross-layer dependencies outside the DAG fail the check.
 
-`make restart` compiles, then restarts T3's `acpRegistry_acp` provider via `scripts/restart-gemini-task-acp.mjs` and confirms the ACP probe succeeds (the restart script requires Node.js 22+). `make clean` removes `.build/`.
+`make restart` builds and signs the optimized `.build/gemini-task-acp`, then restarts T3's `acpRegistry_acp` provider via `scripts/restart-gemini-task-acp.mjs` and confirms the ACP probe succeeds (the restart script requires Node.js 22+). `make clean` removes `.build/`.
 
 ### Live E2E: `scripts/test_acp_live.py`
 
@@ -69,7 +72,7 @@ make
 scripts/codesign-local.sh --check         # inspect signature and DR
 ```
 
-`make`, `make test`, and `make restart` all check the signature before running; whenever `CODESIGN_IDENTITY` / `GEMINI_TASK_ACP_CODESIGN_IDENTITY` is non-empty, they re-sign with the specified identity automatically. In the `Makefile`, a non-empty `CODESIGN_IDENTITY` takes precedence when both are set; direct `scripts/codesign-local.sh` calls read `GEMINI_TASK_ACP_CODESIGN_IDENTITY`. When unset, they fall back to ad-hoc and print a warning; each rebuild will still re-trigger Keychain authorization. Click "Always Allow" once the first time you run with a new identity.
+`make` / `make sign` and `make restart` all check the signature before running; whenever `CODESIGN_IDENTITY` / `GEMINI_TASK_ACP_CODESIGN_IDENTITY` is non-empty, they re-sign with the specified identity automatically. In the `Makefile`, a non-empty `CODESIGN_IDENTITY` takes precedence when both are set; direct `scripts/codesign-local.sh` calls read `GEMINI_TASK_ACP_CODESIGN_IDENTITY`. When unset, they fall back to ad-hoc and print a warning; each rebuild will still re-trigger Keychain authorization. Click "Always Allow" once the first time you run with a new identity.
 
 ## Git & Commit Conventions
 

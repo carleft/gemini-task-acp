@@ -71,7 +71,7 @@ A zero-dependency, native macOS ACP v1 stdio server: it wraps the locally signed
 - Changing selectors/copy requires updating `docs/gemini-ui-catalog.md`; changing the schema or protobuf requires updating `docs/gemini-db-schema.md`.
 - When a design trade-off is disputed, write it into `docs/decisions.md` first; do not leave implicit conventions in code.
 - Avoid piling up ever-larger files: prefer splitting new logic into small types within their layer, keeping `TurnExecutor`, decryption, and presenters at readable boundaries.
-- Before delivery, run `make test` (signing + DAG + design guards + unit tests + mock); if runtime behavior is involved, also run `make restart`.
+- Before delivery, run `make test` (DAG + design guards + incremental debug builds + unit tests + mock); if runtime behavior is involved, also run `make restart` (which builds and signs the optimized `.build/gemini-task-acp`).
 
 ## Prohibited
 
