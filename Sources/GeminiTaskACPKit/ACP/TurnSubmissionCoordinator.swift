@@ -144,7 +144,7 @@ struct TurnSubmissionCoordinator {
                 polls: 0,
                 counters: TurnDispatchCounters()
             )
-            return .finished(.failure(String(describing: error), data: errorData))
+            return .finished(.failure(L10n.Errors.render(error, locale: L10n.resolve(environment: environment)), data: errorData))
         }
         trace.begin(
             sessionId: stored.sessionId,

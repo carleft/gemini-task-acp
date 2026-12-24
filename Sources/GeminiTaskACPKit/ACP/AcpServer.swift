@@ -78,6 +78,10 @@ final class AcpSessionServer {
         environmentOverride ?? ProcessInfo.processInfo.environment
     }
 
+    private var locale: AppLocale {
+        L10n.resolve(environment: runtimeEnvironment)
+    }
+
     func serve() -> Int32 {
         PromptInputImageStore.shared.sweepStaleTempFiles()
         let mode = mock ? " --mock" : ""
@@ -134,7 +138,7 @@ final class AcpSessionServer {
             transport.respondError(
                 id: id,
                 code: -32601,
-                message: "authMethods 为空。\(Product.title) 复用本机已经登录的 Gemini.app，不另做 ACP 登录。"
+                message: L10n.acpAuthenticateUnsupported(locale: locale)
             )
         case "session/new":
             guard requireInitialized(id) else { return }
@@ -149,7 +153,7 @@ final class AcpSessionServer {
             transport.respondError(
                 id: id,
                 code: -32601,
-                message: "loadSession 为 false，不会重放历史。已有会话请用 session/resume。"
+                message: L10n.acpLoadSessionUnsupported(locale: locale)
             )
         case "session/list":
             guard requireInitialized(id) else { return }
@@ -166,7 +170,7 @@ final class AcpSessionServer {
             guard requireInitialized(id) else { return }
             setSessionTitle(id: id, params: params)
         case "session/set_mode":
-            StderrLog.write("忽略 session/set_mode")
+            StderrLog.write("Ignoring session/set_mode")
             var result: [String: Any] = [:]
             if let mode = params["mode"] { result["mode"] = mode }
             transport.respond(id: id, result: result)
@@ -183,7 +187,7 @@ final class AcpSessionServer {
 
     private func requireInitialized(_ id: Any) -> Bool {
         if initialized { return true }
-        transport.respondError(id: id, code: -32600, message: "请先调用 initialize")
+        transport.respondError(id: id, code: -32600, message: L10n.acpRequireInitialized(locale: locale))
         return false
     }
 
@@ -203,7 +207,7 @@ final class AcpSessionServer {
             turnExecutor.emit(
                 sessionId: sessionId,
                 kind: "agent_message_chunk",
-                text: "正在等待你授予 Keychain 访问权限（Gemini Safe Storage）。请在系统弹窗中选择“始终允许”，授权后会自动继续。",
+                text: L10n.acpKeychainWaiting(locale: locale),
                 messageId: messageId
             )
         case .authorized, .denied:
@@ -220,8 +224,8 @@ final class AcpSessionServer {
                 sessionId: sessionId,
                 kind: "agent_message_chunk",
                 text: granted
-                    ? "\n\n已获得 Keychain 访问权限，继续处理。"
-                    : "\n\nKeychain 访问未授权，无法读取 Gemini 会话密钥。",
+                    ? L10n.acpKeychainAuthorized(locale: locale)
+                    : L10n.acpKeychainDenied(locale: locale),
                 messageId: messageId
             )
         }
@@ -230,7 +234,7 @@ final class AcpSessionServer {
     private func createSession(id: Any, params: [String: Any]) {
         let raw = (params["cwd"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard raw.hasPrefix("/") else {
-            transport.respondError(id: id, code: -32602, message: "cwd 必须是绝对路径")
+            transport.respondError(id: id, code: -32602, message: L10n.acpCwdMustBeAbsolute(locale: locale))
             return
         }
         let cwd = FolderAuthResolver.canonical(raw)
@@ -262,18 +266,18 @@ final class AcpSessionServer {
 
     private func resumeSession(id: Any, params: [String: Any]) {
         guard let sessionId = params["sessionId"] as? String, var record = sessions.get(sessionId) else {
-            transport.respondError(id: id, code: -32002, message: "未知会话")
+            transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
             return
         }
         if let raw = params["cwd"] as? String {
             let cwd = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard cwd.hasPrefix("/") else {
-                transport.respondError(id: id, code: -32602, message: "cwd 必须是绝对路径")
+                transport.respondError(id: id, code: -32602, message: L10n.acpCwdMustBeAbsolute(locale: locale))
                 return
             }
             let canonical = FolderAuthResolver.canonical(cwd)
             guard canonical == record.cwd else {
-                transport.respondError(id: id, code: -32602, message: "session/resume 的 cwd 必须和创建会话时相同")
+                transport.respondError(id: id, code: -32602, message: L10n.acpResumeCwdMismatch(locale: locale))
                 return
             }
         }
@@ -291,19 +295,19 @@ final class AcpSessionServer {
         let configID = ((params["configId"] as? String) ?? (params["id"] as? String) ?? "model")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard configID.isEmpty || configID == "model" else {
-            transport.respondError(id: id, code: -32602, message: "未知配置项 \(configID)")
+            transport.respondError(id: id, code: -32602, message: L10n.acpUnknownConfigOption(configID, locale: locale))
             return
         }
         guard let model = configValue(params) else {
-            transport.respondError(id: id, code: -32602, message: "session/set_config_option 需要模型 value")
+            transport.respondError(id: id, code: -32602, message: L10n.acpConfigOptionRequiresModelValue(locale: locale))
             return
         }
         guard let sessionId = params["sessionId"] as? String, let currentRecord = sessions.get(sessionId) else {
-            transport.respondError(id: id, code: -32002, message: "未知会话")
+            transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
             return
         }
         guard let canonicalModel = resolveSwitchableCandidate(model, current: currentRecord.model) else {
-            transport.respondError(id: id, code: -32602, message: "当前不可切换到模型：\(model)")
+            transport.respondError(id: id, code: -32602, message: L10n.acpModelNotSwitchable(model, locale: locale))
             return
         }
         let now = Date().timeIntervalSince1970
@@ -318,15 +322,15 @@ final class AcpSessionServer {
 
     private func setModel(id: Any, params: [String: Any]) {
         guard let model = configValue(params) else {
-            transport.respondError(id: id, code: -32602, message: "需要 modelId")
+            transport.respondError(id: id, code: -32602, message: L10n.acpModelIDRequired(locale: locale))
             return
         }
         guard let sessionId = params["sessionId"] as? String, let currentRecord = sessions.get(sessionId) else {
-            transport.respondError(id: id, code: -32002, message: "未知会话")
+            transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
             return
         }
         guard let canonicalModel = resolveSwitchableCandidate(model, current: currentRecord.model) else {
-            transport.respondError(id: id, code: -32602, message: "当前不可切换到模型：\(model)")
+            transport.respondError(id: id, code: -32602, message: L10n.acpModelNotSwitchable(model, locale: locale))
             return
         }
         let now = Date().timeIntervalSince1970
@@ -471,13 +475,13 @@ final class AcpSessionServer {
 
     private func startPrompt(id: Any, params: [String: Any]) {
         guard let sessionId = params["sessionId"] as? String, let record = sessions.get(sessionId) else {
-            transport.respondError(id: id, code: -32002, message: "未知会话")
+            transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
             return
         }
-        let parsed = AcpCodec.parsePrompt(params["prompt"])
+        let parsed = AcpCodec.parsePrompt(params["prompt"], locale: locale)
         if !parsed.imageErrors.isEmpty {
             StderrLog.write("prompt_image_rejected count=\(parsed.imageErrors.count)")
-            transport.respondError(id: id, code: -32602, message: parsed.imageErrors.joined(separator: "；"))
+            transport.respondError(id: id, code: -32602, message: parsed.imageErrors.joined(separator: L10n.acpListSeparator(locale: locale)))
             return
         }
         if parsed.text.isEmpty && parsed.images.isEmpty {
@@ -487,11 +491,11 @@ final class AcpSessionServer {
                 transport.respondError(
                     id: id,
                     code: -32602,
-                    message: "不支持的 prompt 内容块类型：\(types)（当前仅支持 text、image、resource、resource_link）"
+                    message: L10n.acpUnsupportedPromptBlockTypes(types, locale: locale)
                 )
                 return
             }
-            transport.respondError(id: id, code: -32602, message: "prompt 里没有可用的 text、image、resource 或 resource_link")
+            transport.respondError(id: id, code: -32602, message: L10n.acpEmptyPrompt(locale: locale))
             return
         }
         var text = parsed.text
@@ -508,7 +512,7 @@ final class AcpSessionServer {
         lock.lock()
         if active[sessionId] != nil {
             lock.unlock()
-            transport.respondError(id: id, code: -32603, message: "这个会话已有正在进行的回合")
+            transport.respondError(id: id, code: -32603, message: L10n.acpTurnAlreadyInProgress(locale: locale))
             return
         }
         active[sessionId] = control
@@ -528,7 +532,7 @@ final class AcpSessionServer {
             do {
                 attachments = try PromptInputImageStore.shared.materialize(parsed.images)
             } catch {
-                transport.respondError(id: id, code: -32602, message: "处理输入图片失败：\((error as? DriverError)?.message ?? "未知错误")")
+                transport.respondError(id: id, code: -32602, message: L10n.acpProcessInputImageFailed(L10n.Errors.render(error, locale: locale), locale: locale))
                 return
             }
         }
@@ -609,7 +613,7 @@ final class AcpSessionServer {
             transport.respondError(
                 id: id,
                 code: -32603,
-                message: outcome.failure ?? "回合失败",
+                message: outcome.failure ?? L10n.acpTurnFailed(locale: locale),
                 data: outcome.errorData
             )
         }
@@ -653,16 +657,16 @@ final class AcpSessionServer {
 
     private func setSessionTitle(id: Any, params: [String: Any]) {
         guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
-            transport.respondError(id: id, code: -32002, message: "未知会话")
+            transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
             return
         }
         guard let raw = params["title"] as? String else {
-            transport.respondError(id: id, code: -32602, message: "session/set_title 需要 title")
+            transport.respondError(id: id, code: -32602, message: L10n.acpSetTitleRequiresTitle(locale: locale))
             return
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            transport.respondError(id: id, code: -32602, message: "session/set_title 需要 title")
+            transport.respondError(id: id, code: -32602, message: L10n.acpSetTitleRequiresTitle(locale: locale))
             return
         }
         sessions.mutate(sessionId) { record in
@@ -874,7 +878,7 @@ final class AcpSessionServer {
             self.lock.unlock()
             if shouldWarn {
                 StderrLog.write(
-                    "session/close: 未知的 GEMINI_TASK_ACP_DELETE_ON_CLOSE=\(unknown)，已安全回退为 off"
+                    "session/close: unknown GEMINI_TASK_ACP_DELETE_ON_CLOSE=\(unknown), falling back safely to off"
                 )
             }
         }
@@ -907,11 +911,11 @@ final class AcpSessionServer {
         if shouldHint {
             if isDelegated {
                 StderrLog.write(
-                    "session/close: 子任务对话已标记待清理，运行 \(Product.name) gc-chats --apply 清理"
+                    "session/close: delegated chat marked pending cleanup; run \(Product.name) gc-chats --apply to clean up"
                 )
             } else {
                 StderrLog.write(
-                    "session/close: 对话已标记待清理，运行 \(Product.name) gc-chats --all --apply 清理"
+                    "session/close: chat marked pending cleanup; run \(Product.name) gc-chats --all --apply to clean up"
                 )
             }
         }
@@ -954,7 +958,7 @@ final class AcpSessionServer {
                     markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID)
                 }
                 StderrLog.write(
-                    "session/close: close_delete_budget_exhausted sessionId=\(sessionId) chatUUID=\(chatUUID) remaining=\(String(format: "%.2f", remaining))s，已标记待删并保留记录供 gc-chats 清理"
+                    "session/close: close_delete_budget_exhausted sessionId=\(sessionId) chatUUID=\(chatUUID) remaining=\(String(format: "%.2f", remaining))s; marked pending deletion and retained record for gc-chats cleanup"
                 )
                 return
             }
@@ -967,7 +971,7 @@ final class AcpSessionServer {
                     markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID)
                 }
                 StderrLog.write(
-                    "session/close: 删除对话失败或超时，已标记待删并保留记录供 gc-chats 清理 sessionId=\(sessionId) chatUUID=\(chatUUID)"
+                    "session/close: failed or timed out deleting chat; marked pending deletion and retained record for gc-chats cleanup sessionId=\(sessionId) chatUUID=\(chatUUID)"
                 )
             }
             return

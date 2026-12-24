@@ -123,6 +123,7 @@ final class TurnExecutor {
         defer { cleanupTemporaryAttachments(attachments) }
         if control.isCancelled() { return .stop("cancelled") }
         let environment = runtimeEnvironment
+        let locale = L10n.resolve(environment: environment)
         let submitted: SubmittedTurn
         switch submissionCoordinator.submit(
             host: host,
@@ -155,7 +156,8 @@ final class TurnExecutor {
             thoughtPrefix: "thought-\(turnTag)",
             dbSettle: submitted.dbSettle,
             dbCompleteSettle: submitted.dbCompleteSettle,
-            unresolvedConsentGrace: RuntimeConfig.unresolvedConsentGrace(environment: environment)
+            unresolvedConsentGrace: RuntimeConfig.unresolvedConsentGrace(environment: environment),
+            locale: locale
         )
         let presenter = selected.makeTurnPresenter(turnTag: turnTag)
         let imageExport = imageExportCoordinator.makeInitialState(chatUUID: chatUUID, firstTurn: firstTurn)
@@ -248,7 +250,7 @@ final class TurnExecutor {
                         trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "error",
                         sample: sample, engine: engine, polls: polls, counters: counters
                     )
-                    return .failure(sample.error ?? "error")
+                    return .failure(L10n.Errors.renderMessage(sample.error ?? "error", locale: locale))
                 }
                 driver.waitForNextPoll(timeout: driver.pollInterval)
                 continue
@@ -287,6 +289,7 @@ final class TurnExecutor {
                     permissions: &permissions,
                     approvalClick: &approvalClick,
                     convergenceTimeout: convergenceTimeout,
+                    locale: locale,
                     finishClientCancel: {
                         finishClientCancelTurn(
                             chatUUID: chatUUID,
@@ -608,7 +611,7 @@ final class TurnExecutor {
             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "timeout",
             sample: nil, engine: engine, polls: polls, counters: counters
         )
-        return .failure("回合在 \(Self.timeoutLabel(turnTimeout ?? 0)) 秒内没有结束")
+        return .failure(L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale))
     }
 
     static func timeoutLabel(_ seconds: TimeInterval) -> String {
