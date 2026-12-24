@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Replay ACP v1 against `gemini-task-acp --mock`."""
 
+import argparse
 import json
 import os
 import plistlib
@@ -10,9 +11,17 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, ".build", "gemini-task-acp")
+DEFAULT_BIN = os.path.join(ROOT, ".build", "gemini-task-acp")
+SCRIPT_TIMEOUT_SECONDS = 90
+
+_active_servers = set()
+_active_servers_lock = threading.Lock()
+_active_cli_procs = set()
+_active_cli_procs_lock = threading.Lock()
 
 
 class ProtocolError(AssertionError):
@@ -51,7 +60,7 @@ def parse_layered_turn_log(turn_log):
 
 
 class Server:
-    def __init__(self, extra_env=None, args=None):
+    def __init__(self, binary, extra_env=None, args=None):
         self.state = tempfile.TemporaryDirectory(prefix="gemini-task-acp-")
         env = os.environ.copy()
         env["GEMINI_TASK_ACP_STATE_DIR"] = self.state.name
@@ -68,7 +77,7 @@ class Server:
                     env[key] = value
         self.env = env
         self.proc = subprocess.Popen(
-            [BIN] + (args if args is not None else ["--mock"]),
+            [binary] + (args if args is not None else ["--mock"]),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -76,6 +85,8 @@ class Server:
             text=True,
             bufsize=1,
         )
+        with _active_servers_lock:
+            _active_servers.add(self)
         self.stderr = []
         self.reader = threading.Thread(target=self._drain, daemon=True)
         self.reader.start()
@@ -111,14 +122,111 @@ class Server:
             if message.get("id") == request_id and "method" not in message:
                 return message
 
+    def kill(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+
     def close(self):
-        if self.proc.stdin:
-            self.proc.stdin.close()
+        with _active_servers_lock:
+            _active_servers.discard(self)
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
         try:
             self.proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
         self.state.cleanup()
+
+
+def kill_active_servers():
+    with _active_servers_lock:
+        servers = list(_active_servers)
+    for server in servers:
+        try:
+            server.kill()
+        except OSError:
+            pass
+    with _active_cli_procs_lock:
+        procs = list(_active_cli_procs)
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+
+
+def run_cli(binary, args, timeout=10):
+    proc = subprocess.Popen(
+        [binary] + list(args),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    with _active_cli_procs_lock:
+        _active_cli_procs.add(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        raise ProtocolError(
+            f"`{binary} {' '.join(args)}` timed out after {timeout}s\n{stderr}"
+        )
+    finally:
+        with _active_cli_procs_lock:
+            _active_cli_procs.discard(proc)
+    return subprocess.CompletedProcess([binary] + list(args), proc.returncode, stdout, stderr)
+
+
+def run_with_server(binary, extra_env, scenario, args=None):
+    server = Server(binary, extra_env=extra_env, args=args)
+    try:
+        return scenario(server)
+    finally:
+        server.close()
+
+
+def run_scenarios(scenarios, timeout):
+    executor = ThreadPoolExecutor(max_workers=len(scenarios))
+    futures = {executor.submit(fn): name for name, fn in scenarios}
+    pending = set(futures)
+    deadline = time.monotonic() + timeout
+    failure = None
+    timed_out = False
+    try:
+        while pending and failure is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                still_running = ", ".join(sorted(futures[future] for future in pending))
+                failure = ProtocolError(
+                    f"mock scenarios timed out after {timeout}s (still running: {still_running})"
+                )
+                break
+            done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+            for future in done:
+                try:
+                    future.result()
+                except Exception as error:
+                    failure = error
+                    break
+    finally:
+        aborted = timed_out or failure is not None or sys.exc_info()[0] is not None
+        if aborted:
+            kill_active_servers()
+        for future in pending:
+            future.cancel()
+        executor.shutdown(wait=not aborted, cancel_futures=True)
+    if failure is not None:
+        raise failure
 
 
 def initialize(server, version, request_id, client_info=None):
@@ -330,11 +438,23 @@ def assert_model_config(result, expected_models=None):
     return model_option
 
 
-def main():
-    check(os.path.isfile(BIN), f"missing {BIN}; run make first")
-    run_cli_help_check()
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary",
+        default=os.environ.get("GEMINI_TASK_ACP_TEST_BINARY") or DEFAULT_BIN,
+        help="path to the gemini-task-acp binary to test "
+        "(default: .build/gemini-task-acp, or $GEMINI_TASK_ACP_TEST_BINARY)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    binary = os.path.abspath(parse_args(argv).binary)
+    check(os.path.isfile(binary), f"missing {binary}; run make first")
     auth = tempfile.TemporaryDirectory(prefix="gemini-task-acp-auth-")
     plist_dir = tempfile.TemporaryDirectory(prefix="gemini-task-acp-plist-")
+    generic_dir = tempfile.TemporaryDirectory(prefix="gemini-task-acp-generic-")
     try:
         authorized = os.path.realpath(auth.name)
         plist_path = os.path.join(plist_dir.name, "Gemini.plist")
@@ -348,46 +468,48 @@ def main():
             "GEMINI_TASK_ACP_USER_ALIAS": "user9",
             "GEMINI_TASK_ACP_MODELS": None,
         }
-        server = Server(extra_env=shared_env)
-        try:
-            run_protocol(server, authorized)
-        finally:
-            server.close()
-        t3_server = Server(extra_env=shared_env)
-        try:
-            run_t3_client(t3_server, authorized)
-        finally:
-            t3_server.close()
-        generic_dir = tempfile.TemporaryDirectory(prefix="gemini-task-acp-generic-")
-        try:
-            empty_plist = os.path.join(generic_dir.name, "empty.plist")
-            with open(empty_plist, "wb") as handle:
-                plistlib.dump({}, handle)
-            cwd = os.path.join(generic_dir.name, "project")
-            os.makedirs(cwd, exist_ok=True)
-            generic_server = Server(
-                extra_env={
-                    "GEMINI_TASK_ACP_PLIST": empty_plist,
-                    "GEMINI_TASK_ACP_USER_ALIAS": "user9",
-                    "GEMINI_TASK_ACP_CLIENT_ADAPTER": None,
-                    "GEMINI_TASK_ACP_SCRATCH_DIRS": None,
-                },
-                args=["--mock"],
-            )
-            try:
-                run_generic_client(generic_server, cwd)
-            finally:
-                generic_server.close()
-        finally:
-            generic_dir.cleanup()
+        empty_plist = os.path.join(generic_dir.name, "empty.plist")
+        with open(empty_plist, "wb") as handle:
+            plistlib.dump({}, handle)
+        cwd = os.path.join(generic_dir.name, "project")
+        os.makedirs(cwd, exist_ok=True)
+        generic_env = {
+            "GEMINI_TASK_ACP_PLIST": empty_plist,
+            "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            "GEMINI_TASK_ACP_CLIENT_ADAPTER": None,
+            "GEMINI_TASK_ACP_SCRATCH_DIRS": None,
+        }
+        scenarios = [
+            ("cli_help", lambda: run_cli_help_check(binary)),
+            (
+                "protocol",
+                lambda: run_with_server(
+                    binary, shared_env, lambda server: run_protocol(server, authorized)
+                ),
+            ),
+            (
+                "t3_client",
+                lambda: run_with_server(
+                    binary, shared_env, lambda server: run_t3_client(server, authorized)
+                ),
+            ),
+            (
+                "generic_client",
+                lambda: run_with_server(
+                    binary, generic_env, lambda server: run_generic_client(server, cwd)
+                ),
+            ),
+        ]
+        run_scenarios(scenarios, timeout=SCRIPT_TIMEOUT_SECONDS)
     finally:
         auth.cleanup()
         plist_dir.cleanup()
+        generic_dir.cleanup()
     print("acp mock protocol ok")
 
 
-def run_cli_help_check():
-    help_run = subprocess.run([BIN, "--help"], capture_output=True, text=True, timeout=10)
+def run_cli_help_check(binary):
+    help_run = run_cli(binary, ["--help"])
     check(help_run.returncode == 0, f"--help exit={help_run.returncode}: {help_run.stderr}")
     for expected in ("gemini-task-acp", "doctor", "gc-chats", "--version", "--help"):
         check(expected in help_run.stdout, f"--help missing {expected!r}: {help_run.stdout!r}")
@@ -397,21 +519,21 @@ def run_cli_help_check():
         re.search(r"(?:^|\s)acp(?:\s|$)", help_run.stdout) is None,
         f"--help should hide 'acp' alias: {help_run.stdout!r}",
     )
-    acp_run = subprocess.run([BIN, "acp"], capture_output=True, text=True, timeout=10)
+    acp_run = run_cli(binary, ["acp"])
     check(acp_run.returncode == 2, f"removed 'acp' command exit={acp_run.returncode}")
-    unknown_run = subprocess.run([BIN, "bogus-command"], capture_output=True, text=True, timeout=10)
+    unknown_run = run_cli(binary, ["bogus-command"])
     check(unknown_run.returncode == 2, f"unknown command exit={unknown_run.returncode}")
     for flag in ("--version", "-V"):
-        version_run = subprocess.run([BIN, flag], capture_output=True, text=True, timeout=10)
+        version_run = run_cli(binary, [flag])
         check(
             version_run.returncode == 0 and version_run.stdout.startswith("gemini-task-acp "),
             f"{flag} unexpected: {version_run.stdout!r}",
         )
-    doctor_help = subprocess.run([BIN, "doctor", "--help"], capture_output=True, text=True, timeout=10)
+    doctor_help = run_cli(binary, ["doctor", "--help"])
     check(doctor_help.returncode == 0, f"doctor --help exit={doctor_help.returncode}: {doctor_help.stderr}")
     check("doctor" in doctor_help.stdout, f"doctor --help missing 'doctor': {doctor_help.stdout!r}")
     check("Commands:" not in doctor_help.stdout and "Usage:\n" not in doctor_help.stdout, f"doctor --help printed top-level help: {doctor_help.stdout!r}")
-    gc_help = subprocess.run([BIN, "gc-chats", "--help"], capture_output=True, text=True, timeout=10)
+    gc_help = run_cli(binary, ["gc-chats", "--help"])
     check(gc_help.returncode == 0, f"gc-chats --help exit={gc_help.returncode}: {gc_help.stderr}")
     check("gc-chats" in gc_help.stdout, f"gc-chats --help missing 'gc-chats': {gc_help.stdout!r}")
     check("Commands:" not in gc_help.stdout and "Usage:\n" not in gc_help.stdout, f"gc-chats --help printed top-level help: {gc_help.stdout!r}")
@@ -757,7 +879,14 @@ def run_generic_client(server, cwd):
 
 if __name__ == "__main__":
     try:
-        main()
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        kill_active_servers()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(130)
     except Exception as error:
-        print(f"FAIL {error}", file=sys.stderr)
-        sys.exit(1)
+        print(f"FAIL {error}", file=sys.stderr, flush=True)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)

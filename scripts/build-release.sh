@@ -31,8 +31,12 @@ SIGN_IDENTITY=""
 KEYCHAIN=""
 DRY_RUN=0
 MACOS_TARGET="${GEMINI_TASK_ACP_MACOS_TARGET:-14.0}"
+NCPU="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+[[ "$NCPU" =~ ^[0-9]+$ && "$NCPU" -gt 0 ]] || NCPU=4
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 WORK=""
+ARM64_PID=""
+X86_64_PID=""
 
 die() {
   echo "build-release: $*" >&2
@@ -46,18 +50,46 @@ Usage: scripts/build-release.sh --version <semver> [--arch arm64|x86_64|universa
                                 [--keychain <path>] [--dry-run]
 
 Compiles Sources into a temp directory (never .build/) with
-swiftc -O -swift-version 5 -framework Cocoa -framework ApplicationServices
-  -framework Security -framework LocalAuthentication -lsqlite3,
+swiftc -O -whole-module-optimization -num-threads <ncpu> -swift-version 5
+  -framework Cocoa -framework ApplicationServices -framework Security
+  -framework LocalAuthentication -lsqlite3
+  (universal builds with ncpu >= 3 compile arm64 and x86_64 concurrently
+  using max(1, (ncpu + 1) / 2) threads per slice),
 then writes gemini-task-acp-v<version>-darwin-<arch>.tar.gz and <tarball>.sha256.
 EOF
 }
 
+kill_slice_pids() {
+  local pid
+  for pid in "$ARM64_PID" "$X86_64_PID"; do
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done
+  for pid in "$ARM64_PID" "$X86_64_PID"; do
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  ARM64_PID=""
+  X86_64_PID=""
+}
+
 cleanup() {
+  kill_slice_pids
   if [[ -n "${WORK}" && -d "${WORK}" ]]; then
     rm -rf "${WORK}"
   fi
 }
+
+on_signal() {
+  local code="$1"
+  kill_slice_pids
+  exit "$code"
+}
 trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -243,30 +275,119 @@ PY
 print_swiftc() {
   local arch="$1"
   local out_bin="$2"
+  local threads="${3:-$NCPU}"
   local target="${arch}-apple-macosx${MACOS_TARGET}"
-  printf 'swiftc -O -swift-version 5 -target %s -sdk $(xcrun --show-sdk-path --sdk macosx) -D GEMINI_TASK_ACP_VERSION_OVERRIDE -framework Cocoa -framework ApplicationServices -framework Security -framework LocalAuthentication -lsqlite3 -o %s <temp>/kit/**/*.swift <temp>/app/main.swift\n' \
-    "$target" "$out_bin"
+  printf 'swiftc -O -whole-module-optimization -num-threads %s -swift-version 5 -target %s -sdk $(xcrun --show-sdk-path --sdk macosx) -D GEMINI_TASK_ACP_VERSION_OVERRIDE -framework Cocoa -framework ApplicationServices -framework Security -framework LocalAuthentication -lsqlite3 -o %s <temp>/kit/**/*.swift <temp>/app/main.swift\n' \
+    "$threads" "$target" "$out_bin"
 }
 
 run_swiftc() {
   local arch="$1"
   local out_bin="$2"
+  local threads="${3:-$NCPU}"
+  local exec_mode="${4:-}"
   local target="${arch}-apple-macosx${MACOS_TARGET}"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    print_swiftc "$arch" "$out_bin"
+    print_swiftc "$arch" "$out_bin" "$threads"
     return 0
   fi
-  swiftc -O -swift-version 5 \
-    -target "$target" \
-    -sdk "$SDK" \
-    -D GEMINI_TASK_ACP_VERSION_OVERRIDE \
-    -framework Cocoa \
-    -framework ApplicationServices \
-    -framework Security \
-    -framework LocalAuthentication \
-    -lsqlite3 \
-    -o "$out_bin" \
+  local -a cmd
+  cmd=(
+    swiftc -O -whole-module-optimization -num-threads "$threads" -swift-version 5
+    -target "$target"
+    -sdk "$SDK"
+    -D GEMINI_TASK_ACP_VERSION_OVERRIDE
+    -framework Cocoa
+    -framework ApplicationServices
+    -framework Security
+    -framework LocalAuthentication
+    -lsqlite3
+    -o "$out_bin"
     "${SWIFT_SOURCES[@]}"
+  )
+  if [[ "$exec_mode" == "exec" ]]; then
+    exec "${cmd[@]}"
+  fi
+  "${cmd[@]}"
+}
+
+pid_alive() {
+  local pid="$1"
+  local stat
+  [[ -n "$pid" ]] || return 1
+  stat="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
+  stat="${stat#"${stat%%[![:space:]]*}"}"
+  [[ -n "$stat" && "${stat#Z}" == "$stat" ]]
+}
+
+build_universal_parallel() {
+  local arm64_bin="$1"
+  local x86_64_bin="$2"
+  local slice_threads=$(( (NCPU + 1) / 2 ))
+  if [[ "$slice_threads" -lt 1 ]]; then
+    slice_threads=1
+  fi
+  local arm64_log="${WORK}/swiftc-arm64.log"
+  local x86_64_log="${WORK}/swiftc-x86_64.log"
+  local arm64_rc=0
+  local x86_64_rc=0
+  local arm64_done=0
+  local x86_64_done=0
+
+  run_swiftc arm64 "$arm64_bin" "$slice_threads" exec >"$arm64_log" 2>&1 &
+  ARM64_PID=$!
+  run_swiftc x86_64 "$x86_64_bin" "$slice_threads" exec >"$x86_64_log" 2>&1 &
+  X86_64_PID=$!
+
+  while [[ "$arm64_done" -eq 0 && "$x86_64_done" -eq 0 ]]; do
+    if ! pid_alive "$ARM64_PID"; then
+      wait "$ARM64_PID" || arm64_rc=$?
+      arm64_done=1
+      if [[ "$arm64_rc" -ne 0 ]] && pid_alive "$X86_64_PID"; then
+        kill -TERM "$X86_64_PID" 2>/dev/null || true
+      fi
+      break
+    fi
+    if ! pid_alive "$X86_64_PID"; then
+      wait "$X86_64_PID" || x86_64_rc=$?
+      x86_64_done=1
+      if [[ "$x86_64_rc" -ne 0 ]] && pid_alive "$ARM64_PID"; then
+        kill -TERM "$ARM64_PID" 2>/dev/null || true
+      fi
+      break
+    fi
+    sleep 0.2
+  done
+
+  if [[ "$arm64_done" -eq 0 ]]; then
+    wait "$ARM64_PID" || arm64_rc=$?
+  fi
+  if [[ "$x86_64_done" -eq 0 ]]; then
+    wait "$X86_64_PID" || x86_64_rc=$?
+  fi
+  ARM64_PID=""
+  X86_64_PID=""
+
+  if [[ "$arm64_rc" -ne 0 || "$x86_64_rc" -ne 0 ]]; then
+    echo "build-release: === arm64 slice log (exit ${arm64_rc}) ===" >&2
+    if [[ -f "$arm64_log" ]]; then
+      cat "$arm64_log" >&2
+    fi
+    echo "build-release: === x86_64 slice log (exit ${x86_64_rc}) ===" >&2
+    if [[ -f "$x86_64_log" ]]; then
+      cat "$x86_64_log" >&2
+    fi
+    die "universal build failed (arm64 exit=${arm64_rc}, x86_64 exit=${x86_64_rc})"
+  fi
+
+  if [[ -s "$arm64_log" ]]; then
+    echo "build-release: === arm64 slice log ===" >&2
+    cat "$arm64_log" >&2
+  fi
+  if [[ -s "$x86_64_log" ]]; then
+    echo "build-release: === x86_64 slice log ===" >&2
+    cat "$x86_64_log" >&2
+  fi
 }
 
 sign_bin() {
@@ -360,8 +481,12 @@ SWIFT_SOURCES+=("$APP_DIR/main.swift")
 FINAL="${STAGE}/gemini-task-acp"
 case "$ARCH" in
   universal)
-    run_swiftc arm64 "${WORK}/gemini-task-acp-arm64"
-    run_swiftc x86_64 "${WORK}/gemini-task-acp-x86_64"
+    if [[ "$NCPU" -ge 3 ]]; then
+      build_universal_parallel "${WORK}/gemini-task-acp-arm64" "${WORK}/gemini-task-acp-x86_64"
+    else
+      run_swiftc arm64 "${WORK}/gemini-task-acp-arm64"
+      run_swiftc x86_64 "${WORK}/gemini-task-acp-x86_64"
+    fi
     lipo -create "${WORK}/gemini-task-acp-arm64" "${WORK}/gemini-task-acp-x86_64" -output "$FINAL"
     ;;
   *)

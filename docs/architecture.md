@@ -79,7 +79,7 @@ flowchart LR
 | 9 | **`f21`-only thoughts** | `f31` carries noisy intermediate status narration; forwarding it to `agent_thought_chunk` degrades the signal-to-noise ratio of the thought stream. | Emitting `f31` status text as thought chunks. | [BaseTurnPresenter.swift:3](../Sources/GeminiTaskACPKit/Adapters/BaseTurnPresenter.swift), [BaseTurnPresenter.swift:138-159](../Sources/GeminiTaskACPKit/Adapters/BaseTurnPresenter.swift) |
 | 10 | **Explicit non-T3 clients are never hijacked** | Launching Zed/Neovim from a T3 terminal or a shell that inherited `T3CODE_*` env vars must not silently switch it to the T3 adapter. | Ignoring `clientInfo` and selecting `T3CodeClientAdapter` solely from env vars. | [ClientAdapter.swift:69-94](../Sources/GeminiTaskACPKit/Adapters/ClientAdapter.swift), [ClientAdapter.swift:123-147](../Sources/GeminiTaskACPKit/Adapters/ClientAdapter.swift) |
 | 11 | **`sessions.json` `flock`/atomic writes & title write-once** | Prevents multi-process lost updates and stops late turn snapshots from clobbering titles set via `session/set_title`. | Writing the file without locking, or overwriting an existing non-empty title with an empty/stale one in `upsert`. | [SessionStore.swift:207-232](../Sources/GeminiTaskACPKit/Storage/SessionStore.swift), [SessionStore.swift:265-313](../Sources/GeminiTaskACPKit/Storage/SessionStore.swift) |
-| 12 | **Zero third-party dependencies** | No `Package.swift`; builds strictly with system `swiftc` and Apple system frameworks to minimize supply-chain and build-drift risk. | Adding `Package.swift`, `Podfile`, `package.json`, or similar dependency manifests at the repo root. | [Makefile:1-2](../Makefile), [Makefile:23-25](../Makefile) |
+| 12 | **Zero third-party dependencies** | No `Package.swift`; builds strictly with system `swiftc` and Apple system frameworks to minimize supply-chain and build-drift risk. | Adding `Package.swift`, `Podfile`, `package.json`, or similar dependency manifests at the repo root. | [Makefile:1-4](../Makefile), [Makefile:29-31](../Makefile) |
 
 Additional boundaries:
 - **Decryption and key boundary**: `ArgoKeystore` permits only `userDataKeyID = 2`, wipes raw Keychain buffers and parsing buffers with `memset_s`, and uses `loadNonInteractiveIfNeeded()` on non-interactive paths to avoid latching transient failures ([ArgoKeystore.swift:120-126](../Sources/GeminiTaskACPKit/Storage/ArgoKeystore.swift), [ArgoKeystore.swift:141](../Sources/GeminiTaskACPKit/Storage/ArgoKeystore.swift), [ArgoKeystore.swift:65](../Sources/GeminiTaskACPKit/Storage/ArgoKeystore.swift), [ArgoKeystore.swift:291](../Sources/GeminiTaskACPKit/Storage/ArgoKeystore.swift)).
@@ -104,13 +104,12 @@ Additional boundaries:
 
 ## 7. Tests and Design Guards
 
-`make test` runs in the following order ([Makefile:40-44](../Makefile)):
+`make test` runs in the following order ([Makefile](../Makefile)):
 
-1. **`sign` + test binary build**: Builds and code-signs `.build/gemini-task-acp` and builds `.build/gemini-task-acp-tests`.
-2. **`python3 scripts/check_architecture_dag.py`**: Statically verifies the 8-layer `ALLOWED_DEPS` one-way dependency allowlist.
-3. **`python3 scripts/check_design_guards.py`**: Statically verifies 6 design guards (single `sqlite3_open*` entrypoint with read-only flags, zero network APIs, no bare `print(`, no T3-specific identifiers outside `Adapters/`, `deleteOnClosePolicy` defaulting to `.off`, and no third-party dependency manifests at the repo root).
-4. **Swift unit test binary (`.build/gemini-task-acp-tests`)**: Covers core state-machine, decryption/decoding, storage concurrency, and adapter-selection unit tests.
-5. **`python3 scripts/test_acp_mock.py`**: ACP v1 protocol regression suite backed by `MockAgentDriver`.
+1. **`python3 scripts/check_architecture_dag.py`**: Statically verifies the 8-layer `ALLOWED_DEPS` one-way dependency allowlist.
+2. **`python3 scripts/check_design_guards.py`**: Statically verifies 6 design guards (single `sqlite3_open*` entrypoint with read-only flags, zero network APIs, no bare `print(`, no T3-specific identifiers outside `Adapters/`, `deleteOnClosePolicy` defaulting to `.off`, and no third-party dependency manifests at the repo root).
+3. **Incremental debug builds**: Builds `.build/gemini-task-acp-tests` and `.build/gemini-task-acp-debug` with `swiftc -c -incremental -enable-batch-mode -j <ncpu>` using per-target output-file maps (`scripts/gen_output_file_map.py`) and a separate link step. The optimized `.build/gemini-task-acp` is built and signed only by `make sign` / `make restart`.
+4. **Parallel tests**: Runs `python3 scripts/run_unit_shards.py --binary .build/gemini-task-acp-tests` (discovers the 27 unit suites via `--list` and runs each in its own subprocess, longest-first, with a bounded worker pool) and `python3 scripts/test_acp_mock.py --binary .build/gemini-task-acp-debug` (ACP v1 protocol regression suite backed by `MockAgentDriver`, whose CLI-help, protocol, T3-client, and generic-client scenarios run concurrently under a 90-second script timeout) concurrently; `make test` fails if either fails. `make test-suite SUITE=<name>` runs selected unit suites directly for local debugging.
 
 ## 8. Session Lifecycle and `gc-chats`
 
