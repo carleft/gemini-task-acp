@@ -287,11 +287,13 @@ enum DisplayWakeCoordinator {
     static func ensureDisplayReady(
         isLocked: () -> Bool,
         isAsleep: () -> Bool,
+        autoWakeEnabled: Bool = true,
         wake: () -> Void,
         waitUntilAwake: () -> Bool
     ) -> Outcome {
         if isLocked() { return .screenLocked }
         if !isAsleep() { return .ready }
+        if !autoWakeEnabled { return .stillAsleep }
         wake()
         return waitUntilAwake() ? .wokeUp : .stillAsleep
     }

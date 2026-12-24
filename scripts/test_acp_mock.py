@@ -776,6 +776,46 @@ def run_protocol(server, authorized):
     )
     check("stdout" not in turn_log, turn_log)
 
+    # Regression: session/cancel while blocked on session/request_permission must unblock
+    # promptly without replying to the permission request, and turnQueue must accept a follow-up turn.
+    server.send({
+        "id": 12,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "please [mock-approval]"}],
+        },
+    })
+    saw_perm = {"value": False}
+    cancel_started = {"t": None}
+
+    def cancel_without_reply(message):
+        if message.get("method") != "session/request_permission":
+            return False
+        saw_perm["value"] = True
+        cancel_started["t"] = time.monotonic()
+        server.send({"method": "session/cancel", "params": {"sessionId": session_id}})
+        return True
+
+    perm_cancelled, _ = collect_turn(server, 12, on_message=cancel_without_reply, timeout=4)
+    check(saw_perm["value"], perm_cancelled)
+    check(cancel_started["t"] is not None, perm_cancelled)
+    cancel_elapsed = time.monotonic() - cancel_started["t"]
+    check(cancel_elapsed < 2.0, f"cancel during permission took {cancel_elapsed:.2f}s")
+    check(perm_cancelled["result"]["stopReason"] == "cancelled", perm_cancelled)
+
+    server.send({
+        "id": 13,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "hello"}],
+        },
+    })
+    follow_up, follow_up_updates = collect_turn(server, 13, timeout=8)
+    assert_chunks(follow_up_updates, require_thought=True)
+    check(follow_up["result"]["stopReason"] == "end_turn", follow_up)
+
 
 def load_session(server, session_id):
     path = os.path.join(server.state.name, "sessions.json")

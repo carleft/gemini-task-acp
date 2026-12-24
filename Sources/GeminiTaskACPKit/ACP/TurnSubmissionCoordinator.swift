@@ -89,7 +89,8 @@ struct TurnSubmissionCoordinator {
                 mountDir: scratchFirstTurn ? "" : (firstTurn ? (stored.mountDir ?? "") : ""),
                 model: requestedModel,
                 prompt: prompt,
-                attachments: attachments
+                attachments: attachments,
+                shouldCancel: { control.isCancelled() }
             )
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
             turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=1")
@@ -97,6 +98,38 @@ struct TurnSubmissionCoordinator {
         } catch {
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
             let driverError = error as? DriverError
+            if driverError?.kind == .axLockCancelled || control.isCancelled() {
+                turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=0 cancelled=1")
+                trace.begin(
+                    sessionId: stored.sessionId,
+                    chatUUID: stored.chatUUID,
+                    prompt: text,
+                    turnId: turnId,
+                    startedAt: turnStart,
+                    clientAdapter: selected.id
+                )
+                recorder.logPromptIngress(
+                    turnId: turnId,
+                    attachments: attachments,
+                    unhandledPromptBlocks: unhandledPromptBlocks,
+                    trace: trace,
+                    writeTurnLog: false
+                )
+                turnLog.layer("engine", turnId: turnId, obsSeq: 0, event: "cancel", fields: "because=client")
+                trace.recordEngineEvent(event: "cancel", obsSeq: 0, reason: "client")
+                recorder.logEnd(
+                    trace: trace,
+                    turnId: turnId,
+                    obsSeq: 0,
+                    stopReason: "cancelled",
+                    because: "client",
+                    sample: nil,
+                    engine: nil,
+                    polls: 0,
+                    counters: TurnDispatchCounters()
+                )
+                return .finished(.stop("cancelled"))
+            }
             let isMaybeSent = driverError?.maybeSent == true
             let isUnavailableModel = driverError?.unavailableModel == true
             if isUnavailableModel, let consumed = consumedRequestedModel {

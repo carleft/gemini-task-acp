@@ -64,9 +64,7 @@ extension LiveGeminiAXDriver {
         let trimmed = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
         let budget = max(0, timeout)
-        return sync {
-            deleteConversationImpl(chatUUID: trimmed, timeout: budget)
-        }
+        return deleteConversationImpl(chatUUID: trimmed, timeout: budget)
     }
 
     private func deleteConversationImpl(chatUUID: String, timeout: TimeInterval) -> Bool {
@@ -79,11 +77,11 @@ extension LiveGeminiAXDriver {
             Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
         }
 
-        var candidateIDs = locateCandidateIDs(chatUUID)
+        var candidateIDs = sync { locateCandidateIDs(chatUUID) }
 
         // Fail fast when the read-only store is unavailable: never run a destructive AX delete
         // while the DB state is unknown.
-        guard let initiallyExists = readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) else {
+        guard let initiallyExists = sync({ readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) }) else {
             StderrLog.write("delete_chat chat=\(chatUUID) result=store_unavailable ms=\(elapsedMs())")
             return false
         }
@@ -107,9 +105,11 @@ extension LiveGeminiAXDriver {
         func attemptMode() -> String {
             usedActivation ? "activated" : "background"
         }
-        let focusGeminiPID: pid_t = cache.pid != 0
-            ? cache.pid
-            : (GeminiAX.runningApplication()?.processIdentifier ?? 0)
+        let focusGeminiPID: pid_t = sync {
+            cache.pid != 0
+                ? cache.pid
+                : (GeminiAX.runningApplication()?.processIdentifier ?? 0)
+        }
         let focusSnapshot = focusGeminiPID != 0
             ? FocusGuard.shared.captureSnapshot(geminiPID: focusGeminiPID)
             : nil
@@ -136,7 +136,11 @@ extension LiveGeminiAXDriver {
             )
         }
 
-        let axResult: AXDeleteStageResult = preservingFocus("deleteConversation", settleMs: 60, watchMs: 800) {
+        let axResult: AXDeleteStageResult = tryWithAXLock(
+            op: "deleteConversation",
+            timeout: min(remaining(), RuntimeConfig.axLockTimeout())
+        ) {
+            preservingFocus("deleteConversation", settleMs: 60, watchMs: 800) {
             guard let context = try? requireApp() else {
                 return .failed("app_unavailable")
             }
@@ -233,6 +237,7 @@ extension LiveGeminiAXDriver {
                 return .failed(reason)
             }
         }
+        } ?? .failed("ax_lock_timeout")
 
         switch axResult {
         case .alreadyDeleted:
@@ -248,14 +253,14 @@ extension LiveGeminiAXDriver {
 
         restoreFocusIfGeminiFrontmost("deleteConversation.verify")
 
-        // Poll read-only ChatInfo2.store within the shared deadline until the row disappears.
-        ensureWALWatch()
+        // Poll read-only ChatInfo2.store within the shared deadline until the row disappears (lock-free).
+        sync { ensureWALWatch() }
         let verifyDeadline = CFAbsoluteTimeGetCurrent() + remaining()
         while true {
             restoreFocusIfGeminiFrontmost("deleteConversation.verify")
-            if let exists = readOnlyChatExists(chatUUID, candidateIDs: candidateIDs), !exists {
+            if let exists = sync({ readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) }), !exists {
                 releaseSession(chatUUID: chatUUID)
-                cache.clearConversationRefs()
+                sync { cache.clearConversationRefs() }
                 StderrLog.write("delete_chat chat=\(chatUUID) result=ok ms=\(elapsedMs()) mode=\(attemptMode())")
                 return true
             }

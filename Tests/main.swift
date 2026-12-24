@@ -28,6 +28,9 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("AcpLocalization", { try AcpLocalizationTests().runAll() }),
     ("GeminiUICatalogBilingual", { try GeminiUICatalogBilingualTests().runAll() }),
     ("ErrorLocalization", { try ErrorLocalizationTests().runAll() }),
+    ("PermissionCancel", { try PermissionCancelTests().runAll() }),
+    ("AXProcessLock", { try AXProcessLockTests().runAll() }),
+    ("EnvironmentReportVersion", { try EnvironmentReportVersionTests().runAll() }),
 ]
 
 private func writeStderr(_ text: String) {

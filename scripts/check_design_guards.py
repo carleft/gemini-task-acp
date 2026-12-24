@@ -234,7 +234,10 @@ def check_no_dependency_manifests() -> list[str]:
     violations: list[str] = []
     for name in FORBIDDEN_ROOT_MANIFESTS:
         if (REPO_ROOT / name).exists():
-            violations.append(f"{name}:1: [zero-deps] forbidden third-party dependency manifest at repo root")
+            violations.append(
+                f"{name}:1: [zero-deps] forbidden package/dependency manifest at repo root "
+                "(swiftc-only build; see docs/decisions.md §7)"
+            )
     return violations
 
 

@@ -13,6 +13,8 @@ final class LiveGeminiAXDriver: AgentDriver {
     static let signInMessage = "Gemini.app is not signed in. Open Gemini, sign in, and try again."
     let queue = DispatchQueue(label: "gemini-task-acp.ax")
     let marker = DispatchSpecificKey<Bool>()
+    let axProcessLock: AXProcessLock
+    private var axLockDepth = 0
     let keystore: KeyProviding
     let chatStore: PersistentChatStore
     let decryptor: ChatMessageDecryptor
@@ -70,11 +72,13 @@ final class LiveGeminiAXDriver: AgentDriver {
     init(
         keystore: KeyProviding = ArgoKeystore(allowInteraction: RuntimeConfig.keychainInteractionAllowed()),
         chatStore: PersistentChatStore = PersistentChatStore(),
-        sessions: SessionStore? = nil
+        sessions: SessionStore? = nil,
+        axProcessLock: AXProcessLock? = nil
     ) {
         self.keystore = keystore
         self.chatStore = chatStore
         self.sessions = sessions
+        self.axProcessLock = axProcessLock ?? AXProcessLock(directory: sessions?.directory ?? RuntimeConfig.stateDirectory())
         self.decryptor = ChatMessageDecryptor(
             chatStore: chatStore,
             keystore: keystore,
@@ -97,12 +101,19 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func currentModelName() -> String? {
-        sync {
+        let cached: String? = sync {
             let now = CFAbsoluteTimeGetCurrent()
-            if let cached = RuntimeConfig.cleaned(cache.cachedModelName),
+            if let name = RuntimeConfig.cleaned(cache.cachedModelName),
                now - cache.cachedModelAt < 5 {
-                return cached
+                return name
             }
+            return nil
+        }
+        if let cached {
+            return cached
+        }
+        let timeout = min(0.3, RuntimeConfig.axLockTimeout())
+        return tryWithAXLock(op: "currentModelName", timeout: timeout) {
             guard let app = GeminiAX.runningApplication(),
                   let (_, window) = cachedWindow(for: app),
                   let live = RuntimeConfig.cleaned(readModelName(window: window)) else {
@@ -111,7 +122,7 @@ final class LiveGeminiAXDriver: AgentDriver {
             cache.cachedModelName = live
             cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
             return live
-        }
+        } ?? nil
     }
 
     func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? {
@@ -123,7 +134,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
-        try submit(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model, prompt: prompt, attachments: [])
+        try submit(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model, prompt: prompt, attachments: [], shouldCancel: nil)
     }
 
     func submit(
@@ -133,7 +144,27 @@ final class LiveGeminiAXDriver: AgentDriver {
         prompt: String,
         attachments: [PromptAttachment]
     ) throws -> String {
-        try sync {
+        try submit(
+            existingChatUUID: existingChatUUID,
+            mountDir: mountDir,
+            model: model,
+            prompt: prompt,
+            attachments: attachments,
+            shouldCancel: nil
+        )
+    }
+
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment],
+        shouldCancel: (() -> Bool)?
+    ) throws -> String {
+        let baseTimeout = RuntimeConfig.axLockTimeout()
+        let effectiveTimeout = RuntimeConfig.turnTimeout().map { min(baseTimeout, $0) } ?? baseTimeout
+        return try withAXLock(op: "submit", timeout: effectiveTimeout, shouldCancel: shouldCancel) {
             try submitImpl(
                 existingChatUUID: existingChatUUID,
                 mountDir: mountDir,
@@ -161,19 +192,68 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
-        sync { resolveToolImpl(chatUUID: chatUUID, allow: allow, expected: expected) }
+        resolveToolCard(chatUUID: chatUUID, allow: allow, expected: expected, shouldCancel: nil)
+    }
+
+    func resolveToolCard(
+        chatUUID: String?,
+        allow: Bool,
+        expected: ApprovalRequest?,
+        shouldCancel: (() -> Bool)?
+    ) -> ToolCardResolveResult {
+        let actionField = expected?.allowActionField
+        let semantics = expected?.actionSemantics.rawValue ?? ToolConsentActionSemantics.inTaskTool.rawValue
+        if allow, expected?.isHostLevelConsent == true {
+            return ToolCardResolveResult(
+                ok: false,
+                reason: "host-level-allow-blocked",
+                allowActionField: actionField,
+                actionSemantics: semantics
+            )
+        }
+        do {
+            return try withAXLock(op: "resolveToolCard", timeout: RuntimeConfig.axLockTimeout(), shouldCancel: shouldCancel) {
+                resolveToolImpl(chatUUID: chatUUID, allow: allow, expected: expected)
+            }
+        } catch let error as DriverError {
+            let reason: String
+            switch error.kind {
+            case .axLockCancelled:
+                reason = "ax-lock-cancelled"
+            case .axLockTimeout:
+                reason = "ax-lock-timeout"
+            default:
+                reason = "ax-lock-failed"
+            }
+            return ToolCardResolveResult(
+                ok: false,
+                reason: reason,
+                allowActionField: actionField,
+                actionSemantics: semantics
+            )
+        } catch {
+            return ToolCardResolveResult(
+                ok: false,
+                reason: "ax-lock-failed",
+                allowActionField: actionField,
+                actionSemantics: semantics
+            )
+        }
     }
 
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
-        sync { probePostClickStateImpl(chatUUID: chatUUID, expected: expected) }
+        let timeout = min(1.5, RuntimeConfig.axLockTimeout())
+        return tryWithAXLock(op: "probePostClickState", timeout: timeout) {
+            probePostClickStateImpl(chatUUID: chatUUID, expected: expected)
+        } ?? nil
     }
 
     func stopConversation(chatUUID: String) -> Bool {
         eventMonitor.signal()
-        return sync {
-            StopConversationCoordinator.stop(
-                chatUUID: chatUUID,
-                isAlreadyTerminal: {
+        return StopConversationCoordinator.stop(
+            chatUUID: chatUUID,
+            isAlreadyTerminal: {
+                self.sync {
                     let skip = StopConversationCoordinator.shouldSkipAXStop(
                         chatUUID: chatUUID,
                         chatStore: self.chatStore,
@@ -184,15 +264,18 @@ final class LiveGeminiAXDriver: AgentDriver {
                         StderrLog.write("stopConversation skipped AX (db already terminal) chat=\(chatUUID)")
                     }
                     return skip
-                },
-                performAXStop: {
+                }
+            },
+            performAXStop: {
+                let timeout = min(5.0, RuntimeConfig.axLockTimeout())
+                return self.tryWithAXLock(op: "stopConversation", timeout: timeout) {
                     if !chatUUID.isEmpty {
                         _ = try? self.focusImpl(chatUUID)
                     }
                     return self.preservingFocus("stopConversation") { self.stopImpl() }
-                }
-            )
-        }
+                } ?? false
+            }
+        )
     }
 
     func exportGeneratedImage(
@@ -219,7 +302,11 @@ final class LiveGeminiAXDriver: AgentDriver {
         minConversationImageIndex: Int,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
-        sync {
+        tryWithAXLock(
+            op: "exportGeneratedImage",
+            timeout: RuntimeConfig.axLockTimeout(),
+            shouldCancel: shouldCancel
+        ) {
             exportGeneratedImageImpl(
                 chatUUID: chatUUID,
                 image: image,
@@ -228,7 +315,7 @@ final class LiveGeminiAXDriver: AgentDriver {
                 minConversationImageIndex: minConversationImageIndex,
                 shouldCancel: shouldCancel
             )
-        }
+        } ?? nil
     }
 
     func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
@@ -263,6 +350,73 @@ final class LiveGeminiAXDriver: AgentDriver {
                 cache.lastKnownSelectedChatUUID = ""
             }
         }
+    }
+
+    func withAXLock<T>(
+        op: String,
+        timeout: TimeInterval? = nil,
+        shouldCancel: (() -> Bool)? = nil,
+        _ body: () throws -> T
+    ) throws -> T {
+        if DispatchQueue.getSpecific(key: marker) == true && axLockDepth > 0 {
+            axLockDepth += 1
+            defer { axLockDepth -= 1 }
+            return try body()
+        }
+        let effectiveTimeout = timeout ?? RuntimeConfig.axLockTimeout()
+        let acquiredGuard: AXProcessLock.LockGuard
+        switch axProcessLock.acquire(op: op, timeout: effectiveTimeout, shouldCancel: shouldCancel) {
+        case .acquired(let token, _):
+            acquiredGuard = token
+        case .cancelled:
+            throw DriverError(
+                message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                kind: .axLockCancelled
+            )
+        case .timedOut:
+            let seconds = max(1, Int(effectiveTimeout.rounded()))
+            throw DriverError(
+                message: L10n.Errors.renderKind(.axLockTimeout(seconds: seconds), locale: .en),
+                kind: .axLockTimeout(seconds: seconds)
+            )
+        case .failed(let code):
+            throw DriverError(message: "Failed to acquire AX process lock (errno=\(code))")
+        }
+        defer { acquiredGuard.release() }
+        return try sync {
+            axLockDepth += 1
+            defer { axLockDepth -= 1 }
+            invalidateCrossProcessUICache()
+            return try body()
+        }
+    }
+
+    func tryWithAXLock<T>(
+        op: String,
+        timeout: TimeInterval,
+        shouldCancel: (() -> Bool)? = nil,
+        _ body: () -> T
+    ) -> T? {
+        if DispatchQueue.getSpecific(key: marker) == true && axLockDepth > 0 {
+            axLockDepth += 1
+            defer { axLockDepth -= 1 }
+            return body()
+        }
+        guard case .acquired(let token, _) = axProcessLock.acquire(op: op, timeout: timeout, shouldCancel: shouldCancel) else {
+            return nil
+        }
+        defer { token.release() }
+        return sync {
+            axLockDepth += 1
+            defer { axLockDepth -= 1 }
+            invalidateCrossProcessUICache()
+            return body()
+        }
+    }
+
+    private func invalidateCrossProcessUICache() {
+        cache.clearSelectedChat(clearLastKnown: false)
+        cache.cachedModelName = nil
     }
 
     func sync<T>(_ body: () throws -> T) rethrows -> T {

@@ -89,8 +89,19 @@ final class AcpSessionServer {
         while let message = transport.readMessage() {
             handle(message)
         }
+        cancelActiveTurnsOnEOF()
         drainPendingCloseSessionsOnEOF()
         return 0
+    }
+
+    private func cancelActiveTurnsOnEOF() {
+        lock.lock()
+        let activeControls = Array(active.values)
+        lock.unlock()
+        for control in activeControls {
+            control.cancel()
+        }
+        transport.cancelPendingReverseRequests()
     }
 
     private func drainPendingCloseSessionsOnEOF() {

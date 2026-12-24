@@ -12,7 +12,8 @@ extension LiveGeminiAXDriver {
         hasAttachments: Bool = false,
         attachmentRoots: [AXUIElement] = [],
         attachmentChipBaseline: Int = 0,
-        dbNewUserRowCheck: (() -> Bool)? = nil
+        dbNewUserRowCheck: (() -> Bool)? = nil,
+        preSendChatCheck: (() -> Bool)? = nil
     ) throws -> WriteSendReport {
         try preservingFocus("writeAndSend", settleMs: 40) {
             try writeAndSendImpl(
@@ -22,7 +23,8 @@ extension LiveGeminiAXDriver {
                 hasAttachments: hasAttachments,
                 attachmentRoots: attachmentRoots,
                 attachmentChipBaseline: attachmentChipBaseline,
-                dbNewUserRowCheck: dbNewUserRowCheck
+                dbNewUserRowCheck: dbNewUserRowCheck,
+                preSendChatCheck: preSendChatCheck
             )
         }
     }
@@ -35,7 +37,8 @@ extension LiveGeminiAXDriver {
         hasAttachments: Bool = false,
         attachmentRoots: [AXUIElement] = [],
         attachmentChipBaseline: Int = 0,
-        dbNewUserRowCheck: (() -> Bool)? = nil
+        dbNewUserRowCheck: (() -> Bool)? = nil,
+        preSendChatCheck: (() -> Bool)? = nil
     ) throws -> WriteSendReport {
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard hasText || hasAttachments else {
@@ -181,6 +184,11 @@ extension LiveGeminiAXDriver {
             return axBool(button, kAXEnabledAttribute) ?? false
         }), let send = sendButton else {
             throw DriverError(message: "Send button is unavailable")
+        }
+
+        if let preSendChatCheck, !preSendChatCheck() {
+            StderrLog.write("writeAndSend aborted: selected chat drifted before send")
+            throw DriverError(message: "Selected conversation changed before sending; aborted to avoid sending to the wrong chat.")
         }
 
         let pressOutcome = SendButtonPressCoordinator.pressOnceOrRefreshOnError(

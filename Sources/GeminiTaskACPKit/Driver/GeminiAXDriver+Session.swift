@@ -183,6 +183,11 @@ extension LiveGeminiAXDriver {
         report.accessibilityTrusted = AXIsProcessTrusted()
         let geminiURL = GeminiAX.resolvedAppURL()
         report.geminiInstalled = FileManager.default.fileExists(atPath: geminiURL.path)
+        if report.geminiInstalled {
+            report.geminiVersion = RuntimeConfig.cleaned(
+                Bundle(url: geminiURL)?.infoDictionary?["CFBundleShortVersionString"] as? String
+            )
+        }
         report.screenLocked = isScreenLocked()
         report.displayAsleep = isDisplayAsleep()
         report.alias = location.alias

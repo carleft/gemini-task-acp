@@ -185,6 +185,11 @@ extension LiveGeminiAXDriver {
                 attachmentChipBaseline: attachmentChipBaseline,
                 dbNewUserRowCheck: {
                     self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed)
+                },
+                preSendChatCheck: {
+                    self.cache.clearSelectedChat(clearLastKnown: false)
+                    guard let (_, currentWin) = self.cachedWindow(for: context.app) else { return false }
+                    return self.isSelectedChat(existingChatUUID, in: currentWin)
                 }
             )
         } catch {
