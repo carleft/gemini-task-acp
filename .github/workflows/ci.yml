@@ -26,7 +26,7 @@ jobs:
   test:
     name: make test
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,7 +43,7 @@ jobs:
 
       - name: Docs-only PR notice
         if: steps.changes.outputs.code != 'true'
-        run: echo "Docs-only PR detected; skipping code tests and packaging self-test."
+        run: echo "Docs-only PR detected; skipping code tests, packaging checks, and npm smoke test."
 
       - name: Run tests
         if: steps.changes.outputs.code == 'true'
@@ -57,28 +57,9 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         run: node --test scripts/test_setup_t3.mjs
 
-  npm-smoke:
-    name: npm smoke
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
-
-      - name: Detect non-docs changes
-        id: changes
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: scripts/ci_detect_docs_only.sh
-
-      - name: Docs-only PR notice
-        if: steps.changes.outputs.code != 'true'
-        run: echo "Docs-only PR detected; skipping npm smoke test."
-
+      # Run npm smoke sequentially in the same macos-15 job: a second parallel
+      # job would acquire another scarce arm64 macOS runner and can sit queued
+      # until the run is cancelled.
       - name: Smoke test npm package
         if: steps.changes.outputs.code == 'true'
         run: |
