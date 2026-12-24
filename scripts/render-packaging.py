@@ -251,6 +251,66 @@ def self_test() -> int:
 
         wrapper = npm_dir / "bin" / "gemini-task-acp.js"
         subprocess.run(["node", "--check", str(wrapper)], check=True)
+        setup_script = npm_dir / "bin" / "setup-t3.js"
+        expect(setup_script.is_file(), "missing bin/setup-t3.js")
+        subprocess.run(["node", "--check", str(setup_script)], check=True)
+
+        # `setup t3` must work before the vendored binary is checked.
+        setup_home = root / "setup-home"
+        setup_home.mkdir()
+        setup_base = root / "setup-t3"
+        setup_env = os.environ.copy()
+        setup_env.pop("GEMINI_TASK_ACP_BIN", None)
+        setup_env.pop("T3CODE_HOME", None)
+        setup_env.pop("T3_PORT", None)
+        setup_env["HOME"] = str(setup_home)
+        moved_vendor = root / "vendor-moved"
+        vendor_bin.rename(moved_vendor)
+        try:
+            setup_help = run_node(wrapper, ["setup", "t3", "--help"], setup_env)
+            expect(
+                setup_help.returncode == 0,
+                "setup t3 --help exit %s %s" % (setup_help.returncode, setup_help.stderr),
+            )
+            expect(
+                "Usage:" in setup_help.stdout and "--dry-run" in setup_help.stdout,
+                "setup t3 --help stdout %r" % (setup_help.stdout,),
+            )
+            setup_dry = run_node(
+                wrapper,
+                [
+                    "setup",
+                    "t3",
+                    "--dry-run",
+                    "--base-dir",
+                    str(setup_base),
+                    "--port",
+                    "1",
+                    "--command-path",
+                    "/usr/local/bin/gemini-task-acp",
+                ],
+                setup_env,
+            )
+            expect(
+                setup_dry.returncode == 0,
+                "setup t3 --dry-run exit %s %s" % (setup_dry.returncode, setup_dry.stderr),
+            )
+            dry_payload = json.loads(setup_dry.stdout)
+            expect(
+                dry_payload.get("mode") == "file",
+                "setup t3 --dry-run mode %r" % (dry_payload.get("mode"),),
+            )
+            expect(
+                dry_payload.get("instance", {}).get("config", {}).get("commandPath")
+                == "/usr/local/bin/gemini-task-acp",
+                "setup t3 --dry-run instance %r" % (dry_payload.get("instance"),),
+            )
+            expect(
+                not (setup_base / "userdata" / "settings.json").exists(),
+                "setup t3 --dry-run wrote settings.json",
+            )
+        finally:
+            moved_vendor.rename(vendor_bin)
 
         # Wrapper launches bundled vendor binary directly without GEMINI_TASK_ACP_BIN.
         clean_env = os.environ.copy()
@@ -411,6 +471,7 @@ def self_test() -> int:
             for required in (
                 "package.json",
                 "bin/gemini-task-acp.js",
+                "bin/setup-t3.js",
                 "vendor/gemini-task-acp",
                 "LICENSE",
                 "README.md",

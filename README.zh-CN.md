@@ -13,10 +13,6 @@
 
 ![gemini-task-acp 将 Gemini.app 桥接到 T3 Code 等 ACP 客户端](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/hero.jpg)
 
-```sh
-npm i -g gemini-task-acp
-```
-
 [快速开始](#quick-start) · [功能概览](#what-it-does) · [使用要求](#requirements) · [工作原理与隐私](#privacy-and-safety) · [配置](#commands-and-common-configuration) · [排查](#troubleshooting)
 
 </div>
@@ -30,7 +26,6 @@ npm i -g gemini-task-acp
 
 ```sh
 npm i -g gemini-task-acp
-npm update -g gemini-task-acp   # 以后升级
 ```
 
 推荐全局安装；仅在无法使用全局安装时才回退到 `npx`（详见下方）。
@@ -44,6 +39,19 @@ npm update -g gemini-task-acp   # 以后升级
 
 ### 2. 接入 T3 Code
 
+推荐一条命令完成接入：
+
+```sh
+gemini-task-acp setup t3
+```
+
+该命令会注册一个实例 ID 为 `gemini`、显示名称为 `Gemini` 的本地 ACP 实例（可用 `--instance-id` 自定义；`--dry-run` 只预览、不写入）。它会自动解析 `gemini-task-acp` 的绝对路径，并在重复运行时保留已有的 `environment` / `commandArgs` / `displayName`。若 T3 Code 正在运行（需 Node 22+ 与 `t3` CLI），命令会通过 T3 的本地 RPC 更新配置，并自动重启/重新探测该 Provider，让新版本立即生效（`--no-restart` 可跳过切换）；若 T3 Code 未运行，则会先备份再原子写入 `~/.t3/userdata/settings.json`（之后请启动或重启 T3）。
+
+ACP v1 没有「有更新可用」的推送通知，因此用 `npm update -g gemini-task-acp` 升级后，请重新运行 `gemini-task-acp setup t3`（或在 T3 中切换/重启该 Provider），让 T3 加载新二进制并读取更新后的版本。
+
+<details>
+<summary>或在 UI 中手动配置</summary>
+
 在 T3 Code 中添加一次本地 ACP 命令，表单内容应与下图一致：
 
 ![T3 Code 0.1.17 本地 ACP 命令三步配置](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/t3-setup-flow.png)
@@ -52,14 +60,14 @@ npm update -g gemini-task-acp   # 以后升级
 2. 在 **可执行文件**（旧版 T3 Code 可能显示为 **Command**）中填入 `gemini-task-acp`；若桌面版 T3 找不到该命令，请运行 `which gemini-task-acp` 并填入输出中的绝对路径。全局安装时 **参数** 留空（仅 `npx` 回退时分行填入 `-y` 和 `gemini-task-acp`）。**变量**（可选）仅在需要时添加环境变量——图中 `GEMINI_TASK_ACP_DELETE_ON_CLOSE` = `off` 仅作示例，不需要可不填。点击 **下一步**。
 3. **标签**和 **实例 ID** 可以按自己的喜好随便填写，不必和截图里的 `Gemini Task ACP` / `acpRegistry_gemini_task_acp` 一模一样（例如写成 `Gemini` 或任意易辨认的名称都可以；实例 ID 会随标签自动生成，也可以按需微调）。点击 **添加实例** 保存并启用。
 
-首选通过 UI 添加。下方是 `~/.t3/userdata/settings.json` 中与之等价的 `providerInstances` 条目；如需手工编辑该文件，请先退出 T3 Code，以免修改被覆盖。`environment` 是数组，不是对象映射：
+以下是与 `setup t3` 默认实例 ID 和标签等价的 `providerInstances` 条目（位于 `~/.t3/userdata/settings.json`）；如需手工编辑该文件，请先退出 T3 Code，以免修改被覆盖。`environment` 是数组，不是对象映射：
 
 ```json
 {
   "providerInstances": {
-    "gemini-task-acp": {
+    "gemini": {
       "driver": "acpRegistry",
-      "displayName": "Gemini Task ACP",
+      "displayName": "Gemini",
       "enabled": true,
       "config": {
         "agentId": "gemini-task-acp",
@@ -75,6 +83,8 @@ npm update -g gemini-task-acp   # 以后升级
 ```
 
 如果从桌面启动的 T3 Code 找不到该命令，请将 `commandPath` 设为 `which gemini-task-acp` 输出的绝对路径（例如 `"/opt/homebrew/bin/gemini-task-acp"`）。使用 `npx` 回退时，将 `commandPath` 设为 `"npx"`，并在 `config` 下添加 `"commandArgs": ["-y", "gemini-task-acp"]`。
+
+</details>
 
 ### 3. 首次授权并验证
 
@@ -127,7 +137,7 @@ Zed、Neovim 与 JetBrains 使用同一个 `gemini-task-acp` 命令。在 Zed �
 
 - **ad-hoc 签名发布包：** 每次升级二进制后，可能需要重新完成一次钥匙串授权。
 - **同时仅一个前台回合：** 同一时刻只能有一个活跃提示词占用 `Gemini.app` 前台窗口。
-- **T3 Code 需手动配置：** 本项目未收录在官方 ACP Registry 中，需要按上文添加本地命令。
+- **未收录在官方 ACP Registry：** 请使用 `gemini-task-acp setup t3` 或按上文手动配置本地 T3 Code。
 - **依赖私有存储与界面：** `Gemini.app` 的本地数据库结构或辅助功能标签变化后，桥接可能失效。
 
 <a id="privacy-and-safety"></a>
@@ -157,6 +167,7 @@ Zed、Neovim 与 JetBrains 使用同一个 `gemini-task-acp` 命令。在 Zed �
 | 命令 | 作用 |
 | --- | --- |
 | `gemini-task-acp` | 启动 ACP v1 stdio 服务（默认） |
+| `gemini-task-acp setup t3 [--instance-id <id>] [--dry-run] [--no-restart]` | 注册或更新 T3 Code 的 Provider 实例（默认 `gemini`）；T3 运行时通过本地 RPC 更新并重新探测，未运行时备份并原子写入 `settings.json` |
 | `gemini-task-acp doctor [--json] [--check-decrypt]` | 检查辅助功能、`Gemini.app`、登录态、锁屏、显示器、数据库可读性与清理统计；仅在传入 `--check-decrypt` 时访问钥匙串（只输出元数据） |
 | `gemini-task-acp gc-chats [--apply] [--delegated-only\|--all] [--older-than <sec>] [--json]` | 预览或清理 `sessions.json` 中的过期空壳及已关闭/孤儿 Gemini 对话（默认 dry-run） |
 | `gemini-task-acp --version` / `--help` | 打印版本或帮助信息 |

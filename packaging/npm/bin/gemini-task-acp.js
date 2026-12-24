@@ -14,6 +14,43 @@ if (process.platform !== "darwin") {
   process.exit(1);
 }
 
+const SETUP_USAGE = [
+  "Usage: gemini-task-acp setup t3 [options]",
+  "",
+  "Configure the gemini-task-acp provider in T3 Code.",
+  "",
+  'Run "gemini-task-acp setup t3 --help" for all options.',
+].join("\n");
+
+if (process.argv[2] === "setup") {
+  const setupArgs = process.argv.slice(3);
+  if (setupArgs.length === 0 || setupArgs[0] === "--help" || setupArgs[0] === "-h") {
+    console.log(SETUP_USAGE);
+    process.exitCode = 0;
+    return;
+  }
+  if (setupArgs[0] !== "t3") {
+    console.error('gemini-task-acp: unknown setup target "' + setupArgs[0] + '"');
+    console.error("");
+    console.error(SETUP_USAGE);
+    process.exitCode = 2;
+    return;
+  }
+  Promise.resolve()
+    .then(() => require("./setup-t3.js").runSetupT3(setupArgs.slice(1)))
+    .then((code) => {
+      process.exitCode = typeof code === "number" ? code : 0;
+    })
+    .catch((err) => {
+      console.error(
+        "gemini-task-acp: setup t3 failed: " +
+          (err && err.message ? err.message : String(err))
+      );
+      process.exitCode = 1;
+    });
+  return;
+}
+
 const override = process.env.GEMINI_TASK_ACP_BIN;
 const bin =
   override && override.trim()
