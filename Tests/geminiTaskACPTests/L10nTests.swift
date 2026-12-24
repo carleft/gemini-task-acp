@@ -104,6 +104,18 @@ final class L10nTests {
             L10n.resolve(environment: ["LANGUAGE": "xx_YY:zh_CN", "LANG": "en_US.UTF-8"]),
             .zhHans
         )
+        XCTAssertEqual(
+            L10n.resolve(environment: ["LANGUAGE": ":", "LANG": "zh_CN.UTF-8"]),
+            .zhHans
+        )
+        XCTAssertEqual(
+            L10n.resolve(environment: ["LANGUAGE": "::", "LANG": "en_US.UTF-8"]),
+            .en
+        )
+        XCTAssertEqual(
+            L10n.resolve(environment: ["LANGUAGE": ":", "LANG": "zh_CN.UTF-8", "LC_ALL": "C"]),
+            .en
+        )
     }
 
     private func testPick() {

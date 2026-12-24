@@ -179,7 +179,7 @@ final class MockAgentDriver: AgentDriver {
         } else if prompt.contains("[mock-approval]") {
             pendingApproval = ApprovalRequest(
                 kind: "execute",
-                title: "要运行 \"echo hi\" 吗？",
+                title: "Run echo hi?",
                 target: "echo hi",
                 identity: "execute:echo hi"
             )

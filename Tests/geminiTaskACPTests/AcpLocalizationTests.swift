@@ -8,6 +8,7 @@ final class AcpLocalizationTests {
         testJsonRpcErrorCodesAndDataInvariance()
         testAcpServerHonorsEnvironmentOverrideLocale()
         testBaseTurnPresenterReplyChrome()
+        testAdapterInjectsLocaleIntoTurnPresenter()
     }
 
     private func testAcpServerMessagesAndNotices() {
@@ -238,5 +239,33 @@ final class AcpLocalizationTests {
         let unknownFields = [UnhandledMessageTreeField(fieldNumber: 38, wireType: 2, byteSize: 12)]
         XCTAssertTrue(BaseTurnPresenter.renderUnknownF19Note(unknownFields, locale: .en).contains("not yet supported (type: f19.f38)"))
         XCTAssertTrue(BaseTurnPresenter.renderUnknownF19Note(unknownFields, locale: .zhHans).contains("尚未适配的 Gemini 富媒体内容（type: f19.f38）"))
+    }
+
+    private func testAdapterInjectsLocaleIntoTurnPresenter() {
+        let unknownFields = [UnhandledMessageTreeField(fieldNumber: 38, wireType: 2, byteSize: 12)]
+        let adapters: [ClientAdapter] = [GenericClientAdapter(), T3CodeClientAdapter()]
+        for adapter in adapters {
+            let enPresenter = adapter.makeTurnPresenter(turnTag: "t-en", locale: .en)
+            let enOutput = enPresenter.present([.unknownF19Note(fields: unknownFields)], obsSeq: 1)
+            let enTexts = enOutput.events.compactMap { event -> String? in
+                if case .richMedia(let text, _, _, _) = event { return text }
+                return nil
+            }
+            XCTAssertTrue(
+                enTexts.contains { $0.contains("not yet supported (type: f19.f38)") },
+                "\(adapter.id) did not inject .en locale into presenter"
+            )
+
+            let zhPresenter = adapter.makeTurnPresenter(turnTag: "t-zh", locale: .zhHans)
+            let zhOutput = zhPresenter.present([.unknownF19Note(fields: unknownFields)], obsSeq: 1)
+            let zhTexts = zhOutput.events.compactMap { event -> String? in
+                if case .richMedia(let text, _, _, _) = event { return text }
+                return nil
+            }
+            XCTAssertTrue(
+                zhTexts.contains { $0.contains("尚未适配的 Gemini 富媒体内容（type: f19.f38）") },
+                "\(adapter.id) did not inject .zhHans locale into presenter"
+            )
+        }
     }
 }

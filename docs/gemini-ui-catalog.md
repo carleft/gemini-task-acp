@@ -454,8 +454,8 @@ Off-screen footer buttons keep identifiers but report frame `0×0`. Scroll the t
 | Placeholder static text | — | `AXStaticText` | Same placeholder string when the field is empty. |
 | Attach | *(none)* | `AXButton` | `AXDescription=Attach`, help `Add files, screenshots, or photos` |
 | Mic | `mic_button` | `AXButton` | `Voice input`, help `Use microphone (⌘D)` |
-| Send | `send_button` | `AXButton` | **Not present** while empty. `isSendButton`: identifier first (rejects `stop_button`), then exact `Send` / `发送` (wired in `GeminiAXDriver+ComposerSend.swift` / `GeminiAXDriver+ElementCache.swift`). |
-| Stop | `stop_button` | `AXButton` | **Not present** while idle. `isStopButton`: identifier first (rejects `send_button`), then exact `Stop` / `停止` / `Stop response` / `停止回答` (wired in `GeminiAXDriver+ComposerSend.swift` / `GeminiAXDriver+ElementCache.swift`). |
+| Send | `send_button` | `AXButton` | **Not present** while empty. `isSendButton`: identifier first (rejects `stop_button`), then exact `Send` / `发送` (wired in `GeminiAXDriver+ComposerSend.swift` via `findSendButton`). |
+| Stop | `stop_button` | `AXButton` | **Not present** while idle. `isStopButton`: identifier first (rejects `send_button`), then exact `Stop` / `停止` / `Stop response` / `停止回答` (wired in `GeminiAXDriver+ElementCache.swift` via `findStopButton`/`cachedStopButton`). |
 | Model | `tab_stop_model_selector` | `AXButton` | `isModelSelector` matches `Choose model` / `Select model` / `选择模型` in description, or `Next model` / `下一个模型` in help. |
 | Folder chip | *(none)* | `AXButton` | Chip description is the folder basename. |
 | Remove folder | *(none)* | `AXButton` | `isRemoveFolder`: exact `Remove this selection` / `移除此选择`, `移除` + help containing `选择`, or EN fallback `Remove` (case-insensitive) + help containing `selection`. |

@@ -9,6 +9,7 @@ final class GeminiUICatalogBilingualTests {
         testSendAndStopButtons()
         testSidebarToggleTitles()
         testDeleteMenuItem()
+        testCommandApprovalPromptPreservesLanguage()
     }
 
     private func containsHan(_ text: String) -> Bool {
@@ -119,5 +120,24 @@ final class GeminiUICatalogBilingualTests {
         XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "performAction", title: "Pin", description: ""))
         XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "performAction", title: "Delete all", description: ""))
         XCTAssertFalse(GeminiUICatalog.isDeleteMenuItem(identifier: "otherAction", title: "Delete", description: "Delete"))
+    }
+
+    private func testCommandApprovalPromptPreservesLanguage() {
+        for enPrompt in ["Do you want to run \"echo hi\"?", "Run \"echo hi\"?"] {
+            let req = GeminiUICatalog.parse(enPrompt)
+            XCTAssertEqual(req?.kind, "execute")
+            XCTAssertEqual(req?.target, "echo hi")
+            XCTAssertEqual(req?.title, "Run echo hi?")
+            XCTAssertEqual(req?.identity, "execute:echo hi")
+            XCTAssertEqual(GeminiUICatalog.commandName(enPrompt), "echo hi")
+        }
+
+        let zhPrompt = "要运行 \"echo hi\" 吗？"
+        let zhReq = GeminiUICatalog.parse(zhPrompt)
+        XCTAssertEqual(zhReq?.kind, "execute")
+        XCTAssertEqual(zhReq?.target, "echo hi")
+        XCTAssertEqual(zhReq?.title, "要运行 \"echo hi\" 吗？")
+        XCTAssertEqual(zhReq?.identity, "execute:echo hi")
+        XCTAssertEqual(GeminiUICatalog.commandName(zhPrompt), "echo hi")
     }
 }

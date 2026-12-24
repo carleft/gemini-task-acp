@@ -1276,7 +1276,7 @@ final class TurnPipelineTests {
         XCTAssertEqual(driver.stopCalls, 0)
         let assistantText = transport.recordedMessageText()
         XCTAssertTrue(assistantText.contains("Gemini declined and continued normally."), assistantText)
-        XCTAssertFalse(assistantText.contains("需要用户在 Gemini 应用中"))
+        XCTAssertFalse(assistantText.contains("manual authorization confirmation in Gemini.app"), assistantText)
     }
 
     func testHostLevelConsentConvergenceTimeoutEndsCleanlyWithStructuredReason() {
@@ -1360,7 +1360,7 @@ final class TurnPipelineTests {
         XCTAssertTrue(transport.hasFailedToolCall(reasonSubstring: "requires-user-consent"))
         let notice = transport.recordedMessageText()
         XCTAssertTrue(notice.contains("no button was clicked automatically"), notice)
-        XCTAssertFalse(notice.contains("已拒绝自动授权"), notice)
+        XCTAssertFalse(notice.contains("Automatic authorization was declined"), notice)
     }
 
     func testSameApprovalNewReplyTextDoesNotClearConvergenceAndSettlesCleanly() {
@@ -1721,8 +1721,8 @@ final class TurnPipelineTests {
         XCTAssertEqual(driver.stopCalls, 0, "should not call stopConversation when stopVisible is false")
         let assistantText = transport.recordedMessageText()
         XCTAssertTrue(assistantText.contains("Git is not connected; I will continue without Git tools."), assistantText)
-        XCTAssertFalse(assistantText.contains("未收到后续回复"), assistantText)
-        XCTAssertFalse(assistantText.contains("请在 Gemini 应用中"), assistantText)
+        XCTAssertFalse(assistantText.contains("no follow-up reply"), assistantText)
+        XCTAssertFalse(assistantText.contains("in Gemini.app"), assistantText)
         XCTAssertTrue(
             transport.hasFailedToolCall(reasonSubstring: "app-connection-required"),
             "open tool call must be closed as failed instead of remaining in_progress"

@@ -57,7 +57,7 @@ Output defaults to **English**. Simplified Chinese is selected only through stan
 Implemented in `Sources/GeminiTaskACPKit/Support/L10n.swift`:
 
 1. Effective base locale: the first non-empty value in `LC_ALL` > `LC_MESSAGES` > `LANG` (set-but-empty and whitespace-only values are skipped).
-2. If the effective base locale normalizes to `C` or `POSIX` (including `C.UTF-8` or other `C.*` forms), output is forced to **English** and `LANGUAGE` is ignored.
+2. If the effective base locale normalizes to `C` or `POSIX` (including `C.UTF-8` or other `C.*` forms), or if `LC_ALL`, `LC_MESSAGES`, and `LANG` are all unset or empty (making the effective base locale POSIX `C`), output is forced to **English** and `LANGUAGE` is ignored.
 3. Otherwise, if `LANGUAGE` is non-empty, its colon-separated list takes precedence: unsupported entries are skipped and the first `en*` or `zh*` entry wins; if none match, output falls back to **English**.
 4. Without `LANGUAGE`, a base locale matching `zh` or `zh-*` (after stripping `@modifier` and `.encoding`, and normalizing `_` to `-`) selects **Simplified Chinese**; everything else falls back to **English**.
 5. macOS `AppleLanguages` is **not** read.

@@ -265,8 +265,8 @@ enum GeminiUICatalog {
             String($0).trimmingCharacters(in: .whitespacesAndNewlines)
         }.filter { !$0.isEmpty }
         for line in lines {
-            if let command = commandName(line) {
-                return request(kind: "execute", title: "要运行 \"\(command)\" 吗？", target: command)
+            if let prompt = commandPrompt(line) {
+                return request(kind: "execute", title: prompt.title, target: prompt.command)
             }
             if let command = firstCapture(line, #"(?i)^run\s+(.+?)\s*[?？]$"#), command.lowercased() != "command" {
                 return request(kind: "execute", title: "Run \(command)?", target: command)
@@ -447,19 +447,25 @@ enum GeminiUICatalog {
         return (hasWelcome && hasSignIn) || (hasSignIn && hasCreate)
     }
 
-    static func commandName(_ text: String) -> String? {
-        let patterns = [
-            #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
-            #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
-        ]
+    static func commandPrompt(_ text: String) -> (command: String, title: String)? {
         let title = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+        let patterns: [(pattern: String, isChinese: Bool)] = [
+            (#"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#, true),
+            (#"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#, false),
+        ]
+        for entry in patterns {
+            guard let regex = try? NSRegularExpression(pattern: entry.pattern, options: [.caseInsensitive]),
                   let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
                   let range = Range(match.range(at: 1), in: title) else { continue }
-            return String(title[range])
+            let command = String(title[range])
+            let localizedTitle = entry.isChinese ? "要运行 \"\(command)\" 吗？" : "Run \(command)?"
+            return (command: command, title: localizedTitle)
         }
         return nil
+    }
+
+    static func commandName(_ text: String) -> String? {
+        commandPrompt(text)?.command
     }
 
     static func isFolderPrompt(_ text: String) -> Bool {

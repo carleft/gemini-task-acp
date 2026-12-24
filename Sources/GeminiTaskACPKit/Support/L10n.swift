@@ -15,9 +15,10 @@ enum L10n {
     /// POSIX/gettext locale precedence:
     /// - Effective base locale: `LC_ALL` > `LC_MESSAGES` > `LANG`; set-but-empty values fall through.
     /// - `C`/`POSIX` (including `C.*`) forces English and ignores `LANGUAGE`.
-    /// - Otherwise a non-empty `LANGUAGE` colon-list wins: unknown entries are skipped and the
-    ///   first `en*`/`zh*` entry decides; if none match, output falls back to English.
-    /// - Without `LANGUAGE`, the base locale decides; unsupported values fall back to English.
+    /// - Otherwise a non-empty `LANGUAGE` colon-list with at least one non-empty entry wins:
+    ///   unknown entries are skipped and the first `en*`/`zh*` entry decides; if none match,
+    ///   output falls back to English. Colon-only values (e.g. `":"`) fall through to the base locale.
+    /// - Without an effective `LANGUAGE` entry, the base locale decides; unsupported values fall back to English.
     /// - `AppleLanguages` is intentionally ignored.
     static func resolve(environment: [String: String]) -> AppLocale {
         guard let baseRaw = ["LC_ALL", "LC_MESSAGES", "LANG"].lazy.compactMap({ key -> String? in
@@ -34,14 +35,20 @@ enum L10n {
 
         if let languageRaw = environment["LANGUAGE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !languageRaw.isEmpty {
-            for entry in languageRaw.split(separator: ":", omittingEmptySubsequences: true) {
-                switch tokenize(String(entry)) {
-                case .zhHans: return .zhHans
-                case .en: return .en
-                case .unsupported: continue
+            let entries = languageRaw
+                .split(separator: ":", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !entries.isEmpty {
+                for entry in entries {
+                    switch tokenize(entry) {
+                    case .zhHans: return .zhHans
+                    case .en: return .en
+                    case .unsupported: continue
+                    }
                 }
+                return .en
             }
-            return .en
         }
 
         switch tokenize(baseRaw) {

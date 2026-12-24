@@ -159,7 +159,7 @@ final class TurnExecutor {
             unresolvedConsentGrace: RuntimeConfig.unresolvedConsentGrace(environment: environment),
             locale: locale
         )
-        let presenter = selected.makeTurnPresenter(turnTag: turnTag)
+        let presenter = selected.makeTurnPresenter(turnTag: turnTag, locale: locale)
         let imageExport = imageExportCoordinator.makeInitialState(chatUUID: chatUUID, firstTurn: firstTurn)
         var permissions = PermissionGate()
         let clickRetryPolicy = approvalClickRetryPolicy ?? ApprovalClickRetryPolicy.from(environment: environment)

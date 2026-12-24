@@ -27,11 +27,18 @@ class BaseTurnPresenter: TurnPresenter {
     var hasEmittedRichMedia = false
     let mediaDirectory: String?
     let artifactDirectory: String?
+    let locale: AppLocale
 
-    init(turnTag: String, mediaDirectory: String? = nil, artifactDirectory: String? = nil) {
+    init(
+        turnTag: String,
+        mediaDirectory: String? = nil,
+        artifactDirectory: String? = nil,
+        locale: AppLocale = L10n.current
+    ) {
         self.turnTag = turnTag
         self.mediaDirectory = mediaDirectory
         self.artifactDirectory = artifactDirectory
+        self.locale = locale
     }
 
     var thoughtMessageID: String { "thought-\(turnTag)" }
@@ -471,7 +478,7 @@ class BaseTurnPresenter: TurnPresenter {
         decisions: inout [PresenterDecision]
     ) {
         guard !emittedFollowUp else { return }
-        let markdown = Self.renderFollowUpMarkdown(suggestions)
+        let markdown = Self.renderFollowUpMarkdown(suggestions, locale: locale)
         guard !markdown.isEmpty else { return }
         emittedFollowUp = true
         emitRichMedia(
@@ -502,7 +509,7 @@ class BaseTurnPresenter: TurnPresenter {
                 emittedArtifacts.insert(key)
                 emittedArtifactHasContent[key] = hasContent
             }
-            let markdown = renderArtifactMarkdown(artifact)
+            let markdown = renderArtifactMarkdown(artifact, locale: locale)
             guard !markdown.isEmpty else { continue }
             emitRichMedia(
                 markdown: markdown,
@@ -523,7 +530,7 @@ class BaseTurnPresenter: TurnPresenter {
         decisions: inout [PresenterDecision]
     ) {
         guard !emittedSources else { return }
-        let markdown = Self.renderWebSourcesMarkdown(sources, answerMarkdown: answerMarkdown)
+        let markdown = Self.renderWebSourcesMarkdown(sources, answerMarkdown: answerMarkdown, locale: locale)
         guard !markdown.isEmpty else { return }
         emittedSources = true
         emitRichMedia(
@@ -543,7 +550,7 @@ class BaseTurnPresenter: TurnPresenter {
         decisions: inout [PresenterDecision]
     ) {
         guard !emittedUnknownNote else { return }
-        let markdown = Self.renderUnknownF19Note(fields)
+        let markdown = Self.renderUnknownF19Note(fields, locale: locale)
         guard !markdown.isEmpty else { return }
         emittedUnknownNote = true
         emitRichMedia(

@@ -82,7 +82,7 @@ extension L10n {
         return pick(
             locale,
             en: "> 📄 **Canvas / Document artifact: \(title)**\(suffix) — Only an external reference is available; open Gemini.app to view the full content.",
-            zh: "> 📄 **Canvas / 文档产物：\(title)**\(suffix)— 当前仅包含外部引用，请在 Gemini.app 中查看完整内容。"
+            zh: "> 📄 **Canvas / 文档产物：\(title)**\(suffix) — 当前仅包含外部引用，请在 Gemini.app 中查看完整内容。"
         )
     }
 }
