@@ -170,6 +170,8 @@ enum PathRedactor {
                     result[key] = "<TEAM_ID>"
                 } else if key == "authority", let rawAuthority = item as? String, !rawAuthority.isEmpty {
                     result[key] = redactSigningAuthority(rawAuthority)
+                } else if key == "connectedFolders", let rawFolders = item as? [Any] {
+                    result[key] = rawFolders.enumerated().map { idx, _ in "<AUTHORIZED_DIR_\(idx + 1)>" }
                 } else {
                     result[key] = redactJSON(item, homeDirectory: homeDirectory, extraAliases: extraAliases)
                 }

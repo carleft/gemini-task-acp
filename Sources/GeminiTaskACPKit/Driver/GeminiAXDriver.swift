@@ -133,10 +133,6 @@ final class LiveGeminiAXDriver: AgentDriver {
         sync { decryptor.latestModelName(chatUUID: chatUUID, allowFallback: allowFallback, allowInteraction: false) }
     }
 
-    func recentModelNames(limit: Int) -> [String] {
-        sync { decryptor.recentModelNames(limit: limit, allowInteraction: false) }
-    }
-
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
         try submit(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model, prompt: prompt, attachments: [], shouldCancel: nil)
     }

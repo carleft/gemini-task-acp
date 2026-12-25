@@ -210,6 +210,8 @@ function createMockT3Server({
   initialSettings = {},
   probeDelayMs = 0,
   delayResponseMs = 0,
+  staleProbeOnDisable = false,
+  suppressEnableProbe = false,
 }) {
   const settingsPath = settingsPathFor(baseDir);
   const tracePath = path.join(baseDir, "userdata", "logs", "server.trace.ndjson");
@@ -309,6 +311,23 @@ function createMockT3Server({
         const respond = () => {
           sendJson({ _tag: "Exit", requestId: msg.id, exit: { _tag: "Success" } });
           if (
+            staleProbeOnDisable &&
+            mutation.instance &&
+            mutation.instance.enabled === false
+          ) {
+            fs.mkdirSync(path.dirname(tracePath), { recursive: true });
+            fs.appendFileSync(
+              tracePath,
+              JSON.stringify({
+                name: "AcpRegistryProbe.probeConfiguration",
+                exit: { _tag: "Success" },
+                durationMs: 999,
+              }) + "\n",
+              "utf8",
+            );
+          }
+          if (
+            !suppressEnableProbe &&
             mutation.instance &&
             mutation.instance.enabled === true &&
             !wasAlreadyEnabled
@@ -417,7 +436,13 @@ function readStubLog(logPath) {
 
 async function setupRpcEnv(
   t,
-  { initialSettings = {}, probeDelayMs = 0, delayResponseMs = 0 } = {},
+  {
+    initialSettings = {},
+    probeDelayMs = 0,
+    delayResponseMs = 0,
+    staleProbeOnDisable = false,
+    suppressEnableProbe = false,
+  } = {},
 ) {
   const home = makeTmp(t);
   const stubDir = path.join(home, "stub-bin");
@@ -427,7 +452,14 @@ async function setupRpcEnv(
   if (Object.keys(initialSettings).length > 0) {
     writeJson(settingsPathFor(baseDir), initialSettings);
   }
-  const mock = createMockT3Server({ baseDir, initialSettings, probeDelayMs, delayResponseMs });
+  const mock = createMockT3Server({
+    baseDir,
+    initialSettings,
+    probeDelayMs,
+    delayResponseMs,
+    staleProbeOnDisable,
+    suppressEnableProbe,
+  });
   const port = await mock.start();
   t.after(() => mock.close());
   return {
@@ -1808,5 +1840,41 @@ process.stdout.write(${JSON.stringify(JSON.stringify(doctorReport) + "\n")});
     assert.equal(fs.readFileSync(revokeSeenPath, "utf8"), "revoked");
     const log = readStubLog(ctx.stub.logPath);
     assert.ok(log.some((entry) => entry.event === "revoke" && entry.id === ctx.stub.sessionId));
+  },
+);
+
+test(
+  "rpc restart ignores stale probeConfiguration Success written during disable window",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    const initialSettings = {
+      providerInstances: {
+        gemini: { ...EXISTING_GEMINI, enabled: true },
+      },
+    };
+    const ctx = await setupRpcEnv(t, {
+      initialSettings,
+      staleProbeOnDisable: true,
+      suppressEnableProbe: true,
+    });
+    const res = await runNodeAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "1.2",
+        "--no-check",
+      ],
+      ctx.env,
+    );
+    assert.equal(res.status, 1, "must not treat pre-enable probe Success as post-enable probe");
+    assert.match(res.stderr, /ACP probe did not report Success/);
   },
 );

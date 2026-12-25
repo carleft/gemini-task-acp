@@ -8,6 +8,7 @@ final class BridgeLogTests {
         try testRotationRetainsNewestAlignedTail()
         try testRotationWithSingleLineExceedingRetainBytesPreservesValidUTF8()
         try testRejectsSymlinkFileDirectoryAndLockFile()
+        try testDotfilesSymlinkedXDGConfigWorksWhileAppLeafSymlinkRejected()
         try testTmpAndRelativePathsWorkWithoutMutatingSharedParents()
         try testStderrLogPersistsOutOfTurnErrors()
         try testConcurrentAppendsAndActiveRotationStayValid()
@@ -173,6 +174,47 @@ final class BridgeLogTests {
         BridgeLogStore.append(message: "should_not_write_when_lock_is_symlink", toPath: guardedLog)
         XCTAssertFalse(FileManager.default.fileExists(atPath: guardedLog))
         XCTAssertEqual(try String(contentsOf: targetFile, encoding: .utf8), "UNCHANGED")
+    }
+
+    func testDotfilesSymlinkedXDGConfigWorksWhileAppLeafSymlinkRejected() throws {
+        let root = try makeTempDir("bridgelog-dotfiles")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fakeHome = root.appendingPathComponent("home")
+        let dotfilesConfig = fakeHome.appendingPathComponent("dotfiles/.config")
+        try FileManager.default.createDirectory(at: dotfilesConfig, withIntermediateDirectories: true)
+        let xdgSymlink = fakeHome.appendingPathComponent(".config")
+        try FileManager.default.createSymbolicLink(at: xdgSymlink, withDestinationURL: dotfilesConfig)
+
+        // 1. Paths under ~/.config/gemini-task-acp resolve the user-owned ~/.config symlink and succeed.
+        let rawManagedLog = fakeHome.appendingPathComponent(".config/gemini-task-acp/bridge.log").path
+        let normalized = BridgeLogStore.normalizedPath(rawManagedLog, homeDirectory: fakeHome.path)
+        XCTAssertTrue(normalized.contains("/dotfiles/.config/gemini-task-acp/bridge.log"), normalized)
+        BridgeLogStore.append(
+            message: "dotfiles_ok",
+            toPath: normalized,
+            enforceParentMode0700: true,
+            pid: 313
+        )
+        let expectedLeafDir = dotfilesConfig.appendingPathComponent("gemini-task-acp")
+        let expectedLog = expectedLeafDir.appendingPathComponent("bridge.log")
+        XCTAssertEqual(posixMode(expectedLeafDir.path), 0o700)
+        XCTAssertEqual(posixMode(expectedLog.path), 0o600)
+        XCTAssertTrue((try String(contentsOf: expectedLog, encoding: .utf8)).contains("dotfiles_ok"))
+
+        // 2. If the app-managed leaf ~/.config/gemini-task-acp itself is replaced with a symlink, O_NOFOLLOW still rejects it.
+        try FileManager.default.removeItem(at: expectedLeafDir)
+        let victimDir = root.appendingPathComponent("victim-app-dir")
+        try FileManager.default.createDirectory(at: victimDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: expectedLeafDir, withDestinationURL: victimDir)
+
+        let rawEvilLeafLog = fakeHome.appendingPathComponent(".config/gemini-task-acp/bridge.log").path
+        let normalizedEvilLeaf = BridgeLogStore.normalizedPath(rawEvilLeafLog, homeDirectory: fakeHome.path)
+        BridgeLogStore.append(message: "must_not_follow_leaf_symlink", toPath: normalizedEvilLeaf)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: victimDir.appendingPathComponent("bridge.log").path),
+            "app-managed leaf directory symlink must still be rejected by O_NOFOLLOW"
+        )
     }
 
     func testTmpAndRelativePathsWorkWithoutMutatingSharedParents() throws {

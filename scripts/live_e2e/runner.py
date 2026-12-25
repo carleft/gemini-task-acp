@@ -19,6 +19,7 @@ def build_env(ctx: RunContext) -> dict[str, str]:
         if key.startswith("T3CODE_"):
             env.pop(key, None)
     for key in (
+        "GEMINI_TASK_ACP_BRIDGE_LOG",
         "GEMINI_TASK_ACP_LOG",
         "GEMINI_TASK_ACP_LOG_DIR",
         "GEMINI_TASK_ACP_STATE_DIR",
@@ -130,14 +131,44 @@ def run_preflight(ctx: RunContext, binary: Path) -> dict[str, Any]:
 
     doc = run_doctor_cmd(
         ctx,
-        [str(binary), "doctor", "--check-decrypt"],
+        [str(binary), "doctor", "--json", "--check-decrypt"],
         timeout=15.0,
     )
     result["doctor"] = doc
     if doc["exitCode"] != 0 or doc["timedOut"]:
         result["error"] = (
-            f"doctor --check-decrypt failed (exit={doc['exitCode']}, timedOut={doc['timedOut']})"
+            f"doctor --json --check-decrypt failed (exit={doc['exitCode']}, timedOut={doc['timedOut']})"
         )
+        return result
+    try:
+        report = json.loads(doc["stdout"] or "")
+    except Exception as exc:
+        result["error"] = f"doctor --json --check-decrypt returned invalid JSON ({exc})"
+        return result
+    if not isinstance(report, dict):
+        result["error"] = "doctor --json --check-decrypt did not return a JSON object"
+        return result
+    result["doctorReport"] = report
+    if report.get("ok") is not True or report.get("ready") is not True:
+        failures: list[str] = []
+        for flag_key, expected in (
+            ("accessibilityTrusted", True),
+            ("geminiInstalled", True),
+            ("geminiRunning", True),
+            ("mainWindow", True),
+            ("screenLocked", False),
+            ("displayAsleep", False),
+            ("storeReadable", True),
+        ):
+            if report.get(flag_key) is not expected:
+                failures.append(f"{flag_key}={report.get(flag_key)!r}")
+        if report.get("geminiSignedIn") is False:
+            failures.append("geminiSignedIn=False")
+        decrypt_check = report.get("decryptCheck")
+        if isinstance(decrypt_check, dict) and decrypt_check.get("ok") is False:
+            failures.append(f"decryptCheck.error={decrypt_check.get('error')!r}")
+        detail = ", ".join(failures) if failures else f"ok={report.get('ok')!r}, ready={report.get('ready')!r}"
+        result["error"] = f"doctor readiness check failed ({detail})"
         return result
     result["ok"] = True
     return result
@@ -153,8 +184,10 @@ def preflight_failure_message(result: dict[str, Any]) -> str:
         )
     else:
         doc = result.get("doctor") or {}
+        if result.get("error"):
+            lines.append(f"- {result.get('error')}")
         lines.append(
-            f"- doctor --check-decrypt exited {doc.get('exitCode')} "
+            f"- doctor --json --check-decrypt exited {doc.get('exitCode')} "
             f"(timedOut={doc.get('timedOut')})."
         )
         if doc.get("stdout"):

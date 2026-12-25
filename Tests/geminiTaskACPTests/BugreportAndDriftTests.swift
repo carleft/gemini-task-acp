@@ -250,6 +250,7 @@ final class BugreportAndDriftTests {
         )
         let rawJSON: [String: Any] = [
             "alias": "acct_99",
+            "connectedFolders": ["/Users/alice/Projects/SecretClient", "/Volumes/Work/Deal2027"],
             "binarySignature": [
                 "status": "signed",
                 "authority": "Apple Development: Jane Doe (ABC1234567)",
@@ -259,6 +260,10 @@ final class BugreportAndDriftTests {
         ]
         let redactedJSON = PathRedactor.redactJSON(rawJSON, homeDirectory: "/Users/alice") as? [String: Any]
         XCTAssertEqual(redactedJSON?["alias"] as? String, "<ALIAS>")
+        XCTAssertEqual(
+            redactedJSON?["connectedFolders"] as? [String],
+            ["<AUTHORIZED_DIR_1>", "<AUTHORIZED_DIR_2>"]
+        )
         let sigJSON = redactedJSON?["binarySignature"] as? [String: Any]
         XCTAssertEqual(sigJSON?["authority"] as? String, "Apple Development: <REDACTED>")
         XCTAssertEqual(sigJSON?["teamIdentifier"] as? String, "<TEAM_ID>")
@@ -370,6 +375,7 @@ final class BugreportAndDriftTests {
                 let text = try String(contentsOf: full, encoding: .utf8)
                 XCTAssertFalse(text.contains("alice"), "username leaked in \(rel): \(text)")
                 XCTAssertFalse(text.contains("alias_real_user"), "alias leaked in \(rel): \(text)")
+                XCTAssertFalse(text.contains("my-app"), "authorized workspace name leaked in \(rel): \(text)")
                 XCTAssertFalse(text.contains("Jane Doe"), "signing authority PII leaked in \(rel): \(text)")
                 XCTAssertFalse(text.contains("TEAM123"), "teamIdentifier leaked in \(rel): \(text)")
                 XCTAssertFalse(text.contains("SECRET_"), "excluded secret leaked in \(rel): \(text)")
@@ -539,6 +545,16 @@ final class BugreportAndDriftTests {
         XCTAssertEqual(
             BugreportCommand.run(
                 ["--unknown"],
+                healthProvider: { EnvironmentReport() },
+                decryptCheckProvider: { Self.sampleDecryptReport() },
+                environment: env,
+                writeStdout: { _ in }
+            ),
+            2
+        )
+        XCTAssertEqual(
+            BugreportCommand.run(
+                ["--out", "--json"],
                 healthProvider: { EnvironmentReport() },
                 decryptCheckProvider: { Self.sampleDecryptReport() },
                 environment: env,
@@ -1114,6 +1130,60 @@ final class BugreportAndDriftTests {
             XCTAssertEqual(outcome.failure, "DB reply read failed: Keychain access denied (-128)")
             XCTAssertNil(outcome.errorData)
         }
+
+        // 9. Permission click failure in zh-Hans + newer Gemini.app -> both message and drift hint are localized Chinese.
+        do {
+            let driver = DriftStubDriver()
+            driver.versionInfo = GeminiAppVersionInfo(version: "1.161.0.1", bundleVersion: nil)
+            let approval = ApprovalRequest(
+                kind: "tool",
+                title: "Run tool",
+                target: "test-tool",
+                identity: "approval-zh",
+                allowLabel: "Allow",
+                denyLabel: "Deny"
+            )
+            driver.nextObservation = TurnObservation(
+                markdown: "",
+                stopVisible: true,
+                byteSize: 0,
+                approval: approval
+            )
+            driver.resolveResult = .failure("card-not-found")
+            let transport = NullTransport()
+            transport.permissionReply = ["result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]]]
+            let executor = TurnExecutor(
+                driver: driver,
+                sessions: sessions,
+                transport: transport,
+                turnLog: turnLog,
+                environmentOverride: ["LANG": "zh_CN.UTF-8"]
+            )
+            let fastRetry = ApprovalClickRetryPolicy(
+                maxPollRounds: 1,
+                pollBackoff: 0,
+                intraRoundAttempts: 1,
+                intraRoundDelay: 0
+            )
+            let outcome = executor.runTurn(
+                host: host,
+                record: record,
+                text: "hello",
+                control: TurnControl(),
+                approvalClickRetryPolicy: fastRetry
+            )
+            XCTAssertTrue(outcome.failure?.contains("在 Gemini.app 中尝试 1 次点击「允许」按钮均失败") == true, outcome.failure ?? "nil")
+            XCTAssertTrue(outcome.failure?.contains("高于已验证基线") == true, outcome.failure ?? "nil")
+            XCTAssertFalse(outcome.failure?.contains("failed to click") == true, outcome.failure ?? "nil")
+        }
+        XCTAssertEqual(
+            L10n.Errors.renderMessage("Cannot switch models: Gemini.app is not in Task mode", locale: .zhHans),
+            "无法切换模型：Gemini.app 当前不在任务模式"
+        )
+        XCTAssertEqual(
+            L10n.Errors.renderMessage("Cannot read current model before cycling; aborting Next Model switch.", locale: .zhHans),
+            "切换前无法读取当前模型，已中止「下一个模型」切换。"
+        )
     }
 
     private static func sampleReport(home: String) -> EnvironmentReport {

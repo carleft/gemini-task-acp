@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -30,6 +31,7 @@ from .runner import (
     build_summary,
     cleanup_sandbox,
     print_human_summary,
+    run_preflight,
     write_artifacts,
 )
 from .trace import verify_turn_trace
@@ -1850,6 +1852,63 @@ def run_self_test(args: argparse.Namespace) -> int:
             "prose paragraph collapsed" not in " ".join(markdown_format_issues(hard_break)),
             f"issues={markdown_format_issues(hard_break)}",
         )
+
+        # Verify build_env strips GEMINI_TASK_ACP_BRIDGE_LOG and run_preflight rejects exit-0 unready doctor JSON.
+        saved_bridge_env = os.environ.get("GEMINI_TASK_ACP_BRIDGE_LOG")
+        try:
+            os.environ["GEMINI_TASK_ACP_BRIDGE_LOG"] = "/tmp/host-bridge-should-be-stripped.log"
+            built_env = build_env(ctx)
+            check(
+                "build_env_strips_bridge_log_override",
+                "GEMINI_TASK_ACP_BRIDGE_LOG" not in built_env,
+                f"GEMINI_TASK_ACP_BRIDGE_LOG={built_env.get('GEMINI_TASK_ACP_BRIDGE_LOG')!r}",
+            )
+        finally:
+            if saved_bridge_env is None:
+                os.environ.pop("GEMINI_TASK_ACP_BRIDGE_LOG", None)
+            else:
+                os.environ["GEMINI_TASK_ACP_BRIDGE_LOG"] = saved_bridge_env
+
+        unready_bin = ctx.sandbox_dir / "fake-unready-doctor"
+        unready_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "print(json.dumps({'ok': False, 'ready': False, 'accessibilityTrusted': False, "
+            "'geminiInstalled': True, 'geminiRunning': True, 'mainWindow': True, "
+            "'screenLocked': False, 'displayAsleep': False, 'storeReadable': True}))\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        os.chmod(unready_bin, 0o755)
+        import unittest.mock as _umock
+        with _umock.patch("live_e2e.runner.subprocess.run") as mock_subproc:
+            def _fake_subproc(cmd, *pargs, **pkwargs):
+                if cmd and cmd[0] == "pgrep":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="12345\n", stderr="")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({
+                        "ok": False,
+                        "ready": False,
+                        "accessibilityTrusted": False,
+                        "geminiInstalled": True,
+                        "geminiRunning": True,
+                        "mainWindow": True,
+                        "screenLocked": False,
+                        "displayAsleep": False,
+                        "storeReadable": True,
+                    }),
+                    stderr="",
+                )
+            mock_subproc.side_effect = _fake_subproc
+            pf_unready = run_preflight(ctx, unready_bin)
+            check(
+                "preflight_rejects_exit0_unready_doctor",
+                pf_unready.get("ok") is False
+                and "accessibilityTrusted=False" in str(pf_unready.get("error")),
+                f"pf_unready={pf_unready}",
+            )
 
         if failures:
             print("SELF-TEST FAILED", file=sys.stderr)

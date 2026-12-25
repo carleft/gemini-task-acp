@@ -104,7 +104,13 @@ final class TurnExecutor {
     }
 
     private var runtimeEnvironment: [String: String] {
-        environmentOverride ?? ProcessInfo.processInfo.environment
+        guard var env = environmentOverride else {
+            return ProcessInfo.processInfo.environment
+        }
+        if RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_STATE_DIR"]) == nil {
+            env["GEMINI_TASK_ACP_STATE_DIR"] = sessions.directory.path
+        }
+        return env
     }
 
     struct TurnOutcome {
@@ -824,8 +830,9 @@ final class TurnExecutor {
         trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: "permission-click")
         let plausible = GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: message)
             && GeminiRuntimeDriftHint.isDriftPlausiblePermissionClickReason(resolveReason)
+        let renderedMessage = L10n.Errors.renderMessage(message, locale: locale)
         let outcome = failureAnnotator.annotate(
-            message: message,
+            message: renderedMessage,
             plausible: plausible,
             reason: "permission_click",
             turnId: turnId,

@@ -23,6 +23,8 @@ final class ModelPickerCacheTests {
         testColdMemoryStalePopoverRecheckUnderLock()
         testScopedStaleDoesNotLeakAcrossAccountSwitch()
         try testPreserveFreshCycleWithEmptyScopeKeepsDiskCache()
+        testMemoryFreshAdoptionWindowWithinDiskTTL()
+        testPassiveCycleProbeSkipsAutoAndPlaceholders()
     }
 
     private func makeTempDir(_ label: String) throws -> URL {
@@ -713,5 +715,43 @@ final class ModelPickerCacheTests {
         )
         XCTAssertEqual(loaded?.source, .cycle)
         XCTAssertEqual(loaded?.models, ["Helium", "Neon"])
+    }
+
+    func testMemoryFreshAdoptionWindowWithinDiskTTL() {
+        let hour: TimeInterval = 3600
+        let probedAt: CFAbsoluteTime = 1_000_000
+
+        // Fresh initial probe at t=0: valid for [0, 6h), revalidates against disk at 6h.
+        XCTAssertTrue(ModelPickerCache.isMemoryFresh(probedAt: probedAt, adoptedAt: probedAt, now: probedAt + 5 * hour))
+        XCTAssertFalse(ModelPickerCache.isMemoryFresh(probedAt: probedAt, adoptedAt: probedAt, now: probedAt + 6 * hour))
+
+        // Disk entry adopted at t=7h (probedAt=0, adoptedAt=7h): stays fresh in memory for [7h, 13h).
+        let adopted7h = probedAt + 7 * hour
+        XCTAssertTrue(ModelPickerCache.isMemoryFresh(probedAt: probedAt, adoptedAt: adopted7h, now: probedAt + 7 * hour + 1))
+        XCTAssertTrue(ModelPickerCache.isMemoryFresh(probedAt: probedAt, adoptedAt: adopted7h, now: probedAt + 12 * hour))
+        XCTAssertFalse(ModelPickerCache.isMemoryFresh(probedAt: probedAt, adoptedAt: adopted7h, now: probedAt + 13 * hour))
+
+        // Disk entry adopted at t=20h (probedAt=0, adoptedAt=20h): fresh until 24h probe expiry, then expires at 24h.
+        let adopted20h = probedAt + 20 * hour
+        XCTAssertTrue(ModelPickerCache.isMemoryFresh(probedAt: probedAt, adoptedAt: adopted20h, now: probedAt + 23 * hour))
+        XCTAssertFalse(
+            ModelPickerCache.isMemoryFresh(probedAt: probedAt, adoptedAt: adopted20h, now: probedAt + 24 * hour),
+            "memory cache must never outlive the 24h probe lifetime"
+        )
+    }
+
+    func testPassiveCycleProbeSkipsAutoAndPlaceholders() {
+        for skipped in ["", "   ", "Auto", "auto", "Used auto model selection", "default", "DEFAULT"] {
+            XCTAssertTrue(
+                ModelPickerCache.shouldSkipPassiveCycleProbe(initialModel: skipped),
+                "passive cycle probe must skip \(skipped)"
+            )
+        }
+        for allowed in ["Neon", "Helium", "Carbon", "Used Neon model"] {
+            XCTAssertFalse(
+                ModelPickerCache.shouldSkipPassiveCycleProbe(initialModel: allowed),
+                "passive cycle probe should allow \(allowed)"
+            )
+        }
     }
 }

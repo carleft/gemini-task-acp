@@ -57,7 +57,7 @@ struct TurnSubmissionCoordinator {
         let prompt = firstTurn && !scratchFirstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(preparedText)" : preparedText
         let turnId = String(UUID().uuidString.prefix(8)).lowercased()
         let replySource = "db"
-        let trace = TurnTrace()
+        let trace = TurnTrace(env: environment)
         let turnStart = Date()
         let dbSettle = RuntimeConfig.dbSettleInterval(environment: environment)
         let dbCompleteSettle = RuntimeConfig.dbCompleteSettleInterval(environment: environment)

@@ -275,6 +275,33 @@ final class ModelPickerCache {
         parseISO8601(entry.probedAt)?.timeIntervalSinceReferenceDate
     }
 
+    /// Returns `true` when an in-memory picker entry is within both the 6h in-memory revalidation
+    /// window (`adoptedAt`) and the 24h probe lifetime (`probedAt`).
+    static func isMemoryFresh(
+        probedAt: CFAbsoluteTime,
+        adoptedAt: CFAbsoluteTime,
+        now: CFAbsoluteTime,
+        memoryTTL: TimeInterval = defaultMemoryTTL,
+        diskTTL: TimeInterval = defaultDiskTTL
+    ) -> Bool {
+        let sinceAdoption = now - adoptedAt
+        let sinceProbe = now - probedAt
+        return sinceAdoption >= 0
+            && sinceAdoption < memoryTTL
+            && sinceProbe >= 0
+            && sinceProbe < diskTTL
+    }
+
+    /// Passive discovery must never cycle `Edit → Next Model` when Gemini.app is currently on `"Auto"`
+    /// (or an empty/placeholder label), because `"Auto"` is outside the switchable ring and cycling
+    /// would irreversibly knock the user out of `"Auto"` mode. Fall back to the non-mutating popover probe.
+    static func shouldSkipPassiveCycleProbe(initialModel: String) -> Bool {
+        let normalized = ModelNameNormalizer.normalizeRaw(initialModel)
+        return normalized.isEmpty
+            || ModelNameNormalizer.isAuto(normalized)
+            || ModelNameNormalizer.isPlaceholder(normalized)
+    }
+
     private static func formatISO8601(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

@@ -193,6 +193,22 @@ extension L10n {
                 let fraction = String(detail.dropLast())
                 return "粘贴图片后未检测到附件 chip（第 \(fraction) 张）"
             }
+            if let detail = stripPrefix(message, "permission click blocked ("),
+               let closeRange = detail.range(of: "); please handle it manually in Gemini.app"),
+               closeRange.upperBound == detail.endIndex {
+                let reason = String(detail[..<closeRange.lowerBound])
+                return "权限卡片点击已拦截（\(reason)），请在 Gemini.app 中手动处理"
+            }
+            if let rest = stripPrefix(message, "failed to click the "),
+               let midRange = rest.range(of: " button in Gemini.app after "),
+               let endRange = rest.range(of: " attempt(s); try clicking it manually in Gemini.app"),
+               endRange.upperBound == rest.endIndex,
+               midRange.upperBound <= endRange.lowerBound {
+                let decision = String(rest[..<midRange.lowerBound])
+                let rounds = String(rest[midRange.upperBound..<endRange.lowerBound])
+                let zhDecision = decision == "allow" ? "允许" : (decision == "deny" ? "拒绝" : decision)
+                return "在 Gemini.app 中尝试 \(rounds) 次点击「\(zhDecision)」按钮均失败，请尝试在 Gemini.app 中手动点击"
+            }
             return message
         }
 
@@ -250,6 +266,8 @@ extension L10n {
             "Could not find \"New Chat\"": "没有找到「发起新对话」",
             "New chat did not enter an editable state": "新建对话后没有进入可输入状态",
             "Did not switch to Task mode": "没有切到任务模式",
+            "Cannot switch models: Gemini.app is not in Task mode": "无法切换模型：Gemini.app 当前不在任务模式",
+            "Cannot read current model before cycling; aborting Next Model switch.": "切换前无法读取当前模型，已中止「下一个模型」切换。",
             "No menu bar available to switch models": "没有菜单栏，不能切换模型",
             "\"Next Model\" menu item not found": "菜单栏没有「下一个模型」",
 

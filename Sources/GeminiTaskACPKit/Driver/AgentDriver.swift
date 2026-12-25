@@ -13,8 +13,6 @@ protocol AgentDriver: AnyObject {
     /// When `allowFallback` is `false`, only the newest assistant row for `chatUUID` is inspected
     /// (returns `nil` instead of scanning older rows if the newest row has no valid observed model).
     func latestModelName(chatUUID: String?, allowFallback: Bool) -> String?
-    /// Non-interactive DB lookup of deduplicated recent switchable assistant model names.
-    func recentModelNames(limit: Int) -> [String]
     /// Switchable model names discovered from Gemini.app's Task-mode model picker (cached/probed).
     func pickerModelNames(allowProbe: Bool) -> [String]
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String
@@ -73,11 +71,6 @@ extension AgentDriver {
 
     func latestModelName(chatUUID: String?) -> String? {
         latestModelName(chatUUID: chatUUID, allowFallback: true)
-    }
-
-    func recentModelNames(limit: Int) -> [String] {
-        _ = limit
-        return []
     }
 
     func pickerModelNames(allowProbe: Bool) -> [String] {

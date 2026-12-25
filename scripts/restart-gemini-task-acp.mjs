@@ -186,7 +186,14 @@ try {
   const origCommandPath = base.config?.commandPath;
 
   let traceOffset = 0;
-  try { traceOffset = fs.statSync(tracePath).size; } catch {}
+  const refreshTraceOffset = () => {
+    try {
+      traceOffset = fs.statSync(tracePath).size;
+    } catch {
+      traceOffset = 0;
+    }
+  };
+  refreshTraceOffset();
 
   token = issueToken(t3.bin, opts.label);
   console.log(`Restarting Gemini Task ACP (${instanceId})...`);
@@ -198,6 +205,7 @@ try {
     instance: base,
     shouldRestart: true,
     onDisabled: () => console.log('  off: Success'),
+    onBeforeEnable: refreshTraceOffset,
     onEnabled: () => console.log('  on:  Success'),
     failureHint: 're-enable it in T3 settings or rerun this script',
   });

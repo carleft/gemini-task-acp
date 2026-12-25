@@ -223,7 +223,6 @@ extension LiveGeminiAXDriver {
                 report.geminiSignedIn = false
                 report.notes.append("Gemini is not signed in. Sign in to Gemini.app before dispatching tasks.")
             }
-            report.model = decryptor.latestModelName(chatUUID: nil, allowInteraction: false)
             report.storeReadable = readableStore(location.path, into: &report)
             return report
         }
@@ -264,9 +263,6 @@ extension LiveGeminiAXDriver {
             report.notes.append(reason)
         } else {
             report.notes.append("Gemini is running, but no readable standard main window is available.")
-        }
-        if report.model == nil {
-            report.model = decryptor.latestModelName(chatUUID: nil, allowInteraction: false)
         }
         report.storeReadable = readableStore(location.path, into: &report)
         if report.connectedFolders.isEmpty {
@@ -681,6 +677,15 @@ extension LiveGeminiAXDriver {
     func nextModelMenuItem(application: AXUIElement) -> AXUIElement? {
         axFindTopLevelMenuItem(in: application, matching: { info in
             GeminiUICatalog.isNextModelMenuItem(
+                title: info.title,
+                cmdChar: info.cmdChar,
+                cmdModifiers: info.cmdModifiers
+            )
+        })
+    }
+    func previousModelMenuItem(application: AXUIElement) -> AXUIElement? {
+        axFindTopLevelMenuItem(in: application, matching: { info in
+            GeminiUICatalog.isPreviousModelMenuItem(
                 title: info.title,
                 cmdChar: info.cmdChar,
                 cmdModifiers: info.cmdModifiers

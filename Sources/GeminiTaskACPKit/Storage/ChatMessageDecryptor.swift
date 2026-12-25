@@ -363,50 +363,6 @@ final class ChatMessageDecryptor {
         return nil
     }
 
-    /// Non-interactive DB lookup of deduplicated recent switchable assistant model names.
-    /// Uses a non-latching, short-circuiting keystore load and degrades silently to `[]` if unavailable.
-    func recentModelNames(limit: Int = 20, allowInteraction: Bool = false) -> [String] {
-        guard limit > 0 else { return [] }
-        let loadResult = allowInteraction
-            ? keystore.probeLoad(allowInteraction: true)
-            : keystore.loadNonInteractiveIfNeeded()
-        guard case .success = loadResult else {
-            return []
-        }
-        let rows: [EncryptedAssistantRow]
-        do {
-            guard let fetched = try chatStore.withReader({ reader in
-                try reader.recentEncryptedAssistantRows(limit: limit)
-            }) else {
-                return []
-            }
-            rows = fetched
-        } catch {
-            return []
-        }
-        invalidateCacheIfStoreChanged()
-        var ordered: [String] = []
-        for row in rows {
-            let decoded: CachedDecodedRow
-            if let cached = rowCache.row(pk: row.pk, opt: row.opt) {
-                decoded = cached
-            } else {
-                guard let fresh = try? decryptAndDecode(row, chatUUID: row.chatUUID, allowReload: false) else {
-                    continue
-                }
-                rowCache.store(fresh)
-                decoded = fresh
-            }
-            let normalized = ModelNameNormalizer.normalizeRaw(decoded.modelName)
-            guard ModelNameNormalizer.isSwitchable(normalized) else { continue }
-            if ordered.contains(where: { $0.caseInsensitiveCompare(normalized) == .orderedSame }) {
-                continue
-            }
-            ordered.append(normalized)
-        }
-        return ordered
-    }
-
     static func combine(_ rows: [CachedDecodedRow]) -> DBReplySnapshot {
         DBReplySnapshotCombiner.combine(rows)
     }
