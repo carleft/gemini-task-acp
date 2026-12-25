@@ -469,8 +469,16 @@ def self_test() -> int:
             )
             expect(pack.returncode == 0, "npm pack --dry-run failed: %s" % (pack.stderr,))
             manifest = json.loads(pack.stdout)
-            expect(isinstance(manifest, list) and len(manifest) == 1, "unexpected npm pack json")
-            packed_paths = {entry["path"] for entry in manifest[0].get("files", [])}
+            # npm <= 11 prints a single-element list; npm 12+ prints an object
+            # keyed by package name.
+            entries = list(manifest.values()) if isinstance(manifest, dict) else manifest
+            expect(
+                isinstance(entries, list)
+                and len(entries) == 1
+                and isinstance(entries[0], dict),
+                "unexpected npm pack json",
+            )
+            packed_paths = {entry["path"] for entry in entries[0].get("files", [])}
             for required in (
                 "package.json",
                 "bin/gemini-task-acp.js",
