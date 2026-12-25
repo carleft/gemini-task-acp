@@ -30,8 +30,49 @@ final class FocusGuard {
         liveFrontmostPID()
     }
 
-    static func liveFrontmostPID() -> pid_t? {
-        lsappinfoFrontPID()
+    /// Queries the live focused application PID without spawning subprocesses by reading
+    /// `kAXFocusedApplicationAttribute` from the system-wide AX element, falling back to
+    /// `lsappinfo` when AX is unavailable, returns no focused app, or reports a non-regular
+    /// overlay/accessory app (e.g. Spotlight, Raycast, ControlCenter, menu-bar popovers).
+    /// Avoids `NSWorkspace.shared.frontmostApplication`, whose cache goes stale in headless
+    /// CLI processes without an AppKit RunLoop.
+    static func liveFrontmostPID(
+        axProvider: () -> pid_t? = axFrontmostPID,
+        isRegularPID: (pid_t) -> Bool = isRegularApplicationPID,
+        fallbackProvider: () -> pid_t? = lsappinfoFrontPID
+    ) -> pid_t? {
+        if let pid = axProvider(), pid > 0, isRegularPID(pid) {
+            return pid
+        }
+        if let pid = fallbackProvider(), pid > 0 {
+            return pid
+        }
+        return nil
+    }
+
+    static func isRegularApplicationPID(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        return NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular
+    }
+
+    static func axFrontmostPID() -> pid_t? {
+        // Do NOT call AXUIElementSetMessagingTimeout on systemWide: Apple's SDK documents
+        // that setting timeout on AXUIElementCreateSystemWide() mutates the process-global
+        // default AX timeout for all elements without an explicit per-element timeout.
+        let systemWide = AXUIElementCreateSystemWide()
+        var raw: AnyObject?
+        let err = AXUIElementCopyAttributeValue(
+            systemWide,
+            kAXFocusedApplicationAttribute as CFString,
+            &raw
+        )
+        guard err == .success, let raw else { return nil }
+        let ref = raw as CFTypeRef
+        guard CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        let appEl = ref as! AXUIElement
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(appEl, &pid) == .success, pid > 0 else { return nil }
+        return pid
     }
 
     static func lsappinfoFrontPID() -> pid_t? {

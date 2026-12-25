@@ -172,6 +172,60 @@ final class FocusGuardTests {
         XCTAssertEqual(activated, [gemini])
     }
 
+    func testLiveFrontmostPIDPrefersAXAndFallsBackToLsappinfo() {
+        var fallbackCalls = 0
+        let fromAX = FocusGuard.liveFrontmostPID(
+            axProvider: { 1234 },
+            isRegularPID: { _ in true },
+            fallbackProvider: {
+                fallbackCalls += 1
+                return 5678
+            }
+        )
+        XCTAssertEqual(fromAX, 1234)
+        XCTAssertEqual(fallbackCalls, 0, "valid regular AX PID must not spawn lsappinfo fallback")
+
+        let fromFallbackOnAccessory = FocusGuard.liveFrontmostPID(
+            axProvider: { 2222 },
+            isRegularPID: { _ in false },
+            fallbackProvider: {
+                fallbackCalls += 1
+                return 3333
+            }
+        )
+        XCTAssertEqual(fromFallbackOnAccessory, 3333)
+        XCTAssertEqual(fallbackCalls, 1, "non-regular overlay/accessory AX PID must fall back to lsappinfo")
+
+        let fromFallbackOnNil = FocusGuard.liveFrontmostPID(
+            axProvider: { nil },
+            isRegularPID: { _ in true },
+            fallbackProvider: {
+                fallbackCalls += 1
+                return 5678
+            }
+        )
+        XCTAssertEqual(fromFallbackOnNil, 5678)
+        XCTAssertEqual(fallbackCalls, 2)
+
+        let fromFallbackOnNonPositive = FocusGuard.liveFrontmostPID(
+            axProvider: { 0 },
+            isRegularPID: { _ in true },
+            fallbackProvider: {
+                fallbackCalls += 1
+                return 9012
+            }
+        )
+        XCTAssertEqual(fromFallbackOnNonPositive, 9012)
+        XCTAssertEqual(fallbackCalls, 3)
+
+        let bothMissing = FocusGuard.liveFrontmostPID(
+            axProvider: { -1 },
+            isRegularPID: { _ in true },
+            fallbackProvider: { 0 }
+        )
+        XCTAssertNil(bothMissing)
+    }
+
     func testFocusGuardActivatePIDPrefersAXFrontmostWithFallback() {
         var axCalls: [pid_t] = []
         var appCalls: [pid_t] = []
@@ -417,6 +471,7 @@ final class FocusGuardTests {
         testTemporaryActivationEnabledRestoresWhenGeminiStillFrontmost()
         testTemporaryActivationEnabledLeavesThirdAppAlone()
         testTemporaryActivationDisabledDoesNotRestore()
+        testLiveFrontmostPIDPrefersAXAndFallsBackToLsappinfo()
         testFocusGuardActivatePIDPrefersAXFrontmostWithFallback()
         testFocusGuardWaitsForPrevPIDBeforeRestoringFocus()
         testFocusGuardRestoreBreaksEarlyAndSkipsFocusRestoreOnThirdApp()
