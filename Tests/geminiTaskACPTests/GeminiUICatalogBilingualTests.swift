@@ -8,6 +8,7 @@ final class GeminiUICatalogBilingualTests {
         testRemoveFolder()
         testSendAndStopButtons()
         testSidebarToggleTitles()
+        testLanguageIndependentMenuShortcutsAndThumbButtons()
         testDeleteMenuItem()
         testCommandApprovalPromptPreservesLanguage()
     }
@@ -108,6 +109,41 @@ final class GeminiUICatalogBilingualTests {
 
         XCTAssertFalse(GeminiUICatalog.isSidebarToggleTitle("Sidebar"))
         XCTAssertFalse(GeminiUICatalog.isSidebarToggleTitle("Close"))
+    }
+
+    private func testLanguageIndependentMenuShortcutsAndThumbButtons() {
+        // New Chat: localized title OR ⇧⌘O shortcut (e.g. Japanese / German / Traditional Chinese)
+        XCTAssertTrue(GeminiUICatalog.isNewChatMenuItem(title: "New Chat"))
+        XCTAssertTrue(GeminiUICatalog.isNewChatMenuItem(title: "发起新对话"))
+        XCTAssertTrue(GeminiUICatalog.isNewChatMenuItem(title: "新しいチャット", cmdChar: "O", cmdModifiers: 1))
+        XCTAssertTrue(GeminiUICatalog.isNewChatMenuItem(title: "Neuer Chat", cmdChar: "o", cmdModifiers: 1))
+        XCTAssertFalse(GeminiUICatalog.isNewChatMenuItem(title: "Open…", cmdChar: "O", cmdModifiers: 0))
+        XCTAssertFalse(GeminiUICatalog.isNewChatMenuItem(title: "Other", cmdChar: "N", cmdModifiers: 1))
+
+        // Next Model: localized title OR ⇧⌘] shortcut
+        XCTAssertTrue(GeminiUICatalog.isNextModelMenuItem(title: "Next Model"))
+        XCTAssertTrue(GeminiUICatalog.isNextModelMenuItem(title: "下一个模型"))
+        XCTAssertTrue(GeminiUICatalog.isNextModelMenuItem(title: "次のモデル", cmdChar: "]", cmdModifiers: 1))
+        XCTAssertFalse(GeminiUICatalog.isNextModelMenuItem(title: "前のモデル", cmdChar: "[", cmdModifiers: 1))
+        XCTAssertFalse(GeminiUICatalog.isNextModelMenuItem(title: "Other", cmdChar: "]", cmdModifiers: 0))
+
+        // Toggle Sidebar: localized title OR ⌃⌘S shortcut, never matching explicit opposite Hide/Show
+        XCTAssertTrue(GeminiUICatalog.isSidebarToggleMenuItem(title: "Toggle Sidebar"))
+        XCTAssertTrue(GeminiUICatalog.isSidebarToggleMenuItem(title: "サイドバーを切り替え", cmdChar: "S", cmdModifiers: 4))
+        XCTAssertTrue(GeminiUICatalog.isSidebarToggleMenuItem(title: "サイドバーを表示", cmdChar: "S", cmdModifiers: 4, expanding: true))
+        XCTAssertFalse(GeminiUICatalog.isSidebarToggleMenuItem(title: "Hide Sidebar", cmdChar: "S", cmdModifiers: 4, expanding: true))
+        XCTAssertFalse(GeminiUICatalog.isSidebarToggleMenuItem(title: "隐藏边栏", cmdChar: "S", cmdModifiers: 4, expanding: true))
+        XCTAssertFalse(GeminiUICatalog.isSidebarToggleMenuItem(title: "Show Sidebar", cmdChar: "S", cmdModifiers: 4, expanding: false))
+        XCTAssertFalse(GeminiUICatalog.isSidebarToggleMenuItem(title: "显示边栏", cmdChar: "S", cmdModifiers: 4, expanding: false))
+        XCTAssertFalse(GeminiUICatalog.isSidebarToggleMenuItem(title: "Save", cmdChar: "S", cmdModifiers: 0))
+
+        // Assistant thumb buttons: AXIdentifier takes precedence across all languages
+        XCTAssertTrue(GeminiUICatalog.isAssistantThumbButton(identifier: "thumb-up-unselected", title: "良い回答"))
+        XCTAssertTrue(GeminiUICatalog.isAssistantThumbButton(identifier: "thumb-down-unselected", title: "悪い回答"))
+        XCTAssertTrue(GeminiUICatalog.isAssistantThumbButton(identifier: "your_gemini_reply_reaction_thumbs_up"))
+        XCTAssertTrue(GeminiUICatalog.isAssistantThumbButton(identifier: "", description: "Good response"))
+        XCTAssertTrue(GeminiUICatalog.isAssistantThumbButton(identifier: "", description: "答得好"))
+        XCTAssertFalse(GeminiUICatalog.isAssistantThumbButton(identifier: "more_button", description: "More actions"))
     }
 
     private func testDeleteMenuItem() {

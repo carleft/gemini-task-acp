@@ -510,14 +510,31 @@ enum GeminiUICatalog {
         return paths
     }
 
+    static let menuModifierShift = 1
+    static let menuModifierControl = 4
+
     static func isNewChatLabel(_ text: String) -> Bool {
         let exact = Set(newChatLabels.all)
         return exact.contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    /// Matches `File → New Chat` by localized title or language-independent `⇧⌘O` shortcut.
+    static func isNewChatMenuItem(title: String, cmdChar: String = "", cmdModifiers: Int? = nil) -> Bool {
+        if isNewChatLabel(title) { return true }
+        return cmdChar.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "O"
+            && cmdModifiers == menuModifierShift
+    }
+
     static func isNextModelTitle(_ text: String) -> Bool {
         let exact = Set(nextModelTitles.all)
         return exact.contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Matches `Edit → Next Model` by localized title or language-independent `⇧⌘]` shortcut.
+    static func isNextModelMenuItem(title: String, cmdChar: String = "", cmdModifiers: Int? = nil) -> Bool {
+        if isNextModelTitle(title) { return true }
+        return cmdChar.trimmingCharacters(in: .whitespacesAndNewlines) == "]"
+            && cmdModifiers == menuModifierShift
     }
 
     static func isModelSelector(description: String, help: String) -> Bool {
@@ -600,6 +617,46 @@ enum GeminiUICatalog {
     static func isSidebarCollapseTitle(_ text: String) -> Bool {
         let trimmed = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
         return sidebarCollapseTitles.all.contains { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+    }
+
+    /// Matches `View → Toggle Sidebar` by localized title or language-independent `⌃⌘S` shortcut.
+    /// When `expanding` is `true` / `false`, explicitly opposite localized labels (`Hide` / `Show`)
+    /// are rejected so a stale state cannot accidentally invert the sidebar.
+    static func isSidebarToggleMenuItem(
+        title: String,
+        cmdChar: String = "",
+        cmdModifiers: Int? = nil,
+        expanding: Bool? = nil
+    ) -> Bool {
+        if let expanding {
+            if expanding {
+                if isSidebarCollapseTitle(title) && !isSidebarExpandTitle(title) { return false }
+                if isSidebarExpandTitle(title) { return true }
+            } else {
+                if isSidebarExpandTitle(title) && !isSidebarCollapseTitle(title) { return false }
+                if isSidebarCollapseTitle(title) { return true }
+            }
+        } else if isSidebarToggleTitle(title) {
+            return true
+        }
+        return cmdChar.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "S"
+            && cmdModifiers == menuModifierControl
+    }
+
+    /// Matches assistant reaction thumb buttons by `AXIdentifier` first, then localized labels.
+    static func isAssistantThumbButton(identifier: String, title: String = "", description: String = "") -> Bool {
+        let foldedID = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if foldedID.contains("thumb-up") || foldedID.contains("thumb-down")
+            || foldedID.contains("thumbs_up") || foldedID.contains("thumbs_down") {
+            return true
+        }
+        let folded = (title + " " + description).lowercased()
+        return folded.contains("thumb-up") || folded.contains("thumb-down")
+            || folded.contains("good response") || folded.contains("bad response")
+            || title.contains("好评") || description.contains("好评")
+            || title.contains("差评") || description.contains("差评")
+            || title.contains("答得好") || description.contains("答得好")
+            || title.contains("答得不好") || description.contains("答得不好")
     }
 
     static func isPasteMenuItem(identifier: String, title: String, description: String) -> Bool {
