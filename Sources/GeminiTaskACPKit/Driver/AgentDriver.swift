@@ -4,6 +4,9 @@ protocol AgentDriver: AnyObject {
     var pollInterval: TimeInterval { get }
     var fastPollInterval: TimeInterval { get }
     func health() -> EnvironmentReport
+    /// Lightweight, lock-free version lookup of the installed/running Gemini.app.
+    /// Returns `nil` for mock/synthetic drivers unless explicitly configured.
+    func geminiVersionInfo() -> GeminiAppVersionInfo?
     /// The model currently selected in Gemini (read-only AX / short cache; never presses Next Model).
     func currentModelName() -> String?
     /// Non-interactive DB lookup of the latest valid observed model for `chatUUID` (or globally if nil).
@@ -58,6 +61,10 @@ protocol AgentDriver: AnyObject {
 }
 
 extension AgentDriver {
+    func geminiVersionInfo() -> GeminiAppVersionInfo? {
+        nil
+    }
+
     func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? {
         _ = chatUUID
         _ = allowFallback

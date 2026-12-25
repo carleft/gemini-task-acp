@@ -176,21 +176,22 @@ enum StaleDialogPolicy {
 }
 
 extension LiveGeminiAXDriver {
+    func geminiVersionInfo() -> GeminiAppVersionInfo? {
+        let resolved = GeminiAX.runningApplication()?.bundleURL ?? GeminiAX.resolvedAppURL()
+        return GeminiAppVersionInfo.readFromAppBundle(at: resolved)
+    }
+
     func healthImpl() -> EnvironmentReport {
         let location = AccountResolver.resolveStore()
         let authStatus = AccountResolver.authStatus()
         var report = EnvironmentReport()
         report.accessibilityTrusted = AXIsProcessTrusted()
-        let geminiURL = GeminiAX.resolvedAppURL()
+        let geminiURL = GeminiAX.runningApplication()?.bundleURL ?? GeminiAX.resolvedAppURL()
         report.geminiInstalled = FileManager.default.fileExists(atPath: geminiURL.path)
-        if report.geminiInstalled {
-            let info = Bundle(url: geminiURL)?.infoDictionary
-            report.geminiVersion = RuntimeConfig.cleaned(
-                info?["CFBundleShortVersionString"] as? String
-            )
-            report.geminiBundleVersion = RuntimeConfig.cleaned(
-                info?["CFBundleVersion"] as? String
-            )
+        if report.geminiInstalled,
+           let versionInfo = GeminiAppVersionInfo.readFromAppBundle(at: geminiURL) {
+            report.geminiVersion = versionInfo.version
+            report.geminiBundleVersion = versionInfo.bundleVersion
         }
         report.screenLocked = isScreenLocked()
         report.displayAsleep = isDisplayAsleep()

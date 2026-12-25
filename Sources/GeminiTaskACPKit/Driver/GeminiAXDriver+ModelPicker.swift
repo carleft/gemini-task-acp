@@ -11,11 +11,11 @@ extension LiveGeminiAXDriver {
 
     static func geminiAppBundleVersion(url: URL? = nil) -> String {
         let resolved = url ?? GeminiAX.runningApplication()?.bundleURL ?? GeminiAX.resolvedAppURL()
-        guard let info = Bundle(url: resolved)?.infoDictionary else {
+        guard let versionInfo = GeminiAppVersionInfo.readFromAppBundle(at: resolved) else {
             return ""
         }
-        let short = RuntimeConfig.cleaned(info["CFBundleShortVersionString"] as? String) ?? ""
-        let build = RuntimeConfig.cleaned(info["CFBundleVersion"] as? String) ?? ""
+        let short = versionInfo.version ?? ""
+        let build = versionInfo.bundleVersion ?? ""
         if !short.isEmpty && !build.isEmpty {
             return "\(short) (\(build))"
         }

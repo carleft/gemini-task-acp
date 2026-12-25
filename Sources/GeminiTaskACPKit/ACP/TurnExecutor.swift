@@ -63,6 +63,7 @@ final class TurnExecutor {
     private let permissionFlow: TurnPermissionFlow
     private let submissionCoordinator: TurnSubmissionCoordinator
     private let finalizationCoordinator: TurnFinalizationCoordinator
+    private let failureAnnotator: TurnFailureAnnotator
 
     init(
         driver: AgentDriver,
@@ -99,6 +100,7 @@ final class TurnExecutor {
             turnLog: turnLog,
             recorder: recorder
         )
+        self.failureAnnotator = TurnFailureAnnotator(driver: driver, turnLog: turnLog)
     }
 
     private var runtimeEnvironment: [String: String] {
@@ -272,11 +274,19 @@ final class TurnExecutor {
                         counters: &counters
                     )
                     trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: "error")
+                    let outcome = failureAnnotator.annotate(
+                        message: L10n.Errors.renderMessage(sample.error ?? "error", locale: locale),
+                        plausible: GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: sample.error),
+                        reason: "observation_error",
+                        turnId: turnId,
+                        obsSeq: obsSeq,
+                        locale: locale
+                    )
                     recorder.logEnd(
                         trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "error",
                         sample: sample, engine: engine, polls: polls, counters: counters
                     )
-                    return .failure(L10n.Errors.renderMessage(sample.error ?? "error", locale: locale))
+                    return outcome
                 }
                 driver.waitForNextPoll(timeout: driver.pollInterval)
                 continue
@@ -302,6 +312,7 @@ final class TurnExecutor {
                     control: control,
                     counters: &counters
                 )
+                var lastPermissionFailureReason: String? = nil
                 let step = permissionFlow.handleApprovalPoll(
                     approval: approval,
                     sample: sample,
@@ -355,9 +366,11 @@ final class TurnExecutor {
                         )
                         return .stop("cancelled")
                     },
+                    onClickFailureReason: { lastPermissionFailureReason = $0 },
                     failPermissionClick: { message in
                         permissionClickTurnFailure(
                             message: message,
+                            resolveReason: lastPermissionFailureReason,
                             engine: engine,
                             presenter: presenter,
                             sessionId: stored.sessionId,
@@ -369,7 +382,8 @@ final class TurnExecutor {
                             imageExport: imageExport,
                             control: control,
                             counters: &counters,
-                            polls: polls
+                            polls: polls,
+                            locale: locale
                         )
                     },
                     finishConvergenceTimeout: { convergence in
@@ -633,11 +647,19 @@ final class TurnExecutor {
         trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: "timeout")
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "timeout")
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=timeout")
+        let outcome = failureAnnotator.annotate(
+            message: L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale),
+            plausible: true,
+            reason: "timeout",
+            turnId: turnId,
+            obsSeq: obsSeq,
+            locale: locale
+        )
         recorder.logEnd(
             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "timeout",
             sample: nil, engine: engine, polls: polls, counters: counters
         )
-        return .failure(L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale))
+        return outcome
     }
 
     static func timeoutLabel(_ seconds: TimeInterval) -> String {
@@ -771,6 +793,7 @@ final class TurnExecutor {
 
     private func permissionClickTurnFailure(
         message: String,
+        resolveReason: String?,
         engine: TurnEngine,
         presenter: TurnPresenter,
         sessionId: String,
@@ -782,7 +805,8 @@ final class TurnExecutor {
         imageExport: ImageExportTurnState,
         control: TurnControl,
         counters: inout TurnDispatchCounters,
-        polls: Int
+        polls: Int,
+        locale: AppLocale
     ) -> TurnOutcome {
         dispatch(
             output: engine.markFailed(reason: "permission-click"),
@@ -798,11 +822,21 @@ final class TurnExecutor {
             counters: &counters
         )
         trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: "permission-click")
+        let plausible = GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: message)
+            && GeminiRuntimeDriftHint.isDriftPlausiblePermissionClickReason(resolveReason)
+        let outcome = failureAnnotator.annotate(
+            message: message,
+            plausible: plausible,
+            reason: "permission_click",
+            turnId: turnId,
+            obsSeq: obsSeq,
+            locale: locale
+        )
         recorder.logEnd(
             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "permission-click",
             sample: sample, engine: engine, polls: polls, counters: counters
         )
-        return .failure(message)
+        return outcome
     }
 
     private func dispatch(

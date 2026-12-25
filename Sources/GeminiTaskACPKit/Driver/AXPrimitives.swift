@@ -222,7 +222,8 @@ func axPress(_ element: AXUIElement) -> AXError {
 
 @discardableResult
 func axCancel(_ element: AXUIElement) -> AXError {
-    AXUIElementPerformAction(element, kAXCancelAction as CFString)
+    AXUIElementSetMessagingTimeout(element, 1.5)
+    return AXUIElementPerformAction(element, kAXCancelAction as CFString)
 }
 
 @discardableResult

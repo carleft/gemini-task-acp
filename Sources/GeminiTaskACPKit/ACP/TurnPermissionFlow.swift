@@ -156,6 +156,7 @@ struct TurnPermissionFlow {
         locale: AppLocale = L10n.current,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
         finishPermissionCancel: () -> TurnExecutor.TurnOutcome,
+        onClickFailureReason: ((String?) -> Void)? = nil,
         failPermissionClick: (String) -> TurnExecutor.TurnOutcome,
         finishConvergenceTimeout: (PostClickConvergence) -> TurnExecutor.TurnOutcome = { _ in .stop("end_turn") }
     ) -> TurnPermissionStepResult {
@@ -193,6 +194,7 @@ struct TurnPermissionFlow {
                     approvalClick: &approvalClick,
                     locale: locale,
                     finishClientCancel: finishClientCancel,
+                    onClickFailureReason: onClickFailureReason,
                     failPermissionClick: failPermissionClick
                 ) {
                     return .finish(outcome)
@@ -222,6 +224,7 @@ struct TurnPermissionFlow {
                     approvalClick: &approvalClick,
                     locale: locale,
                     finishClientCancel: finishClientCancel,
+                    onClickFailureReason: onClickFailureReason,
                     failPermissionClick: failPermissionClick
                 ) {
                     return .finish(outcome)
@@ -240,6 +243,7 @@ struct TurnPermissionFlow {
                     approvalClick: &approvalClick,
                     locale: locale,
                     finishClientCancel: finishClientCancel,
+                    onClickFailureReason: onClickFailureReason,
                     failPermissionClick: failPermissionClick
                 ) {
                     return .finish(outcome)
@@ -350,18 +354,20 @@ struct TurnPermissionFlow {
                         locale: locale
                     )
                 } else if Self.isNonRetryableReason(resolve.reason) {
-                    approvalClick.clearRetry()
-                    approvalClick.clearConvergence()
+                    approvalClick.recordNonRetryableFailure(reason: resolve.reason)
                     let message = "permission click blocked (\(resolve.reason)); please handle it manually in Gemini.app"
                     StderrLog.write("ax: resolveToolCard non-retryable reason=\(resolve.reason) kind=\(approval.kind)")
+                    onClickFailureReason?(resolve.reason)
                     return .finish(failPermissionClick(message))
                 } else {
-                    let action = approvalClick.recordRetryClickFailure(now: nowAfterClick)
+                    let action = approvalClick.recordRetryClickFailure(now: nowAfterClick, reason: resolve.reason)
                     if case .failTurn(let message) = action {
+                        onClickFailureReason?(approvalClick.lastFailureReason)
                         return .finish(failPermissionClick(message))
                     }
                 }
             case .failTurn(let message):
+                onClickFailureReason?(approvalClick.lastFailureReason)
                 return .finish(failPermissionClick(message))
             }
         }
@@ -381,6 +387,7 @@ struct TurnPermissionFlow {
         approvalClick: inout ApprovalClickCoordinator,
         locale: AppLocale = L10n.current,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        onClickFailureReason: ((String?) -> Void)? = nil,
         failPermissionClick: (String) -> TurnExecutor.TurnOutcome
     ) -> TurnExecutor.TurnOutcome? {
         let resolve = clickToolCard(
@@ -416,18 +423,19 @@ struct TurnPermissionFlow {
             return nil
         }
         if Self.isNonRetryableReason(resolve.reason) {
-            approvalClick.clearRetry()
-            approvalClick.clearConvergence()
+            approvalClick.recordNonRetryableFailure(reason: resolve.reason)
             let message = "permission click blocked (\(resolve.reason)); please handle it manually in Gemini.app"
             StderrLog.write("ax: resolveToolCard non-retryable reason=\(resolve.reason) kind=\(approval.kind)")
+            onClickFailureReason?(resolve.reason)
             return failPermissionClick(message)
         }
-        approvalClick.recordFirstClickFailure(approval: approval, allow: allow, now: nowAfterClick)
+        approvalClick.recordFirstClickFailure(approval: approval, allow: allow, now: nowAfterClick, reason: resolve.reason)
         if approvalClick.retry?.exhausted(policy: approvalClick.policy) == true {
             let decision = allow ? "allow" : "deny"
             let rounds = approvalClick.retry?.completedPollRounds ?? 1
             let message = "failed to click the \(decision) button in Gemini.app after \(rounds) attempt(s); try clicking it manually in Gemini.app"
             StderrLog.write("ax: resolveToolCard failed reason=\(resolve.reason) kind=\(approval.kind)")
+            onClickFailureReason?(resolve.reason)
             return failPermissionClick(message)
         }
         StderrLog.write("ax: resolveToolCard will retry reason=\(resolve.reason) kind=\(approval.kind)")

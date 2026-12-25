@@ -8,6 +8,62 @@ enum GeminiVersionCompatibility: String, Equatable {
     case unknown
 }
 
+/// Lightweight metadata describing the installed/running `Gemini.app` bundle version.
+struct GeminiAppVersionInfo: Equatable {
+    var version: String?
+    var bundleVersion: String?
+
+    var compatibility: GeminiVersionCompatibility {
+        GeminiCompatibilityBaseline.evaluate(version: version, bundleVersion: bundleVersion)
+    }
+
+    var displayVersion: String {
+        let short = RuntimeConfig.cleaned(version)
+        let build = RuntimeConfig.cleaned(bundleVersion)
+        switch (short, build) {
+        case (let s?, let b?):
+            if Self.versionExtends(b, prefix: s) {
+                return b
+            }
+            if Self.versionExtends(s, prefix: b) {
+                return s
+            }
+            return "\(s) (\(b))"
+        case (_, let b?):
+            return b
+        case (let s?, nil):
+            return s
+        case (nil, nil):
+            return "unknown"
+        }
+    }
+
+    private static func versionExtends(_ longer: String, prefix shorter: String) -> Bool {
+        if longer == shorter { return true }
+        return longer.hasPrefix(shorter + ".")
+            || longer.hasPrefix(shorter + "-")
+            || longer.hasPrefix(shorter + "+")
+    }
+
+    /// Reads `Contents/Info.plist` directly (never touching `Bundle`'s process-lifetime cache)
+    /// so in-place `Gemini.app` upgrades or removals are observed without restarting the bridge.
+    static func readFromAppBundle(at appURL: URL) -> GeminiAppVersionInfo? {
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let info = try? PropertyListSerialization.propertyList(
+                  from: data,
+                  options: [],
+                  format: nil
+              ) as? [String: Any] else {
+            return nil
+        }
+        let short = RuntimeConfig.cleaned(info["CFBundleShortVersionString"] as? String)
+        let build = RuntimeConfig.cleaned(info["CFBundleVersion"] as? String)
+        guard short != nil || build != nil else { return nil }
+        return GeminiAppVersionInfo(version: short, bundleVersion: build)
+    }
+}
+
 /// Verified `Gemini.app` compatibility baseline for protobuf wire schema and AX control tree.
 /// Drift warnings are informational (`WARN`) and never block normal execution.
 enum GeminiCompatibilityBaseline {

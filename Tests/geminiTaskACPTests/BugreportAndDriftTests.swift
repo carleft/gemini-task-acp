@@ -12,6 +12,9 @@ final class BugreportAndDriftTests {
         try testBugreportLargeLogTruncationAndNoNewlineGuard()
         try testBugreportZipAndHermeticDoctorBundleAlias()
         try testBugreportRejectsSymlinksOverwritesAndInvalidArguments()
+        try testGeminiAppVersionInfoBundleReadAndDisplay()
+        try testRuntimeDriftHintPlausibilityAndFormatting()
+        try testTurnExecutorRuntimeDriftHintEndToEnd()
     }
 
     private func makeTempDir(_ name: String) throws -> URL {
@@ -627,6 +630,490 @@ final class BugreportAndDriftTests {
         )
         XCTAssertEqual(symCode, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("bridge.log").path))
+    }
+
+    func testGeminiAppVersionInfoBundleReadAndDisplay() throws {
+        // displayVersion avoids redundant duplication when build extends short version.
+        XCTAssertEqual(
+            GeminiAppVersionInfo(version: "1.160.0", bundleVersion: "1.160.0.1234").displayVersion,
+            "1.160.0.1234"
+        )
+        XCTAssertEqual(
+            GeminiAppVersionInfo(version: "1.160.0.1234", bundleVersion: "1.160.0.1234").displayVersion,
+            "1.160.0.1234"
+        )
+        XCTAssertEqual(
+            GeminiAppVersionInfo(version: "1.160.0", bundleVersion: "9999").displayVersion,
+            "1.160.0 (9999)"
+        )
+        // Delimiter boundary check: "1.160.10" does NOT extend "1.160.1".
+        XCTAssertEqual(
+            GeminiAppVersionInfo(version: "1.160.1", bundleVersion: "1.160.10").displayVersion,
+            "1.160.1 (1.160.10)"
+        )
+        XCTAssertEqual(
+            GeminiAppVersionInfo(version: "1.160.0", bundleVersion: nil).displayVersion,
+            "1.160.0"
+        )
+        XCTAssertEqual(
+            GeminiAppVersionInfo(version: nil, bundleVersion: "1.160.0.1234").displayVersion,
+            "1.160.0.1234"
+        )
+
+        // readFromAppBundle observes in-place Info.plist changes without Bundle cache staleness.
+        let root = try makeTempDir("gemini-bundle-info")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let appURL = root.appendingPathComponent("Gemini.app")
+        let contentsURL = appURL.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contentsURL, withIntermediateDirectories: true)
+        let plistURL = contentsURL.appendingPathComponent("Info.plist")
+
+        let initialPlist: [String: Any] = [
+            "CFBundleShortVersionString": "1.159.5",
+            "CFBundleVersion": "1.159.5.1849",
+        ]
+        try PropertyListSerialization.data(fromPropertyList: initialPlist, format: .xml, options: 0)
+            .write(to: plistURL)
+        let first = GeminiAppVersionInfo.readFromAppBundle(at: appURL)
+        XCTAssertEqual(first?.version, "1.159.5")
+        XCTAssertEqual(first?.bundleVersion, "1.159.5.1849")
+        XCTAssertEqual(first?.compatibility, .verified)
+
+        let upgradedPlist: [String: Any] = [
+            "CFBundleShortVersionString": "1.160.1",
+            "CFBundleVersion": "1.160.1.2000",
+        ]
+        try PropertyListSerialization.data(fromPropertyList: upgradedPlist, format: .xml, options: 0)
+            .write(to: plistURL)
+        let second = GeminiAppVersionInfo.readFromAppBundle(at: appURL)
+        XCTAssertEqual(second?.version, "1.160.1")
+        XCTAssertEqual(second?.bundleVersion, "1.160.1.2000")
+        XCTAssertEqual(second?.compatibility, .newer)
+
+        // Removing Info.plist returns nil even if Foundation's Bundle cache was populated earlier.
+        _ = Bundle(url: appURL)?.infoDictionary
+        try FileManager.default.removeItem(at: plistURL)
+        XCTAssertNil(GeminiAppVersionInfo.readFromAppBundle(at: appURL))
+    }
+
+    func testRuntimeDriftHintPlausibilityAndFormatting() throws {
+        // Non-drift environment/user/input errors should never get a version drift warning.
+        let nonDriftKinds: [RuntimeErrorKind] = [
+            .accessibilityDenied,
+            .notSignedIn,
+            .appNotRunning,
+            .noMainWindow,
+            .screenLocked,
+            .displayAsleep,
+            .imageInputInvalid(detail: "bad image"),
+            .axLockTimeout(seconds: 30),
+            .axLockCancelled,
+        ]
+        for kind in nonDriftKinds {
+            XCTAssertFalse(
+                GeminiRuntimeDriftHint.isDriftPlausible(kind: kind, invariantMessage: nil),
+                "expected \(kind) to be non-drift"
+            )
+        }
+        XCTAssertFalse(
+            GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: "Both prompt and image attachments are empty")
+        )
+        XCTAssertFalse(
+            GeminiRuntimeDriftHint.isDriftPlausible(
+                kind: nil,
+                invariantMessage: "permission click blocked (host-level-allow-blocked); please handle it manually in Gemini.app"
+            )
+        )
+        // Local Keychain denial / unavailability and AX lock errno failures are NOT drift-plausible.
+        for localMsg in [
+            "DB reply read failed: Keychain access denied (-128)",
+            "DB reply read failed: Keychain interaction not allowed (-25308)",
+            "DB reply read failed: Keychain item not found",
+            "DB reply read failed: Keychain error (-25293)",
+            "DB reply temporarily unavailable: keystore disabled",
+            "Failed to acquire AX process lock (errno=13)",
+            "Failed to write image file URL to clipboard",
+        ] {
+            XCTAssertFalse(
+                GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: localMsg),
+                "expected non-drift for: \(localMsg)"
+            )
+        }
+        XCTAssertFalse(GeminiRuntimeDriftHint.isDriftPlausible(kind: .dbReplyReadFailed(reason: "Keychain access denied (-128)"), invariantMessage: nil))
+        XCTAssertFalse(GeminiRuntimeDriftHint.isDriftPlausible(kind: .dbReplyUnavailable(reason: "Keychain interaction not allowed (-25308)"), invariantMessage: nil))
+        // Keystore wire-format errors remain drift-plausible.
+        XCTAssertTrue(GeminiRuntimeDriftHint.isDriftPlausible(kind: .dbReplyReadFailed(reason: "malformed keystore"), invariantMessage: nil))
+        XCTAssertTrue(GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: "DB reply read failed: invalid keystore magic"))
+        // Local-state permission click resolve reasons are NOT drift-plausible; AX UI reasons ARE.
+        for nonDriftReason in ["no-app", "screen-locked", "display-asleep", "no-window", "ax-lock-timeout", "ax-lock-failed", "host-level-allow-blocked"] {
+            XCTAssertFalse(GeminiRuntimeDriftHint.isDriftPlausiblePermissionClickReason(nonDriftReason))
+        }
+        XCTAssertTrue(GeminiRuntimeDriftHint.isDriftPlausiblePermissionClickReason("card-not-found"))
+        XCTAssertTrue(GeminiRuntimeDriftHint.isDriftPlausiblePermissionClickReason("button-not-found"))
+
+        // Log token sanitizer flattens spaces, tabs, newlines, and control chars.
+        XCTAssertEqual(TurnFailureAnnotator.sanitizeLogToken("1.160.0\n(9999)\t\r"), "1.160.0_(9999)")
+
+        // AX control, DB/protobuf, and send-binding errors ARE drift-plausible.
+        let driftKinds: [RuntimeErrorKind] = [
+            .newChatNotFound,
+            .modelUnavailable(requested: "Pro", current: "Flash"),
+            .maybeSent,
+            .dbSendFailed,
+            .dbReplyUnavailable(reason: "decrypt"),
+            .dbReplyReadFailed(reason: "proto"),
+            .dbBaselineInvalid,
+        ]
+        for kind in driftKinds {
+            XCTAssertTrue(
+                GeminiRuntimeDriftHint.isDriftPlausible(kind: kind, invariantMessage: nil),
+                "expected \(kind) to be drift-plausible"
+            )
+        }
+        XCTAssertTrue(GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: "Task input box not found"))
+        XCTAssertTrue(GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: "Timed out waiting for first assistant response row in Gemini DB (no-assistant-row-timeout)"))
+
+        // Verified and unknown versions produce no annotation.
+        XCTAssertNil(GeminiRuntimeDriftHint.annotate(
+            message: "Task input box not found",
+            errorData: nil,
+            versionInfo: GeminiAppVersionInfo(version: "1.159.5.1849", bundleVersion: nil),
+            locale: .en
+        ))
+        XCTAssertNil(GeminiRuntimeDriftHint.annotate(
+            message: "Task input box not found",
+            errorData: nil,
+            versionInfo: GeminiAppVersionInfo(version: "dev-build", bundleVersion: nil),
+            locale: .en
+        ))
+
+        // Newer version produces EN + ZH hint and preserves existing errorData keys.
+        let newer = GeminiAppVersionInfo(version: "1.160.0", bundleVersion: "1.160.0.2100")
+        let enNewer = GeminiRuntimeDriftHint.annotate(
+            message: "MAYBE_SENT: failed",
+            errorData: ["code": "MAYBE_SENT", "maybeSent": true],
+            versionInfo: newer,
+            locale: .en
+        )
+        XCTAssertEqual(enNewer?.compatibility, .newer)
+        XCTAssertTrue(enNewer?.message.contains("MAYBE_SENT: failed") == true)
+        XCTAssertTrue(enNewer?.message.contains("1.160.0.2100") == true)
+        XCTAssertTrue(enNewer?.message.contains("newer than the verified baseline") == true)
+        XCTAssertTrue(enNewer?.message.contains("\(Product.name) bugreport") == true)
+        XCTAssertEqual(enNewer?.errorData?["code"] as? String, "MAYBE_SENT")
+        XCTAssertEqual(enNewer?.errorData?["maybeSent"] as? Bool, true)
+        let driftDict = enNewer?.errorData?["geminiVersionDrift"] as? [String: Any]
+        XCTAssertEqual(driftDict?["compatibility"] as? String, "newer")
+        XCTAssertEqual(driftDict?["installedVersion"] as? String, "1.160.0.2100")
+        XCTAssertEqual(driftDict?["verifiedBaseline"] as? String, GeminiCompatibilityBaseline.verifiedRangeLabel)
+
+        let zhNewer = GeminiRuntimeDriftHint.annotate(
+            message: "没有找到任务输入框",
+            errorData: nil,
+            versionInfo: newer,
+            locale: .zhHans
+        )
+        XCTAssertTrue(zhNewer?.message.contains("高于已验证基线") == true)
+        XCTAssertTrue(zhNewer?.message.contains("\(Product.name) bugreport") == true)
+
+        // Older version produces older-version hint.
+        let older = GeminiAppVersionInfo(version: "1.158.0.100", bundleVersion: nil)
+        let enOlder = GeminiRuntimeDriftHint.annotate(
+            message: "Task input box not found",
+            errorData: nil,
+            versionInfo: older,
+            locale: .en
+        )
+        XCTAssertEqual(enOlder?.compatibility, .older)
+        XCTAssertTrue(enOlder?.message.contains("older than the verified baseline") == true)
+        let zhOlder = GeminiRuntimeDriftHint.annotate(
+            message: "没有找到任务输入框",
+            errorData: nil,
+            versionInfo: older,
+            locale: .zhHans
+        )
+        XCTAssertTrue(zhOlder?.message.contains("低于已验证基线") == true)
+    }
+
+    func testTurnExecutorRuntimeDriftHintEndToEnd() throws {
+        final class DriftStubDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.01
+            var versionInfo: GeminiAppVersionInfo?
+            var submitError: Error?
+            var nextObservation: TurnObservation = TurnObservation(markdown: "", stopVisible: true, byteSize: 0)
+            var resolveResult: ToolCardResolveResult = .failure("card-not-found")
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func geminiVersionInfo() -> GeminiAppVersionInfo? { versionInfo }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                if let submitError { throw submitError }
+                return existingChatUUID.isEmpty ? "chat-drift-test" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation { nextObservation }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                resolveResult
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        final class NullTransport: AcpTransport {
+            var permissionReply: [String: Any]? = nil
+            func readMessage() -> [String: Any]? { nil }
+            func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+            func respond(id: Any, result: Any) {}
+            func respondError(id: Any, code: Int, message: String) {}
+            func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {}
+            func notify(method: String, params: [String: Any]) {}
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
+                permissionReply
+            }
+        }
+
+        final class StubHost: TurnExecutionHost {
+            func currentAdapter() -> ClientAdapter { GenericClientAdapter() }
+            func beginTurnLifecycle(sessionId: String) {}
+            func recordTurnChatUUID(sessionId: String, chatUUID: String) {}
+            func completeTurnLifecycle(sessionId: String) -> (shouldRelease: Bool, trackedChatUUID: String) { (false, "") }
+        }
+
+        let root = try makeTempDir("runtime-drift-e2e")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appendingPathComponent("state")
+        let logDir = root.appendingPathComponent("logs")
+        let sessions = SessionStore(directory: stateDir, environment: [:])
+        let turnLog = TurnLog(environment: [:], directory: logDir.path)
+        let record = SessionRecord(
+            sessionId: "sess-drift",
+            chatUUID: "",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "",
+            requestedModel: nil,
+            title: "",
+            createdAt: 0,
+            updatedAt: 0,
+            turnCount: 0
+        )
+        sessions.upsert(record)
+        let host = StubHost()
+
+        // 1. Send failure with drift-plausible AX error + newer Gemini.app -> annotated + logged.
+        do {
+            let driver = DriftStubDriver()
+            driver.versionInfo = GeminiAppVersionInfo(version: "1.160.0", bundleVersion: "1.160.0.9999")
+            driver.submitError = DriverError(message: "Task input box not found", maybeSent: true, kind: .maybeSent)
+            let executor = TurnExecutor(
+                driver: driver,
+                sessions: sessions,
+                transport: NullTransport(),
+                turnLog: turnLog,
+                environmentOverride: ["LANG": "en_US.UTF-8"]
+            )
+            let outcome = executor.runTurn(host: host, record: record, text: "hello", control: TurnControl())
+            XCTAssertTrue(outcome.failure?.contains("Task input box not found") == true)
+            XCTAssertTrue(outcome.failure?.contains("1.160.0.9999") == true)
+            XCTAssertTrue(outcome.failure?.contains("newer than the verified baseline") == true)
+            XCTAssertEqual(outcome.errorData?["code"] as? String, "MAYBE_SENT")
+            let drift = outcome.errorData?["geminiVersionDrift"] as? [String: Any]
+            XCTAssertEqual(drift?["compatibility"] as? String, "newer")
+            let logText = (try? String(contentsOfFile: turnLog.path, encoding: .utf8)) ?? ""
+            XCTAssertTrue(logText.contains("version_drift_hint "), logText)
+            XCTAssertTrue(logText.contains("failure=send_prompt"), logText)
+        }
+
+        // 2. Send failure with non-drift error (accessibilityDenied) + newer Gemini.app -> NO hint.
+        do {
+            let driver = DriftStubDriver()
+            driver.versionInfo = GeminiAppVersionInfo(version: "1.160.0.9999", bundleVersion: nil)
+            driver.submitError = DriverError(message: "Accessibility permission is not granted", kind: .accessibilityDenied)
+            let executor = TurnExecutor(
+                driver: driver,
+                sessions: sessions,
+                transport: NullTransport(),
+                turnLog: turnLog,
+                environmentOverride: ["LANG": "en_US.UTF-8"]
+            )
+            let outcome = executor.runTurn(host: host, record: record, text: "hello", control: TurnControl())
+            XCTAssertEqual(outcome.failure, "Accessibility permission is not granted")
+            XCTAssertNil(outcome.errorData?["geminiVersionDrift"])
+        }
+
+        // 3. Observation DB decrypt error + newer Gemini.app in zh-Hans -> localized ZH drift hint.
+        do {
+            let driver = DriftStubDriver()
+            driver.versionInfo = GeminiAppVersionInfo(version: "1.160.2.100", bundleVersion: nil)
+            driver.nextObservation = TurnObservation(
+                markdown: "",
+                stopVisible: false,
+                byteSize: 0,
+                error: "DB reply read failed: bad proto"
+            )
+            let executor = TurnExecutor(
+                driver: driver,
+                sessions: sessions,
+                transport: NullTransport(),
+                turnLog: turnLog,
+                environmentOverride: ["LANG": "zh_CN.UTF-8", "GEMINI_TASK_ACP_ERROR_GRACE": "0"]
+            )
+            let outcome = executor.runTurn(host: host, record: record, text: "hello", control: TurnControl())
+            XCTAssertTrue(outcome.failure?.contains("DB 回复读取失败: bad proto") == true, outcome.failure ?? "nil")
+            XCTAssertTrue(outcome.failure?.contains("高于已验证基线") == true, outcome.failure ?? "nil")
+            XCTAssertEqual((outcome.errorData?["geminiVersionDrift"] as? [String: Any])?["compatibility"] as? String, "newer")
+        }
+
+        // 4. Observation error + verified Gemini.app -> NO drift hint.
+        do {
+            let driver = DriftStubDriver()
+            driver.versionInfo = GeminiAppVersionInfo(version: "1.159.5.1849", bundleVersion: nil)
+            driver.nextObservation = TurnObservation(
+                markdown: "",
+                stopVisible: false,
+                byteSize: 0,
+                error: "DB reply read failed: bad proto"
+            )
+            let executor = TurnExecutor(
+                driver: driver,
+                sessions: sessions,
+                transport: NullTransport(),
+                turnLog: turnLog,
+                environmentOverride: ["LANG": "en_US.UTF-8", "GEMINI_TASK_ACP_ERROR_GRACE": "0"]
+            )
+            let outcome = executor.runTurn(host: host, record: record, text: "hello", control: TurnControl())
+            XCTAssertEqual(outcome.failure, "DB reply read failed: bad proto")
+            XCTAssertNil(outcome.errorData)
+        }
+
+        // 5. Turn timeout + older Gemini.app -> older-version drift hint.
+        do {
+            let driver = DriftStubDriver()
+            driver.versionInfo = GeminiAppVersionInfo(version: "1.158.1.500", bundleVersion: nil)
+            driver.nextObservation = TurnObservation(markdown: "", stopVisible: true, byteSize: 0)
+            let executor = TurnExecutor(
+                driver: driver,
+                sessions: sessions,
+                transport: NullTransport(),
+                turnLog: turnLog,
+                environmentOverride: ["LANG": "en_US.UTF-8", "GEMINI_TASK_ACP_TURN_TIMEOUT": "0.05"]
+            )
+            let outcome = executor.runTurn(host: host, record: record, text: "hello", control: TurnControl())
+            XCTAssertTrue(outcome.failure?.contains("older than the verified baseline") == true, outcome.failure ?? "nil")
+            XCTAssertEqual((outcome.errorData?["geminiVersionDrift"] as? [String: Any])?["compatibility"] as? String, "older")
+        }
+
+        // 6. Permission click failure + newer Gemini.app -> drift hint attached.
+        do {
+            let driver = DriftStubDriver()
+            driver.versionInfo = GeminiAppVersionInfo(version: "1.161.0.1", bundleVersion: nil)
+            let approval = ApprovalRequest(
+                kind: "tool",
+                title: "Run tool",
+                target: "test-tool",
+                identity: "approval-1",
+                allowLabel: "Allow",
+                denyLabel: "Deny"
+            )
+            driver.nextObservation = TurnObservation(
+                markdown: "",
+                stopVisible: true,
+                byteSize: 0,
+                approval: approval
+            )
+            driver.resolveResult = .failure("card-not-found")
+            let transport = NullTransport()
+            transport.permissionReply = ["result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]]]
+            let executor = TurnExecutor(
+                driver: driver,
+                sessions: sessions,
+                transport: transport,
+                turnLog: turnLog,
+                environmentOverride: ["LANG": "en_US.UTF-8"]
+            )
+            let fastRetry = ApprovalClickRetryPolicy(
+                maxPollRounds: 1,
+                pollBackoff: 0,
+                intraRoundAttempts: 1,
+                intraRoundDelay: 0
+            )
+            let outcome = executor.runTurn(
+                host: host,
+                record: record,
+                text: "hello",
+                control: TurnControl(),
+                approvalClickRetryPolicy: fastRetry
+            )
+            XCTAssertTrue(outcome.failure?.contains("failed to click the allow button") == true, outcome.failure ?? "nil")
+            XCTAssertTrue(outcome.failure?.contains("newer than the verified baseline") == true, outcome.failure ?? "nil")
+            XCTAssertEqual((outcome.errorData?["geminiVersionDrift"] as? [String: Any])?["compatibility"] as? String, "newer")
+        }
+
+        // 7. Permission click failure caused by local state (screen-locked) + newer Gemini.app -> NO drift hint.
+        do {
+            let driver = DriftStubDriver()
+            driver.versionInfo = GeminiAppVersionInfo(version: "1.161.0.1", bundleVersion: nil)
+            let approval = ApprovalRequest(
+                kind: "tool",
+                title: "Run tool",
+                target: "test-tool",
+                identity: "approval-2",
+                allowLabel: "Allow",
+                denyLabel: "Deny"
+            )
+            driver.nextObservation = TurnObservation(
+                markdown: "",
+                stopVisible: true,
+                byteSize: 0,
+                approval: approval
+            )
+            driver.resolveResult = .failure("screen-locked")
+            let transport = NullTransport()
+            transport.permissionReply = ["result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]]]
+            let executor = TurnExecutor(
+                driver: driver,
+                sessions: sessions,
+                transport: transport,
+                turnLog: turnLog,
+                environmentOverride: ["LANG": "en_US.UTF-8"]
+            )
+            let fastRetry = ApprovalClickRetryPolicy(
+                maxPollRounds: 1,
+                pollBackoff: 0,
+                intraRoundAttempts: 1,
+                intraRoundDelay: 0
+            )
+            let outcome = executor.runTurn(
+                host: host,
+                record: record,
+                text: "hello",
+                control: TurnControl(),
+                approvalClickRetryPolicy: fastRetry
+            )
+            XCTAssertTrue(outcome.failure?.contains("failed to click the allow button") == true, outcome.failure ?? "nil")
+            XCTAssertFalse(outcome.failure?.contains("verified baseline") == true, outcome.failure ?? "nil")
+            XCTAssertNil(outcome.errorData)
+        }
+
+        // 8. Observation error caused by Keychain denial + newer Gemini.app -> NO drift hint.
+        do {
+            let driver = DriftStubDriver()
+            driver.versionInfo = GeminiAppVersionInfo(version: "1.161.0.1", bundleVersion: nil)
+            driver.nextObservation = TurnObservation(
+                markdown: "",
+                stopVisible: false,
+                byteSize: 0,
+                error: "DB reply read failed: Keychain access denied (-128)"
+            )
+            let executor = TurnExecutor(
+                driver: driver,
+                sessions: sessions,
+                transport: NullTransport(),
+                turnLog: turnLog,
+                environmentOverride: ["LANG": "en_US.UTF-8", "GEMINI_TASK_ACP_ERROR_GRACE": "0"]
+            )
+            let outcome = executor.runTurn(host: host, record: record, text: "hello", control: TurnControl())
+            XCTAssertEqual(outcome.failure, "DB reply read failed: Keychain access denied (-128)")
+            XCTAssertNil(outcome.errorData)
+        }
     }
 
     private static func sampleReport(home: String) -> EnvironmentReport {

@@ -43,6 +43,23 @@ final class MockAgentDriver: AgentDriver {
     private var mockStrictLatestModelsByChat: [String: MockStrictModelOverride] = [:]
     private var mockRecentModels: [String] = []
     private var mockPickerModels: [String] = []
+    private var mockGeminiVersionInfo: GeminiAppVersionInfo? = nil
+
+    func geminiVersionInfo() -> GeminiAppVersionInfo? {
+        lock.lock()
+        defer { lock.unlock() }
+        return mockGeminiVersionInfo
+    }
+
+    func setMockGeminiVersion(version: String?, bundleVersion: String? = nil) {
+        lock.lock()
+        if version == nil && bundleVersion == nil {
+            mockGeminiVersionInfo = nil
+        } else {
+            mockGeminiVersionInfo = GeminiAppVersionInfo(version: version, bundleVersion: bundleVersion)
+        }
+        lock.unlock()
+    }
 
     func health() -> EnvironmentReport {
         var report = EnvironmentReport()

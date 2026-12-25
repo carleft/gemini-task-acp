@@ -219,10 +219,24 @@ struct PostClickConvergence: Equatable {
 struct ApprovalClickCoordinator {
     var retry: ApprovalClickRetryTracker?
     var convergence: PostClickConvergence?
+    var lastFailureReason: String?
     let policy: ApprovalClickRetryPolicy
+
+    init(
+        retry: ApprovalClickRetryTracker? = nil,
+        convergence: PostClickConvergence? = nil,
+        lastFailureReason: String? = nil,
+        policy: ApprovalClickRetryPolicy
+    ) {
+        self.retry = retry
+        self.convergence = convergence
+        self.lastFailureReason = lastFailureReason
+        self.policy = policy
+    }
 
     mutating func clearRetry() {
         retry = nil
+        lastFailureReason = nil
     }
 
     mutating func clearConvergence() {
@@ -231,18 +245,28 @@ struct ApprovalClickCoordinator {
 
     mutating func beginConvergence(_ state: PostClickConvergence) {
         retry = nil
+        lastFailureReason = nil
         convergence = state
     }
 
     mutating func recordSuccessfulClick() {
         retry = nil
+        lastFailureReason = nil
+    }
+
+    mutating func recordNonRetryableFailure(reason: String) {
+        retry = nil
+        convergence = nil
+        lastFailureReason = reason
     }
 
     mutating func recordFirstClickFailure(
         approval: ApprovalRequest,
         allow: Bool,
-        now: TimeInterval
+        now: TimeInterval,
+        reason: String? = nil
     ) {
+        lastFailureReason = reason
         retry = ApprovalClickRetryTracker.start(approval: approval, allow: allow, now: now, policy: policy)
     }
 
@@ -269,8 +293,11 @@ struct ApprovalClickCoordinator {
         return .retryClick(allow: active.allow)
     }
 
-    mutating func recordRetryClickFailure(now: TimeInterval) -> ApprovalClickPollAction {
+    mutating func recordRetryClickFailure(now: TimeInterval, reason: String? = nil) -> ApprovalClickPollAction {
         guard var active = retry else { return .idle }
+        if let reason {
+            lastFailureReason = reason
+        }
         active.beginRoundFailure(at: now, policy: policy)
         retry = active
         if active.exhausted(policy: policy) {
