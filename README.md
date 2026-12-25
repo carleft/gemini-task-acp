@@ -45,7 +45,7 @@ Recommended one-command setup:
 gemini-task-acp setup t3
 ```
 
-This registers a local ACP instance with ID `gemini` and display name `Gemini` (pass `--instance-id` to customize; `--dry-run` previews without writing). It resolves the absolute path of `gemini-task-acp` automatically and preserves existing `environment` / `commandArgs` / `displayName` on re-run. When T3 Code is running (with Node 22+ and the `t3` CLI), it updates via T3's local RPC and restarts/re-probes the provider automatically so the new version takes effect (`--no-restart` skips the toggle); when T3 Code is stopped, it backs up and atomically writes `~/.t3/userdata/settings.json` (start or restart T3 afterward).
+This registers a local ACP instance with ID `gemini` and display name `Gemini` (pass `--instance-id` to customize; `--dry-run` previews without writing). It resolves the absolute path of `gemini-task-acp` automatically and preserves existing `environment` / `commandArgs` / `displayName` on re-run. When T3 Code is running (with Node 22+ and the `t3` CLI), it updates via T3's local RPC and restarts/re-probes the provider automatically so the new version takes effect (`--no-restart` skips the toggle); when T3 Code is stopped, it backs up and atomically writes `~/.t3/userdata/settings.json` (start or restart T3 afterward). Afterward, it runs a strictly read-only `doctor --json` readiness check (never touching Keychain) and prints concise next-step fixes (`--no-check` skips it).
 
 ACP v1 has no push "update available" notification, so after upgrading with `npm update -g gemini-task-acp`, re-run `gemini-task-acp setup t3` (or toggle/restart the provider in T3) so T3 loads the new binary and reads its updated version.
 
@@ -135,7 +135,8 @@ Non-T3 clients automatically use `GenericClientAdapter`.
 <a id="limitations"></a>
 ## Limitations
 
-- **Ad-hoc signed releases:** Each upgraded binary may require one Keychain reauthorization.
+- **Ad-hoc signed releases:** Daily usage and reboots do not re-prompt once you click **Always Allow**; only upgrading to a new release binary (or changing the `npx` cache) requires one Keychain reauthorization.
+- **`Gemini.app` UI language:** Built-in AX control matching covers **English** and **Simplified Chinese (`zh-Hans`)** (not Traditional Chinese, Japanese, or other languages). If your macOS uses another UI language, `doctor` warns automatically and you can switch `Gemini.app` alone to English with `defaults write com.google.GeminiMacOS AppleLanguages -array en` (then restart `Gemini.app`).
 - **One foreground turn at a time:** Only one active prompt can occupy `Gemini.app`'s foreground window.
 - **Not in the official ACP Registry:** Configure T3 Code locally with `gemini-task-acp setup t3` or the manual configuration above.
 - **Private storage and UI dependency:** Changes to `Gemini.app`'s local database schema or Accessibility labels may break the bridge.
@@ -167,7 +168,7 @@ Non-T3 clients automatically use `GenericClientAdapter`.
 | Command | Description |
 | --- | --- |
 | `gemini-task-acp` | Start the ACP v1 stdio server (default) |
-| `gemini-task-acp setup t3 [--instance-id <id>] [--dry-run] [--no-restart]` | Register or update the T3 Code provider instance (default `gemini`); updates a running T3 over local RPC and re-probes it, or backs up and atomically writes `settings.json` when T3 is stopped |
+| `gemini-task-acp setup t3 [--instance-id <id>] [--dry-run] [--no-restart] [--no-check]` | Register or update the T3 Code provider instance (default `gemini`), then run a read-only `doctor --json` readiness summary; updates a running T3 over local RPC and re-probes it, or backs up and atomically writes `settings.json` when T3 is stopped |
 | `gemini-task-acp doctor [--json] [--check-decrypt]` | Check Accessibility, `Gemini.app`, sign-in, screen lock, display, DB readability, and cleanup stats. Does not touch Keychain unless `--check-decrypt` is passed (metadata only) |
 | `gemini-task-acp gc-chats [--apply] [--delegated-only\|--all] [--older-than <sec>] [--json]` | Preview or clean expired empty shells and closed/orphan Gemini conversations from `sessions.json` (dry-run by default) |
 | `gemini-task-acp --version` / `--help` | Print version or usage |
@@ -190,7 +191,13 @@ See the full environment variable table and adapter detection rules in [`docs/co
 
 ### Language / Locale
 
-Output defaults to English; set `LANG=zh_CN.UTF-8` or `LC_ALL=zh_CN.UTF-8` for Simplified Chinese. JSON output and logs remain English, while AX matching supports both English and Simplified Chinese regardless of locale.
+Output defaults to English; set `LANG=zh_CN.UTF-8` or `LC_ALL=zh_CN.UTF-8` for Simplified Chinese. JSON output and logs remain English, while AX matching supports both English and Simplified Chinese (`zh-Hans`) regardless of CLI locale. If `Gemini.app` runs in another UI language (such as Traditional Chinese, Japanese, or German), `gemini-task-acp doctor` warns and suggests switching `Gemini.app` alone to English:
+
+```sh
+defaults write com.google.GeminiMacOS AppleLanguages -array en
+```
+
+Then restart `Gemini.app`.
 
 <details>
 <summary>POSIX locale precedence</summary>

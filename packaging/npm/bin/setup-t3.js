@@ -10,7 +10,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
-const { execFileSync } = require("child_process");
+const { execFileSync, execFile } = require("child_process");
 const {
   DEFAULT_PORT,
   DEFAULT_TIMEOUT_SECONDS,
@@ -19,6 +19,7 @@ const {
   isPlainObject,
   isNpxCommandPath,
   isGeminiTaskAcpInstance,
+  isExecutableFile,
   resolveT3,
   checkPortOpen,
   closeActiveWebSocket,
@@ -32,6 +33,9 @@ const {
 const DEFAULT_DISPLAY_NAME = "Gemini";
 const MODES = ["auto", "rpc", "file"];
 const AUTH_LABEL = "setup-t3";
+const DOCTOR_CHECK_TIMEOUT_MS = 8000;
+const OVERRIDE_GEMINI_ENGLISH_CMD =
+  "defaults write com.google.GeminiMacOS AppleLanguages -array en";
 
 const USAGE = `Configure the gemini-task-acp provider in T3 Code.
 
@@ -50,6 +54,7 @@ Options:
   --mode auto|rpc|file  How to apply the settings (default: auto)
   --no-restart          In rpc mode, do not toggle an already-enabled instance
                         off/on (skips the restart toggle and ACP re-probe)
+  --no-check            Skip the post-setup read-only "doctor --json" check
   --dry-run             Show the chosen mode, restart decision and sanitized
                         instance JSON without writing files or issuing tokens
   -h, --help            Show this help
@@ -98,6 +103,7 @@ function parseArgs(argv, env) {
     commandPath: null,
     mode: "auto",
     noRestart: false,
+    noCheck: false,
     dryRun: false,
     help: false,
   };
@@ -157,6 +163,10 @@ function parseArgs(argv, env) {
       case "--no-restart":
         noInline();
         opts.noRestart = true;
+        break;
+      case "--no-check":
+        noInline();
+        opts.noCheck = true;
         break;
       case "--dry-run":
         noInline();
@@ -425,13 +435,203 @@ function printFirstRunReminder() {
   console.log(
     '  - Keychain: allow "Gemini Keys" / the "Gemini Safe Storage" prompt with Always Allow.'
   );
+  console.log(
+    "  - Verify: run `gemini-task-acp doctor` and `gemini-task-acp doctor --check-decrypt`."
+  );
+}
+
+function resolveDoctorCandidates(opts, commandPath, env) {
+  const override = env && typeof env.GEMINI_TASK_ACP_BIN === "string" ? env.GEMINI_TASK_ACP_BIN.trim() : "";
+  if (override) {
+    return isExecutableFile(override) ? [override] : [];
+  }
+  const vendorBin = path.join(__dirname, "..", "vendor", "gemini-task-acp");
+  const usableVendor = isExecutableFile(vendorBin) ? vendorBin : null;
+  // Only inspect commandPath on disk when it contains a path separator; bare names
+  // resolve via PATH, not process.cwd().
+  const usableCommandPath =
+    typeof commandPath === "string" &&
+    commandPath.includes(path.sep) &&
+    !isNpxCommandPath(commandPath) &&
+    isExecutableFile(commandPath)
+      ? commandPath
+      : null;
+  const ordered =
+    opts.commandPath !== null ? [usableCommandPath, usableVendor] : [usableVendor, usableCommandPath];
+  const unique = [];
+  for (const candidate of ordered) {
+    if (candidate && !unique.includes(candidate)) unique.push(candidate);
+  }
+  return unique;
+}
+
+function runReadOnlyDoctor(doctorBin, env, setCleanup) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (setCleanup) setCleanup(null);
+      resolve(value);
+    };
+    const childEnv = {
+      ...(env || process.env),
+      GEMINI_TASK_ACP_KEYCHAIN_INTERACTION: "0",
+    };
+    let child;
+    try {
+      child = execFile(
+        doctorBin,
+        ["doctor", "--json"],
+        {
+          env: childEnv,
+          timeout: DOCTOR_CHECK_TIMEOUT_MS,
+          maxBuffer: 1024 * 1024,
+          encoding: "utf8",
+          windowsHide: true,
+        },
+        (err, stdout) => {
+          if (err || typeof stdout !== "string" || !stdout.trim()) {
+            finish(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(stdout);
+            if (isPlainObject(parsed) && typeof parsed.ready === "boolean") {
+              finish(parsed);
+              return;
+            }
+          } catch {}
+          finish(null);
+        }
+      );
+    } catch {
+      finish(null);
+      return;
+    }
+    if (setCleanup) {
+      setCleanup(() => {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+      });
+    }
+  });
+}
+
+function formatDoctorSummaryLines(report) {
+  const lines = [];
+
+  if (report.accessibilityTrusted === true) {
+    lines.push(
+      "  [ok] Accessibility: granted for this shell (also enable T3 Code in System Settings > Privacy & Security > Accessibility)"
+    );
+  } else {
+    lines.push(
+      "  [!!] Accessibility: not granted — open System Settings > Privacy & Security > Accessibility and enable T3 Code (and this terminal)"
+    );
+  }
+
+  const versionTag =
+    typeof report.geminiVersion === "string" && report.geminiVersion.trim()
+      ? `v${report.geminiVersion.trim()}`
+      : null;
+  if (report.geminiInstalled !== true) {
+    lines.push("  [!!] Gemini.app: not installed — install, open, and sign in to Gemini.app");
+  } else if (report.geminiRunning !== true) {
+    lines.push("  [!!] Gemini.app: installed, not running — open Gemini.app and switch to Task mode");
+  } else if (report.geminiSignedIn === false) {
+    lines.push("  [!!] Gemini.app: running, not signed in — sign in to Gemini.app");
+  } else if (report.screenLocked === true) {
+    lines.push("  [!!] Gemini.app: screen is locked — unlock your Mac");
+  } else if (report.displayAsleep === true) {
+    lines.push("  [!!] Gemini.app: display is asleep — wake your display");
+  } else if (report.mainWindow !== true) {
+    lines.push("  [!!] Gemini.app: running, no readable main window — open the Gemini.app main window");
+  } else if (report.taskMode === false) {
+    lines.push("  [warn] Gemini.app: running (not in Task mode) — switch Gemini.app to Task mode");
+  } else {
+    const parts = ["running"];
+    if (report.geminiSignedIn === true) parts.push("signed in");
+    if (report.taskMode === true) parts.push("Task mode");
+    if (versionTag) parts.push(versionTag);
+    lines.push(`  [ok] Gemini.app: ${parts.join(", ")}`);
+  }
+
+  if (report.storeReadable === true) {
+    lines.push("  [ok] Local DB: ChatInfo2.store readable");
+  } else {
+    lines.push(
+      "  [!!] Local DB: ChatInfo2.store not readable — open Gemini.app, sign in, and start a chat, then re-run doctor"
+    );
+  }
+
+  if (report.geminiUILanguageSupport === "unsupported") {
+    const lang =
+      typeof report.geminiUILanguage === "string" && report.geminiUILanguage.trim()
+        ? report.geminiUILanguage.trim()
+        : "non-en/zh-Hans";
+    lines.push(
+      `  [warn] Gemini UI language: ${lang} (only en/zh-Hans AX labels supported) — run: ${OVERRIDE_GEMINI_ENGLISH_CMD} (then restart Gemini.app)`
+    );
+  }
+
+  if (
+    report.geminiVersionCompatibility === "newer" ||
+    report.geminiVersionCompatibility === "older"
+  ) {
+    const label = versionTag || "installed version";
+    const baseline =
+      typeof report.geminiVerifiedBaseline === "string" && report.geminiVerifiedBaseline.trim()
+        ? ` (${report.geminiVerifiedBaseline.trim()})`
+        : "";
+    lines.push(
+      `  [warn] Gemini version: ${label} is ${report.geminiVersionCompatibility} than verified baseline${baseline}`
+    );
+  }
+
+  if (
+    report.ready === true &&
+    report.taskMode !== false &&
+    report.geminiUILanguageSupport !== "unsupported"
+  ) {
+    lines.push(
+      '  [next] Keychain (not probed here): run `gemini-task-acp doctor --check-decrypt` and choose Always Allow on "Gemini Safe Storage".'
+    );
+  } else {
+    lines.push(
+      '  [next] Fix the item(s) above, then run `gemini-task-acp doctor` and `gemini-task-acp doctor --check-decrypt` (choose Always Allow on "Gemini Safe Storage").'
+    );
+  }
+
+  return lines;
+}
+
+async function printPostSetupCheck(opts, commandPath, env, setCleanup) {
+  if (opts.noCheck) {
+    printFirstRunReminder();
+    return;
+  }
+  const candidates = resolveDoctorCandidates(opts, commandPath, env);
+  for (const doctorBin of candidates) {
+    const report = await runReadOnlyDoctor(doctorBin, env, setCleanup);
+    if (report) {
+      console.log("");
+      console.log("Quick readiness check (read-only):");
+      for (const line of formatDoctorSummaryLines(report)) {
+        console.log(line);
+      }
+      return;
+    }
+  }
+  printFirstRunReminder();
 }
 
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
-async function execute(opts, setCleanup) {
+async function execute(opts, env, setCleanup) {
   const { commandPath, warning } = resolveCommandPath(opts.commandPath);
   if (warning) console.error(warning);
 
@@ -481,7 +681,7 @@ async function execute(opts, setCleanup) {
     console.log("mode: file");
     console.log(`updated ${settingsPath}` + (backupPath ? ` (backup: ${backupPath})` : ""));
     console.log("Start or restart T3 Code to load the gemini-task-acp provider.");
-    printFirstRunReminder();
+    await printPostSetupCheck(opts, commandPath, env, setCleanup);
     return 0;
   }
 
@@ -536,12 +736,13 @@ async function execute(opts, setCleanup) {
     } else {
       console.log(`enabled provider instance "${opts.instanceId}"; ACP probe Success${duration}`);
     }
-    printFirstRunReminder();
-    return 0;
   } finally {
     closeActiveWebSocket();
     revokeOnce();
+    setCleanup(null);
   }
+  await printPostSetupCheck(opts, commandPath, env, setCleanup);
+  return 0;
 }
 
 async function runSetupT3(argv = process.argv.slice(2), env = process.env) {
@@ -568,7 +769,7 @@ async function runSetupT3(argv = process.argv.slice(2), env = process.env) {
   };
   process.once("SIGINT", onSigint);
   try {
-    return await execute(opts, (cleanup) => {
+    return await execute(opts, env, (cleanup) => {
       activeCleanup = cleanup;
     });
   } catch (err) {
@@ -579,7 +780,7 @@ async function runSetupT3(argv = process.argv.slice(2), env = process.env) {
   }
 }
 
-module.exports = { runSetupT3 };
+module.exports = { runSetupT3, formatDoctorSummaryLines };
 
 if (require.main === module) {
   runSetupT3().then((code) => {

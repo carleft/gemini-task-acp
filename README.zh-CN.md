@@ -45,7 +45,7 @@ npm i -g gemini-task-acp
 gemini-task-acp setup t3
 ```
 
-该命令会注册一个实例 ID 为 `gemini`、显示名称为 `Gemini` 的本地 ACP 实例（可用 `--instance-id` 自定义；`--dry-run` 只预览、不写入）。它会自动解析 `gemini-task-acp` 的绝对路径，并在重复运行时保留已有的 `environment` / `commandArgs` / `displayName`。若 T3 Code 正在运行（需 Node 22+ 与 `t3` CLI），命令会通过 T3 的本地 RPC 更新配置，并自动重启/重新探测该 Provider，让新版本立即生效（`--no-restart` 可跳过切换）；若 T3 Code 未运行，则会先备份再原子写入 `~/.t3/userdata/settings.json`（之后请启动或重启 T3）。
+该命令会注册一个实例 ID 为 `gemini`、显示名称为 `Gemini` 的本地 ACP 实例（可用 `--instance-id` 自定义；`--dry-run` 只预览、不写入）。它会自动解析 `gemini-task-acp` 的绝对路径，并在重复运行时保留已有的 `environment` / `commandArgs` / `displayName`。若 T3 Code 正在运行（需 Node 22+ 与 `t3` CLI），命令会通过 T3 的本地 RPC 更新配置，并自动重启/重新探测该 Provider，让新版本立即生效（`--no-restart` 可跳过切换）；若 T3 Code 未运行，则会先备份再原子写入 `~/.t3/userdata/settings.json`（之后请启动或重启 T3）。配置完成后还会自动执行一次严格只读的 `doctor --json` 快速体检（绝不触碰钥匙串），直接输出精简的就绪状态与下一步修复命令（可加 `--no-check` 跳过）。
 
 ACP v1 没有「有更新可用」的推送通知，因此用 `npm update -g gemini-task-acp` 升级后，请重新运行 `gemini-task-acp setup t3`（或在 T3 中切换/重启该 Provider），让 T3 加载新二进制并读取更新后的版本。
 
@@ -135,7 +135,8 @@ Zed、Neovim 与 JetBrains 使用同一个 `gemini-task-acp` 命令。在 Zed �
 <a id="limitations"></a>
 ## 局限性
 
-- **ad-hoc 签名发布包：** 每次升级二进制后，可能需要重新完成一次钥匙串授权。
+- **ad-hoc 签名发布包：** 选择 **「始终允许」** 后，日常使用与重启电脑都不会重复弹窗；仅在手动升级发布版本（或 `npx` 缓存变化）时需要重新确认一次钥匙串授权。
+- **`Gemini.app` 界面语言：** 内置 AX 控件词表仅覆盖 **英文** 与 **简体中文（`zh-Hans`）**（暂不支持繁体中文、日文或其他语言）。若检测到 `Gemini.app` 使用其他界面语言，`doctor` 会主动告警，可仅对 `Gemini.app` 切换为英文：`defaults write com.google.GeminiMacOS AppleLanguages -array en`（随后重启 `Gemini.app`）。
 - **同时仅一个前台回合：** 同一时刻只能有一个活跃提示词占用 `Gemini.app` 前台窗口。
 - **未收录在官方 ACP Registry：** 请使用 `gemini-task-acp setup t3` 或按上文手动配置本地 T3 Code。
 - **依赖私有存储与界面：** `Gemini.app` 的本地数据库结构或辅助功能标签变化后，桥接可能失效。
@@ -167,7 +168,7 @@ Zed、Neovim 与 JetBrains 使用同一个 `gemini-task-acp` 命令。在 Zed �
 | 命令 | 作用 |
 | --- | --- |
 | `gemini-task-acp` | 启动 ACP v1 stdio 服务（默认） |
-| `gemini-task-acp setup t3 [--instance-id <id>] [--dry-run] [--no-restart]` | 注册或更新 T3 Code 的 Provider 实例（默认 `gemini`）；T3 运行时通过本地 RPC 更新并重新探测，未运行时备份并原子写入 `settings.json` |
+| `gemini-task-acp setup t3 [--instance-id <id>] [--dry-run] [--no-restart] [--no-check]` | 注册或更新 T3 Code 的 Provider 实例（默认 `gemini`），并在结束后输出只读 `doctor --json` 快速体检摘要；T3 运行时通过本地 RPC 更新并重新探测，未运行时备份并原子写入 `settings.json` |
 | `gemini-task-acp doctor [--json] [--check-decrypt]` | 检查辅助功能、`Gemini.app`、登录态、锁屏、显示器、数据库可读性与清理统计；仅在传入 `--check-decrypt` 时访问钥匙串（只输出元数据） |
 | `gemini-task-acp gc-chats [--apply] [--delegated-only\|--all] [--older-than <sec>] [--json]` | 预览或清理 `sessions.json` 中的过期空壳及已关闭/孤儿 Gemini 对话（默认 dry-run） |
 | `gemini-task-acp --version` / `--help` | 打印版本或帮助信息 |
@@ -190,7 +191,13 @@ Zed、Neovim 与 JetBrains 使用同一个 `gemini-task-acp` 命令。在 Zed �
 
 ### 语言与区域设置
 
-输出默认为英文；设置 `LANG=zh_CN.UTF-8` 或 `LC_ALL=zh_CN.UTF-8` 可切换为简体中文。JSON 输出与日志保持英文，而 AX 控件匹配不受当前语言环境变量影响，始终同时支持英文与简体中文。
+输出默认为英文；设置 `LANG=zh_CN.UTF-8` 或 `LC_ALL=zh_CN.UTF-8` 可切换为简体中文。JSON 输出与日志保持英文，而 AX 控件匹配不受当前语言环境变量影响，始终同时支持英文与简体中文（`zh-Hans`）。若 `Gemini.app` 运行在繁体中文、日文、德文等其他界面语言下，`gemini-task-acp doctor` 会主动给出 `WARN` 提示；可仅对 `Gemini.app` 单独切换为英文界面：
+
+```sh
+defaults write com.google.GeminiMacOS AppleLanguages -array en
+```
+
+随后重启 `Gemini.app` 即可生效。
 
 <details>
 <summary>POSIX 区域设置优先级</summary>
