@@ -166,6 +166,17 @@ struct TurnSubmissionCoordinator {
                 trace: trace,
                 writeTurnLog: false
             )
+            let locale = L10n.resolve(environment: environment)
+            let annotator = TurnFailureAnnotator(driver: driver, turnLog: turnLog)
+            let outcome = annotator.annotate(
+                message: L10n.Errors.render(error, locale: locale),
+                errorData: errorData,
+                plausible: GeminiRuntimeDriftHint.isDriftPlausible(error: error),
+                reason: "send_prompt",
+                turnId: turnId,
+                obsSeq: 0,
+                locale: locale
+            )
             recorder.logEnd(
                 trace: trace,
                 turnId: turnId,
@@ -177,7 +188,7 @@ struct TurnSubmissionCoordinator {
                 polls: 0,
                 counters: TurnDispatchCounters()
             )
-            return .finished(.failure(L10n.Errors.render(error, locale: L10n.resolve(environment: environment)), data: errorData))
+            return .finished(outcome)
         }
         trace.begin(
             sessionId: stored.sessionId,
