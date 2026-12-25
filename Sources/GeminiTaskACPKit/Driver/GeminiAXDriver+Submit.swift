@@ -27,6 +27,7 @@ extension LiveGeminiAXDriver {
 
             let tModelStart = CFAbsoluteTimeGetCurrent()
             let window = try refreshedWindow(context.app, context.application)
+            refreshPickerCacheIfNeededLocked(application: context.application, window: window)
             try selectModelIfNeeded(application: context.application, window: window, target: model)
             let modelMs = Int(((CFAbsoluteTimeGetCurrent() - tModelStart) * 1000).rounded())
 
@@ -153,6 +154,7 @@ extension LiveGeminiAXDriver {
         let focusMs = Int(((CFAbsoluteTimeGetCurrent() - tFocusStart) * 1000).rounded())
         let focused = try refreshedWindow(context.app, context.application)
         let tModelStart = CFAbsoluteTimeGetCurrent()
+        refreshPickerCacheIfNeededLocked(application: context.application, window: focused)
         try selectModelIfNeeded(application: context.application, window: focused, target: model)
         let modelMs = Int(((CFAbsoluteTimeGetCurrent() - tModelStart) * 1000).rounded())
         let tBaseStart = CFAbsoluteTimeGetCurrent()

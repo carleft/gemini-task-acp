@@ -42,6 +42,7 @@ final class MockAgentDriver: AgentDriver {
     private var mockLatestModelsByChat: [String: String] = [:]
     private var mockStrictLatestModelsByChat: [String: MockStrictModelOverride] = [:]
     private var mockRecentModels: [String] = []
+    private var mockPickerModels: [String] = []
 
     func health() -> EnvironmentReport {
         var report = EnvironmentReport()
@@ -122,6 +123,19 @@ final class MockAgentDriver: AgentDriver {
     func setMockRecentModels(_ models: [String]) {
         lock.lock()
         mockRecentModels = models
+        lock.unlock()
+    }
+
+    func pickerModelNames(allowProbe: Bool) -> [String] {
+        _ = allowProbe
+        lock.lock()
+        defer { lock.unlock() }
+        return mockPickerModels
+    }
+
+    func setMockPickerModels(_ models: [String]) {
+        lock.lock()
+        mockPickerModels = models
         lock.unlock()
     }
 

@@ -10,6 +10,7 @@ final class ReduceAXOperationsTests {
         try testP1BadgePlistModelDiscoveryAndParsing()
         try testP1ReadOnlyAXCacheAndNonInteractiveDBModelLookup()
         testP1ShouldDriveModelPickerFiltersNonSwitchableModels()
+        testP1ParsePickerOptionName()
         try testP21StopConversationDBTerminalPrecheckSkipsAXAndFallsBackConservatively()
         try testP21FollowUpCancelRequiresNewUserAndTerminalAssistantBeyondBaseline()
         testP22SendConfirmCoordinatorOnlyDismissesBackupOnTimeout()
@@ -293,6 +294,26 @@ final class ReduceAXOperationsTests {
         XCTAssertTrue(ModelCatalog.shouldDriveModelPicker("Helium"))
         XCTAssertTrue(ModelCatalog.shouldDriveModelPicker("Argon"))
         XCTAssertTrue(ModelCatalog.shouldDriveModelPicker("Gemini 3 Pro"))
+    }
+
+    func testP1ParsePickerOptionName() {
+        XCTAssertEqual(ModelNameNormalizer.parsePickerOptionName(description: "Everyday help, Helium", title: ""), "Helium")
+        XCTAssertEqual(ModelNameNormalizer.parsePickerOptionName(description: "Code & complex work, Carbon", title: ""), "Carbon")
+        XCTAssertEqual(ModelNameNormalizer.parsePickerOptionName(description: "日常助手，Neon", title: ""), "Neon")
+        XCTAssertEqual(ModelNameNormalizer.parsePickerOptionName(description: "Fast, everyday help, Helium", title: ""), "Helium")
+        XCTAssertEqual(ModelNameNormalizer.parsePickerOptionName(description: "", title: "Everyday help, Helium"), "Helium")
+        // Title is only consulted when description is empty; a no-comma label is never a model option.
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "No comma", title: "Carbon"))
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "No comma", title: "Carbon, Helium"))
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "", title: "Helium"))
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "Sub, gpt-5", title: ""))
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "Fastest answers, Auto", title: ""))
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "Auto", title: ""))
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "Thinking level", title: ""))
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "Thinking level", title: "Thinking level"))
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "", title: "Thinking level"))
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "No comma control", title: ""))
+        XCTAssertNil(ModelNameNormalizer.parsePickerOptionName(description: "", title: ""))
     }
 
     // MARK: - P2.1

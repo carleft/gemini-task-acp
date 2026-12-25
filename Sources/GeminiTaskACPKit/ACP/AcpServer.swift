@@ -41,9 +41,6 @@ final class AcpSessionServer {
     private var emittedPendingCleanupHint = false
     private var keychainNoticeSessionId: String?
     private var keychainNoticeMessageId: String?
-    private var cachedRecentDBModels: [String]?
-    private var cachedRecentDBModelsAt: CFAbsoluteTime = 0
-    private let recentDBModelsCacheTTL: CFAbsoluteTime = 10
     let turnLog: TurnLog
     private let turnExecutor: TurnExecutor
     private var adapter: ClientAdapter = GenericClientAdapter()
@@ -254,15 +251,25 @@ final class AcpSessionServer {
         let clientKind = SessionClientKind.classify(threadId: threadId, adapterId: currentAdapter().id)
         let explicitRaw = (params["model"] as? String) ?? (params["modelId"] as? String) ?? ""
         let explicit = ModelNameNormalizer.normalizeRaw(explicitRaw)
-        let model = preferredModel(requested: explicit)
-        let requestedModel = (!explicit.isEmpty && ModelCatalog.shouldDriveModelPicker(explicit)) ? explicit : nil
+        let inputs = loadModelCatalogInputs()
+        let validatedExplicit = (!explicit.isEmpty && ModelCatalog.shouldDriveModelPicker(explicit))
+            ? inputs.candidates.first { $0.caseInsensitiveCompare(explicit) == .orderedSame }
+            : nil
+        let preferred = preferredModel(
+            requested: validatedExplicit ?? explicit,
+            liveCurrent: inputs.liveCurrent,
+            candidates: inputs.candidates
+        )
+        let state = modelCatalogState(selected: preferred, inputs: inputs)
+        let currentModel = (state.models["currentModelId"] as? String) ?? preferred
+        let requestedModel = validatedExplicit
         let now = Date().timeIntervalSince1970
         let record = SessionRecord(
             sessionId: "sess_" + String(UUID().uuidString.prefix(12)).lowercased(),
             chatUUID: "",
             cwd: cwd,
             mountDir: nil,
-            model: model,
+            model: currentModel,
             requestedModel: requestedModel,
             title: "",
             createdAt: now,
@@ -272,7 +279,7 @@ final class AcpSessionServer {
             clientKind: clientKind
         )
         sessions.upsert(record)
-        transport.respond(id: id, result: sessionResult(record, includeID: true))
+        transport.respond(id: id, result: sessionResult(record, includeID: true, state: state))
     }
 
     private func resumeSession(id: Any, params: [String: Any]) {
@@ -297,9 +304,16 @@ final class AcpSessionServer {
         record.updatedAt = Date().timeIntervalSince1970
         record.closedAt = nil
         record.requestedModel = nil
-        record.model = resolveResumedObservedModel(record: record)
+        let inputs = loadModelCatalogInputs()
+        let resolved = resolveResumedObservedModel(
+            record: record,
+            liveCurrent: inputs.liveCurrent,
+            candidates: inputs.candidates
+        )
+        let state = modelCatalogState(selected: resolved, inputs: inputs)
+        record.model = (state.models["currentModelId"] as? String) ?? resolved
         sessions.upsert(record)
-        transport.respond(id: id, result: sessionResult(record, includeID: false))
+        transport.respond(id: id, result: sessionResult(record, includeID: false, state: state))
     }
 
     private func setConfigOption(id: Any, params: [String: Any]) {
@@ -313,11 +327,12 @@ final class AcpSessionServer {
             transport.respondError(id: id, code: -32602, message: L10n.acpConfigOptionRequiresModelValue(locale: locale))
             return
         }
-        guard let sessionId = params["sessionId"] as? String, let currentRecord = sessions.get(sessionId) else {
+        guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
             transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
             return
         }
-        guard let canonicalModel = resolveSwitchableCandidate(model, current: currentRecord.model) else {
+        let inputs = loadModelCatalogInputs()
+        guard let canonicalModel = resolveSwitchableCandidate(model, candidates: inputs.candidates) else {
             transport.respondError(id: id, code: -32602, message: L10n.acpModelNotSwitchable(model, locale: locale))
             return
         }
@@ -327,7 +342,7 @@ final class AcpSessionServer {
             record.requestedModel = canonicalModel
             record.updatedAt = now
         }
-        let state = modelCatalogState(selected: canonicalModel)
+        let state = modelCatalogState(selected: canonicalModel, inputs: inputs)
         transport.respond(id: id, result: ["configOptions": state.configOptions, "models": state.models])
     }
 
@@ -336,11 +351,12 @@ final class AcpSessionServer {
             transport.respondError(id: id, code: -32602, message: L10n.acpModelIDRequired(locale: locale))
             return
         }
-        guard let sessionId = params["sessionId"] as? String, let currentRecord = sessions.get(sessionId) else {
+        guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
             transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
             return
         }
-        guard let canonicalModel = resolveSwitchableCandidate(model, current: currentRecord.model) else {
+        let inputs = loadModelCatalogInputs()
+        guard let canonicalModel = resolveSwitchableCandidate(model, candidates: inputs.candidates) else {
             transport.respondError(id: id, code: -32602, message: L10n.acpModelNotSwitchable(model, locale: locale))
             return
         }
@@ -353,23 +369,45 @@ final class AcpSessionServer {
         transport.respond(id: id, result: [:])
     }
 
-    private func resolveSwitchableCandidate(_ requested: String, current: String) -> String? {
+    private struct ModelCatalogInputs {
+        let liveCurrent: String?
+        let pickerModels: [String]
+        let badgeModels: [String]
+        let candidates: [String]
+    }
+
+    /// Single per-RPC snapshot of the live AX model and authoritative switchable catalog so one
+    /// RPC does not re-read AX or re-probe the picker for each derived value.
+    private func loadModelCatalogInputs() -> ModelCatalogInputs {
+        let env = runtimeEnvironment
+        let liveCurrent = driver.currentModelName().map(ModelNameNormalizer.normalizeRaw)
+        let usesEnv = ModelCatalog.configuredModels(environment: env) != nil
+        let pickerModels = usesEnv ? [] : availablePickerModels()
+        let badgeModels = usesEnv ? [] : ModelCatalog.badgeModelNames(environment: env)
+        let candidates = ModelCatalog.availableNames(
+            current: liveCurrent,
+            pickerModels: pickerModels,
+            badgeModels: badgeModels,
+            environment: env
+        )
+        return ModelCatalogInputs(
+            liveCurrent: liveCurrent,
+            pickerModels: pickerModels,
+            badgeModels: badgeModels,
+            candidates: candidates
+        )
+    }
+
+    private func resolveSwitchableCandidate(_ requested: String, candidates: [String]) -> String? {
         guard ModelCatalog.shouldDriveModelPicker(requested) else { return nil }
-        let candidates = switchableModelCandidates(current: current)
         return candidates.first { $0.caseInsensitiveCompare(requested) == .orderedSame }
     }
 
-    private func switchableModelCandidates(current: String) -> [String] {
-        let env = runtimeEnvironment
-        if ModelCatalog.configuredModels(environment: env) != nil {
-            return ModelCatalog.availableNames(current: current, environment: env)
-        }
-        return ModelCatalog.availableNames(
-            current: current,
-            recentDBModels: recentDBModels(),
-            badgeModels: ModelCatalog.badgeModelNames(environment: env),
-            environment: env
-        )
+    private func availablePickerModels() -> [String] {
+        lock.lock()
+        let idle = (runningSessionId == nil)
+        lock.unlock()
+        return driver.pickerModelNames(allowProbe: idle)
     }
 
     private func configValue(_ params: [String: Any]) -> String? {
@@ -378,102 +416,72 @@ final class AcpSessionServer {
         return normalized.isEmpty ? nil : normalized
     }
 
-    private func preferredModel(requested: String) -> String {
+    private func preferredModel(requested: String, liveCurrent: String?, candidates: [String]) -> String {
         let trimmed = ModelNameNormalizer.normalizeRaw(requested)
-        if ModelNameNormalizer.isObservedModel(trimmed) { return trimmed }
-        return resolveGlobalObservedModel()
-    }
-
-    private func resolveGlobalObservedModel() -> String {
-        if let live = driver.currentModelName().map(ModelNameNormalizer.normalizeRaw),
-           ModelNameNormalizer.isObservedModel(live)
-        {
+        if !trimmed.isEmpty {
+            if ModelNameNormalizer.isAuto(trimmed) { return trimmed }
+            if let match = candidates.first(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                return match
+            }
+        }
+        if let live = liveCurrent, ModelNameNormalizer.isObservedModel(live) {
             return live
         }
-        if let dbLatest = driver.latestModelName(chatUUID: nil).map(ModelNameNormalizer.normalizeRaw),
-           ModelNameNormalizer.isObservedModel(dbLatest)
-        {
-            return dbLatest
-        }
-        if let firstConfigured = ModelCatalog.configuredModels(environment: runtimeEnvironment)?.first {
-            return firstConfigured
+        if let firstAvailable = candidates.first {
+            return firstAvailable
         }
         return ModelNameNormalizer.defaultPlaceholder
     }
 
-    private func resolveResumedObservedModel(record: SessionRecord) -> String {
+    private func resolveResumedObservedModel(
+        record: SessionRecord,
+        liveCurrent: String?,
+        candidates: [String]
+    ) -> String {
+        func isAcceptable(_ name: String) -> Bool {
+            guard ModelNameNormalizer.isObservedModel(name) else { return false }
+            if ModelNameNormalizer.isAuto(name) { return true }
+            if let liveCurrent, liveCurrent.caseInsensitiveCompare(name) == .orderedSame { return true }
+            return candidates.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+        }
         let chatUUID = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !chatUUID.isEmpty,
            let chatLatest = driver.latestModelName(chatUUID: chatUUID).map(ModelNameNormalizer.normalizeRaw),
-           ModelNameNormalizer.isObservedModel(chatLatest)
+           isAcceptable(chatLatest)
         {
             return chatLatest
         }
-        if let live = driver.currentModelName().map(ModelNameNormalizer.normalizeRaw),
-           ModelNameNormalizer.isObservedModel(live)
-        {
-            return live
+        if let liveCurrent, isAcceptable(liveCurrent) {
+            return liveCurrent
         }
         let stored = ModelNameNormalizer.normalizeRaw(record.model)
-        if ModelNameNormalizer.isObservedModel(stored) {
+        if isAcceptable(stored) {
             return stored
         }
-        if let dbLatest = driver.latestModelName(chatUUID: nil).map(ModelNameNormalizer.normalizeRaw),
-           ModelNameNormalizer.isObservedModel(dbLatest)
-        {
-            return dbLatest
-        }
-        if let firstConfigured = ModelCatalog.configuredModels(environment: runtimeEnvironment)?.first {
-            return firstConfigured
+        if let firstAvailable = candidates.first {
+            return firstAvailable
         }
         return ModelNameNormalizer.defaultPlaceholder
     }
 
-    private func recentDBModels() -> [String] {
-        let now = CFAbsoluteTimeGetCurrent()
-        lock.lock()
-        if let cached = cachedRecentDBModels, now - cachedRecentDBModelsAt < recentDBModelsCacheTTL {
-            lock.unlock()
-            return cached
-        }
-        lock.unlock()
-        let fresh = driver.recentModelNames(limit: 20)
-        lock.lock()
-        if !fresh.isEmpty {
-            cachedRecentDBModels = fresh
-            cachedRecentDBModelsAt = CFAbsoluteTimeGetCurrent()
-        } else {
-            cachedRecentDBModels = nil
-            cachedRecentDBModelsAt = 0
-        }
-        lock.unlock()
-        return fresh
-    }
-
-    private func invalidateRecentDBModelsCache() {
-        lock.lock()
-        cachedRecentDBModels = nil
-        cachedRecentDBModelsAt = 0
-        lock.unlock()
-    }
-
-    private func modelCatalogState(selected: String) -> (configOptions: [[String: Any]], models: [String: Any]) {
-        let env = runtimeEnvironment
-        if ModelCatalog.configuredModels(environment: env) != nil {
-            return ModelCatalog.state(selected: selected, environment: env)
-        }
-        let recent = recentDBModels()
-        let badges = ModelCatalog.badgeModelNames(environment: env)
+    private func modelCatalogState(
+        selected: String,
+        inputs: ModelCatalogInputs
+    ) -> (configOptions: [[String: Any]], models: [String: Any]) {
         return ModelCatalog.state(
             selected: selected,
-            recentDBModels: recent,
-            badgeModels: badges,
-            environment: env
+            pickerModels: inputs.pickerModels,
+            badgeModels: inputs.badgeModels,
+            liveCurrent: inputs.liveCurrent,
+            environment: runtimeEnvironment
         )
     }
 
-    private func sessionResult(_ record: SessionRecord, includeID: Bool) -> [String: Any] {
-        let state = modelCatalogState(selected: record.model)
+    private func sessionResult(
+        _ record: SessionRecord,
+        includeID: Bool,
+        state: (configOptions: [[String: Any]], models: [String: Any])
+    ) -> [String: Any] {
         var result: [String: Any] = [
             "configOptions": state.configOptions,
             "models": state.models,
@@ -631,7 +639,6 @@ final class AcpSessionServer {
     }
 
     private func syncObservedModelAfterTurn(sessionId: String, trackedChatUUID: String) {
-        invalidateRecentDBModelsCache()
         let existing = sessions.get(sessionId)
         guard RuntimeConfig.cleaned(existing?.requestedModel) == nil else { return }
         let storedChat = existing?.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -642,18 +649,26 @@ final class AcpSessionServer {
         guard ModelNameNormalizer.isObservedModel(observed) else {
             return
         }
+        let inputs = loadModelCatalogInputs()
+        let allowedInCatalog = ModelNameNormalizer.isAuto(observed)
+            || (inputs.liveCurrent.map { $0.caseInsensitiveCompare(observed) == .orderedSame } ?? false)
+            || inputs.candidates.contains { $0.caseInsensitiveCompare(observed) == .orderedSame }
+        guard allowedInCatalog else {
+            return
+        }
+        let state = modelCatalogState(selected: observed, inputs: inputs)
+        let sanitized = (state.models["currentModelId"] as? String) ?? observed
         var updated = false
         let now = Date().timeIntervalSince1970
         sessions.mutate(sessionId) { record in
             guard RuntimeConfig.cleaned(record.requestedModel) == nil else { return }
             let previous = ModelNameNormalizer.normalizeRaw(record.model)
-            guard previous.caseInsensitiveCompare(observed) != .orderedSame else { return }
-            record.model = observed
+            guard previous.caseInsensitiveCompare(sanitized) != .orderedSame else { return }
+            record.model = sanitized
             record.updatedAt = now
             updated = true
         }
         guard updated else { return }
-        let state = modelCatalogState(selected: observed)
         transport.notify(
             method: "session/update",
             params: [

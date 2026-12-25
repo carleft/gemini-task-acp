@@ -19,6 +19,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     let chatStore: PersistentChatStore
     let decryptor: ChatMessageDecryptor
     let sessions: SessionStore?
+    let pickerCache: ModelPickerCache
     let eventMonitor = WALEventSignal()
     lazy var walWatcher = WALWatcher { [weak self] in
         self?.eventMonitor.signal()
@@ -73,12 +74,15 @@ final class LiveGeminiAXDriver: AgentDriver {
         keystore: KeyProviding = ArgoKeystore(allowInteraction: RuntimeConfig.keychainInteractionAllowed()),
         chatStore: PersistentChatStore = PersistentChatStore(),
         sessions: SessionStore? = nil,
-        axProcessLock: AXProcessLock? = nil
+        axProcessLock: AXProcessLock? = nil,
+        pickerCache: ModelPickerCache? = nil
     ) {
+        let stateDir = sessions?.directory ?? RuntimeConfig.stateDirectory()
         self.keystore = keystore
         self.chatStore = chatStore
         self.sessions = sessions
-        self.axProcessLock = axProcessLock ?? AXProcessLock(directory: sessions?.directory ?? RuntimeConfig.stateDirectory())
+        self.axProcessLock = axProcessLock ?? AXProcessLock(directory: stateDir)
+        self.pickerCache = pickerCache ?? ModelPickerCache(directory: stateDir)
         self.decryptor = ChatMessageDecryptor(
             chatStore: chatStore,
             keystore: keystore,

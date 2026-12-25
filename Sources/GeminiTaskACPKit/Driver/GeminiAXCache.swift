@@ -17,6 +17,13 @@ struct GeminiAXCache {
     var modelButton: AXUIElement?
     var cachedModelName: String?
     var cachedModelAt: TimeInterval = 0
+    var cachedPickerModels: [String] = []
+    var cachedPickerAppVersion = ""
+    var cachedPickerAccountAlias: String?
+    var cachedPickerSource: ModelPickerSource?
+    var cachedPickerProbedAt: CFAbsoluteTime = 0
+    var cachedPickerStale = false
+    var pickerProbeBackoffUntil: CFAbsoluteTime = 0
     var selectedChatUUID = ""
     /// Stable last confirmed chat UUID for the current Gemini.app PID.
     /// Preserved across `clearWindowRefs()` so a transient window invalidation

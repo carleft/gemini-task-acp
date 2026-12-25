@@ -553,7 +553,7 @@ def run_protocol(server, authorized):
         "configId": "model",
         "value": "Helium",
     }, 4)
-    current = assert_model_config(switched["result"], expected_models=["Helium", "Neon"])
+    current = assert_model_config(switched["result"], expected_models=["Neon", "Helium"])
     check(current["currentValue"] == "Helium", switched)
 
     unlisted = server.request("session/prompt", {

@@ -1,7 +1,8 @@
 import Foundation
 
-/// Dynamic model catalog for ACP clients backed by explicit env override, observed
-/// DB/AX models, and Gemini's `seenNewModelBadgeIDs` plist entries (zero hardcoded model names).
+/// Dynamic model catalog for ACP clients backed by explicit env override, Gemini.app's
+/// authoritative Task-mode model picker cache/probe, and `seenNewModelBadgeIDs` plist fallback
+/// (zero hardcoded model names; DB model attributions are never used as switchable candidates).
 enum ModelCatalog {
     static let seenNewModelBadgeIDsKeySuffix = "_com.google.Gemini.seenNewModelBadgeIDs"
     private static let seenNewModelBadgeIDsFallbackKey = "com.google.Gemini.seenNewModelBadgeIDs"
@@ -97,12 +98,14 @@ enum ModelCatalog {
     }
 
     /// Switchable model list shown in `availableModels` and `configOptions[model].options`.
-    /// - When `GEMINI_TASK_ACP_MODELS` is set: `current` (if switchable) + env list.
-    /// - Otherwise: `current` (if switchable) + recent DB models + plist badge models.
+    /// Precedence:
+    /// 1. `GEMINI_TASK_ACP_MODELS` env override (includes `current` only if it is in the env list).
+    /// 2. `pickerModels` (authoritative, picker order preserved).
+    /// 3. `current` (if switchable) + `badgeModels` fallback.
     /// Non-switchable entries (`Auto`, `default`, external provider IDs) are excluded.
     static func availableNames(
         current: String?,
-        recentDBModels: [String] = [],
+        pickerModels: [String] = [],
         badgeModels: [String] = [],
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String] {
@@ -115,33 +118,84 @@ enum ModelCatalog {
             }
             ordered.append(normalized)
         }
-        if let current { append(current) }
+
         if let envModels = configuredModels(environment: environment) {
+            if let current {
+                let normCurrent = ModelNameNormalizer.normalizeRaw(current)
+                if let match = envModels.first(where: { $0.caseInsensitiveCompare(normCurrent) == .orderedSame }) {
+                    append(match)
+                }
+            }
             for name in envModels { append(name) }
             return ordered
         }
-        for name in recentDBModels { append(name) }
+
+        let cleanedPicker = ModelPickerCache.cleanModels(pickerModels)
+        if !cleanedPicker.isEmpty {
+            return cleanedPicker
+        }
+
+        if let current { append(current) }
         for name in badgeModels { append(name) }
         return ordered
     }
 
+    /// Sanitizes a selected/persisted model id against the authoritative available catalog so stale
+    /// non-picker values (e.g. legacy `"Nano Banana 3"`) never re-enter `availableModels` or `currentModelId`.
+    static func sanitizeSelected(
+        selected: String,
+        available: [String],
+        liveCurrent: String? = nil
+    ) -> String {
+        let normalizedSelected = ModelNameNormalizer.normalizeRaw(selected)
+        if ModelNameNormalizer.isAuto(normalizedSelected) {
+            return normalizedSelected
+        }
+        if !available.isEmpty {
+            if !normalizedSelected.isEmpty,
+               let match = available.first(where: { $0.caseInsensitiveCompare(normalizedSelected) == .orderedSame })
+            {
+                return match
+            }
+            if let live = liveCurrent.map(ModelNameNormalizer.normalizeRaw), !live.isEmpty {
+                if ModelNameNormalizer.isAuto(live) {
+                    return live
+                }
+                if let liveMatch = available.first(where: { $0.caseInsensitiveCompare(live) == .orderedSame }) {
+                    return liveMatch
+                }
+            }
+            return available[0]
+        }
+        if ModelNameNormalizer.isObservedModel(normalizedSelected) {
+            return normalizedSelected
+        }
+        if let live = liveCurrent.map(ModelNameNormalizer.normalizeRaw),
+           ModelNameNormalizer.isObservedModel(live)
+        {
+            return live
+        }
+        return ModelNameNormalizer.defaultPlaceholder
+    }
+
     static func state(
         selected: String,
-        recentDBModels: [String] = [],
+        pickerModels: [String] = [],
         badgeModels: [String] = [],
+        liveCurrent: String? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> (configOptions: [[String: Any]], models: [String: Any]) {
-        let normalizedSelected = ModelNameNormalizer.normalizeRaw(selected)
-        let fallbackCurrent = normalizedSelected.isEmpty
-            ? ModelNameNormalizer.defaultPlaceholder
-            : normalizedSelected
         let available = availableNames(
-            current: fallbackCurrent,
-            recentDBModels: recentDBModels,
+            current: liveCurrent,
+            pickerModels: pickerModels,
             badgeModels: badgeModels,
             environment: environment
         )
-        let current = available.first { $0.caseInsensitiveCompare(fallbackCurrent) == .orderedSame } ?? fallbackCurrent
+        let current = sanitizeSelected(
+            selected: selected,
+            available: available,
+            liveCurrent: liveCurrent
+        )
         let choices: [[String: Any]] = available.map { ["value": $0, "name": $0] }
         let config: [String: Any] = [
             "id": "model",
