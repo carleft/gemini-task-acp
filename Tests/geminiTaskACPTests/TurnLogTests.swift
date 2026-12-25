@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 final class TurnLogTests {
@@ -5,6 +6,7 @@ final class TurnLogTests {
         try testTimestampedLinesAndMirroredArchive()
         try testPruneKeepsMostRecentThirtyTurns()
         try testZeroPlaintextInvariant()
+        try testSecurePermissionsAndSymlinkRejection()
         try testSmartRetentionKeepsBeginEndAndAnomalies()
         try testIncrementalAppendUnderLimitThenRetainRewrite()
         try testPerformBatchNestedFlushesOnlyAtOutermostEnd()
@@ -55,6 +57,7 @@ final class TurnLogTests {
             XCTAssertTrue(pattern.firstMatch(in: line, range: range) != nil, line)
         }
         XCTAssertTrue(lastTurn.contains("promptLen=29"), lastTurn)
+        XCTAssertTrue(lastTurn.contains("pid=\(getpid())"), lastTurn)
         XCTAssertTrue(lastTurn.contains("[engine]"), lastTurn)
         XCTAssertTrue(lastTurn.contains("turnId="), lastTurn)
         XCTAssertTrue(lastTurn.contains("obsSeq="), lastTurn)
@@ -104,6 +107,81 @@ final class TurnLogTests {
         XCTAssertTrue(combined.contains("thLen=\(thought.count)"), combined)
         XCTAssertFalse(combined.contains(" db="), combined)
         assertNoDuplicateKeys(combined)
+    }
+
+    func testSecurePermissionsAndSymlinkRejection() throws {
+        let root = try makeTempDir("turnlog-secure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logDir = root.appendingPathComponent("logs")
+        let log = TurnLog(environment: [:], directory: logDir.path)
+        log.begin(sessionId: "sess-sec", chatUUID: "c_sec", prompt: "hello")
+        log.layer("db", obsSeq: 1, event: "db_change", fields: "changed=1")
+
+        var st = stat()
+        XCTAssertEqual(lstat(logDir.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o700, "TurnLog dir must be 0700")
+        XCTAssertEqual(lstat(log.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600, "last-turn.log must be 0600")
+        XCTAssertEqual(lstat(log.archivePath, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600, "archive log must be 0600")
+        let turnsDir = logDir.appendingPathComponent("turns").path
+        XCTAssertEqual(lstat(turnsDir, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o700, "turns dir must be 0700")
+
+        // Symlink last-turn.log must never be followed.
+        let target = root.appendingPathComponent("victim.txt")
+        try "SAFE".write(to: target, atomically: true, encoding: .utf8)
+        let symLog = root.appendingPathComponent("sym-last-turn.log")
+        try FileManager.default.createSymbolicLink(at: symLog, withDestinationURL: target)
+        let symTurnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": symLog.path])
+        symTurnLog.begin(sessionId: "sess-sym", chatUUID: "c_sym", prompt: "x")
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "SAFE")
+
+        // Symlink logDir must never create turns/ or prune files inside symlink target.
+        let victimDir = root.appendingPathComponent("victim-dir")
+        let victimTurns = victimDir.appendingPathComponent("turns")
+        try FileManager.default.createDirectory(at: victimTurns, withIntermediateDirectories: true)
+        for index in 0..<35 {
+            let file = victimTurns.appendingPathComponent(String(format: "20260101-000000-%03d-keep.log", index))
+            try "KEEP".write(to: file, atomically: true, encoding: .utf8)
+        }
+        let symLogDir = root.appendingPathComponent("sym-log-dir")
+        try FileManager.default.createSymbolicLink(at: symLogDir, withDestinationURL: victimDir)
+        let symDirTurnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG_DIR": symLogDir.path])
+        symDirTurnLog.begin(sessionId: "sess-symdir", chatUUID: "c_symdir", prompt: "x")
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: victimTurns.path)
+            .filter { $0.hasSuffix(".log") }
+        XCTAssertEqual(remaining.count, 35, "symlinked logDir must not create or prune files in target turns/")
+
+        // Symlink turns/ under a real logDir must not write or prune inside target.
+        let realLogDir = root.appendingPathComponent("real-log-dir")
+        try FileManager.default.createDirectory(at: realLogDir, withIntermediateDirectories: true)
+        let symTurns = realLogDir.appendingPathComponent("turns")
+        try FileManager.default.createSymbolicLink(at: symTurns, withDestinationURL: victimTurns)
+        let symTurnsLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG_DIR": realLogDir.path])
+        symTurnsLog.begin(sessionId: "sess-symturns", chatUUID: "c_symturns", prompt: "x")
+        let remainingAfterTurnsSym = try FileManager.default.contentsOfDirectory(atPath: victimTurns.path)
+            .filter { $0.hasSuffix(".log") }
+        XCTAssertEqual(remainingAfterTurnsSym.count, 35, "symlinked turns/ must not write or prune inside target")
+
+        // When both GEMINI_TASK_ACP_LOG_DIR and GEMINI_TASK_ACP_LOG (in a separate 0755 dir) are set,
+        // the foreign parent directory of GEMINI_TASK_ACP_LOG must NOT be chmodded to 0700.
+        let separateDir = root.appendingPathComponent("separate-shared")
+        try FileManager.default.createDirectory(at: separateDir, withIntermediateDirectories: true)
+        _ = chmod(separateDir.path, 0o755)
+        let managedLogDir = root.appendingPathComponent("managed-logs")
+        let foreignLog = separateDir.appendingPathComponent("debug-turn.log").path
+        let splitLog = TurnLog(environment: [
+            "GEMINI_TASK_ACP_LOG_DIR": managedLogDir.path,
+            "GEMINI_TASK_ACP_LOG": foreignLog,
+        ])
+        splitLog.begin(sessionId: "sess-split", chatUUID: "c_split", prompt: "x")
+        XCTAssertEqual(lstat(separateDir.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o755, "foreign parent dir of GEMINI_TASK_ACP_LOG must keep 0755")
+        XCTAssertEqual(lstat(managedLogDir.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o700, "managed GEMINI_TASK_ACP_LOG_DIR must be 0700")
+        XCTAssertEqual(lstat(foreignLog, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600, "foreign log file must be 0600")
     }
 
     func testSmartRetentionKeepsBeginEndAndAnomalies() throws {

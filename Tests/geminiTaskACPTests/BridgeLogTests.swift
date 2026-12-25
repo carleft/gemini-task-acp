@@ -1,0 +1,437 @@
+import Darwin
+import Foundation
+
+final class BridgeLogTests {
+    func runAll() throws {
+        try testPathResolutionPrecedenceAndDisable()
+        try testAppendCreatesSecurePermissionsAndFormatsLine()
+        try testRotationRetainsNewestAlignedTail()
+        try testRotationWithSingleLineExceedingRetainBytesPreservesValidUTF8()
+        try testRejectsSymlinkFileDirectoryAndLockFile()
+        try testTmpAndRelativePathsWorkWithoutMutatingSharedParents()
+        try testStderrLogPersistsOutOfTurnErrors()
+        try testConcurrentAppendsAndActiveRotationStayValid()
+        try testSessionStoreCrossInstanceReadSync()
+        try testSessionStoreRejectsSymlinkLockAndPreservesCorruptWithoutSpam()
+        try testSessionStoreConcurrentReadWriteConsistency()
+    }
+
+    private func makeTempDir(_ name: String) throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    private func posixMode(_ path: String) -> mode_t? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        return st.st_mode & 0o777
+    }
+
+    func testPathResolutionPrecedenceAndDisable() throws {
+        XCTAssertNil(BridgeLogStore.resolvedPath(environment: ["GEMINI_TASK_ACP_BRIDGE_LOG": "off"]))
+        XCTAssertNil(BridgeLogStore.resolvedPath(environment: ["GEMINI_TASK_ACP_BRIDGE_LOG": "0"]))
+        XCTAssertNil(BridgeLogStore.resolvedPath(environment: ["GEMINI_TASK_ACP_BRIDGE_LOG": "FALSE"]))
+        XCTAssertNil(BridgeLogStore.resolvedPath(environment: ["GEMINI_TASK_ACP_BRIDGE_LOG": "none"]))
+
+        XCTAssertEqual(
+            BridgeLogStore.resolvedPath(environment: [
+                "GEMINI_TASK_ACP_BRIDGE_LOG": "/tmp/custom-bridge.log",
+                "GEMINI_TASK_ACP_LOG_DIR": "/tmp/logs",
+            ]),
+            "/private/tmp/custom-bridge.log"
+        )
+        XCTAssertEqual(
+            BridgeLogStore.resolvedPath(environment: [
+                "GEMINI_TASK_ACP_LOG_DIR": "/tmp/logs",
+                "GEMINI_TASK_ACP_LOG": "/tmp/other/last-turn.log",
+            ]),
+            "/private/tmp/logs/bridge.log"
+        )
+        XCTAssertEqual(
+            BridgeLogStore.resolvedPath(environment: [
+                "GEMINI_TASK_ACP_LOG": "/tmp/other/last-turn.log",
+                "GEMINI_TASK_ACP_STATE_DIR": "/tmp/state",
+            ]),
+            "/private/tmp/other/bridge.log"
+        )
+        XCTAssertEqual(
+            BridgeLogStore.resolvedPath(environment: [
+                "GEMINI_TASK_ACP_STATE_DIR": "/tmp/state",
+            ]),
+            "/private/tmp/state/bridge.log"
+        )
+    }
+
+    func testAppendCreatesSecurePermissionsAndFormatsLine() throws {
+        let root = try makeTempDir("bridgelog-perms")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logDir = root.appendingPathComponent("secure-dir")
+        let logPath = logDir.appendingPathComponent("bridge.log").path
+
+        BridgeLogStore.append(
+            message: "startup ok\nsecond line",
+            toPath: logPath,
+            enforceParentMode0700: true,
+            pid: 4242
+        )
+
+        XCTAssertEqual(posixMode(logDir.path), 0o700, "bridge log directory must be 0700")
+        XCTAssertEqual(posixMode(logPath), 0o600, "bridge.log must be 0600")
+        let content = try String(contentsOfFile: logPath, encoding: .utf8)
+        let lines = content.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(lines.count, 1)
+        let line = lines[0]
+        let pattern = try NSRegularExpression(
+            pattern: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z pid=4242 startup ok second line$"#
+        )
+        let range = NSRange(line.startIndex..<line.endIndex, in: line)
+        XCTAssertTrue(pattern.firstMatch(in: line, range: range) != nil, line)
+    }
+
+    func testRotationRetainsNewestAlignedTail() throws {
+        let root = try makeTempDir("bridgelog-rotate")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logPath = root.appendingPathComponent("bridge.log").path
+
+        for index in 0..<80 {
+            BridgeLogStore.append(
+                message: String(format: "event-%03d payload=%@", index, String(repeating: "x", count: 40)),
+                toPath: logPath,
+                maxBytes: 2048,
+                retainBytes: 1024,
+                pid: 99
+            )
+        }
+
+        let data = try Data(contentsOf: URL(fileURLWithPath: logPath))
+        XCTAssertTrue(data.count <= 2048, "rotated bridge.log must stay <= maxBytes, got \(data.count)")
+        XCTAssertEqual(posixMode(logPath), 0o600, "rotated bridge.log must stay 0600")
+        let text = try String(contentsOfFile: logPath, encoding: .utf8)
+        let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertGreaterThan(lines.count, 5)
+        XCTAssertTrue(text.contains("event-079"), "newest event must survive rotation")
+        XCTAssertFalse(text.contains("event-000"), "oldest event must be rotated out")
+        let timestampPrefix = try NSRegularExpression(
+            pattern: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z pid=99 event-\d{3} "#
+        )
+        for line in lines {
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            XCTAssertTrue(timestampPrefix.firstMatch(in: line, range: range) != nil, "line misaligned after rotation: \(line)")
+        }
+    }
+
+    func testRotationWithSingleLineExceedingRetainBytesPreservesValidUTF8() throws {
+        let root = try makeTempDir("bridgelog-long-utf8")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logPath = root.appendingPathComponent("bridge.log").path
+
+        // Write one small line, then one multibyte UTF-8 line larger than retainBytes (128B)
+        // so rotation triggers with the newest line spanning > retainBytes.
+        BridgeLogStore.append(message: "first-line", toPath: logPath, maxBytes: 512, retainBytes: 128, pid: 7)
+        let wideLine = "中文日志-" + String(repeating: "测", count: 80) // ~250 bytes, < maxBytes (512)
+        BridgeLogStore.append(message: wideLine, toPath: logPath, maxBytes: 512, retainBytes: 128, pid: 7)
+        BridgeLogStore.append(message: wideLine, toPath: logPath, maxBytes: 512, retainBytes: 128, pid: 7)
+
+        let data = try Data(contentsOf: URL(fileURLWithPath: logPath))
+        XCTAssertTrue(data.count <= 512, "rotated size must stay <= maxBytes, got \(data.count)")
+        let decoded = String(data: data, encoding: .utf8)
+        XCTAssertNotNil(decoded, "rotated bridge.log must remain valid UTF-8")
+        if let decoded, !decoded.isEmpty {
+            let lines = decoded.components(separatedBy: "\n").filter { !$0.isEmpty }
+            for line in lines {
+                XCTAssertTrue(line.contains(" pid=7 中文日志-"), "expected complete aligned UTF-8 line, got: \(line)")
+            }
+        }
+    }
+
+    func testRejectsSymlinkFileDirectoryAndLockFile() throws {
+        let root = try makeTempDir("bridgelog-symlink")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let targetFile = root.appendingPathComponent("real-target.txt")
+        try "UNCHANGED".write(to: targetFile, atomically: true, encoding: .utf8)
+
+        let symlinkFile = root.appendingPathComponent("bridge.log")
+        try FileManager.default.createSymbolicLink(at: symlinkFile, withDestinationURL: targetFile)
+        BridgeLogStore.append(message: "should_not_follow_file", toPath: symlinkFile.path)
+        XCTAssertEqual(try String(contentsOf: targetFile, encoding: .utf8), "UNCHANGED")
+
+        let realDir = root.appendingPathComponent("real-dir")
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        let symlinkDir = root.appendingPathComponent("link-dir")
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realDir)
+        let underSymlinkDir = symlinkDir.appendingPathComponent("nested/bridge.log").path
+        BridgeLogStore.append(message: "should_not_follow_intermediate_dir", toPath: underSymlinkDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: realDir.appendingPathComponent("nested").path))
+
+        // Symlink lock file must cause append to fail closed (not write unlocked).
+        let lockTestDir = root.appendingPathComponent("lock-sym")
+        try FileManager.default.createDirectory(at: lockTestDir, withIntermediateDirectories: true)
+        let lockSymlink = lockTestDir.appendingPathComponent("bridge.log.lock")
+        try FileManager.default.createSymbolicLink(at: lockSymlink, withDestinationURL: targetFile)
+        let guardedLog = lockTestDir.appendingPathComponent("bridge.log").path
+        BridgeLogStore.append(message: "should_not_write_when_lock_is_symlink", toPath: guardedLog)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: guardedLog))
+        XCTAssertEqual(try String(contentsOf: targetFile, encoding: .utf8), "UNCHANGED")
+    }
+
+    func testTmpAndRelativePathsWorkWithoutMutatingSharedParents() throws {
+        // Explicit /tmp/... path works on macOS where /tmp -> private/tmp.
+        let tmpName = "gemini-task-acp-bridgelog-\(UUID().uuidString).log"
+        let tmpPath = "/tmp/\(tmpName)"
+        let tmpLock = "/private/tmp/\(tmpName).lock"
+        defer {
+            try? FileManager.default.removeItem(atPath: tmpPath)
+            try? FileManager.default.removeItem(atPath: tmpLock)
+        }
+        BridgeLogStore.append(message: "tmp_path_ok", toPath: tmpPath, pid: 12)
+        let tmpText = try String(contentsOfFile: tmpPath, encoding: .utf8)
+        XCTAssertTrue(tmpText.contains("tmp_path_ok"), tmpText)
+
+        // Pre-existing parent with 0755 must NOT be chmodded to 0700 on direct file override.
+        let root = try makeTempDir("bridgelog-shared-parent")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sharedDir = root.appendingPathComponent("shared")
+        try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+        _ = chmod(sharedDir.path, 0o755)
+        let directLog = sharedDir.appendingPathComponent("direct.log").path
+        withEnvironment(["GEMINI_TASK_ACP_BRIDGE_LOG": directLog]) {
+            BridgeLogStore.append(message: "direct_override_ok")
+        }
+        XCTAssertEqual(posixMode(sharedDir.path), 0o755, "pre-existing shared parent dir permissions must not be mutated")
+        XCTAssertEqual(posixMode(directLog), 0o600)
+        XCTAssertTrue((try String(contentsOfFile: directLog, encoding: .utf8)).contains("direct_override_ok"))
+
+        // Bare relative filename resolves against cwd and appends without dropping writes.
+        let relDir = root.appendingPathComponent("rel-cwd")
+        try FileManager.default.createDirectory(at: relDir, withIntermediateDirectories: true)
+        _ = chmod(relDir.path, 0o755)
+        let savedCwd = FileManager.default.currentDirectoryPath
+        XCTAssertTrue(FileManager.default.changeCurrentDirectoryPath(relDir.path))
+        defer { _ = FileManager.default.changeCurrentDirectoryPath(savedCwd) }
+        withEnvironment(["GEMINI_TASK_ACP_BRIDGE_LOG": "bare-bridge.log"]) {
+            BridgeLogStore.append(message: "bare_relative_ok")
+        }
+        let relLogPath = relDir.appendingPathComponent("bare-bridge.log").path
+        XCTAssertTrue(FileManager.default.fileExists(atPath: relLogPath), "bare relative bridge.log must be written")
+        XCTAssertTrue((try String(contentsOfFile: relLogPath, encoding: .utf8)).contains("bare_relative_ok"))
+        XCTAssertEqual(posixMode(relDir.path), 0o755, "cwd parent dir must not be chmodded to 0700")
+    }
+
+    func testStderrLogPersistsOutOfTurnErrors() throws {
+        let root = try makeTempDir("bridgelog-acp-out-of-turn")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bridgePath = root.appendingPathComponent("bridge.log").path
+
+        withEnvironment(["GEMINI_TASK_ACP_BRIDGE_LOG": bridgePath]) {
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(
+                driver: MockAgentDriver(),
+                sessions: SessionStore(directory: root.appendingPathComponent("state"), environment: [:]),
+                mock: true,
+                transport: transport
+            )
+            server.handle(["jsonrpc": "2.0", "id": 0, "method": "session/new", "params": ["cwd": "/tmp"]])
+            server.handle([
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": ["protocolVersion": 1],
+            ])
+            server.handle([
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": ["cwd": "relative/not-allowed", "mcpServers": []],
+            ])
+            server.handle([
+                "jsonrpc": "2.0", "id": 3, "method": "session/resume",
+                "params": ["sessionId": "sess_missing"],
+            ])
+            server.handle([
+                "jsonrpc": "2.0", "id": 4, "method": "session/set_title",
+                "params": ["sessionId": "sess_missing", "title": "hi"],
+            ])
+            StderrLog.write("cli usage message not persisted", prefixed: false)
+        }
+
+        let content = try String(contentsOfFile: bridgePath, encoding: .utf8)
+        XCTAssertTrue(content.contains("session/new error code=-32600 reason=not_initialized"), content)
+        XCTAssertTrue(content.contains("session/new error code=-32602 reason=cwd_not_absolute"), content)
+        XCTAssertTrue(content.contains("session/resume error code=-32002 reason=unknown_session"), content)
+        XCTAssertTrue(content.contains("session/set_title error code=-32002 reason=unknown_session"), content)
+        XCTAssertFalse(content.contains("cli usage message not persisted"), content)
+    }
+
+    func testConcurrentAppendsAndActiveRotationStayValid() throws {
+        let root = try makeTempDir("bridgelog-concurrent-rotate")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logPath = root.appendingPathComponent("bridge.log").path
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "bridgelog.concurrent", attributes: .concurrent)
+
+        // Small maxBytes forces multiple concurrent rotations during parallel writes.
+        for worker in 0..<4 {
+            group.enter()
+            queue.async {
+                for index in 0..<60 {
+                    BridgeLogStore.append(
+                        message: "worker=\(worker) idx=\(index) pad=\(String(repeating: "a", count: 32))",
+                        toPath: logPath,
+                        maxBytes: 2048,
+                        retainBytes: 1024,
+                        pid: pid_t(1000 + worker)
+                    )
+                }
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        let data = try Data(contentsOf: URL(fileURLWithPath: logPath))
+        XCTAssertTrue(data.count <= 2048, "concurrent rotated file must stay <= maxBytes, got \(data.count)")
+        let text = String(data: data, encoding: .utf8)
+        XCTAssertNotNil(text)
+        let lines = (text ?? "").components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertGreaterThan(lines.count, 5)
+        let pattern = try NSRegularExpression(
+            pattern: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z pid=100[0-3] worker=[0-3] idx=\d+ pad=a+$"#
+        )
+        for line in lines {
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            XCTAssertTrue(pattern.firstMatch(in: line, range: range) != nil, "corrupted line: \(line)")
+        }
+    }
+
+    func testSessionStoreCrossInstanceReadSync() throws {
+        let root = try makeTempDir("sessionstore-sync")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storeA = SessionStore(directory: root, environment: [:])
+        let storeB = SessionStore(directory: root, environment: [:])
+
+        XCTAssertNil(storeB.get("sess_cross_1"))
+        XCTAssertEqual(storeB.all().count, 0)
+
+        let now = Date().timeIntervalSince1970
+        let record = SessionRecord(
+            sessionId: "sess_cross_1",
+            chatUUID: "c_cross_1",
+            cwd: "/tmp/work",
+            mountDir: nil,
+            model: "Neon",
+            title: "Initial Title",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 1
+        )
+        storeA.upsert(record)
+
+        let fetched = storeB.get("sess_cross_1")
+        XCTAssertEqual(fetched?.chatUUID, "c_cross_1")
+        XCTAssertEqual(storeB.all().map(\.sessionId), ["sess_cross_1"])
+        XCTAssertEqual(storeB.title(matchingChatUUID: "c_cross_1"), "Initial Title")
+
+        storeA.mutate("sess_cross_1") { item in
+            item.title = "Renamed Title"
+            item.updatedAt = now + 5
+        }
+        XCTAssertEqual(storeB.get("sess_cross_1")?.title, "Renamed Title")
+        XCTAssertEqual(storeB.title(matchingChatUUID: "c_cross_1"), "Renamed Title")
+
+        storeA.remove("sess_cross_1")
+        XCTAssertNil(storeB.get("sess_cross_1"))
+        XCTAssertEqual(storeB.all().count, 0)
+
+        let sessionsPath = root.appendingPathComponent("sessions.json").path
+        XCTAssertEqual(posixMode(sessionsPath), 0o600)
+    }
+
+    func testSessionStoreRejectsSymlinkLockAndPreservesCorruptWithoutSpam() throws {
+        let root = try makeTempDir("sessionstore-guards")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bridgePath = root.appendingPathComponent("bridge.log").path
+
+        // 1. Corrupt sessions.json preserves in-memory state and only logs warning once per file fingerprint.
+        let store = SessionStore(directory: root, environment: [:])
+        let now = Date().timeIntervalSince1970
+        store.upsert(SessionRecord(
+            sessionId: "sess_keep",
+            chatUUID: "c_keep",
+            cwd: "/tmp/work",
+            model: "Neon",
+            title: "Keep Me",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 1
+        ))
+        let sessionsPath = root.appendingPathComponent("sessions.json")
+        try "{not valid json".write(to: sessionsPath, atomically: true, encoding: .utf8)
+
+        withEnvironment(["GEMINI_TASK_ACP_BRIDGE_LOG": bridgePath]) {
+            XCTAssertEqual(store.get("sess_keep")?.title, "Keep Me")
+            XCTAssertEqual(store.all().count, 1)
+            XCTAssertEqual(store.get("sess_keep")?.title, "Keep Me")
+        }
+        let logText = (try? String(contentsOfFile: bridgePath, encoding: .utf8)) ?? ""
+        let warningLines = logText.components(separatedBy: "\n").filter { $0.contains("sessions.json could not be parsed") }
+        XCTAssertEqual(warningLines.count, 1, "corrupt sessions.json warning must not spam on repeated reads")
+
+        // 2. Symlink sessions.lock must fail closed (refuse mutation).
+        let lockDir = root.appendingPathComponent("symlink-lock-state")
+        try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+        let victim = root.appendingPathComponent("victim-lock.txt")
+        try "SAFE".write(to: victim, atomically: true, encoding: .utf8)
+        let symLock = lockDir.appendingPathComponent("sessions.lock")
+        try FileManager.default.createSymbolicLink(at: symLock, withDestinationURL: victim)
+        let guardedStore = SessionStore(directory: lockDir, environment: [:])
+        guardedStore.upsert(SessionRecord(
+            sessionId: "sess_blocked",
+            chatUUID: "c_blocked",
+            cwd: "/tmp/work",
+            model: "Neon",
+            title: "Blocked",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0
+        ))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lockDir.appendingPathComponent("sessions.json").path))
+        XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "SAFE")
+    }
+
+    func testSessionStoreConcurrentReadWriteConsistency() throws {
+        let root = try makeTempDir("sessionstore-concurrent")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = SessionStore(directory: root, environment: [:])
+        let reader = SessionStore(directory: root, environment: [:])
+        let group = DispatchGroup()
+        let writeQueue = DispatchQueue(label: "sessionstore.writer")
+        let readQueue = DispatchQueue(label: "sessionstore.reader")
+
+        let iterations = 40
+        group.enter()
+        writeQueue.async {
+            for i in 0..<iterations {
+                let now = Date().timeIntervalSince1970
+                writer.upsert(SessionRecord(
+                    sessionId: "sess_rw",
+                    chatUUID: "c_\(i)",
+                    cwd: "/tmp/work",
+                    model: "Neon",
+                    title: "",
+                    createdAt: now,
+                    updatedAt: now + Double(i),
+                    turnCount: i
+                ))
+            }
+            group.leave()
+        }
+        group.enter()
+        readQueue.async {
+            for _ in 0..<iterations {
+                _ = reader.get("sess_rw")
+                _ = reader.all()
+            }
+            group.leave()
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        // After writer finishes, reader must converge on the final write (never stuck on stale cache).
+        let final = reader.get("sess_rw")
+        XCTAssertEqual(final?.chatUUID, "c_\(iterations - 1)")
+        XCTAssertEqual(final?.turnCount, iterations - 1)
+    }
+}

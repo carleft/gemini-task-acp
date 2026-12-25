@@ -64,7 +64,9 @@ class Server:
         self.state = tempfile.TemporaryDirectory(prefix="gemini-task-acp-")
         env = os.environ.copy()
         env["GEMINI_TASK_ACP_STATE_DIR"] = self.state.name
+        env["GEMINI_TASK_ACP_LOG_DIR"] = self.state.name
         env["GEMINI_TASK_ACP_LOG"] = os.path.join(self.state.name, "last-turn.log")
+        env["GEMINI_TASK_ACP_BRIDGE_LOG"] = os.path.join(self.state.name, "bridge.log")
         self.log_path = env["GEMINI_TASK_ACP_LOG"]
         for key in list(env):
             if key.startswith("T3CODE_"):
@@ -164,10 +166,13 @@ def kill_active_servers():
 
 
 def run_cli(binary, args, timeout=10):
+    env = os.environ.copy()
+    env["GEMINI_TASK_ACP_BRIDGE_LOG"] = "off"
     proc = subprocess.Popen(
         [binary] + list(args),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=env,
         text=True,
     )
     with _active_cli_procs_lock:

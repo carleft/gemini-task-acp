@@ -143,9 +143,38 @@ struct SessionRecord: Codable, Equatable {
 /// `GEMINI_TASK_ACP_STATE_DIR` overrides the directory; otherwise `~/.config/gemini-task-acp`.
 /// Writes `sessions.json` by replacing a temp file.
 final class SessionStore {
+    private struct FileFingerprint: Equatable {
+        var dev: dev_t
+        var ino: ino_t
+        var size: off_t
+        var mtimeSec: Int
+        var mtimeNsec: Int
+
+        init(stat st: stat) {
+            self.dev = st.st_dev
+            self.ino = st.st_ino
+            self.size = st.st_size
+            self.mtimeSec = st.st_mtimespec.tv_sec
+            self.mtimeNsec = st.st_mtimespec.tv_nsec
+        }
+    }
+
+    private enum DiskState: Equatable {
+        case missing
+        case present(FileFingerprint)
+    }
+
+    private enum DiskStatResult {
+        case missing
+        case present(FileFingerprint)
+        case error(Int32)
+    }
+
     let directory: URL
     private let lock = NSLock()
     private var sessions: [String: SessionRecord] = [:]
+    private var lastLoadedState: DiskState?
+    private var lastParseFailureFingerprint: FileFingerprint?
 
     private var sessionsURL: URL { directory.appendingPathComponent("sessions.json") }
     private var lockURL: URL { directory.appendingPathComponent("sessions.lock") }
@@ -158,6 +187,7 @@ final class SessionStore {
     func get(_ sessionId: String) -> SessionRecord? {
         lock.lock()
         defer { lock.unlock() }
+        reloadIfChangedOnDiskLocked()
         return sessions[sessionId]
     }
 
@@ -167,6 +197,7 @@ final class SessionStore {
         guard !needle.isEmpty else { return nil }
         lock.lock()
         defer { lock.unlock() }
+        reloadIfChangedOnDiskLocked()
         var best: SessionRecord?
         for record in sessions.values {
             guard ChatIDNormalizer.idsMatch(record.chatUUID, needle) else { continue }
@@ -188,6 +219,7 @@ final class SessionStore {
     func all() -> [SessionRecord] {
         lock.lock()
         defer { lock.unlock() }
+        reloadIfChangedOnDiskLocked()
         return sessions.values.sorted { lhs, rhs in
             if lhs.updatedAt == rhs.updatedAt { return lhs.sessionId < rhs.sessionId }
             return lhs.updatedAt > rhs.updatedAt
@@ -202,7 +234,7 @@ final class SessionStore {
     func upsert(_ record: SessionRecord) {
         lock.lock()
         defer { lock.unlock() }
-        let fileLock = acquireFileLock()
+        guard let fileLock = acquireFileLock() else { return }
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return }
         var incoming = record
@@ -228,7 +260,7 @@ final class SessionStore {
     func mutate(_ sessionId: String, _ body: (inout SessionRecord) -> Void) {
         lock.lock()
         defer { lock.unlock() }
-        let fileLock = acquireFileLock()
+        guard let fileLock = acquireFileLock() else { return }
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return }
         guard let existing = sessions[sessionId] else { return }
@@ -242,29 +274,93 @@ final class SessionStore {
     func remove(_ sessionId: String) {
         lock.lock()
         defer { lock.unlock() }
-        let fileLock = acquireFileLock()
+        guard let fileLock = acquireFileLock() else { return }
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return }
         sessions.removeValue(forKey: sessionId)
         saveLocked()
     }
 
-    /// Reloads `sessions.json` from disk. A single malformed record is skipped rather than
-    /// discarding every valid record; an unparseable top-level file keeps the in-memory state
-    /// and returns `false` so callers skip writing over it.
+    private func statDisk() -> DiskStatResult {
+        var st = stat()
+        if lstat(sessionsURL.path, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFREG else {
+                return .error(ELOOP)
+            }
+            return .present(FileFingerprint(stat: st))
+        }
+        let err = errno
+        if err == ENOENT || err == ENOTDIR {
+            return .missing
+        }
+        return .error(err)
+    }
+
+    private func reloadIfChangedOnDiskLocked() {
+        switch statDisk() {
+        case .error:
+            return
+        case .missing:
+            if lastLoadedState == .missing { return }
+            _ = reloadFromDisk()
+        case .present(let fp):
+            if lastLoadedState == .present(fp) || lastParseFailureFingerprint == fp {
+                return
+            }
+            _ = reloadFromDisk()
+        }
+    }
+
+    /// Reloads `sessions.json` from disk using a single fd (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`)
+    /// so the recorded fingerprint is strictly bound to the inode and bytes actually decoded.
+    /// A single malformed record is skipped rather than discarding every valid record;
+    /// an unparseable top-level file or I/O error keeps the in-memory state and returns `false`
+    /// so callers skip writing over it.
     @discardableResult
     private func reloadFromDisk() -> Bool {
-        let url = sessionsURL
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            sessions = [:]
-            return true
-        }
-        guard let data = try? Data(contentsOf: url) else {
+        let fd = open(sessionsURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        if fd < 0 {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR {
+                sessions = [:]
+                lastLoadedState = .missing
+                lastParseFailureFingerprint = nil
+                return true
+            }
             return false
         }
+        defer { close(fd) }
+
+        var beforeStat = stat()
+        guard fstat(fd, &beforeStat) == 0, (beforeStat.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        let fp = FileFingerprint(stat: beforeStat)
+
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n > 0 {
+                data.append(chunk, count: n)
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+
+        var afterStat = stat()
+        let mutatedInPlace = fstat(fd, &afterStat) != 0 || FileFingerprint(stat: afterStat) != fp
+
         guard let raw = try? JSONSerialization.jsonObject(with: data),
               let array = raw as? [[String: Any]] else {
-            StderrLog.write("sessions.json could not be parsed; keeping in-memory session table")
+            if lastParseFailureFingerprint != fp {
+                StderrLog.write("sessions.json could not be parsed; keeping in-memory session table")
+                lastParseFailureFingerprint = fp
+            }
             return false
         }
         var loaded: [String: SessionRecord] = [:]
@@ -277,6 +373,8 @@ final class SessionStore {
             loaded[record.sessionId] = record
         }
         sessions = loaded
+        lastParseFailureFingerprint = nil
+        lastLoadedState = mutatedInPlace ? nil : .present(fp)
         return true
     }
 
@@ -287,11 +385,18 @@ final class SessionStore {
             StderrLog.write("failed to create session directory \(error)")
             return nil
         }
-        let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
         guard fd >= 0 else {
             StderrLog.write("failed to open sessions.lock errno=\(errno)")
             return nil
         }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            StderrLog.write("sessions.lock is not a regular file")
+            close(fd)
+            return nil
+        }
+        _ = fchmod(fd, 0o600)
         while flock(fd, LOCK_EX) != 0 {
             if errno == EINTR { continue }
             StderrLog.write("failed to lock sessions.lock errno=\(errno)")
@@ -312,17 +417,47 @@ final class SessionStore {
         guard let data = try? JSONEncoder().encode(records) else { return }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let destination = sessionsURL
-            let temporary = directory.appendingPathComponent("sessions.json.\(UUID().uuidString).tmp")
-            try data.write(to: temporary, options: .atomic)
-            if FileManager.default.fileExists(atPath: destination.path) {
-                _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporary)
-            } else {
-                try FileManager.default.moveItem(at: temporary, to: destination)
-            }
         } catch {
-            StderrLog.write("failed to write sessions.json \(error)")
+            StderrLog.write("failed to create session directory \(error)")
+            return
         }
+        let destination = sessionsURL.path
+        var existing = stat()
+        if lstat(destination, &existing) == 0, (existing.st_mode & S_IFMT) != S_IFREG {
+            StderrLog.write("refusing to write non-regular sessions.json")
+            return
+        }
+        let temporary = directory.appendingPathComponent("sessions.json.\(getpid()).\(UUID().uuidString).tmp").path
+        let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            StderrLog.write("failed to open temp sessions.json errno=\(errno)")
+            return
+        }
+        var closed = false
+        defer {
+            if !closed { close(fd) }
+        }
+        guard fchmod(fd, 0o600) == 0,
+              BridgeLogStore.writeAll(fd: fd, data: data),
+              fsync(fd) == 0 else {
+            let err = errno
+            unlink(temporary)
+            StderrLog.write("failed to write temp sessions.json errno=\(err)")
+            return
+        }
+        var writtenStat = stat()
+        let gotStat = (fstat(fd, &writtenStat) == 0)
+        close(fd)
+        closed = true
+
+        guard rename(temporary, destination) == 0 else {
+            let err = errno
+            unlink(temporary)
+            StderrLog.write("failed to replace sessions.json errno=\(err)")
+            return
+        }
+        lastParseFailureFingerprint = nil
+        lastLoadedState = gotStat ? .present(FileFingerprint(stat: writtenStat)) : nil
     }
 }
 
