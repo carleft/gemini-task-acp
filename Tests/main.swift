@@ -38,6 +38,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("ModelPickerCache", { try ModelPickerCacheTests().runAll() }),
     ("EnvironmentReportVersion", { try EnvironmentReportVersionTests().runAll() }),
     ("BridgeLog", { try BridgeLogTests().runAll() }),
+    ("BugreportAndDrift", { try BugreportAndDriftTests().runAll() }),
 ]
 
 private func writeStderr(_ text: String) {

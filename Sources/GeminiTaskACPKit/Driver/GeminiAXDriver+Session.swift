@@ -184,12 +184,18 @@ extension LiveGeminiAXDriver {
         let geminiURL = GeminiAX.resolvedAppURL()
         report.geminiInstalled = FileManager.default.fileExists(atPath: geminiURL.path)
         if report.geminiInstalled {
+            let info = Bundle(url: geminiURL)?.infoDictionary
             report.geminiVersion = RuntimeConfig.cleaned(
-                Bundle(url: geminiURL)?.infoDictionary?["CFBundleShortVersionString"] as? String
+                info?["CFBundleShortVersionString"] as? String
+            )
+            report.geminiBundleVersion = RuntimeConfig.cleaned(
+                info?["CFBundleVersion"] as? String
             )
         }
         report.screenLocked = isScreenLocked()
         report.displayAsleep = isDisplayAsleep()
+        report.binarySignature = CodeSignatureProbe.currentProcess()
+        report.axLockStatus = axProcessLock.inspectStatus()
         report.alias = location.alias
         report.aliasSource = location.aliasSource
         report.storePath = location.path
@@ -219,8 +225,13 @@ extension LiveGeminiAXDriver {
             if signInScreenVisible(application: application, window: window) {
                 report.geminiSignedIn = false
                 report.notes.append("Gemini is not signed in. Sign in to Gemini.app before dispatching tasks.")
-            } else if cachedComposer(in: window) != nil {
-                report.geminiSignedIn = true
+            } else {
+                let fingerprint = captureAXControlFingerprint(in: window)
+                report.axControlFingerprint = fingerprint
+                if fingerprint.composer {
+                    report.geminiSignedIn = true
+                    report.taskMode = fingerprint.taskModeComposer || fingerprint.folderButton
+                }
             }
         } else if case .signedOut = authStatus {
             report.geminiSignedIn = false
@@ -241,6 +252,104 @@ extension LiveGeminiAXDriver {
             report.notes.append("No parent directories are authorized for the current account. The first turn will still include the Working Directory, and Gemini will prompt for folder access as needed.")
         }
         return report
+    }
+
+    /// Read-only boolean existence summary of key Gemini.app AX controls for drift detection.
+    /// Searches the composer container first, avoids crawling message scroll areas, and never
+    /// clicks, focuses, modifies UI state, or scrapes reply text.
+    func captureAXControlFingerprint(in window: AXUIElement) -> AXControlFingerprint {
+        let content = cachedContentContainer(in: window)
+        let composer = cachedComposer(in: window)
+        let hasComposer = composer != nil
+        let isTaskComposer = composer.map {
+            GeminiUICatalog.isTaskModeComposer(axString($0, kAXDescriptionAttribute))
+        } ?? false
+        let hasFolder = folderButton(window) != nil || removeFolderButton(window) != nil
+
+        // Prefer the small composerContainer (populated by cachedComposer) before bounded content fallback.
+        let composerContainer = cache.composerContainer
+        let hasStopInContainer = composerContainer.flatMap { findStopButton(in: $0, maxDepth: 6) } != nil
+        let hasSendInContainer = composerContainer.flatMap { findSendButton(in: $0, maxDepth: 6) } != nil
+        let hasStop = hasStopInContainer || (!hasSendInContainer && findStopButton(in: content, maxDepth: 18) != nil)
+        let hasSend = hasSendInContainer || (!hasStop && findSendButton(in: content, maxDepth: 18) != nil)
+
+        let hasModel = modelButton(window) != nil
+        let sidebar = cachedSidebarContainer(in: window)
+        let hasSidebar = sidebar != nil
+        let hasConsent = probeConsentCardPresenceFast(in: window, content: content, sidebar: sidebar)
+        return AXControlFingerprint(
+            composer: hasComposer,
+            taskModeComposer: isTaskComposer,
+            sendButton: hasSend,
+            stopButton: hasStop,
+            modelSelector: hasModel,
+            sidebar: hasSidebar,
+            folderButton: hasFolder,
+            consentCard: hasConsent
+        )
+    }
+
+    /// Lightweight, node-budgeted check for an active consent card or decision sheet without
+    /// crawling message scroll areas or scraping reply text.
+    private func probeConsentCardPresenceFast(
+        in window: AXUIElement,
+        content: AXUIElement,
+        sidebar: AXUIElement?
+    ) -> Bool {
+        // 1. Check sheet/dialog overlays directly under the window (shallow, bounded).
+        for child in axChildren(window) {
+            let role = axString(child, kAXRoleAttribute)
+            if role == "AXSheet" || role == "AXDialog" {
+                if hasConsentDecisionButtonsFast(in: child, maxDepth: 6, budget: 80) {
+                    return true
+                }
+            }
+        }
+        // 2. Bounded scan under content skipping sidebar and scroll-area message lists.
+        return hasConsentDecisionButtonsFast(
+            in: content,
+            skip: sidebar,
+            maxDepth: 10,
+            budget: 250
+        )
+    }
+
+    private func hasConsentDecisionButtonsFast(
+        in root: AXUIElement,
+        skip: AXUIElement? = nil,
+        maxDepth: Int,
+        budget: Int
+    ) -> Bool {
+        var remaining = budget
+        var sawAllow = false
+        var sawDeny = false
+        var stack: [(element: AXUIElement, depth: Int)] = [(root, 0)]
+        while let current = stack.popLast(), remaining > 0 {
+            remaining -= 1
+            if let skip, axSame(current.element, skip) { continue }
+            let role = axString(current.element, kAXRoleAttribute)
+            if role == "AXOutline" || role == "AXRow" || role == "AXMenu" || role == "AXMenuBar" {
+                continue
+            }
+            if role == "AXButton" {
+                let id = axString(current.element, "AXIdentifier")
+                let title = axString(current.element, kAXTitleAttribute)
+                let desc = axString(current.element, kAXDescriptionAttribute)
+                if GeminiUICatalog.isAllow(id: id, title: title, description: desc) {
+                    sawAllow = true
+                } else if GeminiUICatalog.isDeny(id: id, title: title, description: desc) {
+                    sawDeny = true
+                }
+                if sawAllow && sawDeny { return true }
+                continue
+            }
+            if current.depth < maxDepth {
+                for child in axChildren(current.element) {
+                    stack.append((child, current.depth + 1))
+                }
+            }
+        }
+        return false
     }
 
     func readableStore(_ path: String, into report: inout EnvironmentReport) -> Bool {

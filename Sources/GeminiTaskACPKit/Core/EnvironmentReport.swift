@@ -35,15 +35,46 @@ struct ReportSection: Equatable {
     var rows: [ReportRow]
 }
 
+/// Boolean-only existence summary of key Gemini.app AX controls for drift detection.
+/// Never captures reply text, prompts, titles, or user content.
+struct AXControlFingerprint: Equatable {
+    var composer: Bool = false
+    var taskModeComposer: Bool = false
+    var sendButton: Bool = false
+    var stopButton: Bool = false
+    var modelSelector: Bool = false
+    var sidebar: Bool = false
+    var folderButton: Bool = false
+    var consentCard: Bool = false
+
+    func jsonObject() -> [String: Any] {
+        [
+            "composer": composer,
+            "taskModeComposer": taskModeComposer,
+            "sendButton": sendButton,
+            "stopButton": stopButton,
+            "modelSelector": modelSelector,
+            "sidebar": sidebar,
+            "folderButton": folderButton,
+            "consentCard": consentCard,
+        ]
+    }
+}
+
 struct EnvironmentReport: Equatable {
     var accessibilityTrusted = false
     var geminiInstalled = false
     var geminiVersion: String? = nil
+    var geminiBundleVersion: String? = nil
     var geminiRunning = false
     var mainWindow = false
+    var taskMode: Bool? = nil
     var geminiSignedIn: Bool?
     var screenLocked = false
     var displayAsleep = false
+    var binarySignature: CodeSignatureInfo? = nil
+    var axLockStatus: AXLockStatus? = nil
+    var axControlFingerprint: AXControlFingerprint? = nil
     var alias: String?
     var aliasSource = ""
     var storePath = ""
@@ -55,6 +86,14 @@ struct EnvironmentReport: Equatable {
     var replySourceMode: String = "db"
     var decryptCheck: DecryptCheckReport? = nil
     var sessionCleanup: SessionCleanupReport? = nil
+
+    var geminiVersionCompatibility: GeminiVersionCompatibility {
+        guard geminiInstalled else { return .unknown }
+        return GeminiCompatibilityBaseline.evaluate(
+            version: geminiVersion,
+            bundleVersion: geminiBundleVersion
+        )
+    }
 
     var ready: Bool {
         accessibilityTrusted && geminiInstalled && geminiRunning && mainWindow
@@ -71,11 +110,18 @@ struct EnvironmentReport: Equatable {
             "accessibilityTrusted": accessibilityTrusted,
             "geminiInstalled": geminiInstalled,
             "geminiVersion": geminiVersion ?? NSNull(),
+            "geminiBundleVersion": geminiBundleVersion ?? NSNull(),
+            "geminiVersionCompatibility": geminiVersionCompatibility.rawValue,
+            "geminiVerifiedBaseline": GeminiCompatibilityBaseline.verifiedRangeLabel,
             "geminiRunning": geminiRunning,
             "mainWindow": mainWindow,
+            "taskMode": taskMode ?? NSNull(),
             "geminiSignedIn": geminiSignedIn ?? NSNull(),
             "screenLocked": screenLocked,
             "displayAsleep": displayAsleep,
+            "binarySignature": binarySignature?.jsonObject() ?? NSNull(),
+            "axLockStatus": axLockStatus?.jsonObject() ?? NSNull(),
+            "axControlFingerprint": axControlFingerprint?.jsonObject() ?? NSNull(),
             "alias": alias ?? NSNull(),
             "aliasSource": aliasSource,
             "storePath": storePath,
@@ -130,7 +176,7 @@ struct EnvironmentReport: Equatable {
     }
 
     func sections(locale: AppLocale = L10n.current) -> [ReportSection] {
-        let runtimeRows: [ReportRow] = [
+        var runtimeRows: [ReportRow] = [
             ReportRow(
                 label: L10n.pick(locale, en: "accessibility", zh: "辅助功能"),
                 status: accessibilityTrusted ? "PASS" : "FAIL",
@@ -150,6 +196,11 @@ struct EnvironmentReport: Equatable {
                     }()
                     : L10n.pick(locale, en: "not installed", zh: "未安装")
             ),
+        ]
+        if let driftRow = versionBaselineRow(locale: locale) {
+            runtimeRows.append(driftRow)
+        }
+        runtimeRows.append(contentsOf: [
             ReportRow(
                 label: L10n.pick(locale, en: "gemini process", zh: "Gemini 进程"),
                 status: geminiRunning ? "PASS" : "FAIL",
@@ -164,6 +215,11 @@ struct EnvironmentReport: Equatable {
                     ? L10n.pick(locale, en: "readable", zh: "可读")
                     : L10n.pick(locale, en: "unavailable", zh: "不可用")
             ),
+        ])
+        if let taskModeRow = taskModeRow(locale: locale) {
+            runtimeRows.append(taskModeRow)
+        }
+        runtimeRows.append(contentsOf: [
             signedInRow(locale: locale),
             ReportRow(
                 label: L10n.pick(locale, en: "screen lock", zh: "锁屏状态"),
@@ -179,7 +235,13 @@ struct EnvironmentReport: Equatable {
                     ? L10n.pick(locale, en: "asleep", zh: "已休眠")
                     : L10n.pick(locale, en: "awake", zh: "已唤醒")
             ),
-        ]
+        ])
+        if let signatureRow = binarySignatureRow(locale: locale) {
+            runtimeRows.append(signatureRow)
+        }
+        if let lockRow = axLockStatusRow(locale: locale) {
+            runtimeRows.append(lockRow)
+        }
         let unknown = L10n.pick(locale, en: "unknown", zh: "未知")
         let aliasDetail: String
         if let alias {
@@ -336,6 +398,145 @@ struct EnvironmentReport: Equatable {
             return ReportRow(label: label, status: "INFO", detail: L10n.pick(locale, en: "unknown", zh: "未知"))
         }
     }
+
+    private func versionBaselineRow(locale: AppLocale) -> ReportRow? {
+        guard geminiInstalled else { return nil }
+        let baseline = GeminiCompatibilityBaseline.verifiedRangeLabel
+        let label = L10n.pick(locale, en: "version baseline", zh: "版本基线")
+        switch geminiVersionCompatibility {
+        case .verified:
+            return ReportRow(
+                label: label,
+                status: "PASS",
+                detail: L10n.pick(
+                    locale,
+                    en: "verified (\(baseline))",
+                    zh: "已验证兼容 (\(baseline))"
+                )
+            )
+        case .newer:
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(
+                    locale,
+                    en: "newer than verified baseline (\(baseline)); if replies or UI controls break, run `\(Product.name) bugreport`",
+                    zh: "高于已验证基线 (\(baseline))；若回复或控件异常，请运行 `\(Product.name) bugreport`"
+                )
+            )
+        case .older:
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(
+                    locale,
+                    en: "older than verified baseline (\(baseline)); consider updating Gemini.app",
+                    zh: "低于已验证基线 (\(baseline))；建议更新 Gemini.app"
+                )
+            )
+        case .unknown:
+            return nil
+        }
+    }
+
+    private func taskModeRow(locale: AppLocale) -> ReportRow? {
+        guard let taskMode else { return nil }
+        let label = L10n.pick(locale, en: "task mode", zh: "任务模式")
+        if taskMode {
+            return ReportRow(
+                label: label,
+                status: "PASS",
+                detail: L10n.pick(locale, en: "active", zh: "已开启")
+            )
+        }
+        return ReportRow(
+            label: label,
+            status: "WARN",
+            detail: L10n.pick(
+                locale,
+                en: "not active (switch Gemini.app to Task mode)",
+                zh: "未开启（请在 Gemini.app 切换到任务模式）"
+            )
+        )
+    }
+
+    private func binarySignatureRow(locale: AppLocale) -> ReportRow? {
+        guard let sig = binarySignature else { return nil }
+        let label = L10n.pick(locale, en: "binary signature", zh: "程序签名")
+        switch sig.status {
+        case .signed:
+            let who = sig.authority ?? sig.teamIdentifier ?? sig.identifier ?? "signed"
+            return ReportRow(
+                label: label,
+                status: "PASS",
+                detail: L10n.pick(locale, en: "signed (\(who))", zh: "已固定签名 (\(who))")
+            )
+        case .selfSigned:
+            let who = sig.authority ?? "self-signed"
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(
+                    locale,
+                    en: "self-signed without TeamIdentifier (\(who); Keychain may re-prompt after rebuilds)",
+                    zh: "自签名证书且无 TeamIdentifier (\(who)；重编译后可能重新触发钥匙串弹窗)"
+                )
+            )
+        case .adhoc:
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(
+                    locale,
+                    en: "ad-hoc (upgrades or rebuilds may re-trigger Keychain prompts)",
+                    zh: "临时签名 (ad-hoc；升级或重编译后可能重新触发钥匙串弹窗)"
+                )
+            )
+        case .unsigned:
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(locale, en: "unsigned", zh: "未签名")
+            )
+        case .unknown:
+            return ReportRow(
+                label: label,
+                status: "INFO",
+                detail: L10n.pick(locale, en: "unknown", zh: "未知")
+            )
+        }
+    }
+
+    private func axLockStatusRow(locale: AppLocale) -> ReportRow? {
+        guard let lock = axLockStatus else { return nil }
+        let label = L10n.pick(locale, en: "ax-ui lock", zh: "AX 操作锁")
+        switch lock.state {
+        case "idle":
+            return ReportRow(
+                label: label,
+                status: "PASS",
+                detail: L10n.pick(locale, en: "idle", zh: "空闲")
+            )
+        case "busy":
+            let pidText = lock.holderPID.map { "pid=\($0)" } ?? "pid=?"
+            let opText = lock.holderOp.map { " op=\($0)" } ?? ""
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(
+                    locale,
+                    en: "held by another bridge (\(pidText)\(opText))",
+                    zh: "正被另一桥接实例占用 (\(pidText)\(opText))"
+                )
+            )
+        default:
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(locale, en: "unreadable", zh: "无法读取")
+            )
+        }
+    }
 }
 
 struct SessionCleanupReport: Equatable {
@@ -417,6 +618,9 @@ struct DecryptCheckReport: Equatable {
     var hasElicitationsBlock: Bool? = nil
     var goalStatus: String? = nil
     var modelName: String? = nil
+    var topLevelFieldNumbers: [UInt64] = []
+    var unknownTopLevelFields: [UInt64] = []
+    var unhandledMessageTreeFields: [String] = []
 
     func jsonObject() -> [String: Any] {
         var varints: [String: Any] = [:]
@@ -438,6 +642,9 @@ struct DecryptCheckReport: Equatable {
             "textChars": textChars.map { NSNumber(value: $0) } ?? NSNull(),
             "activityBlockCount": activityBlockCount.map { NSNumber(value: $0) } ?? NSNull(),
             "topLevelVarints": varints,
+            "topLevelFieldNumbers": topLevelFieldNumbers.map { NSNumber(value: $0) },
+            "unknownTopLevelFields": unknownTopLevelFields.map { NSNumber(value: $0) },
+            "unhandledMessageTreeFields": unhandledMessageTreeFields,
             "completionSignal": completionSignal ?? NSNull(),
             "completenessState": completenessState ?? NSNull(),
             "segmentType": segmentType ?? NSNull(),
@@ -484,6 +691,20 @@ struct DecryptCheckReport: Equatable {
         ]
         if let modelName, !modelName.isEmpty {
             rows.append(ReportRow(label: L10n.pick(locale, en: "model", zh: "模型"), status: "INFO", detail: modelName))
+        }
+        if !unknownTopLevelFields.isEmpty || !unhandledMessageTreeFields.isEmpty {
+            var driftParts: [String] = []
+            if !unknownTopLevelFields.isEmpty {
+                driftParts.append("top=[\(unknownTopLevelFields.map(String.init).joined(separator: ","))]")
+            }
+            if !unhandledMessageTreeFields.isEmpty {
+                driftParts.append("f19=[\(unhandledMessageTreeFields.joined(separator: ","))]")
+            }
+            rows.append(ReportRow(
+                label: L10n.pick(locale, en: "proto drift", zh: "协议字段漂移"),
+                status: "WARN",
+                detail: driftParts.joined(separator: " ")
+            ))
         }
         if let error, !error.isEmpty, ok {
             rows.append(ReportRow(label: L10n.pick(locale, en: "error", zh: "错误"), status: "WARN", detail: error))

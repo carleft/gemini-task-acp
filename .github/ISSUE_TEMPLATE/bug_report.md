@@ -9,7 +9,7 @@ assignees: ""
 > **PRIVACY WARNING — Read before submitting:**
 > - **Never paste chat content, prompts, or decrypted replies** into a public issue.
 > - **Do not enable `TurnTrace` content logging** (`GEMINI_TASK_ACP_TRACE_CONTENT=1` or `trace-content.enabled`) for logs you share here.
-> - **Redact** local usernames, workspace paths, tokens, and Keychain details.
+> - **Use `gemini-task-acp bugreport`** (which automatically excludes traces, `sessions.json`, media, Keychain secrets, and chat plaintext, and redacts your username/paths).
 > - **Security vulnerabilities** must be reported privately per [`SECURITY.md`](https://github.com/carleft/gemini-task-acp/blob/main/SECURITY.md), not in public issues.
 
 ## Description
@@ -22,14 +22,17 @@ assignees: ""
 2.
 3.
 
-## Environment
+## Diagnostic Bundle (Recommended)
 
-- macOS version:
-- `gemini-task-acp --version`:
-- `Gemini.app` version:
+Run the command below and drag-and-drop the generated `.zip` file here (add `--check-decrypt` only if the issue involves missing/empty replies or protobuf drift):
+
+```sh
+gemini-task-acp bugreport
+```
+
+<!-- If you prefer not to attach a zip, run `gemini-task-acp doctor --json` (redacted) instead. -->
+
+## Client Info
+
 - Client (e.g., T3 Code, Zed, Neovim) and version:
 - Installed via (`npm i -g`, `npx`, local build):
-
-## Diagnostics (metadata only, redacted)
-
-<!-- Paste output of `gemini-task-acp doctor --json` and any relevant metadata-only snippet from `~/.config/gemini-task-acp/last-turn.log`. -->

@@ -6,7 +6,7 @@ Encyclopedia-grade, read-only reference for the local storage of the macOS `Gemi
 
 | Item | Value |
 | --- | --- |
-| Target | `Gemini.app` `1.159.4.1815` (launcher `1.159.04.0`; cached updater payload `1.159.5.1849`) |
+| Target | `Gemini.app` `1.159.4.1815` – `1.159.5.1849` (verified baseline in `GeminiCompatibilityBaseline.swift`; launcher `1.159.04.0`) |
 | Primary store | `~/Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/ChatInfo2.store` |
 | Access mode | SQLite opened read-only (`mode=ro`, `PRAGMA query_only=ON`); no writes, no `VACUUM`, no plist writes |
 | Protobuf access | Rows decrypted in memory through the repository's own `ArgoKeystore` + `ArgoCrypt` (`SecItemCopyMatching`, non-interactive) and walked structurally (e.g. `probe-db --pk <N> --dump-proto`); plaintext was never persisted |

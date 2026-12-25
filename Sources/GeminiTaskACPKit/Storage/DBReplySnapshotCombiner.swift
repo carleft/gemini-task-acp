@@ -20,11 +20,13 @@ enum DBReplySnapshotCombiner {
         var followUpSuggestions: DecodedFollowUpSuggestions? = nil
         var documentArtifacts: [DecodedDocumentArtifact] = []
         var webSources: [DecodedWebSource] = []
+        var topLevelFieldSet: Set<UInt64> = []
         var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
         let anyAuthoritativeWebSources = rows.contains {
             !$0.webSourcesFromFallbackOnly && !$0.webSources.isEmpty
         }
         for row in rows {
+            topLevelFieldSet.formUnion(row.topLevelFieldNumbers)
             remyStatusLines.append(contentsOf: row.remyStatusLines)
             remyToolCalls = DecodedMediaSupport.mergeToolCalls(
                 remyToolCalls,
@@ -103,6 +105,8 @@ enum DBReplySnapshotCombiner {
         } else {
             completionSignal = latest.completionSignal
         }
+        let combinedTopLevelFields = topLevelFieldSet.sorted()
+        let combinedUnknownTopLevelFields = ChatMessageProto.unknownTopLevelFields(from: combinedTopLevelFields)
         return DBReplySnapshot(
             markdown: markdown,
             pk: latest.pk,
@@ -146,6 +150,8 @@ enum DBReplySnapshotCombiner {
             followUpSuggestions: followUpSuggestions ?? latest.followUpSuggestions,
             documentArtifacts: documentArtifacts,
             webSources: webSources,
+            topLevelFieldNumbers: combinedTopLevelFields,
+            unknownTopLevelFields: combinedUnknownTopLevelFields,
             unhandledMessageTreeFields: unhandledMessageTreeFields,
             protoTimestamp: latest.protoTimestamp,
             turnPairUserUUID: latest.turnPairUserUUID,

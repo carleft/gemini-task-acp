@@ -16,6 +16,8 @@ public enum GeminiTaskACPCLI {
             return 0
         case "doctor":
             return DoctorCommand.run(Array(args.dropFirst()))
+        case "bugreport":
+            return BugreportCommand.run(Array(args.dropFirst()))
         case "probe-db":
             return ProbeDBCommand.run(Array(args.dropFirst()))
         case "gc-chats":

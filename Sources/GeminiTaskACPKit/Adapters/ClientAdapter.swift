@@ -122,6 +122,12 @@ enum ClientAdapterRegistry {
         return names.allSatisfy(isGenericClient)
     }
 
+    /// Non-sensitive adapter-specific environment variable names allowed in `bugreport` manifests.
+    /// Kept inside `Adapters/` so client-specific env names never leak into `Support/`.
+    static let safeDiagnosticEnvironmentKeys: [String] = [
+        "GEMINI_TASK_ACP_T3_PROMPT_MODE",
+    ]
+
     /// `generic` or `t3` when the process asked for a specific adapter. Anything else is ignored.
     static func explicitOverride(environment: [String: String]) -> String? {
         guard let raw = RuntimeConfig.cleaned(environment[overrideKey])?.lowercased() else { return nil }
