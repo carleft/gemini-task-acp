@@ -209,6 +209,15 @@ extension LiveGeminiAXDriver {
             report.notes.append("\(geminiURL.path) was not found. \(Product.name) will not launch it.")
         }
         guard let app = GeminiAX.runningApplication() else {
+            if report.geminiInstalled,
+               let langInfo = GeminiUILanguage.detect(
+                   appURL: geminiURL,
+                   bundleID: GeminiAX.bundleID,
+                   axPreferredLanguage: nil
+               ) {
+                report.geminiUILanguage = langInfo.language
+                report.geminiUILanguageSource = langInfo.source
+            }
             report.notes.append("Gemini.app is not running.")
             if case .signedOut = authStatus {
                 report.geminiSignedIn = false
@@ -220,6 +229,17 @@ extension LiveGeminiAXDriver {
         }
         report.geminiRunning = true
         let application = GeminiAX.applicationElement(pid: app.processIdentifier)
+        if report.geminiInstalled {
+            let axLang = report.accessibilityTrusted ? axString(application, "AXPreferredLanguage") : nil
+            if let langInfo = GeminiUILanguage.detect(
+                appURL: geminiURL,
+                bundleID: GeminiAX.bundleID,
+                axPreferredLanguage: axLang
+            ) {
+                report.geminiUILanguage = langInfo.language
+                report.geminiUILanguageSource = langInfo.source
+            }
+        }
         if let window = GeminiAX.mainWindow(in: application) {
             report.mainWindow = true
             report.model = RuntimeConfig.cleaned(readModelName(window: window))
@@ -520,12 +540,14 @@ extension LiveGeminiAXDriver {
         }), axPress(button) == .success {
             triggered = true
         }
-        if !triggered, let menuBar = axAttr(application, kAXMenuBarAttribute) {
-            let bar = menuBar as! AXUIElement
-            if let item = axFind(bar, maxDepth: 4, where: { GeminiUICatalog.isNewChatLabel(axString($0, kAXTitleAttribute)) }),
-               axPress(item) == .success {
-                triggered = true
-            }
+        if !triggered, let item = axFindTopLevelMenuItem(in: application, matching: { info in
+            GeminiUICatalog.isNewChatMenuItem(
+                title: info.title,
+                cmdChar: info.cmdChar,
+                cmdModifiers: info.cmdModifiers
+            )
+        }), axPress(item) == .success {
+            triggered = true
         }
         guard triggered else { throw DriverError(message: "Could not find \"New Chat\"", kind: .newChatNotFound) }
         cache.clearConversationRefs()
@@ -657,10 +679,12 @@ extension LiveGeminiAXDriver {
         }
     }
     func nextModelMenuItem(application: AXUIElement) -> AXUIElement? {
-        guard let menuBar = axAttr(application, kAXMenuBarAttribute) else { return nil }
-        let bar = menuBar as! AXUIElement
-        return axFind(bar, maxDepth: 6, where: {
-            GeminiUICatalog.isNextModelTitle(axString($0, kAXTitleAttribute))
+        axFindTopLevelMenuItem(in: application, matching: { info in
+            GeminiUICatalog.isNextModelMenuItem(
+                title: info.title,
+                cmdChar: info.cmdChar,
+                cmdModifiers: info.cmdModifiers
+            )
         })
     }
     func selectModelIfNeeded(application: AXUIElement, window: AXUIElement, target: String) throws {

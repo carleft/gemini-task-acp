@@ -34,8 +34,14 @@ function minimalEnv(home, extraPath, extraEnv = {}) {
   const env = {
     PATH: extraPath ? `${extraPath}:/usr/bin:/bin` : "/usr/bin:/bin",
     HOME: home,
+    // Keep non-U2 tests hermetic so they never spawn a host-installed binary.
+    GEMINI_TASK_ACP_BIN: "/nonexistent/gemini-task-acp",
   };
-  return { ...env, ...extraEnv };
+  const merged = { ...env, ...extraEnv };
+  if (merged.GEMINI_TASK_ACP_BIN === undefined) {
+    delete merged.GEMINI_TASK_ACP_BIN;
+  }
+  return merged;
 }
 
 function runNode(script, args, env, timeout = 30000) {
@@ -459,6 +465,7 @@ test("--help prints usage and exits 0", (t) => {
     assert.match(res.stdout, /setup t3/);
     assert.match(res.stdout, /--mode auto\|rpc\|file/);
     assert.match(res.stdout, /--no-restart/);
+    assert.match(res.stdout, /--no-check/);
     assert.match(res.stdout, /--dry-run/);
     assert.match(res.stdout, /--instance-id/);
     assert.match(res.stdout, /--display-name/);
@@ -1501,5 +1508,305 @@ test(
     assert.equal(nullSettings.status, 1);
     assert.match(nullSettings.stderr, /no providerInstances found/);
     assert.equal(ctx.mock.state.requests.length, 0);
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Post-setup read-only doctor quick readiness check (U2)
+// ---------------------------------------------------------------------------
+
+function makeDoctorStub(dir, { report, exitCode = 0, rawStdout = null, logPath = null }) {
+  const stubPath = path.join(dir, "doctor-stub");
+  const script = `#!${process.execPath}
+const fs = require("fs");
+const args = process.argv.slice(2);
+${logPath ? `fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, keychainInteraction: process.env.GEMINI_TASK_ACP_KEYCHAIN_INTERACTION || null }) + "\\n");` : ""}
+${
+  rawStdout !== null
+    ? `process.stdout.write(${JSON.stringify(rawStdout)});`
+    : `process.stdout.write(${JSON.stringify(JSON.stringify(report) + "\n")});`
+}
+process.exit(${exitCode});
+`;
+  fs.writeFileSync(stubPath, script, { mode: 0o755 });
+  return stubPath;
+}
+
+test("file mode runs read-only doctor --json and prints ready summary", async (t) => {
+  const tmp = makeTmp(t);
+  const baseDir = path.join(tmp, ".t3");
+  const port = await getClosedPort();
+  const logPath = path.join(tmp, "doctor.log");
+  const doctorStub = makeDoctorStub(tmp, {
+    logPath,
+    report: {
+      ok: true,
+      ready: true,
+      accessibilityTrusted: true,
+      geminiInstalled: true,
+      geminiVersion: "1.159.5.1849",
+      geminiVersionCompatibility: "verified",
+      geminiVerifiedBaseline: "1.159.4.1815...1.159.5.1849",
+      geminiUILanguage: "en",
+      geminiUILanguageSupport: "supported",
+      geminiRunning: true,
+      mainWindow: true,
+      taskMode: true,
+      geminiSignedIn: true,
+      screenLocked: false,
+      displayAsleep: false,
+      storeReadable: true,
+    },
+  });
+
+  const res = runNode(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: doctorStub }),
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /Quick readiness check \(read-only\):/);
+  assert.match(res.stdout, /\[ok\] Accessibility: granted/);
+  assert.match(res.stdout, /\[ok\] Gemini\.app: running, signed in, Task mode, v1\.159\.5\.1849/);
+  assert.match(res.stdout, /\[ok\] Local DB: ChatInfo2\.store readable/);
+  assert.match(res.stdout, /\[next\] Keychain \(not probed here\):.*doctor --check-decrypt.*Gemini Safe Storage/);
+
+  const invocations = fs
+    .readFileSync(logPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(invocations, [{ args: ["doctor", "--json"], keychainInteraction: "0" }]);
+});
+
+test("file mode surfaces missing permissions, Task mode, and unsupported UI language hints", async (t) => {
+  const tmp = makeTmp(t);
+  const baseDir = path.join(tmp, ".t3");
+  const port = await getClosedPort();
+  const doctorStub = makeDoctorStub(tmp, {
+    report: {
+      ok: false,
+      ready: false,
+      accessibilityTrusted: false,
+      geminiInstalled: true,
+      geminiVersion: "1.160.0.1900",
+      geminiVersionCompatibility: "newer",
+      geminiVerifiedBaseline: "1.159.4.1815...1.159.5.1849",
+      geminiUILanguage: "ja",
+      geminiUILanguageSupport: "unsupported",
+      geminiRunning: true,
+      mainWindow: true,
+      taskMode: false,
+      geminiSignedIn: true,
+      screenLocked: false,
+      displayAsleep: false,
+      storeReadable: false,
+    },
+  });
+
+  const res = runNode(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: doctorStub }),
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /\[!!\] Accessibility: not granted/);
+  assert.match(res.stdout, /\[warn\] Gemini\.app: running \(not in Task mode\)/);
+  assert.match(res.stdout, /\[!!\] Local DB: ChatInfo2\.store not readable/);
+  assert.match(
+    res.stdout,
+    /\[warn\] Gemini UI language: ja .*defaults write com\.google\.GeminiMacOS AppleLanguages -array en/,
+  );
+  assert.match(res.stdout, /\[warn\] Gemini version: v1\.160\.0\.1900 is newer than verified baseline/);
+  assert.match(res.stdout, /\[next\] Fix the item\(s\) above.*doctor --check-decrypt/);
+});
+
+test("--no-check and --dry-run skip doctor --json, and failing doctor falls back cleanly", async (t) => {
+  const tmp = makeTmp(t);
+  const baseDir = path.join(tmp, ".t3");
+  const port = await getClosedPort();
+  const logPath = path.join(tmp, "doctor.log");
+  const doctorStub = makeDoctorStub(tmp, {
+    logPath,
+    report: { ready: true },
+  });
+
+  const noCheck = runNode(
+    SETUP_SCRIPT,
+    [
+      "--mode",
+      "file",
+      "--base-dir",
+      baseDir,
+      "--port",
+      String(port),
+      "--command-path",
+      COMMAND_PATH,
+      "--no-check",
+    ],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: doctorStub }),
+  );
+  assert.equal(noCheck.status, 0, noCheck.stdout + noCheck.stderr);
+  assert.match(noCheck.stdout, /First-run reminders:/);
+  assert.doesNotMatch(noCheck.stdout, /Quick readiness check/);
+  assert.equal(fs.existsSync(logPath), false, "--no-check must not execute doctor");
+
+  const dryRun = runNode(
+    SETUP_SCRIPT,
+    [
+      "--mode",
+      "file",
+      "--base-dir",
+      baseDir,
+      "--port",
+      String(port),
+      "--command-path",
+      COMMAND_PATH,
+      "--dry-run",
+    ],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: doctorStub }),
+  );
+  assert.equal(dryRun.status, 0, dryRun.stdout + dryRun.stderr);
+  assert.equal(JSON.parse(dryRun.stdout).dryRun, true);
+  assert.equal(fs.existsSync(logPath), false, "--dry-run must not execute doctor");
+
+  const badStub = makeDoctorStub(tmp, { rawStdout: "not-json\n", exitCode: 1 });
+  const fallback = runNode(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: badStub }),
+  );
+  assert.equal(fallback.status, 0, fallback.stdout + fallback.stderr);
+  assert.match(fallback.stdout, /First-run reminders:/);
+  assert.match(fallback.stdout, /Gemini Safe Storage/);
+});
+
+test("ready report with unsupported UI language directs user to fix item above, and bare/npx command paths are not executed from CWD", async (t) => {
+  const tmp = makeTmp(t);
+  const baseDir = path.join(tmp, ".t3");
+  const port = await getClosedPort();
+  const doctorStub = makeDoctorStub(tmp, {
+    report: {
+      ok: true,
+      ready: true,
+      accessibilityTrusted: true,
+      geminiInstalled: true,
+      geminiVersion: "1.159.5.1849",
+      geminiVersionCompatibility: "verified",
+      geminiUILanguage: "zh_TW",
+      geminiUILanguageSupport: "unsupported",
+      geminiRunning: true,
+      mainWindow: true,
+      taskMode: true,
+      geminiSignedIn: true,
+      screenLocked: false,
+      displayAsleep: false,
+      storeReadable: true,
+    },
+  });
+  const warnRes = runNode(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: doctorStub }),
+  );
+  assert.equal(warnRes.status, 0, warnRes.stdout + warnRes.stderr);
+  assert.match(warnRes.stdout, /\[warn\] Gemini UI language: zh_TW/);
+  assert.match(warnRes.stdout, /\[next\] Fix the item\(s\) above/);
+
+  // A bare command name must never execute a same-named file from process.cwd().
+  const cwdMarker = path.join(tmp, "cwd-ran.txt");
+  const fakeCwdBin = path.join(tmp, "gemini-task-acp");
+  fs.writeFileSync(
+    fakeCwdBin,
+    `#!${process.execPath}\nrequire("fs").writeFileSync(${JSON.stringify(cwdMarker)}, "ran");\n`,
+    { mode: 0o755 },
+  );
+  const bareRes = spawnSync(
+    process.execPath,
+    [SETUP_SCRIPT, "--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", "gemini-task-acp"],
+    {
+      encoding: "utf8",
+      cwd: tmp,
+      env: minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: undefined }),
+      timeout: 30000,
+    },
+  );
+  assert.equal(bareRes.status, 0, bareRes.stdout + bareRes.stderr);
+  assert.equal(fs.existsSync(cwdMarker), false, "bare command-path must not run file from CWD");
+
+  // npx command-path must never be executed as doctor, even when it is an executable file.
+  const npxMarker = path.join(tmp, "npx-ran.txt");
+  const fakeNpxBin = path.join(tmp, "npx");
+  fs.writeFileSync(
+    fakeNpxBin,
+    `#!${process.execPath}\nrequire("fs").writeFileSync(${JSON.stringify(npxMarker)}, "ran");\n`,
+    { mode: 0o755 },
+  );
+  const npxRes = runNode(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", fakeNpxBin],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: undefined }),
+  );
+  assert.equal(npxRes.status, 0, npxRes.stdout + npxRes.stderr);
+  assert.equal(fs.existsSync(npxMarker), false, "npx command-path must not be executed as doctor");
+});
+
+test(
+  "rpc mode revokes auth token before running read-only doctor --json",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    const ctx = await setupRpcEnv(t, { initialSettings: {} });
+    const stubDir = makeTmp(t);
+    const revokeSeenPath = path.join(stubDir, "revoke-seen.txt");
+    const doctorStub = path.join(stubDir, "doctor-stub");
+    const doctorReport = {
+      ok: true,
+      ready: true,
+      accessibilityTrusted: true,
+      geminiInstalled: true,
+      geminiRunning: true,
+      mainWindow: true,
+      taskMode: true,
+      geminiSignedIn: true,
+      screenLocked: false,
+      displayAsleep: false,
+      storeReadable: true,
+    };
+    fs.writeFileSync(
+      doctorStub,
+      `#!${process.execPath}
+const fs = require("fs");
+const stubLog = fs.existsSync(${JSON.stringify(ctx.stub.logPath)})
+  ? fs.readFileSync(${JSON.stringify(ctx.stub.logPath)}, "utf8")
+  : "";
+fs.writeFileSync(${JSON.stringify(revokeSeenPath)}, stubLog.includes('"event":"revoke"') ? "revoked" : "not-revoked");
+process.stdout.write(${JSON.stringify(JSON.stringify(doctorReport) + "\n")});
+`,
+      { mode: 0o755 },
+    );
+    const res = await runNodeAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "10",
+      ],
+      { ...ctx.env, GEMINI_TASK_ACP_BIN: doctorStub },
+    );
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(res.stdout, /ACP probe Success/);
+    assert.match(res.stdout, /Quick readiness check \(read-only\):/);
+    assert.match(res.stdout, /\[ok\] Accessibility:/);
+    assert.match(res.stdout, /Gemini Safe Storage/);
+    assert.equal(fs.readFileSync(revokeSeenPath, "utf8"), "revoked");
+    const log = readStubLog(ctx.stub.logPath);
+    assert.ok(log.some((entry) => entry.event === "revoke" && entry.id === ctx.stub.sessionId));
   },
 );

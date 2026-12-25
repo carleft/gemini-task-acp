@@ -66,6 +66,8 @@ struct EnvironmentReport: Equatable {
     var geminiInstalled = false
     var geminiVersion: String? = nil
     var geminiBundleVersion: String? = nil
+    var geminiUILanguage: String? = nil
+    var geminiUILanguageSource: String? = nil
     var geminiRunning = false
     var mainWindow = false
     var taskMode: Bool? = nil
@@ -95,6 +97,11 @@ struct EnvironmentReport: Equatable {
         )
     }
 
+    var geminiUILanguageSupport: GeminiUILanguageSupport {
+        guard geminiInstalled else { return .unknown }
+        return GeminiUILanguage.classify(geminiUILanguage)
+    }
+
     var ready: Bool {
         accessibilityTrusted && geminiInstalled && geminiRunning && mainWindow
             && !screenLocked && !displayAsleep && storeReadable && geminiSignedIn != false
@@ -113,6 +120,9 @@ struct EnvironmentReport: Equatable {
             "geminiBundleVersion": geminiBundleVersion ?? NSNull(),
             "geminiVersionCompatibility": geminiVersionCompatibility.rawValue,
             "geminiVerifiedBaseline": GeminiCompatibilityBaseline.verifiedRangeLabel,
+            "geminiUILanguage": geminiUILanguage ?? NSNull(),
+            "geminiUILanguageSource": geminiUILanguageSource ?? NSNull(),
+            "geminiUILanguageSupport": geminiUILanguageSupport.rawValue,
             "geminiRunning": geminiRunning,
             "mainWindow": mainWindow,
             "taskMode": taskMode ?? NSNull(),
@@ -199,6 +209,9 @@ struct EnvironmentReport: Equatable {
         ]
         if let driftRow = versionBaselineRow(locale: locale) {
             runtimeRows.append(driftRow)
+        }
+        if let langRow = uiLanguageRow(locale: locale) {
+            runtimeRows.append(langRow)
         }
         runtimeRows.append(contentsOf: [
             ReportRow(
@@ -377,6 +390,14 @@ struct EnvironmentReport: Equatable {
                 zh: "请查看上方的解密检查错误。"
             )
         }
+        if geminiUILanguageSupport == .unsupported {
+            let cmd = GeminiUILanguage.overrideEnglishCommand
+            return L10n.pick(
+                locale,
+                en: "switch Gemini.app UI language to English (`\(cmd)`) and restart Gemini.app.",
+                zh: "将 Gemini.app 界面语言切换为英文（`\(cmd)`）并重启 Gemini.app。"
+            )
+        }
         if let sessionCleanup, sessionCleanup.reclaimableTotal > 0 {
             return L10n.pick(
                 locale,
@@ -432,6 +453,32 @@ struct EnvironmentReport: Equatable {
                     locale,
                     en: "older than verified baseline (\(baseline)); consider updating Gemini.app",
                     zh: "低于已验证基线 (\(baseline))；建议更新 Gemini.app"
+                )
+            )
+        case .unknown:
+            return nil
+        }
+    }
+
+    private func uiLanguageRow(locale: AppLocale) -> ReportRow? {
+        guard geminiInstalled, let lang = RuntimeConfig.cleaned(geminiUILanguage) else { return nil }
+        let label = L10n.pick(locale, en: "ui language", zh: "界面语言")
+        switch geminiUILanguageSupport {
+        case .supported:
+            return ReportRow(
+                label: label,
+                status: "PASS",
+                detail: lang
+            )
+        case .unsupported:
+            let cmd = GeminiUILanguage.overrideEnglishCommand
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(
+                    locale,
+                    en: "\(lang) (only en and zh-Hans UI labels are supported; run `\(cmd)` and restart Gemini.app)",
+                    zh: "\(lang)（当前仅支持英文与简体中文界面控件匹配；可运行 `\(cmd)` 并重启 Gemini.app）"
                 )
             )
         case .unknown:

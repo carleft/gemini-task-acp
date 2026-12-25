@@ -38,6 +38,69 @@ private let windowAttributes: CFArray = [
     kAXTitleAttribute,
 ] as CFArray
 
+private let menuItemShortcutAttributes: CFArray = [
+    kAXRoleAttribute,
+    kAXTitleAttribute,
+    kAXMenuItemCmdCharAttribute,
+    kAXMenuItemCmdModifiersAttribute,
+] as CFArray
+
+struct AXMenuItemShortcutInfo {
+    var role: String
+    var title: String
+    var cmdChar: String
+    var cmdModifiers: Int?
+}
+
+func axMenuItemShortcut(_ element: AXUIElement) -> AXMenuItemShortcutInfo {
+    guard let values = axCopyMultiple(element, attributes: menuItemShortcutAttributes),
+          values.count == 4 else {
+        return AXMenuItemShortcutInfo(
+            role: axString(element, kAXRoleAttribute),
+            title: axString(element, kAXTitleAttribute),
+            cmdChar: "",
+            cmdModifiers: nil
+        )
+    }
+    return AXMenuItemShortcutInfo(
+        role: values[0] as? String ?? "",
+        title: values[1] as? String ?? "",
+        cmdChar: values[2] as? String ?? "",
+        cmdModifiers: (values[3] as? NSNumber)?.intValue
+    )
+}
+
+/// Finds a direct top-level menu item (`AXMenuBar` -> `AXMenuBarItem` -> `AXMenu` -> `AXMenuItem`),
+/// skipping the leading Apple menu (index 0) and never descending into nested submenus such as
+/// `Recent Items` or `Services`.
+func axFindTopLevelMenuItem(
+    in application: AXUIElement,
+    deadline: CFAbsoluteTime? = nil,
+    matching predicate: (AXMenuItemShortcutInfo) -> Bool
+) -> AXUIElement? {
+    if let deadline, CFAbsoluteTimeGetCurrent() >= deadline { return nil }
+    guard let menuBar = axAttr(application, kAXMenuBarAttribute) else { return nil }
+    let bar = menuBar as! AXUIElement
+    let barItems = axChildren(bar)
+    guard barItems.count > 1 else { return nil }
+    for barItem in barItems.dropFirst() {
+        if let deadline, CFAbsoluteTimeGetCurrent() >= deadline { return nil }
+        for menu in axChildren(barItem) {
+            if let deadline, CFAbsoluteTimeGetCurrent() >= deadline { return nil }
+            guard axString(menu, kAXRoleAttribute) == "AXMenu" else { continue }
+            for item in axChildren(menu) {
+                if let deadline, CFAbsoluteTimeGetCurrent() >= deadline { return nil }
+                let info = axMenuItemShortcut(item)
+                guard info.role == "AXMenuItem" else { continue }
+                if predicate(info) {
+                    return item
+                }
+            }
+        }
+    }
+    return nil
+}
+
 private func isAXErrorValue(_ object: AnyObject) -> Bool {
     let ref = object as CFTypeRef
     guard CFGetTypeID(ref) == AXValueGetTypeID() else { return false }

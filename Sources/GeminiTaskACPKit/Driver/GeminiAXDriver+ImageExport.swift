@@ -680,8 +680,11 @@ extension LiveGeminiAXDriver {
                 return true
             }
             let folded = (title + " " + description).lowercased()
-            if folded.contains("thumb-up") || folded.contains("thumb-down")
-                || folded.contains("good response") || folded.contains("bad response") {
+            if GeminiUICatalog.isAssistantThumbButton(
+                identifier: identifier,
+                title: title,
+                description: description
+            ) {
                 hasThumb = true
             }
             if GeminiUICatalog.isAuxiliaryCopyLabel(title) || GeminiUICatalog.isAuxiliaryCopyLabel(description) {

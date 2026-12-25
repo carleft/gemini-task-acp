@@ -501,7 +501,6 @@ extension LiveGeminiAXDriver {
         if hasVisibleConversationRow { return false }
         let hasOutline = axFind(window, maxDepth: 10, where: {
             axString($0, kAXRoleAttribute) == "AXOutline"
-                && axString($0, kAXDescriptionAttribute) == "Sidebar"
         }) != nil
         if hasOutline { return false }
         let hasSearch = axFind(window, maxDepth: 10, where: {
@@ -546,27 +545,52 @@ extension LiveGeminiAXDriver {
             return true
         }
         guard !deadlineExpired(deadline) else { return false }
-        return pressMenuItem(
+        if pressMenuItem(
             application: application,
             path: [
                 ["View", "显示"],
                 GeminiUICatalog.sidebarExpandTitles.all,
             ],
             deadline: deadline
-        )
+        ) {
+            return true
+        }
+        guard !deadlineExpired(deadline) else { return false }
+        return pressSidebarToggleMenuShortcut(application: application, expanding: true, deadline: deadline)
     }
 
     func collapseSidebar(application: AXUIElement, window: AXUIElement) -> Bool {
         if let toggle = sidebarToggleButton(in: window), axPress(toggle) == .success {
             return true
         }
-        return pressMenuItem(
+        if pressMenuItem(
             application: application,
             path: [
                 ["View", "显示"],
                 GeminiUICatalog.sidebarCollapseTitles.all,
             ]
-        )
+        ) {
+            return true
+        }
+        return pressSidebarToggleMenuShortcut(application: application, expanding: false, deadline: nil)
+    }
+
+    private func pressSidebarToggleMenuShortcut(
+        application: AXUIElement,
+        expanding: Bool,
+        deadline: CFAbsoluteTime?
+    ) -> Bool {
+        guard !deadlineExpired(deadline) else { return false }
+        guard let item = axFindTopLevelMenuItem(in: application, deadline: deadline, matching: { info in
+            GeminiUICatalog.isSidebarToggleMenuItem(
+                title: info.title,
+                cmdChar: info.cmdChar,
+                cmdModifiers: info.cmdModifiers,
+                expanding: expanding
+            )
+        }) else { return false }
+        guard !deadlineExpired(deadline) else { return false }
+        return axPress(item) == .success
     }
 
     func pressMenuItem(application: AXUIElement, titles: [String]) -> Bool {

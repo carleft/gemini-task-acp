@@ -146,8 +146,8 @@ Use these in order. Any one expanded signal is enough; collapsed is the conjunct
 
 | State | Reliable predicates |
 | --- | --- |
-| **Expanded** | Any visible `sidebar.conversation.<uuid>` button (`frame > 1×1`); **or** `AXOutline` with `AXDescription == "Sidebar"` exists; **or** `sidebar_header_search` exists. (Observed layout also has two `AXSplitGroup` panes ~200–280 pt wide, though `isSidebarCollapsed` does not rely on pane width.) |
-| **Collapsed** | no visible `sidebar.conversation.*` button; **and** no `AXOutline` (`AXDescription == "Sidebar"`); **and** no `sidebar_header_search`; **and** `sidebar_toggle` parent chain includes `AXToolbar`. |
+| **Expanded** | Any visible `sidebar.conversation.<uuid>` button (`frame > 1×1`); **or** any `AXOutline` exists (sidebar is the only outline in the window, language-independent); **or** `sidebar_header_search` exists. (Observed layout also has two `AXSplitGroup` panes ~200–280 pt wide, though `isSidebarCollapsed` does not rely on pane width.) |
+| **Collapsed** | no visible `sidebar.conversation.*` button; **and** no `AXOutline`; **and** no `sidebar_header_search`; **and** `sidebar_toggle` parent chain includes `AXToolbar`. |
 
 `sidebar_toggle` itself stays `AXButton`, identifier `sidebar_toggle`, description `Toggle Sidebar` / `Show Sidebar` / `Hide Sidebar` (ZH: `切换边栏` / `显示边栏` / `隐藏边栏` / `打开/关闭边栏` / `边栏`). Location is the discriminator, not the identifier. `GeminiUICatalog` defines `isSidebarExpandTitle`, `isSidebarCollapseTitle`, and `isSidebarToggleTitle` (including bare `边栏`), wired in `LiveGeminiAXDriver` (`GeminiAXDriver+Sidebar.swift`).
 
@@ -216,11 +216,11 @@ Apple, Edit clipboard, Window tiling, and Help legal items follow system convent
 
 | Goal | First choice | Fallback |
 | --- | --- | --- |
-| New Chat | `File → New Chat` `⇧⌘O` | sidebar `New chat` (structural fallback **unverified**) |
+| New Chat | `File → New Chat` `⇧⌘O` (`isNewChatMenuItem`: localized title or shortcut `AXMenuItemCmdChar="O"` + `AXMenuItemCmdModifiers=1`) | sidebar `New chat` (checked before menu bar) |
 | Agent / Task surface | `File → Agent` `⇧⌘X` | sidebar `Agent` |
 | Chat surface | `View → Switch to Chat` `⌘.` | composer placeholder `Ask Gemini` |
-| Next / previous model | `Edit → Next Model` `⇧⌘]` / `Previous Model` `⇧⌘[` | `tab_stop_model_selector` (structural fallback **unverified**) |
-| Toggle sidebar | `View → Toggle Sidebar` `⌃⌘S` | `sidebar_toggle` (catalog includes `Toggle/Show/Hide Sidebar`, `切换/显示/隐藏边栏`, `打开/关闭边栏`, bare `边栏`; wired in `GeminiAXDriver+Sidebar.swift`) |
+| Next / previous model | `Edit → Next Model` `⇧⌘]` (`isNextModelMenuItem`: localized title or shortcut `AXMenuItemCmdChar="]"` + `AXMenuItemCmdModifiers=1`) / `Previous Model` `⇧⌘[` | `tab_stop_model_selector` |
+| Toggle sidebar | `sidebar_toggle` (`AXIdentifier` first) | `View → Toggle Sidebar` `⌃⌘S` (`isSidebarToggleMenuItem`: localized title or shortcut `AXMenuItemCmdChar="S"` + `AXMenuItemCmdModifiers=4`, rejecting explicit opposite `Hide`/`Show` titles) |
 | Search conversations | `Chats → Search` `⇧⌘F` | `sidebar_header_search` |
 | Find in current chat | `Edit → Find…` `⌘F` | — |
 | Stop generation | composer `stop_button` when present | `isStopButton` exact fallback `Stop` / `停止` / `Stop response` / `停止回答` (never overrides `send_button`; wired in `GeminiAXDriver+ElementCache.swift`) |
@@ -440,7 +440,7 @@ Code blocks:
 - `copy-button` with description `Copy table` copies a table; `Copy response` copies the turn.
 - Flatter snapshot used `code-widget-copy-button` / `code-widget-download-button`.
 
-Footer actions (richer tree): `thumb-up-unselected`, `thumb-down-unselected`, `copy-button`, `Regenerate`, `More actions`. The flatter snapshot used `your_gemini_reply_reaction_thumbs_up` / `your_gemini_reply_reaction_thumbs_down`.
+Footer actions (richer tree): `thumb-up-unselected`, `thumb-down-unselected`, `copy-button`, `Regenerate`, `More actions`. The flatter snapshot used `your_gemini_reply_reaction_thumbs_up` / `your_gemini_reply_reaction_thumbs_down`. `GeminiUICatalog.isAssistantThumbButton` checks `AXIdentifier` (`thumb-up`/`thumb-down`/`thumbs_up`/`thumbs_down`) first before localized labels (`Good response`/`Bad response`/`好评`/`差评`/`答得好`/`答得不好`).
 
 Citations are `AXLink` / `AXTextLink`. Treat link titles as user or third-party content.
 
