@@ -78,6 +78,20 @@ enum ChatMessageProto {
     static let maxThoughtLineChars = 4096
     static let maxThoughtLines = 256
 
+    /// Top-level fields explicitly decoded by `ChatMessageProto.decode`.
+    public static let handledTopLevelFields: Set<UInt64> = [
+        1, 2, 3, 5, 9, 10, 13, 16, 19, 21, 22, 26, 28, 29, 31, 32, 38, 41, 47,
+    ]
+    /// Empirically observed top-level fields documented in `docs/gemini-db-schema.md` (§3.3/§3.4)
+    /// that do not need decoding for ACP output (`f4` attachment envelope, `f25` context pointers,
+    /// `f27` capability flags, `f39` user flag, `f46` constant metadata triple).
+    public static let knownAuxiliaryTopLevelFields: Set<UInt64> = [4, 25, 27, 39, 46]
+    public static let knownTopLevelFields: Set<UInt64> = handledTopLevelFields.union(knownAuxiliaryTopLevelFields)
+
+    static func unknownTopLevelFields(from fieldNumbers: [UInt64]) -> [UInt64] {
+        Array(Set(fieldNumbers).subtracting(knownTopLevelFields)).sorted()
+    }
+
     /// `f19.f1` fields this decoder materializes into structured output.
     public static let handledMessageTreeFields: Set<UInt64> = [2, 13, 21, 24, 52, 61, 62]
     /// Empirically observed `f19.f1` mirrors / non-output blocks from `ChatInfo2.store`.

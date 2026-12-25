@@ -292,6 +292,11 @@ final class ChatMessageDecryptor {
             report.hasElicitationsBlock = snapshot.hasElicitationsBlock
             report.goalStatus = snapshot.goalStatusLabel
             report.modelName = snapshot.modelName
+            report.topLevelFieldNumbers = snapshot.topLevelFieldNumbers
+            report.unknownTopLevelFields = snapshot.unknownTopLevelFields
+            report.unhandledMessageTreeFields = snapshot.unhandledMessageTreeFields.map {
+                "f\($0.fieldNumber):w\($0.wireType):\($0.byteSize)B"
+            }
             report.keystoreState = keystore.status().state
             report.loadedKeyVersions = keystore.status().loadedVersions
             return report
@@ -505,6 +510,7 @@ final class ChatMessageDecryptor {
             documentArtifacts: decoded.documentArtifacts,
             webSources: decoded.webSources,
             webSourcesFromFallbackOnly: decoded.webSourcesFromFallbackOnly,
+            topLevelFieldNumbers: decoded.topLevelFieldNumbers,
             unhandledMessageTreeFields: decoded.unhandledMessageTreeFields,
             protoTimestamp: decoded.timestamp,
             turnPairUserUUID: decoded.turnPairUserUUID,

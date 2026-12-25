@@ -79,6 +79,7 @@ extension L10n {
 
             Commands:
               doctor [--json] [--check-decrypt]   Check Accessibility, Gemini.app, store, and cleanup status
+              bugreport [options]                 Generate a redacted metadata-only diagnostic bundle (.zip)
               gc-chats [--apply] [options]        Preview or clean up expired/orphan Gemini sessions (dry-run by default)
 
             Options:
@@ -99,6 +100,7 @@ extension L10n {
 
             命令:
               doctor [--json] [--check-decrypt]   检查辅助功能、Gemini.app、存储与清理状态
+              bugreport [options]                 生成脱敏的纯元数据诊断包（.zip）
               gc-chats [--apply] [options]        预览或清理过期/孤儿 Gemini 会话（默认仅预览）
 
             选项:
@@ -133,7 +135,7 @@ extension L10n {
         pick(
             locale,
             en: """
-            Usage: \(productName) doctor [--json] [--check-decrypt]
+            Usage: \(productName) doctor [--json] [--check-decrypt] [--bundle [path]]
 
             Check Accessibility, Gemini.app, sign-in, screen lock, display, account,
             ChatInfo2.store, authorized folders, current model, and session cleanup status.
@@ -142,12 +144,13 @@ extension L10n {
             Options:
               --json           Output machine-readable JSON report
               --check-decrypt  Read key and decrypt the latest assistant row (metadata only)
+              --bundle [path]  Generate a redacted metadata-only diagnostic bundle (alias for bugreport)
               -h, --help       Show this help message
 
-            Exit codes: 0 ready (or without --check-decrypt), 1 --check-decrypt failed, 2 invalid arguments.
+            Exit codes: 0 ready (or bundle written with --bundle), 1 --check-decrypt or bundle creation failed, 2 invalid arguments.
             """,
             zh: """
-            用法: \(productName) doctor [--json] [--check-decrypt]
+            用法: \(productName) doctor [--json] [--check-decrypt] [--bundle [path]]
 
             检查辅助功能、Gemini.app、登录状态、锁屏、显示器、账号、
             ChatInfo2.store、已授权目录、当前模型及会话清理状态。
@@ -156,9 +159,10 @@ extension L10n {
             选项:
               --json           输出机器可读的 JSON 报告
               --check-decrypt  读取密钥并解密最新助手消息行（仅输出元数据）
+              --bundle [path]  生成脱敏的纯元数据诊断包（等同于 bugreport）
               -h, --help       显示此帮助信息
 
-            退出码: 0 就绪（或未指定 --check-decrypt）, 1 --check-decrypt 失败, 2 参数无效。
+            退出码: 0 就绪（或 --bundle 诊断包生成成功）, 1 --check-decrypt 或诊断包生成失败, 2 参数无效。
             """
         )
     }
@@ -168,6 +172,14 @@ extension L10n {
             locale,
             en: "unknown argument \(argument)",
             zh: "无法识别的参数 \(argument)"
+        )
+    }
+
+    static func doctorErrorBundlePath(locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "--bundle requires a non-empty path",
+            zh: "--bundle 需要一个非空路径"
         )
     }
 
@@ -452,5 +464,101 @@ extension L10n {
 
     static func probeDBTruncated(_ maxLines: Int, locale: AppLocale = L10n.current) -> String {
         pick(locale, en: "  ... (truncated at \(maxLines) lines)", zh: "  ...（已在 \(maxLines) 行处截断）")
+    }
+
+    // MARK: - bugreport
+
+    static func bugreportHelpText(
+        productName: String,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        pick(
+            locale,
+            en: """
+            Usage: \(productName) bugreport [--out <path>] [--turns <N>] [--check-decrypt] [--dir] [--json]
+
+            Create a redacted, metadata-only diagnostic bundle (.zip by default) suitable for attaching
+            to a GitHub issue. Always excludes traces/, last-trace.jsonl, sessions.json, media/,
+            artifacts/, tmp-input/, Keychain secrets, and all chat plaintext.
+
+            Options:
+              --out <path>     Output archive or directory path (default: ~/.config/\(productName)/bugreports/)
+              --turns <N>      Number of recent metadata-only turns/*.log files to include (0..30, default: 5)
+              --check-decrypt  Include metadata-only decrypt & protobuf field fingerprint (may prompt Keychain)
+              --dir            Output an uncompressed directory instead of a .zip archive
+              --json           Output machine-readable JSON summary
+              -h, --help       Show this help message
+
+            Exit codes: 0 success, 1 bundle creation failure, 2 invalid arguments.
+            """,
+            zh: """
+            用法: \(productName) bugreport [--out <path>] [--turns <N>] [--check-decrypt] [--dir] [--json]
+
+            生成脱敏的纯元数据诊断包（默认输出 .zip），可直接附在 GitHub Issue 中用于排障。
+            强制排除 traces/、last-trace.jsonl、sessions.json、media/、artifacts/、tmp-input/、
+            钥匙串密钥及一切聊天明文内容。
+
+            选项:
+              --out <path>     输出压缩包或目录路径（默认: ~/.config/\(productName)/bugreports/）
+              --turns <N>      包含最近 N 轮纯元数据 turns/*.log（0..30，默认: 5）
+              --check-decrypt  附带纯元数据解密与协议字段指纹（可能触发钥匙串授权）
+              --dir            输出未压缩目录而非 .zip 压缩包
+              --json           输出机器可读的 JSON 摘要
+              -h, --help       显示此帮助信息
+
+            退出码: 0 成功, 1 生成诊断包失败, 2 参数无效。
+            """
+        )
+    }
+
+    static func bugreportErrorOutPath(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "--out requires a non-empty path", zh: "--out 需要一个非空路径")
+    }
+
+    static func bugreportErrorTurnsRange(max: Int, locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "--turns requires an integer between 0 and \(max)",
+            zh: "--turns 需要一个 0 到 \(max) 之间的整数"
+        )
+    }
+
+    static func bugreportErrorUnknownArg(_ argument: String, locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "unrecognized argument \(argument)", zh: "无法识别的参数 \(argument)")
+    }
+
+    static func bugreportSummaryText(
+        productName: String,
+        outputPath: String,
+        format: String,
+        included: [String],
+        excluded: [String],
+        checkDecryptIncluded: Bool,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        let includedList = included.joined(separator: ", ")
+        let excludedList = excluded.joined(separator: ", ")
+        let decryptLabel = checkDecryptIncluded
+            ? pick(locale, en: "included (metadata only)", zh: "已包含（仅元数据）")
+            : pick(locale, en: "skipped (pass --check-decrypt to include proto fingerprint)", zh: "已跳过（传 --check-decrypt 可附带协议指纹）")
+        return pick(
+            locale,
+            en: """
+            \(productName) bugreport (\(format))
+              output:   \(outputPath)
+              included: \(includedList)
+              excluded: \(excludedList)
+              decrypt:  \(decryptLabel)
+              privacy:  Home paths, /Users/<name>, and store aliases were redacted; no chat content or Keychain secrets were included.
+            """,
+            zh: """
+            \(productName) bugreport (\(format))
+              输出路径: \(outputPath)
+              已包含:   \(includedList)
+              已排除:   \(excludedList)
+              解密指纹: \(decryptLabel)
+              隐私说明: 已自动脱敏本机用户名、主目录路径与账号别名；不包含任何聊天正文、对话标题或钥匙串密钥。
+            """
+        )
     }
 }

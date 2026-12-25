@@ -47,6 +47,8 @@ struct DBReplySnapshot: Equatable {
     var followUpSuggestions: DecodedFollowUpSuggestions? = nil
     var documentArtifacts: [DecodedDocumentArtifact] = []
     var webSources: [DecodedWebSource] = []
+    var topLevelFieldNumbers: [UInt64] = []
+    var unknownTopLevelFields: [UInt64] = []
     var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
     var protoTimestamp: UInt64? = nil
     var turnPairUserUUID: String = ""
@@ -154,6 +156,7 @@ struct CachedDecodedRow {
     var documentArtifacts: [DecodedDocumentArtifact] = []
     var webSources: [DecodedWebSource] = []
     var webSourcesFromFallbackOnly: Bool = false
+    var topLevelFieldNumbers: [UInt64] = []
     var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
     var protoTimestamp: UInt64? = nil
     var turnPairUserUUID: String = ""

@@ -39,6 +39,9 @@ struct ProbeDBSample: Equatable {
     var thoughtChars: Int? = nil
     var modelName: String? = nil
     var completionSignal: String? = nil
+    var topLevelFieldNumbers: [UInt64] = []
+    var unknownTopLevelFields: [UInt64] = []
+    var unhandledMessageTreeFields: [String] = []
 
     func jsonObject() -> [String: Any] {
         var varints: [String: Any] = [:]
@@ -60,6 +63,9 @@ struct ProbeDBSample: Equatable {
             "thought19Count": thought19Count.map { NSNumber(value: $0) } ?? NSNull(),
             "thought21Count": thought21Count.map { NSNumber(value: $0) } ?? NSNull(),
             "topLevelVarints": varints,
+            "topLevelFieldNumbers": topLevelFieldNumbers.map { NSNumber(value: $0) },
+            "unknownTopLevelFields": unknownTopLevelFields.map { NSNumber(value: $0) },
+            "unhandledMessageTreeFields": unhandledMessageTreeFields,
             "completenessState": completenessLabel ?? NSNull(),
             "segmentType": segmentLabel ?? NSNull(),
             "wasStopped": wasStopped.map { $0 as Any } ?? NSNull(),
@@ -93,6 +99,12 @@ struct ProbeDBSample: Equatable {
         var line = "sample=\(sample) elapsedMs=\(elapsedMs) pk=\(pk.map(String.init) ?? "-") opt=\(opt.map(String.init) ?? "-") idx=\(messageIndex.map(String.init) ?? "-") bytes=\(byteSize.map(String.init) ?? "-") rows=\(rowCount.map(String.init) ?? "-") cipher=\(cipherBytes.map(String.init) ?? "-") plain=\(plainBytes.map(String.init) ?? "-") chars=\(textChars.map(String.init) ?? "-") act=\(activityBlockCount.map(String.init) ?? "-") t19=\(thought19Count.map(String.init) ?? "-") t21=\(thought21Count.map(String.init) ?? "-") varints=\(varints) comp=\(completenessLabel ?? "-") seg=\(segmentLabel ?? "-") stopped=\(stopped) abort=\(abortReasonLabel ?? "-") deliv=\(deliveryStatusLabel ?? "-") wait=\(wait) consent=\(consent) elicit=\(elicit) goal=\(goalStatusLabel ?? "-") thChars=\(thoughtChars.map(String.init) ?? "-")"
         if let modelName, !modelName.isEmpty {
             line += " model=\(modelName)"
+        }
+        if !unknownTopLevelFields.isEmpty {
+            line += " unkTop=\(unknownTopLevelFields.map(String.init).joined(separator: ","))"
+        }
+        if !unhandledMessageTreeFields.isEmpty {
+            line += " unkF19=\(unhandledMessageTreeFields.joined(separator: ","))"
         }
         if let error, !error.isEmpty {
             line += " error=\(error)"
@@ -432,7 +444,12 @@ enum ProbeDBCommand {
                 goalStatusLabel: snapshot.goalStatusLabel,
                 thoughtChars: snapshot.thoughtChars,
                 modelName: snapshot.modelName,
-                completionSignal: snapshot.completionSignal.label
+                completionSignal: snapshot.completionSignal.label,
+                topLevelFieldNumbers: snapshot.topLevelFieldNumbers,
+                unknownTopLevelFields: snapshot.unknownTopLevelFields,
+                unhandledMessageTreeFields: snapshot.unhandledMessageTreeFields.map {
+                    "f\($0.fieldNumber):w\($0.wireType):\($0.byteSize)B"
+                }
             )
         case .noNewRow:
             return ProbeDBSample(

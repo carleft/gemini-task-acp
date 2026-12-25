@@ -2,8 +2,6 @@ import Darwin
 import Foundation
 
 enum DoctorCommand {
-    private static let knownFlags: Set<String> = ["--json", "--check-decrypt", "--help", "-h"]
-
     private struct Style {
         let colorEnabled: Bool
 
@@ -76,6 +74,8 @@ enum DoctorCommand {
         healthProvider: @escaping () -> EnvironmentReport,
         decryptCheckProvider: @escaping () -> DecryptCheckReport,
         sessionCleanupProvider: (() -> SessionCleanupReport)? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: String = NSHomeDirectory(),
         colorEnabled: Bool = false,
         locale: AppLocale = L10n.current,
         writeStdout: @escaping (Data) -> Void
@@ -84,14 +84,62 @@ enum DoctorCommand {
             writeStdout(Data((helpText(locale: locale) + "\n").utf8))
             return 0
         }
-        for argument in arguments where argument.hasPrefix("-") {
-            if !knownFlags.contains(argument) {
+        var json = false
+        var checkDecrypt = false
+        var bundleMode = false
+        var bundleOutPath: String? = nil
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            if argument == "--json" {
+                json = true
+            } else if argument == "--check-decrypt" {
+                checkDecrypt = true
+            } else if argument == "--bundle" {
+                bundleMode = true
+                if index + 1 < arguments.count && !arguments[index + 1].hasPrefix("-") {
+                    let next = arguments[index + 1]
+                    guard let cleaned = RuntimeConfig.cleaned(next) else {
+                        StderrLog.write(L10n.doctorErrorBundlePath(locale: locale), prefixed: false)
+                        return 2
+                    }
+                    bundleOutPath = cleaned
+                    index += 1
+                }
+            } else if argument.hasPrefix("--bundle=") {
+                bundleMode = true
+                let raw = String(argument.dropFirst("--bundle=".count))
+                guard let cleaned = RuntimeConfig.cleaned(raw) else {
+                    StderrLog.write(L10n.doctorErrorBundlePath(locale: locale), prefixed: false)
+                    return 2
+                }
+                bundleOutPath = cleaned
+            } else {
                 StderrLog.write(L10n.doctorUnknownArgument(argument, locale: locale), prefixed: false)
                 return 2
             }
+            index += 1
         }
-        let json = arguments.contains("--json")
-        let checkDecrypt = arguments.contains("--check-decrypt")
+        if bundleMode {
+            let bundleOptions = BugreportOptions(
+                outPath: bundleOutPath,
+                turnsCount: 5,
+                checkDecrypt: checkDecrypt,
+                outputDirectory: false,
+                json: json,
+                help: false
+            )
+            return BugreportCommand.execute(
+                options: bundleOptions,
+                healthProvider: healthProvider,
+                decryptCheckProvider: decryptCheckProvider,
+                sessionCleanupProvider: sessionCleanupProvider,
+                environment: environment,
+                homeDirectory: homeDirectory,
+                locale: locale,
+                writeStdout: writeStdout
+            )
+        }
         var report = healthProvider()
         if checkDecrypt {
             report.decryptCheck = decryptCheckProvider()

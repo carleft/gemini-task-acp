@@ -1,6 +1,21 @@
 import Darwin
 import Foundation
 
+/// Read-only snapshot of cross-process `ax-ui.lock` contention for `doctor` and `bugreport`.
+struct AXLockStatus: Equatable {
+    var state: String // "idle" | "busy" | "error"
+    var holderPID: Int? = nil
+    var holderOp: String? = nil
+
+    func jsonObject() -> [String: Any] {
+        [
+            "state": state,
+            "holderPID": holderPID ?? NSNull(),
+            "holderOp": holderOp ?? NSNull(),
+        ]
+    }
+}
+
 /// Cross-process advisory lock at `<stateDir>/ax-ui.lock` using `Darwin.flock`.
 /// Serializes logical AX critical sections across concurrent bridge processes while
 /// keeping in-process threads serialized so macOS per-open-fd `flock` never deadlocks.
@@ -167,6 +182,83 @@ final class AXProcessLock {
         default:
             return (acquired, nil)
         }
+    }
+
+    /// Non-blocking, read-only inspection of whether another process (or another thread in this process)
+    /// currently holds `ax-ui.lock`. Never creates the lock file and never blocks.
+    func inspectStatus() -> AXLockStatus {
+        Self.inProcessCondition.lock()
+        let heldInProcess = Self.heldPaths.contains(pathKey)
+        Self.inProcessCondition.unlock()
+        if heldInProcess {
+            let parsed = readDiagnosticPayload()
+            return AXLockStatus(state: "busy", holderPID: parsed.pid ?? Int(getpid()), holderOp: parsed.op)
+        }
+
+        let fd = open(lockURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        if fd < 0 {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR {
+                return AXLockStatus(state: "idle")
+            }
+            return AXLockStatus(state: "error")
+        }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return AXLockStatus(state: "error")
+        }
+
+        var flockResult: Int32 = -1
+        while true {
+            flockResult = flock(fd, LOCK_SH | LOCK_NB)
+            if flockResult == 0 || errno != EINTR { break }
+        }
+        if flockResult == 0 {
+            _ = flock(fd, LOCK_UN)
+            return AXLockStatus(state: "idle")
+        }
+        let err = errno
+        if err == EWOULDBLOCK || err == EAGAIN {
+            let parsed = parseDiagnosticPayload(from: fd)
+            return AXLockStatus(state: "busy", holderPID: parsed.pid, holderOp: parsed.op)
+        }
+        return AXLockStatus(state: "error")
+    }
+
+    private func readDiagnosticPayload() -> (pid: Int?, op: String?) {
+        let fd = open(lockURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return (nil, nil) }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return (nil, nil) }
+        return parseDiagnosticPayload(from: fd)
+    }
+
+    private func parseDiagnosticPayload(from fd: Int32) -> (pid: Int?, op: String?) {
+        var buf = [UInt8](repeating: 0, count: 256)
+        var n: Int = -1
+        while true {
+            n = pread(fd, &buf, buf.count, 0)
+            if n >= 0 || errno != EINTR { break }
+        }
+        guard n > 0, let text = String(bytes: buf.prefix(n), encoding: .utf8) else {
+            return (nil, nil)
+        }
+        var pid: Int?
+        var op: String?
+        for token in text.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\r" || $0 == "\t" }) {
+            let parts = token.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            if parts[0] == "pid" {
+                pid = Int(parts[1])
+            } else if parts[0] == "op" {
+                let cleaned = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { op = cleaned }
+            }
+        }
+        return (pid, op)
     }
 
     private enum InProcessSlotResult {
