@@ -8,25 +8,30 @@
 
 const fs = require("fs");
 const os = require("os");
-const net = require("net");
 const path = require("path");
 const crypto = require("crypto");
 const { execFileSync } = require("child_process");
+const {
+  DEFAULT_PORT,
+  DEFAULT_TIMEOUT_SECONDS,
+  DEFAULT_INSTANCE_ID,
+  DEFAULT_AGENT_ID,
+  isPlainObject,
+  isNpxCommandPath,
+  isGeminiTaskAcpInstance,
+  resolveT3,
+  checkPortOpen,
+  closeActiveWebSocket,
+  issueToken,
+  revokeSessions,
+  applyRpcUpserts,
+  waitForSettings,
+  waitForProbeSuccess,
+} = require("./t3-rpc.js");
 
-const DEFAULT_PORT = 3773;
-const DEFAULT_TIMEOUT_SECONDS = 25;
-const DEFAULT_INSTANCE_ID = "gemini";
 const DEFAULT_DISPLAY_NAME = "Gemini";
-const DEFAULT_AGENT_ID = "gemini-task-acp";
 const MODES = ["auto", "rpc", "file"];
 const AUTH_LABEL = "setup-t3";
-const T3_CLIENT_APP_VERSION_FALLBACK = "0.1.16";
-const RESTART_DELAY_MS = 1200;
-const RPC_REQUEST_TIMEOUT_MS = 20000;
-const RPC_CONNECT_TIMEOUT_MS = 10000;
-const SETTINGS_PERSIST_TIMEOUT_MS = 5000;
-const SETTINGS_PERSIST_POLL_MS = 250;
-const PROBE_POLL_MS = 500;
 
 const USAGE = `Configure the gemini-task-acp provider in T3 Code.
 
@@ -61,12 +66,6 @@ After setup, grant macOS Accessibility to the host app (e.g. T3 Code) and
 allow Keychain access for "Gemini Keys" / the "Gemini Safe Storage" prompt.`;
 
 class UsageError extends Error {}
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function isPlainObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 function deepClone(value) {
   return JSON.parse(JSON.stringify(value));
@@ -180,17 +179,6 @@ function parseArgs(argv, env) {
   return opts;
 }
 
-function isExecutableFile(filePath) {
-  try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return false;
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function resolveCommandPath(flagValue) {
   if (flagValue !== null) return { commandPath: flagValue, warning: null };
   try {
@@ -206,47 +194,6 @@ function resolveCommandPath(flagValue) {
       'warning: gemini-task-acp was not found on PATH; using "gemini-task-acp" as config.commandPath ' +
       "(pass --command-path to set the full path).",
   };
-}
-
-function resolveT3(baseDir) {
-  const stateFile = path.join(baseDir, "runtime", "service-state.json");
-  try {
-    const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    if (isPlainObject(state) && typeof state.activeVersion === "string" && state.activeVersion) {
-      const bin = path.join(baseDir, "runtime", "versions", state.activeVersion, "t3");
-      if (isExecutableFile(bin)) return { bin, version: state.activeVersion };
-    }
-  } catch {}
-  try {
-    const found = execFileSync("which", ["t3"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    if (found && isExecutableFile(found)) {
-      return { bin: found, version: T3_CLIENT_APP_VERSION_FALLBACK };
-    }
-  } catch {}
-  const local = path.join(os.homedir(), ".local", "bin", "t3");
-  if (isExecutableFile(local)) return { bin: local, version: T3_CLIENT_APP_VERSION_FALLBACK };
-  return null;
-}
-
-function checkPortOpen(port, timeoutMs = 600) {
-  return new Promise((resolve) => {
-    const socket = net.connect({ host: "127.0.0.1", port });
-    let done = false;
-    const finish = (open) => {
-      if (done) return;
-      done = true;
-      socket.removeAllListeners();
-      socket.destroy();
-      resolve(open);
-    };
-    socket.setTimeout(timeoutMs);
-    socket.once("connect", () => finish(true));
-    socket.once("timeout", () => finish(false));
-    socket.once("error", () => finish(false));
-  });
 }
 
 function readSettingsFile(settingsPath) {
@@ -272,31 +219,6 @@ function readSettingsFile(settingsPath) {
     );
   }
   return { existed: true, settings: parsed };
-}
-
-function isNpxCommandPath(commandPath) {
-  return (
-    commandPath === "npx" ||
-    (typeof commandPath === "string" && commandPath.endsWith("/npx"))
-  );
-}
-
-function isGeminiTaskAcpInstance(instance) {
-  if (!isPlainObject(instance)) return false;
-  const config = isPlainObject(instance.config) ? instance.config : {};
-  if (config.agentId === DEFAULT_AGENT_ID) return true;
-  const commandPath = config.commandPath;
-  if (commandPath === DEFAULT_AGENT_ID) return true;
-  if (typeof commandPath === "string" && commandPath.endsWith("/" + DEFAULT_AGENT_ID)) return true;
-  if (isNpxCommandPath(commandPath)) {
-    const args = Array.isArray(config.commandArgs)
-      ? config.commandArgs
-      : Array.isArray(instance.commandArgs)
-        ? instance.commandArgs
-        : [];
-    if (args.includes(DEFAULT_AGENT_ID)) return true;
-  }
-  return false;
 }
 
 function isDocumentedNpxFallbackArgs(commandArgs) {
@@ -506,365 +428,6 @@ function printFirstRunReminder() {
 }
 
 // ---------------------------------------------------------------------------
-// RPC mode (Node >= 22 global WebSocket)
-// ---------------------------------------------------------------------------
-
-let activeWebSocket = null;
-
-function closeActiveWebSocket() {
-  if (activeWebSocket) {
-    try {
-      activeWebSocket.close();
-    } catch {}
-    activeWebSocket = null;
-  }
-}
-
-function buildWsUrl(port, t3Version) {
-  return (
-    `ws://127.0.0.1:${port}/ws?orchestrationProtocol=2` +
-    "&clientCapabilities=settingsSecretReferences%2ChttpUsageLimitSources" +
-    "&frameParts=1&ackWindow=4&clientSurface=desktop" +
-    `&clientAppVersion=${encodeURIComponent(t3Version)}` +
-    "&clientDeviceType=desktop&clientOs=macos&connectionMethod=direct"
-  );
-}
-
-function issueToken(t3Bin) {
-  let out;
-  try {
-    out = execFileSync(
-      t3Bin,
-      ["auth", "session", "issue", "--ttl", "5m", "--token-only", "--label", AUTH_LABEL],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
-    );
-  } catch (err) {
-    const detail = err && err.stderr ? String(err.stderr).trim() : "";
-    throw new Error(
-      `failed to issue a T3 auth session via ${t3Bin}` +
-        (detail ? `: ${detail}` : ` (exit ${err && err.status})`)
-    );
-  }
-  const lines = out
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (!lines.length) throw new Error("t3 auth session issue produced no token");
-  return lines[lines.length - 1];
-}
-
-function revokeSessions(t3Bin, label) {
-  let out;
-  try {
-    out = execFileSync(t3Bin, ["auth", "session", "list"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-  } catch {
-    return;
-  }
-  const ids = [];
-  let sessionId = null;
-  for (const line of out.split(/\r?\n/)) {
-    const match = line
-      .trim()
-      .match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-    if (match) {
-      sessionId = match[0];
-      continue;
-    }
-    if (sessionId && line.includes("client:") && line.includes(label)) {
-      ids.push(sessionId);
-      sessionId = null;
-    }
-  }
-  for (const id of new Set(ids)) {
-    try {
-      execFileSync(t3Bin, ["auth", "session", "revoke", id], { stdio: "ignore" });
-      console.log(`Revoked temporary T3 auth session ${id}`);
-    } catch {}
-  }
-}
-
-async function applyRpcUpserts({ port, token, t3Version, instanceId, instance, shouldRestart }) {
-  const url = buildWsUrl(port, t3Version);
-  let ws;
-  try {
-    ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` } });
-  } catch (err) {
-    throw new Error(`failed to open WebSocket to 127.0.0.1:${port}: ${err.message}`);
-  }
-  activeWebSocket = ws;
-
-  let nextId = 1;
-  const pending = new Map();
-  let closed = false;
-
-  const rejectPending = (error) => {
-    for (const [id, entry] of pending) {
-      clearTimeout(entry.timer);
-      pending.delete(id);
-      entry.reject(error);
-    }
-  };
-
-  const send = (enabled) =>
-    new Promise((resolve, reject) => {
-      if (closed) {
-        reject(new Error("WebSocket is closed"));
-        return;
-      }
-      const id = nextId++;
-      const timer = setTimeout(() => {
-        if (pending.has(id)) {
-          pending.delete(id);
-          reject(new Error(`request ${id} timed out`));
-        }
-      }, RPC_REQUEST_TIMEOUT_MS);
-      pending.set(id, { resolve, reject, timer });
-      const payloadInstance = { ...instance, enabled };
-      try {
-        ws.send(
-          JSON.stringify({
-            _tag: "Request",
-            id,
-            tag: "server.updateSettings",
-            payload: {
-              patch: {},
-              providerInstanceMutation: {
-                operation: "upsert",
-                instanceId,
-                instance: payloadInstance,
-              },
-            },
-            headers: [],
-          })
-        );
-      } catch (err) {
-        clearTimeout(timer);
-        pending.delete(id);
-        reject(err);
-      }
-    });
-
-  ws.addEventListener("message", (ev) => {
-    let msg;
-    try {
-      msg = JSON.parse(ev.data);
-    } catch {
-      return;
-    }
-    if (msg._tag === "Ping") {
-      try {
-        ws.send(JSON.stringify({ _tag: "Pong" }));
-      } catch {}
-      return;
-    }
-    if (msg._tag === "Exit" && pending.has(msg.requestId)) {
-      const entry = pending.get(msg.requestId);
-      pending.delete(msg.requestId);
-      clearTimeout(entry.timer);
-      entry.resolve(msg.exit);
-    }
-  });
-  ws.addEventListener("close", () => {
-    closed = true;
-    rejectPending(new Error("WebSocket closed unexpectedly"));
-  });
-  ws.addEventListener("error", () => {
-    if (closed) return;
-    closed = true;
-    rejectPending(
-      new Error(`WebSocket connection failed (is the T3 server running on port ${port}?)`)
-    );
-  });
-
-  await new Promise((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try {
-        ws.close();
-      } catch {}
-      reject(new Error(`WebSocket connection timed out after 10s (port ${port})`));
-    }, RPC_CONNECT_TIMEOUT_MS);
-    ws.addEventListener(
-      "open",
-      () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve();
-      },
-      { once: true }
-    );
-    ws.addEventListener(
-      "error",
-      () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(
-          new Error(`WebSocket connection failed (is the T3 server running on port ${port}?)`)
-        );
-      },
-      { once: true }
-    );
-    ws.addEventListener(
-      "close",
-      () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(
-          new Error(`WebSocket closed before opening (is the T3 server running on port ${port}?)`)
-        );
-      },
-      { once: true }
-    );
-  });
-
-  const enable = async () => {
-    let on = await send(true);
-    if (on && on._tag !== "Success") {
-      await sleep(500);
-      on = await send(true);
-    }
-    if (!on || on._tag !== "Success") {
-      throw new Error("failed to enable provider instance: " + JSON.stringify(on));
-    }
-  };
-
-  let disabled = false;
-  try {
-    if (shouldRestart) {
-      const off = await send(false);
-      if (!off || off._tag !== "Success") {
-        throw new Error("failed to disable provider instance: " + JSON.stringify(off));
-      }
-      disabled = true;
-      await sleep(RESTART_DELAY_MS);
-      await enable();
-      disabled = false;
-    } else {
-      await enable();
-    }
-    await sleep(300);
-  } catch (err) {
-    if (disabled) {
-      throw new Error(
-        `${err.message} (provider "${instanceId}" may be left disabled; ` +
-          "re-enable it in T3 settings or rerun setup)"
-      );
-    }
-    throw err;
-  } finally {
-    closed = true;
-    rejectPending(new Error("WebSocket closed"));
-    if (activeWebSocket === ws) activeWebSocket = null;
-    try {
-      ws.close();
-    } catch {}
-  }
-}
-
-async function waitForSettings(settingsPath, instanceId, expectedCommandPath) {
-  const deadline = Date.now() + SETTINGS_PERSIST_TIMEOUT_MS;
-  let last = null;
-  let found = false;
-  while (Date.now() < deadline) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-      const inst =
-        isPlainObject(parsed) && isPlainObject(parsed.providerInstances)
-          ? parsed.providerInstances[instanceId]
-          : undefined;
-      if (inst !== undefined) {
-        last = inst;
-        found = true;
-      }
-      if (
-        isPlainObject(inst) &&
-        inst.enabled === true &&
-        isPlainObject(inst.config) &&
-        inst.config.commandPath === expectedCommandPath
-      ) {
-        return inst;
-      }
-    } catch {}
-    await sleep(SETTINGS_PERSIST_POLL_MS);
-  }
-  if (found) {
-    const enabled = isPlainObject(last) ? last.enabled : undefined;
-    const commandPath =
-      isPlainObject(last) && isPlainObject(last.config) ? last.config.commandPath : undefined;
-    throw new Error(
-      `settings.json did not persist enabled: true with commandPath ${JSON.stringify(expectedCommandPath)} ` +
-        `within ${SETTINGS_PERSIST_TIMEOUT_MS / 1000}s (saw enabled: ${JSON.stringify(enabled)}, ` +
-        `commandPath: ${JSON.stringify(commandPath)})`
-    );
-  }
-  throw new Error(
-    `settings.json did not show provider instance "${instanceId}" within ${SETTINGS_PERSIST_TIMEOUT_MS / 1000}s`
-  );
-}
-
-function scanTraceProbe(tracePath, traceOffset) {
-  // T3's probeConfiguration span does not include the provider instance id, so
-  // match the first Success recorded after the update.
-  let size;
-  try {
-    size = fs.statSync(tracePath).size;
-  } catch {
-    return { probe: null, nextOffset: traceOffset };
-  }
-  if (size < traceOffset) traceOffset = 0;
-  if (size <= traceOffset) return { probe: null, nextOffset: traceOffset };
-  let fd;
-  try {
-    fd = fs.openSync(tracePath, "r");
-    const buf = Buffer.alloc(size - traceOffset);
-    const bytesRead = fs.readSync(fd, buf, 0, buf.length, traceOffset);
-    const chunk = buf.subarray(0, bytesRead);
-    const lastNewline = chunk.lastIndexOf(0x0a);
-    if (lastNewline < 0) return { probe: null, nextOffset: traceOffset };
-    const nextOffset = traceOffset + lastNewline + 1;
-    const complete = chunk.subarray(0, lastNewline).toString("utf8");
-    for (const line of complete.split("\n")) {
-      if (!line.includes("AcpRegistryProbe.probeConfiguration")) continue;
-      try {
-        const parsed = JSON.parse(line);
-        if (parsed.exit && parsed.exit._tag === "Success") {
-          return { probe: parsed, nextOffset };
-        }
-      } catch {}
-    }
-    return { probe: null, nextOffset };
-  } catch {
-    return { probe: null, nextOffset: traceOffset };
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
-  }
-}
-
-async function waitForProbeSuccess(tracePath, initialOffset, timeoutSeconds) {
-  let traceOffset = initialOffset;
-  const deadline = Date.now() + timeoutSeconds * 1000;
-  while (Date.now() < deadline) {
-    const scan = scanTraceProbe(tracePath, traceOffset);
-    traceOffset = scan.nextOffset;
-    if (scan.probe) return scan.probe;
-    await sleep(PROBE_POLL_MS);
-  }
-  throw new Error(`ACP probe did not report Success within ${timeoutSeconds}s (see ${tracePath})`);
-}
-
-// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -946,7 +509,7 @@ async function execute(opts, setCleanup) {
   });
 
   try {
-    token = issueToken(t3.bin);
+    token = issueToken(t3.bin, AUTH_LABEL);
     await applyRpcUpserts({
       port: opts.port,
       token,

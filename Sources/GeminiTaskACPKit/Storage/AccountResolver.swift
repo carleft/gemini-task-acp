@@ -18,7 +18,7 @@ enum AccountResolver {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String {
         RuntimeConfig.first(
-            ["GEMINI_TASK_ACP_ACCOUNT_CONFIG", "GEMDEX_ACCOUNT_CONFIG"],
+            ["GEMINI_TASK_ACP_ACCOUNT_CONFIG"],
             environment: environment
         )?.value
             ?? (home as NSString).appendingPathComponent("Library/Application Support/com.google.GeminiMacOS/account_config")
@@ -36,10 +36,7 @@ enum AccountResolver {
             try? Data(contentsOf: URL(fileURLWithPath: path))
         }
     ) -> AccountAuthStatus {
-        if let match = RuntimeConfig.first(
-            ["GEMINI_TASK_ACP_USER_ALIAS", "GEMDEX_USER_ALIAS", "GEMINI_APP_RUN_USER_ALIAS"],
-            environment: environment
-        ) {
+        if let match = RuntimeConfig.first(["GEMINI_TASK_ACP_USER_ALIAS"], environment: environment) {
             return .signedIn(alias: match.value, source: match.key)
         }
         let configPath = accountConfigPath(home: home, environment: environment)
@@ -100,7 +97,7 @@ enum AccountResolver {
             try? Data(contentsOf: URL(fileURLWithPath: path))
         }
     ) -> StoreLocation {
-        if let override = RuntimeConfig.first(["GEMINI_TASK_ACP_CHAT_STORE", "GEMDEX_CHAT_STORE"], environment: environment) {
+        if let override = RuntimeConfig.first(["GEMINI_TASK_ACP_CHAT_STORE"], environment: environment) {
             let identity = alias(environment: environment, home: home, readData: readData)
             return StoreLocation(alias: identity.alias, aliasSource: identity.source, path: override.value)
         }
@@ -131,10 +128,7 @@ enum AccountResolver {
         home: String,
         readData: (String) -> Data?
     ) -> (alias: String?, source: String) {
-        if let match = RuntimeConfig.first(
-            ["GEMINI_TASK_ACP_USER_ALIAS", "GEMDEX_USER_ALIAS", "GEMINI_APP_RUN_USER_ALIAS"],
-            environment: environment
-        ) {
+        if let match = RuntimeConfig.first(["GEMINI_TASK_ACP_USER_ALIAS"], environment: environment) {
             return (match.value, match.key)
         }
         let configPath = accountConfigPath(home: home, environment: environment)

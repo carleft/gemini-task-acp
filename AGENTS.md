@@ -85,6 +85,6 @@ A zero-dependency, native macOS ACP v1 stdio server: it wraps the locally signed
 
 - After modifying `Sources/` or any build configuration that affects `.build/gemini-task-acp`, run `make test` first and then `make restart` before your final reply.
 - A local fixed-signing environment requires `GEMINI_TASK_ACP_CODESIGN_IDENTITY` to be exported, or `CODESIGN_IDENTITY=…` to be passed on the command line; otherwise `make` falls back to an ad-hoc signature and may re-trigger Keychain prompts.
-- `make restart` compiles and restarts T3's `acpRegistry_acp` provider; the script reporting ACP probe Success is the criterion.
+- `make restart` compiles and restarts T3's Gemini Task ACP provider; the script reporting ACP probe Success is the criterion.
 - If the restart fails or T3 is not running, you must state this explicitly in your final reply and must not claim the service is in effect.
 - When only docs or other files that do not affect the binary or runtime behavior are changed, no restart is needed.

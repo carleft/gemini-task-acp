@@ -4,7 +4,7 @@ import SQLite3
 final class ClientAdapterTests {
     func runAll() throws {
         try testSessionStoreRoundTrip()
-        testStateDirPrefersNewPrefix()
+        testStateDirUsesEnvOverride()
         try testReadOnlySQLiteBasics()
         try testSQLiteFileWatcherImmediateAndDebounced()
         try testSQLiteFileWatcherMissingFileAndRearm()
@@ -141,17 +141,15 @@ final class ClientAdapterTests {
         XCTAssertNil(legacyStore.get("sess_old")?.mountDir)
     }
 
-    func testStateDirPrefersNewPrefix() {
+    func testStateDirUsesEnvOverride() {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemini-task-acp-state-\(UUID().uuidString)")
         let preferred = root.appendingPathComponent("new")
-        let legacy = root.appendingPathComponent("old")
         let preferredStore = SessionStore(environment: [
             "GEMINI_TASK_ACP_STATE_DIR": preferred.path,
-            "GEMDEX_STATE_DIR": legacy.path,
         ])
         XCTAssertEqual(preferredStore.directory.standardizedFileURL.path, preferred.standardizedFileURL.path)
-        let legacyStore = SessionStore(environment: ["GEMDEX_STATE_DIR": legacy.path])
-        XCTAssertEqual(legacyStore.directory.standardizedFileURL.path, legacy.standardizedFileURL.path)
+        let defaultStore = SessionStore(environment: [:])
+        XCTAssertTrue(defaultStore.directory.standardizedFileURL.path.hasSuffix("/.config/gemini-task-acp"))
     }
 
     func testReadOnlySQLiteBasics() throws {

@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const SETUP_SCRIPT = path.join(REPO_ROOT, "packaging", "npm", "bin", "setup-t3.js");
+const RESTART_SCRIPT = path.join(REPO_ROOT, "scripts", "restart-gemini-task-acp.mjs");
 const WRAPPER_SCRIPT = path.join(REPO_ROOT, "packaging", "npm", "bin", "gemini-task-acp.js");
 const COMMAND_PATH = "/opt/homebrew/bin/gemini-task-acp";
 const HAS_WEBSOCKET = typeof WebSocket === "function";
@@ -1372,5 +1373,133 @@ test(
     const log = readStubLog(ctx.stub.logPath);
     assert.ok(log.some((entry) => entry.event === "issue"));
     assert.ok(log.some((entry) => entry.event === "revoke" && entry.id === ctx.stub.sessionId));
+  },
+);
+
+// ---------------------------------------------------------------------------
+// restart-gemini-task-acp.mjs (shared t3-rpc.js consumer)
+// ---------------------------------------------------------------------------
+
+test(
+  "restart script skips unrelated 'gemini' instance and auto-detects unique gemini-task-acp entry",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    const unrelatedGemini = {
+      driver: "acpRegistry",
+      displayName: "Official Gemini CLI",
+      enabled: true,
+      config: { agentId: "gemini-cli", source: "local", commandPath: "/usr/local/bin/gemini" },
+    };
+    const ctx = await setupRpcEnv(t, {
+      initialSettings: {
+        providerInstances: {
+          gemini: unrelatedGemini,
+          acpRegistry_gemini_task_acp: EXISTING_GEMINI,
+        },
+      },
+      probeDelayMs: 50,
+    });
+    const res = await runNodeAsync(
+      RESTART_SCRIPT,
+      ["--base-dir", ctx.baseDir, "--port", String(ctx.port), "--timeout", "10"],
+      ctx.env,
+    );
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.equal(ctx.mock.state.requests.length, 2);
+    assert.equal(ctx.mock.state.requests[0].payload.providerInstanceMutation.instanceId, "acpRegistry_gemini_task_acp");
+    assert.equal(ctx.mock.state.requests[0].payload.providerInstanceMutation.instance.enabled, false);
+    assert.equal(ctx.mock.state.requests[1].payload.providerInstanceMutation.instanceId, "acpRegistry_gemini_task_acp");
+    assert.equal(ctx.mock.state.requests[1].payload.providerInstanceMutation.instance.enabled, true);
+    const log = readStubLog(ctx.stub.logPath);
+    assert.ok(log.some((entry) => entry.event === "revoke" && entry.id === ctx.stub.sessionId));
+  },
+);
+
+test(
+  "restart script prefers matching 'gemini' over legacy 'acpRegistry_acp' and trims --instance-id",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    const ctx = await setupRpcEnv(t, {
+      initialSettings: {
+        providerInstances: {
+          acpRegistry_acp: EXISTING_GEMINI,
+          gemini: EXISTING_GEMINI,
+        },
+      },
+      probeDelayMs: 50,
+    });
+    const autoRes = await runNodeAsync(
+      RESTART_SCRIPT,
+      ["--base-dir", ctx.baseDir, "--port", String(ctx.port), "--timeout", "10"],
+      ctx.env,
+    );
+    assert.equal(autoRes.status, 0, autoRes.stdout + autoRes.stderr);
+    assert.equal(ctx.mock.state.requests[0].payload.providerInstanceMutation.instanceId, "gemini");
+
+    const explicitRes = await runNodeAsync(
+      RESTART_SCRIPT,
+      [
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--timeout",
+        "10",
+        "--instance-id",
+        " acpRegistry_acp ",
+      ],
+      ctx.env,
+    );
+    assert.equal(explicitRes.status, 0, explicitRes.stdout + explicitRes.stderr);
+    assert.equal(ctx.mock.state.requests[2].payload.providerInstanceMutation.instanceId, "acpRegistry_acp");
+  },
+);
+
+test(
+  "restart script rejects ambiguous custom instances, prototype keys, and non-object settings.json",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    const ctx = await setupRpcEnv(t, {
+      initialSettings: {
+        providerInstances: {
+          custom_a: EXISTING_GEMINI,
+          custom_b: EXISTING_GEMINI,
+        },
+      },
+    });
+    const ambiguous = await runNodeAsync(
+      RESTART_SCRIPT,
+      ["--base-dir", ctx.baseDir, "--port", String(ctx.port), "--timeout", "5"],
+      ctx.env,
+    );
+    assert.equal(ambiguous.status, 1);
+    assert.match(ambiguous.stderr, /multiple gemini-task-acp provider instances found/);
+
+    const protoKey = await runNodeAsync(
+      RESTART_SCRIPT,
+      [
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--timeout",
+        "5",
+        "--instance-id",
+        "toString",
+      ],
+      ctx.env,
+    );
+    assert.equal(protoKey.status, 1);
+    assert.match(protoKey.stderr, /not found/);
+
+    fs.writeFileSync(ctx.settingsPath, "null\n", "utf8");
+    const nullSettings = await runNodeAsync(
+      RESTART_SCRIPT,
+      ["--base-dir", ctx.baseDir, "--port", String(ctx.port), "--timeout", "5"],
+      ctx.env,
+    );
+    assert.equal(nullSettings.status, 1);
+    assert.match(nullSettings.stderr, /no providerInstances found/);
+    assert.equal(ctx.mock.state.requests.length, 0);
   },
 );

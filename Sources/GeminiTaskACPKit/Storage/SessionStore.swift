@@ -140,8 +140,8 @@ struct SessionRecord: Codable, Equatable {
 }
 
 /// Thread-safe `sessionId` map.
-/// `GEMINI_TASK_ACP_STATE_DIR` overrides the directory, then `GEMDEX_STATE_DIR`,
-/// otherwise `~/.config/gemini-task-acp`. Writes `sessions.json` by replacing a temp file.
+/// `GEMINI_TASK_ACP_STATE_DIR` overrides the directory; otherwise `~/.config/gemini-task-acp`.
+/// Writes `sessions.json` by replacing a temp file.
 final class SessionStore {
     let directory: URL
     private let lock = NSLock()
