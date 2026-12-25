@@ -193,6 +193,7 @@ async function applyRpcUpserts({
   instance,
   shouldRestart,
   onDisabled,
+  onBeforeEnable,
   onEnabled,
   failureHint = "re-enable it in T3 settings or rerun setup",
 }) {
@@ -337,9 +338,11 @@ async function applyRpcUpserts({
     });
 
     const enable = async () => {
+      if (typeof onBeforeEnable === "function") onBeforeEnable();
       let on = await send(true);
       if (on && on._tag !== "Success") {
         await sleep(500);
+        if (typeof onBeforeEnable === "function") onBeforeEnable();
         on = await send(true);
       }
       if (!on || on._tag !== "Success") {

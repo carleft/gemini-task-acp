@@ -692,9 +692,14 @@ async function execute(opts, env, setCleanup) {
   }
 
   let traceOffset = 0;
-  try {
-    traceOffset = fs.statSync(tracePath).size;
-  } catch {}
+  const refreshTraceOffset = () => {
+    try {
+      traceOffset = fs.statSync(tracePath).size;
+    } catch {
+      traceOffset = 0;
+    }
+  };
+  refreshTraceOffset();
 
   let token = null;
   let revoked = false;
@@ -717,6 +722,7 @@ async function execute(opts, env, setCleanup) {
       instanceId: opts.instanceId,
       instance,
       shouldRestart,
+      onBeforeEnable: refreshTraceOffset,
     });
     await waitForSettings(settingsPath, opts.instanceId, commandPath);
     const skipProbe = wasEnabled && opts.noRestart;

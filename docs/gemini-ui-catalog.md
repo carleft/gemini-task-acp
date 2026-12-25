@@ -219,7 +219,7 @@ Apple, Edit clipboard, Window tiling, and Help legal items follow system convent
 | New Chat | `File → New Chat` `⇧⌘O` (`isNewChatMenuItem`: localized title or shortcut `AXMenuItemCmdChar="O"` + `AXMenuItemCmdModifiers=1`) | sidebar `New chat` (checked before menu bar) |
 | Agent / Task surface | `File → Agent` `⇧⌘X` | sidebar `Agent` |
 | Chat surface | `View → Switch to Chat` `⌘.` | composer placeholder `Ask Gemini` |
-| Next / previous model | `Edit → Next Model` `⇧⌘]` (`isNextModelMenuItem`: localized title or shortcut `AXMenuItemCmdChar="]"` + `AXMenuItemCmdModifiers=1`) / `Previous Model` `⇧⌘[` | `tab_stop_model_selector` |
+| Next / previous model | `Edit → Next Model` `⇧⌘]` (`isNextModelMenuItem`: localized title or shortcut `AXMenuItemCmdChar="]"` + `AXMenuItemCmdModifiers=1`) / `Previous Model` `⇧⌘[` (`isPreviousModelMenuItem`: localized title or shortcut `AXMenuItemCmdChar="["` + `AXMenuItemCmdModifiers=1`) | `tab_stop_model_selector` |
 | Toggle sidebar | `sidebar_toggle` (`AXIdentifier` first) | `View → Toggle Sidebar` `⌃⌘S` (`isSidebarToggleMenuItem`: localized title or shortcut `AXMenuItemCmdChar="S"` + `AXMenuItemCmdModifiers=4`, rejecting explicit opposite `Hide`/`Show` titles) |
 | Search conversations | `Chats → Search` `⇧⌘F` | `sidebar_header_search` |
 | Find in current chat | `Edit → Find…` `⌘F` | — |

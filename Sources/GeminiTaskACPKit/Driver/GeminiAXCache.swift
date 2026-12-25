@@ -22,6 +22,7 @@ struct GeminiAXCache {
     var cachedPickerAccountAlias: String?
     var cachedPickerSource: ModelPickerSource?
     var cachedPickerProbedAt: CFAbsoluteTime = 0
+    var cachedPickerAdoptedAt: CFAbsoluteTime = 0
     var cachedPickerStale = false
     var pickerProbeBackoffUntil: CFAbsoluteTime = 0
     var selectedChatUUID = ""

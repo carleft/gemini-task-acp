@@ -1,9 +1,17 @@
 import Darwin
 import Foundation
 
-// Prevent unit tests from writing into the user's real ~/.config/gemini-task-acp/bridge.log
-// unless a test explicitly overrides GEMINI_TASK_ACP_BRIDGE_LOG via withEnvironment.
+// Prevent unit tests from writing into the user's real ~/.config/gemini-task-acp/
+// unless a test explicitly overrides env vars via withEnvironment.
 _ = setenv(BridgeLogStore.envKey, "off", 1)
+let unitTestSandboxRoot = FileManager.default.temporaryDirectory
+    .appendingPathComponent("gemini-task-acp-unit-\(getpid())-\(UUID().uuidString)")
+try? FileManager.default.createDirectory(at: unitTestSandboxRoot, withIntermediateDirectories: true)
+_ = setenv("GEMINI_TASK_ACP_STATE_DIR", unitTestSandboxRoot.path, 1)
+
+func cleanupUnitTestSandbox() {
+    try? FileManager.default.removeItem(at: unitTestSandboxRoot)
+}
 
 let suites: [(name: String, run: () throws -> Void)] = [
     ("FocusGuard", { try FocusGuardTests().runAll() }),
@@ -83,6 +91,7 @@ if parsed.listOnly {
     for suite in suites {
         print(suite.name)
     }
+    cleanupUnitTestSandbox()
     exit(0)
 }
 
@@ -107,6 +116,7 @@ if parsed.filtered {
     selected = suites.filter { matchedNames.contains($0.name) }
     if selected.isEmpty {
         writeStderr("error: no test suites matched '\(parsed.selectors.joined(separator: ","))'\n")
+        cleanupUnitTestSandbox()
         exit(2)
     }
 } else {
@@ -116,6 +126,8 @@ if parsed.filtered {
 for suite in selected {
     runSection(suite.name, suite.run)
 }
+
+cleanupUnitTestSandbox()
 
 if TestLog.failures > 0 {
     writeStderr("\(TestLog.failures) assertion(s) failed\n")

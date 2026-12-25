@@ -120,12 +120,18 @@ final class GeminiUICatalogBilingualTests {
         XCTAssertFalse(GeminiUICatalog.isNewChatMenuItem(title: "Open…", cmdChar: "O", cmdModifiers: 0))
         XCTAssertFalse(GeminiUICatalog.isNewChatMenuItem(title: "Other", cmdChar: "N", cmdModifiers: 1))
 
-        // Next Model: localized title OR ⇧⌘] shortcut
+        // Next Model / Previous Model: localized title OR ⇧⌘] / ⇧⌘[ shortcut
         XCTAssertTrue(GeminiUICatalog.isNextModelMenuItem(title: "Next Model"))
         XCTAssertTrue(GeminiUICatalog.isNextModelMenuItem(title: "下一个模型"))
         XCTAssertTrue(GeminiUICatalog.isNextModelMenuItem(title: "次のモデル", cmdChar: "]", cmdModifiers: 1))
         XCTAssertFalse(GeminiUICatalog.isNextModelMenuItem(title: "前のモデル", cmdChar: "[", cmdModifiers: 1))
         XCTAssertFalse(GeminiUICatalog.isNextModelMenuItem(title: "Other", cmdChar: "]", cmdModifiers: 0))
+
+        XCTAssertTrue(GeminiUICatalog.isPreviousModelMenuItem(title: "Previous Model"))
+        XCTAssertTrue(GeminiUICatalog.isPreviousModelMenuItem(title: "上一个模型"))
+        XCTAssertTrue(GeminiUICatalog.isPreviousModelMenuItem(title: "前のモデル", cmdChar: "[", cmdModifiers: 1))
+        XCTAssertFalse(GeminiUICatalog.isPreviousModelMenuItem(title: "次のモデル", cmdChar: "]", cmdModifiers: 1))
+        XCTAssertFalse(GeminiUICatalog.isPreviousModelMenuItem(title: "Other", cmdChar: "[", cmdModifiers: 0))
 
         // Toggle Sidebar: localized title OR ⌃⌘S shortcut, never matching explicit opposite Hide/Show
         XCTAssertTrue(GeminiUICatalog.isSidebarToggleMenuItem(title: "Toggle Sidebar"))

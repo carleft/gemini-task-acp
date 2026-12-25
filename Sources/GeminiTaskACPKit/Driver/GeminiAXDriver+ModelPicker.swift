@@ -47,7 +47,11 @@ extension LiveGeminiAXDriver {
             let memoryFresh = matchesScope
                 && !cache.cachedPickerModels.isEmpty
                 && !cache.cachedPickerStale
-                && (now - cache.cachedPickerProbedAt) < ModelPickerCache.defaultMemoryTTL
+                && ModelPickerCache.isMemoryFresh(
+                    probedAt: cache.cachedPickerProbedAt,
+                    adoptedAt: cache.cachedPickerAdoptedAt,
+                    now: now
+                )
             if memoryFresh {
                 return (cache.cachedPickerModels, cache.cachedPickerModels, false, false)
             }
@@ -178,7 +182,11 @@ extension LiveGeminiAXDriver {
         if matchesScope,
            !cache.cachedPickerModels.isEmpty,
            !memoryStale,
-           (now - cache.cachedPickerProbedAt) < ModelPickerCache.defaultMemoryTTL
+           ModelPickerCache.isMemoryFresh(
+               probedAt: cache.cachedPickerProbedAt,
+               adoptedAt: cache.cachedPickerAdoptedAt,
+               now: now
+           )
         {
             return
         }
@@ -237,7 +245,11 @@ extension LiveGeminiAXDriver {
                         && cache.cachedPickerAppVersion == appVersion
                         && cache.cachedPickerAccountAlias == accountAlias
                         && !cache.cachedPickerStale
-                        && (now - cache.cachedPickerProbedAt) < ModelPickerCache.defaultMemoryTTL
+                        && ModelPickerCache.isMemoryFresh(
+                            probedAt: cache.cachedPickerProbedAt,
+                            adoptedAt: cache.cachedPickerAdoptedAt,
+                            now: now
+                        )
                 }
                 if keepMemory {
                     return
@@ -271,6 +283,7 @@ extension LiveGeminiAXDriver {
             cache.cachedPickerAccountAlias = nil
             cache.cachedPickerSource = nil
             cache.cachedPickerProbedAt = 0
+            cache.cachedPickerAdoptedAt = 0
             cache.cachedPickerStale = false
             cache.pickerProbeBackoffUntil = 0
         }
@@ -356,11 +369,13 @@ extension LiveGeminiAXDriver {
             }
         }
         sync {
+            let now = CFAbsoluteTimeGetCurrent()
             cache.cachedPickerModels = cleaned
             cache.cachedPickerAppVersion = resolvedVersion
             cache.cachedPickerAccountAlias = resolvedAlias
             cache.cachedPickerSource = source
-            cache.cachedPickerProbedAt = CFAbsoluteTimeGetCurrent()
+            cache.cachedPickerProbedAt = now
+            cache.cachedPickerAdoptedAt = now
             cache.cachedPickerStale = false
             cache.pickerProbeBackoffUntil = 0
         }
@@ -409,12 +424,13 @@ extension LiveGeminiAXDriver {
     }
 
     private func adoptPickerDiskEntryLocked(_ entry: ModelPickerCacheEntry, stale: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
         cache.cachedPickerModels = entry.models
         cache.cachedPickerAppVersion = entry.appBundleVersion
         cache.cachedPickerAccountAlias = entry.accountAlias
         cache.cachedPickerSource = entry.source
-        cache.cachedPickerProbedAt = ModelPickerCache.probedAtReferenceInterval(entry)
-            ?? CFAbsoluteTimeGetCurrent()
+        cache.cachedPickerProbedAt = ModelPickerCache.probedAtReferenceInterval(entry) ?? now
+        cache.cachedPickerAdoptedAt = now
         cache.cachedPickerStale = stale
     }
 
@@ -424,11 +440,15 @@ extension LiveGeminiAXDriver {
         appVersion: String,
         accountAlias: String
     ) -> [String]? {
-        if let nextItem = nextModelMenuItem(application: application) {
+        if let initialRaw = RuntimeConfig.cleaned(readModelName(window: window)),
+           !ModelPickerCache.shouldSkipPassiveCycleProbe(initialModel: initialRaw),
+           let nextItem = nextModelMenuItem(application: application)
+        {
             return probeCycleModelsLocked(
                 application: application,
                 window: window,
                 nextItem: nextItem,
+                initialRaw: initialRaw,
                 appVersion: appVersion,
                 accountAlias: accountAlias
             )
@@ -445,16 +465,17 @@ extension LiveGeminiAXDriver {
         application: AXUIElement,
         window: AXUIElement,
         nextItem: AXUIElement,
+        initialRaw: String,
         appVersion: String,
         accountAlias: String
     ) -> [String]? {
         guard inTaskMode(window) else { return nil }
         guard !signInScreenVisible(application: application, window: window) else { return nil }
-        guard let initialRaw = RuntimeConfig.cleaned(readModelName(window: window)) else { return nil }
         let initialNorm = ModelNameNormalizer.normalizeRaw(initialRaw)
-        guard !initialNorm.isEmpty else { return nil }
+        guard !ModelPickerCache.shouldSkipPassiveCycleProbe(initialModel: initialNorm) else { return nil }
 
         var before = initialRaw
+        var stepsTaken = 0
         var cycleCapture = PickerCycleCapture(initial: initialRaw)
         for _ in 0..<8 {
             guard let after = stepNextModelLocked(
@@ -463,8 +484,17 @@ extension LiveGeminiAXDriver {
                 before: before,
                 focusOp: "pickerModels"
             ) else {
+                if stepsTaken > 0 {
+                    rollbackPartialCycleLocked(
+                        application: application,
+                        stepsTaken: stepsTaken,
+                        initialNorm: initialNorm,
+                        currentRaw: before
+                    )
+                }
                 return nil
             }
+            stepsTaken += 1
             before = after
             cache.cachedModelName = after
             cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
@@ -483,7 +513,45 @@ extension LiveGeminiAXDriver {
                 return ring
             }
         }
+        if stepsTaken > 0 {
+            rollbackPartialCycleLocked(
+                application: application,
+                stepsTaken: stepsTaken,
+                initialNorm: initialNorm,
+                currentRaw: before
+            )
+        }
         return nil
+    }
+
+    private func rollbackPartialCycleLocked(
+        application: AXUIElement,
+        stepsTaken: Int,
+        initialNorm: String,
+        currentRaw: String
+    ) {
+        guard let prevItem = previousModelMenuItem(application: application) else {
+            cache.cachedModelName = nil
+            return
+        }
+        var current = currentRaw
+        for _ in 0..<stepsTaken {
+            if ModelNameNormalizer.normalizeRaw(current).caseInsensitiveCompare(initialNorm) == .orderedSame {
+                return
+            }
+            guard let after = stepNextModelLocked(
+                application: application,
+                nextItem: prevItem,
+                before: current,
+                focusOp: "pickerModelsRollback"
+            ) else {
+                cache.cachedModelName = nil
+                return
+            }
+            current = after
+            cache.cachedModelName = after
+            cache.cachedModelAt = CFAbsoluteTimeGetCurrent()
+        }
     }
 
     private func probePickerModelsLocked(
@@ -561,11 +629,13 @@ extension LiveGeminiAXDriver {
             adoptPickerDiskEntryLocked(existing, stale: false)
             return existing.models
         }
+        let now = CFAbsoluteTimeGetCurrent()
         cache.cachedPickerModels = extracted
         cache.cachedPickerAppVersion = appVersion
         cache.cachedPickerAccountAlias = accountAlias
         cache.cachedPickerSource = .popover
-        cache.cachedPickerProbedAt = CFAbsoluteTimeGetCurrent()
+        cache.cachedPickerProbedAt = now
+        cache.cachedPickerAdoptedAt = now
         cache.cachedPickerStale = false
         cache.pickerProbeBackoffUntil = 0
         pickerCache.save(

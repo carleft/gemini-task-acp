@@ -43,6 +43,7 @@ final class AcpServerTests {
         testUnresolvedConsentGraceConfiguration()
         try testF13PermissionFlowPassesButtonIDsAndHandlesAllowAndReject()
         try testF13PermissionFlowClickFailureDoesNotHang()
+        try testServerEnvironmentOverrideIsolatesTurnLogTraceAndSkipsUnchangedPostTurnModelSync()
     }
 
     func testTurnTimeoutIsOptionalAndConfigurable() throws {
@@ -1379,7 +1380,6 @@ final class AcpServerTests {
         let driver = MockAgentDriver()
         driver.setMockCurrentModel("Helium")
         driver.setMockPickerModels(["Helium", "Neon", "Carbon"])
-        driver.setMockRecentModels(["Nano Banana 3", "Helium", "Neon"])
         driver.setMockLatestModel("Nano Banana 3", forChatUUID: nil)
         driver.setMockLatestModel("Nano Banana 3", forChatUUID: "chat_legacy_nb")
 
@@ -1614,6 +1614,20 @@ final class AcpServerTests {
             error: "keystore unavailable"
         )
         XCTAssertEqual(report.nextStep(), "inspect the decrypt check error above.")
+
+        report = healthyReport()
+        report.taskMode = false
+        report.sessionCleanup = SessionCleanupReport(
+            totalSessions: 3,
+            reclaimableEmptyShells: 1,
+            staleRegistryCount: 0,
+            reclaimableDelegatedChats: 0,
+            unverifiedDelegatedChats: 0,
+            dbReadable: true,
+            minAgeSeconds: 60
+        )
+        XCTAssertEqual(report.nextStep(locale: .en), "switch Gemini.app to Task mode.")
+        XCTAssertEqual(report.nextStep(locale: .zhHans), "请在 Gemini.app 切换到任务模式。")
 
         report = healthyReport()
         report.sessionCleanup = SessionCleanupReport(
@@ -2578,6 +2592,107 @@ final class AcpServerTests {
                 errorMessage.contains("failed to click the allow button"),
                 "expected click retry exhaustion error, got: \(errorMessage)"
             )
+        }
+    }
+
+    func testServerEnvironmentOverrideIsolatesTurnLogTraceAndSkipsUnchangedPostTurnModelSync() throws {
+        let outerRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gemdex-env-outer-\(UUID().uuidString)")
+        let innerRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gemdex-env-inner-\(UUID().uuidString)")
+        let cwd = innerRoot.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: outerRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: outerRoot)
+            try? FileManager.default.removeItem(at: innerRoot)
+        }
+        let plist = innerRoot.appendingPathComponent("empty.plist")
+        XCTAssertTrue(NSDictionary().write(toFile: plist.path, atomically: true))
+
+        final class SyncProbeSpyDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.01
+            var liveCurrent: String? = "Auto"
+            var dbObservedModel: String? = "Neon"
+            var pickerCalls: [Bool] = []
+            var currentModelReads = 0
+            var probeMutatesLiveModelTo: String? = "Neon"
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? {
+                currentModelReads += 1
+                return liveCurrent
+            }
+            func latestModelName(chatUUID: String?, allowFallback: Bool) -> String? {
+                chatUUID == "chat-sync-spy" ? dbObservedModel : nil
+            }
+            func pickerModelNames(allowProbe: Bool) -> [String] {
+                pickerCalls.append(allowProbe)
+                if allowProbe, let mutated = probeMutatesLiveModelTo {
+                    liveCurrent = mutated
+                }
+                return ["Neon", "Helium"]
+            }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                "chat-sync-spy"
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "ok", stopVisible: false, byteSize: 2, replyFromDB: true, dbCompletion: .complete)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        // Process env points at outerRoot, while AcpSessionServer receives innerRoot via environment override.
+        withEnvironment([
+            "GEMINI_TASK_ACP_STATE_DIR": outerRoot.path,
+            "GEMINI_TASK_ACP_LOG_DIR": outerRoot.path,
+        ]) {
+            let spy = SyncProbeSpyDriver()
+            let overrideEnv: [String: String] = [
+                "GEMINI_TASK_ACP_STATE_DIR": innerRoot.appendingPathComponent("state").path,
+                "GEMINI_TASK_ACP_LOG_DIR": innerRoot.appendingPathComponent("logs").path,
+                "GEMINI_TASK_ACP_TRACE_CONTENT": "1",
+                "GEMINI_TASK_ACP_PLIST": plist.path,
+                "GEMINI_TASK_ACP_USER_ALIAS": "user9",
+            ]
+            let store = SessionStore(directory: innerRoot.appendingPathComponent("state"), environment: overrideEnv)
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(driver: spy, sessions: store, mock: false, transport: transport, environment: overrideEnv)
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+
+            // 1. session/new reads currentModelName AFTER pickerModelNames so post-probe liveCurrent ("Neon") is reflected.
+            server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": cwd.path, "mcpServers": []]])
+            let r2 = transport.response(id: 2)?["result"] as? [String: Any]
+            let sid = r2?["sessionId"] as? String ?? ""
+            XCTAssertEqual((r2?["models"] as? [String: Any])?["currentModelId"] as? String, "Neon")
+            XCTAssertEqual(spy.pickerCalls, [true])
+            let readsAfterNew = spy.currentModelReads
+
+            // 2. Turn 1: DB observes "Neon" == record.model ("Neon") -> post-turn sync skips picker & AX reads completely.
+            server.handle([
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": ["sessionId": sid, "prompt": [["type": "text", "text": "hello"]]],
+            ])
+            XCTAssertEqual((transport.waitForResponse(id: 3, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+            XCTAssertEqual(spy.pickerCalls, [true], "unchanged post-turn model must not call pickerModelNames")
+            XCTAssertEqual(spy.currentModelReads, readsAfterNew, "unchanged post-turn model must not read AX currentModelName")
+
+            // 3. Turn 2: DB observes "Helium" != "Neon" -> post-turn sync passes allowProbe=false (never probes on deliver).
+            spy.dbObservedModel = "Helium"
+            server.handle([
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": ["sessionId": sid, "prompt": [["type": "text", "text": "second"]]],
+            ])
+            XCTAssertEqual((transport.waitForResponse(id: 4, timeout: 5)?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+            XCTAssertEqual(spy.pickerCalls, [true, false], "changed post-turn model sync must call pickerModelNames(allowProbe: false)")
+            XCTAssertEqual(store.get(sid)?.model, "Helium")
+
+            // 4. TurnLog and TurnTrace landed in innerRoot/logs and left outerRoot untouched.
+            let outerEntries = (try? FileManager.default.contentsOfDirectory(atPath: outerRoot.path)) ?? []
+            XCTAssertTrue(outerEntries.isEmpty, "outer process env dir must remain untouched, got: \(outerEntries)")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: innerRoot.appendingPathComponent("logs/last-turn.log").path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: innerRoot.appendingPathComponent("logs/last-trace.jsonl").path))
         }
     }
 }

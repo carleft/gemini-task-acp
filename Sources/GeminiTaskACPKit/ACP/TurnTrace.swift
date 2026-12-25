@@ -542,7 +542,13 @@ final class TurnTrace {
         if let override = RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_LOG_DIR"]) {
             return override
         }
-        return (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-task-acp")
+        if let overrideLog = RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_LOG"]) {
+            let parent = (BridgeLogStore.normalizedPath(overrideLog) as NSString).deletingLastPathComponent
+            if !parent.isEmpty {
+                return parent
+            }
+        }
+        return RuntimeConfig.stateDirectory(environment: env).path
     }
 
     private func resolvedTraceDir(_ env: [String: String], logDir: String) -> String {

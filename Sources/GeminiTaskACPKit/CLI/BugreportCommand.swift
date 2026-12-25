@@ -66,6 +66,7 @@ enum BugreportCommand {
                 options.json = true
             } else if arg == "--out" {
                 guard index + 1 < arguments.count,
+                      !arguments[index + 1].hasPrefix("-"),
                       let cleaned = RuntimeConfig.cleaned(arguments[index + 1]) else {
                     return .failure(BugreportParseError(L10n.bugreportErrorOutPath(locale: locale)))
                 }
@@ -308,6 +309,7 @@ enum BugreportCommand {
                 "homeDirectory": "~",
                 "usersPath": "/Users/<USER>",
                 "storeAlias": "<ALIAS>",
+                "connectedFolders": "<AUTHORIZED_DIR_N>",
                 "signingAuthority": "<REDACTED>",
                 "teamIdentifier": "<TEAM_ID>",
             ],

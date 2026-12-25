@@ -147,7 +147,7 @@ extension L10n {
               --bundle [path]  Generate a redacted metadata-only diagnostic bundle (alias for bugreport)
               -h, --help       Show this help message
 
-            Exit codes: 0 ready (or bundle written with --bundle), 1 --check-decrypt or bundle creation failed, 2 invalid arguments.
+            Exit codes: 0 check completed (inspect status/JSON 'ok' for readiness; or bundle written with --bundle), 1 --check-decrypt or bundle creation failed, 2 invalid arguments.
             """,
             zh: """
             用法: \(productName) doctor [--json] [--check-decrypt] [--bundle [path]]
@@ -162,7 +162,7 @@ extension L10n {
               --bundle [path]  生成脱敏的纯元数据诊断包（等同于 bugreport）
               -h, --help       显示此帮助信息
 
-            退出码: 0 就绪（或 --bundle 诊断包生成成功）, 1 --check-decrypt 或诊断包生成失败, 2 参数无效。
+            退出码: 0 检查完成（是否就绪请查看状态或 JSON 'ok' 字段；或 --bundle 诊断包生成成功）, 1 --check-decrypt 或诊断包生成失败, 2 参数无效。
             """
         )
     }

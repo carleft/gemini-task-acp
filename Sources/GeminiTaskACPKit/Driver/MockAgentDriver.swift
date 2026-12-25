@@ -41,7 +41,6 @@ final class MockAgentDriver: AgentDriver {
     private var mockGlobalLatestModel: String? = nil
     private var mockLatestModelsByChat: [String: String] = [:]
     private var mockStrictLatestModelsByChat: [String: MockStrictModelOverride] = [:]
-    private var mockRecentModels: [String] = []
     private var mockPickerModels: [String] = []
     private var mockGeminiVersionInfo: GeminiAppVersionInfo? = nil
 
@@ -128,19 +127,6 @@ final class MockAgentDriver: AgentDriver {
         } else {
             mockStrictLatestModelsByChat[clean] = MockStrictModelOverride.none
         }
-    }
-
-    func recentModelNames(limit: Int) -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        guard limit > 0 else { return [] }
-        return Array(mockRecentModels.prefix(limit))
-    }
-
-    func setMockRecentModels(_ models: [String]) {
-        lock.lock()
-        mockRecentModels = models
-        lock.unlock()
     }
 
     func pickerModelNames(allowProbe: Bool) -> [String] {

@@ -6,14 +6,23 @@ import Foundation
 final class PromptInputImageStore {
     static let shared = PromptInputImageStore()
 
-    static let defaultDirectory: String = {
-        (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-task-acp/tmp-input")
-    }()
+    static var defaultDirectory: String {
+        defaultDirectory(environment: ProcessInfo.processInfo.environment)
+    }
 
-    let baseDirectory: String
+    static func defaultDirectory(environment: [String: String]) -> String {
+        (RuntimeConfig.stateDirectory(environment: environment).path as NSString)
+            .appendingPathComponent("tmp-input")
+    }
 
-    init(baseDirectory: String = PromptInputImageStore.defaultDirectory) {
-        self.baseDirectory = baseDirectory
+    private let explicitBaseDirectory: String?
+
+    var baseDirectory: String {
+        explicitBaseDirectory ?? Self.defaultDirectory
+    }
+
+    init(baseDirectory: String? = nil) {
+        self.explicitBaseDirectory = baseDirectory
     }
 
     func materialize(_ inputs: [PromptImageInput]) throws -> [PromptAttachment] {

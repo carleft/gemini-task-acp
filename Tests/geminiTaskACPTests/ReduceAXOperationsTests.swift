@@ -250,7 +250,6 @@ final class ReduceAXOperationsTests {
         XCTAssertEqual(decryptor.latestModelName(chatUUID: "c_strict_null", allowFallback: true, allowInteraction: false), "Neon")
         XCTAssertNil(decryptor.latestModelName(chatUUID: "c_strict_null", allowFallback: false, allowInteraction: false))
         XCTAssertEqual(decryptor.latestModelName(chatUUID: nil, allowInteraction: false), "Neon")
-        XCTAssertEqual(decryptor.recentModelNames(limit: 10, allowInteraction: false), ["Neon", "Helium"])
 
         final class LockedTestKeystore: KeyProviding {
             var probeCalls: [Bool] = []
@@ -273,9 +272,8 @@ final class ReduceAXOperationsTests {
         let locked = LockedTestKeystore()
         let lockedDecryptor = ChatMessageDecryptor(chatStore: chatStore, keystore: locked)
         XCTAssertNil(lockedDecryptor.latestModelName(chatUUID: "c_done", allowInteraction: false))
-        XCTAssertEqual(lockedDecryptor.recentModelNames(limit: 10, allowInteraction: false), [])
         XCTAssertEqual(locked.probeCalls, [])
-        XCTAssertEqual(locked.nonInteractiveLoadCalls, 2)
+        XCTAssertEqual(locked.nonInteractiveLoadCalls, 1)
     }
 
     func testP1ShouldDriveModelPickerFiltersNonSwitchableModels() {
@@ -784,6 +782,18 @@ final class ReduceAXOperationsTests {
                 "GeminiAXDriver+Session still declares func \(removed)"
             )
         }
+        let agentDriver = try String(
+            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Driver/AgentDriver.swift"),
+            encoding: .utf8
+        )
+        let decryptorSource = try String(
+            contentsOf: root.appendingPathComponent("Sources/GeminiTaskACPKit/Storage/ChatMessageDecryptor.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(containsFuncDeclaration(agentDriver, name: "recentModelNames"), "AgentDriver still declares dead func recentModelNames")
+        XCTAssertFalse(containsFuncDeclaration(decryptorSource, name: "recentModelNames"), "ChatMessageDecryptor still declares dead func recentModelNames")
+        XCTAssertFalse(session.contains("decryptor."), "GeminiAXDriver+Session (healthImpl) must never call decryptor without --check-decrypt")
+        XCTAssertFalse(session.contains("keystore"), "GeminiAXDriver+Session (healthImpl) must never touch keystore")
         XCTAssertTrue(
             containsFuncDeclaration(session, name: "startNewTaskImpl"),
             "startNewTaskImpl declaration must be preserved"

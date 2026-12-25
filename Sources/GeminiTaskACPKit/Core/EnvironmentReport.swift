@@ -398,6 +398,13 @@ struct EnvironmentReport: Equatable {
                 zh: "将 Gemini.app 界面语言切换为英文（`\(cmd)`）并重启 Gemini.app。"
             )
         }
+        if taskMode == false {
+            return L10n.pick(
+                locale,
+                en: "switch Gemini.app to Task mode.",
+                zh: "请在 Gemini.app 切换到任务模式。"
+            )
+        }
         if let sessionCleanup, sessionCleanup.reclaimableTotal > 0 {
             return L10n.pick(
                 locale,

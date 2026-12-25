@@ -61,19 +61,31 @@ enum BridgeLogStore {
         resolveTarget(environment: environment)?.path
     }
 
-    /// Resolves relative paths against cwd and canonicalizes ONLY macOS root-owned
-    /// top-level system symlinks (`/tmp -> private/tmp`, `/var -> private/var`).
-    /// User-controlled symlinks are intentionally left unresolved so `O_NOFOLLOW` rejects them.
-    static func normalizedPath(_ rawPath: String) -> String {
-        let expanded = (rawPath as NSString).expandingTildeInPath
+    /// Resolves relative paths against cwd and canonicalizes ONLY:
+    /// 1. macOS root-owned top-level system symlinks (`/tmp -> /private/tmp`, `/var -> /private/var`, `/etc -> /private/etc`), and
+    /// 2. the user's own home / XDG config root (`~` or `~/.config`) when managed via dotfiles symlinks
+    ///    owned by the current effective UID (or root), strictly for paths *inside* that root.
+    /// App-managed leaf directories (`gemini-task-acp`, `turns`, `bugreports`) and all target files remain
+    /// unresolved so `O_NOFOLLOW` rejects symlinked targets.
+    static func normalizedPath(_ rawPath: String, homeDirectory: String = NSHomeDirectory()) -> String {
+        let expanded: String
+        if rawPath == "~" {
+            expanded = homeDirectory
+        } else if rawPath.hasPrefix("~/") {
+            expanded = (homeDirectory as NSString).appendingPathComponent(String(rawPath.dropFirst(2)))
+        } else {
+            expanded = (rawPath as NSString).expandingTildeInPath
+        }
         let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
-        return canonicalizeRootSystemPrefix(standardized)
+        let systemCanonical = canonicalizeRootSystemPrefix(standardized)
+        return canonicalizeTrustedUserConfigPrefix(systemCanonical, homeDirectory: homeDirectory)
     }
 
     private static func canonicalizeRootSystemPrefix(_ path: String) -> String {
         let prefixes: [(alias: String, target: String)] = [
             ("/tmp", "/private/tmp"),
             ("/var", "/private/var"),
+            ("/etc", "/private/etc"),
         ]
         for entry in prefixes {
             guard path == entry.alias || path.hasPrefix(entry.alias + "/") else { continue }
@@ -85,6 +97,48 @@ enum BridgeLogStore {
             }
             let suffix = String(path.dropFirst(entry.alias.count))
             return entry.target + suffix
+        }
+        return path
+    }
+
+    private static func canonicalizeTrustedUserConfigPrefix(_ path: String, homeDirectory: String) -> String {
+        guard !homeDirectory.isEmpty else { return path }
+        let cleanHome = canonicalizeRootSystemPrefix(
+            URL(fileURLWithPath: homeDirectory).standardizedFileURL.path
+        )
+        guard cleanHome.hasPrefix("/"), cleanHome != "/" else { return path }
+        let euid = geteuid()
+        func isTrustedOwner(_ uid: uid_t) -> Bool {
+            uid == euid || uid == 0
+        }
+
+        let xdgRoot = (cleanHome as NSString).appendingPathComponent(".config")
+        for candidate in [xdgRoot, cleanHome] {
+            guard path.hasPrefix(candidate + "/") else { continue }
+            var homeStat = stat()
+            guard lstat(cleanHome, &homeStat) == 0, isTrustedOwner(homeStat.st_uid) else {
+                continue
+            }
+            var candidateStat = stat()
+            guard lstat(candidate, &candidateStat) == 0, isTrustedOwner(candidateStat.st_uid) else {
+                continue
+            }
+            guard let resolvedPtr = Darwin.realpath(candidate, nil) else {
+                continue
+            }
+            let resolved = String(cString: resolvedPtr)
+            free(resolvedPtr)
+            var resolvedStat = stat()
+            guard lstat(resolved, &resolvedStat) == 0,
+                  (resolvedStat.st_mode & S_IFMT) == S_IFDIR,
+                  isTrustedOwner(resolvedStat.st_uid) else {
+                continue
+            }
+            if resolved == candidate {
+                return path
+            }
+            let suffix = String(path.dropFirst(candidate.count))
+            return resolved + suffix
         }
         return path
     }

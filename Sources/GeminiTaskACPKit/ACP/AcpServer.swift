@@ -57,7 +57,10 @@ final class AcpSessionServer {
         self.mock = mock
         self.transport = transport
         self.environmentOverride = environment
-        let turnLog = TurnLog()
+        let turnLog = TurnLog(
+            environment: environment ?? ProcessInfo.processInfo.environment,
+            fallbackStateDirectory: sessions.directory.path
+        )
         self.turnLog = turnLog
         self.turnExecutor = TurnExecutor(
             driver: driver,
@@ -72,7 +75,13 @@ final class AcpSessionServer {
     }
 
     var runtimeEnvironment: [String: String] {
-        environmentOverride ?? ProcessInfo.processInfo.environment
+        guard var env = environmentOverride else {
+            return ProcessInfo.processInfo.environment
+        }
+        if RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_STATE_DIR"]) == nil {
+            env["GEMINI_TASK_ACP_STATE_DIR"] = sessions.directory.path
+        }
+        return env
     }
 
     private var locale: AppLocale {
@@ -486,12 +495,12 @@ final class AcpSessionServer {
 
     /// Single per-RPC snapshot of the live AX model and authoritative switchable catalog so one
     /// RPC does not re-read AX or re-probe the picker for each derived value.
-    private func loadModelCatalogInputs() -> ModelCatalogInputs {
+    private func loadModelCatalogInputs(allowProbe: Bool = true) -> ModelCatalogInputs {
         let env = runtimeEnvironment
-        let liveCurrent = driver.currentModelName().map(ModelNameNormalizer.normalizeRaw)
         let usesEnv = ModelCatalog.configuredModels(environment: env) != nil
-        let pickerModels = usesEnv ? [] : availablePickerModels()
-        let badgeModels = usesEnv ? [] : ModelCatalog.badgeModelNames(environment: env)
+        let pickerModels = usesEnv ? [] : availablePickerModels(allowProbe: allowProbe)
+        let liveCurrent = driver.currentModelName().map(ModelNameNormalizer.normalizeRaw)
+        let badgeModels = (usesEnv || !pickerModels.isEmpty) ? [] : ModelCatalog.badgeModelNames(environment: env)
         let candidates = ModelCatalog.availableNames(
             current: liveCurrent,
             pickerModels: pickerModels,
@@ -511,7 +520,10 @@ final class AcpSessionServer {
         return candidates.first { $0.caseInsensitiveCompare(requested) == .orderedSame }
     }
 
-    private func availablePickerModels() -> [String] {
+    private func availablePickerModels(allowProbe: Bool = true) -> [String] {
+        guard allowProbe else {
+            return driver.pickerModelNames(allowProbe: false)
+        }
         lock.lock()
         let idle = (runningSessionId == nil)
         lock.unlock()
@@ -784,7 +796,13 @@ final class AcpSessionServer {
         guard ModelNameNormalizer.isObservedModel(observed) else {
             return
         }
-        let inputs = loadModelCatalogInputs()
+        if let existingModel = existing.map({ ModelNameNormalizer.normalizeRaw($0.model) }),
+           !existingModel.isEmpty,
+           existingModel.caseInsensitiveCompare(observed) == .orderedSame
+        {
+            return
+        }
+        let inputs = loadModelCatalogInputs(allowProbe: false)
         let allowedInCatalog = ModelNameNormalizer.isAuto(observed)
             || (inputs.liveCurrent.map { $0.caseInsensitiveCompare(observed) == .orderedSame } ?? false)
             || inputs.candidates.contains { $0.caseInsensitiveCompare(observed) == .orderedSame }

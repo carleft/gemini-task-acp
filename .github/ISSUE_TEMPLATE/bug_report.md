@@ -30,7 +30,7 @@ Run the command below and drag-and-drop the generated `.zip` file here (add `--c
 gemini-task-acp bugreport
 ```
 
-<!-- If you prefer not to attach a zip, run `gemini-task-acp doctor --json` (redacted) instead. -->
+<!-- If you prefer not to attach a zip, run `gemini-task-acp bugreport --dir` and paste its redacted `doctor.json` (note: raw `gemini-task-acp doctor --json` is NOT redacted). -->
 
 ## Client Info
 

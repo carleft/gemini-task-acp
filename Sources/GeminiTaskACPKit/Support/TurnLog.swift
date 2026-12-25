@@ -26,7 +26,8 @@ final class TurnLog {
 
     init(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        directory: String? = nil
+        directory: String? = nil,
+        fallbackStateDirectory: String? = nil
     ) {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -41,9 +42,15 @@ final class TurnLog {
             let normalizedLog = BridgeLogStore.normalizedPath(overrideLog)
             logDir = (normalizedLog as NSString).deletingLastPathComponent
             enforceLogDirMode0700 = false
+        } else if let explicitState = RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_STATE_DIR"]) {
+            logDir = BridgeLogStore.normalizedPath(explicitState)
+            enforceLogDirMode0700 = true
+        } else if let fallbackState = RuntimeConfig.cleaned(fallbackStateDirectory) {
+            logDir = BridgeLogStore.normalizedPath(fallbackState)
+            enforceLogDirMode0700 = true
         } else {
             logDir = BridgeLogStore.normalizedPath(
-                (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-task-acp")
+                RuntimeConfig.stateDirectory(environment: environment).path
             )
             enforceLogDirMode0700 = true
         }

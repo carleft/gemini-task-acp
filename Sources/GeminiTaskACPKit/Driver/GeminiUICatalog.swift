@@ -92,6 +92,12 @@ enum GeminiUICatalog {
         zhHans: ["下一个模型"]
     )
 
+    static let previousModelTitles = BilingualTerms(
+        name: "previousModelTitles",
+        en: ["Previous Model"],
+        zhHans: ["上一个模型"]
+    )
+
     static let modelSelectorDescriptions = BilingualTerms(
         name: "modelSelectorDescriptions",
         en: ["select model", "choose model"],
@@ -223,6 +229,7 @@ enum GeminiUICatalog {
         createAccountButtonLabels,
         newChatLabels,
         nextModelTitles,
+        previousModelTitles,
         modelSelectorDescriptions,
         modelSelectorHelps,
         taskModeComposerTerms,
@@ -534,6 +541,18 @@ enum GeminiUICatalog {
     static func isNextModelMenuItem(title: String, cmdChar: String = "", cmdModifiers: Int? = nil) -> Bool {
         if isNextModelTitle(title) { return true }
         return cmdChar.trimmingCharacters(in: .whitespacesAndNewlines) == "]"
+            && cmdModifiers == menuModifierShift
+    }
+
+    static func isPreviousModelTitle(_ text: String) -> Bool {
+        let exact = Set(previousModelTitles.all)
+        return exact.contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Matches `Edit → Previous Model` by localized title or language-independent `⇧⌘[` shortcut.
+    static func isPreviousModelMenuItem(title: String, cmdChar: String = "", cmdModifiers: Int? = nil) -> Bool {
+        if isPreviousModelTitle(title) { return true }
+        return cmdChar.trimmingCharacters(in: .whitespacesAndNewlines) == "["
             && cmdModifiers == menuModifierShift
     }
 
