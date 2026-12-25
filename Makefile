@@ -21,8 +21,10 @@ RESTART_SCRIPT := scripts/restart-gemini-task-acp.mjs
 T3_PORT ?= 3773
 NPM_VERSION ?= 0.0.0-dev.1
 NPM_OUT_DIR ?= dist
+TRACE_LOG_DIR := $(or $(strip $(GEMINI_TASK_ACP_LOG_DIR)),$(HOME)/.config/gemini-task-acp)
+TRACE_DIR := $(or $(strip $(GEMINI_TASK_ACP_TRACE_DIR)),$(TRACE_LOG_DIR)/traces)
 
-.PHONY: all sign test test-suite restart clean npm-pack check-guards FORCE inspect inspect-cli inspect-follow trace-on trace-off trace-clear inspect-trace inspect-trace-follow
+.PHONY: all sign test test-suite restart clean npm-pack check-guards FORCE trace-on trace-off trace-clear
 
 all: sign
 
@@ -94,26 +96,39 @@ FORCE:
 npm-pack:
 	./scripts/pack-npm.sh --version "$(NPM_VERSION)" --out-dir "$(NPM_OUT_DIR)"
 
-inspect:
-	python3 scripts/acp_inspector.py
-
-inspect-cli:
-	python3 scripts/acp_inspector.py --latest
-
-inspect-follow:
-	python3 scripts/acp_inspector.py --follow
-
 trace-on:
-	python3 scripts/acp_inspector.py --trace-on
+	@if [ -L "$(TRACE_LOG_DIR)" ]; then \
+		echo "error: refusing to use symlink log directory $(TRACE_LOG_DIR)" >&2; exit 1; \
+	fi
+	@mkdir -p -m 0700 "$(TRACE_LOG_DIR)" && chmod 0700 "$(TRACE_LOG_DIR)"
+	@toggle="$(TRACE_LOG_DIR)/trace-content.enabled"; \
+	if [ -L "$$toggle" ] || { [ -e "$$toggle" ] && [ ! -f "$$toggle" ]; }; then \
+		echo "error: refusing to write non-regular file $$toggle" >&2; exit 1; \
+	fi; \
+	(umask 077 && : > "$$toggle") && chmod 0600 "$$toggle" && echo "TurnTrace enabled: $$toggle"
 
 trace-off:
-	python3 scripts/acp_inspector.py --trace-off
+	@if [ -L "$(TRACE_LOG_DIR)" ]; then \
+		echo "error: refusing to use symlink log directory $(TRACE_LOG_DIR)" >&2; exit 1; \
+	fi
+	@toggle="$(TRACE_LOG_DIR)/trace-content.enabled"; \
+	if [ -L "$$toggle" ] || { [ -e "$$toggle" ] && [ ! -f "$$toggle" ]; }; then \
+		echo "error: refusing to remove non-regular file $$toggle" >&2; exit 1; \
+	fi; \
+	rm -f "$$toggle" && echo "TurnTrace disabled: $$toggle"
 
 trace-clear:
-	python3 scripts/acp_inspector.py --trace-clear
-
-inspect-trace:
-	python3 scripts/acp_inspector.py --trace-latest
-
-inspect-trace-follow:
-	python3 scripts/acp_inspector.py --trace-follow
+	@if [ -L "$(TRACE_LOG_DIR)" ]; then \
+		echo "error: refusing to use symlink log directory $(TRACE_LOG_DIR)" >&2; exit 1; \
+	fi
+	@last="$(TRACE_LOG_DIR)/last-trace.jsonl"; \
+	if [ -L "$$last" ] || { [ -e "$$last" ] && [ ! -f "$$last" ]; }; then \
+		echo "error: refusing to remove non-regular file $$last" >&2; exit 1; \
+	fi; \
+	rm -f "$$last"
+	@if [ -L "$(TRACE_DIR)" ]; then \
+		echo "error: refusing to clear symlink trace directory $(TRACE_DIR)" >&2; exit 1; \
+	elif [ -d "$(TRACE_DIR)" ]; then \
+		find "$(TRACE_DIR)" -maxdepth 1 -type f -name '*.jsonl' -delete; \
+	fi
+	@echo "TurnTrace files cleared in $(TRACE_LOG_DIR) and $(TRACE_DIR)"

@@ -1382,7 +1382,6 @@ final class DBReplySourceTests {
         XCTAssertEqual(RuntimeConfig.dbSettleInterval(environment: ["GEMINI_TASK_ACP_DB_SETTLE": "-1"]), 2.0)
         XCTAssertTrue(RuntimeConfig.keychainInteractionAllowed(environment: [:]))
         XCTAssertFalse(RuntimeConfig.keychainInteractionAllowed(environment: ["GEMINI_TASK_ACP_KEYCHAIN_INTERACTION": "0"]))
-        XCTAssertEqual(RuntimeConfig.dbSettleInterval(environment: ["GEMDEX_DB_SETTLE": "0.9"]), 0.9)
     }
 
     func testDecryptorNoNewRowAndFirstTurn() throws {

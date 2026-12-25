@@ -383,7 +383,7 @@ final class FocusGuardTests {
 
         let override = AccountResolver.resolveStore(
             home: home,
-            environment: ["GEMDEX_CHAT_STORE": "/tmp/custom.store", "GEMDEX_USER_ALIAS": "user9"]
+            environment: ["GEMINI_TASK_ACP_CHAT_STORE": "/tmp/custom.store", "GEMINI_TASK_ACP_USER_ALIAS": "user9"]
         )
         XCTAssertEqual(override.path, "/tmp/custom.store")
         XCTAssertEqual(override.alias, "user9")

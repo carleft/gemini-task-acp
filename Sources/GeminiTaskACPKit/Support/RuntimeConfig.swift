@@ -1,7 +1,7 @@
 import Foundation
 
 enum RuntimeConfig {
-    /// `GEMINI_TASK_ACP_*` wins. `GEMDEX_*` remains as a fallback for older shells.
+    /// Returns the first non-empty trimmed value from `keys` in order.
     static func first(_ keys: [String], environment: [String: String]) -> (key: String, value: String)? {
         for key in keys {
             if let value = cleaned(environment[key]) {
@@ -21,7 +21,7 @@ enum RuntimeConfig {
     /// `GEMINI_TASK_ACP_TURN_TIMEOUT` in seconds. Unset or non-positive means no overall turn cap.
     static func turnTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval? {
         guard let raw = first(
-            ["GEMINI_TASK_ACP_TURN_TIMEOUT", "GEMDEX_TURN_TIMEOUT"],
+            ["GEMINI_TASK_ACP_TURN_TIMEOUT"],
             environment: environment
         )?.value,
         let seconds = TimeInterval(raw),
@@ -33,7 +33,7 @@ enum RuntimeConfig {
     /// `0` fails on the first error sample; unset, negative, or invalid uses 15s.
     static func errorGrace(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = first(
-            ["GEMINI_TASK_ACP_ERROR_GRACE", "GEMDEX_ERROR_GRACE"],
+            ["GEMINI_TASK_ACP_ERROR_GRACE"],
             environment: environment
         )?.value,
         let seconds = TimeInterval(raw),
@@ -73,7 +73,7 @@ enum RuntimeConfig {
     /// `GEMINI_TASK_ACP_DB_SETTLE` in seconds. DB flushes land every 0.7–2s, so the default is 2s.
     static func dbSettleInterval(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = first(
-            ["GEMINI_TASK_ACP_DB_SETTLE", "GEMDEX_DB_SETTLE"],
+            ["GEMINI_TASK_ACP_DB_SETTLE"],
             environment: environment
         )?.value,
         let seconds = TimeInterval(raw),
@@ -105,9 +105,9 @@ enum RuntimeConfig {
         }
     }
 
-    /// `GEMINI_TASK_ACP_STATE_DIR` > `GEMDEX_STATE_DIR` > `~/.config/gemini-task-acp`.
+    /// `GEMINI_TASK_ACP_STATE_DIR` > `~/.config/gemini-task-acp`.
     static func stateDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
-        if let override = first(["GEMINI_TASK_ACP_STATE_DIR", "GEMDEX_STATE_DIR"], environment: environment) {
+        if let override = first(["GEMINI_TASK_ACP_STATE_DIR"], environment: environment) {
             return URL(fileURLWithPath: override.value, isDirectory: true)
         }
         return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)

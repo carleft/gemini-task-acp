@@ -22,7 +22,7 @@ final class FolderAuthTests {
         let dict: NSDictionary = ["user9_connected_folders_bookmarks": ["projects": bookmark]]
         XCTAssertTrue(dict.write(toFile: plist.path, atomically: true))
         let folders = FolderAuthResolver.connectedFolders(
-            environment: ["GEMDEX_PLIST": plist.path, "GEMDEX_USER_ALIAS": "user9"],
+            environment: ["GEMINI_TASK_ACP_PLIST": plist.path, "GEMINI_TASK_ACP_USER_ALIAS": "user9"],
             alias: "user9",
             plist: plist.path
         )
@@ -41,7 +41,7 @@ final class FolderAuthTests {
         let ignored = FolderAuthResolver.connectedFolders(environment: [:], alias: "user9", plist: plist.path)
         XCTAssertEqual(ignored, [])
         let used = FolderAuthResolver.connectedFolders(
-            environment: ["GEMDEX_PLIST": plist.path],
+            environment: ["GEMINI_TASK_ACP_PLIST": plist.path],
             alias: "user9",
             plist: plist.path
         )

@@ -68,10 +68,10 @@ Encyclopedia-grade, read-only reference for the local storage of the macOS `Gemi
 
 Implemented in `Sources/GeminiTaskACPKit/Storage/AccountResolver.swift`:
 
-1. If `GEMINI_TASK_ACP_CHAT_STORE` or `GEMDEX_CHAT_STORE` is set (non-empty after trimming), use that path verbatim as the store path.
+1. If `GEMINI_TASK_ACP_CHAT_STORE` is set (non-empty after trimming), use that path verbatim as the store path.
 2. Resolve the account alias, first match wins:
-   - Environment: `GEMINI_TASK_ACP_USER_ALIAS`, `GEMDEX_USER_ALIAS`, `GEMINI_APP_RUN_USER_ALIAS`.
-   - Config file: `GEMINI_TASK_ACP_ACCOUNT_CONFIG` / `GEMDEX_ACCOUNT_CONFIG`, else `~/Library/Application Support/com.google.GeminiMacOS/account_config`.
+   - Environment: `GEMINI_TASK_ACP_USER_ALIAS`.
+   - Config file: `GEMINI_TASK_ACP_ACCOUNT_CONFIG`, else `~/Library/Application Support/com.google.GeminiMacOS/account_config`.
    - Parse `account_config` as protobuf and read field 4 as UTF-8. It must be non-empty, have no leading/trailing whitespace, and consist only of printable ASCII `0x21...0x7E`; otherwise the alias is unresolved.
 3. Build `<root>` = `~/Library/Caches/com.google.GeminiMacOS/Gemini`.
    - If an alias is known: `<root>/<alias>/ChatInfo2.store`.

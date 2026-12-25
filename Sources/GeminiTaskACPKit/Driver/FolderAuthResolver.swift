@@ -32,10 +32,7 @@ enum FolderAuthResolver {
         home: String = NSHomeDirectory(),
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String {
-        if let custom = RuntimeConfig.first(
-            ["GEMINI_TASK_ACP_PLIST", "GEMDEX_PLIST", "GEMINI_APP_RUN_PLIST"],
-            environment: environment
-        ) {
+        if let custom = RuntimeConfig.first(["GEMINI_TASK_ACP_PLIST"], environment: environment) {
             return canonical(custom.value)
         }
         return (home as NSString).appendingPathComponent("Library/Preferences/com.google.GeminiMacOS.plist")
@@ -48,10 +45,7 @@ enum FolderAuthResolver {
         plist path: String? = nil
     ) -> [String] {
         let file = path ?? plistPath(home: home, environment: environment)
-        let customPlist = RuntimeConfig.first(
-            ["GEMINI_TASK_ACP_PLIST", "GEMDEX_PLIST", "GEMINI_APP_RUN_PLIST"],
-            environment: environment
-        ) != nil
+        let customPlist = RuntimeConfig.first(["GEMINI_TASK_ACP_PLIST"], environment: environment) != nil
         let resolvedAlias = alias ?? AccountResolver.resolveStore(home: home, environment: environment).alias
         if let stamp = fileStamp(file) {
             let key = CacheKey(

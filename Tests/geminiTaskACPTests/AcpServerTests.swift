@@ -8,7 +8,7 @@ final class AcpServerTests {
         try testTransientObservationErrorDoesNotEndTurn()
         try testKeychainWaitEmitsAcpMessage()
         try testStoreQueries()
-        testNewEnvPrefixWins()
+        testAccountResolverEnvOverrides()
         testTurnTimeoutAndErrorGraceConfiguration()
         testModelCatalogOrderAndOverride()
         try testNewAndResumeDynamicDiscoveryWithoutPrewarm()
@@ -276,14 +276,12 @@ final class AcpServerTests {
         XCTAssertEqual(recent, [ChatIDRow(chatUUID: "c_new", robinConversationID: "c_robin")])
     }
 
-    func testNewEnvPrefixWins() {
+    func testAccountResolverEnvOverrides() {
         let resolved = AccountResolver.resolveStore(
             home: "/tmp/unused-home",
             environment: [
                 "GEMINI_TASK_ACP_CHAT_STORE": "/tmp/new.store",
-                "GEMDEX_CHAT_STORE": "/tmp/old.store",
                 "GEMINI_TASK_ACP_USER_ALIAS": "user-new",
-                "GEMDEX_USER_ALIAS": "user-old",
             ]
         )
         XCTAssertEqual(resolved.path, "/tmp/new.store")
@@ -296,7 +294,6 @@ final class AcpServerTests {
         XCTAssertNil(RuntimeConfig.turnTimeout(environment: ["GEMINI_TASK_ACP_TURN_TIMEOUT": "0"]))
         XCTAssertNil(RuntimeConfig.turnTimeout(environment: ["GEMINI_TASK_ACP_TURN_TIMEOUT": "-5"]))
         XCTAssertEqual(RuntimeConfig.turnTimeout(environment: ["GEMINI_TASK_ACP_TURN_TIMEOUT": "600"]), 600)
-        XCTAssertEqual(RuntimeConfig.turnTimeout(environment: ["GEMDEX_TURN_TIMEOUT": "30"]), 30)
         XCTAssertEqual(RuntimeConfig.errorGrace(environment: [:]), 15)
         XCTAssertEqual(RuntimeConfig.errorGrace(environment: ["GEMINI_TASK_ACP_ERROR_GRACE": "2.5"]), 2.5)
         XCTAssertEqual(RuntimeConfig.errorGrace(environment: ["GEMINI_TASK_ACP_ERROR_GRACE": "0"]), 0)

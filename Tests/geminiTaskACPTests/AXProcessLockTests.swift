@@ -233,19 +233,12 @@ final class AXProcessLockTests {
     }
 
     private func testRuntimeConfigStateDirAutoWakeAndAXLockTimeout() {
-        // stateDirectory precedence: GEMINI_TASK_ACP_STATE_DIR > GEMDEX_STATE_DIR > ~/.config/gemini-task-acp
+        // stateDirectory precedence: GEMINI_TASK_ACP_STATE_DIR > ~/.config/gemini-task-acp
         XCTAssertEqual(
             RuntimeConfig.stateDirectory(environment: [
                 "GEMINI_TASK_ACP_STATE_DIR": "/tmp/custom-primary",
-                "GEMDEX_STATE_DIR": "/tmp/custom-legacy",
             ]).path,
             "/tmp/custom-primary"
-        )
-        XCTAssertEqual(
-            RuntimeConfig.stateDirectory(environment: [
-                "GEMDEX_STATE_DIR": "/tmp/custom-legacy",
-            ]).path,
-            "/tmp/custom-legacy"
         )
         XCTAssertTrue(
             RuntimeConfig.stateDirectory(environment: [:]).path.hasSuffix("/.config/gemini-task-acp")
