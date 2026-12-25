@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Timestamped turn diagnostics in `last-turn.log` plus a per-turn archive under `turns/`.
@@ -6,6 +7,8 @@ import Foundation
 final class TurnLog {
     let path: String
     let logDir: String
+    private let enforceLogDirMode0700: Bool
+    private let enforcePathDirMode0700: Bool
     private(set) var archivePath = ""
     private var previous = ""
     private var turnStartedAt: Date?
@@ -32,16 +35,25 @@ final class TurnLog {
         let overrideLog = RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_LOG"])
         let overrideDir = RuntimeConfig.cleaned(directory) ?? RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_LOG_DIR"])
         if let overrideDir {
-            logDir = overrideDir
+            logDir = BridgeLogStore.normalizedPath(overrideDir)
+            enforceLogDirMode0700 = true
         } else if let overrideLog {
-            logDir = (overrideLog as NSString).deletingLastPathComponent
+            let normalizedLog = BridgeLogStore.normalizedPath(overrideLog)
+            logDir = (normalizedLog as NSString).deletingLastPathComponent
+            enforceLogDirMode0700 = false
         } else {
-            logDir = (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-task-acp")
+            logDir = BridgeLogStore.normalizedPath(
+                (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-task-acp")
+            )
+            enforceLogDirMode0700 = true
         }
         if let overrideLog {
-            path = overrideLog
+            path = BridgeLogStore.normalizedPath(overrideLog)
+            let pathParent = (path as NSString).deletingLastPathComponent
+            enforcePathDirMode0700 = (pathParent == logDir && enforceLogDirMode0700)
         } else {
             path = (logDir as NSString).appendingPathComponent("last-turn.log")
+            enforcePathDirMode0700 = enforceLogDirMode0700
         }
     }
 
@@ -85,9 +97,13 @@ final class TurnLog {
         currentTurnId = shortId
         let stamp = Self.archiveStamp(turnStartedAt ?? Date())
         let turnsDir = (logDir as NSString).appendingPathComponent("turns")
-        archivePath = (turnsDir as NSString).appendingPathComponent("\(stamp)-\(shortId).log")
+        if BridgeLogStore.ensureSecureDirectory(logDir, enforceLeafMode0700: enforceLogDirMode0700) {
+            archivePath = (turnsDir as NSString).appendingPathComponent("\(stamp)-\(shortId).log")
+        } else {
+            archivePath = ""
+        }
         let rawLen = rawPromptLen ?? prompt.count
-        var fields = "session/prompt sessionId=\(sessionId) chatUUID=\(chatUUID) rawPromptLen=\(rawLen) promptLen=\(prompt.count)"
+        var fields = "session/prompt pid=\(getpid()) sessionId=\(sessionId) chatUUID=\(chatUUID) rawPromptLen=\(rawLen) promptLen=\(prompt.count)"
         if let mode = RuntimeConfig.cleaned(promptMode) {
             fields += " promptMode=\(mode)"
         }
@@ -100,7 +116,9 @@ final class TurnLog {
             fields: fields
         )
         write(line, truncate: true)
-        pruneArchives(in: turnsDir)
+        if !archivePath.isEmpty {
+            pruneArchives()
+        }
     }
 
     func event(_ line: String) {
@@ -226,61 +244,122 @@ final class TurnLog {
 
     private func rewriteLastTurn() {
         let body = lastTurnLines.joined(separator: "\n") + (lastTurnLines.isEmpty ? "" : "\n")
-        let url = URL(fileURLWithPath: path)
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? Data(body.utf8).write(to: url, options: .atomic)
+        writeAtomicSecure(path: path, payload: Data(body.utf8), enforceDirMode0700: enforcePathDirMode0700)
     }
 
     private func appendLastTurn(_ stamped: String) {
-        let url = URL(fileURLWithPath: path)
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let payload = Data((stamped + "\n").utf8)
-        if !FileManager.default.fileExists(atPath: path) {
+        let dir = (path as NSString).deletingLastPathComponent
+        let name = (path as NSString).lastPathComponent
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: enforcePathDirMode0700) else {
+            return
+        }
+        defer { close(dirFD) }
+
+        var st = stat()
+        if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT {
+                rewriteLastTurn()
+            }
+            return
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            return
+        }
+        if needsLastTurnNewlineRepair(dirFD: dirFD, name: name) {
             rewriteLastTurn()
             return
         }
-        if needsLastTurnNewlineRepair() {
-            rewriteLastTurn()
-            return
-        }
-        if let handle = FileHandle(forWritingAtPath: path) {
-            handle.seekToEndOfFile()
-            handle.write(payload)
-            try? handle.synchronize()
-            try? handle.close()
-        } else {
+        if !appendSecure(dirFD: dirFD, name: name, payload: payload) {
             rewriteLastTurn()
         }
     }
 
-    private func needsLastTurnNewlineRepair() -> Bool {
-        guard FileManager.default.fileExists(atPath: path) else { return false }
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let size = attrs[.size] as? Int, size > 0 else {
-            return false
-        }
-        guard let handle = FileHandle(forReadingAtPath: path) else { return true }
-        defer { try? handle.close() }
-        handle.seek(toFileOffset: UInt64(max(0, size - 1)))
-        let tail = handle.readData(ofLength: 1)
-        return tail.first != 0x0A
+    private func needsLastTurnNewlineRepair(dirFD: Int32, name: String) -> Bool {
+        let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        let size = st.st_size
+        guard size > 0 else { return false }
+        var tail: UInt8 = 0
+        let n = pread(fd, &tail, 1, size - 1)
+        guard n == 1 else { return true }
+        return tail != 0x0A
     }
 
     private func writeFile(path: String, payload: Data, truncate: Bool) {
-        let url = URL(fileURLWithPath: path)
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if truncate || !FileManager.default.fileExists(atPath: path) {
-            try? payload.write(to: url, options: .atomic)
+        let dir = (path as NSString).deletingLastPathComponent
+        let name = (path as NSString).lastPathComponent
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: true) else {
             return
         }
-        if let handle = FileHandle(forWritingAtPath: path) {
-            handle.seekToEndOfFile()
-            handle.write(payload)
-            try? handle.synchronize()
-            try? handle.close()
-        } else {
-            try? payload.write(to: url, options: .atomic)
+        defer { close(dirFD) }
+
+        if truncate {
+            writeAtomicSecure(dirFD: dirFD, name: name, payload: payload)
+            return
         }
+        var st = stat()
+        if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT {
+                writeAtomicSecure(dirFD: dirFD, name: name, payload: payload)
+            }
+            return
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return }
+        _ = appendSecure(dirFD: dirFD, name: name, payload: payload)
+    }
+
+    private func writeAtomicSecure(path: String, payload: Data, enforceDirMode0700: Bool) {
+        let dir = (path as NSString).deletingLastPathComponent
+        let name = (path as NSString).lastPathComponent
+        guard !name.isEmpty,
+              let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: enforceDirMode0700) else {
+            return
+        }
+        defer { close(dirFD) }
+        writeAtomicSecure(dirFD: dirFD, name: name, payload: payload)
+    }
+
+    private func writeAtomicSecure(dirFD: Int32, name: String, payload: Data) {
+        var existing = stat()
+        if fstatat(dirFD, name, &existing, AT_SYMLINK_NOFOLLOW) == 0,
+           (existing.st_mode & S_IFMT) != S_IFREG {
+            return
+        }
+        let tempName = "\(name).tmp.\(getpid()).\(UUID().uuidString)"
+        let fd = openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        var closed = false
+        defer {
+            if !closed { close(fd) }
+        }
+        guard fchmod(fd, 0o600) == 0,
+              BridgeLogStore.writeAll(fd: fd, data: payload),
+              fsync(fd) == 0 else {
+            _ = unlinkat(dirFD, tempName, 0)
+            return
+        }
+        close(fd)
+        closed = true
+        guard renameat(dirFD, tempName, dirFD, name) == 0 else {
+            _ = unlinkat(dirFD, tempName, 0)
+            return
+        }
+    }
+
+    private func appendSecure(dirFD: Int32, name: String, payload: Data) -> Bool {
+        let fd = openat(dirFD, name, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        _ = fchmod(fd, 0o600)
+        guard BridgeLogStore.writeAll(fd: fd, data: payload) else { return false }
+        _ = fsync(fd)
+        return true
     }
 
     /// Keep begin + end, reserve anomaly/milestone slots, then fill with newest remaining lines.
@@ -333,13 +412,51 @@ final class TurnLog {
         return false
     }
 
-    private func pruneArchives(in turnsDir: String) {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: turnsDir) else { return }
-        let logs = names.filter { $0.hasSuffix(".log") }.sorted()
+    private func pruneArchives() {
+        guard let parentFD = BridgeLogStore.openSecureDirectoryFD(
+            logDir,
+            enforceLeafMode0700: false,
+            createMissing: false
+        ) else {
+            return
+        }
+        defer { close(parentFD) }
+
+        let turnsFD = openat(parentFD, "turns", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard turnsFD >= 0 else { return }
+        let scanFD = fcntl(turnsFD, F_DUPFD_CLOEXEC, 0)
+        guard scanFD >= 0 else {
+            close(turnsFD)
+            return
+        }
+        guard let dir = fdopendir(scanFD) else {
+            close(scanFD)
+            close(turnsFD)
+            return
+        }
+        defer {
+            closedir(dir)
+            close(turnsFD)
+        }
+
+        var logs: [String] = []
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cstr in
+                    String(cString: cstr)
+                }
+            }
+            guard name.hasSuffix(".log") else { continue }
+            var st = stat()
+            if fstatat(turnsFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+               (st.st_mode & S_IFMT) == S_IFREG {
+                logs.append(name)
+            }
+        }
+        logs.sort()
         guard logs.count > archiveKeep else { return }
         for name in logs.prefix(logs.count - archiveKeep) {
-            try? fm.removeItem(atPath: (turnsDir as NSString).appendingPathComponent(name))
+            _ = unlinkat(turnsFD, name, 0)
         }
     }
 

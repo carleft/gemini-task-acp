@@ -14,12 +14,11 @@ enum StderrLog {
         write(TurnLog.layerLine(layer: layer, turnId: turnId, obsSeq: obsSeq, event: event, fields: fields))
     }
 
-    static func write(_ message: String, prefixed: Bool = true) {
+    static func write(_ message: String, prefixed: Bool = true, persist: Bool? = nil) {
         _ = ignoreSIGPIPE
         let text = prefixed ? "\(Product.name): \(message)\n" : "\(message)\n"
         let line = Data(text.utf8)
         lock.lock()
-        defer { lock.unlock() }
         line.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var offset = 0
@@ -33,6 +32,12 @@ enum StderrLog {
                     break
                 }
             }
+        }
+        lock.unlock()
+
+        let shouldPersist = persist ?? prefixed
+        if shouldPersist {
+            BridgeLogStore.append(message: message)
         }
     }
 }

@@ -118,7 +118,13 @@ final class AcpSessionServer {
         if transport.deliverIfResponse(message) { return }
         guard let method = message["method"] as? String else {
             if let id = message["id"] {
-                transport.respondError(id: id, code: -32600, message: "Invalid Request")
+                respondOutOfTurnError(
+                    method: "unknown",
+                    id: id,
+                    code: -32600,
+                    reason: "invalid_request",
+                    message: "Invalid Request"
+                )
             }
             return
         }
@@ -143,28 +149,32 @@ final class AcpSessionServer {
             let requested = AcpCodec.intValue(params["protocolVersion"]) ?? 1
             transport.respond(id: id, result: AcpCodec.initializeResult(requestedVersion: requested))
         case "authenticate":
-            transport.respondError(
+            respondOutOfTurnError(
+                method: method,
                 id: id,
                 code: -32601,
+                reason: "method_unsupported",
                 message: L10n.acpAuthenticateUnsupported(locale: locale)
             )
         case "session/new":
-            guard requireInitialized(id) else { return }
+            guard requireInitialized(method: method, id: id) else { return }
             createSession(id: id, params: params)
         case "session/prompt":
-            guard requireInitialized(id) else { return }
+            guard requireInitialized(method: method, id: id) else { return }
             startPrompt(id: id, params: params)
         case "session/resume":
-            guard requireInitialized(id) else { return }
+            guard requireInitialized(method: method, id: id) else { return }
             resumeSession(id: id, params: params)
         case "session/load":
-            transport.respondError(
+            respondOutOfTurnError(
+                method: method,
                 id: id,
                 code: -32601,
+                reason: "method_unsupported",
                 message: L10n.acpLoadSessionUnsupported(locale: locale)
             )
         case "session/list":
-            guard requireInitialized(id) else { return }
+            guard requireInitialized(method: method, id: id) else { return }
             let sessions = self.sessions.all().map { record -> [String: Any] in
                 [
                     "sessionId": record.sessionId,
@@ -175,7 +185,7 @@ final class AcpSessionServer {
             }
             transport.respond(id: id, result: ["sessions": sessions])
         case "session/set_title":
-            guard requireInitialized(id) else { return }
+            guard requireInitialized(method: method, id: id) else { return }
             setSessionTitle(id: id, params: params)
         case "session/set_mode":
             StderrLog.write("Ignoring session/set_mode")
@@ -183,19 +193,47 @@ final class AcpSessionServer {
             if let mode = params["mode"] { result["mode"] = mode }
             transport.respond(id: id, result: result)
         case "session/set_config_option":
-            guard requireInitialized(id) else { return }
+            guard requireInitialized(method: method, id: id) else { return }
             setConfigOption(id: id, params: params)
         case "session/set_model", "unstable_setSessionModel":
-            guard requireInitialized(id) else { return }
+            guard requireInitialized(method: method, id: id) else { return }
             setModel(id: id, params: params)
         default:
-            transport.respondError(id: id, code: -32601, message: "Method not found: \(method)")
+            respondOutOfTurnError(
+                method: method,
+                id: id,
+                code: -32601,
+                reason: "method_not_found",
+                message: "Method not found: \(method)"
+            )
         }
     }
 
-    private func requireInitialized(_ id: Any) -> Bool {
+    private func respondOutOfTurnError(
+        method: String,
+        id: Any,
+        code: Int,
+        reason: String,
+        sessionId: String? = nil,
+        message: String
+    ) {
+        if let sessionId, !sessionId.isEmpty {
+            StderrLog.write("\(method) error code=\(code) reason=\(reason) sessionId=\(sessionId)")
+        } else {
+            StderrLog.write("\(method) error code=\(code) reason=\(reason)")
+        }
+        transport.respondError(id: id, code: code, message: message)
+    }
+
+    private func requireInitialized(method: String, id: Any) -> Bool {
         if initialized { return true }
-        transport.respondError(id: id, code: -32600, message: L10n.acpRequireInitialized(locale: locale))
+        respondOutOfTurnError(
+            method: method,
+            id: id,
+            code: -32600,
+            reason: "not_initialized",
+            message: L10n.acpRequireInitialized(locale: locale)
+        )
         return false
     }
 
@@ -242,7 +280,13 @@ final class AcpSessionServer {
     private func createSession(id: Any, params: [String: Any]) {
         let raw = (params["cwd"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard raw.hasPrefix("/") else {
-            transport.respondError(id: id, code: -32602, message: L10n.acpCwdMustBeAbsolute(locale: locale))
+            respondOutOfTurnError(
+                method: "session/new",
+                id: id,
+                code: -32602,
+                reason: "cwd_not_absolute",
+                message: L10n.acpCwdMustBeAbsolute(locale: locale)
+            )
             return
         }
         let cwd = FolderAuthResolver.canonical(raw)
@@ -284,18 +328,38 @@ final class AcpSessionServer {
 
     private func resumeSession(id: Any, params: [String: Any]) {
         guard let sessionId = params["sessionId"] as? String, var record = sessions.get(sessionId) else {
-            transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
+            respondOutOfTurnError(
+                method: "session/resume",
+                id: id,
+                code: -32002,
+                reason: "unknown_session",
+                message: L10n.acpUnknownSession(locale: locale)
+            )
             return
         }
         if let raw = params["cwd"] as? String {
             let cwd = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard cwd.hasPrefix("/") else {
-                transport.respondError(id: id, code: -32602, message: L10n.acpCwdMustBeAbsolute(locale: locale))
+                respondOutOfTurnError(
+                    method: "session/resume",
+                    id: id,
+                    code: -32602,
+                    reason: "cwd_not_absolute",
+                    sessionId: sessionId,
+                    message: L10n.acpCwdMustBeAbsolute(locale: locale)
+                )
                 return
             }
             let canonical = FolderAuthResolver.canonical(cwd)
             guard canonical == record.cwd else {
-                transport.respondError(id: id, code: -32602, message: L10n.acpResumeCwdMismatch(locale: locale))
+                respondOutOfTurnError(
+                    method: "session/resume",
+                    id: id,
+                    code: -32602,
+                    reason: "cwd_mismatch",
+                    sessionId: sessionId,
+                    message: L10n.acpResumeCwdMismatch(locale: locale)
+                )
                 return
             }
         }
@@ -320,20 +384,45 @@ final class AcpSessionServer {
         let configID = ((params["configId"] as? String) ?? (params["id"] as? String) ?? "model")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard configID.isEmpty || configID == "model" else {
-            transport.respondError(id: id, code: -32602, message: L10n.acpUnknownConfigOption(configID, locale: locale))
+            respondOutOfTurnError(
+                method: "session/set_config_option",
+                id: id,
+                code: -32602,
+                reason: "unknown_config_option",
+                message: L10n.acpUnknownConfigOption(configID, locale: locale)
+            )
             return
         }
         guard let model = configValue(params) else {
-            transport.respondError(id: id, code: -32602, message: L10n.acpConfigOptionRequiresModelValue(locale: locale))
+            respondOutOfTurnError(
+                method: "session/set_config_option",
+                id: id,
+                code: -32602,
+                reason: "missing_model_value",
+                message: L10n.acpConfigOptionRequiresModelValue(locale: locale)
+            )
             return
         }
         guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
-            transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
+            respondOutOfTurnError(
+                method: "session/set_config_option",
+                id: id,
+                code: -32002,
+                reason: "unknown_session",
+                message: L10n.acpUnknownSession(locale: locale)
+            )
             return
         }
         let inputs = loadModelCatalogInputs()
         guard let canonicalModel = resolveSwitchableCandidate(model, candidates: inputs.candidates) else {
-            transport.respondError(id: id, code: -32602, message: L10n.acpModelNotSwitchable(model, locale: locale))
+            respondOutOfTurnError(
+                method: "session/set_config_option",
+                id: id,
+                code: -32602,
+                reason: "model_not_switchable",
+                sessionId: sessionId,
+                message: L10n.acpModelNotSwitchable(model, locale: locale)
+            )
             return
         }
         let now = Date().timeIntervalSince1970
@@ -348,16 +437,35 @@ final class AcpSessionServer {
 
     private func setModel(id: Any, params: [String: Any]) {
         guard let model = configValue(params) else {
-            transport.respondError(id: id, code: -32602, message: L10n.acpModelIDRequired(locale: locale))
+            respondOutOfTurnError(
+                method: "session/set_model",
+                id: id,
+                code: -32602,
+                reason: "missing_model_id",
+                message: L10n.acpModelIDRequired(locale: locale)
+            )
             return
         }
         guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
-            transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
+            respondOutOfTurnError(
+                method: "session/set_model",
+                id: id,
+                code: -32002,
+                reason: "unknown_session",
+                message: L10n.acpUnknownSession(locale: locale)
+            )
             return
         }
         let inputs = loadModelCatalogInputs()
         guard let canonicalModel = resolveSwitchableCandidate(model, candidates: inputs.candidates) else {
-            transport.respondError(id: id, code: -32602, message: L10n.acpModelNotSwitchable(model, locale: locale))
+            respondOutOfTurnError(
+                method: "session/set_model",
+                id: id,
+                code: -32602,
+                reason: "model_not_switchable",
+                sessionId: sessionId,
+                message: L10n.acpModelNotSwitchable(model, locale: locale)
+            )
             return
         }
         let now = Date().timeIntervalSince1970
@@ -494,7 +602,13 @@ final class AcpSessionServer {
 
     private func startPrompt(id: Any, params: [String: Any]) {
         guard let sessionId = params["sessionId"] as? String, let record = sessions.get(sessionId) else {
-            transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
+            respondOutOfTurnError(
+                method: "session/prompt",
+                id: id,
+                code: -32002,
+                reason: "unknown_session",
+                message: L10n.acpUnknownSession(locale: locale)
+            )
             return
         }
         let parsed = AcpCodec.parsePrompt(params["prompt"], locale: locale)
@@ -514,7 +628,14 @@ final class AcpSessionServer {
                 )
                 return
             }
-            transport.respondError(id: id, code: -32602, message: L10n.acpEmptyPrompt(locale: locale))
+            respondOutOfTurnError(
+                method: "session/prompt",
+                id: id,
+                code: -32602,
+                reason: "empty_prompt",
+                sessionId: sessionId,
+                message: L10n.acpEmptyPrompt(locale: locale)
+            )
             return
         }
         var text = parsed.text
@@ -531,7 +652,14 @@ final class AcpSessionServer {
         lock.lock()
         if active[sessionId] != nil {
             lock.unlock()
-            transport.respondError(id: id, code: -32603, message: L10n.acpTurnAlreadyInProgress(locale: locale))
+            respondOutOfTurnError(
+                method: "session/prompt",
+                id: id,
+                code: -32603,
+                reason: "turn_already_in_progress",
+                sessionId: sessionId,
+                message: L10n.acpTurnAlreadyInProgress(locale: locale)
+            )
             return
         }
         active[sessionId] = control
@@ -551,7 +679,14 @@ final class AcpSessionServer {
             do {
                 attachments = try PromptInputImageStore.shared.materialize(parsed.images)
             } catch {
-                transport.respondError(id: id, code: -32602, message: L10n.acpProcessInputImageFailed(L10n.Errors.render(error, locale: locale), locale: locale))
+                respondOutOfTurnError(
+                    method: "session/prompt",
+                    id: id,
+                    code: -32602,
+                    reason: "image_materialize_failed",
+                    sessionId: sessionId,
+                    message: L10n.acpProcessInputImageFailed(L10n.Errors.render(error, locale: locale), locale: locale)
+                )
                 return
             }
         }
@@ -683,16 +818,36 @@ final class AcpSessionServer {
 
     private func setSessionTitle(id: Any, params: [String: Any]) {
         guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
-            transport.respondError(id: id, code: -32002, message: L10n.acpUnknownSession(locale: locale))
+            respondOutOfTurnError(
+                method: "session/set_title",
+                id: id,
+                code: -32002,
+                reason: "unknown_session",
+                message: L10n.acpUnknownSession(locale: locale)
+            )
             return
         }
         guard let raw = params["title"] as? String else {
-            transport.respondError(id: id, code: -32602, message: L10n.acpSetTitleRequiresTitle(locale: locale))
+            respondOutOfTurnError(
+                method: "session/set_title",
+                id: id,
+                code: -32602,
+                reason: "missing_title",
+                sessionId: sessionId,
+                message: L10n.acpSetTitleRequiresTitle(locale: locale)
+            )
             return
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            transport.respondError(id: id, code: -32602, message: L10n.acpSetTitleRequiresTitle(locale: locale))
+            respondOutOfTurnError(
+                method: "session/set_title",
+                id: id,
+                code: -32602,
+                reason: "empty_title",
+                sessionId: sessionId,
+                message: L10n.acpSetTitleRequiresTitle(locale: locale)
+            )
             return
         }
         sessions.mutate(sessionId) { record in

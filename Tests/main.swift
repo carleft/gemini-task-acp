@@ -1,4 +1,9 @@
+import Darwin
 import Foundation
+
+// Prevent unit tests from writing into the user's real ~/.config/gemini-task-acp/bridge.log
+// unless a test explicitly overrides GEMINI_TASK_ACP_BRIDGE_LOG via withEnvironment.
+_ = setenv(BridgeLogStore.envKey, "off", 1)
 
 let suites: [(name: String, run: () throws -> Void)] = [
     ("FocusGuard", { try FocusGuardTests().runAll() }),
@@ -32,6 +37,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("AXProcessLock", { try AXProcessLockTests().runAll() }),
     ("ModelPickerCache", { try ModelPickerCacheTests().runAll() }),
     ("EnvironmentReportVersion", { try EnvironmentReportVersionTests().runAll() }),
+    ("BridgeLog", { try BridgeLogTests().runAll() }),
 ]
 
 private func writeStderr(_ text: String) {
