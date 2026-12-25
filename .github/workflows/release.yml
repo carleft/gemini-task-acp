@@ -12,7 +12,10 @@ name: Release
 #   APPLE_NOTARY_APPLE_ID             alternative to the API key
 #   APPLE_NOTARY_PASSWORD
 #   APPLE_NOTARY_TEAM_ID
-#   NPM_TOKEN                         npm publish; skipped when unset
+#
+# npm publishing uses GitHub Actions OIDC Trusted Publishing instead of a
+# long-lived token. Configure a trusted publisher on npmjs.com for
+# carleft/gemini-task-acp with workflow filename release.yml.
 #
 # A prerelease is a SemVer prerelease identifier (the hyphen before '+'), not a
 # hyphen inside build metadata. Prereleases publish a GitHub prerelease and an
@@ -31,6 +34,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -50,7 +54,10 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: "24"
+
+      - name: Upgrade npm for Trusted Publishing
+        run: npm install -g npm@^12.2.0
 
       - name: Resolve version
         id: version
@@ -300,21 +307,12 @@ jobs:
 
       - name: Publish npm package
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          if [[ -z "${NPM_TOKEN:-}" ]]; then
-            echo "NPM_TOKEN is unset; skipping npm publish."
-            exit 0
-          fi
-          umask 077
-          NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
-          cleanup_npmrc() { rm -f "$NPM_CONFIG_USERCONFIG"; }
-          trap cleanup_npmrc EXIT
-          # Leave ${NPM_TOKEN} unexpanded so the token stays in the environment.
-          printf '%s\n' '//registry.npmjs.org/:_authToken=${NPM_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
-          export NPM_CONFIG_USERCONFIG
+          # Trusted Publishing exchanges the GitHub Actions OIDC token for a
+          # short-lived npm publish token; no long-lived NPM_TOKEN is used.
+          unset NODE_AUTH_TOKEN NPM_TOKEN
           cd dist/packaging/npm
           args=(publish --access public --ignore-scripts)
           if [[ "${IS_PRERELEASE:-}" == "true" ]]; then
