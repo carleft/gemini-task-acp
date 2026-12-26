@@ -81,6 +81,12 @@ A zero-dependency, native macOS ACP v1 stdio server: it wraps the locally signed
 - Allowing concurrent `session/prompt` or changing the default deletion policy of `session/close`.
 - Editing version numbers by hand, pushing directly to `main`, bypassing hooks, or committing real chat/Keychain data.
 
+## Daily CI
+
+- Read [docs/ci.md](docs/ci.md). Trusted owner pushes are checked automatically by local-ci under the required GitHub status `local-ci / test`. GitHub Actions remains responsible for releases.
+- Run `bash scripts/ci.sh` on macOS to reproduce the full check for committed HEAD. It includes `make test`, both T3 wrapper tests, packaging checks and an offline npm install and version assertion. Use `make test` directly for uncommitted edits.
+- Keep CI independent of the developer checkout, real Gemini data, Keychain, personal signing, and running providers. Never add `make restart` or live E2E to CI. The restart requirement below applies only to local development.
+
 ## Pre-delivery Verification
 
 - After modifying `Sources/` or any build configuration that affects `.build/gemini-task-acp`, run `make test` first and then `make restart` before your final reply.

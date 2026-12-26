@@ -116,7 +116,7 @@ codesign -dvv "$HOME/.t3/runtime/launcher/t3"
 ## Pull Requests
 
 - Keep changes focused and include unit tests for behavioral changes.
-- Verify `make test` and `python3 scripts/render-packaging.py --self-test` pass before opening a PR.
+- Run `bash scripts/ci.sh` on the committed HEAD before opening a PR. See [daily CI](docs/ci.md) for the required `local-ci / test` status, trusted push policy, docs-only checks and recovery. Forks are not automatically executed on the maintainer’s Mac.
 - Avoid committing personal paths, local machine identifiers, or real chat/Keychain data in tests or fixtures.
 
 ## Maintainer / Debugging Commands

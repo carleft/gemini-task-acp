@@ -12,12 +12,10 @@ if [[ -z "${BASE_SHA:-}" || -z "${HEAD_SHA:-}" ]]; then
   exit 0
 fi
 if ! git diff --no-renames --name-only -z "${BASE_SHA}...${HEAD_SHA}" > "$RUNNER_TEMP/changed-files.nul" 2>/dev/null; then
-  if ! git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA" >/dev/null 2>&1 \
-    || ! git diff --no-renames --name-only -z "${BASE_SHA}...${HEAD_SHA}" > "$RUNNER_TEMP/changed-files.nul" 2>/dev/null; then
-    echo "git fetch/diff failed: failing closed."
-    echo "code=true" >> "$GITHUB_OUTPUT"
-    exit 0
-  fi
+  # Never fetch from a build job. Missing history must result in full CI.
+  echo "Cannot compare the local base and head: running full CI."
+  echo "code=true" >> "$GITHUB_OUTPUT"
+  exit 0
 fi
 count=0
 code=false
