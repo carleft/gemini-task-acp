@@ -162,9 +162,7 @@ final class LiveGeminiAXDriver: AgentDriver {
         attachments: [PromptAttachment],
         shouldCancel: (() -> Bool)?
     ) throws -> String {
-        let baseTimeout = RuntimeConfig.axLockTimeout()
-        let effectiveTimeout = RuntimeConfig.turnTimeout().map { min(baseTimeout, $0) } ?? baseTimeout
-        return try withAXLock(op: "submit", timeout: effectiveTimeout, shouldCancel: shouldCancel) {
+        return try withAXLock(op: "submit", timeout: AXProcessLock.submitTimeout, shouldCancel: shouldCancel) {
             try submitImpl(
                 existingChatUUID: existingChatUUID,
                 mountDir: mountDir,
@@ -248,7 +246,16 @@ final class LiveGeminiAXDriver: AgentDriver {
         } ?? nil
     }
 
+    func stopSelectedConversation(chatUUID: String) -> Bool {
+        stopConversation(chatUUID: chatUUID, allowFocus: false)
+    }
+
     func stopConversation(chatUUID: String) -> Bool {
+        stopConversation(chatUUID: chatUUID, allowFocus: true)
+    }
+
+    private func stopConversation(chatUUID: String, allowFocus: Bool) -> Bool {
+        guard !chatUUID.isEmpty else { return false }
         eventMonitor.signal()
         return StopConversationCoordinator.stop(
             chatUUID: chatUUID,
@@ -269,10 +276,11 @@ final class LiveGeminiAXDriver: AgentDriver {
             performAXStop: {
                 let timeout = min(5.0, RuntimeConfig.axLockTimeout())
                 return self.tryWithAXLock(op: "stopConversation", timeout: timeout) {
-                    if !chatUUID.isEmpty {
-                        _ = try? self.focusImpl(chatUUID)
+                    if allowFocus {
+                        do { try self.focusImpl(chatUUID) } catch { return false }
                     }
-                    return self.preservingFocus("stopConversation") { self.stopImpl() }
+                    let ids = self.locateCandidateIDs(chatUUID)
+                    return self.preservingFocus("stopConversation") { self.stopImpl(candidateIDs: ids) }
                 } ?? false
             }
         )
@@ -364,24 +372,9 @@ final class LiveGeminiAXDriver: AgentDriver {
             return try body()
         }
         let effectiveTimeout = timeout ?? RuntimeConfig.axLockTimeout()
-        let acquiredGuard: AXProcessLock.LockGuard
-        switch axProcessLock.acquire(op: op, timeout: effectiveTimeout, shouldCancel: shouldCancel) {
-        case .acquired(let token, _):
-            acquiredGuard = token
-        case .cancelled:
-            throw DriverError(
-                message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
-                kind: .axLockCancelled
-            )
-        case .timedOut:
-            let seconds = max(1, Int(effectiveTimeout.rounded()))
-            throw DriverError(
-                message: L10n.Errors.renderKind(.axLockTimeout(seconds: seconds), locale: .en),
-                kind: .axLockTimeout(seconds: seconds)
-            )
-        case .failed(let code):
-            throw DriverError(message: "Failed to acquire AX process lock (errno=\(code))")
-        }
+        let acquiredGuard = try axProcessLock.acquireForDriver(
+            op: op, timeout: effectiveTimeout, shouldCancel: shouldCancel
+        )
         defer { acquiredGuard.release() }
         return try sync {
             axLockDepth += 1
@@ -424,5 +417,32 @@ final class LiveGeminiAXDriver: AgentDriver {
             return try body()
         }
         return try queue.sync(execute: body)
+    }
+}
+
+extension AXProcessLock {
+    static var submitTimeout: TimeInterval {
+        let baseTimeout = RuntimeConfig.axLockTimeout()
+        return RuntimeConfig.turnTimeout().map { min(baseTimeout, $0) } ?? baseTimeout
+    }
+
+    func acquireForDriver(op: String, timeout: TimeInterval, shouldCancel: (() -> Bool)?) throws -> LockGuard {
+        switch acquire(op: op, timeout: timeout, shouldCancel: shouldCancel) {
+        case .acquired(let token, _):
+            return token
+        case .cancelled:
+            throw DriverError(
+                message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                kind: .axLockCancelled
+            )
+        case .timedOut:
+            let seconds = max(1, Int(timeout.rounded()))
+            throw DriverError(
+                message: L10n.Errors.renderKind(.axLockTimeout(seconds: seconds), locale: .en),
+                kind: .axLockTimeout(seconds: seconds)
+            )
+        case .failed(let code):
+            throw DriverError(message: "Failed to acquire AX process lock (errno=\(code))")
+        }
     }
 }

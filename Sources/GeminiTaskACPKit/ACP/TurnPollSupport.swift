@@ -3,7 +3,7 @@ import Foundation
 /// Tracks transient observation error grace window and terminal diagnostic bypass rules.
 struct TurnErrorGraceTracker {
     private let graceInterval: TimeInterval
-    private var errorSince: Date?
+    private var errorSince: TimeInterval?
 
     init(graceInterval: TimeInterval) {
         self.graceInterval = graceInterval
@@ -15,7 +15,7 @@ struct TurnErrorGraceTracker {
 
     mutating func evaluate(
         diagnostic: String?,
-        now: Date = Date()
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> (shouldFail: Bool, shouldStopConversation: Bool) {
         let since = errorSince ?? now
         if errorSince == nil { errorSince = since }
@@ -24,14 +24,16 @@ struct TurnErrorGraceTracker {
             || diag == "no-assistant-row-timeout"
             || diag == "transient-timeout"
             || diag == "hard-failure"
-        let shouldFail = bypassErrorGrace || now.timeIntervalSince(since) >= graceInterval
+        let shouldFail = bypassErrorGrace || now - since >= graceInterval
         return (shouldFail: shouldFail, shouldStopConversation: diag != "no-user-row-timeout")
     }
 }
 
 /// Pure polling/diff/formatting helpers shared by `TurnExecutor` and `TurnFinalizationCoordinator`.
 enum TurnPollPolicy {
-    static func hasMaterialChange(from previous: TurnObservation, to current: TurnObservation) -> Bool {
+    static func hasMaterialChange(
+        from previous: TurnObservation, to current: TurnObservation, includeUnhandledFields: Bool = true
+    ) -> Bool {
         current.markdown != previous.markdown
             || current.thoughtText != previous.thoughtText
             || current.dbCompletion != previous.dbCompletion
@@ -41,7 +43,9 @@ enum TurnPollPolicy {
             || current.followUpSuggestions != previous.followUpSuggestions
             || current.documentArtifacts != previous.documentArtifacts
             || current.webSources != previous.webSources
-            || current.unhandledMessageTreeFields != previous.unhandledMessageTreeFields
+            // Unknown fields carry only wire metadata and byte counts. Reconfirm
+            // changes at finish, but do not use size jitter as a progress signal.
+            || (includeUnhandledFields && current.unhandledMessageTreeFields != previous.unhandledMessageTreeFields)
     }
 
     static func pollTimeout(
@@ -56,7 +60,7 @@ enum TurnPollPolicy {
     }
 
     static func timeoutLabel(_ seconds: TimeInterval) -> String {
-        if seconds == seconds.rounded() { return String(Int(seconds)) }
+        if let integer = Int(exactly: seconds) { return String(integer) }
         return String(format: "%g", seconds)
     }
 

@@ -11,6 +11,8 @@ final class MockAgentDriver: AgentDriver {
     private var stopVisible = false
     private var pendingApproval: ApprovalRequest?
     private var stallUntil: Date?
+    private var frozen = false
+    private var stopFails = false
     private var folder = false
     private var bytes = 0
     private var streaming = false
@@ -148,6 +150,53 @@ final class MockAgentDriver: AgentDriver {
         mountDir: String,
         model: String,
         prompt: String,
+        attachments: [PromptAttachment],
+        shouldCancel: (() -> Bool)?
+    ) throws -> String {
+        func submitMock() throws -> String {
+            try submit(existingChatUUID: existingChatUUID, mountDir: mountDir, model: model,
+                       prompt: prompt, attachments: attachments)
+        }
+
+        // Only the explicit subprocess test may hold a real AX lock or create barrier files.
+        guard CommandLine.arguments.contains("--mock"),
+              ProcessInfo.processInfo.environment["GEMINI_TASK_ACP_MOCK_AX_BARRIER"] == "1" else {
+            return try submitMock()
+        }
+        let directory = RuntimeConfig.stateDirectory()
+        func signal(_ name: String) -> URL {
+            directory.appendingPathComponent("mock-ax-\(getpid()).\(name)")
+        }
+        let processLock = AXProcessLock(directory: directory, onContention: {
+            try? Data().write(to: signal("waiting"), options: .withoutOverwriting)
+        })
+        let token = try processLock.acquireForDriver(
+            op: "submit", timeout: AXProcessLock.submitTimeout, shouldCancel: shouldCancel
+        )
+        defer { token.release() }
+
+        // Exclusive creation also catches overlap during the handoff between processes.
+        let active = directory.appendingPathComponent("mock-ax-active")
+        try Data().write(to: active, options: .withoutOverwriting)
+        defer { _ = unlink(active.path) }
+        try Data().write(to: signal("entered"), options: .withoutOverwriting)
+        let hold = signal("hold").path
+        let deadline = ProcessInfo.processInfo.systemUptime + 12
+        while FileManager.default.fileExists(atPath: hold) {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw DriverError(message: "Mock submit barrier timed out")
+            }
+            if shouldCancel?() == true { throw DriverError(message: "Mock submit barrier cancelled", kind: .axLockCancelled) }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return try submitMock()
+    }
+
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
         attachments: [PromptAttachment]
     ) throws -> String {
         lock.lock()
@@ -183,6 +232,8 @@ final class MockAgentDriver: AgentDriver {
         phase = 0
         stallUntil = nil
         folder = false
+        frozen = prompt.contains("[mock-stall]")
+        stopFails = prompt.contains("[mock-stop-false]")
         if prompt.contains("[mock-folders]") {
             folder = true
             stopVisible = false
@@ -203,10 +254,9 @@ final class MockAgentDriver: AgentDriver {
             )
             pending = []
             holdStopUntil = Date().addingTimeInterval(30)
-        } else if prompt.contains("[mock-stall]") {
+        } else if frozen {
             pendingApproval = nil
             pending = []
-            holdStopUntil = Date().addingTimeInterval(3600)
         } else {
             pendingApproval = nil
             pending = Array(canned(prompt)).map { String($0) }
@@ -242,7 +292,7 @@ final class MockAgentDriver: AgentDriver {
         if let observationError {
             return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, error: observationError)
         }
-        if let pendingApproval, streaming {
+        if streaming && (pendingApproval != nil || frozen) {
             return TurnObservation(
                 thoughtText: folder
                     ? "Locating your ai folder to list your local engineering projects\nSearching your computer for an ai folder"
@@ -253,6 +303,7 @@ final class MockAgentDriver: AgentDriver {
                 approval: pendingApproval,
                 error: nil,
                 replyFromDB: true,
+                origin: .assistant,
                 dbCompletion: .streaming
             )
         }
@@ -264,6 +315,7 @@ final class MockAgentDriver: AgentDriver {
                 byteSize: bytes,
                 error: nil,
                 replyFromDB: true,
+                origin: .assistant,
                 dbCompletion: .streaming
             )
         }
@@ -283,6 +335,7 @@ final class MockAgentDriver: AgentDriver {
                 byteSize: bytes,
                 error: nil,
                 replyFromDB: true,
+                origin: .assistant,
                 dbCompletion: .streaming
             )
         }
@@ -302,6 +355,7 @@ final class MockAgentDriver: AgentDriver {
             byteSize: bytes,
             error: nil,
             replyFromDB: true,
+            origin: .assistant,
             dbCompletion: stopVisible ? .streaming : .complete
         )
     }
@@ -314,6 +368,7 @@ final class MockAgentDriver: AgentDriver {
         let name = pendingApproval?.target ?? "tool"
         let wasFolder = folder
         pendingApproval = nil
+        if frozen && allow { return .success }
         if wasFolder {
             let text = allow ? "AI projects: gemini-task-acp" : "Skipped folder access."
             pending = Array(text).map { String($0) }
@@ -335,6 +390,7 @@ final class MockAgentDriver: AgentDriver {
     func stopGeneration() -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        if stopFails { return false }
         pending = []
         streaming = false
         stopVisible = false

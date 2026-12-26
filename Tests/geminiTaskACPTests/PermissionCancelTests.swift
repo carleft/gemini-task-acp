@@ -108,6 +108,7 @@ final class PermissionCancelTests {
                 environment: [
                     "GEMINI_TASK_ACP_LOG": logPath,
                     "GEMINI_TASK_ACP_MODELS": "Neon",
+                    "GEMINI_TASK_ACP_STALL_TIMEOUT": "1.1",
                 ]
             )
             defer { harness.shutdown() }
@@ -128,6 +129,8 @@ final class PermissionCancelTests {
             let permReq = harness.waitForMethod("session/request_permission", timeout: 2.0)
             XCTAssertNotNil(permReq, "expected session/request_permission reverse request")
 
+            Thread.sleep(forTimeInterval: 1.2)
+            XCTAssertNil(harness.waitForResponse(id: 3, timeout: 0))
             let cancelStarted = Date()
             harness.send(["method": "session/cancel", "params": ["sessionId": sessionId]])
             let cancelResp = harness.waitForResponse(id: 3, timeout: 2.0)
@@ -165,6 +168,7 @@ final class PermissionCancelTests {
                 "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("last-turn.log").path,
                 "GEMINI_TASK_ACP_MODELS": "Neon",
                 "GEMINI_TASK_ACP_TURN_TIMEOUT": "0.3",
+                "GEMINI_TASK_ACP_STALL_TIMEOUT": "0.05",
             ]
         )
         defer { harness.shutdown() }
@@ -278,7 +282,7 @@ final class PermissionCancelTests {
     }
 }
 
-private final class PipeServerHarness {
+final class PipeServerHarness {
     private var inReadFD: Int32 = -1
     private var inWriteFD: Int32 = -1
     private var outReadFD: Int32 = -1
@@ -291,7 +295,7 @@ private final class PipeServerHarness {
     private var serveExited = false
     private let server: AcpSessionServer
 
-    init(stateDir: URL, environment: [String: String]) throws {
+    init(stateDir: URL, environment: [String: String], driver: AgentDriver = MockAgentDriver()) throws {
         var inPipe: [Int32] = [-1, -1]
         var outPipe: [Int32] = [-1, -1]
         guard Darwin.pipe(&inPipe) == 0, Darwin.pipe(&outPipe) == 0 else {
@@ -303,7 +307,6 @@ private final class PipeServerHarness {
         self.outWriteFD = outPipe[1]
 
         let transport = JsonRpcTransport(inputFD: inReadFD, outputFD: outWriteFD)
-        let driver = MockAgentDriver()
         let store = SessionStore(directory: stateDir, environment: [:])
         self.server = AcpSessionServer(
             driver: driver,
@@ -394,6 +397,13 @@ private final class PipeServerHarness {
         }
         lock.unlock()
         return serveDone.wait(timeout: .now() + timeout) == .success
+    }
+
+    func responseCount(id: Any) -> Int {
+        let key = JsonRpcTransport.idKey(id)
+        lock.lock()
+        defer { lock.unlock() }
+        return messages.filter { $0["method"] == nil && $0["id"].map(JsonRpcTransport.idKey) == key }.count
     }
 
     func waitForResponse(id: Any, timeout: TimeInterval) -> [String: Any]? {

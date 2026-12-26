@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_BIN = os.path.join(ROOT, ".build", "gemini-task-acp")
@@ -91,6 +92,7 @@ class Server:
         )
         with _active_servers_lock:
             _active_servers.add(self)
+        self.stdout_buffer = bytearray()
         self.stderr = []
         self.reader = threading.Thread(target=self._drain, daemon=True)
         self.reader.start()
@@ -109,12 +111,19 @@ class Server:
 
     def read(self, timeout=8):
         assert self.proc.stdout is not None
-        ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
-        if not ready:
-            raise ProtocolError("timed out waiting for stdout\n" + "".join(self.stderr))
-        line = self.proc.stdout.readline()
-        if not line:
-            raise ProtocolError("stdout closed\n" + "".join(self.stderr))
+        # A peer can finish while we drain the other process. TextIOWrapper.readline()
+        # may buffer its next response, which select() on the pipe cannot see.
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self.stdout_buffer:
+            remaining = max(0, deadline - time.monotonic())
+            ready, _, _ = select.select([self.proc.stdout], [], [], remaining)
+            if not ready:
+                raise ProtocolError("timed out waiting for stdout\n" + "".join(self.stderr))
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise ProtocolError("stdout closed\n" + "".join(self.stderr))
+            self.stdout_buffer.extend(chunk)
+        line, _, self.stdout_buffer = self.stdout_buffer.partition(b"\n")
         message = json.loads(line)
         check(message.get("jsonrpc") == "2.0", message)
         return message
@@ -491,6 +500,15 @@ def main(argv=None):
         }
         scenarios = [
             ("cli_help", lambda: run_cli_help_check(binary)),
+            ("ax_contention", lambda: run_ax_contention(binary, shared_env, authorized)),
+            (
+                "stall_recovery",
+                lambda: run_with_server(
+                    binary, {**shared_env, "GEMINI_TASK_ACP_STALL_TIMEOUT": "1.1",
+                             "GEMINI_TASK_ACP_TURN_TIMEOUT": None, "GEMINI_TASK_ACP_TRACE_CONTENT": None,
+                             "LC_ALL": "C"}, lambda server: run_stall_recovery(server, authorized),
+                ),
+            ),
             (
                 "protocol",
                 lambda: run_with_server(
@@ -682,9 +700,31 @@ def run_protocol(server, authorized):
             "prompt": [{"type": "text", "text": "second"}],
         },
     })
-    server.send({"method": "session/cancel", "params": {"sessionId": session_id}})
-    cancelled, _ = collect_turn(server, 8)
+    # Cancel only once the ordinary turn is streaming, before the short canned answer finishes.
+    started = None
+
+    def cancel_on_stream(message):
+        nonlocal started
+        if (started is None and message.get("method") == "session/update"
+                and chunk_text([message], "agent_thought_chunk")):
+            check(message["params"]["sessionId"] == session_id, "unexpected streaming session")
+            started = time.monotonic()
+            server.send({"method": "session/cancel", "params": {"sessionId": session_id}})
+        return False
+
+    cancelled, interrupted = collect_turn(server, 8, on_message=cancel_on_stream, timeout=2)
+    check(started is not None and time.monotonic() - started < 2, "ordinary cancel missing or slow")
     check(cancelled["result"]["stopReason"] == "cancelled", cancelled)
+    # collect_turn rejects any duplicate response for 8, including during the next prompt.
+    server.send({"id": 80, "method": "session/prompt",
+                 "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "pong"}]}})
+    recovered, fresh = collect_turn(server, 80)
+    check(recovered["result"]["stopReason"] == "end_turn", recovered)
+    assert_chunks(fresh, require_thought=True)
+    check(all(m["params"]["sessionId"] == session_id for m in fresh), "wrong recovery session")
+    check(chunk_text(fresh, "agent_message_chunk") == "pong", "leftover answer after cancel")
+    for kind in ("agent_thought_chunk", "agent_message_chunk"):
+        check(message_ids(interrupted, kind).isdisjoint(message_ids(fresh, kind)), "late cancelled chunk")
 
     server.send({
         "id": 9,
@@ -887,6 +927,174 @@ def load_session(server, session_id):
     with open(path, encoding="utf-8") as handle:
         rows = json.load(handle)
     return next(row for row in rows if row["sessionId"] == session_id)
+
+
+def run_ax_contention(binary, shared_env, cwd):
+    with tempfile.TemporaryDirectory(prefix="gemini-task-acp-ax-") as directory:
+        state = Path(directory)
+        env = {**shared_env, "GEMINI_TASK_ACP_STATE_DIR": directory,
+               "GEMINI_TASK_ACP_MOCK_AX_BARRIER": "1", "GEMINI_TASK_ACP_AX_LOCK_TIMEOUT": "3",
+               "GEMINI_TASK_ACP_TURN_TIMEOUT": None, "GEMINI_TASK_ACP_STALL_TIMEOUT": None,
+               "GEMINI_TASK_ACP_TRACE_CONTENT": None, "LC_ALL": "C"}
+        servers = []
+
+        def start():
+            server = Server(binary, env)
+            servers.append(server)
+            initialize(server, 1, 1)
+            result = server.request("session/new", {"cwd": cwd, "mcpServers": []}, 2)["result"]
+            return server, result["sessionId"]
+
+        def prompt(server, session, request_id, text="pong"):
+            server.send({"id": request_id, "method": "session/prompt",
+                         "params": {"sessionId": session, "prompt": [{"type": "text", "text": text}]}})
+
+        def signal(server, name):
+            return state / f"mock-ax-{server.proc.pid}.{name}"
+
+        def await_signal(server, name):
+            path = signal(server, name)
+            deadline = time.monotonic() + 3
+            while not path.exists():
+                check(server.proc.poll() is None and time.monotonic() < deadline, f"missing {name} signal")
+                time.sleep(0.01)  # Poll the barrier, never infer ordering from elapsed time.
+            path.unlink()
+
+        def completed(server, request_id):
+            response, updates = collect_turn(server, request_id)
+            check(response["result"]["stopReason"] == "end_turn", response)
+            return chunk_text(updates, "agent_message_chunk")
+
+        try:
+            a, sid_a = start()
+            b, sid_b = start()
+            check(sid_a != sid_b and a.proc.pid != b.proc.pid, "expected independent sessions and processes")
+            hold = signal(a, "hold")
+            hold.touch()
+            prompt(a, sid_a, 3)
+            await_signal(a, "entered")
+
+            # The waiting marker comes from the first EWOULDBLOCK on the real flock.
+            prompt(b, sid_b, 3)
+            await_signal(b, "waiting")
+            started = time.monotonic()
+            b.send({"method": "session/cancel", "params": {"sessionId": sid_b}})
+            response, _ = collect_turn(b, 3, timeout=2)
+            check(response["result"]["stopReason"] == "cancelled" and time.monotonic() - started < 2, response)
+            check(not signal(b, "entered").exists(), "cancelled waiter entered submit")
+
+            started = time.monotonic()
+            prompt(b, sid_b, 4)
+            await_signal(b, "waiting")
+            response, _ = collect_turn(b, 4, timeout=5)
+            check(3 <= time.monotonic() - started < 5, "unexpected AX timeout duration")
+            error = response["error"]
+            check(error["code"] == -32603 and "Timed out after 3s" in error["message"]
+                  and "Accessibility control" in error["message"], error)
+            check(not signal(b, "entered").exists(), "timed-out waiter entered submit")
+
+            prompt(b, sid_b, 5)
+            await_signal(b, "waiting")
+            check(not signal(b, "entered").exists(), "overlapping submits")
+            check(f"pid={a.proc.pid} op=submit" in (state / "ax-ui.lock").read_text(), "wrong AX holder")
+            hold.unlink()
+            await_signal(b, "entered")
+            check(completed(a, 3) == "pong" and completed(b, 5) == "pong", "submit after release failed")
+
+            prompt(a, sid_a, 4, "[mock-approval]")
+            await_signal(a, "entered")
+            while True:
+                permission = a.read(3)
+                if permission.get("method") != "session/update":
+                    break
+            check(permission.get("method") == "session/request_permission", "missing permission request")
+            prompt(b, sid_b, 6)
+            await_signal(b, "entered")
+            check(not signal(b, "waiting").exists(), "AX lock held during permission wait")
+            check(completed(b, 6) == "pong", "client permission wait blocked another process")
+            option = next(o for o in permission["params"]["options"] if o["kind"] == "allow_once")
+            a.send({"id": permission["id"], "result": {"outcome": {
+                "outcome": "selected", "optionId": option["optionId"]}}})
+            check("approved" in completed(a, 4), "permission flow failed after concurrent submit")
+        finally:
+            for server in servers:
+                signal(server, "hold").unlink(missing_ok=True)
+            for server in servers:
+                server.close()
+
+
+def run_stall_recovery(server, cwd):
+    initialize(server, 1, 1)
+    timeout = float(server.env["GEMINI_TASK_ACP_STALL_TIMEOUT"])
+    a, b = [server.request("session/new", {"cwd": cwd, "mcpServers": []}, i)["result"]["sessionId"]
+            for i in (2, 3)]
+    marker = "SENSITIVE_MOCK_44719"
+
+    def prompt(i, session, text):
+        server.send({"id": i, "method": "session/prompt",
+                     "params": {"sessionId": session, "prompt": [{"type": "text", "text": text}]}})
+
+    def expect_stall(i, started):
+        response, _ = collect_turn(server, i, timeout=timeout + 2)
+        elapsed = time.monotonic() - started
+        check(timeout <= elapsed <= timeout + 2, f"stall after {elapsed:.2f}s")
+        error = response["error"]
+        check(error["code"] == -32603 and error["data"]["reason"] == "post_assistant_stall", error)
+        check("1.1 seconds" in error["message"] and "retry" in error["message"], error)
+
+    started = time.monotonic()
+    prompt(4, a, f"[mock-stall] [mock-stop-false] {marker}")
+    first = server.read(2)
+    check(first.get("method") == "session/update" and first["params"]["sessionId"] == a, "missing A update")
+    binding = load_session(server, a)["chatUUID"]
+    prompt(5, b, "pong")
+    expect_stall(4, started)
+    response, updates = collect_turn(server, 5)
+    check(response["result"]["stopReason"] == "end_turn", response)
+    check(updates and all(m["params"]["sessionId"] == b for m in updates), "late A output")
+    prompt(6, a, "hello")
+    response, _ = collect_turn(server, 6)
+    check(response["result"]["stopReason"] == "end_turn", response)
+    check(binding and load_session(server, a)["chatUUID"] == binding, "lost A binding")
+
+    prompt(7, a, "[mock-stall]")
+    check(server.read(2).get("method") == "session/update", "missing pre-cancel update")
+    started = time.monotonic()
+    server.send({"method": "session/cancel", "params": {"sessionId": a}})
+    response, _ = collect_turn(server, 7, timeout=2)
+    check(response["result"]["stopReason"] == "cancelled" and time.monotonic() - started < 2, response)
+
+    for i, decision in ((8, "allow_once"), (9, "reject_once"), (10, "allow_once")):
+        prompt(i, a, "[mock-approval]" + (" [mock-stall]" if i == 10 else ""))
+        while True:
+            message = server.read(2)
+            if message.get("method") != "session/update":
+                break
+        check(message.get("method") == "session/request_permission", "expected one permission request")
+        option = next(o for o in message["params"]["options"] if o["kind"] == decision)
+        time.sleep(timeout + 0.15)
+        started = time.monotonic()
+        server.send({"id": message["id"], "result": {"outcome": {
+            "outcome": "selected", "optionId": option["optionId"]}}})
+        # collect_turn rejects any duplicate reverse request or late error.
+        if i == 10:
+            expect_stall(i, started)
+        else:
+            response, updates = collect_turn(server, i)
+            check(response["result"]["stopReason"] == "end_turn", response)
+            expected = "approved" if decision == "allow_once" else "declined"
+            check(expected in chunk_text(updates, "agent_message_chunk"), "permission decision lost")
+
+    logs = "".join(server.stderr)
+    for directory, _, files in os.walk(server.state.name):
+        for name in files:
+            if name.endswith(".log"):
+                with open(os.path.join(directory, name), encoding="utf-8") as handle:
+                    logs += handle.read()
+    check(marker not in logs and "Thinking it through" not in logs,
+          "sensitive stall data in logs")
+    check(any("because=post_assistant_stall" in line and "origin=assistant" in line
+              and "stop=0" in line for line in logs.splitlines()), "missing failed Stop metadata")
 
 
 def run_t3_client(server, authorized):

@@ -45,7 +45,7 @@ Requires a locally built `.build/gemini-task-acp`, a running `Gemini.app`, and K
 | T5 | Permission approval |
 | T6 | Cancel and recover |
 
-Each run archives `run.log`, `rpc-trace.jsonl`, `stderr.log`, `summary.json`, `replay-trace.json`, and `turn-logs/` under `/tmp/gemini-acp-e2e/<timestamp>-<runId>/`. Offline self-test (built-in mock server, does not touch Gemini):
+Each run archives `run.log`, `rpc-trace.jsonl`, `stderr.log`, `summary.json`, `replay-trace.json`, and `turn-logs/` under `/tmp/gemini-acp-e2e/<timestamp>-<runId>/`. Record live results in [`docs/gemini-compatibility.md`](docs/gemini-compatibility.md): mock, catalog, and bilingual unit tests are not live evidence, and cells stay `未测` until that version and verified UI language are actually exercised. Offline self-test (built-in mock server, does not touch Gemini):
 
 ```sh
 python3 scripts/test_acp_live.py --self-test
@@ -167,6 +167,7 @@ Public configuration keys and the 2 public env vars live in [`docs/configuration
 | `GEMINI_TASK_ACP_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | Override plist containing associated-folder bookmarks. |
 | `GEMINI_TASK_ACP_GC_MIN_AGE` | `3600` | Default minimum age in seconds for `gc-chats` and `doctor` cleanup stats (closed `closedAt` records are exempt). |
 | `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT` | `30` | Seconds to wait for the cross-process AX queue lock `<stateDir>/ax-ui.lock`. Finite positive values only. |
+| `GEMINI_TASK_ACP_STALL_TIMEOUT` | 600 | Seconds of silence after the first assistant row. Active streaming tasks get three times this interval. Accepts positive finite seconds, including fractions, with a finite triple. Permission and user waits are excluded. |
 | `GEMINI_TASK_ACP_TURN_TIMEOUT` | unlimited | Whole-turn timeout in seconds. Unset, non-numeric, or `<= 0` means no cap. |
 | `GEMINI_TASK_ACP_ERROR_GRACE` | `15` | End the turn after an observation error persists this many seconds (`0` fails on first error). |
 | `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | How long DB content must stay stable before flush (seconds). |

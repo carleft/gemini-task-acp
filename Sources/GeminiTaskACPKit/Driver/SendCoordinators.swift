@@ -140,6 +140,53 @@ enum SendConfirmSignalEvaluator {
     }
 }
 
+/// Read the live sidebar only after the button is located, including on retry.
+final class SendSelectionGuard {
+    enum Target {
+        case followup(candidateIDs: Set<String>)
+        case newTask(initial: SidebarSelectionReadResult)
+    }
+
+    private var target: Target
+    private let clearCachedSelection: () -> Void
+    private let readSelection: () -> SidebarSelectionReadResult
+
+    init(target: Target, clearCachedSelection: @escaping () -> Void, readSelection: @escaping () -> SidebarSelectionReadResult) {
+        self.target = target
+        self.clearCachedSelection = clearCachedSelection
+        self.readSelection = readSelection
+    }
+
+    func validate() throws {
+        clearCachedSelection()
+        let current = readSelection()
+        let matches: Bool
+        switch (target, current) {
+        case (.followup(let ids), .selected(let id)):
+            matches = SidebarLocate.matchesAny(id, candidateIDs: ids)
+        case (.followup, _):
+            matches = false
+        case (.newTask(.unreadable), _):
+            // Pin the first readable identity (including a blank task) for the retry.
+            target = .newTask(initial: current)
+            matches = true
+        case (.newTask, .unreadable):
+            // A collapsed sidebar or a task without a readable identity still relies on startNewTask.
+            matches = true
+        case (.newTask(.noneSelected), .noneSelected):
+            matches = true
+        case (.newTask(.selected(let initial)), .selected(let id)):
+            matches = SidebarLocate.idsMatch(initial, id)
+        default:
+            matches = false
+        }
+        guard matches else {
+            StderrLog.write("writeAndSend aborted: selected chat drifted before send")
+            throw DriverError(message: "Selected conversation changed before sending; aborted to avoid sending to the wrong chat.")
+        }
+    }
+}
+
 /// Pure decision helper for send-button press: refreshes the button ONLY when the AXPress call itself
 /// failed, and never performs a second press after a successful AXPress.
 enum SendButtonPressCoordinator {
@@ -149,16 +196,19 @@ enum SendButtonPressCoordinator {
         case failed(Int32)
     }
 
-    static func pressOnceOrRefreshOnError(
-        pressInitial: () -> Int32,
-        refreshAndPress: () -> Int32?
-    ) -> Outcome {
-        let first = pressInitial()
+    static func pressOnceOrRefreshOnError<Button>(
+        initial: Button,
+        refresh: () -> Button?,
+        validate: () throws -> Void,
+        press: (Button) -> Int32
+    ) rethrows -> Outcome {
+        try validate()
+        let first = press(initial)
         if first == 0 { return .pressedFirstTry }
-        if let second = refreshAndPress() {
-            return second == 0 ? .pressedAfterRefresh : .failed(second)
-        }
-        return .failed(first)
+        guard let refreshed = refresh() else { return .failed(first) }
+        try validate()
+        let second = press(refreshed)
+        return second == 0 ? .pressedAfterRefresh : .failed(second)
     }
 }
 

@@ -9,6 +9,16 @@ struct StopTurnBaseline: Equatable {
 }
 
 enum StopConversationCoordinator {
+    static func pressIfSelected(
+        candidateIDs: Set<String>,
+        selection: SidebarSelectionReadResult,
+        press: () -> Bool
+    ) -> Bool {
+        guard case .selected(let id) = selection,
+              SidebarLocate.matchesAny(id, candidateIDs: candidateIDs) else { return false }
+        return press()
+    }
+
     /// P2.1: Pure decision helper for whether a conversation is already in a DB-confirmed
     /// terminal state so `stopConversation` can skip AX focus + stop.
     ///

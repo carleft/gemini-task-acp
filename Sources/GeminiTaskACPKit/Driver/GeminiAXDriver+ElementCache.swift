@@ -4,12 +4,18 @@ import Darwin
 import Foundation
 
 extension LiveGeminiAXDriver {
-    func stopImpl() -> Bool {
+    func stopImpl(candidateIDs: Set<String>) -> Bool {
         guard let app = GeminiAX.runningApplication() else { return false }
-        guard let (_, window) = cachedWindow(for: app) else { return true }
-        let content = cachedContentContainer(in: window)
-        guard let button = findStopFast(in: window, content: content) else { return true }
-        guard axPress(button) == .success else { return false }
+        let application = GeminiAX.applicationElement(pid: app.processIdentifier)
+        guard let window = GeminiAX.mainWindow(in: application) else { return false }
+        updateCachedWindow(window)
+        let content = GeminiAX.contentContainer(in: window) ?? window
+        guard let button = findStopFast(in: window, content: content) else { return false }
+        guard StopConversationCoordinator.pressIfSelected(
+            candidateIDs: candidateIDs,
+            selection: readSelectedSidebarChatUUID(in: window),
+            press: { axPress(button) == .success }
+        ) else { return false }
         cache.stopButton = nil
         return waitUntil(3, intervalUs: 25_000) {
             guard let (_, current) = cachedWindow(for: app) else { return false }

@@ -57,6 +57,12 @@ enum KeychainInteractionPhase: Equatable {
     case denied
 }
 
+enum TurnObservationOrigin: String {
+    case none
+    case assistant
+    case heldAfterAssistant
+}
+
 struct TurnObservation: Equatable {
     var thoughtText: String = ""
     var markdown: String
@@ -68,6 +74,7 @@ struct TurnObservation: Equatable {
     var blocksFinish: Bool = false
     var error: String?
     var replyFromDB: Bool = false
+    var origin: TurnObservationOrigin = .none
     /// Metadata-only DB sample summary. Never includes reply text.
     var dbDiagnostic: String? = nil
     var dbCompletion: DBCompletionSignal = .unknown

@@ -686,6 +686,7 @@ final class NewChatBindingTests {
             log: { _ in }
         )
         XCTAssertEqual(pendingUnconfirmed.dbDiagnostic, "awaiting-assistant-row")
+        XCTAssertEqual(pendingUnconfirmed.origin, .heldAfterAssistant)
         XCTAssertNil(pendingUnconfirmed.error)
         XCTAssertTrue(pendingUnconfirmed.blocksFinish)
         XCTAssertTrue(pendingUnconfirmed.stopVisible)
@@ -705,6 +706,7 @@ final class NewChatBindingTests {
             log: { _ in }
         )
         XCTAssertEqual(pendingConfirmed.dbDiagnostic, "awaiting-assistant-row")
+        XCTAssertEqual(pendingConfirmed.origin, .heldAfterAssistant)
         XCTAssertNil(pendingConfirmed.error)
         XCTAssertTrue(pendingConfirmed.blocksFinish)
         XCTAssertTrue(pendingConfirmed.stopVisible)
@@ -751,6 +753,8 @@ final class NewChatBindingTests {
             noAssistantRowTimeout: 0.05,
             log: { _ in }
         )
+        XCTAssertEqual(first.origin, .assistant)
+        XCTAssertEqual(afterTimeout.origin, .heldAfterAssistant)
         XCTAssertEqual(afterTimeout.dbDiagnostic, toolOnly.diagnosticSummary)
         XCTAssertNil(afterTimeout.error)
         XCTAssertTrue(afterTimeout.blocksFinish)

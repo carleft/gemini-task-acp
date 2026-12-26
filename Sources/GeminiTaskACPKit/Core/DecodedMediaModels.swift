@@ -69,12 +69,6 @@ public struct DecodedToolCall: Equatable, Sendable {
         DecodedMediaSupport.inferACPKind(name: name, action: action)
     }
 
-    public var shortIDSuffix: String {
-        let id = stableID
-        if id.count <= 6 { return id }
-        return String(id.suffix(6))
-    }
-
     public func merging(_ newer: DecodedToolCall) -> DecodedToolCall {
         DecodedToolCall(
             toolCallId: newer.toolCallId.isEmpty ? toolCallId : newer.toolCallId,

@@ -13,7 +13,7 @@ extension LiveGeminiAXDriver {
         attachmentRoots: [AXUIElement] = [],
         attachmentChipBaseline: Int = 0,
         dbNewUserRowCheck: (() -> Bool)? = nil,
-        preSendChatCheck: (() -> Bool)? = nil
+        selectionGuard: SendSelectionGuard
     ) throws -> WriteSendReport {
         try preservingFocus("writeAndSend", settleMs: 40) {
             try writeAndSendImpl(
@@ -24,7 +24,7 @@ extension LiveGeminiAXDriver {
                 attachmentRoots: attachmentRoots,
                 attachmentChipBaseline: attachmentChipBaseline,
                 dbNewUserRowCheck: dbNewUserRowCheck,
-                preSendChatCheck: preSendChatCheck
+                selectionGuard: selectionGuard
             )
         }
     }
@@ -38,7 +38,7 @@ extension LiveGeminiAXDriver {
         attachmentRoots: [AXUIElement] = [],
         attachmentChipBaseline: Int = 0,
         dbNewUserRowCheck: (() -> Bool)? = nil,
-        preSendChatCheck: (() -> Bool)? = nil
+        selectionGuard: SendSelectionGuard
     ) throws -> WriteSendReport {
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard hasText || hasAttachments else {
@@ -186,18 +186,9 @@ extension LiveGeminiAXDriver {
             throw DriverError(message: "Send button is unavailable")
         }
 
-        if let preSendChatCheck, !preSendChatCheck() {
-            StderrLog.write("writeAndSend aborted: selected chat drifted before send")
-            throw DriverError(message: "Selected conversation changed before sending; aborted to avoid sending to the wrong chat.")
-        }
-
-        let pressOutcome = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
-            pressInitial: {
-                let err = axPress(send)
-                if axIsTimeoutError(err) { sawTimeout = true }
-                return err.rawValue
-            },
-            refreshAndPress: {
+        let pressOutcome = try SendButtonPressCoordinator.pressOnceOrRefreshOnError(
+            initial: send,
+            refresh: {
                 guard let freshWin = GeminiAX.mainWindow(in: application) else { return nil }
                 self.updateCachedWindow(freshWin)
                 activeWindow = freshWin
@@ -207,7 +198,11 @@ extension LiveGeminiAXDriver {
                 let freshContent = self.cachedContentContainer(in: freshWin)
                 guard let freshSend = self.findSendButton(in: freshContent, maxDepth: 18),
                       (axBool(freshSend, kAXEnabledAttribute) ?? false) else { return nil }
-                let err = axPress(freshSend)
+                return freshSend
+            },
+            validate: selectionGuard.validate,
+            press: { button in
+                let err = axPress(button)
                 if axIsTimeoutError(err) { sawTimeout = true }
                 return err.rawValue
             }

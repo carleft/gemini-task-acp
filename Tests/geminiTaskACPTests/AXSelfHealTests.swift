@@ -653,24 +653,108 @@ final class AXSelfHealTests {
     func testSendButtonPressCoordinatorNeverDoubleClicksAfterSuccess() {
         var refreshCalls = 0
         let ok = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
-            pressInitial: { 0 },
-            refreshAndPress: { refreshCalls += 1; return 0 }
+            initial: 1, refresh: { refreshCalls += 1; return 2 }, validate: {}, press: { _ in 0 }
         )
         XCTAssertEqual(ok, .pressedFirstTry)
         XCTAssertEqual(refreshCalls, 0)
 
         let recovered = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
-            pressInitial: { AXError.invalidUIElement.rawValue },
-            refreshAndPress: { refreshCalls += 1; return 0 }
+            initial: 1, refresh: { refreshCalls += 1; return 2 }, validate: {},
+            press: { $0 == 1 ? AXError.invalidUIElement.rawValue : 0 }
         )
         XCTAssertEqual(recovered, .pressedAfterRefresh)
         XCTAssertEqual(refreshCalls, 1)
 
         let failed = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
-            pressInitial: { AXError.invalidUIElement.rawValue },
-            refreshAndPress: { AXError.cannotComplete.rawValue }
+            initial: 1, refresh: { 2 }, validate: {},
+            press: { $0 == 1 ? AXError.invalidUIElement.rawValue : AXError.cannotComplete.rawValue }
         )
         XCTAssertEqual(failed, .failed(AXError.cannotComplete.rawValue))
+    }
+
+    func testSendSelectionGuardBeforeEachPress() throws {
+        let followup = SendSelectionGuard.Target.followup(candidateIDs: ["c_target", "c_alias"])
+        let known = SendSelectionGuard.Target.newTask(initial: .selected("c_target"))
+        let blank = SendSelectionGuard.Target.newTask(initial: .noneSelected)
+
+        func exercise(
+            _ target: SendSelectionGuard.Target,
+            current: SidebarSelectionReadResult,
+            afterRefresh: SidebarSelectionReadResult? = nil,
+            expectedPresses: [Int],
+            rejected: Bool
+        ) throws {
+            var selection = current
+            var cached = true
+            var reads = 0
+            var presses: [Int] = []
+            let check = SendSelectionGuard(
+                target: target,
+                clearCachedSelection: { cached = false },
+                readSelection: {
+                    XCTAssertFalse(cached, "A stale selected UUID must not authorize a click")
+                    reads += 1
+                    return selection
+                }
+            )
+            do {
+                let result = try SendButtonPressCoordinator.pressOnceOrRefreshOnError(
+                    initial: 1,
+                    refresh: {
+                        guard let afterRefresh else { return nil }
+                        cached = true
+                        selection = afterRefresh
+                        return 2
+                    },
+                    validate: check.validate,
+                    press: { button in
+                        presses.append(button)
+                        return button == 1 && afterRefresh != nil ? AXError.invalidUIElement.rawValue : 0
+                    }
+                )
+                XCTAssertFalse(rejected)
+                XCTAssertEqual(result, afterRefresh == nil ? .pressedFirstTry : .pressedAfterRefresh)
+            } catch let error as DriverError {
+                XCTAssertTrue(rejected)
+                XCTAssertEqual(error.message, "Selected conversation changed before sending; aborted to avoid sending to the wrong chat.")
+            }
+            XCTAssertEqual(reads, afterRefresh == nil ? 1 : 2)
+            XCTAssertEqual(presses, expectedPresses)
+        }
+
+        for drift in [SidebarSelectionReadResult.selected("other"), .noneSelected, .unreadable] {
+            try exercise(followup, current: drift, expectedPresses: [], rejected: true)
+            try exercise(followup, current: .selected("target"), afterRefresh: drift, expectedPresses: [1], rejected: true)
+        }
+        try exercise(followup, current: .selected("alias"), expectedPresses: [1], rejected: false)
+        try exercise(followup, current: .selected("target"), afterRefresh: .selected("c_target"), expectedPresses: [1, 2], rejected: false)
+        try exercise(known, current: .selected("other"), expectedPresses: [], rejected: true)
+        try exercise(known, current: .noneSelected, expectedPresses: [], rejected: true)
+        try exercise(known, current: .selected("target"), expectedPresses: [1], rejected: false)
+        try exercise(blank, current: .selected("other"), expectedPresses: [], rejected: true)
+        try exercise(blank, current: .noneSelected, afterRefresh: .selected("other"), expectedPresses: [1], rejected: true)
+        try exercise(blank, current: .noneSelected, expectedPresses: [1], rejected: false)
+        try exercise(known, current: .unreadable, expectedPresses: [1], rejected: false)
+        let unreadable = SendSelectionGuard.Target.newTask(initial: .unreadable)
+        try exercise(unreadable, current: .selected("target"), expectedPresses: [1], rejected: false)
+        for first in [SidebarSelectionReadResult.noneSelected, .selected("target")] {
+            try exercise(unreadable, current: first, afterRefresh: .selected("other"), expectedPresses: [1], rejected: true)
+            try exercise(unreadable, current: first, afterRefresh: first, expectedPresses: [1, 2], rejected: false)
+        }
+        try exercise(unreadable, current: .unreadable, afterRefresh: .unreadable, expectedPresses: [1, 2], rejected: false)
+    }
+
+    func testStopRequiresLiveSelection() {
+        for (selection, allowed) in [(SidebarSelectionReadResult.unreadable, false), (.noneSelected, false),
+                                     (.selected("other"), false), (.selected("target"), true), (.selected("c_alias"), true)] {
+            var presses = 0
+            let stopped = StopConversationCoordinator.pressIfSelected(
+                candidateIDs: ["c_target", "alias"], selection: selection,
+                press: { presses += 1; return true }
+            )
+            XCTAssertEqual(stopped, allowed)
+            XCTAssertEqual(presses, allowed ? 1 : 0)
+        }
     }
 
     func testDisplayWakeCoordinatorRespectsLockScreenAndWakesAsleep() {
@@ -2179,6 +2263,8 @@ final class AXSelfHealTests {
         testComposerWriteCoordinatorExhaustsAndReportsError()
         testFollowupSendConfirmCoordinatorAvoidsFalsePositiveMaybeSent()
         testSendButtonPressCoordinatorNeverDoubleClicksAfterSuccess()
+        try testSendSelectionGuardBeforeEachPress()
+        testStopRequiresLiveSelection()
         testDisplayWakeCoordinatorRespectsLockScreenAndWakesAsleep()
         testAXTimeoutErrorAndHealthTracker()
         testSendConfirmSignalEvaluatorRejectsGhostComposerWithoutExtraEvidence()

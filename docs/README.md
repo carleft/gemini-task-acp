@@ -20,6 +20,7 @@ This directory holds the long-lived documentation that maintainers and contribut
 | [`decisions.md`](decisions.md) | Record of key design decisions and trade-offs (why it is designed this way) | When you want to change existing behavior or question a constraint |
 | [`gemini-db-schema.md`](gemini-db-schema.md) | `ChatInfo2.store` schema, protobuf fields, and decryption basis | When modifying `Storage/`, decryption, field mapping, or adapting to a Gemini upgrade |
 | [`gemini-ui-catalog.md`](gemini-ui-catalog.md) | Gemini.app AX controls, English/Chinese copy, and selector catalog | When modifying `Driver/GeminiUICatalog.swift` or UI matching logic |
+| [`gemini-compatibility.md`](gemini-compatibility.md) | Live Gemini.app version × UI language × operation matrix, recording rules, and what counts as live evidence | When recording Live E2E results or judging whether a Gemini version/language is actually verified |
 
 ## README Visual Assets (`docs/assets/`)
 
@@ -36,5 +37,6 @@ All README images live under `docs/assets/` and are referenced via GitHub raw UR
 1. New contributors: `AGENTS.md` → `docs/architecture.md` → `CONTRIBUTING.md`.
 2. Changing the data plane: `docs/gemini-db-schema.md` → `docs/decisions.md`.
 3. Changing the control plane: `docs/gemini-ui-catalog.md` → `docs/decisions.md`.
+4. Recording live Gemini compatibility: `docs/gemini-compatibility.md` after a Live E2E run.
 
 When docs and code disagree, the code and the `make test` guard results are authoritative; fix the docs accordingly.

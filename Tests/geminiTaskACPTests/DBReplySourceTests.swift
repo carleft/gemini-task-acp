@@ -801,6 +801,7 @@ final class DBReplySourceTests {
         try testMismatchedPairUUIDAndStaleTimestampRejected()
         try testTurnExecutorFinishesLongRemyF31Completion()
         try testCombinePassthroughDisplayTruncationFlags()
+        testPostAssistantObservationOrigins()
         testToolOnlyRowSurvivesNoNewRowPastTimeout()
         testActionCardOnlyRowPreservesSnapshotAndApprovalAcrossNoNewRow()
         testEmptySkeletonActivityRowMarksObservedAndSkipsTimeout()
@@ -2703,6 +2704,38 @@ final class DBReplySourceTests {
         XCTAssertTrue(clean.diagnosticSummary.contains("truncR=0"))
         XCTAssertTrue(clean.diagnosticSummary.contains("truncT=0"))
         XCTAssertTrue(clean.diagnosticSummary.contains("truncF=0"))
+    }
+
+    func testPostAssistantObservationOrigins() {
+        var state = TurnReplyState()
+        func read(_ result: DBReplyReadResult, _ now: TimeInterval) -> TurnObservation {
+            DBTurnCoordinator.observation(state: &state, result: result, now: now, log: { _ in })
+        }
+        var snapshot = DBReplySnapshot(
+            markdown: "", pk: 7, opt: 1, messageIndex: 1, byteSize: 7, rowCount: 1,
+            hasTaskArtifacts: false, activityBlockCount: 0, thoughtField19Count: 0, thoughtField21Count: 0,
+            topLevelVarints: [:], keyVersion: 1, cipherBytes: 8, plainBytes: 7, completionSignal: .streaming
+        )
+        XCTAssertEqual(read(.noNewRow(userRowConfirmed: true), 0).origin, .none)
+        for now in [1.0, 121, 601] {
+            XCTAssertEqual(read(.decrypted(snapshot), now).origin, .assistant)
+        }
+        // PR #15 retires only the first-row deadline. Stalls are decided in ACP.
+        for now in [602.0, 1202, 1802] {
+            let hold = read(.noNewRow(), now)
+            XCTAssertEqual(hold.origin, .heldAfterAssistant)
+            XCTAssertNil(hold.error)
+        }
+        XCTAssertEqual(read(.transientError("busy"), 1803).origin, .none)
+        XCTAssertEqual(read(.hardFailure("read"), 1804).origin, .none)
+        snapshot.completionSignal = .complete
+        for now in [1805.0, 2405] {
+            XCTAssertEqual(read(.decrypted(snapshot), now).origin, .assistant)
+            let confirmation = read(.noNewRow(), now)
+            XCTAssertEqual(confirmation.dbCompletion, .complete)
+            XCTAssertEqual(confirmation.origin, .heldAfterAssistant)
+            XCTAssertTrue(confirmation.blocksFinish)
+        }
     }
 
     func testToolOnlyRowSurvivesNoNewRowPastTimeout() {

@@ -25,6 +25,8 @@ protocol AgentDriver: AnyObject {
     /// Lightweight post-click AX probe (card state, real AX stop button, unexpected secondary dialog).
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe?
     func stopConversation(chatUUID: String) -> Bool
+    /// Automatic failure handling must never navigate to a different conversation.
+    func stopSelectedConversation(chatUUID: String) -> Bool
     /// Drops per-conversation AX/baseline state once a session is closed.
     func releaseSession(chatUUID: String)
     /// Deletes a conversation in Gemini.app and verifies removal from the read-only DB.
@@ -59,6 +61,11 @@ protocol AgentDriver: AnyObject {
 }
 
 extension AgentDriver {
+    // Synthetic drivers have no foreground selection. The live driver checks AX under lock.
+    func stopSelectedConversation(chatUUID: String) -> Bool {
+        stopConversation(chatUUID: chatUUID)
+    }
+
     func geminiVersionInfo() -> GeminiAppVersionInfo? {
         nil
     }

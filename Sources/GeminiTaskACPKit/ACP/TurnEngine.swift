@@ -224,7 +224,8 @@ final class TurnEngine {
     }
 
     func markFailed(reason: String) -> TurnEngineOutput {
-        if hasEnded || phase == .complete {
+        // process() can report .complete before the confirmation read commits the turn.
+        if hasEnded {
             return frozenTerminalOutput()
         }
         let previousPhase = phase
@@ -597,16 +598,28 @@ final class TurnEngine {
         return true
     }
 
-    private func isUnresolvedConsentBlocked(_ sample: TurnObservation) -> Bool {
+    func isUnresolvedConsentBlocked(_ sample: TurnObservation) -> Bool {
+        !sample.blocksFinish && Self.hasCardlessConsent(sample)
+    }
+
+    // A hold retains the consent wait bit, but cannot itself authorize completion.
+    static func hasCardlessConsent(_ sample: TurnObservation) -> Bool {
         guard !sample.browserWaitingForUser else { return false }
-        guard !sample.blocksFinish else { return false }
         guard sample.pendingActionCard == nil && sample.approval == nil else { return false }
-        if sample.remyTaskComplete || sample.wasStopped { return false }
-        if sample.hasElicitationsBlock && !sample.hasToolConsentBlock { return false }
-        let hasBlockSignal = sample.hasToolConsentBlock
-            && sample.goalStatus != .running
-            && sample.goalStatus != .done
-        return hasBlockSignal
+        return sample.hasToolConsentBlock && !sample.remyTaskComplete && !sample.wasStopped
+            && sample.goalStatus != .running && sample.goalStatus != .done
+    }
+
+    /// Give a fresh candidate its normal settling time even with a very short idle timeout.
+    func minimumFinishWindow(for sample: TurnObservation) -> TimeInterval {
+        guard !sample.blocksFinish else { return 0 }
+        if isUnresolvedConsentBlocked(sample) { return unresolvedConsentGrace }
+        guard sample.dbCompletion != .streaming else { return 0 }
+        if sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           sample.generatedImages.isEmpty, !hasEmittedImages {
+            return gate.emptyWait
+        }
+        return sample.dbCompletion == .unknown ? dbSettle : dbCompleteSettle
     }
 
     private func consentBlockProgressFingerprint(_ sample: TurnObservation) -> String {

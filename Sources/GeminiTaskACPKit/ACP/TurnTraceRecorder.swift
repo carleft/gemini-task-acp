@@ -55,7 +55,7 @@ struct TurnTraceRecorder {
                     turnId: turnId,
                     obsSeq: obsSeq,
                     event: isUpdate ? "tool_call_update" : "tool_call",
-                    fields: "toolCallIdLen=\(call.stableID.count) toolCallIdSuffix=\(call.shortIDSuffix) kind=\(call.acpKind) status=\(status) tools=\(sample.remyToolCalls.count)"
+                    fields: "kind=\(call.acpKind) status=\(status) tools=\(sample.remyToolCalls.count)"
                 )
             case .imageGenerated(let image, _):
                 turnLog.layer(
