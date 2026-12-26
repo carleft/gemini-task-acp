@@ -18,6 +18,8 @@ const {
   DEFAULT_AGENT_ID,
   isPlainObject,
   isNpxCommandPath,
+  isDocumentedNpxFallbackArgs,
+  validInstanceId,
   isGeminiTaskAcpInstance,
   isExecutableFile,
   resolveT3,
@@ -108,41 +110,116 @@ function resolveLauncherPath(baseDir) {
   return path.resolve(baseDir, "runtime", "launcher", "t3");
 }
 
-function parseArgs(argv, env) {
+function parseTimeout(raw, source) {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new UsageError(`${source} must be a positive number (got ${JSON.stringify(raw)})`);
+  }
+  return value;
+}
+
+function parseArgs(argv, env, legacy) {
   const opts = {
     baseDir: env.T3CODE_HOME || path.join(os.homedir(), ".t3"),
     port: DEFAULT_PORT,
     timeout: DEFAULT_TIMEOUT_SECONDS,
     instanceId: DEFAULT_INSTANCE_ID,
     displayName: DEFAULT_DISPLAY_NAME,
+    displayNameExplicit: false,
+    commandPath: null,
+    mode: "auto",
+    noRestart: false,
+    noCheck: false,
     dryRun: false,
     help: false,
   };
   const envPort = (env.T3_PORT || "").trim();
   if (envPort) opts.port = parsePort(envPort, "T3_PORT");
 
-  for (const arg of argv) {
+  const args = argv.slice();
+  for (let i = 0; i < args.length; i++) {
+    let arg = args[i];
+    let inlineValue;
+    if (arg.startsWith("--") && arg.includes("=")) {
+      const eq = arg.indexOf("=");
+      inlineValue = arg.slice(eq + 1);
+      arg = arg.slice(0, eq);
+    }
+    const take = () => {
+      const value = inlineValue ?? args[++i];
+      if (value === undefined || value.startsWith("-")) {
+        throw new UsageError(`${arg} requires a value`);
+      }
+      return value;
+    };
+    const noInline = () => {
+      if (inlineValue !== undefined) throw new UsageError(`${arg} does not take a value`);
+    };
+    // Only the old "setup t3" spelling accepts the v0.3 setup options.
+    if (!legacy && !["--dry-run", "-h", "--help"].includes(arg)) {
+      throw new UsageError(arg.startsWith("-") ? `Unknown option: ${arg}` : `Unexpected argument: ${arg}`);
+    }
     switch (arg) {
       case "-h":
       case "--help":
         opts.help = true;
         return opts;
+      case "--base-dir":
+        opts.baseDir = take();
+        break;
+      case "--port":
+        opts.port = parsePort(take(), "--port");
+        break;
+      case "--timeout":
+        opts.timeout = parseTimeout(take(), "--timeout");
+        break;
+      case "--instance-id":
+        opts.instanceId = take();
+        break;
+      case "--display-name":
+        opts.displayName = take();
+        opts.displayNameExplicit = true;
+        break;
+      case "--command-path":
+        opts.commandPath = take();
+        break;
+      case "--mode":
+        opts.mode = take();
+        if (!["auto", "file", "rpc"].includes(opts.mode)) {
+          throw new UsageError(`--mode must be one of auto, rpc, file (got ${JSON.stringify(opts.mode)})`);
+        }
+        break;
+      case "--no-restart":
+        noInline();
+        opts.noRestart = true;
+        break;
+      case "--no-check":
+        noInline();
+        opts.noCheck = true;
+        break;
       case "--dry-run":
+        noInline();
         opts.dryRun = true;
         break;
       default:
         throw new UsageError(
-          arg.startsWith("-") ? `Unknown option: ${arg}` : `Unexpected argument: ${arg}`
+          arg.startsWith("-") ? `Unknown argument: ${arg}` : `Unexpected argument: ${arg}`
         );
     }
   }
-  if (!opts.baseDir || !opts.baseDir.trim()) {
-    throw new UsageError("T3CODE_HOME must not be empty");
+  if (!opts.baseDir || !opts.baseDir.trim()) throw new UsageError("--base-dir must not be empty");
+  if (!validInstanceId(opts.instanceId)) throw new UsageError("invalid --instance-id");
+  if (opts.displayNameExplicit && !opts.displayName.trim()) {
+    throw new UsageError("--display-name must not be empty");
+  }
+  if (opts.commandPath !== null && !opts.commandPath.trim()) {
+    throw new UsageError("--command-path must not be empty");
   }
   return opts;
 }
 
-function resolveCommandPath() {
+function resolveCommandPath(flagValue) {
+  if (flagValue !== null) return { commandPath: flagValue, warning: null };
   try {
     const found = execFileSync("which", ["gemini-task-acp"], {
       encoding: "utf8",
@@ -182,19 +259,6 @@ function readSettingsFile(settingsPath) {
   return { existed: true, settings: parsed };
 }
 
-function isDocumentedNpxFallbackArgs(commandArgs) {
-  if (!Array.isArray(commandArgs) || commandArgs.length === 0) return false;
-  if (!commandArgs.every((arg) => typeof arg === "string")) return false;
-  if (commandArgs.length === 1) return commandArgs[0] === DEFAULT_AGENT_ID;
-  if (commandArgs.length === 2) {
-    return (
-      (commandArgs[0] === "-y" || commandArgs[0] === "--yes") &&
-      commandArgs[1] === DEFAULT_AGENT_ID
-    );
-  }
-  return false;
-}
-
 function buildInstance(existing, opts, commandPath) {
   if (existing !== undefined) {
     const driver = isPlainObject(existing) ? existing.driver : undefined;
@@ -216,6 +280,7 @@ function buildInstance(existing, opts, commandPath) {
       );
     }
     const merged = deepClone(existing);
+    if (opts.displayNameExplicit) merged.displayName = opts.displayName;
     merged.enabled = true;
     merged.config = { ...merged.config };
     merged.config.agentId = merged.config.agentId || DEFAULT_AGENT_ID;
@@ -271,7 +336,11 @@ function sanitizeInstance(instance) {
 }
 
 function chooseMode(opts, { portOpen, hasWebSocket, t3 }) {
-  if (!portOpen) return "file";
+  if (opts.mode === "file" && portOpen) {
+    throw new Error("T3 Code is running. Refusing to edit settings.json in file mode.");
+  }
+  if (!portOpen && opts.mode !== "rpc") return "file";
+  if (!portOpen) throw new Error(`T3 Code is not listening on 127.0.0.1:${opts.port}`);
   const reasons = [];
   if (!hasWebSocket) {
     reasons.push(`Node.js 22+ with global WebSocket is required (current: ${process.version})`);
@@ -608,6 +677,7 @@ function formatDoctorSummaryLines(report, options = {}) {
       ? report.keychain.state
       : null;
   let keychainOk = false;
+  let decryptFailed = false;
 
   if (report.storeReadable !== true) {
     lines.push(
@@ -619,9 +689,16 @@ function formatDoctorSummaryLines(report, options = {}) {
         `  [!!] Keychain: authorization timed out after ${KEYCHAIN_CHECK_TIMEOUT_MS / 1000}s — rerun \`gemini-task-acp setup\` from an interactive terminal and choose Always Allow on "Gemini Safe Storage".`
       );
     } else if (keychainResult.keychainAuthorized === true) {
-      keychainOk = true;
-      const suffix = keychainResult.decryptVerified === true ? " (decrypt verified)" : "";
-      lines.push(`  [ok] Keychain: authorized${suffix}`);
+      if (keychainResult.decryptVerified === true) {
+        keychainOk = true;
+        lines.push("  [ok] Keychain: authorized (decrypt verified)");
+      } else if (keychainResult.error === "no assistant row") {
+        keychainOk = true;
+        lines.push("  [warn] Keychain: authorized, no assistant reply available to verify decryption. Start a chat in Gemini.app.");
+      } else {
+        decryptFailed = true;
+        lines.push("  [!!] Keychain: authorized, but decryption failed.");
+      }
     } else {
       const detail =
         typeof keychainResult.error === "string" && keychainResult.error.trim()
@@ -644,11 +721,18 @@ function formatDoctorSummaryLines(report, options = {}) {
     );
   }
 
+  // The initial doctor snapshot predates interactive authorization.
   const allReady =
-    report.ready === true &&
+    !decryptFailed &&
+    (report.ready === true || (keychainResult?.keychainAuthorized === true &&
+      report.accessibilityTrusted && report.geminiInstalled && report.geminiRunning &&
+      report.mainWindow && !report.screenLocked && !report.displayAsleep &&
+      report.storeReadable && report.geminiSignedIn !== false)) &&
     report.taskMode !== false &&
     report.geminiUILanguageSupport !== "unsupported";
-  if (!allReady) {
+  if (decryptFailed) {
+    lines.push("  [next] Check Gemini.app sign-in and version compatibility before sending prompts. A read-only doctor check cannot verify decryption.");
+  } else if (!allReady) {
     lines.push(
       "  [next] Fix the item(s) above, then run `gemini-task-acp doctor` (read-only)."
     );
@@ -711,7 +795,7 @@ async function printPostSetupCheck(opts, commandPath, env, addCleanup) {
 async function execute(opts, env, addCleanup) {
   const interactive = isInteractiveTty() && !isCiEnvironment(env);
 
-  const { commandPath, warning } = resolveCommandPath();
+  const { commandPath, warning } = resolveCommandPath(opts.commandPath);
   if (warning) console.error(warning);
 
   const settingsPath = path.join(opts.baseDir, "userdata", "settings.json");
@@ -739,7 +823,7 @@ async function execute(opts, env, addCleanup) {
   const mode = chooseMode(opts, { portOpen, hasWebSocket, t3 });
 
   const wasEnabled = hasExisting && isPlainObject(existing) && existing.enabled === true;
-  const shouldRestart = mode === "rpc" && wasEnabled;
+  const shouldRestart = mode === "rpc" && wasEnabled && !opts.noRestart;
 
   if (opts.dryRun) {
     const summary = {
@@ -835,7 +919,7 @@ async function execute(opts, env, addCleanup) {
         await printManualGuidance();
       }
     }
-    await printPostSetupCheck(opts, commandPath, env, addCleanup);
+    if (!opts.noCheck) await printPostSetupCheck(opts, commandPath, env, addCleanup);
     return 0;
   }
 
@@ -914,7 +998,7 @@ async function execute(opts, env, addCleanup) {
 
     let probe = null;
     try {
-      probe = await waitForProbeSuccess(tracePath, traceOffset, opts.timeout);
+      if (willSpawnProvider) probe = await waitForProbeSuccess(tracePath, traceOffset, opts.timeout);
     } catch (err) {
       if (pendingRequest) {
         // Print any already-available acknowledgement guidance before rethrowing the probe failure.
@@ -976,7 +1060,9 @@ async function execute(opts, env, addCleanup) {
     const duration =
       probe && typeof probe.durationMs === "number" ? ` (${Math.round(probe.durationMs)}ms)` : "";
     console.log("mode: rpc");
-    if (shouldRestart) {
+    if (!willSpawnProvider) {
+      console.log(`updated provider instance "${opts.instanceId}" without restarting or probing it`);
+    } else if (shouldRestart) {
       console.log(
         `restarted provider instance "${opts.instanceId}" (off -> on); ACP probe Success${duration}`
       );
@@ -998,14 +1084,14 @@ async function execute(opts, env, addCleanup) {
       removeRpcCleanup = null;
     }
   }
-  await printPostSetupCheck(opts, commandPath, env, addCleanup);
+  if (!opts.noCheck) await printPostSetupCheck(opts, commandPath, env, addCleanup);
   return 0;
 }
 
-async function runSetupT3(argv = process.argv.slice(2), env = process.env) {
+async function runSetupT3(argv = process.argv.slice(2), env = process.env, legacy = false) {
   let opts;
   try {
-    opts = parseArgs(argv, env);
+    opts = parseArgs(argv, env, legacy);
   } catch (err) {
     console.error(`error: ${err.message}`);
     console.error("");

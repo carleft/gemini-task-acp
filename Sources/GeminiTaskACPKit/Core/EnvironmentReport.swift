@@ -138,6 +138,7 @@ struct EnvironmentReport: Equatable {
     var ready: Bool {
         accessibilityTrusted && geminiInstalled && geminiRunning && mainWindow
             && !screenLocked && !displayAsleep && storeReadable && geminiSignedIn != false
+            && keychain?.state == "authorized"
     }
 
     var overallOK: Bool {
@@ -306,9 +307,7 @@ struct EnvironmentReport: Equatable {
                 detail: storePath.isEmpty ? L10n.pick(locale, en: "(not configured)", zh: "（未配置）") : storePath
             ),
         ]
-        if let keychainRow = keychainReadinessRow(locale: locale) {
-            accountRows.append(keychainRow)
-        }
+        accountRows.append(keychainReadinessRow(locale: locale))
         accountRows.append(
             ReportRow(
                 label: L10n.pick(locale, en: "authorized dirs", zh: "已授权目录"),
@@ -422,6 +421,13 @@ struct EnvironmentReport: Equatable {
                 locale,
                 en: "check that ChatInfo2.store is readable.",
                 zh: "请检查 ChatInfo2.store 是否可读。"
+            )
+        }
+        if keychain?.state != "authorized" {
+            return L10n.pick(
+                locale,
+                en: "check Keychain access and run `\(Product.name) setup` in an interactive terminal.",
+                zh: "请检查钥匙串权限，并在交互式终端运行 `\(Product.name) setup`。"
             )
         }
         if let decryptCheck, !decryptCheck.ok {
@@ -655,9 +661,15 @@ struct EnvironmentReport: Equatable {
         )
     }
 
-    private func keychainReadinessRow(locale: AppLocale) -> ReportRow? {
-        guard let keychain else { return nil }
+    private func keychainReadinessRow(locale: AppLocale) -> ReportRow {
         let label = L10n.pick(locale, en: "keychain", zh: "钥匙串")
+        guard let keychain else {
+            return ReportRow(
+                label: label,
+                status: "FAIL",
+                detail: L10n.pick(locale, en: "access status unknown", zh: "访问状态未知")
+            )
+        }
         switch keychain.state {
         case "authorized":
             let versions = keychain.loadedKeyVersions.isEmpty ? "-" : keychain.loadedKeyVersions.map(String.init).joined(separator: ",")
@@ -669,13 +681,13 @@ struct EnvironmentReport: Equatable {
         case "locked":
             return ReportRow(
                 label: label,
-                status: "WARN",
+                status: "FAIL",
                 detail: L10n.pick(locale, en: "screen locked (probe skipped)", zh: "已锁屏（已跳过探测）")
             )
         case "unauthorized":
             return ReportRow(
                 label: label,
-                status: "WARN",
+                status: "FAIL",
                 detail: L10n.pick(
                     locale,
                     en: "not authorized (run `\(Product.name) setup` interactively)",
@@ -685,20 +697,20 @@ struct EnvironmentReport: Equatable {
         case "missing":
             return ReportRow(
                 label: label,
-                status: "WARN",
+                status: "FAIL",
                 detail: L10n.pick(locale, en: "item not found", zh: "未找到钥匙串条目")
             )
         case "denied":
             return ReportRow(
                 label: label,
-                status: "WARN",
+                status: "FAIL",
                 detail: L10n.pick(locale, en: "access denied", zh: "访问被拒绝")
             )
         default:
             let detail = keychain.error ?? keychain.state
             return ReportRow(
                 label: label,
-                status: "WARN",
+                status: "FAIL",
                 detail: detail
             )
         }

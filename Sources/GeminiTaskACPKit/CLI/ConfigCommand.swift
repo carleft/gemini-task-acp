@@ -95,25 +95,7 @@ enum ConfigCommand {
             writeStderr(L10n.configInvalidValue(rawKey, reason: reason.description, locale: locale))
             return 2
         }
-        guard let url = UserConfig.configURL(environment: environment) else {
-            writeStderr("config path unavailable (neither GEMINI_TASK_ACP_STATE_DIR nor HOME is set)")
-            return 1
-        }
-        var current: UserConfig
-        do {
-            current = try UserConfig.loadStrict(from: url)
-        } catch {
-            writeStderr(L10n.configCorruptFile(url.path, reason: String(describing: error), locale: locale))
-            return 1
-        }
-        current.values[key.rawValue] = validated
-        do {
-            try UserConfig.save(current, to: url)
-        } catch {
-            writeStderr("failed to write \(url.path): \(error)")
-            return 1
-        }
-        return 0
+        return update(key, value: validated, environment: environment, locale: locale, writeStderr: writeStderr)
     }
 
     private static func runUnset(
@@ -134,22 +116,22 @@ enum ConfigCommand {
             writeStderr(L10n.configUnknownKey(rawKey, locale: locale))
             return 2
         }
+        return update(key, value: nil, environment: environment, locale: locale, writeStderr: writeStderr)
+    }
+
+    private static func update(
+        _ key: UserConfigKey, value: String?, environment: [String: String],
+        locale: AppLocale, writeStderr: (String) -> Void
+    ) -> Int32 {
         guard let url = UserConfig.configURL(environment: environment) else {
             writeStderr("config path unavailable (neither GEMINI_TASK_ACP_STATE_DIR nor HOME is set)")
             return 1
         }
-        var current: UserConfig
         do {
-            current = try UserConfig.loadStrict(from: url)
-        } catch {
-            writeStderr(L10n.configCorruptFile(url.path, reason: String(describing: error), locale: locale))
+            try UserConfig.update(key, value: value, at: url)
+        } catch UserConfigError.corrupt(let reason) {
+            writeStderr(L10n.configCorruptFile(url.path, reason: reason, locale: locale))
             return 1
-        }
-        guard current.values.removeValue(forKey: key.rawValue) != nil else {
-            return 0
-        }
-        do {
-            try UserConfig.save(current, to: url)
         } catch {
             writeStderr("failed to write \(url.path): \(error)")
             return 1

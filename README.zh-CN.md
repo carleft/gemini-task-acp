@@ -45,7 +45,11 @@ npm i -g gemini-task-acp
 gemini-task-acp setup
 ```
 
-（`gemini-task-acp setup t3` 仍作为静默别名保留。）该命令会注册一个实例 ID 为 `gemini`、显示名称为 `Gemini` 的本地 ACP 实例（`--dry-run` 只预览、不写入）。它会自动解析 `gemini-task-acp` 的绝对路径，并在重复运行时保留已有的 `environment` / `commandArgs` / `displayName`；若 T3 安装使用自定义目录或端口，可设置 `T3CODE_HOME`（默认 `~/.t3`）或 `T3_PORT`（默认 `3773`）。若 T3 Code 正在运行（需 Node 22+ 与 `t3` CLI），命令会通过 T3 的本地 RPC 更新配置，并自动重启/重新探测该 Provider，让新版本立即生效；若 T3 Code 未运行，则会先备份再原子写入 `~/.t3/userdata/settings.json`（之后请启动或重启 T3）。配置完成后还会自动执行一次严格只读的 `doctor --json` 快速体检（绝不触碰钥匙串），直接输出精简的就绪状态与下一步修复命令。在交互式终端中，若数据库可读且钥匙串尚未授权，`setup` 还会显式触发钥匙串授权（超时 120 秒）。
+（`gemini-task-acp setup t3` 仍作为静默别名保留。）该命令会注册一个实例 ID 为 `gemini`、显示名称为 `Gemini` 的本地 ACP 实例（`--dry-run` 只预览、不写入）。它会自动解析 `gemini-task-acp` 的绝对路径，并在重复运行时保留已有的 `environment` / `commandArgs` / `displayName`；若 T3 安装使用自定义目录或端口，可设置 `T3CODE_HOME`（默认 `~/.t3`）或 `T3_PORT`（默认 `3773`）。若 T3 Code 正在运行（需 Node 22+ 与 `t3` CLI），命令会通过 T3 的本地 RPC 更新配置，并自动重启/重新探测该 Provider，让新版本立即生效；若 T3 Code 未运行，则会先备份再原子写入 `~/.t3/userdata/settings.json`（之后请启动或重启 T3）。配置完成后还会自动执行一次严格只读的 `doctor --json` 快速体检（以非交互方式检查钥匙串，不会弹窗），直接输出精简的就绪状态与下一步修复命令。在交互式终端中，若数据库可读且钥匙串尚未授权，`setup` 还会显式触发钥匙串授权（超时 120 秒）。
+
+从 v0.3.1 升级时，旧脚本可在过渡期内继续使用 `setup t3` 及其 `--instance-id`、`--command-path`、`--no-restart`、`--no-check` 等参数。新集成请使用 `setup`。交互授权成功后，setup 会区分解密验证成功、尚无助手回复可验证和解密失败。只读的 `doctor` 仅检查钥匙串访问状态，不验证回复解密。
+
+要移除这样创建的自定义实例，请先运行 `gemini-task-acp uninstall t3 --instance-id <id> --dry-run`，核对目标后再去掉 `--dry-run`。如果可执行文件改过名，还需传入与原配置完全一致的 `--command-path <path>`。
 
 在交互式终端中运行且本次 setup 会启动或重启 Provider 时，`setup` 还会为 T3 启动器写入一次性的辅助功能请求；由 T3 启动的 Provider 会消费该请求，并以 T3 自己的责任进程身份向 macOS 请求辅助功能弹窗。详见[首次授权并验证](#3-首次授权并验证)。
 

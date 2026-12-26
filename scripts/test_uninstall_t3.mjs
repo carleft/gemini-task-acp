@@ -586,3 +586,61 @@ test("wrapper routes uninstall, accepts silent t3 alias, and injects minimal set
   assert.equal(passthrough.status, 2);
   assert.match(passthrough.stdout, /passthrough:help,setup/);
 });
+
+test("uninstall rejects conflicting identity and incidental npx arguments without touching settings", async (t) => {
+  const home = makeTmp(t);
+  const sp = settingsPathFor(path.join(home, ".t3"));
+  const env = minimalEnv(home, null, { T3_PORT: String(await getClosedPort()) });
+  for (const patch of [
+    { driver: "other" },
+    { config: { source: "registry" } },
+    { config: { agentId: "other-agent" } },
+    { config: { commandPath: "/bin/other" } },
+    { config: { commandPath: "npx", commandArgs: ["-y", "other", "--label", "gemini-task-acp"] } },
+    { config: { agentId: "other", commandPath: "npx", commandArgs: ["gemini-task-acp"] } },
+  ]) {
+    const gemini = { ...GEMINI_INSTANCE, ...patch, config: { ...GEMINI_INSTANCE.config, ...patch.config } };
+    writeJson(sp, { providerInstances: { gemini } });
+    const before = fs.readFileSync(sp, "utf8");
+    for (const args of [[], ["--dry-run"]]) {
+      const res = runNode(UNINSTALL_SCRIPT, args, env);
+      assert.equal(res.status, 1, JSON.stringify(patch));
+      assert.match(res.stderr, /refusing to remove/);
+      assert.equal(fs.readFileSync(sp, "utf8"), before);
+      assert.deepEqual(fs.readdirSync(path.dirname(sp)), ["settings.json"]);
+    }
+  }
+  const config = { source: "local", commandPath: "/usr/bin/npx", commandArgs: ["-y", "gemini-task-acp"] };
+  writeJson(sp, { providerInstances: { gemini: { driver: "acpRegistry", config } } });
+  const preview = runNode(UNINSTALL_SCRIPT, ["--dry-run"], env);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).removeProviderInstance, true);
+});
+
+test("legacy custom instance removal requires matching evidence and leaves the default untouched", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const env = minimalEnv(home, null, { T3CODE_HOME: baseDir, T3_PORT: String(await getClosedPort()) });
+  const sp = settingsPathFor(baseDir);
+  const renamed = path.join(home, "renamed");
+  writeJson(sp, { providerInstances: { gemini: GEMINI_INSTANCE } });
+  const run = (...args) => runNode(WRAPPER_SCRIPT, args, env);
+  const setup = run("setup", "t3", "--instance-id", "custom", "--command-path", renamed, "--no-check");
+  assert.equal(setup.status, 0, setup.stderr);
+  const before = fs.readFileSync(sp, "utf8");
+  const remove = ["uninstall", "t3", "--instance-id=custom"];
+  assert.equal(run(...remove).status, 1);
+  assert.equal(run(...remove, "--command-path", "/wrong").status, 1);
+  assert.equal(run("uninstall", "t3", "--instance-id", "__proto__").status, 2);
+  for (const arg of ["--instance-id=-x", "--command-path=-x"]) {
+    assert.equal(run("uninstall", "t3", arg, "--dry-run").status, 2);
+  }
+  assert.equal(run("uninstall", "--instance-id", "custom").status, 2);
+  const preview = run(...remove, "--command-path", renamed, "--dry-run");
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).instanceId, "custom");
+  assert.equal(fs.readFileSync(sp, "utf8"), before);
+  const removed = run(...remove, "--command-path", renamed);
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.deepEqual(readJson(sp).providerInstances, { gemini: GEMINI_INSTANCE });
+});

@@ -71,6 +71,7 @@ final class MockAgentDriver: AgentDriver {
         report.aliasSource = "mock"
         report.storePath = "mock"
         report.storeReadable = true
+        report.keychain = KeychainReadinessReport(state: "authorized")
         report.model = "Neon"
         report.notes.append("mock driver")
         return report

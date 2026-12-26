@@ -14,6 +14,7 @@ const {
   DEFAULT_PORT,
   DEFAULT_INSTANCE_ID,
   isPlainObject,
+  validInstanceId,
   isGeminiTaskAcpInstance,
   resolveT3,
   checkPortOpen,
@@ -64,7 +65,7 @@ function parsePort(raw, source) {
   return value;
 }
 
-function parseArgs(argv, env) {
+function parseArgs(argv, env, legacy) {
   const opts = {
     baseDir: env.T3CODE_HOME || path.join(os.homedir(), ".t3"),
     port: DEFAULT_PORT,
@@ -75,7 +76,20 @@ function parseArgs(argv, env) {
   const envPort = (env.T3_PORT || "").trim();
   if (envPort) opts.port = parsePort(envPort, "T3_PORT");
 
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const option = legacy && /^(--instance-id|--command-path)(?:=(.*))?$/.exec(arg);
+    if (option) {
+      const value = option[2] ?? argv[++i];
+      if (!value?.trim() || value.startsWith("-")) throw new UsageError(`${option[1]} requires a value`);
+      if (option[1] === "--instance-id") {
+        if (!validInstanceId(value)) throw new UsageError("invalid --instance-id");
+        opts.instanceId = value;
+      } else {
+        opts.expectedCommandPath = value;
+      }
+      continue;
+    }
     switch (arg) {
       case "-h":
       case "--help":
@@ -263,7 +277,7 @@ async function execute(opts, addCleanup) {
   }
 
   const existing = instances[opts.instanceId];
-  if (!isGeminiTaskAcpInstance(existing)) {
+  if (!isGeminiTaskAcpInstance(existing, { removing: true, expectedCommandPath: opts.expectedCommandPath })) {
     const driver = isPlainObject(existing) ? existing.driver : undefined;
     const config = isPlainObject(existing) && isPlainObject(existing.config) ? existing.config : {};
     throw new Error(
@@ -342,10 +356,10 @@ async function execute(opts, addCleanup) {
   }
 }
 
-async function runUninstallT3(argv = process.argv.slice(2), env = process.env) {
+async function runUninstallT3(argv = process.argv.slice(2), env = process.env, legacy = false) {
   let opts;
   try {
-    opts = parseArgs(argv, env);
+    opts = parseArgs(argv, env, legacy);
   } catch (err) {
     console.error(`error: ${err.message}`);
     console.error("");

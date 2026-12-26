@@ -102,27 +102,31 @@ struct UserConfig: Equatable {
     }
 
     static func loadStrict(from url: URL) throws -> UserConfig {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        try read(from: AT_FDCWD, name: url.path, path: url.path)
+    }
+
+    private static func read(from directory: Int32, name: String, path: String) throws -> UserConfig {
+        let fd = openat(directory, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         if fd < 0 {
             if errno == ENOENT {
                 return .empty
             }
             if errno == ELOOP {
-                throw UserConfigError.corrupt("refusing to read symlink \(url.path)")
+                throw UserConfigError.corrupt("refusing to read symlink \(path)")
             }
-            throw UserConfigError.corrupt("cannot open \(url.path) (errno=\(errno))")
+            throw UserConfigError.corrupt("cannot open \(path) (errno=\(errno))")
         }
         defer { close(fd) }
 
         var st = stat()
         guard fstat(fd, &st) == 0 else {
-            throw UserConfigError.corrupt("cannot stat \(url.path) (errno=\(errno))")
+            throw UserConfigError.corrupt("cannot stat \(path) (errno=\(errno))")
         }
         guard (st.st_mode & S_IFMT) == S_IFREG else {
-            throw UserConfigError.corrupt("not a regular file: \(url.path)")
+            throw UserConfigError.corrupt("not a regular file: \(path)")
         }
         guard st.st_size >= 0, st.st_size <= Int64(maxFileBytes) else {
-            throw UserConfigError.corrupt("file too large: \(url.path)")
+            throw UserConfigError.corrupt("file too large: \(path)")
         }
         if st.st_size == 0 {
             return .empty
@@ -139,7 +143,7 @@ struct UserConfig: Equatable {
             }
             if readCount < 0 {
                 if errno == EINTR { continue }
-                throw UserConfigError.corrupt("read failed for \(url.path) (errno=\(errno))")
+                throw UserConfigError.corrupt("read failed for \(path) (errno=\(errno))")
             }
             if readCount == 0 { break }
             offset += readCount
@@ -148,7 +152,7 @@ struct UserConfig: Equatable {
             data.removeSubrange(offset..<total)
         }
 
-        return try parse(data, path: url.path)
+        return try parse(data, path: path)
     }
 
     static func parse(_ data: Data, path: String = fileName) throws -> UserConfig {
@@ -175,24 +179,42 @@ struct UserConfig: Equatable {
     }
 
     static func save(_ config: UserConfig, to url: URL) throws {
-        let directory = url.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        } catch {
-            throw UserConfigError.ioFailed("cannot create directory \(directory.path): \(error.localizedDescription)")
+        try withLockedDirectory(for: url) { dirfd in
+            try writeConfig(config, to: url, directory: dirfd)
         }
-        _ = chmod(directory.path, 0o700)
+    }
 
-        let dirfd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard dirfd >= 0 else {
-            throw UserConfigError.ioFailed("cannot open directory \(directory.path) (errno=\(errno))")
+    static func update(_ key: UserConfigKey, value: String?, at url: URL) throws {
+        try withLockedDirectory(for: url) { dirfd in
+            var config = try read(from: dirfd, name: url.lastPathComponent, path: url.path)
+            if value == nil && config.values[key.rawValue] == nil { return }
+            config.values[key.rawValue] = value
+            try writeConfig(config, to: url, directory: dirfd)
+        }
+    }
+
+    // Lock the stable directory inode. Each atomic rename replaces the config file inode.
+    private static func withLockedDirectory(for url: URL, body: (Int32) throws -> Void) throws {
+        let directory = url.deletingLastPathComponent().path
+        guard let dirfd = BridgeLogStore.openSecureDirectoryFD(directory, enforceLeafMode0700: false) else {
+            throw UserConfigError.ioFailed("cannot open directory \(directory)")
         }
         defer { close(dirfd) }
+        var st = stat()
+        guard fstat(dirfd, &st) == 0, st.st_uid == geteuid() else {
+            throw UserConfigError.ioFailed("state directory must be owned by the current user")
+        }
+        while flock(dirfd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw UserConfigError.ioFailed("cannot lock directory \(directory) (errno=\(errno))")
+        }
+        guard fchmod(dirfd, 0o700) == 0 else {
+            throw UserConfigError.ioFailed("cannot secure directory \(directory) (errno=\(errno))")
+        }
+        try body(dirfd)
+    }
 
+    private static func writeConfig(_ config: UserConfig, to url: URL, directory dirfd: Int32) throws {
         var payload = try JSONSerialization.data(
             withJSONObject: config.values,
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -207,7 +229,7 @@ struct UserConfig: Equatable {
             mode_t(0o600)
         )
         guard fd >= 0 else {
-            throw UserConfigError.ioFailed("cannot create temp file in \(directory.path) (errno=\(errno))")
+            throw UserConfigError.ioFailed("cannot create temp file in \(url.deletingLastPathComponent().path) (errno=\(errno))")
         }
         var renamed = false
         defer {

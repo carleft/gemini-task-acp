@@ -20,6 +20,7 @@ final class EnvironmentReportVersionTests {
         report.screenLocked = false
         report.displayAsleep = false
         report.storeReadable = true
+        report.keychain = KeychainReadinessReport(state: "authorized")
         return report
     }
 
