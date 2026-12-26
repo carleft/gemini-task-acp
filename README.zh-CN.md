@@ -4,16 +4,18 @@
 
 [English](https://github.com/carleft/gemini-task-acp/blob/main/README.md) | [简体中文](https://github.com/carleft/gemini-task-acp/blob/main/README.zh-CN.md)
 
-**在 T3 Code 和其他 ACP 客户端中复用本机已登录的 `Gemini.app`（Task 模式），与 Codex、Claude、Antigravity 等其他 Provider/模型并列使用。**
+**把 Mac 上已经登录的 Gemini Task 变成 T3 Code 中可直接交互的 Agent。**
+
+复用现有 `Gemini.app` 登录状态，无需 API Key、额外的 API 服务或另一次云端登录。
+
+同时支持 Zed、Neovim、JetBrains 等 ACP 客户端。
 
 [![npm](https://img.shields.io/npm/v/gemini-task-acp?style=flat-square)](https://www.npmjs.com/package/gemini-task-acp)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black?style=flat-square)](https://github.com/carleft/gemini-task-acp)
 [![ACP v1](https://img.shields.io/badge/ACP-v1-0969da?style=flat-square)](https://agentclientprotocol.com)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-orange?style=flat-square)](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE)
 
-![gemini-task-acp 将 Gemini.app 桥接到 T3 Code 等 ACP 客户端](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/hero.jpg)
-
-[快速开始](#quick-start) · [功能概览](#what-it-does) · [使用要求](#requirements) · [工作原理与隐私](#privacy-and-safety) · [配置](#commands-and-common-configuration) · [排查](#troubleshooting)
+[快速开始](#quick-start) · [为什么是 Gemini Task？](#why-gemini-task) · [功能概览](#what-it-does) · [使用要求](#requirements) · [工作原理与隐私](#privacy-and-safety) · [配置](#commands-and-common-configuration) · [排查](#troubleshooting)
 
 </div>
 
@@ -22,11 +24,39 @@
 <a id="quick-start"></a>
 ## 快速开始
 
-### 1. 安装
+你的 Mac 上已安装 T3 Code，官方 `Gemini.app` 已登录、正在运行，且能够使用 Task 模式？在交互式终端执行：
 
 ```sh
 npm i -g gemini-task-acp
+gemini-task-acp setup
 ```
+
+1. 按 macOS 提示完成 **T3 辅助功能**与 **Gemini Safe Storage（钥匙串）**授权。桥接程序需要这些权限控制 App 并在本机读取加密回复；setup 不会替你授予权限。
+2. 若 T3 Code 尚未启动，请启动或重启它，选择 **Gemini** Provider，在自己的测试工作区发送一条提示词。
+3. 如果 setup 报告问题，运行 `gemini-task-acp doctor`，并按下方指引排查。
+
+**安装前请确认：**桥接程序支持 macOS 14+，通过 npm 安装需要 Node.js 18+；本机 Gemini.app 仍需满足其自身的硬件、系统和账号要求，且使用期间屏幕必须解锁。参见[使用要求及局限性](#requirements)或[详细接入说明](#setup-reference)。
+
+![gemini-task-acp 将 Gemini.app 桥接到 T3 Code 等 ACP 客户端](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/hero.jpg)
+
+<a id="why-gemini-task"></a>
+## 为什么是 Gemini Task？
+
+如果你已经在 T3 Code 使用多个编码 Agent，希望直接使用 Gemini 桌面端 Task 的交互体验，这个项目将 Task 模式封装为本地 ACP Provider，不只是另开一个聊天窗口或从其他 Agent 后台派活。在 T3 Code 中可以新建 Gemini 会话、查看流式回复、选择支持的模型、恢复会话，并直接处理 Gemini 的原生权限卡片。
+
+| 你想要什么？ | 可以选择 |
+| --- | --- |
+| 在 ACP 客户端使用 Google 官方命令行 Agent | [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/acp-mode.md)（`gemini --acp`） |
+| 在 T3 Code 使用 Google 官方 Antigravity 编码 Agent | T3 Code 内置 Antigravity Provider |
+| 通过 MCP/CLI 将工作派发给 macOS Gemini App | [GeminiDock](https://github.com/hejingzhouai/geminidock) 或 [gemini-task-bridge](https://github.com/xsj0413abc-ui/gemini-task-bridge) |
+| **把已登录的 Gemini.app Task 模式作为 ACP Agent 直接交互** | **gemini-task-acp**（本地 ACP 命令，暂未收录在官方 ACP Registry） |
+
+这是本机集成，而不是 API 反代。账号、工具、网络请求和使用限制仍由 Gemini.app 自身管理。
+
+<a id="setup-reference"></a>
+## 详细接入说明
+
+### 1. 安装
 
 推荐全局安装；仅在无法使用全局安装时才回退到 `npx`（详见下方）。
 
@@ -39,11 +69,8 @@ npm i -g gemini-task-acp
 
 ### 2. 接入 T3 Code
 
-推荐一条命令完成接入：
-
-```sh
-gemini-task-acp setup
-```
+<details>
+<summary>setup 会改动什么、如何升级</summary>
 
 （`gemini-task-acp setup t3` 仍作为静默别名保留。）该命令会注册一个实例 ID 为 `gemini`、显示名称为 `Gemini` 的本地 ACP 实例（`--dry-run` 只预览、不写入）。它会自动解析 `gemini-task-acp` 的绝对路径，并在重复运行时保留已有的 `environment` / `commandArgs` / `displayName`；若 T3 安装使用自定义目录或端口，可设置 `T3CODE_HOME`（默认 `~/.t3`）或 `T3_PORT`（默认 `3773`）。若 T3 Code 正在运行（需 Node 22+ 与 `t3` CLI），命令会通过 T3 的本地 RPC 更新配置，并自动重启/重新探测该 Provider，让新版本立即生效；若 T3 Code 未运行，则会先备份再原子写入 `~/.t3/userdata/settings.json`（之后请启动或重启 T3）。配置完成后还会自动执行一次严格只读的 `doctor --json` 快速体检（以非交互方式检查钥匙串，不会弹窗），直接输出精简的就绪状态与下一步修复命令。在交互式终端中，若数据库可读且钥匙串尚未授权，`setup` 还会显式触发钥匙串授权（超时 120 秒）。
 
@@ -54,6 +81,8 @@ gemini-task-acp setup
 在交互式终端中运行且本次 setup 会启动或重启 Provider 时，`setup` 还会为 T3 启动器写入一次性的辅助功能请求；由 T3 启动的 Provider 会消费该请求，并以 T3 自己的责任进程身份向 macOS 请求辅助功能弹窗。详见[首次授权并验证](#3-首次授权并验证)。
 
 ACP v1 没有「有更新可用」的推送通知，因此用 `npm update -g gemini-task-acp` 升级后，请重新运行 `gemini-task-acp setup`（或在 T3 中切换/重启该 Provider），让 T3 加载新二进制并读取更新后的版本。
+
+</details>
 
 <details>
 <summary>或在 UI 中手动配置</summary>
@@ -94,6 +123,11 @@ ACP v1 没有「有更新可用」的推送通知，因此用 `npm update -g gem
 
 ### 3. 首次授权并验证
 
+首次接入时，macOS 可能需要为 T3 启动器授予辅助功能权限，并授权钥匙串以读取本机加密的 Gemini 回复。完成授权后用 `gemini-task-acp doctor` 验证。下方展开可查看权限原理和弹窗未出现时的排查方法。
+
+<details>
+<summary>权限原理与详细排查</summary>
+
 1. **辅助功能（AX）：** macOS 将辅助功能权限归因到**责任进程**，而不是 `gemini-task-acp` 本身。对于由 T3 Code 启动的 Provider，责任进程是 T3 启动器（`<baseDir>/runtime/launcher/t3`，通常为 `~/.t3/runtime/launcher/t3`）。在交互式终端中，`gemini-task-acp setup` 会在本次 setup 将启动/重启 Provider 时（或在 file 模式下为下一次 T3 启动）写入一次性的短期请求标记。该标记会写入 T3 启动的 Provider 实际使用的状态目录：优先取 Provider 的 T3 环境中的 `GEMINI_TASK_ACP_STATE_DIR`，否则使用 `<provider HOME>/.config/gemini-task-acp`（终端自身的 `GEMINI_TASK_ACP_STATE_DIR` 不会被 T3 继承，会被忽略并给出警告）。T3 启动的 `gemini-task-acp` 进程会校验预期启动器是否位于自己的祖先进程链中，用 `renameat` 将请求原子 claim 到唯一的按消费者命名的文件（校验后由消费者立即删除），并在 ACP 传输开始服务前**同步**调用 macOS 的弹窗 API；该 API 本身不会阻塞，因此在 `serve()` 之前完成可确保短命的 T3 探测进程不会丢失请求。它从不授予辅助功能权限、不轮询、也不修改 TCC。非交互/CI 运行不会写入标记，也不会弹窗。
    - 如果出现弹窗，请在 **系统设置 → 隐私与安全性 → 辅助功能** 中启用 **T3** 条目——而不是 `gemini-task-acp`、`Gemini` 或你的终端。若 setup 报告已请求弹窗但权限仍未授予，它会打印指引，并在交互式终端中通过 `open` 打开该设置面板（只打开面板，绝不点击或修改开关）。若 `open` 失败，请按上面的手动路径操作。
    - 如果没有出现弹窗，可能存在过期或不匹配的 **T3** / `t3` 辅助功能条目（例如来自之前 ad-hoc 签名的构建或官方 T3）。请退出 T3，打开 **系统设置 → 隐私与安全性 → 辅助功能**，用减号删除旧的 T3/`t3` 条目（这可能影响官方 T3 的既有授权），重新启动 T3，然后重新运行 `gemini-task-acp setup`，再启用新的 T3 条目。若没有 T3 条目，可用加号添加启动器路径，或等待下一次 T3 启动时投递的请求。
@@ -106,6 +140,8 @@ ACP v1 没有「有更新可用」的推送通知，因此用 `npm update -g gem
    gemini-task-acp doctor
    ```
    确认 `doctor` 报告就绪（或 `doctor --json` 显示 `"ready": true`）。`doctor` 完全只读，不会写入配置、不会弹出钥匙串或辅助功能提示；其辅助功能一行仅针对终端/shell 进程，T3 的 Provider 使用 T3 启动器的授权。
+
+</details>
 
 ### 4. 其他 ACP 客户端
 
@@ -239,6 +275,10 @@ defaults write com.google.GeminiMacOS AppleLanguages -array en
 ## 日常 CI
 
 在 macOS 上运行 `bash scripts/ci.sh`，即可在独立目录验证已提交的 HEAD。仓库所有者向符合信任条件的开放 PR 或默认分支推送后，[local-ci](https://github.com/carleft/local-ci) 会自动执行检查，并向 GitHub 回传 **local-ci / test**。发布流程仍由 GitHub Actions 执行。详见 [CI 运行与排障指南](https://github.com/carleft/gemini-task-acp/blob/main/docs/ci.md)。
+
+## 使用反馈
+
+在 ACP 客户端试过了吗？如果首次接入遇到问题，欢迎在 [Issues](https://github.com/carleft/gemini-task-acp/issues) 提供客户端版本、macOS 版本和脱敏后的 `doctor` 结果（请勿分享对话内容、密钥或钥匙串数据）。如果对你有用，欢迎点 Star，让其他开发者更容易发现它。
 
 <a id="development-and-license"></a>
 ## 开发与许可
