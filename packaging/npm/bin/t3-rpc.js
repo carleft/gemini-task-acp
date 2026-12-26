@@ -38,22 +38,40 @@ function isNpxCommandPath(commandPath) {
   );
 }
 
-function isGeminiTaskAcpInstance(instance) {
-  if (!isPlainObject(instance)) return false;
-  const config = isPlainObject(instance.config) ? instance.config : {};
-  if (config.agentId === DEFAULT_AGENT_ID) return true;
-  const commandPath = config.commandPath;
-  if (commandPath === DEFAULT_AGENT_ID) return true;
-  if (typeof commandPath === "string" && commandPath.endsWith("/" + DEFAULT_AGENT_ID)) return true;
-  if (isNpxCommandPath(commandPath)) {
-    const args = Array.isArray(config.commandArgs)
-      ? config.commandArgs
-      : Array.isArray(instance.commandArgs)
-        ? instance.commandArgs
-        : [];
-    if (args.includes(DEFAULT_AGENT_ID)) return true;
+function isDocumentedNpxFallbackArgs(commandArgs) {
+  if (!Array.isArray(commandArgs) || commandArgs.length === 0) return false;
+  if (!commandArgs.every((arg) => typeof arg === "string")) return false;
+  if (commandArgs.length === 1) return commandArgs[0] === DEFAULT_AGENT_ID;
+  if (commandArgs.length === 2) {
+    return (
+      (commandArgs[0] === "-y" || commandArgs[0] === "--yes") &&
+      commandArgs[1] === DEFAULT_AGENT_ID
+    );
   }
   return false;
+}
+
+function validInstanceId(id) {
+  return typeof id === "string" && id.trim() !== "" && id.trim() === id &&
+    !Object.hasOwn(Object.prototype, id) && id !== "prototype";
+}
+
+function isGeminiTaskAcpInstance(instance, { removing = false, expectedCommandPath } = {}) {
+  if (!isPlainObject(instance) || instance.driver !== "acpRegistry") return false;
+  const config = instance.config;
+  if (!isPlainObject(config) || config.source !== "local") return false;
+  const { agentId, commandPath } = config;
+  if (agentId !== undefined && agentId !== DEFAULT_AGENT_ID) return false;
+  if (expectedCommandPath !== undefined && expectedCommandPath !== commandPath) return false;
+  if (isNpxCommandPath(commandPath)) {
+    // A label, option value or argument of a different package proves nothing.
+    return isDocumentedNpxFallbackArgs(config.commandArgs ?? instance.commandArgs);
+  }
+  if (commandPath === DEFAULT_AGENT_ID ||
+      (typeof commandPath === "string" && commandPath.endsWith("/" + DEFAULT_AGENT_ID))) return true;
+  // Old --command-path installations may use a renamed executable. Require
+  // positive command evidence before removing any instance.
+  return agentId === DEFAULT_AGENT_ID && (!removing || expectedCommandPath !== undefined);
 }
 
 function isExecutableFile(filePath) {
@@ -555,7 +573,9 @@ module.exports = {
   sleep,
   isPlainObject,
   isNpxCommandPath,
+  validInstanceId,
   isGeminiTaskAcpInstance,
+  isDocumentedNpxFallbackArgs,
   isExecutableFile,
   resolveT3,
   checkPortOpen,

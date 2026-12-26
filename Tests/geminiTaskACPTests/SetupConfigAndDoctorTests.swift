@@ -40,6 +40,18 @@ final class SetupConfigAndDoctorTests {
         XCTAssertEqual(lstat(url.path, &st), 0)
         XCTAssertEqual(st.st_mode & 0o777, 0o600)
 
+        let link = dir.appendingPathComponent("state-link")
+        let target = dir.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        XCTAssertEqual(chmod(target.path, 0o755), 0)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        for args in [["auto-wake", "false"], ["--unset", "auto-wake"]] {
+            XCTAssertEqual(ConfigCommand.run(args, environment: ["GEMINI_TASK_ACP_STATE_DIR": link.path],
+                                             writeStdout: { _ in }, writeStderr: { _ in }), 1)
+            XCTAssertEqual(lstat(target.path, &st), 0)
+            XCTAssertEqual(st.st_mode & 0o777, 0o755)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("config.json").path))
+        }
         let reloaded = try UserConfig.loadStrict(from: url)
         XCTAssertEqual(reloaded, cfg)
     }
@@ -322,6 +334,7 @@ final class SetupConfigAndDoctorTests {
             storeReadable: true,
             keychain: KeychainReadinessReport(state: "authorized", loadedKeyVersions: [1])
         )
+        XCTAssertTrue(report.ready)
         let json = report.jsonObject()
         let kc = json["keychain"] as? [String: Any]
         XCTAssertEqual(kc?["state"] as? String, "authorized")
@@ -332,8 +345,19 @@ final class SetupConfigAndDoctorTests {
         XCTAssertTrue(report.text(locale: .en).contains("authorized (v1)"))
         XCTAssertTrue(report.text(locale: .en).contains("granted"))
 
+        report.keychain = nil
+        XCTAssertTrue(report.summaryLine(locale: .en).contains("1 failed"))
+        XCTAssertTrue(report.text(locale: .zhHans).contains("访问状态未知"))
+        XCTAssertFalse(report.ready)
+        XCTAssertEqual(report.jsonObject()["ok"] as? Bool, false)
+        XCTAssertTrue(report.nextStep(locale: .en).contains("setup"))
+
         for state in ["locked", "unauthorized", "missing", "denied", "error"] {
             report.keychain = KeychainReadinessReport(state: state, loadedKeyVersions: [], error: state == "error" ? "boom" : nil)
+            XCTAssertFalse(report.ready)
+            XCTAssertEqual(report.jsonObject()["ok"] as? Bool, false)
+            XCTAssertTrue(report.nextStep(locale: .en).contains("setup"))
+            XCTAssertTrue(report.summaryLine(locale: .en).contains("1 failed"))
             let stateText = report.text(locale: .en)
             XCTAssertTrue(stateText.contains("keychain"))
             if state == "unauthorized" {

@@ -1164,7 +1164,7 @@ test("notes a duplicate when another providerInstances entry already uses gemini
         driver: "acpRegistry",
         displayName: "Legacy",
         enabled: false,
-        config: { agentId: "something-else", source: "local", commandPath: "/some/dir/gemini-task-acp" },
+        config: { source: "local", commandPath: "/some/dir/gemini-task-acp" },
         environment: [],
       },
       "npx-fallback": {
@@ -1172,7 +1172,6 @@ test("notes a duplicate when another providerInstances entry already uses gemini
         displayName: "Npx",
         enabled: true,
         config: {
-          agentId: "something-else",
           source: "local",
           commandPath: "npx",
           commandArgs: ["-y", "gemini-task-acp"],
@@ -3135,4 +3134,53 @@ test("runAuthorizeKeychain parses JSON on exit code 1 and reports timeout", asyn
   assert.equal(timedOut.timedOut, true);
   assert.equal(timedOut.keychainAuthorized, false);
   assert.equal(timedOut.keystoreState, "timeout");
+});
+
+test("legacy setup t3 flags work only through the alias and preserve the selected instance", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, "legacy");
+  const port = await getClosedPort();
+  const env = minimalEnv(home);
+  const args = ["--base-dir", baseDir, "--port", String(port), "--mode=file", "--timeout", "10",
+    "--instance-id=custom", "--display-name", "Custom", "--command-path", STUB_COMMAND_PATH, "--no-check"];
+  const res = runNode(WRAPPER_SCRIPT, ["setup", "t3", ...args], env);
+  assert.equal(res.status, 0, res.stderr);
+  const instances = readJson(settingsPathFor(baseDir)).providerInstances;
+  assert.deepEqual(Object.keys(instances), ["custom"]);
+  assert.equal(instances.custom.displayName, "Custom");
+  assert.equal(instances.custom.config.commandPath, STUB_COMMAND_PATH);
+  assert.doesNotMatch(res.stdout, /Quick readiness|Gemini Safe Storage/);
+  assert.equal(runNode(WRAPPER_SCRIPT, ["setup", ...args], env).status, 2);
+  for (const arg of ["--instance-id=-x", "--command-path=-x"]) {
+    assert.equal(runNode(WRAPPER_SCRIPT, ["setup", "t3", arg, "--dry-run"], env).status, 2);
+  }
+  for (const id of ["__proto__", "constructor", "prototype", " ", "-h", "-x"]) {
+    assert.equal(runNode(WRAPPER_SCRIPT, ["setup", "t3", "--instance-id", id, "--dry-run"], env).status, 2);
+  }
+});
+
+test("legacy --no-restart updates an enabled instance without disable or probe", { skip: RPC_SKIP }, async (t) => {
+  const ctx = await setupRpcEnv(t, {
+    initialSettings: { providerInstances: { gemini: EXISTING_GEMINI } }, suppressEnableProbe: true,
+  });
+  const res = await runNodeAsync(WRAPPER_SCRIPT, ["setup", "t3", "--no-restart", "--no-check",
+    "--base-dir", ctx.baseDir, "--port", String(ctx.port), "--command-path", STUB_COMMAND_PATH], ctx.env);
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(ctx.mock.state.requests.map(r => r.payload.providerInstanceMutation.instance.enabled), [true]);
+  assert.doesNotMatch(res.stdout, /probe Success/);
+});
+
+test("setup reports missing assistant history separately from failed decryption", () => {
+  const report = { ready: false, accessibilityTrusted: true, geminiInstalled: true, geminiRunning: true,
+    mainWindow: true, storeReadable: true, keychain: { state: "unauthorized" } };
+  const summary = (error, decryptVerified = false) => setupModule.formatDoctorSummaryLines(report, {
+    keychainResult: { keychainAuthorized: true, error, decryptVerified },
+  }).join("\n");
+  assert.match(summary("no assistant row"), /no assistant reply/);
+  assert.doesNotMatch(summary("no assistant row"), /decryption failed/);
+  assert.match(summary("invalid message"), /decryption failed/);
+  assert.match(summary("invalid message"), /\[next\] Check Gemini.app sign-in/);
+  assert.doesNotMatch(summary("invalid message"), /invalid message|\[ok\] Keychain/);
+  assert.match(summary(null, true), /decrypt verified/);
+  assert.doesNotMatch(summary(null, true), /Fix the item/);
 });

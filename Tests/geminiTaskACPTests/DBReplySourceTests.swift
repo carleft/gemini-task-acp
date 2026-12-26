@@ -2053,7 +2053,8 @@ final class DBReplySourceTests {
             mainWindow: true,
             geminiSignedIn: true,
             storePath: "/tmp/hermetic-doctor.store",
-            storeReadable: true
+            storeReadable: true,
+            keychain: KeychainReadinessReport(state: "authorized")
         )
         var stdout = Data()
         let writeStdout: (Data) -> Void = { stdout.append($0) }

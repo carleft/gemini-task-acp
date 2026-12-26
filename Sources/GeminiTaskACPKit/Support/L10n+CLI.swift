@@ -292,7 +292,15 @@ extension L10n {
     }
 
     static func doctorUnknownArgument(_ argument: String, locale: AppLocale = L10n.current) -> String {
-        pick(
+        if argument == "--check-decrypt" {
+            return pick(locale, en: "doctor is read-only. For Keychain authorization, run `\(Product.name) setup` interactively.",
+                        zh: "doctor 只做只读检查。请在交互式终端运行 `\(Product.name) setup` 授权钥匙串。")
+        }
+        if argument == "--bundle" || argument.hasPrefix("--bundle=") {
+            return pick(locale, en: "To create a diagnostic bundle, use `\(Product.name) bugreport --out <path>`.",
+                        zh: "请使用 `\(Product.name) bugreport --out <path>` 生成诊断包。")
+        }
+        return pick(
             locale,
             en: "unknown argument \(argument)",
             zh: "无法识别的参数 \(argument)"

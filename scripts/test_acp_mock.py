@@ -2,6 +2,7 @@
 """Replay ACP v1 against `gemini-task-acp --mock`."""
 
 import argparse
+import fcntl
 import json
 import os
 import plistlib
@@ -557,6 +558,7 @@ def run_cli_help_check(binary):
     check("Commands:" not in doctor_help.stdout and "Usage:\n" not in doctor_help.stdout, f"doctor --help printed top-level help: {doctor_help.stdout!r}")
     for legacy in (["doctor", "--check-decrypt"], ["doctor", "--bundle"]):
         legacy_run = run_cli(binary, legacy)
+        check(("setup" if legacy[1] == "--check-decrypt" else "bugreport") in legacy_run.stderr, legacy_run.stderr)
         check(legacy_run.returncode == 2, f"{legacy} exit={legacy_run.returncode}")
     config_help = run_cli(binary, ["config", "--help"])
     check(config_help.returncode == 0, f"config --help exit={config_help.returncode}: {config_help.stderr}")
@@ -582,6 +584,24 @@ def run_cli_help_check(binary):
         check(cfg_get.returncode == 0 and cfg_get.stdout.strip() == "off", f"config delete-on-close unexpected: {cfg_get.stdout!r} err={cfg_get.stderr!r}")
         cfg_bad = run_cli(binary, ["config", "bogus"], extra_env=cfg_env)
         check(cfg_bad.returncode == 2, f"config bogus exit={cfg_bad.returncode}")
+
+        # Hold the same lock to queue two separate CLI processes before either can read.
+        directory = os.open(cfg_state, os.O_RDONLY | os.O_DIRECTORY)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                writes = [pool.submit(run_cli, binary, ["config", key, value], extra_env=cfg_env)
+                          for key, value in [("auto-wake", "false"), ("delete-on-close", "delegated")]]
+                done, _ = wait(writes, timeout=0.3, return_when=FIRST_COMPLETED)
+                check(not done, "config write bypassed the state directory lock")
+            finally:
+                os.close(directory)
+            for result in writes:
+                written = result.result()
+                check(written.returncode == 0, written.stderr)
+        with open(os.path.join(cfg_state, "config.json"), encoding="utf-8") as config_file:
+            check(json.load(config_file) == {"auto-wake": "false", "delete-on-close": "delegated"},
+                  "concurrent config updates lost a setting")
 
 
 def run_protocol(server, authorized):

@@ -57,6 +57,7 @@ final class BugreportAndDriftTests {
         report.taskMode = false
         report.geminiSignedIn = true
         report.storeReadable = true
+        report.keychain = KeychainReadinessReport(state: "authorized")
         report.binarySignature = CodeSignatureInfo(status: .selfSigned, identifier: "gemini-task-acp", authority: "Local Self Signed")
         report.axLockStatus = AXLockStatus(state: "busy", holderPID: 7777, holderOp: "submit")
         report.axControlFingerprint = AXControlFingerprint(
@@ -1173,6 +1174,7 @@ final class BugreportAndDriftTests {
         r.taskMode = true
         r.geminiSignedIn = true
         r.storeReadable = true
+        r.keychain = KeychainReadinessReport(state: "authorized")
         r.alias = "alias_real_user"
         r.storePath = "\(home)/Library/Caches/com.google.GeminiMacOS/Gemini/alias_real_user/ChatInfo2.store"
         r.connectedFolders = ["\(home)/Projects/my-app"]

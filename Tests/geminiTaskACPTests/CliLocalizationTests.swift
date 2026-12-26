@@ -79,6 +79,7 @@ final class CliLocalizationTests {
             aliasSource: "env",
             storePath: "/tmp/demo.store",
             storeReadable: true,
+            keychain: KeychainReadinessReport(state: "authorized"),
             connectedFolders: ["/tmp/work"],
             model: "Neon",
             replySourceMode: "db",

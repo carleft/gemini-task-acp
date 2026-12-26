@@ -63,7 +63,8 @@ function injectTopLevelHelpLines(text) {
 
 if (process.argv[2] === "setup") {
   let setupArgs = process.argv.slice(3);
-  if (setupArgs[0] === "t3") {
+  const legacy = setupArgs[0] === "t3";
+  if (legacy) {
     setupArgs = setupArgs.slice(1);
   } else if (setupArgs.length > 0 && !setupArgs[0].startsWith("-")) {
     console.error('gemini-task-acp: unknown setup target "' + setupArgs[0] + '"');
@@ -73,7 +74,7 @@ if (process.argv[2] === "setup") {
     return;
   }
   Promise.resolve()
-    .then(() => require("./setup-t3.js").runSetupT3(setupArgs))
+    .then(() => require("./setup-t3.js").runSetupT3(setupArgs, process.env, legacy))
     .then((code) => {
       process.exitCode = typeof code === "number" ? code : 0;
     })
@@ -89,7 +90,8 @@ if (process.argv[2] === "setup") {
 
 if (process.argv[2] === "uninstall") {
   let uninstallArgs = process.argv.slice(3);
-  if (uninstallArgs[0] === "t3") {
+  const legacy = uninstallArgs[0] === "t3";
+  if (legacy) {
     uninstallArgs = uninstallArgs.slice(1);
   } else if (uninstallArgs.length > 0 && !uninstallArgs[0].startsWith("-")) {
     console.error('gemini-task-acp: unknown uninstall target "' + uninstallArgs[0] + '"');
@@ -99,7 +101,7 @@ if (process.argv[2] === "uninstall") {
     return;
   }
   Promise.resolve()
-    .then(() => require("./uninstall-t3.js").runUninstallT3(uninstallArgs))
+    .then(() => require("./uninstall-t3.js").runUninstallT3(uninstallArgs, process.env, legacy))
     .then((code) => {
       process.exitCode = typeof code === "number" ? code : 0;
     })

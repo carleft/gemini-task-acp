@@ -1545,6 +1545,7 @@ final class AcpServerTests {
         report.geminiRunning = true
         report.mainWindow = true
         report.storeReadable = true
+        report.keychain = KeychainReadinessReport(state: "authorized")
         XCTAssertTrue(report.ready)
         report.geminiSignedIn = false
         XCTAssertFalse(report.ready)
@@ -1575,7 +1576,8 @@ final class AcpServerTests {
                 mainWindow: true,
                 geminiSignedIn: true,
                 storePath: "/tmp/hermetic-doctor.store",
-                storeReadable: true
+                storeReadable: true,
+                keychain: KeychainReadinessReport(state: "authorized")
             )
         }
 
@@ -1651,13 +1653,14 @@ final class AcpServerTests {
                 mainWindow: true,
                 geminiSignedIn: true,
                 storePath: "/tmp/hermetic-doctor.store",
-                storeReadable: true
+                storeReadable: true,
+                keychain: KeychainReadinessReport(state: "authorized")
             )
         }
 
         var report = healthyReport()
         XCTAssertEqual(report.statusLineRow().status, "PASS")
-        XCTAssertEqual(report.summaryLine(), "ready (8 passed, 5 info)")
+        XCTAssertEqual(report.summaryLine(), "ready (9 passed, 5 info)")
 
         report.sessionCleanup = SessionCleanupReport(
             totalSessions: 2,
@@ -1668,13 +1671,13 @@ final class AcpServerTests {
             dbReadable: false,
             minAgeSeconds: 60
         )
-        XCTAssertEqual(report.summaryLine(), "ready (1 warning, 8 passed, 5 info)")
+        XCTAssertEqual(report.summaryLine(), "ready (1 warning, 9 passed, 5 info)")
         XCTAssertFalse(report.summaryLine().contains("warnings"))
 
         report = healthyReport()
         report.storeReadable = false
         report.storeError = "ChatInfo2.store does not exist or is not readable"
-        XCTAssertEqual(report.summaryLine(), "not ready (1 failed, 7 passed, 6 info)")
+        XCTAssertEqual(report.summaryLine(), "not ready (1 failed, 8 passed, 6 info)")
     }
 
     func testDoctorDecryptCheckEmptyKeyVersionsDetail() {
