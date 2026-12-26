@@ -31,11 +31,11 @@ npm i -g gemini-task-acp
 gemini-task-acp setup
 ```
 
-1. 按 macOS 提示完成 **T3 辅助功能**与 **Gemini Safe Storage（钥匙串）**授权。桥接程序需要这些权限控制 App 并在本机读取加密回复；setup 不会替你授予权限。
+1. 按 macOS 提示完成 **T3 辅助功能**与 **Gemini Safe Storage**（钥匙串）授权。桥接程序需要这些权限控制 App 并在本机读取加密回复；setup 不会替你授予权限。
 2. 若 T3 Code 尚未启动，请启动或重启它，选择 **Gemini** Provider，在自己的测试工作区发送一条提示词。
 3. 如果 setup 报告问题，运行 `gemini-task-acp doctor`，并按下方指引排查。
 
-**安装前请确认：**桥接程序支持 macOS 14+，通过 npm 安装需要 Node.js 18+；本机 Gemini.app 仍需满足其自身的硬件、系统和账号要求，且使用期间屏幕必须解锁。参见[使用要求及局限性](#requirements)。
+**安装前请确认**：桥接程序支持 macOS 14+，通过 npm 安装需要 Node.js 18+；本机 Gemini.app 仍需满足其自身的硬件、系统和账号要求，且使用期间屏幕必须解锁。参见[使用要求及局限性](#requirements)。
 
 ![gemini-task-acp 将 Gemini.app 桥接到 T3 Code 等 ACP 客户端](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/hero.jpg)
 
@@ -77,7 +77,7 @@ gemini-task-acp setup
 - Apple Silicon 或 Intel Mac，运行 **macOS 14 (Sonoma) 或更高版本**。
 - 通过 npm 安装需要 **Node.js 18+**。
 - 同一台 Mac 上已安装、已登录并正在运行官方 **`Gemini.app`**；桥接程序不会替你启动它。
-- 将 macOS **辅助功能（AX）**权限授予启动 `gemini-task-acp` 的**责任进程**（对于 T3 Code，即其启动器 `~/.t3/runtime/launcher/t3`），而非二进制本身。
+- 将 macOS **辅助功能**（AX）权限授予启动 `gemini-task-acp` 的**责任进程**（对于 T3 Code，即其启动器 `~/.t3/runtime/launcher/t3`），而非二进制本身。
 - **屏幕未锁定且显示器已唤醒**。屏幕未锁定时，休眠显示器默认可被短暂唤醒；参见[自动唤醒配置](#commands-and-common-configuration)。
 
 <a id="limitations"></a>
