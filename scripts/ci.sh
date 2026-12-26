@@ -15,6 +15,10 @@ work=$(cd "$work" && pwd -P)
 echo "CI checkout $head at $root"
 echo "CI temporary directory $work"
 
+# Temporary controlled failure to verify local-ci / test failure reporting and PR merge blocking.
+echo "Controlled failure verification for local-ci migration." >&2
+exit 1
+
 # Only a trusted PR event with the exact checked-out head may skip the suite.
 # local-ci currently supplies neither event nor base, so its jobs run in full.
 if [[ ${EVENT_NAME:-} == pull_request && ${HEAD_SHA:-} == "$head" &&
