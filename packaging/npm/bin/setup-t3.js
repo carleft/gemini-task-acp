@@ -29,6 +29,21 @@ const {
   waitForSettings,
   waitForProbeSuccess,
 } = require("./t3-rpc.js");
+const {
+  DEFAULT_ACK_TIMEOUT_MS,
+  DEFAULT_TTL_SECONDS,
+  SETTINGS_PANE_PATH,
+  resolveProviderStateDirectory,
+  createRequest: createAccessibilityRequest,
+  readResult: readAccessibilityResult,
+  waitForAck: waitForAccessibilityAck,
+  cleanupOwnRequest: cleanupOwnAccessibilityRequest,
+  cleanupAckFiles: cleanupAccessibilityAckFiles,
+  inspectLauncherSignature,
+  printAccessibilityResult,
+  validateResetIdentifier,
+  runAccessibilityReset,
+} = require("./setup-accessibility.js");
 
 const DEFAULT_DISPLAY_NAME = "Gemini";
 const MODES = ["auto", "rpc", "file"];
@@ -57,6 +72,12 @@ Options:
   --no-check            Skip the post-setup read-only "doctor --json" check
   --dry-run             Show the chosen mode, restart decision and sanitized
                         instance JSON without writing files or issuing tokens
+  --reset-accessibility ID
+                        Explicitly run "tccutil reset Accessibility ID" after an
+                        interactive y/N confirmation (TTY only; never automatic)
+  --reset-accessibility-all
+                        Explicitly run "tccutil reset Accessibility" after typing
+                        RESET ALL (TTY only; never automatic)
   -h, --help            Show this help
 
 Modes:
@@ -67,8 +88,19 @@ Modes:
          settings.json, then waits for the ACP probe to report Success.
   file   Edit userdata/settings.json atomically while T3 is stopped.
 
-After setup, grant macOS Accessibility to the host app (e.g. T3 Code) and
-allow Keychain access for "Gemini Keys" / the "Gemini Safe Storage" prompt.`;
+Accessibility:
+  macOS attributes Accessibility to the responsible process, which is the T3
+  launcher (not gemini-task-acp). When setup will start or restart the provider
+  (or in file mode, for the next T3 launch), it writes a short-lived one-shot
+  request under the state directory. The T3-launched gemini-task-acp process
+  verifies its ancestor chain and asks macOS for the prompt under T3's
+  responsible process. Non-interactive runs never write a request. Normal setup
+  never resets TCC; --reset-accessibility / --reset-accessibility-all are
+  explicit opt-ins that require an interactive terminal.
+
+After setup, allow Keychain access for "Gemini Keys" / the "Gemini Safe Storage"
+prompt, and enable the T3 entry in System Settings > Privacy & Security >
+Accessibility.`;
 
 class UsageError extends Error {}
 
@@ -92,6 +124,14 @@ function parseTimeout(raw, source) {
   return value;
 }
 
+function isInteractiveTty() {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
+
+function resolveLauncherPath(baseDir) {
+  return path.resolve(baseDir, "runtime", "launcher", "t3");
+}
+
 function parseArgs(argv, env) {
   const opts = {
     baseDir: env.T3CODE_HOME || path.join(os.homedir(), ".t3"),
@@ -105,6 +145,8 @@ function parseArgs(argv, env) {
     noRestart: false,
     noCheck: false,
     dryRun: false,
+    resetAccessibility: null,
+    resetAccessibilityAll: false,
     help: false,
   };
   const envPort = (env.T3_PORT || "").trim();
@@ -172,6 +214,20 @@ function parseArgs(argv, env) {
         noInline();
         opts.dryRun = true;
         break;
+      case "--reset-accessibility":
+        opts.resetAccessibility = take();
+        if (!validateResetIdentifier(opts.resetAccessibility)) {
+          throw new UsageError(
+            `--reset-accessibility requires a valid identifier (letters, digits, dot, underscore, hyphen; got ${JSON.stringify(
+              opts.resetAccessibility
+            )})`
+          );
+        }
+        break;
+      case "--reset-accessibility-all":
+        noInline();
+        opts.resetAccessibilityAll = true;
+        break;
       default:
         throw new UsageError(
           arg.startsWith("-") ? `Unknown argument: ${arg}` : `Unexpected argument: ${arg}`
@@ -185,6 +241,11 @@ function parseArgs(argv, env) {
   }
   if (opts.commandPath !== null && !opts.commandPath.trim()) {
     throw new UsageError("--command-path must not be empty");
+  }
+  if (opts.resetAccessibility !== null && opts.resetAccessibilityAll) {
+    throw new UsageError(
+      "--reset-accessibility and --reset-accessibility-all are mutually exclusive"
+    );
   }
   return opts;
 }
@@ -430,7 +491,7 @@ function printFirstRunReminder() {
   console.log("");
   console.log("First-run reminders:");
   console.log(
-    "  - Accessibility: in System Settings > Privacy & Security > Accessibility, enable the host app (e.g. T3 Code)."
+    `  - Accessibility: T3 Code (the launcher that spawns gemini-task-acp) needs its own grant in ${SETTINGS_PANE_PATH}; this terminal's grant is separate.`
   );
   console.log(
     '  - Keychain: allow "Gemini Keys" / the "Gemini Safe Storage" prompt with Always Allow.'
@@ -465,13 +526,17 @@ function resolveDoctorCandidates(opts, commandPath, env) {
   return unique;
 }
 
-function runReadOnlyDoctor(doctorBin, env, setCleanup) {
+function runReadOnlyDoctor(doctorBin, env, addCleanup) {
   return new Promise((resolve) => {
     let settled = false;
+    let removeCleanup = null;
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      if (setCleanup) setCleanup(null);
+      if (removeCleanup) {
+        removeCleanup();
+        removeCleanup = null;
+      }
       resolve(value);
     };
     const childEnv = {
@@ -509,8 +574,8 @@ function runReadOnlyDoctor(doctorBin, env, setCleanup) {
       finish(null);
       return;
     }
-    if (setCleanup) {
-      setCleanup(() => {
+    if (addCleanup) {
+      removeCleanup = addCleanup(() => {
         try {
           child.kill("SIGTERM");
         } catch {}
@@ -524,11 +589,11 @@ function formatDoctorSummaryLines(report) {
 
   if (report.accessibilityTrusted === true) {
     lines.push(
-      "  [ok] Accessibility: granted for this shell (also enable T3 Code in System Settings > Privacy & Security > Accessibility)"
+      `  [ok] Accessibility: granted for this terminal/shell process (T3's provider uses the T3 launcher's own grant; see the Accessibility guidance above)`
     );
   } else {
     lines.push(
-      "  [!!] Accessibility: not granted — open System Settings > Privacy & Security > Accessibility and enable T3 Code (and this terminal)"
+      `  [!!] Accessibility: not granted for this terminal/shell process — T3's provider uses the T3 launcher's own grant; enable T3 in ${SETTINGS_PANE_PATH}`
     );
   }
 
@@ -607,14 +672,14 @@ function formatDoctorSummaryLines(report) {
   return lines;
 }
 
-async function printPostSetupCheck(opts, commandPath, env, setCleanup) {
+async function printPostSetupCheck(opts, commandPath, env, addCleanup) {
   if (opts.noCheck) {
     printFirstRunReminder();
     return;
   }
   const candidates = resolveDoctorCandidates(opts, commandPath, env);
   for (const doctorBin of candidates) {
-    const report = await runReadOnlyDoctor(doctorBin, env, setCleanup);
+    const report = await runReadOnlyDoctor(doctorBin, env, addCleanup);
     if (report) {
       console.log("");
       console.log("Quick readiness check (read-only):");
@@ -631,7 +696,28 @@ async function printPostSetupCheck(opts, commandPath, env, setCleanup) {
 // Entry point
 // ---------------------------------------------------------------------------
 
-async function execute(opts, env, setCleanup) {
+async function execute(opts, env, addCleanup) {
+  const interactive = isInteractiveTty();
+
+  if (opts.resetAccessibility !== null || opts.resetAccessibilityAll) {
+    if (opts.dryRun) {
+      const summary = {
+        dryRun: true,
+        resetAccessibility: opts.resetAccessibilityAll
+          ? { mode: "all" }
+          : { mode: "single", identifier: opts.resetAccessibility },
+      };
+      console.log(JSON.stringify(summary, null, 2));
+      return 0;
+    }
+    const outcome = await runAccessibilityReset({
+      mode: opts.resetAccessibilityAll ? "all" : "single",
+      identifier: opts.resetAccessibility,
+      interactive,
+    });
+    return outcome.ok || outcome.cancelled ? 0 : 1;
+  }
+
   const { commandPath, warning } = resolveCommandPath(opts.commandPath);
   if (warning) console.error(warning);
 
@@ -676,12 +762,87 @@ async function execute(opts, env, setCleanup) {
     return 0;
   }
 
+  const launcherPath = resolveLauncherPath(opts.baseDir);
+  const launcherAvailable = isExecutableFile(launcherPath);
+  const providerState = resolveProviderStateDirectory(instance, env);
+  for (const warning of providerState.warnings) {
+    console.error(`warning: ${warning}`);
+  }
+  const stateDir = providerState.stateDir;
+  const openBin =
+    env && typeof env.GEMINI_TASK_ACP_OPEN_BIN === "string" && env.GEMINI_TASK_ACP_OPEN_BIN.trim()
+      ? env.GEMINI_TASK_ACP_OPEN_BIN.trim()
+      : undefined;
+
+  let signature = null;
+  let signatureLoaded = false;
+  const loadSignature = () => {
+    if (!signatureLoaded) {
+      signature = inspectLauncherSignature(launcherPath);
+      signatureLoaded = true;
+    }
+    return signature;
+  };
+
+  const printManualGuidance = async () => {
+    if (!launcherAvailable) {
+      console.log("");
+      console.log("Accessibility (T3-launched provider):");
+      console.log(`  [!!] T3 launcher not found at ${launcherPath}.`);
+      console.log("  Start or install T3 Code first, then rerun `gemini-task-acp setup t3`.");
+      console.log(`  Enable T3 in ${SETTINGS_PANE_PATH}.`);
+      return;
+    }
+    await printAccessibilityResult({
+      launcherPath,
+      signature: loadSignature(),
+      result: { stage: "manual" },
+      interactive,
+      openBin,
+    });
+  };
+
   if (mode === "file") {
     const { backupPath } = writeSettingsFile(settingsPath, settings, opts.instanceId, instance);
     console.log("mode: file");
     console.log(`updated ${settingsPath}` + (backupPath ? ` (backup: ${backupPath})` : ""));
     console.log("Start or restart T3 Code to load the gemini-task-acp provider.");
-    await printPostSetupCheck(opts, commandPath, env, setCleanup);
+
+    if (!launcherAvailable) {
+      await printManualGuidance();
+    } else if (!interactive) {
+      console.log("");
+      console.log("Accessibility (T3-launched provider):");
+      console.log("  [!!] Non-interactive terminal: no Accessibility request was written.");
+      console.log(`  Enable the T3 entry in ${SETTINGS_PANE_PATH}.`);
+      console.log(
+        "  Run `gemini-task-acp setup t3` from an interactive terminal to queue a request for the next T3 launch."
+      );
+    } else if (!stateDir) {
+      await printManualGuidance();
+    } else {
+      let queued = null;
+      try {
+        queued = createAccessibilityRequest({
+          stateDir,
+          expectedResponsibleExecutable: launcherPath,
+        });
+      } catch (err) {
+        console.error(`warning: failed to write Accessibility request: ${err.message}`);
+      }
+      if (queued) {
+        await printAccessibilityResult({
+          launcherPath,
+          signature: loadSignature(),
+          result: { stage: "queued", ttlSeconds: DEFAULT_TTL_SECONDS },
+          interactive,
+          openBin,
+        });
+      } else {
+        await printManualGuidance();
+      }
+    }
+    await printPostSetupCheck(opts, commandPath, env, addCleanup);
     return 0;
   }
 
@@ -708,11 +869,45 @@ async function execute(opts, env, setCleanup) {
     revoked = true;
     revokeSessions(t3.bin, AUTH_LABEL);
   };
-  setCleanup(() => {
+
+  let pendingRequest = null;
+  let keepPendingRequest = false;
+  let removeMarkerCleanup = null;
+  let removeRpcCleanup = null;
+
+  const cleanupPendingRequest = () => {
+    if (!pendingRequest || keepPendingRequest) return;
+    try {
+      cleanupOwnAccessibilityRequest({ stateDir, nonce: pendingRequest.nonce });
+    } catch {}
+    pendingRequest = null;
+  };
+
+  const willSpawnProvider = !wasEnabled || shouldRestart;
+  const noRestartBlocked = wasEnabled && opts.noRestart;
+  const stateDirMissing = interactive && launcherAvailable && willSpawnProvider && !stateDir;
+  const shouldRequestAccessibility =
+    interactive && launcherAvailable && willSpawnProvider && Boolean(stateDir);
+
+  if (shouldRequestAccessibility) {
+    try {
+      pendingRequest = createAccessibilityRequest({
+        stateDir,
+        expectedResponsibleExecutable: launcherPath,
+      });
+      removeMarkerCleanup = addCleanup(cleanupPendingRequest);
+    } catch (err) {
+      console.error(`warning: failed to write Accessibility request: ${err.message}`);
+      pendingRequest = null;
+    }
+  }
+
+  removeRpcCleanup = addCleanup(() => {
     closeActiveWebSocket();
     revokeOnce();
   });
 
+  let ackResult = null;
   try {
     token = issueToken(t3.bin, AUTH_LABEL);
     await applyRpcUpserts({
@@ -725,8 +920,90 @@ async function execute(opts, env, setCleanup) {
       onBeforeEnable: refreshTraceOffset,
     });
     await waitForSettings(settingsPath, opts.instanceId, commandPath);
+
+    // The temporary RPC auth session is no longer needed once settings are verified. Revoke it
+    // before the bounded probe/ack waits and before any System Settings `open` call.
+    closeActiveWebSocket();
+    revokeOnce();
+
     const skipProbe = wasEnabled && opts.noRestart;
-    const probe = skipProbe ? null : await waitForProbeSuccess(tracePath, traceOffset, opts.timeout);
+    let probe = null;
+    if (!skipProbe) {
+      try {
+        probe = await waitForProbeSuccess(tracePath, traceOffset, opts.timeout);
+      } catch (err) {
+        if (pendingRequest) {
+          // Print any already-available acknowledgement guidance before rethrowing the probe failure.
+          const available = readAccessibilityResult(stateDir, pendingRequest.nonce);
+          keepPendingRequest = true;
+          if (available) {
+            cleanupAccessibilityAckFiles({ stateDir, nonce: pendingRequest.nonce });
+          }
+          if (removeMarkerCleanup) {
+            removeMarkerCleanup();
+            removeMarkerCleanup = null;
+          }
+          if (available) {
+            await printAccessibilityResult({
+              launcherPath,
+              signature: loadSignature(),
+              result: available,
+              ackTimeoutMs: DEFAULT_ACK_TIMEOUT_MS,
+              interactive,
+              openBin,
+            });
+          }
+        }
+        throw err;
+      }
+    }
+
+    if (pendingRequest) {
+      ackResult = await waitForAccessibilityAck({
+        stateDir,
+        nonce: pendingRequest.nonce,
+      });
+      if (ackResult.stage === "complete" || ackResult.stage === "claimed") {
+        cleanupAccessibilityAckFiles({ stateDir, nonce: pendingRequest.nonce });
+      }
+      // Keep an unclaimed request for its TTL so a later T3 launch can consume it.
+      keepPendingRequest = true;
+      if (removeMarkerCleanup) {
+        removeMarkerCleanup();
+        removeMarkerCleanup = null;
+      }
+    }
+
+    if (pendingRequest && ackResult) {
+      await printAccessibilityResult({
+        launcherPath,
+        signature: loadSignature(),
+        result: ackResult,
+        ackTimeoutMs: DEFAULT_ACK_TIMEOUT_MS,
+        interactive,
+        openBin,
+      });
+    } else if (!launcherAvailable) {
+      await printManualGuidance();
+    } else if (!interactive) {
+      console.log("");
+      console.log("Accessibility (T3-launched provider):");
+      console.log("  [!!] Non-interactive terminal: no Accessibility request was written.");
+      console.log(`  Enable the T3 entry in ${SETTINGS_PANE_PATH}.`);
+    } else if (noRestartBlocked) {
+      console.log("");
+      console.log(
+        "Accessibility (T3-launched provider): no request was written because --no-restart kept the already-enabled provider running."
+      );
+      console.log(
+        "Restart T3 or rerun without --no-restart to request Accessibility for the T3 launcher."
+      );
+    } else if (stateDirMissing) {
+      await printManualGuidance();
+    } else if (shouldRequestAccessibility && !pendingRequest) {
+      await printManualGuidance();
+    }
+
     const duration =
       probe && typeof probe.durationMs === "number" ? ` (${Math.round(probe.durationMs)}ms)` : "";
     console.log("mode: rpc");
@@ -742,12 +1019,22 @@ async function execute(opts, env, setCleanup) {
     } else {
       console.log(`enabled provider instance "${opts.instanceId}"; ACP probe Success${duration}`);
     }
+  } catch (err) {
+    cleanupPendingRequest();
+    throw err;
   } finally {
     closeActiveWebSocket();
     revokeOnce();
-    setCleanup(null);
+    if (removeMarkerCleanup) {
+      removeMarkerCleanup();
+      removeMarkerCleanup = null;
+    }
+    if (removeRpcCleanup) {
+      removeRpcCleanup();
+      removeRpcCleanup = null;
+    }
   }
-  await printPostSetupCheck(opts, commandPath, env, setCleanup);
+  await printPostSetupCheck(opts, commandPath, env, addCleanup);
   return 0;
 }
 
@@ -766,18 +1053,25 @@ async function runSetupT3(argv = process.argv.slice(2), env = process.env) {
     return 0;
   }
 
-  let activeCleanup = null;
+  const cleanups = new Set();
+  const addCleanup = (fn) => {
+    cleanups.add(fn);
+    return () => cleanups.delete(fn);
+  };
+  const runCleanups = () => {
+    for (const fn of [...cleanups].reverse()) {
+      try {
+        fn();
+      } catch {}
+    }
+  };
   const onSigint = () => {
-    try {
-      if (activeCleanup) activeCleanup();
-    } catch {}
+    runCleanups();
     process.exit(130);
   };
   process.once("SIGINT", onSigint);
   try {
-    return await execute(opts, env, (cleanup) => {
-      activeCleanup = cleanup;
-    });
+    return await execute(opts, env, addCleanup);
   } catch (err) {
     console.error(`error: ${err && err.message ? err.message : String(err)}`);
     return 1;

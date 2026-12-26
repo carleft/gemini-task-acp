@@ -74,6 +74,26 @@ scripts/codesign-local.sh --check         # inspect signature and DR
 
 `make` / `make sign` and `make restart` all check the signature before running; whenever `CODESIGN_IDENTITY` / `GEMINI_TASK_ACP_CODESIGN_IDENTITY` is non-empty, they re-sign with the specified identity automatically. In the `Makefile`, a non-empty `CODESIGN_IDENTITY` takes precedence when both are set; direct `scripts/codesign-local.sh` calls read `GEMINI_TASK_ACP_CODESIGN_IDENTITY`. When unset, they fall back to ad-hoc and print a warning; each rebuild will still re-trigger Keychain authorization. Click "Always Allow" once the first time you run with a new identity.
 
+This signing path covers `gemini-task-acp` only. Signing `gemini-task-acp` with Apple Development stabilizes its Keychain Designated Requirement and Partition ID; it does **not** change the TCC Accessibility subject. macOS attributes Accessibility to the **responsible process** that launches the provider—for T3 Code, the T3 launcher (normally `~/.t3/runtime/launcher/t3`), not `gemini-task-acp` and not the terminal running `setup t3`.
+
+### Optional: Stable Signing for an External Custom T3 Build
+
+This repository does not build, sign, or update `t3-custom` or `~/.t3/runtime/launcher/t3`, and `make sign`, `make restart`, and `setup t3` never modify that launcher. If you maintain an external custom T3 build and want its Accessibility grant to survive rebuilds, sign the launcher yourself with a fixed Apple Development certificate/team and a unique stable identifier. Do **not** reuse official T3's `t3` identifier:
+
+```sh
+# Quit T3 first.
+codesign --force --sign "Apple Development: Your Name (TEAMID)" \
+  --identifier dev.local.t3-custom \
+  "$HOME/.t3/runtime/launcher/t3"
+codesign --verify --strict --verbose=2 "$HOME/.t3/runtime/launcher/t3"
+codesign -dvv "$HOME/.t3/runtime/launcher/t3"
+```
+
+- Use the same Apple Development certificate/team and the same identifier on every rebuild; a changed code identity invalidates the Accessibility record.
+- Re-sign after any T3 update that replaces the launcher; a one-time in-place signature is not durable across updater rewrites.
+- Do not add `--deep` or hardened-runtime flags unless your external T3 build already requires them.
+- After changing the signature, quit T3, remove any stale T3/`t3` entry in **System Settings → Privacy & Security → Accessibility**, relaunch T3, and rerun `gemini-task-acp setup t3` from an interactive terminal. The setup output shows a read-only launcher signature summary (identifier, team ID or `ad-hoc`, short CDHash) and warns when the launcher is ad-hoc signed.
+
 ## Git & Commit Conventions
 
 - Branch off `main` (`git switch -c feat/<short-name>` or `fix/<short-name>`); do not commit directly to `main`.

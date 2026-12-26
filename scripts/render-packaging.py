@@ -257,6 +257,9 @@ def self_test() -> int:
         setup_script = npm_dir / "bin" / "setup-t3.js"
         expect(setup_script.is_file(), "missing bin/setup-t3.js")
         subprocess.run(["node", "--check", str(setup_script)], check=True)
+        accessibility_script = npm_dir / "bin" / "setup-accessibility.js"
+        expect(accessibility_script.is_file(), "missing bin/setup-accessibility.js")
+        subprocess.run(["node", "--check", str(accessibility_script)], check=True)
 
         # `setup t3` must work before the vendored binary is checked.
         setup_home = root / "setup-home"
@@ -311,6 +314,10 @@ def self_test() -> int:
             expect(
                 not (setup_base / "userdata" / "settings.json").exists(),
                 "setup t3 --dry-run wrote settings.json",
+            )
+            expect(
+                not (setup_home / ".config" / "gemini-task-acp" / "accessibility-prompt-request.json").exists(),
+                "setup t3 --dry-run wrote an Accessibility request marker",
             )
         finally:
             moved_vendor.rename(vendor_bin)
@@ -483,6 +490,7 @@ def self_test() -> int:
                 "package.json",
                 "bin/gemini-task-acp.js",
                 "bin/setup-t3.js",
+                "bin/setup-accessibility.js",
                 "bin/t3-rpc.js",
                 "vendor/gemini-task-acp",
                 "LICENSE",

@@ -5,6 +5,7 @@ enum AcpServer {
         let sessions = SessionStore()
         let driver: AgentDriver = mock ? MockAgentDriver() : LiveGeminiAXDriver(sessions: sessions)
         let server = AcpSessionServer(driver: driver, sessions: sessions, mock: mock)
+        AccessibilityPromptCoordinator.startIfNeeded(mock: mock)
         return server.serve()
     }
 }

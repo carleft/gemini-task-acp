@@ -47,6 +47,8 @@ gemini-task-acp setup t3
 
 This registers a local ACP instance with ID `gemini` and display name `Gemini` (pass `--instance-id` to customize; `--dry-run` previews without writing). It resolves the absolute path of `gemini-task-acp` automatically and preserves existing `environment` / `commandArgs` / `displayName` on re-run. When T3 Code is running (with Node 22+ and the `t3` CLI), it updates via T3's local RPC and restarts/re-probes the provider automatically so the new version takes effect (`--no-restart` skips the toggle); when T3 Code is stopped, it backs up and atomically writes `~/.t3/userdata/settings.json` (start or restart T3 afterward). Afterward, it runs a strictly read-only `doctor --json` readiness check (never touching Keychain) and prints concise next-step fixes (`--no-check` skips it).
 
+When run from an interactive terminal and setup will start or restart the provider, `setup t3` also writes a one-shot Accessibility request for the T3 launcher; the T3-launched provider consumes it and asks macOS for the Accessibility prompt under T3's own responsible process. See [Grant first-run permissions and verify](#3-grant-first-run-permissions-and-verify).
+
 ACP v1 has no push "update available" notification, so after upgrading with `npm update -g gemini-task-acp`, re-run `gemini-task-acp setup t3` (or toggle/restart the provider in T3) so T3 loads the new binary and reads its updated version.
 
 <details>
@@ -88,14 +90,19 @@ If desktop-launched T3 Code cannot find the command, set `commandPath` to the ab
 
 ### 3. Grant first-run permissions and verify
 
-1. **Accessibility:** Open **System Settings → Privacy & Security → Accessibility** and enable the host app that launches `gemini-task-acp` (for example **T3 Code**, or **Terminal / iTerm2** when running commands manually), not the binary itself.
+1. **Accessibility:** macOS attributes Accessibility to the **responsible process**, not to `gemini-task-acp` itself. For a provider launched by T3 Code, that is the T3 launcher (`<baseDir>/runtime/launcher/t3`, normally `~/.t3/runtime/launcher/t3`). In an interactive terminal, `gemini-task-acp setup t3` writes a short-lived one-shot request marker when it will start/restart the provider (or, in file mode, for the next T3 launch). The marker goes into the state directory the T3-launched provider will actually use: `GEMINI_TASK_ACP_STATE_DIR` from the provider's T3 environment, otherwise `<provider HOME>/.config/gemini-task-acp` (the terminal's own `GEMINI_TASK_ACP_STATE_DIR` is not inherited by T3 and is ignored with a warning). The T3-launched `gemini-task-acp` process verifies that the expected launcher is in its ancestor chain, atomically claims the request to a unique per-consumer file (unlinked by the consumer after verification), and synchronously calls macOS's prompt API before the ACP transport starts serving; the prompt API itself is non-blocking, and doing this before `serve()` ensures a short-lived T3 probe cannot drop the request. It never grants Accessibility, never polls, and never modifies TCC. Non-interactive/CI runs write no marker and never prompt or reset.
+   - If a prompt appears, enable the **T3** entry in **System Settings → Privacy & Security → Accessibility**—not `gemini-task-acp`, `Gemini`, or your terminal. If setup reports that the prompt was requested but permission is still not granted, it prints guidance and, in an interactive terminal, opens that System Settings pane with `open` (it only opens the pane; it never clicks or changes switches). If `open` fails, use the manual path above.
+   - If no prompt appears, a stale or mismatched **T3** / `t3` Accessibility entry may exist (for example from an earlier ad-hoc-signed build or official T3). Quit T3, open **System Settings → Privacy & Security → Accessibility**, remove the old T3/`t3` entry with the minus button (this may affect official T3's existing grant), relaunch T3, and rerun `gemini-task-acp setup t3`; then enable the new T3 entry. If no T3 entry exists, add the launcher path with the plus button or rely on the next T3-launched request.
+   - Normal setup **never** resets TCC. If you explicitly need to clear an old record, `gemini-task-acp setup t3 --reset-accessibility <identifier>` asks for a `y/N` confirmation and resets only that identifier, while `--reset-accessibility-all` requires typing `RESET ALL` and removes Accessibility permission for **all** apps. Both are interactive-TTY-only, never run automatically, and do not grant anything; re-enable T3 in System Settings afterward.
+   - `gemini-task-acp doctor` runs in your terminal, so its `accessibilityTrusted` field reports the terminal/shell process's Accessibility scope—not T3's provider. Use the `setup t3` Accessibility guidance to judge the T3 launcher's grant.
+   - The `setup t3` output includes a read-only launcher signature summary (identifier, team ID or `ad-hoc`, short CDHash; never certificate-authority names). An ad-hoc-signed custom T3 launcher changes code identity on every rebuild/update, which can invalidate the grant. For a stable grant, sign the external custom T3 launcher with a fixed Apple Development identity and a unique stable identifier; see [Local Code Signing](CONTRIBUTING.md#local-code-signing-reducing-keychain-prompts-on-rebuild). This repository's own signing affects Keychain prompts, not Accessibility.
 2. **Keychain:** When macOS asks to access the Keychain item `Gemini Keys`, the prompt is titled `Gemini Safe Storage`. Authenticate with your login password or Touch ID and choose **Always Allow**.
 3. **Verify:**
    ```sh
    gemini-task-acp doctor
    gemini-task-acp doctor --check-decrypt
    ```
-   Confirm `doctor` reports ready (or `doctor --json` shows `"ready": true`) and `--check-decrypt` exits with code `0`.
+   Confirm `doctor` reports ready (or `doctor --json` shows `"ready": true`) and `--check-decrypt` exits with code `0`. `doctor`'s Accessibility line is scoped to the terminal/shell process; T3's provider uses the T3 launcher's grant.
 
 ### 4. Other ACP clients
 
@@ -129,7 +136,7 @@ Non-T3 clients automatically use `GenericClientAdapter`.
 - **macOS 14 (Sonoma) or later** on Apple Silicon or Intel.
 - **Node.js 18+** for installing via npm.
 - Official **`Gemini.app`** installed, signed in, and running on the same Mac; the bridge does not launch it for you.
-- macOS **Accessibility (AX)** permission granted to the **host app** launching `gemini-task-acp`, not to the binary itself.
+- macOS **Accessibility (AX)** permission granted to the **responsible process** launching `gemini-task-acp` (for T3 Code, its launcher `~/.t3/runtime/launcher/t3`), not to the binary itself.
 - An **unlocked screen and awake display**. An unlocked sleeping display can wake briefly by default; see the [auto-wake setting](#commands-and-common-configuration).
 
 <a id="limitations"></a>
@@ -168,7 +175,7 @@ Non-T3 clients automatically use `GenericClientAdapter`.
 | Command | Description |
 | --- | --- |
 | `gemini-task-acp` | Start the ACP v1 stdio server (default) |
-| `gemini-task-acp setup t3 [--instance-id <id>] [--dry-run] [--no-restart] [--no-check]` | Register or update the T3 Code provider instance (default `gemini`), then run a read-only `doctor --json` readiness summary; updates a running T3 over local RPC and re-probes it, or backs up and atomically writes `settings.json` when T3 is stopped |
+| `gemini-task-acp setup t3 [--instance-id <id>] [--dry-run] [--no-restart] [--no-check] [--reset-accessibility <id>\|--reset-accessibility-all]` | Register or update the T3 Code provider instance (default `gemini`), queue a one-shot Accessibility request for the T3-launched provider when interactive, then run a read-only `doctor --json` readiness summary; updates a running T3 over local RPC and re-probes it, or backs up and atomically writes `settings.json` when T3 is stopped. The reset flags are explicit, TTY-only opt-ins and never run automatically |
 | `gemini-task-acp doctor [--json] [--check-decrypt]` | Check Accessibility, `Gemini.app`, sign-in, screen lock, display, DB readability, and cleanup stats. Does not touch Keychain unless `--check-decrypt` is passed (metadata only) |
 | `gemini-task-acp gc-chats [--apply] [--delegated-only\|--all] [--older-than <sec>] [--json]` | Preview or clean expired empty shells and closed/orphan Gemini conversations from `sessions.json` (dry-run by default) |
 | `gemini-task-acp --version` / `--help` | Print version or usage |
@@ -213,7 +220,9 @@ Precedence follows standard POSIX/gettext rules (`LC_ALL` > `LC_MESSAGES` > `LAN
 | --- | --- |
 | **`gemini-task-acp` not found in T3 Code** | Desktop-launched apps may not inherit your shell `PATH`. Put the output of `which gemini-task-acp` into **Executable**. |
 | **Repeated Keychain prompts** | Choose **Always Allow**. Upgrading an ad-hoc-signed binary or changing the `npx` cache changes its identity and triggers authorization again. |
-| **Accessibility permission error** | Enable **System Settings → Privacy & Security → Accessibility** for the host app launching the command, not `gemini-task-acp`; recheck after updating the host app. |
+| **Accessibility permission error** | Enable the responsible process—for T3 Code, the **T3** launcher entry—in **System Settings → Privacy & Security → Accessibility**, not `gemini-task-acp`, `Gemini`, or your terminal. Re-run `gemini-task-acp setup t3` from an interactive terminal so the T3-launched provider receives the one-shot request; `doctor`'s Accessibility value only reflects the terminal/shell scope. |
+| **No Accessibility prompt appears / permission stays denied** | A stale or mismatched T3/`t3` entry may exist. Quit T3, remove the old T3/`t3` entry with the minus button in **System Settings → Privacy & Security → Accessibility** (this may affect official T3), relaunch T3, and rerun `gemini-task-acp setup t3`. Normal setup never resets TCC; `--reset-accessibility <id>` or `--reset-accessibility-all` are explicit TTY-only opt-ins that do not grant permission. |
+| **Custom T3 loses Accessibility after rebuild/update** | An ad-hoc-signed launcher changes code identity and invalidates its grant. Sign the external custom T3 launcher with a fixed Apple Development identity and a unique stable identifier; see [Local Code Signing](CONTRIBUTING.md#local-code-signing-reducing-keychain-prompts-on-rebuild). |
 | **Screen locked, display asleep, or signed out** | Unlock the Mac, keep the display awake or use the [auto-wake setting](#commands-and-common-configuration), and open and sign in to `Gemini.app`; run `gemini-task-acp doctor --json`. |
 | **Reply stuck or empty** | Inspect `~/.config/gemini-task-acp/last-turn.log` (metadata only) and run `gemini-task-acp doctor --check-decrypt`; after a recent `Gemini.app` update, check open issues. |
 | **Gatekeeper warning for a downloaded archive** | Prefer `npm i -g gemini-task-acp` over a browser-downloaded unnotarized archive. |
