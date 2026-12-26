@@ -11,6 +11,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -18,6 +19,10 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const SETUP_SCRIPT = path.join(REPO_ROOT, "packaging", "npm", "bin", "setup-t3.js");
 const RESTART_SCRIPT = path.join(REPO_ROOT, "scripts", "restart-gemini-task-acp.mjs");
 const WRAPPER_SCRIPT = path.join(REPO_ROOT, "packaging", "npm", "bin", "gemini-task-acp.js");
+const require = createRequire(import.meta.url);
+const accessibilityModule = require(
+  path.join(REPO_ROOT, "packaging", "npm", "bin", "setup-accessibility.js"),
+);
 const COMMAND_PATH = "/opt/homebrew/bin/gemini-task-acp";
 const HAS_WEBSOCKET = typeof WebSocket === "function";
 const RPC_SKIP = HAS_WEBSOCKET ? false : "requires Node.js 22+ global WebSocket";
@@ -88,6 +93,111 @@ function runNodeAsync(script, args, env, timeout = 30000) {
       resolve({ status, signal, stdout, stderr });
     });
   });
+}
+
+function runNodeTty(script, args, env, timeout = 30000) {
+  const res = spawnSync("/usr/bin/script", ["-q", "/dev/null", process.execPath, script, ...args], {
+    encoding: "utf8",
+    env,
+    timeout,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return {
+    ...res,
+    stdout: cleanTtyOutput(res.stdout),
+    stderr: cleanTtyOutput(res.stderr),
+  };
+}
+
+function runNodeTtyAsync(script, args, env, timeout = 30000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      "/usr/bin/script",
+      ["-q", "/dev/null", process.execPath, script, ...args],
+      { env, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill("SIGKILL");
+      reject(new Error(`tty child timed out after ${timeout}ms: ${args.join(" ")}`));
+    }, timeout);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (status, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        status,
+        signal,
+        stdout: cleanTtyOutput(stdout),
+        stderr: cleanTtyOutput(stderr),
+      });
+    });
+  });
+}
+
+function cleanTtyOutput(text) {
+  return String(text || "").replace(/^\^D[\u0008]*/, "").replace(/\r\n/g, "\n");
+}
+
+function makeFakeLauncher(baseDir) {
+  const launcherPath = path.join(baseDir, "runtime", "launcher", "t3");
+  fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
+  fs.writeFileSync(launcherPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  fs.chmodSync(launcherPath, 0o755);
+  return launcherPath;
+}
+
+function accessibilityPaths(stateDir) {
+  return {
+    stateDir,
+    requestPath: path.join(stateDir, "accessibility-prompt-request.json"),
+    resultPath: path.join(stateDir, "accessibility-prompt-result.json"),
+  };
+}
+
+function listClaimFiles(stateDir) {
+  let entries;
+  try {
+    entries = fs.readdirSync(stateDir);
+  } catch {
+    return [];
+  }
+  return entries.filter((name) => name.startsWith(accessibilityModule.CLAIM_FILE_PREFIX));
+}
+
+function writeAckResult(stateDir, nonce, { stage, trusted, promptRequested }) {
+  const { resultPath } = accessibilityPaths(stateDir);
+  fs.writeFileSync(
+    resultPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      nonce,
+      stage,
+      trusted,
+      promptRequested,
+      updatedAt: Math.floor(Date.now() / 1000),
+    }) + "\n",
+    "utf8",
+  );
+  fs.chmodSync(resultPath, 0o600);
 }
 
 function settingsPathFor(baseDir) {
@@ -212,6 +322,8 @@ function createMockT3Server({
   delayResponseMs = 0,
   staleProbeOnDisable = false,
   suppressEnableProbe = false,
+  onUpdateSettings = null,
+  onProbeWrite = null,
 }) {
   const settingsPath = settingsPathFor(baseDir);
   const tracePath = path.join(baseDir, "userdata", "logs", "server.trace.ndjson");
@@ -235,6 +347,11 @@ function createMockT3Server({
 
   const appendProbe = () => {
     const write = () => {
+      if (typeof onProbeWrite === "function") {
+        try {
+          onProbeWrite();
+        } catch {}
+      }
       fs.mkdirSync(path.dirname(tracePath), { recursive: true });
       fs.appendFileSync(
         tracePath,
@@ -308,6 +425,11 @@ function createMockT3Server({
         state.settings.providerInstances[mutation.instanceId] = mutation.instance;
         fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
         fs.writeFileSync(settingsPath, JSON.stringify(state.settings, null, 2) + "\n", "utf8");
+        if (typeof onUpdateSettings === "function") {
+          try {
+            onUpdateSettings(msg, state);
+          } catch {}
+        }
         const respond = () => {
           sendJson({ _tag: "Exit", requestId: msg.id, exit: { _tag: "Success" } });
           if (
@@ -442,6 +564,9 @@ async function setupRpcEnv(
     delayResponseMs = 0,
     staleProbeOnDisable = false,
     suppressEnableProbe = false,
+    onUpdateSettings = null,
+    onProbeWrite = null,
+    withLauncher = false,
   } = {},
 ) {
   const home = makeTmp(t);
@@ -449,6 +574,10 @@ async function setupRpcEnv(
   fs.mkdirSync(stubDir, { recursive: true });
   const stub = writeStubT3(stubDir);
   const baseDir = path.join(home, ".t3");
+  let launcherPath = null;
+  if (withLauncher) {
+    launcherPath = makeFakeLauncher(baseDir);
+  }
   if (Object.keys(initialSettings).length > 0) {
     writeJson(settingsPathFor(baseDir), initialSettings);
   }
@@ -459,17 +588,21 @@ async function setupRpcEnv(
     delayResponseMs,
     staleProbeOnDisable,
     suppressEnableProbe,
+    onUpdateSettings,
+    onProbeWrite,
   });
   const port = await mock.start();
   t.after(() => mock.close());
   return {
     home,
     baseDir,
+    launcherPath,
     port,
     mock,
     stub,
     env: minimalEnv(home, stubDir),
     settingsPath: settingsPathFor(baseDir),
+    stateDir: path.join(home, ".config", "gemini-task-acp"),
   };
 }
 
@@ -502,6 +635,9 @@ test("--help prints usage and exits 0", (t) => {
     assert.match(res.stdout, /--instance-id/);
     assert.match(res.stdout, /--display-name/);
     assert.match(res.stdout, /--command-path/);
+    assert.match(res.stdout, /--reset-accessibility ID/);
+    assert.match(res.stdout, /--reset-accessibility-all/);
+    assert.match(res.stdout, /Accessibility:/);
   }
 });
 
@@ -518,6 +654,12 @@ test("unknown or invalid arguments exit with code 2", (t) => {
     ["--timeout", "-5"],
     ["--instance-id", ""],
     ["--dry-run=1"],
+    ["--reset-accessibility"],
+    ["--reset-accessibility", ""],
+    ["--reset-accessibility", "bad id"],
+    ["--reset-accessibility", "-leading"],
+    ["--reset-accessibility-all=1"],
+    ["--reset-accessibility", "t3", "--reset-accessibility-all"],
     ["positional"],
   ];
   for (const args of cases) {
@@ -1599,6 +1741,7 @@ test("file mode runs read-only doctor --json and prints ready summary", async (t
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /Quick readiness check \(read-only\):/);
   assert.match(res.stdout, /\[ok\] Accessibility: granted/);
+  assert.match(res.stdout, /terminal\/shell process/);
   assert.match(res.stdout, /\[ok\] Gemini\.app: running, signed in, Task mode, v1\.159\.5\.1849/);
   assert.match(res.stdout, /\[ok\] Local DB: ChatInfo2\.store readable/);
   assert.match(res.stdout, /\[next\] Keychain \(not probed here\):.*doctor --check-decrypt.*Gemini Safe Storage/);
@@ -1643,6 +1786,7 @@ test("file mode surfaces missing permissions, Task mode, and unsupported UI lang
   );
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /\[!!\] Accessibility: not granted/);
+  assert.match(res.stdout, /terminal\/shell process/);
   assert.match(res.stdout, /\[warn\] Gemini\.app: running \(not in Task mode\)/);
   assert.match(res.stdout, /\[!!\] Local DB: ChatInfo2\.store not readable/);
   assert.match(
@@ -1878,3 +2022,1220 @@ test(
     assert.match(res.stderr, /ACP probe did not report Success/);
   },
 );
+
+// ---------------------------------------------------------------------------
+// Accessibility request marker, acknowledgement, guidance, and reset
+// ---------------------------------------------------------------------------
+
+function makeFakeOpen(dir) {
+  const logPath = path.join(dir, "open.log");
+  const openPath = path.join(dir, "fake-open");
+  fs.writeFileSync(
+    openPath,
+    `#!${process.execPath}\nrequire("fs").appendFileSync(${JSON.stringify(
+      logPath,
+    )}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`,
+    { mode: 0o755 },
+  );
+  fs.chmodSync(openPath, 0o755);
+  return { openPath, logPath };
+}
+
+function readOpenLog(logPath) {
+  if (!fs.existsSync(logPath)) return [];
+  return fs
+    .readFileSync(logPath, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+test("file mode in a TTY writes a one-shot Accessibility request marker", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const stateDir = path.join(home, ".config", "gemini-task-acp");
+  const launcherPath = makeFakeLauncher(baseDir);
+  const port = await getClosedPort();
+  const env = minimalEnv(home);
+
+  const res = runNodeTty(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    env,
+  );
+  const output = res.stdout + res.stderr;
+  assert.equal(res.status, 0, output);
+
+  const paths = accessibilityPaths(stateDir);
+  const request = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
+  assert.equal(request.schemaVersion, 1);
+  assert.match(request.nonce, /^[0-9a-f]{48}$/);
+  assert.equal(request.expectedResponsibleExecutable, path.resolve(launcherPath));
+  assert.ok(request.expiresAt > Math.floor(Date.now() / 1000) + 600);
+  assert.equal(fs.statSync(paths.requestPath).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(stateDir).mode & 0o077, 0);
+  assert.deepEqual(listClaimFiles(stateDir), []);
+  assert.equal(fs.existsSync(paths.resultPath), false);
+
+  assert.match(output, /request queued for the next T3-launched provider/);
+  assert.match(output, /launcher: /);
+  assert.match(output, /System Settings > Privacy & Security > Accessibility/);
+  assert.doesNotMatch(output, /Quick readiness check/);
+});
+
+test("file mode outside a TTY writes no Accessibility request marker", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const stateDir = path.join(home, ".config", "gemini-task-acp");
+  makeFakeLauncher(baseDir);
+  const port = await getClosedPort();
+  const env = minimalEnv(home);
+
+  const res = runNode(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    env,
+  );
+  const output = res.stdout + res.stderr;
+  assert.equal(res.status, 0, output);
+  assert.equal(fs.existsSync(path.join(stateDir, "accessibility-prompt-request.json")), false);
+  assert.match(output, /Non-interactive terminal: no Accessibility request was written/);
+  assert.match(output, /System Settings > Privacy & Security > Accessibility/);
+});
+
+test("--dry-run in a TTY writes no Accessibility marker and keeps JSON output", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const stateDir = path.join(home, ".config", "gemini-task-acp");
+  makeFakeLauncher(baseDir);
+  const port = await getClosedPort();
+  const env = minimalEnv(home);
+
+  const res = runNodeTty(
+    SETUP_SCRIPT,
+    [
+      "--dry-run",
+      "--mode",
+      "file",
+      "--base-dir",
+      baseDir,
+      "--port",
+      String(port),
+      "--command-path",
+      COMMAND_PATH,
+    ],
+    env,
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.dryRun, true);
+  assert.equal(fs.existsSync(stateDir), false);
+});
+
+test("--no-check in a TTY still queues the Accessibility request and skips doctor", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const stateDir = path.join(home, ".config", "gemini-task-acp");
+  const launcherPath = makeFakeLauncher(baseDir);
+  const port = await getClosedPort();
+  const logPath = path.join(home, "doctor.log");
+  const doctorStub = makeDoctorStub(home, {
+    logPath,
+    report: { ok: true, ready: true, accessibilityTrusted: true },
+  });
+  const env = minimalEnv(home, null, {
+    GEMINI_TASK_ACP_BIN: doctorStub,
+  });
+
+  const res = runNodeTty(
+    SETUP_SCRIPT,
+    [
+      "--mode",
+      "file",
+      "--no-check",
+      "--base-dir",
+      baseDir,
+      "--port",
+      String(port),
+      "--command-path",
+      COMMAND_PATH,
+    ],
+    env,
+  );
+  const output = res.stdout + res.stderr;
+  assert.equal(res.status, 0, output);
+  assert.equal(fs.existsSync(logPath), false, "--no-check must not run doctor");
+  const paths = accessibilityPaths(stateDir);
+  const request = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
+  assert.equal(request.expectedResponsibleExecutable, path.resolve(launcherPath));
+  assert.match(output, /First-run reminders:/);
+});
+
+test(
+  "rpc mode in a TTY writes the Accessibility marker before updateSettings and auto-opens Settings when promptRequested is true but untrusted",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    const home = makeTmp(t);
+    const baseDir = path.join(home, ".t3");
+    const stubDir = path.join(home, "stub-bin");
+    fs.mkdirSync(stubDir, { recursive: true });
+    const stub = writeStubT3(stubDir);
+    const launcherPath = makeFakeLauncher(baseDir);
+    const stateDir = path.join(home, ".config", "gemini-task-acp");
+    const paths = accessibilityPaths(stateDir);
+    let requestAtUpdate = null;
+
+    const mock = createMockT3Server({
+      baseDir,
+      initialSettings: {},
+      probeDelayMs: 50,
+      onUpdateSettings: (msg) => {
+        const inst = msg.payload?.providerInstanceMutation?.instance;
+        if (!inst || inst.enabled !== true) return;
+        if (!fs.existsSync(paths.requestPath)) return;
+        requestAtUpdate = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
+        fs.unlinkSync(paths.requestPath);
+        writeAckResult(stateDir, requestAtUpdate.nonce, {
+          stage: "claimed",
+          trusted: false,
+          promptRequested: false,
+        });
+        writeAckResult(stateDir, requestAtUpdate.nonce, {
+          stage: "complete",
+          trusted: false,
+          promptRequested: true,
+        });
+      },
+    });
+    const port = await mock.start();
+    t.after(() => mock.close());
+
+    const { openPath, logPath } = makeFakeOpen(home);
+    const env = minimalEnv(home, stubDir, { GEMINI_TASK_ACP_OPEN_BIN: openPath });
+    const res = await runNodeTtyAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--base-dir",
+        baseDir,
+        "--port",
+        String(port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "10",
+      ],
+      env,
+    );
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    assert.ok(requestAtUpdate, "marker must exist before server.updateSettings");
+    assert.equal(requestAtUpdate.expectedResponsibleExecutable, path.resolve(launcherPath));
+    assert.match(output, /prompt was requested for the T3-launched provider/);
+    assert.match(output, /Opened System Settings > Privacy & Security > Accessibility/);
+    assert.match(output, /ACP probe Success/);
+    assert.deepEqual(readOpenLog(logPath), [
+      ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
+    ]);
+    assert.equal(fs.existsSync(paths.requestPath), false);
+    assert.deepEqual(listClaimFiles(stateDir), []);
+    assert.equal(fs.existsSync(paths.resultPath), false);
+    assert.ok(readStubLog(stub.logPath).some((entry) => entry.event === "revoke"));
+  },
+);
+
+test(
+  "rpc mode in a TTY reports a trusted Accessibility acknowledgement without opening Settings",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    let ctxRef = null;
+    const ctx = await setupRpcEnv(t, {
+      withLauncher: true,
+      probeDelayMs: 50,
+      onUpdateSettings: (msg) => {
+        if (!ctxRef) return;
+        const inst = msg.payload?.providerInstanceMutation?.instance;
+        if (!inst || inst.enabled !== true) return;
+        const paths = accessibilityPaths(ctxRef.stateDir);
+        if (!fs.existsSync(paths.requestPath)) return;
+        const request = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
+        fs.unlinkSync(paths.requestPath);
+        writeAckResult(ctxRef.stateDir, request.nonce, {
+          stage: "complete",
+          trusted: true,
+          promptRequested: false,
+        });
+      },
+    });
+    ctxRef = ctx;
+    const { openPath, logPath } = makeFakeOpen(ctx.home);
+    const env = { ...ctx.env, GEMINI_TASK_ACP_OPEN_BIN: openPath };
+    const res = await runNodeTtyAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "10",
+      ],
+      env,
+    );
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    assert.match(output, /granted for the T3-launched provider/);
+    assert.match(output, /ACP probe Success/);
+    assert.deepEqual(readOpenLog(logPath), []);
+  },
+);
+
+test(
+  "rpc mode in a TTY bounds the Accessibility acknowledgement wait and leaves the marker for its TTL",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    const ctx = await setupRpcEnv(t, { withLauncher: true, probeDelayMs: 50 });
+    const started = Date.now();
+    const res = await runNodeTtyAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "10",
+      ],
+      ctx.env,
+    );
+    const elapsed = Date.now() - started;
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    assert.ok(elapsed >= 4800, `expected bounded ~5s acknowledgement wait, elapsed=${elapsed}ms`);
+    assert.match(output, /not acknowledged within 5s/);
+    assert.match(output, /ACP probe Success/);
+    const paths = accessibilityPaths(ctx.stateDir);
+    assert.equal(fs.existsSync(paths.requestPath), true, "unclaimed marker must remain for its TTL");
+  },
+);
+
+test(
+  "rpc mode --no-restart on an already-enabled instance writes no Accessibility marker",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    const ctx = await setupRpcEnv(t, {
+      withLauncher: true,
+      initialSettings: { providerInstances: { gemini: EXISTING_GEMINI } },
+    });
+    const res = await runNodeTtyAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--no-restart",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        "/new/gemini-task-acp",
+        "--timeout",
+        "10",
+      ],
+      ctx.env,
+    );
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    assert.equal(fs.existsSync(accessibilityPaths(ctx.stateDir).requestPath), false);
+    assert.match(output, /no request was written because --no-restart/);
+    assert.match(output, /ACP probe Success|skipped via --no-restart/);
+  },
+);
+
+test(
+  "rpc mode --no-restart on a new instance still writes the Accessibility marker",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    let ctxRef = null;
+    let requestSeenAtUpdate = null;
+    const ctx = await setupRpcEnv(t, {
+      withLauncher: true,
+      probeDelayMs: 50,
+      onUpdateSettings: (msg) => {
+        if (!ctxRef) return;
+        const inst = msg.payload?.providerInstanceMutation?.instance;
+        if (!inst || inst.enabled !== true) return;
+        const paths = accessibilityPaths(ctxRef.stateDir);
+        if (!fs.existsSync(paths.requestPath)) return;
+        requestSeenAtUpdate = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
+        fs.unlinkSync(paths.requestPath);
+        writeAckResult(ctxRef.stateDir, requestSeenAtUpdate.nonce, {
+          stage: "complete",
+          trusted: true,
+          promptRequested: false,
+        });
+      },
+    });
+    ctxRef = ctx;
+    const res = await runNodeTtyAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--no-restart",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "10",
+      ],
+      ctx.env,
+    );
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    assert.ok(requestSeenAtUpdate, "marker must exist when enabling a new instance");
+    assert.match(output, /granted for the T3-launched provider/);
+  },
+);
+
+test("resolveProviderStateDirectory follows the provider environment, not the terminal", () => {
+  const home = "/Users/example";
+  const providerDir = "/Users/example/custom-state";
+  const terminalDir = "/Users/example/terminal-state";
+  const instance = (environment) => ({ environment });
+
+  // Provider env override wins over a differing terminal value.
+  let res = accessibilityModule.resolveProviderStateDirectory(
+    instance([{ name: "GEMINI_TASK_ACP_STATE_DIR", value: providerDir }]),
+    { HOME: home, GEMINI_TASK_ACP_STATE_DIR: terminalDir },
+  );
+  assert.equal(res.stateDir, providerDir);
+  assert.equal(res.source, "provider-env");
+  assert.deepEqual(res.warnings, []);
+
+  // Terminal-only override is ignored in favor of the provider default; warn without values.
+  res = accessibilityModule.resolveProviderStateDirectory(instance([]), {
+    HOME: home,
+    GEMINI_TASK_ACP_STATE_DIR: terminalDir,
+  });
+  assert.equal(res.stateDir, path.join(home, ".config", "gemini-task-acp"));
+  assert.equal(res.source, "provider-home");
+  assert.equal(res.warnings.length, 1);
+  assert.doesNotMatch(res.warnings[0], /terminal-state|custom-state|Users/);
+
+  // Provider HOME determines the default state directory.
+  res = accessibilityModule.resolveProviderStateDirectory(
+    instance([{ name: "HOME", value: "/Users/other" }]),
+    { HOME: home },
+  );
+  assert.equal(res.stateDir, path.join("/Users/other", ".config", "gemini-task-acp"));
+
+  // Terminal override equal to the default is not a mismatch.
+  res = accessibilityModule.resolveProviderStateDirectory(instance([]), {
+    HOME: home,
+    GEMINI_TASK_ACP_STATE_DIR: path.join(home, ".config", "gemini-task-acp"),
+  });
+  assert.deepEqual(res.warnings, []);
+
+  // Relative or ~ provider state directories are skipped with a warning.
+  for (const value of ["relative/state", "~/state"]) {
+    res = accessibilityModule.resolveProviderStateDirectory(
+      instance([{ name: "GEMINI_TASK_ACP_STATE_DIR", value }]),
+      { HOME: home },
+    );
+    assert.equal(res.stateDir, null, `provider value ${value} must be skipped`);
+    assert.equal(res.warnings.length, 1);
+  }
+
+  // Empty provider value behaves as unset.
+  res = accessibilityModule.resolveProviderStateDirectory(
+    instance([{ name: "GEMINI_TASK_ACP_STATE_DIR", value: "  " }]),
+    { HOME: home },
+  );
+  assert.equal(res.stateDir, path.join(home, ".config", "gemini-task-acp"));
+});
+
+function existingGeminiWithEnvironment(environment) {
+  return {
+    driver: "acpRegistry",
+    displayName: "Gemini",
+    enabled: true,
+    config: { agentId: "gemini-task-acp", source: "local", commandPath: COMMAND_PATH },
+    environment,
+  };
+}
+
+test(
+  "file mode in a TTY uses the provider environment state directory over the terminal override",
+  async (t) => {
+    const home = makeTmp(t);
+    const baseDir = path.join(home, ".t3");
+    const providerDir = path.join(home, "provider-state");
+    const terminalDir = path.join(home, "terminal-state");
+    makeFakeLauncher(baseDir);
+    writeJson(settingsPathFor(baseDir), {
+      providerInstances: {
+        gemini: existingGeminiWithEnvironment([
+          { name: "GEMINI_TASK_ACP_STATE_DIR", value: providerDir, sensitive: false },
+        ]),
+      },
+    });
+    const port = await getClosedPort();
+    const env = minimalEnv(home, null, { GEMINI_TASK_ACP_STATE_DIR: terminalDir });
+
+    const res = runNodeTty(
+      SETUP_SCRIPT,
+      ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+      env,
+    );
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    const request = JSON.parse(fs.readFileSync(accessibilityPaths(providerDir).requestPath, "utf8"));
+    assert.match(request.nonce, /^[0-9a-f]{48}$/);
+    assert.equal(fs.existsSync(path.join(terminalDir, "accessibility-prompt-request.json")), false);
+    assert.doesNotMatch(output, /GEMINI_TASK_ACP_STATE_DIR in this terminal is ignored/);
+  },
+);
+
+test(
+  "file mode in a TTY ignores a terminal-only GEMINI_TASK_ACP_STATE_DIR and warns",
+  async (t) => {
+    const home = makeTmp(t);
+    const baseDir = path.join(home, ".t3");
+    const terminalDir = path.join(home, "terminal-state");
+    makeFakeLauncher(baseDir);
+    const port = await getClosedPort();
+    const env = minimalEnv(home, null, { GEMINI_TASK_ACP_STATE_DIR: terminalDir });
+
+    const res = runNodeTty(
+      SETUP_SCRIPT,
+      ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+      env,
+    );
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    const defaultPaths = accessibilityPaths(path.join(home, ".config", "gemini-task-acp"));
+    assert.equal(
+      fs.existsSync(defaultPaths.requestPath),
+      true,
+      "marker must go to the provider default state directory",
+    );
+    assert.equal(fs.existsSync(path.join(terminalDir, "accessibility-prompt-request.json")), false);
+    assert.match(output, /GEMINI_TASK_ACP_STATE_DIR in this terminal is ignored/);
+    assert.doesNotMatch(output, /terminal-state/);
+  },
+);
+
+test(
+  "file mode in a TTY uses the provider environment HOME for the default state directory",
+  async (t) => {
+    const home = makeTmp(t);
+    const baseDir = path.join(home, ".t3");
+    const providerHome = path.join(home, "provider-home");
+    makeFakeLauncher(baseDir);
+    writeJson(settingsPathFor(baseDir), {
+      providerInstances: {
+        gemini: existingGeminiWithEnvironment([
+          { name: "HOME", value: providerHome, sensitive: false },
+        ]),
+      },
+    });
+    const port = await getClosedPort();
+
+    const res = runNodeTty(
+      SETUP_SCRIPT,
+      ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+      minimalEnv(home),
+    );
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    const providerPaths = accessibilityPaths(path.join(providerHome, ".config", "gemini-task-acp"));
+    assert.equal(fs.existsSync(providerPaths.requestPath), true);
+    assert.equal(
+      fs.existsSync(path.join(home, ".config", "gemini-task-acp", "accessibility-prompt-request.json")),
+      false,
+    );
+  },
+);
+
+test(
+  "file mode in a TTY skips the marker for a relative provider GEMINI_TASK_ACP_STATE_DIR",
+  async (t) => {
+    const home = makeTmp(t);
+    const baseDir = path.join(home, ".t3");
+    makeFakeLauncher(baseDir);
+    writeJson(settingsPathFor(baseDir), {
+      providerInstances: {
+        gemini: existingGeminiWithEnvironment([
+          { name: "GEMINI_TASK_ACP_STATE_DIR", value: "relative/state", sensitive: false },
+        ]),
+      },
+    });
+    const port = await getClosedPort();
+
+    const res = runNodeTty(
+      SETUP_SCRIPT,
+      ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+      minimalEnv(home),
+    );
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    assert.match(output, /must be an absolute path/);
+    assert.match(output, /no automatic request was delivered/);
+    assert.equal(
+      fs.existsSync(path.join(home, ".config", "gemini-task-acp", "accessibility-prompt-request.json")),
+      false,
+    );
+  },
+);
+
+test(
+  "rpc mode waits for the probe before the bounded Accessibility acknowledgement wait",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    let ctxRef = null;
+    const ctx = await setupRpcEnv(t, {
+      withLauncher: true,
+      probeDelayMs: 5500,
+      onUpdateSettings: (msg) => {
+        if (!ctxRef) return;
+        const inst = msg.payload?.providerInstanceMutation?.instance;
+        if (!inst || inst.enabled !== true) return;
+        const paths = accessibilityPaths(ctxRef.stateDir);
+        if (!fs.existsSync(paths.requestPath)) return;
+        const request = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
+        fs.unlinkSync(paths.requestPath);
+        writeAckResult(ctxRef.stateDir, request.nonce, {
+          stage: "complete",
+          trusted: false,
+          promptRequested: true,
+        });
+      },
+    });
+    ctxRef = ctx;
+    const { openPath } = makeFakeOpen(ctx.home);
+    const env = { ...ctx.env, GEMINI_TASK_ACP_OPEN_BIN: openPath };
+    const started = Date.now();
+    const res = await runNodeTtyAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "15",
+      ],
+      env,
+    );
+    const elapsed = Date.now() - started;
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    assert.ok(elapsed >= 5400, `expected probe delay before ack, elapsed=${elapsed}ms`);
+    assert.match(output, /prompt was requested for the T3-launched provider/);
+    assert.doesNotMatch(output, /not acknowledged within/);
+  },
+);
+
+test(
+  "rpc mode prints an available Accessibility acknowledgement before rethrowing a probe failure",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    let ctxRef = null;
+    const ctx = await setupRpcEnv(t, {
+      withLauncher: true,
+      suppressEnableProbe: true,
+      onUpdateSettings: (msg) => {
+        if (!ctxRef) return;
+        const inst = msg.payload?.providerInstanceMutation?.instance;
+        if (!inst || inst.enabled !== true) return;
+        const paths = accessibilityPaths(ctxRef.stateDir);
+        if (!fs.existsSync(paths.requestPath)) return;
+        const request = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
+        fs.unlinkSync(paths.requestPath);
+        writeAckResult(ctxRef.stateDir, request.nonce, {
+          stage: "complete",
+          trusted: false,
+          promptRequested: true,
+        });
+      },
+    });
+    ctxRef = ctx;
+    const { openPath } = makeFakeOpen(ctx.home);
+    const env = { ...ctx.env, GEMINI_TASK_ACP_OPEN_BIN: openPath };
+    const res = await runNodeTtyAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "1.2",
+        "--no-check",
+      ],
+      env,
+    );
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 1, output);
+    assert.match(output, /ACP probe did not report Success/);
+    assert.match(output, /prompt was requested for the T3-launched provider/);
+    const log = readStubLog(ctx.stub.logPath);
+    assert.ok(log.some((entry) => entry.event === "revoke" && entry.id === ctx.stub.sessionId));
+  },
+);
+
+test(
+  "rpc mode revokes the temporary auth session before waiting for the probe",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    let ctxRef = null;
+    let revokeAtProbe = null;
+    const ctx = await setupRpcEnv(t, {
+      withLauncher: true,
+      probeDelayMs: 1500,
+      onProbeWrite: () => {
+        if (!ctxRef) return;
+        const log = readStubLog(ctxRef.stub.logPath);
+        revokeAtProbe = log.some(
+          (entry) => entry.event === "revoke" && entry.id === ctxRef.stub.sessionId,
+        );
+      },
+    });
+    ctxRef = ctx;
+    const res = await runNodeTtyAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "10",
+      ],
+      ctx.env,
+    );
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.equal(revokeAtProbe, true, "temporary auth session must be revoked before the probe wait");
+  },
+);
+
+function runTtyWithSigintWhenFileExists(script, args, env, triggerPath, timeout = 30000) {
+  const py = `
+import json, os, pty, select, signal, sys, time
+trigger = sys.argv[1]
+cmd = sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(cmd[0], cmd)
+out = b""
+sent = False
+deadline = time.time() + 25
+status = None
+while time.time() < deadline:
+    if not sent and os.path.exists(trigger):
+        try:
+            os.kill(pid, signal.SIGINT)
+            sent = True
+        except OSError:
+            pass
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            chunk = b""
+        if chunk:
+            out += chunk
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+        break
+if status is None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    _, status = os.waitpid(pid, 0)
+while True:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+sys.stdout.write(json.dumps({"status": os.waitstatus_to_exitcode(status), "output": out.decode("utf-8", "replace")}))
+`;
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      "/usr/bin/python3",
+      ["-c", py, triggerPath, process.execPath, script, ...args],
+      { env, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill("SIGKILL");
+      reject(new Error(`pty child timed out after ${timeout}ms`));
+    }, timeout);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (status, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        const parsed = JSON.parse(stdout);
+        resolve({ status: parsed.status, signal, output: parsed.output, stderr });
+      } catch (err) {
+        reject(new Error(`unexpected pty helper output: ${stdout} ${stderr}`));
+      }
+    });
+  });
+}
+
+test(
+  "SIGINT in a TTY removes only the unclaimed Accessibility marker and still revokes the temp session",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    const ctx = await setupRpcEnv(t, { withLauncher: true, delayResponseMs: 20000 });
+    const paths = accessibilityPaths(ctx.stateDir);
+    const triggerPath = path.join(ctx.home, "sigint-trigger");
+    const resultPromise = runTtyWithSigintWhenFileExists(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "10",
+      ],
+      ctx.env,
+      triggerPath,
+    );
+
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && !fs.existsSync(paths.requestPath)) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(fs.existsSync(paths.requestPath), true, "expected the Accessibility marker before SIGINT");
+    fs.writeFileSync(triggerPath, "1", "utf8");
+
+    const res = await resultPromise;
+    assert.equal(res.status, 130, res.output);
+    assert.equal(fs.existsSync(paths.requestPath), false, "unclaimed marker must be cleaned on SIGINT");
+    const log = readStubLog(ctx.stub.logPath);
+    assert.ok(
+      log.some((entry) => entry.event === "revoke" && entry.id === ctx.stub.sessionId),
+      `expected revoke on SIGINT, log=${JSON.stringify(log)}`,
+    );
+    assert.ok(!res.output.includes(ctx.stub.token));
+  },
+);
+
+test("--reset-accessibility refuses non-interactive terminals and never runs tccutil", (t) => {
+  const home = makeTmp(t);
+  const env = minimalEnv(home);
+  const res = runNode(SETUP_SCRIPT, ["--reset-accessibility", "t3"], env);
+  const output = res.stdout + res.stderr;
+  assert.equal(res.status, 1, output);
+  assert.match(output, /interactive terminal \(TTY\)/);
+  assert.match(output, /System Settings > Privacy & Security > Accessibility/);
+});
+
+test("--reset-accessibility --dry-run performs no reset and prints a dry-run summary", (t) => {
+  const home = makeTmp(t);
+  const res = runNode(SETUP_SCRIPT, ["--reset-accessibility", "t3", "--dry-run"], minimalEnv(home));
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.deepEqual(out, {
+    dryRun: true,
+    resetAccessibility: { mode: "single", identifier: "t3" },
+  });
+});
+
+test("explicit Accessibility reset requires interactive confirmation and exact argv", async () => {
+  const calls = [];
+  const execFileImpl = (bin, args, opts, cb) => {
+    calls.push({ bin, args });
+    cb(null, "", "");
+  };
+
+  const prints = [];
+  const nonTty = await accessibilityModule.runAccessibilityReset({
+    mode: "single",
+    identifier: "t3",
+    interactive: false,
+    confirm: async () => "y",
+    execFileImpl,
+    print: (line) => prints.push(line),
+  });
+  assert.equal(nonTty.refused, true);
+  assert.equal(calls.length, 0);
+  assert.ok(prints.some((line) => /interactive terminal/.test(line)));
+
+  const invalid = await accessibilityModule.runAccessibilityReset({
+    mode: "single",
+    identifier: "bad id",
+    interactive: true,
+    confirm: async () => "y",
+    execFileImpl,
+    print: () => {},
+  });
+  assert.equal(invalid.refused, true);
+  assert.equal(calls.length, 0);
+
+  const cancelled = await accessibilityModule.runAccessibilityReset({
+    mode: "single",
+    identifier: "t3",
+    interactive: true,
+    confirm: async () => "n",
+    execFileImpl,
+    print: () => {},
+  });
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(calls.length, 0);
+
+  const single = await accessibilityModule.runAccessibilityReset({
+    mode: "single",
+    identifier: "dev.local.t3-custom",
+    interactive: true,
+    confirm: async () => "y",
+    execFileImpl,
+    print: () => {},
+  });
+  assert.equal(single.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].bin, "/usr/bin/tccutil");
+  assert.deepEqual(calls[0].args, ["reset", "Accessibility", "dev.local.t3-custom"]);
+
+  const allNo = await accessibilityModule.runAccessibilityReset({
+    mode: "all",
+    interactive: true,
+    confirm: async () => "yes",
+    execFileImpl,
+    print: () => {},
+  });
+  assert.equal(allNo.cancelled, true);
+  assert.equal(calls.length, 1);
+
+  const all = await accessibilityModule.runAccessibilityReset({
+    mode: "all",
+    interactive: true,
+    confirm: async () => "RESET ALL",
+    execFileImpl,
+    print: () => {},
+  });
+  assert.equal(all.ok, true);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].args, ["reset", "Accessibility"]);
+
+  const failPrints = [];
+  const failing = await accessibilityModule.runAccessibilityReset({
+    mode: "single",
+    identifier: "t3",
+    interactive: true,
+    confirm: async () => "y",
+    execFileImpl: (bin, args, opts, cb) =>
+      cb(Object.assign(new Error("exit 1"), { code: 1 }), "", "denied"),
+    print: (line) => failPrints.push(line),
+  });
+  assert.equal(failing.ran, true);
+  assert.equal(failing.ok, false);
+  assert.equal(failing.code, 1);
+  assert.ok(failPrints.some((line) => /tccutil failed/.test(line)));
+  assert.ok(failPrints.some((line) => /Nothing was granted/.test(line)));
+  assert.ok(failPrints.some((line) => /System Settings > Privacy & Security > Accessibility/.test(line)));
+});
+
+test("request lifecycle ignores old nonces and cleans only own unclaimed markers", async (t) => {
+  const home = makeTmp(t);
+  const stateDir = path.join(home, "state");
+  const paths = accessibilityPaths(stateDir);
+  const launcher = "/Users/example/.t3/runtime/launcher/t3";
+  const first = accessibilityModule.createRequest({
+    stateDir,
+    expectedResponsibleExecutable: launcher,
+    nonce: "a".repeat(48),
+  });
+  assert.equal(fs.statSync(paths.requestPath).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(stateDir).mode & 0o077, 0);
+
+  assert.equal(accessibilityModule.cleanupOwnRequest({ stateDir, nonce: "b".repeat(48) }), false);
+  assert.equal(fs.existsSync(paths.requestPath), true);
+
+  const second = accessibilityModule.createRequest({
+    stateDir,
+    expectedResponsibleExecutable: launcher,
+    nonce: "c".repeat(48),
+  });
+  writeAckResult(stateDir, first.nonce, {
+    stage: "complete",
+    trusted: true,
+    promptRequested: false,
+  });
+  const ignored = await accessibilityModule.waitForAck({
+    stateDir,
+    nonce: second.nonce,
+    timeoutMs: 120,
+    pollIntervalMs: 20,
+  });
+  assert.equal(ignored.stage, "timeout");
+
+  writeAckResult(stateDir, second.nonce, {
+    stage: "claimed",
+    trusted: false,
+    promptRequested: false,
+  });
+  const claimed = await accessibilityModule.waitForAck({
+    stateDir,
+    nonce: second.nonce,
+    timeoutMs: 120,
+    pollIntervalMs: 20,
+  });
+  assert.equal(claimed.stage, "claimed");
+
+  writeAckResult(stateDir, second.nonce, {
+    stage: "complete",
+    trusted: false,
+    promptRequested: true,
+  });
+  const complete = await accessibilityModule.waitForAck({
+    stateDir,
+    nonce: second.nonce,
+    timeoutMs: 120,
+    pollIntervalMs: 20,
+  });
+  assert.deepEqual(
+    {
+      stage: complete.stage,
+      trusted: complete.trusted,
+      promptRequested: complete.promptRequested,
+    },
+    { stage: "complete", trusted: false, promptRequested: true },
+  );
+
+  accessibilityModule.cleanupAckFiles({ stateDir, nonce: first.nonce });
+  assert.equal(fs.existsSync(paths.resultPath), true, "nonce mismatch must not delete result");
+  accessibilityModule.cleanupAckFiles({ stateDir, nonce: second.nonce });
+  assert.equal(fs.existsSync(paths.resultPath), false);
+
+  assert.equal(accessibilityModule.cleanupOwnRequest({ stateDir, nonce: second.nonce }), true);
+  assert.equal(fs.existsSync(paths.requestPath), false);
+
+  const [a, b] = await Promise.all([
+    Promise.resolve().then(() =>
+      accessibilityModule.createRequest({
+        stateDir,
+        expectedResponsibleExecutable: launcher,
+        nonce: "d".repeat(48),
+      }),
+    ),
+    Promise.resolve().then(() =>
+      accessibilityModule.createRequest({
+        stateDir,
+        expectedResponsibleExecutable: launcher,
+        nonce: "e".repeat(48),
+      }),
+    ),
+  ]);
+  const onDisk = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
+  assert.ok([a.nonce, b.nonce].includes(onDisk.nonce));
+  assert.equal(onDisk.expectedResponsibleExecutable, launcher);
+});
+
+test("launcher signature summary reports identifier/team/ad-hoc without authority names", (t) => {
+  const adhoc = accessibilityModule.parseCodesignOutput(
+    [
+      "Executable=/Users/x/.t3/runtime/launcher/t3",
+      "Identifier=t3-5555aaaa",
+      "Signature=adhoc",
+      "TeamIdentifier=not set",
+      "Authority=Apple Development: Jane Doe (TEAMID1234)",
+      "CDHash=9f49160a1234567890abcdef",
+    ].join("\n"),
+  );
+  assert.equal(adhoc.signature, "adhoc");
+  assert.equal(adhoc.identifier, "t3-5555aaaa");
+  assert.equal(adhoc.teamIdentifier, null);
+  assert.equal(adhoc.cdhash, "9f49160a1234567890abcdef");
+  const formattedAdhoc = accessibilityModule.formatLauncherSignature({
+    path: "/x/t3",
+    exists: true,
+    executable: true,
+    ...adhoc,
+  });
+  assert.match(formattedAdhoc, /signature: ad-hoc/);
+  assert.match(formattedAdhoc, /identifier: t3-5555aaaa/);
+  assert.match(formattedAdhoc, /cdhash: 9f49160a12345678/);
+  assert.doesNotMatch(formattedAdhoc, /Jane Doe|Apple Development/);
+
+  const signed = accessibilityModule.parseCodesignOutput(
+    [
+      "Identifier=dev.local.t3-custom",
+      "Signature=0x10000",
+      "TeamIdentifier=ARK85ZXQ4Z",
+      "Authority=Developer ID Application: Example Corp (ARK85ZXQ4Z)",
+      "CDHash=abcdef0123456789",
+    ].join("\n"),
+  );
+  assert.equal(signed.signature, "signed");
+  assert.equal(signed.teamIdentifier, "ARK85ZXQ4Z");
+  const formattedSigned = accessibilityModule.formatLauncherSignature({
+    path: "/x/t3",
+    exists: true,
+    executable: true,
+    ...signed,
+  });
+  assert.match(formattedSigned, /signature: signed \(team ARK85ZXQ4Z\)/);
+  assert.doesNotMatch(formattedSigned, /Example Corp|Developer ID Application/);
+
+  const tmp = makeTmp(t);
+  const launcherPath = path.join(tmp, "t3");
+  fs.writeFileSync(launcherPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const inspected = accessibilityModule.inspectLauncherSignature(launcherPath, {
+    spawn: () => ({
+      status: 0,
+      stdout: "",
+      stderr: "Identifier=t3-abc\nSignature=adhoc\nTeamIdentifier=not set\nCDHash=1234\n",
+    }),
+  });
+  assert.equal(inspected.signature, "adhoc");
+  assert.equal(inspected.identifier, "t3-abc");
+});
+
+test("auto-open Settings runs only for promptRequested:true + trusted:false in a TTY", async () => {
+  assert.equal(
+    accessibilityModule.shouldAutoOpenSettings({
+      stage: "complete",
+      trusted: false,
+      promptRequested: true,
+    }),
+    true,
+  );
+  assert.equal(
+    accessibilityModule.shouldAutoOpenSettings({
+      stage: "complete",
+      trusted: true,
+      promptRequested: true,
+    }),
+    false,
+  );
+  assert.equal(
+    accessibilityModule.shouldAutoOpenSettings({
+      stage: "complete",
+      trusted: false,
+      promptRequested: false,
+    }),
+    false,
+  );
+  assert.equal(
+    accessibilityModule.shouldAutoOpenSettings({
+      stage: "claimed",
+      trusted: false,
+      promptRequested: false,
+    }),
+    false,
+  );
+
+  const calls = [];
+  const execFileImpl = (bin, args, opts, cb) => {
+    calls.push({ bin, args });
+    cb(null, "", "");
+  };
+  const nonTty = await accessibilityModule.openAccessibilitySettings({
+    interactive: false,
+    execFileImpl,
+  });
+  assert.equal(nonTty.opened, false);
+  assert.equal(calls.length, 0);
+
+  const opened = await accessibilityModule.openAccessibilitySettings({
+    interactive: true,
+    execFileImpl,
+  });
+  assert.equal(opened.opened, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].bin, "/usr/bin/open");
+  assert.deepEqual(calls[0].args, [
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+  ]);
+
+  const failure = await accessibilityModule.openAccessibilitySettings({
+    interactive: true,
+    execFileImpl: (bin, args, opts, cb) => cb(new Error("open failed")),
+  });
+  assert.equal(failure.opened, false);
+  assert.equal(failure.reason, "open-failed");
+
+  const lines = [];
+  await accessibilityModule.printAccessibilityResult({
+    launcherPath: "/x/.t3/runtime/launcher/t3",
+    signature: {
+      path: "/x/.t3/runtime/launcher/t3",
+      exists: true,
+      executable: true,
+      signature: "adhoc",
+      identifier: "t3-abc",
+      teamIdentifier: null,
+      cdhash: "9f49160a12345678",
+    },
+    result: { stage: "complete", trusted: false, promptRequested: true },
+    interactive: true,
+    print: (line) => lines.push(line),
+    openSettings: async () => ({ opened: false, reason: "open-failed" }),
+  });
+  const text = lines.join("\n");
+  assert.match(text, /prompt was requested/);
+  assert.match(text, /Could not open System Settings automatically/);
+  assert.match(text, /System Settings > Privacy & Security > Accessibility/);
+  assert.match(text, /ad-hoc signed/);
+});
