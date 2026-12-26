@@ -1,18 +1,17 @@
 "use strict";
 
-// One-shot Accessibility prompt request/acknowledgement helpers for `gemini-task-acp setup t3`.
+// One-shot Accessibility prompt request/acknowledgement helpers for `gemini-task-acp setup`.
 //
 // TCC attributes Accessibility to the responsible process (the T3 launcher), not to
-// gemini-task-acp. setup t3 therefore writes a short-lived request file; the T3-launched
+// gemini-task-acp. setup therefore writes a short-lived request file; the T3-launched
 // gemini-task-acp ACP process claims it, verifies its ancestor chain, and asks macOS for the
 // prompt under T3's responsible process. This module never grants Accessibility and never
-// modifies TCC; explicit resets are opt-in and confirmed interactively.
+// modifies TCC.
 
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
-const readline = require("readline");
 const { spawnSync, execFile } = require("child_process");
 
 const REQUEST_FILE = "accessibility-prompt-request.json";
@@ -28,8 +27,6 @@ const SETTINGS_PANE_URL =
 const SETTINGS_PANE_PATH = "System Settings > Privacy & Security > Accessibility";
 const DEFAULT_CODESIGN_BIN = "/usr/bin/codesign";
 const DEFAULT_OPEN_BIN = "/usr/bin/open";
-const DEFAULT_TCCUTIL_BIN = "/usr/bin/tccutil";
-const RESET_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -458,7 +455,7 @@ function formatAccessibilityGuidance({
       "    3. Remove the old T3/`t3` entry with the minus button (this may affect official T3's grant)."
     );
     lines.push(
-      "    4. Relaunch T3 and rerun `gemini-task-acp setup t3`; enable the new T3 entry."
+      "    4. Relaunch T3 and rerun `gemini-task-acp setup`; enable the new T3 entry."
     );
     lines.push(
       "  If no T3 entry exists, add the launcher with the plus button or rely on the next T3-launched request."
@@ -472,7 +469,7 @@ function formatAccessibilityGuidance({
       `  Enable the T3 entry (not gemini-task-acp, Gemini, or your terminal) in ${SETTINGS_PANE_PATH}.`
     );
     lines.push(
-      "  Quit T3, remove any stale T3/`t3` entry with the minus button, relaunch T3, and rerun `gemini-task-acp setup t3`."
+      "  Quit T3, remove any stale T3/`t3` entry with the minus button, relaunch T3, and rerun `gemini-task-acp setup`."
     );
     return lines;
   }
@@ -507,9 +504,6 @@ function formatAccessibilityGuidance({
   );
   lines.push(
     "  If no prompt appears, a stale/mismatched T3 entry may exist: quit T3, remove the old T3/`t3` entry with the minus button, relaunch T3, and rerun setup."
-  );
-  lines.push(
-    "  Only as a last resort, an explicit reset is available via `gemini-task-acp setup t3 --reset-accessibility <identifier>` (or --reset-accessibility-all); normal setup never resets TCC."
   );
   return lines;
 }
@@ -580,112 +574,6 @@ async function printAccessibilityResult({
   }
 }
 
-// ---------------------------------------------------------------------------
-// Explicit, confirmed reset (never automatic)
-// ---------------------------------------------------------------------------
-
-function validateResetIdentifier(identifier) {
-  return typeof identifier === "string" && RESET_IDENTIFIER_RE.test(identifier);
-}
-
-function defaultConfirm(question) {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    rl.question(question, (answer) => {
-      rl.close();
-      resolve(answer);
-    });
-  });
-}
-
-function runAccessibilityReset({
-  mode,
-  identifier = null,
-  interactive,
-  confirm = defaultConfirm,
-  execFileImpl = execFile,
-  tccutilBin = DEFAULT_TCCUTIL_BIN,
-  print = console.log,
-} = {}) {
-  return new Promise((resolve) => {
-    if (mode !== "single" && mode !== "all") {
-      resolve({ ran: false, refused: true, reason: "invalid-mode" });
-      return;
-    }
-    if (mode === "single" && !validateResetIdentifier(identifier)) {
-      print(
-        "error: --reset-accessibility requires a valid identifier (letters, digits, dot, underscore, hyphen; no leading dash)."
-      );
-      resolve({ ran: false, refused: true, reason: "invalid-identifier" });
-      return;
-    }
-    if (!interactive) {
-      print(
-        "Accessibility reset requires an interactive terminal (TTY). Refusing in non-interactive mode."
-      );
-      print(`Use ${SETTINGS_PANE_PATH} to remove the old T3 entry manually.`);
-      resolve({ ran: false, refused: true, reason: "non-interactive" });
-      return;
-    }
-    const args = mode === "single" ? ["reset", "Accessibility", identifier] : ["reset", "Accessibility"];
-    const run = async () => {
-      if (mode === "single") {
-        print(`This will run: ${tccutilBin} ${args.join(" ")}`);
-        print(`It only targets Accessibility records with identifier "${identifier}".`);
-        print(
-          "Warning: if official T3 shares this identifier, its Accessibility grant will also be removed."
-        );
-        print("This does not grant Accessibility; you must re-enable T3 in System Settings afterward.");
-        const answer = await confirm(`Reset Accessibility for "${identifier}"? [y/N] `);
-        if (!/^y(es)?$/i.test(String(answer || "").trim())) {
-          print(
-            `Cancelled. Nothing was changed. Use ${SETTINGS_PANE_PATH} instead.`
-          );
-          resolve({ ran: false, cancelled: true });
-          return;
-        }
-      } else {
-        print(`This will run: ${tccutilBin} ${args.join(" ")}`);
-        print(
-          "Warning: a full Accessibility reset removes Accessibility permission for ALL apps on this Mac."
-        );
-        print("This does not grant Accessibility; you must re-enable T3 in System Settings afterward.");
-        const answer = await confirm(`Type "RESET ALL" to reset Accessibility for every app: `);
-        if (String(answer || "").trim() !== "RESET ALL") {
-          print(
-            `Cancelled. Nothing was changed. Use ${SETTINGS_PANE_PATH} instead.`
-          );
-          resolve({ ran: false, cancelled: true });
-          return;
-        }
-      }
-      execFileImpl(tccutilBin, args, { timeout: 15000 }, (err, stdout, stderr) => {
-        if (err) {
-          const code = typeof err.code === "number" ? err.code : 1;
-          print(`tccutil failed (exit ${code}). Nothing was granted.`);
-          if (stderr && String(stderr).trim()) {
-            print(`tccutil: ${String(stderr).trim()}`);
-          }
-          print(
-            `Use ${SETTINGS_PANE_PATH}: quit T3, remove the old T3/\`t3\` entry with the minus button, relaunch T3, and rerun \`gemini-task-acp setup t3\`.`
-          );
-          resolve({ ran: true, ok: false, code });
-          return;
-        }
-        print("tccutil finished (exit 0). This does not prove a grant exists.");
-        print(
-          "Quit and relaunch T3, rerun `gemini-task-acp setup t3`, and enable the new T3 entry in System Settings > Privacy & Security > Accessibility."
-        );
-        resolve({ ran: true, ok: true, code: 0 });
-      });
-    };
-    run().catch((err) => {
-      print(`error: reset confirmation failed: ${err && err.message ? err.message : String(err)}`);
-      resolve({ ran: false, failed: true });
-    });
-  });
-}
-
 module.exports = {
   REQUEST_FILE,
   CLAIM_FILE_PREFIX,
@@ -699,7 +587,6 @@ module.exports = {
   SETTINGS_PANE_PATH,
   DEFAULT_CODESIGN_BIN,
   DEFAULT_OPEN_BIN,
-  DEFAULT_TCCUTIL_BIN,
   stateDirectory,
   resolveProviderStateDirectory,
   ensureStateDirectory,
@@ -716,6 +603,4 @@ module.exports = {
   formatAccessibilityGuidance,
   openAccessibilitySettings,
   printAccessibilityResult,
-  validateResetIdentifier,
-  runAccessibilityReset,
 };

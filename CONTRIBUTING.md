@@ -23,6 +23,9 @@ make test-suite SUITE=AcpServer
 
 # Run packaging template and wrapper self-tests
 python3 scripts/render-packaging.py --self-test
+
+# Run npm setup/uninstall wrapper unit tests
+node --test scripts/test_setup_t3.mjs scripts/test_uninstall_t3.mjs
 ```
 
 `make test` runs, in order: `scripts/check_architecture_dag.py` (8-layer dependency allowlist), `scripts/check_design_guards.py` (read-only SQLite entry point, no network API, no bare `print(`, no T3 leakage outside `Adapters/`, default `delete-on-close=off`, no package/dependency manifests at the repo root for the `swiftc`-only build), incremental debug builds of `.build/gemini-task-acp-tests` and `.build/gemini-task-acp-debug`, then the Swift unit tests and `scripts/test_acp_mock.py --binary .build/gemini-task-acp-debug` in parallel. The unit suites are sharded across parallel processes by `scripts/run_unit_shards.py` (longest-first); the mock scenarios (CLI help, protocol, T3 client, generic client) also run concurrently, and the script enforces a 90-second total timeout. `make test-suite SUITE=AcpServer` runs one unit suite (or a comma-separated list) against `.build/gemini-task-acp-tests` for quick local iteration. The optimized `.build/gemini-task-acp` is built and signed only by `make sign` / `make restart`. Checks and tests **do not access Keychain or launch Gemini.app**, making them suitable for CI and day-to-day regression. New files must belong to an existing layer; reverse or cross-layer dependencies outside the DAG fail the check.
@@ -74,11 +77,11 @@ scripts/codesign-local.sh --check         # inspect signature and DR
 
 `make` / `make sign` and `make restart` all check the signature before running; whenever `CODESIGN_IDENTITY` / `GEMINI_TASK_ACP_CODESIGN_IDENTITY` is non-empty, they re-sign with the specified identity automatically. In the `Makefile`, a non-empty `CODESIGN_IDENTITY` takes precedence when both are set; direct `scripts/codesign-local.sh` calls read `GEMINI_TASK_ACP_CODESIGN_IDENTITY`. When unset, they fall back to ad-hoc and print a warning; each rebuild will still re-trigger Keychain authorization. Click "Always Allow" once the first time you run with a new identity.
 
-This signing path covers `gemini-task-acp` only. Signing `gemini-task-acp` with Apple Development stabilizes its Keychain Designated Requirement and Partition ID; it does **not** change the TCC Accessibility subject. macOS attributes Accessibility to the **responsible process** that launches the provider—for T3 Code, the T3 launcher (normally `~/.t3/runtime/launcher/t3`), not `gemini-task-acp` and not the terminal running `setup t3`.
+This signing path covers `gemini-task-acp` only. Signing `gemini-task-acp` with Apple Development stabilizes its Keychain Designated Requirement and Partition ID; it does **not** change the TCC Accessibility subject. macOS attributes Accessibility to the **responsible process** that launches the provider—for T3 Code, the T3 launcher (normally `~/.t3/runtime/launcher/t3`), not `gemini-task-acp` and not the terminal running `setup`.
 
 ### Optional: Stable Signing for an External Custom T3 Build
 
-This repository does not build, sign, or update `t3-custom` or `~/.t3/runtime/launcher/t3`, and `make sign`, `make restart`, and `setup t3` never modify that launcher. If you maintain an external custom T3 build and want its Accessibility grant to survive rebuilds, sign the launcher yourself with a fixed Apple Development certificate/team and a unique stable identifier. Do **not** reuse official T3's `t3` identifier:
+This repository does not build, sign, or update `t3-custom` or `~/.t3/runtime/launcher/t3`, and `make sign`, `make restart`, and `setup` never modify that launcher. If you maintain an external custom T3 build and want its Accessibility grant to survive rebuilds, sign the launcher yourself with a fixed Apple Development certificate/team and a unique stable identifier. Do **not** reuse official T3's `t3` identifier:
 
 ```sh
 # Quit T3 first.
@@ -92,7 +95,7 @@ codesign -dvv "$HOME/.t3/runtime/launcher/t3"
 - Use the same Apple Development certificate/team and the same identifier on every rebuild; a changed code identity invalidates the Accessibility record.
 - Re-sign after any T3 update that replaces the launcher; a one-time in-place signature is not durable across updater rewrites.
 - Do not add `--deep` or hardened-runtime flags unless your external T3 build already requires them.
-- After changing the signature, quit T3, remove any stale T3/`t3` entry in **System Settings → Privacy & Security → Accessibility**, relaunch T3, and rerun `gemini-task-acp setup t3` from an interactive terminal. The setup output shows a read-only launcher signature summary (identifier, team ID or `ad-hoc`, short CDHash) and warns when the launcher is ad-hoc signed.
+- After changing the signature, quit T3, remove any stale T3/`t3` entry in **System Settings → Privacy & Security → Accessibility**, relaunch T3, and rerun `gemini-task-acp setup` from an interactive terminal. The setup output shows a read-only launcher signature summary (identifier, team ID or `ad-hoc`, short CDHash) and warns when the launcher is ad-hoc signed.
 
 ## Git & Commit Conventions
 
@@ -122,6 +125,9 @@ The following commands and flags are intentionally hidden from end-user `--help`
 
 | Invocation | Purpose |
 | --- | --- |
+| `gemini-task-acp authorize-keychain [--json]` | Internal explicit Keychain authorization command invoked by `setup` (alias: `setup t3`; interactive TTY). Outputs JSON metadata (`keychainAuthorized`, `decryptVerified`, `keystoreState`, optional `error`) without exposing secrets or chat content. |
+| `gemini-task-acp bugreport [--dir] [--check-decrypt] [--out <path>]` | Collects a redacted diagnostic bundle (zip or directory) excluding traces, `sessions.json`, media, Keychain secrets, and chat plaintext. |
+| `gemini-task-acp gc-chats [--apply] [--delegated-only\|--all] [--older-than <sec>] [--json]` | Preview or clean expired empty shells and closed/orphan Gemini conversations from `sessions.json` (dry-run by default). |
 | `--mock` | Starts the fake ACP server without touching Gemini.app or Keychain. Used by `scripts/test_acp_mock.py` and `scripts/test_acp_live.py --self-test`. |
 | `gemini-task-acp probe-db [flags]` | Read-only decryption metadata timeline for the latest assistant row in `ChatInfo2.store` (`pk`, `chars`, `comp=`, `thChars=`, etc.). Exit codes: `0` success, `1` execution/DB error, `2` invalid arguments. |
 
@@ -137,6 +143,47 @@ The following commands and flags are intentionally hidden from end-user `--help`
 | `--pk <N>` | Inspect metadata for a single row primary key |
 | `--dump-proto` | Requires `--pk`. Prints protobuf wire structure (field numbers, types, and byte lengths only — no decrypted string content) |
 | `--no-interaction` | Disables interactive Keychain prompts (equivalent to `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0`) |
+
+## Internal and Build/Test Environment Variables
+
+Public configuration keys and the 2 public env vars live in [`docs/configuration.md`](docs/configuration.md). The following internal runtime, adapter, state/log/trace, timing, debugging, build, and test variables remain functional for contributors, debugging, and CI:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `GEMINI_TASK_ACP_STATE_DIR` | `~/.config/gemini-task-acp` | Override state directory for `config.json`, sessions, and locks. |
+| `GEMINI_TASK_ACP_CLIENT_ADAPTER` | Auto | Force `generic` or `t3` adapter. |
+| `GEMINI_TASK_ACP_SCRATCH_DIRS` | empty | Colon-separated dirs where generic adapter skips `[Working Directory: ...]`. |
+| `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` | on | Set `0` / `false` / `no` to disable interactive Keychain prompts. |
+| `GEMINI_TASK_ACP_T3_PROMPT_MODE` | `compact` | T3 prompt trimming mode (`compact` or `raw`). |
+| `GEMINI_TASK_ACP_MODELS` | dynamic | Comma-separated model list overriding dynamic discovery. |
+| `GEMINI_TASK_ACP_TRACE_CONTENT` | off | `1` / `true` / `on` enables opt-in `TurnTrace` JSONL logs. |
+| `GEMINI_TASK_ACP_TRACE_DIR` | `<LOG_DIR>/traces` | Override the opt-in `TurnTrace` archive directory. |
+| `GEMINI_TASK_ACP_LOG_DIR` | `~/.config/gemini-task-acp` | Log directory for `bridge.log`, `last-turn.log`, and `turns/`. Metadata only. |
+| `GEMINI_TASK_ACP_LOG` | `(see LOG_DIR)/last-turn.log` | Override the `last-turn.log` path (max 200 lines per turn). |
+| `GEMINI_TASK_ACP_BRIDGE_LOG` | `(see LOG_DIR)/bridge.log` | Override persistent out-of-turn metadata log path (256 KiB rotating). Set `0`/`false`/`no`/`off`/`none` to disable file persistence. |
+| `GEMINI_TASK_ACP_CHAT_STORE` | `~/Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/ChatInfo2.store` | Directly specify the read-only `ChatInfo2.store` path. |
+| `GEMINI_TASK_ACP_USER_ALIAS` | Auto-detected | Override Gemini account alias resolution. |
+| `GEMINI_TASK_ACP_ACCOUNT_CONFIG` | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | Override account config path (active alias is protobuf field 4). |
+| `GEMINI_TASK_ACP_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | Override plist containing associated-folder bookmarks. |
+| `GEMINI_TASK_ACP_GC_MIN_AGE` | `3600` | Default minimum age in seconds for `gc-chats` and `doctor` cleanup stats (closed `closedAt` records are exempt). |
+| `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT` | `30` | Seconds to wait for the cross-process AX queue lock `<stateDir>/ax-ui.lock`. Finite positive values only. |
+| `GEMINI_TASK_ACP_TURN_TIMEOUT` | unlimited | Whole-turn timeout in seconds. Unset, non-numeric, or `<= 0` means no cap. |
+| `GEMINI_TASK_ACP_ERROR_GRACE` | `15` | End the turn after an observation error persists this many seconds (`0` fails on first error). |
+| `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | How long DB content must stay stable before flush (seconds). |
+| `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE` | `0.15` | Settle time (seconds) after proto reports complete/stopped. |
+| `GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT` | `12` | Timeout in seconds for `session/close` AX deletion and DB confirmation (`1...30`). |
+| `GEMINI_TASK_ACP_IMAGE_AX_EXPORT` | on | Internal toggle used by tests for AX original image export. |
+| `GEMINI_TASK_ACP_DECODE_F13_CONSENT` | on | Internal toggle used by tests for `f13` consent decoding. |
+| `GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE` | `4.0` | Internal grace timeout (seconds) used by tests for unresolved consent cards. |
+| `GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT` | `12.0` | Internal timeout (seconds) used by tests for post-click permission convergence. |
+| `GEMINI_TASK_ACP_BIN` | Bundled `vendor/gemini-task-acp` | Override the binary path launched by the npm wrapper script (for example, `.build/gemini-task-acp`). |
+| `GEMINI_TASK_ACP_OPEN_BIN` | `/usr/bin/open` | Test override for the macOS `open` binary used by `setup`. |
+| `GEMINI_TASK_ACP_TEST_BINARY` | `.build/gemini-task-acp` | Override binary path used by `scripts/test_acp_mock.py`. |
+| `GEMINI_TASK_ACP_VERSION_OVERRIDE` | empty | Build/test version override. |
+| `GEMINI_TASK_ACP_CODESIGN_IDENTITY` | empty | Signing identity name read by `scripts/codesign-local.sh`. |
+| `CODESIGN_IDENTITY` | empty | `Makefile` signing identity (takes precedence over `GEMINI_TASK_ACP_CODESIGN_IDENTITY`). |
+| `GEMINI_TASK_ACP_MACOS_TARGET` | `14.0` | Deployment target override in `scripts/build-release.sh`. |
+| `E2E_*` | unset | Live E2E harness plumbing variables (see `scripts/live_e2e/`). |
 
 ## Release Maintenance
 

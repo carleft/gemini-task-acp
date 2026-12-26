@@ -50,11 +50,7 @@ enum ImageExportSupport {
     }
 
     static func exportTimeoutMs(environment: [String: String] = ProcessInfo.processInfo.environment) -> Int {
-        if let raw = environment["GEMINI_TASK_ACP_IMAGE_EXPORT_TIMEOUT_MS"],
-           let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-           value > 0 {
-            return value
-        }
+        _ = environment
         return defaultTimeoutMs
     }
 

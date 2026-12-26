@@ -78,13 +78,13 @@ extension L10n {
               \(productName) <command> [options]
 
             Commands:
-              doctor [--json] [--check-decrypt]   Check Accessibility, Gemini.app, store, and cleanup status
-              bugreport [options]                 Generate a redacted metadata-only diagnostic bundle (.zip)
-              gc-chats [--apply] [options]        Preview or clean up expired/orphan Gemini sessions (dry-run by default)
+              config [key] [value]   View or change user settings
+              doctor [--json]        Check environment readiness (read-only)
+              help                   Show this help message
 
             Options:
-              -h, --help                          Show this help message
-              -v, -V, --version                   Print version information
+              -h, --help             Show this help message
+              -v, -V, --version      Print version information
 
             Run '\(productName) <command> --help' for command-specific options.
             Exit codes: 0 success, 1 runtime/check failure, 2 invalid arguments.
@@ -99,13 +99,13 @@ extension L10n {
               \(productName) <command> [options]
 
             命令:
-              doctor [--json] [--check-decrypt]   检查辅助功能、Gemini.app、存储与清理状态
-              bugreport [options]                 生成脱敏的纯元数据诊断包（.zip）
-              gc-chats [--apply] [options]        预览或清理过期/孤儿 Gemini 会话（默认仅预览）
+              config [key] [value]   查看或修改用户配置
+              doctor [--json]        检查环境就绪状态（只读）
+              help                   显示此帮助信息
 
             选项:
-              -h, --help                          显示此帮助信息
-              -v, -V, --version                   打印版本信息
+              -h, --help             显示此帮助信息
+              -v, -V, --version      打印版本信息
 
             运行 '\(productName) <command> --help' 查看命令专属选项。
             退出码: 0 成功, 1 运行时/检查失败, 2 参数无效。
@@ -121,8 +121,135 @@ extension L10n {
     ) -> String {
         pick(
             locale,
-            en: "Unknown command '\(command)'. Run '\(productName) --help' for usage.",
-            zh: "未知命令 '\(command)'。运行 '\(productName) --help' 查看用法。"
+            en: "Unknown command '\(command)'. Run '\(productName) help' for usage.",
+            zh: "未知命令 '\(command)'。运行 '\(productName) help' 查看用法。"
+        )
+    }
+
+    static func cliHelpUnexpectedArg(
+        _ command: String,
+        productName: String,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        pick(
+            locale,
+            en: "'help' does not accept arguments. Run '\(productName) \(command) --help' instead.",
+            zh: "'help' 不接受参数。请改用 '\(productName) \(command) --help'。"
+        )
+    }
+
+    // MARK: - config
+
+    static func configHelpText(
+        productName: String,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        let keyLines = UserConfigKey.allCases.map { key in
+            "  \(key.rawValue.padding(toLength: 17, withPad: " ", startingAt: 0)) \(key.allowedValuesDescription)  (default: \(key.defaultValue))"
+        }.joined(separator: "\n")
+        return pick(
+            locale,
+            en: """
+            Usage:
+              \(productName) config                  List all settings with source
+              \(productName) config <key>            Get effective value
+              \(productName) config <key> <value>    Set value in config.json
+              \(productName) config --unset <key>    Remove key from config.json
+
+            Keys:
+            \(keyLines)
+
+            Precedence: environment variable > config.json > built-in default.
+            Exit codes: 0 success, 1 corrupt/unwritable config file, 2 invalid arguments.
+            """,
+            zh: """
+            用法:
+              \(productName) config                  查看全部配置及来源
+              \(productName) config <key>            查看生效值
+              \(productName) config <key> <value>    写入 config.json
+              \(productName) config --unset <key>    从 config.json 移除键
+
+            支持的配置键:
+            \(keyLines)
+
+            优先级: 环境变量 > config.json > 内置默认值。
+            退出码: 0 成功, 1 配置文件损坏或不可写, 2 参数无效。
+            """
+        )
+    }
+
+    static func configUnknownKey(_ key: String, locale: AppLocale = L10n.current) -> String {
+        let valid = UserConfigKey.allCases.map(\.rawValue).joined(separator: ", ")
+        return pick(
+            locale,
+            en: "Unknown config key '\(key)'. Valid keys: \(valid).",
+            zh: "未知的配置键 '\(key)'。可用键: \(valid)。"
+        )
+    }
+
+    static func configInvalidValue(_ key: String, reason: String, locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "Invalid value for '\(key)': \(reason).",
+            zh: "'\(key)' 的值无效: \(reason)。"
+        )
+    }
+
+    static func configMissingKey(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "Missing required config key.", zh: "缺少必需的配置键。")
+    }
+
+    static func configUnexpectedArgument(_ argument: String, locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "Unexpected argument '\(argument)'.", zh: "未预期的参数 '\(argument)'。")
+    }
+
+    static func configCorruptFile(_ path: String, reason: String, locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "Refusing to modify corrupt config file \(path): \(reason). Fix or remove it first.",
+            zh: "拒绝修改已损坏的配置文件 \(path): \(reason)。请先修复或删除该文件。"
+        )
+    }
+
+    // MARK: - authorize-keychain
+
+    static func authorizeKeychainHelpText(
+        productName: String,
+        locale: AppLocale = L10n.current
+    ) -> String {
+        pick(
+            locale,
+            en: """
+            Usage: \(productName) authorize-keychain [--json]
+
+            Request Keychain access and run a metadata-only decrypt verification.
+            Never prints key material or chat plaintext.
+
+            Options:
+              --json      Output machine-readable JSON metadata
+              -h, --help  Show this help message
+
+            Exit codes: 0 Keychain authorized, 1 denied/missing/error, 2 invalid arguments.
+            """,
+            zh: """
+            用法: \(productName) authorize-keychain [--json]
+
+            请求钥匙串访问权限并执行纯元数据解密验证。不输出任何密钥或聊天明文。
+
+            选项:
+              --json      输出机器可读的 JSON 元数据
+              -h, --help  显示此帮助信息
+
+            退出码: 0 钥匙串已授权, 1 拒绝/缺失/错误, 2 参数无效。
+            """
+        )
+    }
+
+    static func authorizeKeychainUnknownArgument(_ argument: String, locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "unknown argument \(argument)",
+            zh: "无法识别的参数 \(argument)"
         )
     }
 
@@ -135,34 +262,31 @@ extension L10n {
         pick(
             locale,
             en: """
-            Usage: \(productName) doctor [--json] [--check-decrypt] [--bundle [path]]
+            Usage: \(productName) doctor [--json]
 
-            Check Accessibility, Gemini.app, sign-in, screen lock, display, account,
-            ChatInfo2.store, authorized folders, current model, and session cleanup status.
-            Does not access Keychain unless --check-decrypt is specified.
+            Check Accessibility, host Accessibility snapshot, Gemini.app, sign-in, screen lock,
+            display, account, ChatInfo2.store, non-interactive Keychain readiness, authorized folders,
+            current model, and session cleanup status.
+            Read-only: never writes files, calls RPC, or triggers permission prompts.
 
             Options:
-              --json           Output machine-readable JSON report
-              --check-decrypt  Read key and decrypt the latest assistant row (metadata only)
-              --bundle [path]  Generate a redacted metadata-only diagnostic bundle (alias for bugreport)
-              -h, --help       Show this help message
+              --json      Output machine-readable JSON report
+              -h, --help  Show this help message
 
-            Exit codes: 0 check completed (inspect status/JSON 'ok' for readiness; or bundle written with --bundle), 1 --check-decrypt or bundle creation failed, 2 invalid arguments.
+            Exit codes: 0 check completed (inspect status/JSON 'ok' for readiness), 2 invalid arguments.
             """,
             zh: """
-            用法: \(productName) doctor [--json] [--check-decrypt] [--bundle [path]]
+            用法: \(productName) doctor [--json]
 
-            检查辅助功能、Gemini.app、登录状态、锁屏、显示器、账号、
-            ChatInfo2.store、已授权目录、当前模型及会话清理状态。
-            除非指定 --check-decrypt，否则不会访问钥匙串。
+            检查辅助功能、宿主辅助功能快照、Gemini.app、登录状态、锁屏、显示器、账号、
+            ChatInfo2.store、非交互钥匙串就绪状态、已授权目录、当前模型及会话清理状态。
+            纯只读：不会写入文件、调用 RPC 或触发任何权限弹窗。
 
             选项:
-              --json           输出机器可读的 JSON 报告
-              --check-decrypt  读取密钥并解密最新助手消息行（仅输出元数据）
-              --bundle [path]  生成脱敏的纯元数据诊断包（等同于 bugreport）
-              -h, --help       显示此帮助信息
+              --json      输出机器可读的 JSON 报告
+              -h, --help  显示此帮助信息
 
-            退出码: 0 检查完成（是否就绪请查看状态或 JSON 'ok' 字段；或 --bundle 诊断包生成成功）, 1 --check-decrypt 或诊断包生成失败, 2 参数无效。
+            退出码: 0 检查完成（是否就绪请查看状态或 JSON 'ok' 字段）, 2 参数无效。
             """
         )
     }
@@ -172,14 +296,6 @@ extension L10n {
             locale,
             en: "unknown argument \(argument)",
             zh: "无法识别的参数 \(argument)"
-        )
-    }
-
-    static func doctorErrorBundlePath(locale: AppLocale = L10n.current) -> String {
-        pick(
-            locale,
-            en: "--bundle requires a non-empty path",
-            zh: "--bundle 需要一个非空路径"
         )
     }
 

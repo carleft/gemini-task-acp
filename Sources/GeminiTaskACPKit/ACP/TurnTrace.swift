@@ -455,11 +455,17 @@ final class TurnTrace {
         enabled = false
     }
 
-    static func activationTrigger(logDir: String, env: [String: String]) -> String? {
+    static func activationTrigger(
+        logDir: String,
+        env: [String: String]
+    ) -> String? {
         if let raw = RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_TRACE_CONTENT"]) {
             let folded = raw.lowercased()
             if folded == "1" || folded == "true" || folded == "yes" || folded == "on" {
                 return "env"
+            }
+            if folded == "0" || folded == "false" || folded == "no" || folded == "off" {
+                return nil
             }
         }
         let toggle = (logDir as NSString).appendingPathComponent("trace-content.enabled")

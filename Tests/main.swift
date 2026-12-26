@@ -48,6 +48,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("EnvironmentReportVersion", { try EnvironmentReportVersionTests().runAll() }),
     ("BridgeLog", { try BridgeLogTests().runAll() }),
     ("BugreportAndDrift", { try BugreportAndDriftTests().runAll() }),
+    ("SetupConfigAndDoctor", { try SetupConfigAndDoctorTests().runAll() }),
 ]
 
 private func writeStderr(_ text: String) {

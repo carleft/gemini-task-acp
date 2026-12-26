@@ -1,4 +1,4 @@
-// Zero-dependency tests for `gemini-task-acp setup t3`.
+// Zero-dependency tests for `gemini-task-acp setup`.
 //
 // Run with: node --test scripts/test_setup_t3.mjs
 
@@ -24,6 +24,38 @@ const accessibilityModule = require(
   path.join(REPO_ROOT, "packaging", "npm", "bin", "setup-accessibility.js"),
 );
 const COMMAND_PATH = "/opt/homebrew/bin/gemini-task-acp";
+const STUB_CMD_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "setup-t3-cmd-"));
+const STUB_COMMAND_PATH = path.join(STUB_CMD_DIR, "gemini-task-acp");
+fs.writeFileSync(STUB_COMMAND_PATH, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+process.once("exit", () => fs.rmSync(STUB_CMD_DIR, { recursive: true, force: true }));
+
+function withStubCmd(env) {
+  const basePath = env.PATH || "/usr/bin:/bin";
+  return { ...env, PATH: `${STUB_CMD_DIR}:${basePath}` };
+}
+
+function setupEnvAndArgs(args, env) {
+  const nextArgs = [];
+  let nextEnv = { ...env };
+  let hadCommandPath = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--base-dir") {
+      nextEnv.T3CODE_HOME = args[++i];
+    } else if (a === "--port") {
+      nextEnv.T3_PORT = args[++i];
+    } else if (a === "--command-path") {
+      hadCommandPath = true;
+      i++;
+    } else if (a === "--mode" || a === "--timeout") {
+      i++;
+    } else {
+      nextArgs.push(a);
+    }
+  }
+  if (hadCommandPath) nextEnv = withStubCmd(nextEnv);
+  return { args: nextArgs, env: nextEnv };
+}
 const HAS_WEBSOCKET = typeof WebSocket === "function";
 const RPC_SKIP = HAS_WEBSOCKET ? false : "requires Node.js 22+ global WebSocket";
 const SESSION_ID = "11111111-1111-4111-8111-111111111111";
@@ -50,6 +82,9 @@ function minimalEnv(home, extraPath, extraEnv = {}) {
 }
 
 function runNode(script, args, env, timeout = 30000) {
+  if (script === SETUP_SCRIPT && !env.__TEST_RAW_ARGS && args.some((a) => a === "--base-dir" || a === "--port" || a === "--mode" || a === "--timeout" || a === "--command-path")) {
+    ({ args, env } = setupEnvAndArgs(args, env));
+  }
   return spawnSync(process.execPath, [script, ...args], {
     encoding: "utf8",
     env,
@@ -58,6 +93,9 @@ function runNode(script, args, env, timeout = 30000) {
 }
 
 function runNodeAsync(script, args, env, timeout = 30000) {
+  if (script === SETUP_SCRIPT && !env.__TEST_RAW_ARGS && args.some((a) => a === "--base-dir" || a === "--port" || a === "--mode" || a === "--timeout" || a === "--command-path")) {
+    ({ args, env } = setupEnvAndArgs(args, env));
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [script, ...args], {
       env,
@@ -96,6 +134,9 @@ function runNodeAsync(script, args, env, timeout = 30000) {
 }
 
 function runNodeTty(script, args, env, timeout = 30000) {
+  if (script === SETUP_SCRIPT && !env.__TEST_RAW_ARGS && args.some((a) => a === "--base-dir" || a === "--port" || a === "--mode" || a === "--timeout" || a === "--command-path")) {
+    ({ args, env } = setupEnvAndArgs(args, env));
+  }
   const res = spawnSync("/usr/bin/script", ["-q", "/dev/null", process.execPath, script, ...args], {
     encoding: "utf8",
     env,
@@ -110,6 +151,9 @@ function runNodeTty(script, args, env, timeout = 30000) {
 }
 
 function runNodeTtyAsync(script, args, env, timeout = 30000) {
+  if (script === SETUP_SCRIPT && !env.__TEST_RAW_ARGS && args.some((a) => a === "--base-dir" || a === "--port" || a === "--mode" || a === "--timeout" || a === "--command-path")) {
+    ({ args, env } = setupEnvAndArgs(args, env));
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(
       "/usr/bin/script",
@@ -620,52 +664,57 @@ const EXISTING_GEMINI = {
 // CLI: help, validation, dry-run
 // ---------------------------------------------------------------------------
 
-test("--help prints usage and exits 0", (t) => {
+test("--help prints minimal usage and exits 0", (t) => {
   const home = makeTmp(t);
   const env = minimalEnv(home);
   for (const flag of ["--help", "-h"]) {
     const res = runNode(SETUP_SCRIPT, [flag], env);
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /Usage:/);
-    assert.match(res.stdout, /setup t3/);
-    assert.match(res.stdout, /--mode auto\|rpc\|file/);
-    assert.match(res.stdout, /--no-restart/);
-    assert.match(res.stdout, /--no-check/);
+    assert.match(res.stdout, /gemini-task-acp setup \[--dry-run\]/);
     assert.match(res.stdout, /--dry-run/);
-    assert.match(res.stdout, /--instance-id/);
-    assert.match(res.stdout, /--display-name/);
-    assert.match(res.stdout, /--command-path/);
-    assert.match(res.stdout, /--reset-accessibility ID/);
-    assert.match(res.stdout, /--reset-accessibility-all/);
+    assert.match(res.stdout, /T3CODE_HOME/);
+    assert.match(res.stdout, /T3_PORT/);
     assert.match(res.stdout, /Accessibility:/);
+    assert.match(res.stdout, /Keychain:/);
+    assert.doesNotMatch(
+      res.stdout,
+      /setup t3|--base-dir|--port|--timeout|--instance-id|--display-name|--command-path|--mode|--no-restart|--no-keychain|--no-check|--reset-accessibility/,
+    );
   }
 });
 
-test("unknown or invalid arguments exit with code 2", (t) => {
+test("unknown, invalid, and removed arguments exit with code 2", (t) => {
   const home = makeTmp(t);
-  const env = minimalEnv(home);
+  const env = { ...minimalEnv(home), __TEST_RAW_ARGS: "1" };
   const cases = [
     ["--bogus"],
-    ["--mode", "nope"],
-    ["--port", "0"],
-    ["--port", "65536"],
-    ["--port", "abc"],
-    ["--timeout", "0"],
-    ["--timeout", "-5"],
-    ["--instance-id", ""],
+    ["--base-dir", home],
+    ["--port", "3773"],
+    ["--timeout", "25"],
+    ["--instance-id", "gemini"],
+    ["--display-name", "Gemini"],
+    ["--command-path", COMMAND_PATH],
+    ["--mode", "file"],
+    ["--mode", "rpc"],
+    ["--no-restart"],
+    ["--no-keychain"],
+    ["--no-check"],
     ["--dry-run=1"],
     ["--reset-accessibility"],
-    ["--reset-accessibility", ""],
-    ["--reset-accessibility", "bad id"],
-    ["--reset-accessibility", "-leading"],
-    ["--reset-accessibility-all=1"],
-    ["--reset-accessibility", "t3", "--reset-accessibility-all"],
+    ["--reset-accessibility", "t3"],
+    ["--reset-accessibility-all"],
     ["positional"],
   ];
   for (const args of cases) {
     const res = runNode(SETUP_SCRIPT, args, env);
     assert.equal(res.status, 2, `args=${JSON.stringify(args)} stderr=${res.stderr}`);
     assert.match(res.stderr, /Usage:/, `args=${JSON.stringify(args)}`);
+  }
+  for (const badPort of ["0", "65536", "abc"]) {
+    const res = runNode(SETUP_SCRIPT, ["--dry-run"], minimalEnv(home, null, { T3_PORT: badPort }));
+    assert.equal(res.status, 2, `T3_PORT=${badPort} stderr=${res.stderr}`);
+    assert.match(res.stderr, /T3_PORT/);
   }
 });
 
@@ -722,7 +771,7 @@ test("--dry-run writes nothing and masks sensitive environment values", async (t
     { name: "SECRET_TOKEN", value: "<redacted>", sensitive: true },
     { name: "PLAIN", value: "plain-value" },
   ]);
-  assert.equal(out.instance.config.commandPath, COMMAND_PATH);
+  assert.equal(out.instance.config.commandPath, STUB_COMMAND_PATH);
   assert.equal(fs.readFileSync(settingsPath, "utf8"), before);
   assert.deepEqual(fs.readdirSync(path.dirname(settingsPath)), ["settings.json"]);
 
@@ -742,7 +791,7 @@ test("--dry-run writes nothing and masks sensitive environment values", async (t
     driver: "acpRegistry",
     displayName: "Gemini",
     enabled: true,
-    config: { agentId: "gemini-task-acp", source: "local", commandPath: COMMAND_PATH },
+    config: { agentId: "gemini-task-acp", source: "local", commandPath: STUB_COMMAND_PATH },
     environment: [],
   });
 });
@@ -768,7 +817,7 @@ test("file mode creates a fresh settings.json with the exact default schema", as
         driver: "acpRegistry",
         displayName: "Gemini",
         enabled: true,
-        config: { agentId: "gemini-task-acp", source: "local", commandPath: COMMAND_PATH },
+        config: { agentId: "gemini-task-acp", source: "local", commandPath: STUB_COMMAND_PATH },
         environment: [],
       },
     },
@@ -850,7 +899,7 @@ test("file mode update is idempotent, backs up, and preserves existing fields", 
   assert.deepEqual(inst.config, {
     agentId: "gemini-task-acp",
     source: "local",
-    commandPath: "/new/bin/gemini-task-acp",
+    commandPath: STUB_COMMAND_PATH,
     extra: "kept",
   });
 
@@ -863,10 +912,6 @@ test("file mode update is idempotent, backs up, and preserves existing fields", 
     .filter((name) => name.startsWith("settings.json.bak-"));
   assert.equal(backupsAfter.length, 2);
 
-  // Explicit --display-name overrides the preserved value.
-  const res3 = runNode(SETUP_SCRIPT, [...baseArgs, "--display-name", "Gemini 2"], env);
-  assert.equal(res3.status, 0, res3.stderr);
-  assert.equal(readJson(settingsPath).providerInstances.gemini.displayName, "Gemini 2");
 });
 
 test("refuses to overwrite an incompatible or unrelated local acpRegistry instance", async (t) => {
@@ -919,7 +964,6 @@ test("refuses to overwrite an incompatible or unrelated local acpRegistry instan
       minimalEnv(home),
     );
     assert.equal(res.status, 1, `${c.name}: ${res.stderr}`);
-    assert.match(res.stderr, /--instance-id/);
     assert.match(res.stderr, /gemini/);
     if (c.name === "unrelated-local") {
       assert.match(res.stderr, /unrelated/i);
@@ -970,12 +1014,12 @@ test("migrating from the npx fallback removes stale commandArgs and preserves cu
   assert.equal(npxRes.status, 0, npxRes.stderr);
   assert.match(npxRes.stderr, /removed stale npx commandArgs/);
   const migrated = readJson(npxSettingsPath).providerInstances.gemini;
-  assert.equal(migrated.config.commandPath, "/opt/homebrew/bin/gemini-task-acp");
+  assert.equal(migrated.config.commandPath, STUB_COMMAND_PATH);
   assert.equal(Object.prototype.hasOwnProperty.call(migrated.config, "commandArgs"), false);
   assert.deepEqual(migrated.config, {
     agentId: "gemini-task-acp",
     source: "local",
-    commandPath: "/opt/homebrew/bin/gemini-task-acp",
+    commandPath: STUB_COMMAND_PATH,
   });
 
   const customBaseDir = path.join(home, "custom-args");
@@ -1014,7 +1058,7 @@ test("migrating from the npx fallback removes stale commandArgs and preserves cu
   assert.doesNotMatch(customRes.stderr, /removed stale npx commandArgs/);
   const preserved = readJson(customSettingsPath).providerInstances.gemini;
   assert.deepEqual(preserved.config.commandArgs, ["--custom"]);
-  assert.equal(preserved.config.commandPath, "/opt/homebrew/bin/gemini-task-acp");
+  assert.equal(preserved.config.commandPath, STUB_COMMAND_PATH);
 });
 
 test("refuses to overwrite a corrupt settings.json", async (t) => {
@@ -1166,36 +1210,32 @@ test("notes a duplicate when another providerInstances entry already uses gemini
 // Wrapper dispatch
 // ---------------------------------------------------------------------------
 
-test("wrapper dispatches setup subcommand before checking for the vendor binary", async (t) => {
+test("wrapper dispatches setup directly and accepts silent t3 alias before checking for the vendor binary", async (t) => {
   const home = makeTmp(t);
-  const env = minimalEnv(home);
   const baseDir = path.join(home, ".t3");
   const port = await getClosedPort();
+  const env = withStubCmd(minimalEnv(home, null, { T3CODE_HOME: baseDir, T3_PORT: String(port) }));
 
-  for (const args of [["setup"], ["setup", "--help"], ["setup", "-h"]]) {
+  for (const args of [["setup", "--help"], ["setup", "-h"], ["setup", "t3", "--help"]]) {
     const res = runNode(WRAPPER_SCRIPT, args, env);
     assert.equal(res.status, 0, `${args.join(" ")}: ${res.stderr}`);
-    assert.match(res.stdout, /Usage: gemini-task-acp setup t3/);
+    assert.match(res.stdout, /gemini-task-acp setup \[--dry-run\]/);
+    assert.doesNotMatch(res.stdout, /setup t3/);
   }
 
   const bad = runNode(WRAPPER_SCRIPT, ["setup", "nope"], env);
   assert.equal(bad.status, 2, bad.stderr);
   assert.match(bad.stderr, /unknown setup target/i);
-  assert.match(bad.stderr, /Usage: gemini-task-acp setup t3/);
+  assert.match(bad.stderr, /Usage: gemini-task-acp setup \[--dry-run\]/);
 
-  const help = runNode(WRAPPER_SCRIPT, ["setup", "t3", "--help"], env);
-  assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /Usage:/);
-
-  const dry = runNode(
-    WRAPPER_SCRIPT,
-    ["setup", "t3", "--dry-run", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
-    env,
-  );
-  assert.equal(dry.status, 0, dry.stderr);
-  const out = JSON.parse(dry.stdout);
+  const direct = runNode(WRAPPER_SCRIPT, ["setup", "--dry-run"], env);
+  const alias = runNode(WRAPPER_SCRIPT, ["setup", "t3", "--dry-run"], env);
+  assert.equal(direct.status, 0, direct.stderr);
+  assert.equal(alias.status, 0, alias.stderr);
+  assert.equal(direct.stdout, alias.stdout);
+  const out = JSON.parse(direct.stdout);
   assert.equal(out.mode, "file");
-  assert.equal(out.instance.config.commandPath, COMMAND_PATH);
+  assert.equal(out.instance.config.commandPath, STUB_COMMAND_PATH);
   assert.equal(fs.existsSync(settingsPathFor(baseDir)), false);
 });
 
@@ -1205,8 +1245,8 @@ test("command-path falls back to gemini-task-acp with a warning when not on PATH
   const port = await getClosedPort();
   const res = runNode(
     SETUP_SCRIPT,
-    ["--dry-run", "--base-dir", baseDir, "--port", String(port)],
-    minimalEnv(home),
+    ["--dry-run"],
+    minimalEnv(home, null, { T3CODE_HOME: baseDir, T3_PORT: String(port) }),
   );
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stderr, /warning:/i);
@@ -1214,22 +1254,18 @@ test("command-path falls back to gemini-task-acp with a warning when not on PATH
   assert.equal(JSON.parse(res.stdout).instance.config.commandPath, "gemini-task-acp");
 });
 
-test("T3CODE_HOME and T3_PORT provide the --base-dir and --port defaults", (t) => {
+test("T3CODE_HOME and T3_PORT configure base directory and port", (t) => {
   const home = makeTmp(t);
   const envBase = path.join(home, "custom-t3");
-  const env = minimalEnv(home, undefined, { T3CODE_HOME: envBase, T3_PORT: "1" });
-  const res = runNode(
-    SETUP_SCRIPT,
-    ["--dry-run", "--mode", "file", "--command-path", COMMAND_PATH],
-    env,
-  );
+  const env = withStubCmd(minimalEnv(home, undefined, { T3CODE_HOME: envBase, T3_PORT: "1" }));
+  const res = runNode(SETUP_SCRIPT, ["--dry-run"], env);
   assert.equal(res.status, 0, res.stderr);
   const out = JSON.parse(res.stdout);
   assert.equal(out.settingsPath, settingsPathFor(envBase));
   assert.equal(out.mode, "file");
 
   const badEnv = minimalEnv(home, undefined, { T3_PORT: "not-a-port" });
-  const bad = runNode(SETUP_SCRIPT, ["--dry-run", "--mode", "file"], badEnv);
+  const bad = runNode(SETUP_SCRIPT, ["--dry-run"], badEnv);
   assert.equal(bad.status, 2, bad.stderr);
   assert.match(bad.stderr, /T3_PORT/);
 });
@@ -1272,7 +1308,7 @@ test(
         driver: "acpRegistry",
         displayName: "Gemini",
         enabled: true,
-        config: { agentId: "gemini-task-acp", source: "local", commandPath: COMMAND_PATH },
+        config: { agentId: "gemini-task-acp", source: "local", commandPath: STUB_COMMAND_PATH },
         environment: [],
       },
     });
@@ -1284,7 +1320,7 @@ test(
 
     const settings = readJson(ctx.settingsPath);
     assert.equal(settings.providerInstances.gemini.enabled, true);
-    assert.equal(settings.providerInstances.gemini.config.commandPath, COMMAND_PATH);
+    assert.equal(settings.providerInstances.gemini.config.commandPath, STUB_COMMAND_PATH);
 
     const log = readStubLog(ctx.stub.logPath);
     const issue = log.find((entry) => entry.event === "issue");
@@ -1352,7 +1388,7 @@ test(
       assert.equal(inst.extraKey, "kept");
       assert.equal(inst.config.agentId, "gemini-task-acp");
       assert.equal(inst.config.source, "local");
-      assert.equal(inst.config.commandPath, "/new/gemini-task-acp");
+      assert.equal(inst.config.commandPath, STUB_COMMAND_PATH);
     }
     assert.ok(elapsed >= 1200, `expected the off -> on delay, elapsed=${elapsed}ms`);
     assert.equal(readJson(ctx.settingsPath).providerInstances.gemini.enabled, true);
@@ -1360,52 +1396,6 @@ test(
     assert.ok(log.some((entry) => entry.event === "revoke" && entry.id === ctx.stub.sessionId));
     assert.ok(!(res.stdout + res.stderr).includes(ctx.stub.token));
     assert.match(res.stdout, /restarted/i);
-  },
-);
-
-test(
-  "rpc mode --no-restart sends a single enabled:true upsert and skips waiting for a probe",
-  { skip: RPC_SKIP, timeout: 30000 },
-  async (t) => {
-    const ctx = await setupRpcEnv(t, {
-      initialSettings: { providerInstances: { gemini: EXISTING_GEMINI } },
-    });
-    const started = Date.now();
-    const res = await runNodeAsync(
-      SETUP_SCRIPT,
-      [
-        "--mode",
-        "rpc",
-        "--no-restart",
-        "--base-dir",
-        ctx.baseDir,
-        "--port",
-        String(ctx.port),
-        "--command-path",
-        "/new/gemini-task-acp",
-        "--timeout",
-        "10",
-      ],
-      ctx.env,
-    );
-    const elapsed = Date.now() - started;
-    assert.equal(res.status, 0, res.stdout + res.stderr);
-    assert.ok(elapsed < 5000, `expected --no-restart to skip the probe wait, elapsed=${elapsed}ms`);
-    assert.equal(ctx.mock.state.requests.length, 1);
-    const inst = ctx.mock.state.requests[0].payload.providerInstanceMutation.instance;
-    assert.equal(inst.enabled, true);
-    assert.equal(inst.displayName, "My Gemini");
-    assert.equal(inst.config.commandPath, "/new/gemini-task-acp");
-    assert.equal(readJson(ctx.settingsPath).providerInstances.gemini.enabled, true);
-    assert.match(res.stdout, /skipped via --no-restart/);
-    assert.doesNotMatch(res.stdout, /ACP probe Success/);
-    assert.equal(
-      fs.existsSync(ctx.mock.tracePath),
-      false,
-      "mock must not emit a probe for plain re-enable",
-    );
-    assert.ok(readStubLog(ctx.stub.logPath).some((entry) => entry.event === "revoke"));
-    assert.ok(!(res.stdout + res.stderr).includes(ctx.stub.token));
   },
 );
 
@@ -1442,23 +1432,7 @@ test(
     assert.deepEqual(readStubLog(ctx.stub.logPath), []);
     assert.equal(fs.readFileSync(ctx.settingsPath, "utf8"), before);
 
-    const noRestart = runNode(
-      SETUP_SCRIPT,
-      [
-        "--dry-run",
-        "--no-restart",
-        "--base-dir",
-        ctx.baseDir,
-        "--port",
-        String(ctx.port),
-        "--command-path",
-        "/new/gemini-task-acp",
-      ],
-      ctx.env,
-    );
-    assert.equal(noRestart.status, 0, noRestart.stdout + noRestart.stderr);
-    assert.equal(JSON.parse(noRestart.stdout).restart, false);
-    assert.equal(ctx.mock.state.connections, 0);
+
   },
 );
 
@@ -1469,20 +1443,11 @@ test(
     const ctx = await setupRpcEnv(t, { delayResponseMs: 20000 });
     const child = spawn(
       process.execPath,
-      [
-        SETUP_SCRIPT,
-        "--mode",
-        "rpc",
-        "--base-dir",
-        ctx.baseDir,
-        "--port",
-        String(ctx.port),
-        "--command-path",
-        COMMAND_PATH,
-        "--timeout",
-        "10",
-      ],
-      { env: ctx.env, stdio: ["ignore", "pipe", "pipe"] },
+      [SETUP_SCRIPT],
+      {
+        env: withStubCmd({ ...ctx.env, T3CODE_HOME: ctx.baseDir, T3_PORT: String(ctx.port) }),
+        stdio: ["ignore", "pipe", "pipe"],
+      },
     );
     t.after(() => {
       try {
@@ -1744,7 +1709,7 @@ test("file mode runs read-only doctor --json and prints ready summary", async (t
   assert.match(res.stdout, /terminal\/shell process/);
   assert.match(res.stdout, /\[ok\] Gemini\.app: running, signed in, Task mode, v1\.159\.5\.1849/);
   assert.match(res.stdout, /\[ok\] Local DB: ChatInfo2\.store readable/);
-  assert.match(res.stdout, /\[next\] Keychain \(not probed here\):.*doctor --check-decrypt.*Gemini Safe Storage/);
+  assert.match(res.stdout, /\[next\] Keychain: not prompted in non-interactive terminal.*gemini-task-acp setup.*Gemini Safe Storage/);
 
   const invocations = fs
     .readFileSync(logPath, "utf8")
@@ -1794,10 +1759,11 @@ test("file mode surfaces missing permissions, Task mode, and unsupported UI lang
     /\[warn\] Gemini UI language: ja .*defaults write com\.google\.GeminiMacOS AppleLanguages -array en/,
   );
   assert.match(res.stdout, /\[warn\] Gemini version: v1\.160\.0\.1900 is newer than verified baseline/);
-  assert.match(res.stdout, /\[next\] Fix the item\(s\) above.*doctor --check-decrypt/);
+  assert.match(res.stdout, /\[next\] Keychain: skipped because ChatInfo2\.store is not readable/);
+  assert.match(res.stdout, /\[next\] Fix the item\(s\) above.*gemini-task-acp doctor/);
 });
 
-test("--no-check and --dry-run skip doctor --json, and failing doctor falls back cleanly", async (t) => {
+test("--dry-run skips doctor --json, and failing doctor falls back cleanly", async (t) => {
   const tmp = makeTmp(t);
   const baseDir = path.join(tmp, ".t3");
   const port = await getClosedPort();
@@ -1806,26 +1772,6 @@ test("--no-check and --dry-run skip doctor --json, and failing doctor falls back
     logPath,
     report: { ready: true },
   });
-
-  const noCheck = runNode(
-    SETUP_SCRIPT,
-    [
-      "--mode",
-      "file",
-      "--base-dir",
-      baseDir,
-      "--port",
-      String(port),
-      "--command-path",
-      COMMAND_PATH,
-      "--no-check",
-    ],
-    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: doctorStub }),
-  );
-  assert.equal(noCheck.status, 0, noCheck.stdout + noCheck.stderr);
-  assert.match(noCheck.stdout, /First-run reminders:/);
-  assert.doesNotMatch(noCheck.stdout, /Quick readiness check/);
-  assert.equal(fs.existsSync(logPath), false, "--no-check must not execute doctor");
 
   const dryRun = runNode(
     SETUP_SCRIPT,
@@ -1899,11 +1845,15 @@ test("ready report with unsupported UI language directs user to fix item above, 
   );
   const bareRes = spawnSync(
     process.execPath,
-    [SETUP_SCRIPT, "--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", "gemini-task-acp"],
+    [SETUP_SCRIPT],
     {
       encoding: "utf8",
       cwd: tmp,
-      env: minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: undefined }),
+      env: minimalEnv(tmp, null, {
+        GEMINI_TASK_ACP_BIN: undefined,
+        T3CODE_HOME: baseDir,
+        T3_PORT: String(port),
+      }),
       timeout: 30000,
     },
   );
@@ -1989,7 +1939,7 @@ process.stdout.write(${JSON.stringify(JSON.stringify(doctorReport) + "\n")});
 
 test(
   "rpc restart ignores stale probeConfiguration Success written during disable window",
-  { skip: RPC_SKIP, timeout: 30000 },
+  { skip: RPC_SKIP, timeout: 45000 },
   async (t) => {
     const initialSettings = {
       providerInstances: {
@@ -2003,20 +1953,9 @@ test(
     });
     const res = await runNodeAsync(
       SETUP_SCRIPT,
-      [
-        "--mode",
-        "rpc",
-        "--base-dir",
-        ctx.baseDir,
-        "--port",
-        String(ctx.port),
-        "--command-path",
-        COMMAND_PATH,
-        "--timeout",
-        "1.2",
-        "--no-check",
-      ],
-      ctx.env,
+      [],
+      withStubCmd({ ...ctx.env, T3CODE_HOME: ctx.baseDir, T3_PORT: String(ctx.port) }),
+      40000,
     );
     assert.equal(res.status, 1, "must not treat pre-enable probe Success as post-enable probe");
     assert.match(res.stderr, /ACP probe did not report Success/);
@@ -2132,45 +2071,6 @@ test("--dry-run in a TTY writes no Accessibility marker and keeps JSON output", 
   assert.equal(fs.existsSync(stateDir), false);
 });
 
-test("--no-check in a TTY still queues the Accessibility request and skips doctor", async (t) => {
-  const home = makeTmp(t);
-  const baseDir = path.join(home, ".t3");
-  const stateDir = path.join(home, ".config", "gemini-task-acp");
-  const launcherPath = makeFakeLauncher(baseDir);
-  const port = await getClosedPort();
-  const logPath = path.join(home, "doctor.log");
-  const doctorStub = makeDoctorStub(home, {
-    logPath,
-    report: { ok: true, ready: true, accessibilityTrusted: true },
-  });
-  const env = minimalEnv(home, null, {
-    GEMINI_TASK_ACP_BIN: doctorStub,
-  });
-
-  const res = runNodeTty(
-    SETUP_SCRIPT,
-    [
-      "--mode",
-      "file",
-      "--no-check",
-      "--base-dir",
-      baseDir,
-      "--port",
-      String(port),
-      "--command-path",
-      COMMAND_PATH,
-    ],
-    env,
-  );
-  const output = res.stdout + res.stderr;
-  assert.equal(res.status, 0, output);
-  assert.equal(fs.existsSync(logPath), false, "--no-check must not run doctor");
-  const paths = accessibilityPaths(stateDir);
-  const request = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
-  assert.equal(request.expectedResponsibleExecutable, path.resolve(launcherPath));
-  assert.match(output, /First-run reminders:/);
-});
-
 test(
   "rpc mode in a TTY writes the Accessibility marker before updateSettings and auto-opens Settings when promptRequested is true but untrusted",
   { skip: RPC_SKIP, timeout: 30000 },
@@ -2240,7 +2140,8 @@ test(
     ]);
     assert.equal(fs.existsSync(paths.requestPath), false);
     assert.deepEqual(listClaimFiles(stateDir), []);
-    assert.equal(fs.existsSync(paths.resultPath), false);
+    assert.equal(fs.existsSync(paths.resultPath), true, "result snapshot must be preserved for doctor");
+    assert.equal(JSON.parse(fs.readFileSync(paths.resultPath, "utf8")).nonce, requestAtUpdate.nonce);
     assert.ok(readStubLog(stub.logPath).some((entry) => entry.event === "revoke"));
   },
 );
@@ -2328,88 +2229,6 @@ test(
   },
 );
 
-test(
-  "rpc mode --no-restart on an already-enabled instance writes no Accessibility marker",
-  { skip: RPC_SKIP, timeout: 30000 },
-  async (t) => {
-    const ctx = await setupRpcEnv(t, {
-      withLauncher: true,
-      initialSettings: { providerInstances: { gemini: EXISTING_GEMINI } },
-    });
-    const res = await runNodeTtyAsync(
-      SETUP_SCRIPT,
-      [
-        "--mode",
-        "rpc",
-        "--no-restart",
-        "--base-dir",
-        ctx.baseDir,
-        "--port",
-        String(ctx.port),
-        "--command-path",
-        "/new/gemini-task-acp",
-        "--timeout",
-        "10",
-      ],
-      ctx.env,
-    );
-    const output = res.stdout + res.stderr;
-    assert.equal(res.status, 0, output);
-    assert.equal(fs.existsSync(accessibilityPaths(ctx.stateDir).requestPath), false);
-    assert.match(output, /no request was written because --no-restart/);
-    assert.match(output, /ACP probe Success|skipped via --no-restart/);
-  },
-);
-
-test(
-  "rpc mode --no-restart on a new instance still writes the Accessibility marker",
-  { skip: RPC_SKIP, timeout: 30000 },
-  async (t) => {
-    let ctxRef = null;
-    let requestSeenAtUpdate = null;
-    const ctx = await setupRpcEnv(t, {
-      withLauncher: true,
-      probeDelayMs: 50,
-      onUpdateSettings: (msg) => {
-        if (!ctxRef) return;
-        const inst = msg.payload?.providerInstanceMutation?.instance;
-        if (!inst || inst.enabled !== true) return;
-        const paths = accessibilityPaths(ctxRef.stateDir);
-        if (!fs.existsSync(paths.requestPath)) return;
-        requestSeenAtUpdate = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
-        fs.unlinkSync(paths.requestPath);
-        writeAckResult(ctxRef.stateDir, requestSeenAtUpdate.nonce, {
-          stage: "complete",
-          trusted: true,
-          promptRequested: false,
-        });
-      },
-    });
-    ctxRef = ctx;
-    const res = await runNodeTtyAsync(
-      SETUP_SCRIPT,
-      [
-        "--mode",
-        "rpc",
-        "--no-restart",
-        "--base-dir",
-        ctx.baseDir,
-        "--port",
-        String(ctx.port),
-        "--command-path",
-        COMMAND_PATH,
-        "--timeout",
-        "10",
-      ],
-      ctx.env,
-    );
-    const output = res.stdout + res.stderr;
-    assert.equal(res.status, 0, output);
-    assert.ok(requestSeenAtUpdate, "marker must exist when enabling a new instance");
-    assert.match(output, /granted for the T3-launched provider/);
-  },
-);
-
 test("resolveProviderStateDirectory follows the provider environment, not the terminal", () => {
   const home = "/Users/example";
   const providerDir = "/Users/example/custom-state";
@@ -2472,7 +2291,7 @@ function existingGeminiWithEnvironment(environment) {
     driver: "acpRegistry",
     displayName: "Gemini",
     enabled: true,
-    config: { agentId: "gemini-task-acp", source: "local", commandPath: COMMAND_PATH },
+    config: { agentId: "gemini-task-acp", source: "local", commandPath: STUB_COMMAND_PATH },
     environment,
   };
 }
@@ -2655,7 +2474,7 @@ test(
 
 test(
   "rpc mode prints an available Accessibility acknowledgement before rethrowing a probe failure",
-  { skip: RPC_SKIP, timeout: 30000 },
+  { skip: RPC_SKIP, timeout: 45000 },
   async (t) => {
     let ctxRef = null;
     const ctx = await setupRpcEnv(t, {
@@ -2681,20 +2500,9 @@ test(
     const env = { ...ctx.env, GEMINI_TASK_ACP_OPEN_BIN: openPath };
     const res = await runNodeTtyAsync(
       SETUP_SCRIPT,
-      [
-        "--mode",
-        "rpc",
-        "--base-dir",
-        ctx.baseDir,
-        "--port",
-        String(ctx.port),
-        "--command-path",
-        COMMAND_PATH,
-        "--timeout",
-        "1.2",
-        "--no-check",
-      ],
-      env,
+      [],
+      withStubCmd({ ...env, T3CODE_HOME: ctx.baseDir, T3_PORT: String(ctx.port) }),
+      40000,
     );
     const output = res.stdout + res.stderr;
     assert.equal(res.status, 1, output);
@@ -2745,6 +2553,9 @@ test(
 );
 
 function runTtyWithSigintWhenFileExists(script, args, env, triggerPath, timeout = 30000) {
+  if (script === SETUP_SCRIPT && !env.__TEST_RAW_ARGS && args.some((a) => a === "--base-dir" || a === "--port" || a === "--mode" || a === "--timeout" || a === "--command-path")) {
+    ({ args, env } = setupEnvAndArgs(args, env));
+  }
   const py = `
 import json, os, pty, select, signal, sys, time
 trigger = sys.argv[1]
@@ -2880,121 +2691,6 @@ test(
     assert.ok(!res.output.includes(ctx.stub.token));
   },
 );
-
-test("--reset-accessibility refuses non-interactive terminals and never runs tccutil", (t) => {
-  const home = makeTmp(t);
-  const env = minimalEnv(home);
-  const res = runNode(SETUP_SCRIPT, ["--reset-accessibility", "t3"], env);
-  const output = res.stdout + res.stderr;
-  assert.equal(res.status, 1, output);
-  assert.match(output, /interactive terminal \(TTY\)/);
-  assert.match(output, /System Settings > Privacy & Security > Accessibility/);
-});
-
-test("--reset-accessibility --dry-run performs no reset and prints a dry-run summary", (t) => {
-  const home = makeTmp(t);
-  const res = runNode(SETUP_SCRIPT, ["--reset-accessibility", "t3", "--dry-run"], minimalEnv(home));
-  assert.equal(res.status, 0, res.stdout + res.stderr);
-  const out = JSON.parse(res.stdout);
-  assert.deepEqual(out, {
-    dryRun: true,
-    resetAccessibility: { mode: "single", identifier: "t3" },
-  });
-});
-
-test("explicit Accessibility reset requires interactive confirmation and exact argv", async () => {
-  const calls = [];
-  const execFileImpl = (bin, args, opts, cb) => {
-    calls.push({ bin, args });
-    cb(null, "", "");
-  };
-
-  const prints = [];
-  const nonTty = await accessibilityModule.runAccessibilityReset({
-    mode: "single",
-    identifier: "t3",
-    interactive: false,
-    confirm: async () => "y",
-    execFileImpl,
-    print: (line) => prints.push(line),
-  });
-  assert.equal(nonTty.refused, true);
-  assert.equal(calls.length, 0);
-  assert.ok(prints.some((line) => /interactive terminal/.test(line)));
-
-  const invalid = await accessibilityModule.runAccessibilityReset({
-    mode: "single",
-    identifier: "bad id",
-    interactive: true,
-    confirm: async () => "y",
-    execFileImpl,
-    print: () => {},
-  });
-  assert.equal(invalid.refused, true);
-  assert.equal(calls.length, 0);
-
-  const cancelled = await accessibilityModule.runAccessibilityReset({
-    mode: "single",
-    identifier: "t3",
-    interactive: true,
-    confirm: async () => "n",
-    execFileImpl,
-    print: () => {},
-  });
-  assert.equal(cancelled.cancelled, true);
-  assert.equal(calls.length, 0);
-
-  const single = await accessibilityModule.runAccessibilityReset({
-    mode: "single",
-    identifier: "dev.local.t3-custom",
-    interactive: true,
-    confirm: async () => "y",
-    execFileImpl,
-    print: () => {},
-  });
-  assert.equal(single.ok, true);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].bin, "/usr/bin/tccutil");
-  assert.deepEqual(calls[0].args, ["reset", "Accessibility", "dev.local.t3-custom"]);
-
-  const allNo = await accessibilityModule.runAccessibilityReset({
-    mode: "all",
-    interactive: true,
-    confirm: async () => "yes",
-    execFileImpl,
-    print: () => {},
-  });
-  assert.equal(allNo.cancelled, true);
-  assert.equal(calls.length, 1);
-
-  const all = await accessibilityModule.runAccessibilityReset({
-    mode: "all",
-    interactive: true,
-    confirm: async () => "RESET ALL",
-    execFileImpl,
-    print: () => {},
-  });
-  assert.equal(all.ok, true);
-  assert.equal(calls.length, 2);
-  assert.deepEqual(calls[1].args, ["reset", "Accessibility"]);
-
-  const failPrints = [];
-  const failing = await accessibilityModule.runAccessibilityReset({
-    mode: "single",
-    identifier: "t3",
-    interactive: true,
-    confirm: async () => "y",
-    execFileImpl: (bin, args, opts, cb) =>
-      cb(Object.assign(new Error("exit 1"), { code: 1 }), "", "denied"),
-    print: (line) => failPrints.push(line),
-  });
-  assert.equal(failing.ran, true);
-  assert.equal(failing.ok, false);
-  assert.equal(failing.code, 1);
-  assert.ok(failPrints.some((line) => /tccutil failed/.test(line)));
-  assert.ok(failPrints.some((line) => /Nothing was granted/.test(line)));
-  assert.ok(failPrints.some((line) => /System Settings > Privacy & Security > Accessibility/.test(line)));
-});
 
 test("request lifecycle ignores old nonces and cleans only own unclaimed markers", async (t) => {
   const home = makeTmp(t);
@@ -3238,4 +2934,205 @@ test("auto-open Settings runs only for promptRequested:true + trusted:false in a
   assert.match(text, /Could not open System Settings automatically/);
   assert.match(text, /System Settings > Privacy & Security > Accessibility/);
   assert.match(text, /ad-hoc signed/);
+});
+
+// ---------------------------------------------------------------------------
+// Keychain authorization flow & doctor binary precedence
+// ---------------------------------------------------------------------------
+
+const setupModule = require(
+  path.join(REPO_ROOT, "packaging", "npm", "bin", "setup-t3.js"),
+);
+
+function makeCombinedBinStub(dir, { report, keychainExitCode = 0, keychainReport = null, keychainRaw = null, logPath = null, delayMs = 0 }) {
+  const stubPath = path.join(dir, "combined-stub");
+  const script = `#!${process.execPath}
+const fs = require("fs");
+const args = process.argv.slice(2);
+${logPath ? `fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, keychainInteraction: process.env.GEMINI_TASK_ACP_KEYCHAIN_INTERACTION === undefined ? null : process.env.GEMINI_TASK_ACP_KEYCHAIN_INTERACTION }) + "\\n");` : ""}
+if (args[0] === "authorize-keychain") {
+  const finish = () => {
+    ${keychainRaw !== null ? `process.stdout.write(${JSON.stringify(keychainRaw)});` : `process.stdout.write(${JSON.stringify(JSON.stringify(keychainReport) + "\n")});`}
+    process.exit(${keychainExitCode});
+  };
+  if (${delayMs} > 0) setTimeout(finish, ${delayMs});
+  else finish();
+  return;
+}
+process.stdout.write(${JSON.stringify(JSON.stringify(report) + "\n")});
+process.exit(0);
+`;
+  fs.writeFileSync(stubPath, script, { mode: 0o755 });
+  fs.chmodSync(stubPath, 0o755);
+  return stubPath;
+}
+
+test("--help omits hidden authorize-keychain, --no-keychain, and doctor --check-decrypt", (t) => {
+  const home = makeTmp(t);
+  const res = runNode(SETUP_SCRIPT, ["--help"], minimalEnv(home));
+  assert.equal(res.status, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /--no-keychain/);
+  assert.doesNotMatch(res.stdout, /authorize-keychain/);
+  assert.match(res.stdout, /requests Keychain access/);
+  assert.doesNotMatch(res.stdout, /doctor --check-decrypt/);
+});
+
+test("resolveDoctorCandidates prioritizes GEMINI_TASK_ACP_BIN > local non-npx commandPath > vendor", (t) => {
+  const tmp = makeTmp(t);
+  const localBin = path.join(tmp, "local", "gemini-task-acp");
+  fs.mkdirSync(path.dirname(localBin), { recursive: true });
+  fs.writeFileSync(localBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  const overrideBin = path.join(tmp, "override", "gemini-task-acp");
+  fs.mkdirSync(path.dirname(overrideBin), { recursive: true });
+  fs.writeFileSync(overrideBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  // 1. GEMINI_TASK_ACP_BIN override wins when usable.
+  assert.deepEqual(
+    setupModule.resolveDoctorCandidates({ commandPath: localBin }, localBin, { GEMINI_TASK_ACP_BIN: overrideBin }),
+    [overrideBin],
+  );
+  // 2. Non-existent override stays empty (hermetic tests).
+  assert.deepEqual(
+    setupModule.resolveDoctorCandidates({ commandPath: localBin }, localBin, { GEMINI_TASK_ACP_BIN: "/nonexistent/bin" }),
+    [],
+  );
+  // 3. Local non-npx commandPath comes first even when opts.commandPath was null.
+  const resolved = setupModule.resolveDoctorCandidates({ commandPath: null }, localBin, {});
+  assert.equal(resolved[0], localBin);
+  // 4. npx cache path is excluded.
+  const npxCacheBin = path.join(tmp, "_npx", "12345", "gemini-task-acp");
+  fs.mkdirSync(path.dirname(npxCacheBin), { recursive: true });
+  fs.writeFileSync(npxCacheBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const npxResolved = setupModule.resolveDoctorCandidates({ commandPath: null }, npxCacheBin, {});
+  assert.ok(!npxResolved.includes(npxCacheBin));
+});
+
+test("TTY file mode invokes authorize-keychain --json with normal env when store is readable and keychain not authorized", async (t) => {
+  const tmp = makeTmp(t);
+  const baseDir = path.join(tmp, ".t3");
+  const port = await getClosedPort();
+  const logPath = path.join(tmp, "combined.log");
+  const stub = makeCombinedBinStub(tmp, {
+    logPath,
+    report: {
+      ok: true,
+      ready: true,
+      accessibilityTrusted: true,
+      geminiInstalled: true,
+      geminiRunning: true,
+      mainWindow: true,
+      taskMode: true,
+      geminiSignedIn: true,
+      storeReadable: true,
+      keychain: { state: "needs-authorization" },
+    },
+    keychainExitCode: 0,
+    keychainReport: {
+      keychainAuthorized: true,
+      decryptVerified: true,
+      keystoreState: "authorized",
+    },
+  });
+
+  const res = runNodeTty(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: stub }),
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /Quick readiness check:/);
+  assert.doesNotMatch(res.stdout, /Quick readiness check \(read-only\):/);
+  assert.match(res.stdout, /\[ok\] Keychain: authorized \(decrypt verified\)/);
+  const calls = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(calls, [
+    { args: ["doctor", "--json"], keychainInteraction: "0" },
+    { args: ["authorize-keychain", "--json"], keychainInteraction: null },
+  ]);
+});
+
+test("TTY file mode skips authorize-keychain when already authorized, CI, or storeReadable is false", async (t) => {
+  const tmp = makeTmp(t);
+  const baseDir = path.join(tmp, ".t3");
+  const port = await getClosedPort();
+
+  // Already authorized
+  const logAuth = path.join(tmp, "auth.log");
+  const stubAuth = makeCombinedBinStub(tmp, {
+    logPath: logAuth,
+    report: { ready: true, storeReadable: true, keychain: { state: "authorized" } },
+    keychainReport: { keychainAuthorized: true, decryptVerified: true, keystoreState: "authorized" },
+  });
+  const resAuth = runNodeTty(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: stubAuth }),
+  );
+  assert.equal(resAuth.status, 0, resAuth.stdout + resAuth.stderr);
+  assert.match(resAuth.stdout, /\[ok\] Keychain: already authorized/);
+  assert.equal(fs.readFileSync(logAuth, "utf8").trim().split("\n").length, 1);
+
+  // CI=true
+  makeFakeLauncher(baseDir);
+  const logCi = path.join(tmp, "ci.log");
+  const stubCi = makeCombinedBinStub(tmp, {
+    logPath: logCi,
+    report: { ready: true, storeReadable: true, keychain: { state: "unknown" } },
+  });
+  const resCi = runNodeTty(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: stubCi, CI: "true" }),
+  );
+  assert.equal(resCi.status, 0, resCi.stdout + resCi.stderr);
+  assert.match(resCi.stdout, /not prompted in CI/);
+  assert.equal(fs.readFileSync(logCi, "utf8").trim().split("\n").length, 1);
+  assert.equal(
+    fs.existsSync(path.join(tmp, ".config", "gemini-task-acp", "accessibility-prompt-request.json")),
+    false,
+    "CI=true with a pseudo-TTY must not write the Accessibility request marker",
+  );
+
+  // storeReadable: false
+  const logStore = path.join(tmp, "store.log");
+  const stubStore = makeCombinedBinStub(tmp, {
+    logPath: logStore,
+    report: { ready: false, storeReadable: false, keychain: { state: "unknown" } },
+  });
+  const resStore = runNodeTty(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: stubStore }),
+  );
+  assert.equal(resStore.status, 0, resStore.stdout + resStore.stderr);
+  assert.match(resStore.stdout, /skipped because ChatInfo2\.store is not readable/);
+  assert.equal(fs.readFileSync(logStore, "utf8").trim().split("\n").length, 1);
+});
+
+test("runAuthorizeKeychain parses JSON on exit code 1 and reports timeout", async (t) => {
+  const tmp = makeTmp(t);
+  const deniedStub = makeCombinedBinStub(tmp, {
+    report: { ready: true },
+    keychainExitCode: 1,
+    keychainReport: {
+      keychainAuthorized: false,
+      decryptVerified: false,
+      keystoreState: "denied",
+      error: "User denied access",
+    },
+  });
+  const denied = await setupModule.runAuthorizeKeychain(deniedStub, {}, null, 5000);
+  assert.equal(denied.timedOut, false);
+  assert.equal(denied.keychainAuthorized, false);
+  assert.equal(denied.error, "User denied access");
+
+  const timeoutStub = makeCombinedBinStub(tmp, {
+    report: { ready: true },
+    delayMs: 5000,
+    keychainReport: { keychainAuthorized: true, decryptVerified: true, keystoreState: "authorized" },
+  });
+  const timedOut = await setupModule.runAuthorizeKeychain(timeoutStub, {}, null, 150);
+  assert.equal(timedOut.timedOut, true);
+  assert.equal(timedOut.keychainAuthorized, false);
+  assert.equal(timedOut.keystoreState, "timeout");
 });

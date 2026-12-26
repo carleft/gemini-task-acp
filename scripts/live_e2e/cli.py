@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-preflight",
         action="store_true",
-        help="skip binary, Gemini.app, and doctor --check-decrypt preflight",
+        help="skip binary, Gemini.app, and doctor --json preflight",
     )
     parser.add_argument(
         "--keep-sandbox",

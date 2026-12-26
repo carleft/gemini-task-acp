@@ -85,7 +85,8 @@ final class T3CodeClientAdapter: ClientAdapter {
 
     private func effectivePromptMode(logWarning: Bool) -> T3PromptMode {
         if let injectedPromptMode { return injectedPromptMode }
-        guard let raw = RuntimeConfig.cleaned(environmentProvider()[Self.promptModeKey]) else {
+        let env = environmentProvider()
+        guard let raw = RuntimeConfig.cleaned(env[Self.promptModeKey]) else {
             return .compact
         }
         if let mode = Self.parsePromptMode(raw) {

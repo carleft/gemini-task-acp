@@ -24,13 +24,13 @@ assignees: ""
 
 ## Diagnostic Bundle (Recommended)
 
-Run the command below and drag-and-drop the generated `.zip` file here (add `--check-decrypt` only if the issue involves missing/empty replies or protobuf drift):
+Run the command below and drag-and-drop the generated `.zip` file here (this is an internal diagnostic-bundle command; add `--check-decrypt` only if the issue involves missing/empty replies or protobuf drift):
 
 ```sh
 gemini-task-acp bugreport
 ```
 
-<!-- If you prefer not to attach a zip, run `gemini-task-acp bugreport --dir` and paste its redacted `doctor.json` (note: raw `gemini-task-acp doctor --json` is NOT redacted). -->
+<!-- If you prefer not to attach a zip, run `gemini-task-acp bugreport --dir` and paste its redacted `doctor.json` (note: raw `gemini-task-acp doctor --json` is NOT redacted). `gemini-task-acp doctor` is strictly read-only and does not accept `--check-decrypt` or `--bundle`. -->
 
 ## Client Info
 

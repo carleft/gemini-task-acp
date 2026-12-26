@@ -37,7 +37,10 @@ T3_IDENTIFIER_RE = re.compile(
 )
 
 DELETE_ON_CLOSE_EMPTY_DEFAULT_RE = re.compile(
-    r"guard\s+let\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*cleaned\(\s*environment\[deleteOnCloseKey\]\s*\)\s+else\s*\{\s*return\s+\.off\b",
+    r"func\s+deleteOnClosePolicy\b[\s\S]{0,600}?"
+    r"cleaned\(environment\[deleteOnCloseKey\]\)[\s\S]{0,300}?"
+    r"UserConfig[\s\S]{0,120}?\.deleteOnClose[\s\S]{0,120}?"
+    r"else\s*\{\s*return\s+\.off\b",
     re.MULTILINE,
 )
 DELETE_ON_CLOSE_UNKNOWN_DEFAULT_RE = re.compile(

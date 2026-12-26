@@ -490,40 +490,18 @@ final class BugreportAndDriftTests {
         XCTAssertFalse(doctorText.contains("Jane Doe"), doctorText)
         XCTAssertFalse(doctorText.contains("TEAM123"), doctorText)
 
-        // Hermetic `doctor --bundle <path> --check-decrypt --json` with failing decrypt still writes bundle (exit 0, checkDecryptOk=false).
+        // Pure `doctor` rejects removed `--bundle` flag with exit code 2 without creating a file.
         let aliasZip = root.appendingPathComponent("from-doctor.zip")
-        var aliasOut = Data()
-        let failingDecrypt = DecryptCheckReport(
-            ok: false,
-            mode: "db",
-            alias: "alias_real_user",
-            storePath: "/Users/alice/ChatInfo2.store",
-            keystoreState: "failed",
-            loadedKeyVersions: [],
-            pk: nil,
-            messageIndex: nil,
-            keyVersion: nil,
-            cipherBytes: nil,
-            plainBytes: nil,
-            textChars: nil,
-            activityBlockCount: nil,
-            topLevelVarints: [:],
-            error: "Keychain access denied"
-        )
         let aliasCode = DoctorCommand.run(
-            ["--bundle", aliasZip.path, "--check-decrypt", "--json"],
+            ["--bundle", aliasZip.path, "--json"],
             healthProvider: { Self.sampleReport(home: "/Users/alice") },
-            decryptCheckProvider: { failingDecrypt },
             environment: hermeticEnv,
             homeDirectory: "/Users/alice",
             locale: .en,
-            writeStdout: { aliasOut.append($0) }
+            writeStdout: { _ in }
         )
-        XCTAssertEqual(aliasCode, 0)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: aliasZip.path))
-        let aliasJSON = try JSONSerialization.jsonObject(with: aliasOut) as? [String: Any]
-        XCTAssertEqual(aliasJSON?["ok"] as? Bool, true)
-        XCTAssertEqual(aliasJSON?["checkDecryptOk"] as? Bool, false)
+        XCTAssertEqual(aliasCode, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: aliasZip.path))
     }
 
     func testBugreportRejectsSymlinksOverwritesAndInvalidArguments() throws {
@@ -566,7 +544,6 @@ final class BugreportAndDriftTests {
             DoctorCommand.run(
                 ["--bundle="],
                 healthProvider: { EnvironmentReport() },
-                decryptCheckProvider: { Self.sampleDecryptReport() },
                 environment: env,
                 writeStdout: { _ in }
             ),
@@ -576,7 +553,6 @@ final class BugreportAndDriftTests {
             DoctorCommand.run(
                 ["--bundle", "   "],
                 healthProvider: { EnvironmentReport() },
-                decryptCheckProvider: { Self.sampleDecryptReport() },
                 environment: env,
                 writeStdout: { _ in }
             ),

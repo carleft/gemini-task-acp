@@ -1188,16 +1188,6 @@ final class ChatHistoryCleanupTests {
                 r.storeReadable = true
                 return r
             },
-            decryptCheckProvider: {
-                DecryptCheckReport(
-                    ok: true,
-                    mode: "db",
-                    storePath: "",
-                    keystoreState: "ok",
-                    loadedKeyVersions: [],
-                    topLevelVarints: [:]
-                )
-            },
             sessionCleanupProvider: { cleanup },
             writeStdout: { stdout.append($0) }
         )

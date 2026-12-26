@@ -57,25 +57,18 @@ enum DBTurnCoordinator {
         override: TimeInterval? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> TimeInterval {
+        _ = environment
         if let override, override > 0 { return override }
-        return envTimeout("GEMINI_TASK_ACP_NO_USER_ROW_TIMEOUT", environment: environment)
-            ?? defaultNoUserRowTimeout
+        return defaultNoUserRowTimeout
     }
 
     static func resolvedNoAssistantRowTimeout(
         override: TimeInterval? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> TimeInterval {
+        _ = environment
         if let override, override > 0 { return override }
-        return envTimeout("GEMINI_TASK_ACP_NO_ASSISTANT_ROW_TIMEOUT", environment: environment)
-            ?? defaultNoAssistantRowTimeout
-    }
-
-    private static func envTimeout(_ key: String, environment: [String: String]) -> TimeInterval? {
-        guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let seconds = TimeInterval(raw),
-              seconds > 0 else { return nil }
-        return seconds
+        return defaultNoAssistantRowTimeout
     }
 
     static func observation(

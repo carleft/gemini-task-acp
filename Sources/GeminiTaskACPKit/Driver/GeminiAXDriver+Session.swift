@@ -181,11 +181,32 @@ extension LiveGeminiAXDriver {
         return GeminiAppVersionInfo.readFromAppBundle(at: resolved)
     }
 
+    static func mapKeychainReadiness(_ error: KeystoreError) -> KeychainReadinessReport {
+        switch error {
+        case .interactionNotAllowed:
+            return KeychainReadinessReport(state: "unauthorized", error: error.description)
+        case .itemNotFound:
+            return KeychainReadinessReport(state: "missing", error: error.description)
+        case .keychainDenied:
+            return KeychainReadinessReport(state: "denied", error: error.description)
+        default:
+            return KeychainReadinessReport(state: "error", error: error.description)
+        }
+    }
+
     func healthImpl() -> EnvironmentReport {
         let location = AccountResolver.resolveStore()
         let authStatus = AccountResolver.authStatus()
         var report = EnvironmentReport()
         report.accessibilityTrusted = AXIsProcessTrusted()
+        let stateDir = sessions?.directory ?? RuntimeConfig.stateDirectory()
+        if let axResult = AccessibilityPromptRequestStore(directory: stateDir).readResult() {
+            report.hostAccessibility = HostAccessibilitySnapshot(
+                trusted: axResult.trusted,
+                promptRequested: axResult.promptRequested,
+                updatedAt: axResult.updatedAt
+            )
+        }
         let geminiURL = GeminiAX.runningApplication()?.bundleURL ?? GeminiAX.resolvedAppURL()
         report.geminiInstalled = FileManager.default.fileExists(atPath: geminiURL.path)
         if report.geminiInstalled,
@@ -195,6 +216,16 @@ extension LiveGeminiAXDriver {
         }
         report.screenLocked = isScreenLocked()
         report.displayAsleep = isDisplayAsleep()
+        if report.screenLocked {
+            report.keychain = KeychainReadinessReport(state: "locked")
+        } else {
+            switch keystore.probeLoad(allowInteraction: false) {
+            case .success(let versions):
+                report.keychain = KeychainReadinessReport(state: "authorized", loadedKeyVersions: versions)
+            case .failure(let error):
+                report.keychain = Self.mapKeychainReadiness(error)
+            }
+        }
         report.binarySignature = CodeSignatureProbe.currentProcess()
         report.axLockStatus = axProcessLock.inspectStatus()
         report.alias = location.alias
