@@ -5,6 +5,11 @@ This directory holds the long-lived documentation that maintainers and contribut
 - [`AGENTS.md`](../AGENTS.md): project scope, 8-layer dependency DAG, design red lines, where changes go, and pre-delivery verification.
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md): local development, commit conventions, PR requirements, and release maintenance.
 
+## Setup and troubleshooting
+
+- [English setup guide](setup.md)
+- [简体中文手动接入与权限排查](setup.zh-CN.md)
+
 ## Maintainer Documentation
 
 | Document | Content | When to read |
