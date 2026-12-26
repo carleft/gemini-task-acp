@@ -232,6 +232,10 @@ Precedence follows standard POSIX/gettext rules (`LC_ALL` > `LC_MESSAGES` > `LAN
 | **Reply stuck or empty** | Inspect `~/.config/gemini-task-acp/last-turn.log` (metadata only), run `gemini-task-acp doctor`, and if Keychain is not authorized re-run `gemini-task-acp setup` from an interactive terminal. For issue attachments, maintainers can collect a redacted bundle via `gemini-task-acp bugreport`. |
 | **Gatekeeper warning for a downloaded archive** | Prefer `npm i -g gemini-task-acp` over a browser-downloaded unnotarized archive. |
 
+## Daily CI
+
+Run `bash scripts/ci.sh` on macOS to check the committed HEAD in an isolated directory. Trusted owner pushes to open PRs and the default branch run on [local-ci](https://github.com/carleft/local-ci) and report **local-ci / test** to GitHub. GitHub Actions handles releases. See [CI operations and troubleshooting](https://github.com/carleft/gemini-task-acp/blob/main/docs/ci.md).
+
 <a id="development-and-license"></a>
 ## Development and license
 

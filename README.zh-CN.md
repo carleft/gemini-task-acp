@@ -232,6 +232,10 @@ defaults write com.google.GeminiMacOS AppleLanguages -array en
 | **回复卡住或为空** | 查看 `~/.config/gemini-task-acp/last-turn.log`（仅元数据）并运行 `gemini-task-acp doctor`；若钥匙串未授权，请在交互式终端重新运行 `gemini-task-acp setup`。提交 Issue 时，维护者可通过 `gemini-task-acp bugreport` 收集脱敏诊断包。 |
 | **下载归档触发 Gatekeeper 警告** | 优先通过 `npm i -g gemini-task-acp` 安装，避免使用浏览器下载的未公证归档。 |
 
+## 日常 CI
+
+在 macOS 上运行 `bash scripts/ci.sh`，即可在独立目录验证已提交的 HEAD。仓库所有者向符合信任条件的开放 PR 或默认分支推送后，[local-ci](https://github.com/carleft/local-ci) 会自动执行检查，并向 GitHub 回传 **local-ci / test**。发布流程仍由 GitHub Actions 执行。详见 [CI 运行与排障指南](https://github.com/carleft/gemini-task-acp/blob/main/docs/ci.md)。
+
 <a id="development-and-license"></a>
 ## 开发与许可
 

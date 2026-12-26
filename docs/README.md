@@ -9,6 +9,7 @@ This directory holds the long-lived documentation that maintainers and contribut
 
 | Document | Content | When to read |
 | --- | --- | --- |
+| [`ci.md`](ci.md) | Daily macOS checks, owner trust, launchd and recovery | When changing CI or investigating a missing status |
 | [`configuration.md`](configuration.md) | Full environment variable reference, T3 adapter detection, and defaults | When tuning timeouts, deletion policies, logging/tracing, paths, or local signing |
 | [`architecture.md`](architecture.md) | Current architecture: 8-layer responsibilities, turn data flow, concurrency and error handling, log boundaries, session close/deletion, and key invariants | When first changing code, adjusting layering, or debugging turn issues |
 | [`decisions.md`](decisions.md) | Record of key design decisions and trade-offs (why it is designed this way) | When you want to change existing behavior or question a constraint |

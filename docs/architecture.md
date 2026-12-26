@@ -105,12 +105,14 @@ Additional boundaries:
 
 ## 7. Tests and Design Guards
 
+[Daily CI](ci.md) runs `scripts/ci.sh` on a temporary archive of HEAD. It invokes `make test` once, followed by packaging and T3 wrapper tests and the universal npm installation smoke test. Release automation remains separate.
+
 `make test` runs in the following order ([Makefile](../Makefile)):
 
 1. **`python3 scripts/check_architecture_dag.py`**: Statically verifies the 8-layer `ALLOWED_DEPS` one-way dependency allowlist.
 2. **`python3 scripts/check_design_guards.py`**: Statically verifies 6 design guards (single `sqlite3_open*` entrypoint with read-only flags, zero network APIs, no bare `print(`, no T3-specific identifiers outside `Adapters/`, `deleteOnClosePolicy` defaulting to `.off`, and no package/dependency manifests at the repo root for the `swiftc`-only build).
 3. **Incremental debug builds**: Builds `.build/gemini-task-acp-tests` and `.build/gemini-task-acp-debug` with `swiftc -c -incremental -enable-batch-mode -j <ncpu>` using per-target output-file maps (`scripts/gen_output_file_map.py`) and a separate link step. The optimized `.build/gemini-task-acp` is built and signed only by `make sign` / `make restart`.
-4. **Parallel tests**: Runs `python3 scripts/run_unit_shards.py --binary .build/gemini-task-acp-tests` (discovers the 33 unit suites via `--list` and runs each in its own subprocess, longest-first, with a bounded worker pool) and `python3 scripts/test_acp_mock.py --binary .build/gemini-task-acp-debug` (ACP v1 protocol regression suite backed by `MockAgentDriver`, whose CLI-help, protocol, T3-client, and generic-client scenarios run concurrently under a 90-second script timeout) concurrently; `make test` fails if either fails. `make test-suite SUITE=<name>` runs selected unit suites directly for local debugging.
+4. **Parallel tests**: Runs `python3 scripts/run_unit_shards.py --binary .build/gemini-task-acp-tests` (discovers the unit suites via `--list` and runs each in its own subprocess, longest-first, with a bounded worker pool) and `python3 scripts/test_acp_mock.py --binary .build/gemini-task-acp-debug` (ACP v1 protocol regression suite backed by `MockAgentDriver`, whose CLI-help, protocol, T3-client, and generic-client scenarios run concurrently under a 90-second script timeout) concurrently; `make test` fails if either fails. `make test-suite SUITE=<name>` runs selected unit suites directly for local debugging.
 
 ## 8. Session Lifecycle and `gc-chats`
 
