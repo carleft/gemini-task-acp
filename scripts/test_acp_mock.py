@@ -7,6 +7,7 @@ import os
 import plistlib
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -165,11 +166,14 @@ def kill_active_servers():
             pass
 
 
-def run_cli(binary, args, timeout=10):
+def run_cli(binary, args, timeout=10, extra_env=None, cmd_prefix=None):
     env = os.environ.copy()
     env["GEMINI_TASK_ACP_BRIDGE_LOG"] = "off"
+    if extra_env:
+        env.update(extra_env)
+    cmd = (list(cmd_prefix) if cmd_prefix else [binary]) + list(args)
     proc = subprocess.Popen(
-        [binary] + list(args),
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
@@ -514,21 +518,34 @@ def main(argv=None):
 
 
 def run_cli_help_check(binary):
-    help_run = run_cli(binary, ["--help"])
+    wrapper = os.path.join(ROOT, "packaging", "npm", "bin", "gemini-task-acp.js")
+    use_wrapper = os.path.isfile(wrapper) and shutil.which("node") is not None
+    if use_wrapper:
+        help_prefix = ["node", wrapper]
+        help_env = {"GEMINI_TASK_ACP_BIN": binary}
+        expected_cmds = ("gemini-task-acp", "setup", "uninstall", "config", "doctor", "help", "--version", "--help")
+    else:
+        help_prefix = [binary]
+        help_env = None
+        expected_cmds = ("gemini-task-acp", "config", "doctor", "help", "--version", "--help")
+
+    help_run = run_cli(binary, ["--help"], extra_env=help_env, cmd_prefix=help_prefix)
     check(help_run.returncode == 0, f"--help exit={help_run.returncode}: {help_run.stderr}")
-    for expected in ("gemini-task-acp", "doctor", "gc-chats", "--version", "--help"):
+    for expected in expected_cmds:
         check(expected in help_run.stdout, f"--help missing {expected!r}: {help_run.stdout!r}")
-    for hidden in ("probe-db", "--mock"):
+    for hidden in ("bugreport", "gc-chats", "probe-db", "--mock", "authorize-keychain"):
         check(hidden not in help_run.stdout, f"--help should hide {hidden!r}: {help_run.stdout!r}")
     check(
         re.search(r"(?:^|\s)acp(?:\s|$)", help_run.stdout) is None,
         f"--help should hide 'acp' alias: {help_run.stdout!r}",
     )
-    acp_run = run_cli(binary, ["acp"])
-    check(acp_run.returncode == 2, f"removed 'acp' command exit={acp_run.returncode}")
-    unknown_run = run_cli(binary, ["bogus-command"])
-    check(unknown_run.returncode == 2, f"unknown command exit={unknown_run.returncode}")
-    for flag in ("--version", "-V"):
+    help_sub = run_cli(binary, ["help"], extra_env=help_env, cmd_prefix=help_prefix)
+    check(help_sub.returncode == 0, f"help exit={help_sub.returncode}: {help_sub.stderr}")
+    check(help_sub.stdout == help_run.stdout, f"help != --help: {help_sub.stdout!r} vs {help_run.stdout!r}")
+    for rejected in (["help", "doctor"], ["help", "setup"], ["help", "gc-chats"], ["version"], ["acp"], ["bogus-command"]):
+        run_res = run_cli(binary, rejected)
+        check(run_res.returncode == 2, f"{rejected} exit={run_res.returncode}")
+    for flag in ("--version", "-V", "-v"):
         version_run = run_cli(binary, [flag])
         check(
             version_run.returncode == 0 and version_run.stdout.startswith("gemini-task-acp "),
@@ -538,10 +555,33 @@ def run_cli_help_check(binary):
     check(doctor_help.returncode == 0, f"doctor --help exit={doctor_help.returncode}: {doctor_help.stderr}")
     check("doctor" in doctor_help.stdout, f"doctor --help missing 'doctor': {doctor_help.stdout!r}")
     check("Commands:" not in doctor_help.stdout and "Usage:\n" not in doctor_help.stdout, f"doctor --help printed top-level help: {doctor_help.stdout!r}")
-    gc_help = run_cli(binary, ["gc-chats", "--help"])
-    check(gc_help.returncode == 0, f"gc-chats --help exit={gc_help.returncode}: {gc_help.stderr}")
-    check("gc-chats" in gc_help.stdout, f"gc-chats --help missing 'gc-chats': {gc_help.stdout!r}")
-    check("Commands:" not in gc_help.stdout and "Usage:\n" not in gc_help.stdout, f"gc-chats --help printed top-level help: {gc_help.stdout!r}")
+    for legacy in (["doctor", "--check-decrypt"], ["doctor", "--bundle"]):
+        legacy_run = run_cli(binary, legacy)
+        check(legacy_run.returncode == 2, f"{legacy} exit={legacy_run.returncode}")
+    config_help = run_cli(binary, ["config", "--help"])
+    check(config_help.returncode == 0, f"config --help exit={config_help.returncode}: {config_help.stderr}")
+    check("config" in config_help.stdout, f"config --help missing 'config': {config_help.stdout!r}")
+    for unlisted in ("gc-chats", "bugreport", "authorize-keychain"):
+        unlisted_help = run_cli(binary, [unlisted, "--help"])
+        check(unlisted_help.returncode == 0, f"{unlisted} --help exit={unlisted_help.returncode}: {unlisted_help.stderr}")
+        check(unlisted in unlisted_help.stdout, f"{unlisted} --help missing {unlisted!r}: {unlisted_help.stdout!r}")
+        check("Commands:" not in unlisted_help.stdout and "Usage:\n" not in unlisted_help.stdout, f"{unlisted} --help printed top-level help: {unlisted_help.stdout!r}")
+    with tempfile.TemporaryDirectory(prefix="gemini-task-acp-cfg-") as cfg_state:
+        cfg_env = {
+            "GEMINI_TASK_ACP_STATE_DIR": cfg_state,
+            "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "",
+            "GEMINI_TASK_ACP_AUTO_WAKE": "",
+        }
+        cfg_all = run_cli(binary, ["config"], extra_env=cfg_env)
+        check(cfg_all.returncode == 0, f"config exit={cfg_all.returncode}: {cfg_all.stderr}")
+        for key in ("delete-on-close", "auto-wake"):
+            check(key in cfg_all.stdout, f"config missing {key!r}: {cfg_all.stdout!r}")
+        for removed in ("prompt-mode", "models", "trace-content"):
+            check(removed not in cfg_all.stdout, f"config should omit {removed!r}: {cfg_all.stdout!r}")
+        cfg_get = run_cli(binary, ["config", "delete-on-close"], extra_env=cfg_env)
+        check(cfg_get.returncode == 0 and cfg_get.stdout.strip() == "off", f"config delete-on-close unexpected: {cfg_get.stdout!r} err={cfg_get.stderr!r}")
+        cfg_bad = run_cli(binary, ["config", "bogus"], extra_env=cfg_env)
+        check(cfg_bad.returncode == 2, f"config bogus exit={cfg_bad.returncode}")
 
 
 def run_protocol(server, authorized):

@@ -3,7 +3,7 @@
 ## Privacy When Filing Issues
 
 - **Do not paste chat content, prompts, or decrypted replies** in public issues or pull requests.
-- **Do not enable `TurnTrace` content logging** (`GEMINI_TASK_ACP_TRACE_CONTENT=1` or `trace-content.enabled`) when capturing logs to share publicly. Default `last-turn.log` and `doctor` / `doctor --check-decrypt` output metadata only, with no decrypted message text.
+- **Do not enable `TurnTrace` content logging** (`GEMINI_TASK_ACP_TRACE_CONTENT=1` or `trace-content.enabled`) when capturing logs to share publicly. Default `last-turn.log` and `doctor` output metadata only, with no decrypted message text.
 - Redact local usernames, workspace paths, tokens, and Keychain details before posting diagnostics.
 
 ## Reporting a Vulnerability

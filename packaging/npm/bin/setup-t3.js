@@ -38,68 +38,47 @@ const {
   readResult: readAccessibilityResult,
   waitForAck: waitForAccessibilityAck,
   cleanupOwnRequest: cleanupOwnAccessibilityRequest,
-  cleanupAckFiles: cleanupAccessibilityAckFiles,
   inspectLauncherSignature,
   printAccessibilityResult,
-  validateResetIdentifier,
-  runAccessibilityReset,
 } = require("./setup-accessibility.js");
 
 const DEFAULT_DISPLAY_NAME = "Gemini";
-const MODES = ["auto", "rpc", "file"];
 const AUTH_LABEL = "setup-t3";
 const DOCTOR_CHECK_TIMEOUT_MS = 8000;
+const KEYCHAIN_CHECK_TIMEOUT_MS = 120000;
 const OVERRIDE_GEMINI_ENGLISH_CMD =
   "defaults write com.google.GeminiMacOS AppleLanguages -array en";
 
 const USAGE = `Configure the gemini-task-acp provider in T3 Code.
 
 Usage:
-  gemini-task-acp setup t3 [options]
+  gemini-task-acp setup [--dry-run]
 
 Options:
-  --base-dir DIR        T3 data directory (default: "$T3CODE_HOME" or "$HOME/.t3")
-  --port PORT           T3 local server port, 1..65535 (default: "$T3_PORT" or 3773)
-  --timeout SECONDS     Seconds to wait for the ACP probe (default: 25)
-  --instance-id ID      Provider instance key (default: "gemini")
-  --display-name NAME   Provider label; default "Gemini" for a new instance,
-                        existing displayName is preserved on update
-  --command-path PATH   Path to gemini-task-acp (default: resolved via "which",
-                        falls back to "gemini-task-acp" with a warning)
-  --mode auto|rpc|file  How to apply the settings (default: auto)
-  --no-restart          In rpc mode, do not toggle an already-enabled instance
-                        off/on (skips the restart toggle and ACP re-probe)
-  --no-check            Skip the post-setup read-only "doctor --json" check
-  --dry-run             Show the chosen mode, restart decision and sanitized
-                        instance JSON without writing files or issuing tokens
-  --reset-accessibility ID
-                        Explicitly run "tccutil reset Accessibility ID" after an
-                        interactive y/N confirmation (TTY only; never automatic)
-  --reset-accessibility-all
-                        Explicitly run "tccutil reset Accessibility" after typing
-                        RESET ALL (TTY only; never automatic)
-  -h, --help            Show this help
+  --dry-run   Show the chosen mode, restart decision and sanitized instance JSON
+              without writing files or issuing tokens
+  -h, --help  Show this help
+
+Environment:
+  T3CODE_HOME  T3 data directory (default: "$HOME/.t3")
+  T3_PORT      T3 local server port, 1..65535 (default: 3773)
 
 Modes:
-  auto   Use rpc when T3 is reachable with Node 22+ and the t3 CLI; use file
-         when T3 is not running.
-  rpc    Update the running T3 server over its local WebSocket RPC. Toggles
-         off/on to restart when the instance was already enabled, verifies
-         settings.json, then waits for the ACP probe to report Success.
-  file   Edit userdata/settings.json atomically while T3 is stopped.
+  Automatically uses rpc when T3 is reachable with Node 22+ and the t3 CLI
+  (restarting an already-enabled instance and waiting for the ACP probe);
+  otherwise edits userdata/settings.json atomically while T3 is stopped.
 
 Accessibility:
-  macOS attributes Accessibility to the responsible process, which is the T3
-  launcher (not gemini-task-acp). When setup will start or restart the provider
-  (or in file mode, for the next T3 launch), it writes a short-lived one-shot
-  request under the state directory. The T3-launched gemini-task-acp process
-  verifies its ancestor chain and asks macOS for the prompt under T3's
-  responsible process. Non-interactive runs never write a request. Normal setup
-  never resets TCC; --reset-accessibility / --reset-accessibility-all are
-  explicit opt-ins that require an interactive terminal.
+  macOS attributes Accessibility to the responsible process (the T3 launcher).
+  In an interactive terminal, setup writes a short-lived one-shot request so
+  the T3-launched provider asks macOS for the prompt under T3.
 
-After setup, allow Keychain access for "Gemini Keys" / the "Gemini Safe Storage"
-prompt, and enable the T3 entry in System Settings > Privacy & Security >
+Keychain:
+  In an interactive terminal (outside CI), setup requests Keychain access
+  when ChatInfo2.store is readable and Keychain access is not yet authorized.
+  Choose Always Allow on the "Gemini Safe Storage" prompt.
+
+After setup, enable the T3 entry in System Settings > Privacy & Security >
 Accessibility.`;
 
 class UsageError extends Error {}
@@ -116,16 +95,13 @@ function parsePort(raw, source) {
   return value;
 }
 
-function parseTimeout(raw, source) {
-  const value = Number(raw);
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new UsageError(`${source} must be a positive number (got ${JSON.stringify(raw)})`);
-  }
-  return value;
-}
-
 function isInteractiveTty() {
   return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
+
+function isCiEnvironment(env) {
+  const raw = env && typeof env.CI === "string" ? env.CI.trim().toLowerCase() : "";
+  return raw !== "" && raw !== "false" && raw !== "0";
 }
 
 function resolveLauncherPath(baseDir) {
@@ -139,119 +115,34 @@ function parseArgs(argv, env) {
     timeout: DEFAULT_TIMEOUT_SECONDS,
     instanceId: DEFAULT_INSTANCE_ID,
     displayName: DEFAULT_DISPLAY_NAME,
-    displayNameExplicit: false,
-    commandPath: null,
-    mode: "auto",
-    noRestart: false,
-    noCheck: false,
     dryRun: false,
-    resetAccessibility: null,
-    resetAccessibilityAll: false,
     help: false,
   };
   const envPort = (env.T3_PORT || "").trim();
   if (envPort) opts.port = parsePort(envPort, "T3_PORT");
 
-  const args = argv.slice();
-  for (let i = 0; i < args.length; i++) {
-    let arg = args[i];
-    let inlineValue;
-    if (arg.startsWith("--") && arg.includes("=")) {
-      const eq = arg.indexOf("=");
-      inlineValue = arg.slice(eq + 1);
-      arg = arg.slice(0, eq);
-    }
-    const take = () => {
-      if (inlineValue !== undefined) return inlineValue;
-      const value = args[++i];
-      if (value === undefined || value.startsWith("--")) {
-        throw new UsageError(`${arg} requires a value`);
-      }
-      return value;
-    };
-    const noInline = () => {
-      if (inlineValue !== undefined) throw new UsageError(`${arg} does not take a value`);
-    };
+  for (const arg of argv) {
     switch (arg) {
       case "-h":
       case "--help":
         opts.help = true;
         return opts;
-      case "--base-dir":
-        opts.baseDir = take();
-        break;
-      case "--port":
-        opts.port = parsePort(take(), "--port");
-        break;
-      case "--timeout":
-        opts.timeout = parseTimeout(take(), "--timeout");
-        break;
-      case "--instance-id":
-        opts.instanceId = take();
-        break;
-      case "--display-name":
-        opts.displayName = take();
-        opts.displayNameExplicit = true;
-        break;
-      case "--command-path":
-        opts.commandPath = take();
-        break;
-      case "--mode":
-        opts.mode = take();
-        if (!MODES.includes(opts.mode)) {
-          throw new UsageError(`--mode must be one of auto, rpc, file (got ${JSON.stringify(opts.mode)})`);
-        }
-        break;
-      case "--no-restart":
-        noInline();
-        opts.noRestart = true;
-        break;
-      case "--no-check":
-        noInline();
-        opts.noCheck = true;
-        break;
       case "--dry-run":
-        noInline();
         opts.dryRun = true;
-        break;
-      case "--reset-accessibility":
-        opts.resetAccessibility = take();
-        if (!validateResetIdentifier(opts.resetAccessibility)) {
-          throw new UsageError(
-            `--reset-accessibility requires a valid identifier (letters, digits, dot, underscore, hyphen; got ${JSON.stringify(
-              opts.resetAccessibility
-            )})`
-          );
-        }
-        break;
-      case "--reset-accessibility-all":
-        noInline();
-        opts.resetAccessibilityAll = true;
         break;
       default:
         throw new UsageError(
-          arg.startsWith("-") ? `Unknown argument: ${arg}` : `Unexpected argument: ${arg}`
+          arg.startsWith("-") ? `Unknown option: ${arg}` : `Unexpected argument: ${arg}`
         );
     }
   }
-  if (!opts.baseDir || !opts.baseDir.trim()) throw new UsageError("--base-dir must not be empty");
-  if (!opts.instanceId || !opts.instanceId.trim()) throw new UsageError("--instance-id must not be empty");
-  if (opts.displayNameExplicit && !opts.displayName.trim()) {
-    throw new UsageError("--display-name must not be empty");
-  }
-  if (opts.commandPath !== null && !opts.commandPath.trim()) {
-    throw new UsageError("--command-path must not be empty");
-  }
-  if (opts.resetAccessibility !== null && opts.resetAccessibilityAll) {
-    throw new UsageError(
-      "--reset-accessibility and --reset-accessibility-all are mutually exclusive"
-    );
+  if (!opts.baseDir || !opts.baseDir.trim()) {
+    throw new UsageError("T3CODE_HOME must not be empty");
   }
   return opts;
 }
 
-function resolveCommandPath(flagValue) {
-  if (flagValue !== null) return { commandPath: flagValue, warning: null };
+function resolveCommandPath() {
   try {
     const found = execFileSync("which", ["gemini-task-acp"], {
       encoding: "utf8",
@@ -262,8 +153,7 @@ function resolveCommandPath(flagValue) {
   return {
     commandPath: DEFAULT_AGENT_ID,
     warning:
-      'warning: gemini-task-acp was not found on PATH; using "gemini-task-acp" as config.commandPath ' +
-      "(pass --command-path to set the full path).",
+      'warning: gemini-task-acp was not found on PATH; using "gemini-task-acp" as config.commandPath.',
   };
 }
 
@@ -313,8 +203,7 @@ function buildInstance(existing, opts, commandPath) {
     if (!isPlainObject(existing) || driver !== "acpRegistry" || source !== "local") {
       throw new Error(
         `provider instance "${opts.instanceId}" already exists with driver ${JSON.stringify(driver)} ` +
-          `and config.source ${JSON.stringify(source)}; refusing to overwrite it. ` +
-          "Pass a different --instance-id."
+          `and config.source ${JSON.stringify(source)}; refusing to overwrite it.`
       );
     }
     if (!isGeminiTaskAcpInstance(existing)) {
@@ -323,7 +212,7 @@ function buildInstance(existing, opts, commandPath) {
       throw new Error(
         `provider instance "${opts.instanceId}" already exists as an unrelated local acpRegistry ` +
           `provider (agentId ${JSON.stringify(agentId)}, commandPath ${JSON.stringify(existingCommandPath)}); ` +
-          "refusing to overwrite it. Pass a different --instance-id."
+          "refusing to overwrite it."
       );
     }
     const merged = deepClone(existing);
@@ -344,7 +233,6 @@ function buildInstance(existing, opts, commandPath) {
       );
     }
     merged.config.commandPath = commandPath;
-    if (opts.displayNameExplicit) merged.displayName = opts.displayName;
     return merged;
   }
   return {
@@ -383,30 +271,6 @@ function sanitizeInstance(instance) {
 }
 
 function chooseMode(opts, { portOpen, hasWebSocket, t3 }) {
-  if (opts.mode === "rpc") {
-    if (!hasWebSocket) {
-      throw new Error(
-        `rpc mode requires Node.js 22+ with global WebSocket (current: ${process.version}); ` +
-          "upgrade Node.js, or quit T3 Code and rerun with --mode file."
-      );
-    }
-    if (!t3) {
-      throw new Error(
-        "rpc mode requires the t3 CLI (checked " +
-          `${path.join(opts.baseDir, "runtime", "service-state.json")}, "which t3", and ~/.local/bin/t3).`
-      );
-    }
-    return "rpc";
-  }
-  if (opts.mode === "file") {
-    if (portOpen) {
-      throw new Error(
-        `T3 Code appears to be running on 127.0.0.1:${opts.port}; refusing to edit settings.json while ` +
-          "T3 is running. Quit T3 Code and rerun, or use --mode rpc (requires Node.js 22+ and the t3 CLI)."
-      );
-    }
-    return "file";
-  }
   if (!portOpen) return "file";
   const reasons = [];
   if (!hasWebSocket) {
@@ -494,10 +358,10 @@ function printFirstRunReminder() {
     `  - Accessibility: T3 Code (the launcher that spawns gemini-task-acp) needs its own grant in ${SETTINGS_PANE_PATH}; this terminal's grant is separate.`
   );
   console.log(
-    '  - Keychain: allow "Gemini Keys" / the "Gemini Safe Storage" prompt with Always Allow.'
+    '  - Keychain: allow "Gemini Keys" / the "Gemini Safe Storage" prompt with Always Allow (rerun `gemini-task-acp setup` from an interactive terminal).'
   );
   console.log(
-    "  - Verify: run `gemini-task-acp doctor` and `gemini-task-acp doctor --check-decrypt`."
+    "  - Verify: run `gemini-task-acp doctor` (read-only status check)."
   );
 }
 
@@ -509,16 +373,17 @@ function resolveDoctorCandidates(opts, commandPath, env) {
   const vendorBin = path.join(__dirname, "..", "vendor", "gemini-task-acp");
   const usableVendor = isExecutableFile(vendorBin) ? vendorBin : null;
   // Only inspect commandPath on disk when it contains a path separator; bare names
-  // resolve via PATH, not process.cwd().
+  // resolve via PATH, not process.cwd(). Never pick npx or npx cache paths.
   const usableCommandPath =
     typeof commandPath === "string" &&
     commandPath.includes(path.sep) &&
     !isNpxCommandPath(commandPath) &&
+    !commandPath.includes(`${path.sep}_npx${path.sep}`) &&
     isExecutableFile(commandPath)
       ? commandPath
       : null;
-  const ordered =
-    opts.commandPath !== null ? [usableCommandPath, usableVendor] : [usableVendor, usableCommandPath];
+  // Priority: GEMINI_TASK_ACP_BIN > local non-npx commandPath > bundled vendor binary.
+  const ordered = [usableCommandPath, usableVendor];
   const unique = [];
   for (const candidate of ordered) {
     if (candidate && !unique.includes(candidate)) unique.push(candidate);
@@ -584,7 +449,90 @@ function runReadOnlyDoctor(doctorBin, env, addCleanup) {
   });
 }
 
-function formatDoctorSummaryLines(report) {
+function runAuthorizeKeychain(doctorBin, env, addCleanup, timeoutMs = KEYCHAIN_CHECK_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let removeCleanup = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (removeCleanup) {
+        removeCleanup();
+        removeCleanup = null;
+      }
+      resolve(value);
+    };
+    // Keep normal env (do not force GEMINI_TASK_ACP_KEYCHAIN_INTERACTION=0).
+    const childEnv = { ...(env || process.env) };
+    let child;
+    try {
+      child = execFile(
+        doctorBin,
+        ["authorize-keychain", "--json"],
+        {
+          env: childEnv,
+          timeout: timeoutMs,
+          maxBuffer: 1024 * 1024,
+          encoding: "utf8",
+          windowsHide: true,
+        },
+        (err, stdout) => {
+          if (err && err.killed) {
+            finish({
+              timedOut: true,
+              keychainAuthorized: false,
+              decryptVerified: false,
+              keystoreState: "timeout",
+            });
+            return;
+          }
+          // Parse JSON even on exit code 1 (denied / error).
+          if (typeof stdout === "string" && stdout.trim()) {
+            try {
+              const parsed = JSON.parse(stdout);
+              if (isPlainObject(parsed) && typeof parsed.keychainAuthorized === "boolean") {
+                finish({
+                  ...parsed,
+                  timedOut: false,
+                });
+                return;
+              }
+            } catch {}
+          }
+          finish({
+            timedOut: false,
+            keychainAuthorized: false,
+            decryptVerified: false,
+            keystoreState: "error",
+            error:
+              err && err.message
+                ? err.message
+                : "Keychain authorization did not return valid JSON",
+          });
+        }
+      );
+    } catch (err) {
+      finish({
+        timedOut: false,
+        keychainAuthorized: false,
+        decryptVerified: false,
+        keystoreState: "error",
+        error: err && err.message ? err.message : String(err),
+      });
+      return;
+    }
+    if (addCleanup) {
+      removeCleanup = addCleanup(() => {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+      });
+    }
+  });
+}
+
+function formatDoctorSummaryLines(report, options = {}) {
+  const { keychainResult = null, keychainSkipped = null } = options;
   const lines = [];
 
   if (report.accessibilityTrusted === true) {
@@ -627,7 +575,7 @@ function formatDoctorSummaryLines(report) {
     lines.push("  [ok] Local DB: ChatInfo2.store readable");
   } else {
     lines.push(
-      "  [!!] Local DB: ChatInfo2.store not readable — open Gemini.app, sign in, and start a chat, then re-run doctor"
+      "  [!!] Local DB: ChatInfo2.store not readable — open Gemini.app, sign in, and start a chat, then re-run setup or doctor"
     );
   }
 
@@ -655,17 +603,58 @@ function formatDoctorSummaryLines(report) {
     );
   }
 
-  if (
-    report.ready === true &&
-    report.taskMode !== false &&
-    report.geminiUILanguageSupport !== "unsupported"
-  ) {
+  const keychainState =
+    isPlainObject(report.keychain) && typeof report.keychain.state === "string"
+      ? report.keychain.state
+      : null;
+  let keychainOk = false;
+
+  if (report.storeReadable !== true) {
     lines.push(
-      '  [next] Keychain (not probed here): run `gemini-task-acp doctor --check-decrypt` and choose Always Allow on "Gemini Safe Storage".'
+      "  [next] Keychain: skipped because ChatInfo2.store is not readable — open Gemini.app, sign in, and start a chat, then rerun `gemini-task-acp setup` from an interactive terminal."
+    );
+  } else if (keychainResult) {
+    if (keychainResult.timedOut) {
+      lines.push(
+        `  [!!] Keychain: authorization timed out after ${KEYCHAIN_CHECK_TIMEOUT_MS / 1000}s — rerun \`gemini-task-acp setup\` from an interactive terminal and choose Always Allow on "Gemini Safe Storage".`
+      );
+    } else if (keychainResult.keychainAuthorized === true) {
+      keychainOk = true;
+      const suffix = keychainResult.decryptVerified === true ? " (decrypt verified)" : "";
+      lines.push(`  [ok] Keychain: authorized${suffix}`);
+    } else {
+      const detail =
+        typeof keychainResult.error === "string" && keychainResult.error.trim()
+          ? ` (${keychainResult.error.trim()})`
+          : "";
+      lines.push(
+        `  [!!] Keychain: authorization denied or failed${detail} — rerun \`gemini-task-acp setup\` from an interactive terminal and choose Always Allow on "Gemini Safe Storage".`
+      );
+    }
+  } else if (keychainState === "authorized") {
+    keychainOk = true;
+    lines.push("  [ok] Keychain: already authorized");
+  } else if (keychainSkipped === "ci") {
+    lines.push(
+      '  [next] Keychain: not prompted in CI — rerun `gemini-task-acp setup` from an interactive terminal and choose Always Allow on "Gemini Safe Storage".'
     );
   } else {
     lines.push(
-      '  [next] Fix the item(s) above, then run `gemini-task-acp doctor` and `gemini-task-acp doctor --check-decrypt` (choose Always Allow on "Gemini Safe Storage").'
+      '  [next] Keychain: not prompted in non-interactive terminal — rerun `gemini-task-acp setup` from an interactive terminal and choose Always Allow on "Gemini Safe Storage".'
+    );
+  }
+
+  const allReady =
+    report.ready === true &&
+    report.taskMode !== false &&
+    report.geminiUILanguageSupport !== "unsupported";
+  if (!allReady) {
+    lines.push(
+      "  [next] Fix the item(s) above, then run `gemini-task-acp doctor` (read-only)."
+    );
+  } else if (!keychainOk) {
+    lines.push(
+      "  [next] Rerun `gemini-task-acp setup` from an interactive terminal to finish Keychain setup."
     );
   }
 
@@ -673,17 +662,40 @@ function formatDoctorSummaryLines(report) {
 }
 
 async function printPostSetupCheck(opts, commandPath, env, addCleanup) {
-  if (opts.noCheck) {
-    printFirstRunReminder();
-    return;
-  }
   const candidates = resolveDoctorCandidates(opts, commandPath, env);
   for (const doctorBin of candidates) {
     const report = await runReadOnlyDoctor(doctorBin, env, addCleanup);
     if (report) {
+      const interactive = isInteractiveTty();
+      const ci = isCiEnvironment(env);
+      const keychainState =
+        isPlainObject(report.keychain) && typeof report.keychain.state === "string"
+          ? report.keychain.state
+          : null;
+      const shouldAuthorizeKeychain =
+        interactive &&
+        !ci &&
+        !opts.dryRun &&
+        report.storeReadable === true &&
+        keychainState !== "authorized";
+
+      let keychainResult = null;
+      let keychainSkipped = null;
+      if (shouldAuthorizeKeychain) {
+        keychainResult = await runAuthorizeKeychain(doctorBin, env, addCleanup);
+      } else if (ci) {
+        keychainSkipped = "ci";
+      } else if (!interactive) {
+        keychainSkipped = "non-interactive";
+      }
+
       console.log("");
-      console.log("Quick readiness check (read-only):");
-      for (const line of formatDoctorSummaryLines(report)) {
+      console.log(
+        keychainResult !== null
+          ? "Quick readiness check:"
+          : "Quick readiness check (read-only):"
+      );
+      for (const line of formatDoctorSummaryLines(report, { keychainResult, keychainSkipped })) {
         console.log(line);
       }
       return;
@@ -697,28 +709,9 @@ async function printPostSetupCheck(opts, commandPath, env, addCleanup) {
 // ---------------------------------------------------------------------------
 
 async function execute(opts, env, addCleanup) {
-  const interactive = isInteractiveTty();
+  const interactive = isInteractiveTty() && !isCiEnvironment(env);
 
-  if (opts.resetAccessibility !== null || opts.resetAccessibilityAll) {
-    if (opts.dryRun) {
-      const summary = {
-        dryRun: true,
-        resetAccessibility: opts.resetAccessibilityAll
-          ? { mode: "all" }
-          : { mode: "single", identifier: opts.resetAccessibility },
-      };
-      console.log(JSON.stringify(summary, null, 2));
-      return 0;
-    }
-    const outcome = await runAccessibilityReset({
-      mode: opts.resetAccessibilityAll ? "all" : "single",
-      identifier: opts.resetAccessibility,
-      interactive,
-    });
-    return outcome.ok || outcome.cancelled ? 0 : 1;
-  }
-
-  const { commandPath, warning } = resolveCommandPath(opts.commandPath);
+  const { commandPath, warning } = resolveCommandPath();
   if (warning) console.error(warning);
 
   const settingsPath = path.join(opts.baseDir, "userdata", "settings.json");
@@ -736,7 +729,7 @@ async function execute(opts, env, addCleanup) {
   for (const id of duplicateIds) {
     console.error(
       `note: provider instance "${id}" already appears to configure gemini-task-acp; ` +
-        "continuing may leave a duplicate provider (pass --instance-id to pick which entry to update)."
+        "continuing may leave a duplicate provider."
     );
   }
 
@@ -746,7 +739,7 @@ async function execute(opts, env, addCleanup) {
   const mode = chooseMode(opts, { portOpen, hasWebSocket, t3 });
 
   const wasEnabled = hasExisting && isPlainObject(existing) && existing.enabled === true;
-  const shouldRestart = mode === "rpc" && wasEnabled && !opts.noRestart;
+  const shouldRestart = mode === "rpc" && wasEnabled;
 
   if (opts.dryRun) {
     const summary = {
@@ -789,7 +782,7 @@ async function execute(opts, env, addCleanup) {
       console.log("");
       console.log("Accessibility (T3-launched provider):");
       console.log(`  [!!] T3 launcher not found at ${launcherPath}.`);
-      console.log("  Start or install T3 Code first, then rerun `gemini-task-acp setup t3`.");
+      console.log("  Start or install T3 Code first, then rerun `gemini-task-acp setup`.");
       console.log(`  Enable T3 in ${SETTINGS_PANE_PATH}.`);
       return;
     }
@@ -816,7 +809,7 @@ async function execute(opts, env, addCleanup) {
       console.log("  [!!] Non-interactive terminal: no Accessibility request was written.");
       console.log(`  Enable the T3 entry in ${SETTINGS_PANE_PATH}.`);
       console.log(
-        "  Run `gemini-task-acp setup t3` from an interactive terminal to queue a request for the next T3 launch."
+        "  Run `gemini-task-acp setup` from an interactive terminal to queue a request for the next T3 launch."
       );
     } else if (!stateDir) {
       await printManualGuidance();
@@ -844,12 +837,6 @@ async function execute(opts, env, addCleanup) {
     }
     await printPostSetupCheck(opts, commandPath, env, addCleanup);
     return 0;
-  }
-
-  if (!portOpen) {
-    throw new Error(
-      `no T3 server is listening on 127.0.0.1:${opts.port}; start T3 Code first or rerun with --mode file.`
-    );
   }
 
   let traceOffset = 0;
@@ -884,7 +871,6 @@ async function execute(opts, env, addCleanup) {
   };
 
   const willSpawnProvider = !wasEnabled || shouldRestart;
-  const noRestartBlocked = wasEnabled && opts.noRestart;
   const stateDirMissing = interactive && launcherAvailable && willSpawnProvider && !stateDir;
   const shouldRequestAccessibility =
     interactive && launcherAvailable && willSpawnProvider && Boolean(stateDir);
@@ -926,36 +912,30 @@ async function execute(opts, env, addCleanup) {
     closeActiveWebSocket();
     revokeOnce();
 
-    const skipProbe = wasEnabled && opts.noRestart;
     let probe = null;
-    if (!skipProbe) {
-      try {
-        probe = await waitForProbeSuccess(tracePath, traceOffset, opts.timeout);
-      } catch (err) {
-        if (pendingRequest) {
-          // Print any already-available acknowledgement guidance before rethrowing the probe failure.
-          const available = readAccessibilityResult(stateDir, pendingRequest.nonce);
-          keepPendingRequest = true;
-          if (available) {
-            cleanupAccessibilityAckFiles({ stateDir, nonce: pendingRequest.nonce });
-          }
-          if (removeMarkerCleanup) {
-            removeMarkerCleanup();
-            removeMarkerCleanup = null;
-          }
-          if (available) {
-            await printAccessibilityResult({
-              launcherPath,
-              signature: loadSignature(),
-              result: available,
-              ackTimeoutMs: DEFAULT_ACK_TIMEOUT_MS,
-              interactive,
-              openBin,
-            });
-          }
+    try {
+      probe = await waitForProbeSuccess(tracePath, traceOffset, opts.timeout);
+    } catch (err) {
+      if (pendingRequest) {
+        // Print any already-available acknowledgement guidance before rethrowing the probe failure.
+        const available = readAccessibilityResult(stateDir, pendingRequest.nonce);
+        keepPendingRequest = true;
+        if (removeMarkerCleanup) {
+          removeMarkerCleanup();
+          removeMarkerCleanup = null;
         }
-        throw err;
+        if (available) {
+          await printAccessibilityResult({
+            launcherPath,
+            signature: loadSignature(),
+            result: available,
+            ackTimeoutMs: DEFAULT_ACK_TIMEOUT_MS,
+            interactive,
+            openBin,
+          });
+        }
       }
+      throw err;
     }
 
     if (pendingRequest) {
@@ -963,9 +943,6 @@ async function execute(opts, env, addCleanup) {
         stateDir,
         nonce: pendingRequest.nonce,
       });
-      if (ackResult.stage === "complete" || ackResult.stage === "claimed") {
-        cleanupAccessibilityAckFiles({ stateDir, nonce: pendingRequest.nonce });
-      }
       // Keep an unclaimed request for its TTL so a later T3 launch can consume it.
       keepPendingRequest = true;
       if (removeMarkerCleanup) {
@@ -990,14 +967,6 @@ async function execute(opts, env, addCleanup) {
       console.log("Accessibility (T3-launched provider):");
       console.log("  [!!] Non-interactive terminal: no Accessibility request was written.");
       console.log(`  Enable the T3 entry in ${SETTINGS_PANE_PATH}.`);
-    } else if (noRestartBlocked) {
-      console.log("");
-      console.log(
-        "Accessibility (T3-launched provider): no request was written because --no-restart kept the already-enabled provider running."
-      );
-      console.log(
-        "Restart T3 or rerun without --no-restart to request Accessibility for the T3 launcher."
-      );
     } else if (stateDirMissing) {
       await printManualGuidance();
     } else if (shouldRequestAccessibility && !pendingRequest) {
@@ -1010,11 +979,6 @@ async function execute(opts, env, addCleanup) {
     if (shouldRestart) {
       console.log(
         `restarted provider instance "${opts.instanceId}" (off -> on); ACP probe Success${duration}`
-      );
-    } else if (wasEnabled && opts.noRestart) {
-      console.log(
-        `updated provider instance "${opts.instanceId}" ` +
-          "(restart and ACP re-probe skipped via --no-restart); settings.json verified"
       );
     } else {
       console.log(`enabled provider instance "${opts.instanceId}"; ACP probe Success${duration}`);
@@ -1080,7 +1044,13 @@ async function runSetupT3(argv = process.argv.slice(2), env = process.env) {
   }
 }
 
-module.exports = { runSetupT3, formatDoctorSummaryLines };
+module.exports = {
+  KEYCHAIN_CHECK_TIMEOUT_MS,
+  runSetupT3,
+  formatDoctorSummaryLines,
+  resolveDoctorCandidates,
+  runAuthorizeKeychain,
+};
 
 if (require.main === module) {
   runSetupT3().then((code) => {

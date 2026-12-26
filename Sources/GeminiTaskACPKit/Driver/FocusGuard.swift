@@ -179,13 +179,8 @@ final class FocusGuard {
     }
     var enabled: Bool
 
-    init(enabled: Bool? = nil) {
-        if let enabled {
-            self.enabled = enabled
-        } else {
-            let raw = ProcessInfo.processInfo.environment["GEMINI_TASK_ACP_FOCUS_GUARD"]?.lowercased() ?? ""
-            self.enabled = !["0", "false", "no", "off"].contains(raw)
-        }
+    init(enabled: Bool = true) {
+        self.enabled = enabled
     }
 
     func frontmostPID() -> pid_t? {

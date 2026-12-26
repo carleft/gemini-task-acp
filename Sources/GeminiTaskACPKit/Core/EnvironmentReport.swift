@@ -61,8 +61,40 @@ struct AXControlFingerprint: Equatable {
     }
 }
 
+struct KeychainReadinessReport: Equatable {
+    var state: String
+    var loadedKeyVersions: [UInt32] = []
+    var error: String? = nil
+
+    func jsonObject() -> [String: Any] {
+        var obj: [String: Any] = [
+            "state": state,
+            "loadedKeyVersions": loadedKeyVersions.map { Int($0) },
+        ]
+        if let error, !error.isEmpty {
+            obj["error"] = error
+        }
+        return obj
+    }
+}
+
+struct HostAccessibilitySnapshot: Equatable {
+    var trusted: Bool
+    var promptRequested: Bool
+    var updatedAt: TimeInterval
+
+    func jsonObject() -> [String: Any] {
+        [
+            "trusted": trusted,
+            "promptRequested": promptRequested,
+            "updatedAt": Int(updatedAt),
+        ]
+    }
+}
+
 struct EnvironmentReport: Equatable {
     var accessibilityTrusted = false
+    var hostAccessibility: HostAccessibilitySnapshot? = nil
     var geminiInstalled = false
     var geminiVersion: String? = nil
     var geminiBundleVersion: String? = nil
@@ -82,6 +114,7 @@ struct EnvironmentReport: Equatable {
     var storePath = ""
     var storeReadable = false
     var storeError: String?
+    var keychain: KeychainReadinessReport? = nil
     var connectedFolders: [String] = []
     var model: String?
     var notes: [String] = []
@@ -115,6 +148,7 @@ struct EnvironmentReport: Equatable {
         [
             "ok": ready && !checkDecryptFailed,
             "accessibilityTrusted": accessibilityTrusted,
+            "hostAccessibility": hostAccessibility?.jsonObject() ?? NSNull(),
             "geminiInstalled": geminiInstalled,
             "geminiVersion": geminiVersion ?? NSNull(),
             "geminiBundleVersion": geminiBundleVersion ?? NSNull(),
@@ -137,6 +171,7 @@ struct EnvironmentReport: Equatable {
             "storePath": storePath,
             "storeReadable": storeReadable,
             "storeError": storeError ?? NSNull(),
+            "keychain": keychain?.jsonObject() ?? NSNull(),
             "connectedFolders": connectedFolders,
             "model": model ?? NSNull(),
             "ready": ready,
@@ -194,6 +229,7 @@ struct EnvironmentReport: Equatable {
                     ? L10n.pick(locale, en: "granted", zh: "已授权")
                     : L10n.pick(locale, en: "not granted", zh: "未授权")
             ),
+            hostAccessibilityRow(locale: locale),
             ReportRow(
                 label: "Gemini.app",
                 status: geminiInstalled ? "PASS" : "FAIL",
@@ -262,19 +298,24 @@ struct EnvironmentReport: Equatable {
         } else {
             aliasDetail = aliasSource.isEmpty ? unknown : "\(unknown) (\(aliasSource))"
         }
-        let accountRows: [ReportRow] = [
+        var accountRows: [ReportRow] = [
             ReportRow(label: L10n.pick(locale, en: "account", zh: "账号"), status: "INFO", detail: aliasDetail),
             ReportRow(
                 label: L10n.pick(locale, en: "store", zh: "存储"),
                 status: storeReadable ? "PASS" : "FAIL",
                 detail: storePath.isEmpty ? L10n.pick(locale, en: "(not configured)", zh: "（未配置）") : storePath
             ),
+        ]
+        if let keychainRow = keychainReadinessRow(locale: locale) {
+            accountRows.append(keychainRow)
+        }
+        accountRows.append(
             ReportRow(
                 label: L10n.pick(locale, en: "authorized dirs", zh: "已授权目录"),
                 status: "INFO",
                 detail: connectedFolders.isEmpty ? L10n.pick(locale, en: "none", zh: "无") : connectedFolders.joined(separator: ", ")
-            ),
-        ]
+            )
+        )
         let modelRows: [ReportRow] = [
             ReportRow(label: L10n.pick(locale, en: "current model", zh: "当前模型"), status: "INFO", detail: model ?? "-"),
             ReportRow(label: L10n.pick(locale, en: "reply source", zh: "回复来源"), status: "INFO", detail: replySourceMode),
@@ -588,6 +629,77 @@ struct EnvironmentReport: Equatable {
                 label: label,
                 status: "WARN",
                 detail: L10n.pick(locale, en: "unreadable", zh: "无法读取")
+            )
+        }
+    }
+
+    private func hostAccessibilityRow(locale: AppLocale) -> ReportRow {
+        let label = L10n.pick(locale, en: "host accessibility", zh: "宿主辅助功能")
+        guard let host = hostAccessibility else {
+            return ReportRow(
+                label: label,
+                status: "INFO",
+                detail: L10n.pick(locale, en: "unknown (no ACP host snapshot)", zh: "未知（尚无 ACP 宿主快照）")
+            )
+        }
+        let state = host.trusted
+            ? L10n.pick(locale, en: "granted", zh: "已授权")
+            : L10n.pick(locale, en: "not granted", zh: "未授权")
+        let prompt = host.promptRequested
+            ? L10n.pick(locale, en: "prompt requested", zh: "已请求提示")
+            : L10n.pick(locale, en: "no prompt requested", zh: "未请求提示")
+        return ReportRow(
+            label: label,
+            status: host.trusted ? "PASS" : "INFO",
+            detail: "\(state) (\(prompt), ts=\(Int(host.updatedAt)))"
+        )
+    }
+
+    private func keychainReadinessRow(locale: AppLocale) -> ReportRow? {
+        guard let keychain else { return nil }
+        let label = L10n.pick(locale, en: "keychain", zh: "钥匙串")
+        switch keychain.state {
+        case "authorized":
+            let versions = keychain.loadedKeyVersions.isEmpty ? "-" : keychain.loadedKeyVersions.map(String.init).joined(separator: ",")
+            return ReportRow(
+                label: label,
+                status: "PASS",
+                detail: L10n.pick(locale, en: "authorized (v\(versions))", zh: "已授权 (v\(versions))")
+            )
+        case "locked":
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(locale, en: "screen locked (probe skipped)", zh: "已锁屏（已跳过探测）")
+            )
+        case "unauthorized":
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(
+                    locale,
+                    en: "not authorized (run `\(Product.name) setup` interactively)",
+                    zh: "未授权（请在交互式终端运行 `\(Product.name) setup`）"
+                )
+            )
+        case "missing":
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(locale, en: "item not found", zh: "未找到钥匙串条目")
+            )
+        case "denied":
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: L10n.pick(locale, en: "access denied", zh: "访问被拒绝")
+            )
+        default:
+            let detail = keychain.error ?? keychain.state
+            return ReportRow(
+                label: label,
+                status: "WARN",
+                detail: detail
             )
         }
     }

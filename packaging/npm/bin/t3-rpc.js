@@ -1,7 +1,8 @@
 "use strict";
 
 // Shared T3 Code local WebSocket RPC, auth session, and ACP probe helpers.
-// Used by both `packaging/npm/bin/setup-t3.js` and `scripts/restart-gemini-task-acp.mjs`.
+// Used by `packaging/npm/bin/setup-t3.js`, `packaging/npm/bin/uninstall-t3.js`,
+// and `scripts/restart-gemini-task-acp.mjs`.
 //
 // Node >= 18 is sufficient for non-RPC helpers; RPC functions require Node >= 22
 // (global WebSocket) and the local `t3` CLI.
@@ -185,18 +186,7 @@ function revokeSessions(t3Bin, label, options = {}) {
   }
 }
 
-async function applyRpcUpserts({
-  port,
-  token,
-  t3Version,
-  instanceId,
-  instance,
-  shouldRestart,
-  onDisabled,
-  onBeforeEnable,
-  onEnabled,
-  failureHint = "re-enable it in T3 settings or rerun setup",
-}) {
+async function withRpcSocket({ port, token, t3Version }, run) {
   const url = buildWsUrl(port, t3Version);
   let ws;
   try {
@@ -218,79 +208,70 @@ async function applyRpcUpserts({
     }
   };
 
-  let disabled = false;
-  try {
-    const send = (enabled) =>
-      new Promise((resolve, reject) => {
-        if (closed) {
-          reject(new Error("WebSocket is closed"));
-          return;
-        }
-        const id = nextId++;
-        const timer = setTimeout(() => {
-          if (pending.has(id)) {
-            pending.delete(id);
-            reject(new Error(`request ${id} timed out`));
-          }
-        }, RPC_REQUEST_TIMEOUT_MS);
-        pending.set(id, { resolve, reject, timer });
-        const payloadInstance = { ...instance, enabled };
-        try {
-          ws.send(
-            JSON.stringify({
-              _tag: "Request",
-              id,
-              tag: "server.updateSettings",
-              payload: {
-                patch: {},
-                providerInstanceMutation: {
-                  operation: "upsert",
-                  instanceId,
-                  instance: payloadInstance,
-                },
-              },
-              headers: [],
-            })
-          );
-        } catch (err) {
-          clearTimeout(timer);
+  const sendRequest = (tag, payload) =>
+    new Promise((resolve, reject) => {
+      if (closed) {
+        reject(new Error("WebSocket is closed"));
+        return;
+      }
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        if (pending.has(id)) {
           pending.delete(id);
-          reject(err);
+          reject(new Error(`request ${id} timed out`));
         }
-      });
-
-    ws.addEventListener("message", (ev) => {
-      let msg;
+      }, RPC_REQUEST_TIMEOUT_MS);
+      pending.set(id, { resolve, reject, timer });
       try {
-        msg = JSON.parse(ev.data);
-      } catch {
-        return;
+        ws.send(
+          JSON.stringify({
+            _tag: "Request",
+            id,
+            tag,
+            payload,
+            headers: [],
+          })
+        );
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(err);
       }
-      if (msg._tag === "Ping") {
-        try {
-          ws.send(JSON.stringify({ _tag: "Pong" }));
-        } catch {}
-        return;
-      }
-      if (msg._tag === "Exit" && pending.has(msg.requestId)) {
-        const entry = pending.get(msg.requestId);
-        pending.delete(msg.requestId);
-        clearTimeout(entry.timer);
-        entry.resolve(msg.exit);
-      }
-    });
-    ws.addEventListener("close", () => {
-      closed = true;
-      rejectPending(new Error("WebSocket closed unexpectedly"));
-    });
-    ws.addEventListener("error", () => {
-      if (closed) return;
-      closed = true;
-      rejectPending(
-        new Error(`WebSocket connection failed (is the T3 server running on port ${port}?)`)
-      );
     });
 
+  ws.addEventListener("message", (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (msg._tag === "Ping") {
+      try {
+        ws.send(JSON.stringify({ _tag: "Pong" }));
+      } catch {}
+      return;
+    }
+    if (msg._tag === "Exit" && pending.has(msg.requestId)) {
+      const entry = pending.get(msg.requestId);
+      pending.delete(msg.requestId);
+      clearTimeout(entry.timer);
+      entry.resolve(msg.exit);
+    }
+  });
+  ws.addEventListener("close", () => {
+    closed = true;
+    rejectPending(new Error("WebSocket closed unexpectedly"));
+  });
+  ws.addEventListener("error", () => {
+    if (closed) return;
+    closed = true;
+    rejectPending(
+      new Error(`WebSocket connection failed (is the T3 server running on port ${port}?)`)
+    );
+  });
+
+  try {
     await new Promise((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -337,41 +318,7 @@ async function applyRpcUpserts({
       );
     });
 
-    const enable = async () => {
-      if (typeof onBeforeEnable === "function") onBeforeEnable();
-      let on = await send(true);
-      if (on && on._tag !== "Success") {
-        await sleep(500);
-        if (typeof onBeforeEnable === "function") onBeforeEnable();
-        on = await send(true);
-      }
-      if (!on || on._tag !== "Success") {
-        throw new Error("failed to enable provider instance: " + JSON.stringify(on));
-      }
-      if (typeof onEnabled === "function") onEnabled();
-    };
-
-    if (shouldRestart) {
-      const off = await send(false);
-      if (!off || off._tag !== "Success") {
-        throw new Error("failed to disable provider instance: " + JSON.stringify(off));
-      }
-      if (typeof onDisabled === "function") onDisabled();
-      disabled = true;
-      await sleep(RESTART_DELAY_MS);
-      await enable();
-      disabled = false;
-    } else {
-      await enable();
-    }
-    await sleep(300);
-  } catch (err) {
-    if (disabled) {
-      throw new Error(
-        `${err.message} (provider "${instanceId}" may be left disabled; ${failureHint})`
-      );
-    }
-    throw err;
+    return await run({ sendRequest });
   } finally {
     closed = true;
     rejectPending(new Error("WebSocket closed"));
@@ -380,6 +327,86 @@ async function applyRpcUpserts({
       ws.close();
     } catch {}
   }
+}
+
+async function applyRpcUpserts({
+  port,
+  token,
+  t3Version,
+  instanceId,
+  instance,
+  shouldRestart,
+  onDisabled,
+  onBeforeEnable,
+  onEnabled,
+  failureHint = "re-enable it in T3 settings or rerun setup",
+}) {
+  let disabled = false;
+  try {
+    await withRpcSocket({ port, token, t3Version }, async ({ sendRequest }) => {
+      const send = (enabled) =>
+        sendRequest("server.updateSettings", {
+          patch: {},
+          providerInstanceMutation: {
+            operation: "upsert",
+            instanceId,
+            instance: { ...instance, enabled },
+          },
+        });
+
+      const enable = async () => {
+        if (typeof onBeforeEnable === "function") onBeforeEnable();
+        let on = await send(true);
+        if (on && on._tag !== "Success") {
+          await sleep(500);
+          if (typeof onBeforeEnable === "function") onBeforeEnable();
+          on = await send(true);
+        }
+        if (!on || on._tag !== "Success") {
+          throw new Error("failed to enable provider instance: " + JSON.stringify(on));
+        }
+        if (typeof onEnabled === "function") onEnabled();
+      };
+
+      if (shouldRestart) {
+        const off = await send(false);
+        if (!off || off._tag !== "Success") {
+          throw new Error("failed to disable provider instance: " + JSON.stringify(off));
+        }
+        if (typeof onDisabled === "function") onDisabled();
+        disabled = true;
+        await sleep(RESTART_DELAY_MS);
+        await enable();
+        disabled = false;
+      } else {
+        await enable();
+      }
+      await sleep(300);
+    });
+  } catch (err) {
+    if (disabled) {
+      throw new Error(
+        `${err.message} (provider "${instanceId}" may be left disabled; ${failureHint})`
+      );
+    }
+    throw err;
+  }
+}
+
+async function applyRpcRemove({ port, token, t3Version, instanceId }) {
+  await withRpcSocket({ port, token, t3Version }, async ({ sendRequest }) => {
+    const res = await sendRequest("server.updateSettings", {
+      patch: {},
+      providerInstanceMutation: {
+        operation: "remove",
+        instanceId,
+      },
+    });
+    if (!res || res._tag !== "Success") {
+      throw new Error("failed to remove provider instance: " + JSON.stringify(res));
+    }
+    await sleep(300);
+  });
 }
 
 async function waitForSettings(settingsPath, instanceId, expectedCommandPath) {
@@ -429,6 +456,33 @@ async function waitForSettings(settingsPath, instanceId, expectedCommandPath) {
   }
   throw new Error(
     `settings.json did not show provider instance "${instanceId}" within ${SETTINGS_PERSIST_TIMEOUT_MS / 1000}s`
+  );
+}
+
+async function waitForSettingsRemoved(settingsPath, instanceId) {
+  const deadline = Date.now() + SETTINGS_PERSIST_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    let raw;
+    try {
+      raw = fs.readFileSync(settingsPath, "utf8");
+    } catch (err) {
+      if (err && err.code === "ENOENT") return true;
+      await sleep(SETTINGS_PERSIST_POLL_MS);
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (isPlainObject(parsed)) {
+        const hasInstance =
+          isPlainObject(parsed.providerInstances) &&
+          Object.prototype.hasOwnProperty.call(parsed.providerInstances, instanceId);
+        if (!hasInstance) return true;
+      }
+    } catch {}
+    await sleep(SETTINGS_PERSIST_POLL_MS);
+  }
+  throw new Error(
+    `settings.json still contains provider instance "${instanceId}" after ${SETTINGS_PERSIST_TIMEOUT_MS / 1000}s`
   );
 }
 
@@ -510,7 +564,9 @@ module.exports = {
   issueToken,
   revokeSessions,
   applyRpcUpserts,
+  applyRpcRemove,
   waitForSettings,
+  waitForSettingsRemoved,
   scanTraceProbe,
   waitForProbeSuccess,
 };

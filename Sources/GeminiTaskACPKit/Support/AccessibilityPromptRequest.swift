@@ -221,6 +221,46 @@ final class AccessibilityPromptRequestStore {
         return claimed
     }
 
+    /// Read-only lookup of the last ACP-host Accessibility prompt result snapshot.
+    func readResult() -> Result? {
+        guard let dirfd = openStateDirectory(create: false) else { return nil }
+        defer { close(dirfd) }
+        guard case .ok(let data, _) = readRegularFile(dirfd: dirfd, name: Self.resultFileName) else {
+            return nil
+        }
+        return Self.parseResult(data)
+    }
+
+    static func parseResult(_ data: Data) -> Result? {
+        guard !data.isEmpty, data.count <= AccessibilityPromptRequest.maxFileBytes else { return nil }
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let dict = object as? [String: Any],
+              let versionNum = dict["schemaVersion"] as? NSNumber,
+              CFGetTypeID(versionNum) != CFBooleanGetTypeID(),
+              versionNum.intValue == AccessibilityPromptRequest.schemaVersion,
+              let nonce = dict["nonce"] as? String,
+              AccessibilityPromptRequest.isValidNonce(nonce),
+              let stageRaw = dict["stage"] as? String,
+              let stage = ResultStage(rawValue: stageRaw),
+              let trustedNum = dict["trusted"] as? NSNumber,
+              CFGetTypeID(trustedNum) == CFBooleanGetTypeID(),
+              let promptNum = dict["promptRequested"] as? NSNumber,
+              CFGetTypeID(promptNum) == CFBooleanGetTypeID(),
+              let updatedNum = dict["updatedAt"] as? NSNumber,
+              CFGetTypeID(updatedNum) != CFBooleanGetTypeID(),
+              updatedNum.doubleValue.isFinite,
+              updatedNum.doubleValue > 0 else {
+            return nil
+        }
+        return Result(
+            nonce: nonce,
+            stage: stage,
+            trusted: trustedNum.boolValue,
+            promptRequested: promptNum.boolValue,
+            updatedAt: updatedNum.doubleValue
+        )
+    }
+
     @discardableResult
     func writeResult(
         nonce: String,

@@ -257,67 +257,80 @@ def self_test() -> int:
         setup_script = npm_dir / "bin" / "setup-t3.js"
         expect(setup_script.is_file(), "missing bin/setup-t3.js")
         subprocess.run(["node", "--check", str(setup_script)], check=True)
+        uninstall_script = npm_dir / "bin" / "uninstall-t3.js"
+        expect(uninstall_script.is_file(), "missing bin/uninstall-t3.js")
+        subprocess.run(["node", "--check", str(uninstall_script)], check=True)
         accessibility_script = npm_dir / "bin" / "setup-accessibility.js"
         expect(accessibility_script.is_file(), "missing bin/setup-accessibility.js")
         subprocess.run(["node", "--check", str(accessibility_script)], check=True)
 
-        # `setup t3` must work before the vendored binary is checked.
+        # `setup` must work before the vendored binary is checked.
         setup_home = root / "setup-home"
         setup_home.mkdir()
         setup_base = root / "setup-t3"
         setup_env = os.environ.copy()
         setup_env.pop("GEMINI_TASK_ACP_BIN", None)
-        setup_env.pop("T3CODE_HOME", None)
-        setup_env.pop("T3_PORT", None)
+        setup_env["T3CODE_HOME"] = str(setup_base)
+        setup_env["T3_PORT"] = "1"
         setup_env["HOME"] = str(setup_home)
         moved_vendor = root / "vendor-moved"
         vendor_bin.rename(moved_vendor)
         try:
-            setup_help = run_node(wrapper, ["setup", "t3", "--help"], setup_env)
-            expect(
-                setup_help.returncode == 0,
-                "setup t3 --help exit %s %s" % (setup_help.returncode, setup_help.stderr),
-            )
-            expect(
-                "Usage:" in setup_help.stdout and "--dry-run" in setup_help.stdout,
-                "setup t3 --help stdout %r" % (setup_help.stdout,),
-            )
+            for setup_args in (["setup", "--help"], ["setup", "t3", "--help"]):
+                setup_help = run_node(wrapper, setup_args, setup_env)
+                expect(
+                    setup_help.returncode == 0,
+                    "%s exit %s %s" % (" ".join(setup_args), setup_help.returncode, setup_help.stderr),
+                )
+                expect(
+                    "Usage:" in setup_help.stdout and "--dry-run" in setup_help.stdout,
+                    "%s stdout %r" % (" ".join(setup_args), setup_help.stdout),
+                )
             setup_dry = run_node(
                 wrapper,
-                [
-                    "setup",
-                    "t3",
-                    "--dry-run",
-                    "--base-dir",
-                    str(setup_base),
-                    "--port",
-                    "1",
-                    "--command-path",
-                    "/usr/local/bin/gemini-task-acp",
-                ],
+                ["setup", "--dry-run"],
                 setup_env,
             )
             expect(
                 setup_dry.returncode == 0,
-                "setup t3 --dry-run exit %s %s" % (setup_dry.returncode, setup_dry.stderr),
+                "setup --dry-run exit %s %s" % (setup_dry.returncode, setup_dry.stderr),
             )
             dry_payload = json.loads(setup_dry.stdout)
             expect(
                 dry_payload.get("mode") == "file",
-                "setup t3 --dry-run mode %r" % (dry_payload.get("mode"),),
+                "setup --dry-run mode %r" % (dry_payload.get("mode"),),
             )
             expect(
-                dry_payload.get("instance", {}).get("config", {}).get("commandPath")
-                == "/usr/local/bin/gemini-task-acp",
-                "setup t3 --dry-run instance %r" % (dry_payload.get("instance"),),
+                isinstance(dry_payload.get("instance", {}).get("config", {}).get("commandPath"), str)
+                and dry_payload["instance"]["config"]["commandPath"],
+                "setup --dry-run instance %r" % (dry_payload.get("instance"),),
             )
             expect(
                 not (setup_base / "userdata" / "settings.json").exists(),
-                "setup t3 --dry-run wrote settings.json",
+                "setup --dry-run wrote settings.json",
             )
             expect(
                 not (setup_home / ".config" / "gemini-task-acp" / "accessibility-prompt-request.json").exists(),
-                "setup t3 --dry-run wrote an Accessibility request marker",
+                "setup --dry-run wrote an Accessibility request marker",
+            )
+            for uninstall_args in (["uninstall", "--help"], ["uninstall", "t3", "--help"]):
+                uninstall_help = run_node(wrapper, uninstall_args, setup_env)
+                expect(
+                    uninstall_help.returncode == 0,
+                    "%s exit %s %s" % (" ".join(uninstall_args), uninstall_help.returncode, uninstall_help.stderr),
+                )
+                expect(
+                    "Usage:" in uninstall_help.stdout and "--dry-run" in uninstall_help.stdout,
+                    "%s stdout %r" % (" ".join(uninstall_args), uninstall_help.stdout),
+                )
+            uninstall_dry = run_node(
+                wrapper,
+                ["uninstall", "--dry-run"],
+                setup_env,
+            )
+            expect(
+                uninstall_dry.returncode == 0,
+                "uninstall --dry-run exit %s %s" % (uninstall_dry.returncode, uninstall_dry.stderr),
             )
         finally:
             moved_vendor.rename(vendor_bin)
@@ -325,6 +338,9 @@ def self_test() -> int:
         # Wrapper launches bundled vendor binary directly without GEMINI_TASK_ACP_BIN.
         clean_env = os.environ.copy()
         clean_env.pop("GEMINI_TASK_ACP_BIN", None)
+        config_help = run_node(wrapper, ["config", "--help"], clean_env)
+        expect(config_help.returncode == 0, "config --help exit %s %s" % (config_help.returncode, config_help.stderr))
+        expect("bundled-bin config --help" in config_help.stdout, "config --help stdout %r" % (config_help.stdout,))
         bundled_ok = run_node(wrapper, ["--version"], clean_env)
         expect(bundled_ok.returncode == 0, "bundled wrapper exit %s %s" % (bundled_ok.returncode, bundled_ok.stderr))
         expect(
@@ -490,6 +506,7 @@ def self_test() -> int:
                 "package.json",
                 "bin/gemini-task-acp.js",
                 "bin/setup-t3.js",
+                "bin/uninstall-t3.js",
                 "bin/setup-accessibility.js",
                 "bin/t3-rpc.js",
                 "vendor/gemini-task-acp",

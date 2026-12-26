@@ -131,22 +131,22 @@ def run_preflight(ctx: RunContext, binary: Path) -> dict[str, Any]:
 
     doc = run_doctor_cmd(
         ctx,
-        [str(binary), "doctor", "--json", "--check-decrypt"],
+        [str(binary), "doctor", "--json"],
         timeout=15.0,
     )
     result["doctor"] = doc
     if doc["exitCode"] != 0 or doc["timedOut"]:
         result["error"] = (
-            f"doctor --json --check-decrypt failed (exit={doc['exitCode']}, timedOut={doc['timedOut']})"
+            f"doctor --json failed (exit={doc['exitCode']}, timedOut={doc['timedOut']})"
         )
         return result
     try:
         report = json.loads(doc["stdout"] or "")
     except Exception as exc:
-        result["error"] = f"doctor --json --check-decrypt returned invalid JSON ({exc})"
+        result["error"] = f"doctor --json returned invalid JSON ({exc})"
         return result
     if not isinstance(report, dict):
-        result["error"] = "doctor --json --check-decrypt did not return a JSON object"
+        result["error"] = "doctor --json did not return a JSON object"
         return result
     result["doctorReport"] = report
     if report.get("ok") is not True or report.get("ready") is not True:
@@ -164,11 +164,18 @@ def run_preflight(ctx: RunContext, binary: Path) -> dict[str, Any]:
                 failures.append(f"{flag_key}={report.get(flag_key)!r}")
         if report.get("geminiSignedIn") is False:
             failures.append("geminiSignedIn=False")
-        decrypt_check = report.get("decryptCheck")
-        if isinstance(decrypt_check, dict) and decrypt_check.get("ok") is False:
-            failures.append(f"decryptCheck.error={decrypt_check.get('error')!r}")
+        keychain = report.get("keychain")
+        if isinstance(keychain, dict) and keychain.get("state") != "authorized":
+            failures.append(f"keychain.state={keychain.get('state')!r}")
         detail = ", ".join(failures) if failures else f"ok={report.get('ok')!r}, ready={report.get('ready')!r}"
         result["error"] = f"doctor readiness check failed ({detail})"
+        return result
+    keychain = report.get("keychain")
+    if isinstance(keychain, dict) and keychain.get("state") != "authorized":
+        result["error"] = (
+            f"keychain not authorized (state={keychain.get('state')!r}); "
+            "run `gemini-task-acp authorize-keychain --json` interactively or `gemini-task-acp setup`"
+        )
         return result
     result["ok"] = True
     return result
@@ -187,7 +194,7 @@ def preflight_failure_message(result: dict[str, Any]) -> str:
         if result.get("error"):
             lines.append(f"- {result.get('error')}")
         lines.append(
-            f"- doctor --json --check-decrypt exited {doc.get('exitCode')} "
+            f"- doctor --json exited {doc.get('exitCode')} "
             f"(timedOut={doc.get('timedOut')})."
         )
         if doc.get("stdout"):

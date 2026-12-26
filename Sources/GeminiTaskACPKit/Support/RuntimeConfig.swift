@@ -114,17 +114,20 @@ enum RuntimeConfig {
             .appendingPathComponent(".config/gemini-task-acp", isDirectory: true)
     }
 
-    /// `GEMINI_TASK_ACP_AUTO_WAKE` — default `true`. Set `0` / `false` / `no` to skip `caffeinate` display wake.
-    static func autoWakeDisplay(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        guard let raw = first(["GEMINI_TASK_ACP_AUTO_WAKE"], environment: environment)?.value.lowercased() else {
+    /// `GEMINI_TASK_ACP_AUTO_WAKE` > `config.json` (`auto-wake`) > `true`.
+    static func autoWakeDisplay(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        config: UserConfig? = nil
+    ) -> Bool {
+        let raw: String
+        if let envValue = first(["GEMINI_TASK_ACP_AUTO_WAKE"], environment: environment)?.value {
+            raw = envValue
+        } else if let cfgValue = (config ?? UserConfig.load(environment: environment)).rawValue(for: .autoWake) {
+            raw = cfgValue
+        } else {
             return true
         }
-        switch raw {
-        case "0", "false", "no":
-            return false
-        default:
-            return true
-        }
+        return UserConfig.parseBool(raw) ?? true
     }
 
     static let axLockTimeoutKey = "GEMINI_TASK_ACP_AX_LOCK_TIMEOUT"
@@ -163,13 +166,19 @@ enum RuntimeConfig {
     static let maxDeleteOnCloseTimeout: TimeInterval = 30
     static let defaultGCMinAge: TimeInterval = 3600
 
-    /// `GEMINI_TASK_ACP_DELETE_ON_CLOSE` — `off` (default) | `delegated` | `all`.
+    /// `GEMINI_TASK_ACP_DELETE_ON_CLOSE` > `config.json` (`delete-on-close`) > `.off`.
     /// Empty string is treated as unset. Unknown values fall back to `.off` and invoke `onUnknown`.
     static func deleteOnClosePolicy(
         environment: [String: String] = ProcessInfo.processInfo.environment,
+        config: UserConfig? = nil,
         onUnknown: ((String) -> Void)? = nil
     ) -> DeleteOnClosePolicy {
-        guard let raw = cleaned(environment[deleteOnCloseKey]) else {
+        let raw: String
+        if let envValue = cleaned(environment[deleteOnCloseKey]) {
+            raw = envValue
+        } else if let cfgValue = (config ?? UserConfig.load(environment: environment)).rawValue(for: .deleteOnClose) {
+            raw = cfgValue
+        } else {
             return .off
         }
         switch raw.lowercased() {

@@ -16,11 +16,31 @@ final class CliLocalizationTests {
         XCTAssertTrue(enHelp.contains("Usage:"))
         XCTAssertTrue(enHelp.contains("Commands:"))
         XCTAssertTrue(enHelp.contains("Exit codes:"))
+        XCTAssertTrue(enHelp.contains("config [key] [value]"))
+        XCTAssertTrue(enHelp.contains("doctor [--json]"))
+        XCTAssertTrue(enHelp.contains("help"))
+        XCTAssertFalse(enHelp.contains("list|get|set|unset"))
+        XCTAssertFalse(enHelp.contains("setup"))
+        XCTAssertFalse(enHelp.contains("uninstall"))
+        XCTAssertFalse(enHelp.contains("bugreport"))
+        XCTAssertFalse(enHelp.contains("gc-chats"))
+        XCTAssertFalse(enHelp.contains("authorize-keychain"))
+        XCTAssertFalse(enHelp.contains("probe-db"))
 
         let zhHelp = GeminiTaskACPCLI.helpText(locale: .zhHans)
         XCTAssertTrue(zhHelp.contains("用法:"))
         XCTAssertTrue(zhHelp.contains("命令:"))
         XCTAssertTrue(zhHelp.contains("退出码:"))
+        XCTAssertTrue(zhHelp.contains("config [key] [value]"))
+        XCTAssertTrue(zhHelp.contains("doctor [--json]"))
+        XCTAssertTrue(zhHelp.contains("help"))
+        XCTAssertFalse(zhHelp.contains("list|get|set|unset"))
+        XCTAssertFalse(zhHelp.contains("setup"))
+        XCTAssertFalse(zhHelp.contains("uninstall"))
+        XCTAssertFalse(zhHelp.contains("bugreport"))
+        XCTAssertFalse(zhHelp.contains("gc-chats"))
+        XCTAssertFalse(zhHelp.contains("authorize-keychain"))
+        XCTAssertFalse(zhHelp.contains("probe-db"))
 
         XCTAssertTrue(
             L10n.cliUnknownCommand("bogus", productName: Product.name, locale: .en)
@@ -153,17 +173,15 @@ final class CliLocalizationTests {
         var enOut = Data()
         var zhOut = Data()
         let enCode = DoctorCommand.run(
-            ["--json", "--check-decrypt"],
+            ["--json"],
             healthProvider: { report },
-            decryptCheckProvider: { report.decryptCheck! },
             sessionCleanupProvider: { report.sessionCleanup! },
             locale: .en,
             writeStdout: { enOut.append($0) }
         )
         let zhCode = DoctorCommand.run(
-            ["--json", "--check-decrypt"],
+            ["--json"],
             healthProvider: { report },
-            decryptCheckProvider: { report.decryptCheck! },
             sessionCleanupProvider: { report.sessionCleanup! },
             locale: .zhHans,
             writeStdout: { zhOut.append($0) }

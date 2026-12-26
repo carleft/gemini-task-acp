@@ -1,67 +1,63 @@
 # Configuration
 
-`gemini-task-acp` works out of the box with sensible defaults. All configuration is passed through environment variables; empty strings are treated as unset.
+`gemini-task-acp` works out of the box with sensible defaults. You can persist the 2 public settings via `gemini-task-acp config` or override them with environment variables (empty strings are treated as unset).
 
-For a short list of the most common settings, see the [Commands and common configuration](../README.md#commands-and-common-configuration) section in `README.md`.
+For a quick overview, see the [Commands and common configuration](../README.md#commands-and-common-configuration) section in `README.md`.
 
-## Common Environment Variables
+## Persistent Config (`config.json`)
+
+Settings are stored atomically in `<stateDir>/config.json` (default `~/.config/gemini-task-acp/config.json`, permissions `0600`).
+
+**Precedence:** environment variable > `config.json` > built-in default.
+
+```sh
+gemini-task-acp config                        # print both keys with effective value and source
+gemini-task-acp config <key>                  # print effective value
+gemini-task-acp config <key> <value>          # set value in config.json
+gemini-task-acp config --unset <key>          # remove key from config.json
+```
+
+| Key | Allowed values | Default | Env override | Description |
+| --- | --- | --- | --- | --- |
+| `delete-on-close` | `off` \| `delegated` \| `all` | `off` | `GEMINI_TASK_ACP_DELETE_ON_CLOSE` | `session/close` auto-delete policy. `off` releases and marks non-empty delegated chats for later cleanup without stealing focus; `delegated` / `all` opt in to AX deletion. Unknown values warn and fall back to `off`. |
+| `auto-wake` | `true` \| `false` | `true` | `GEMINI_TASK_ACP_AUTO_WAKE` | Briefly wakes an unlocked sleeping display via `/usr/bin/caffeinate -u -t 2` before AX operations. Set `false` (or env `0` / `false` / `no`) to disable. A locked screen is never unlocked. |
+
+## Public Environment Variables
+
+Only these two `GEMINI_TASK_ACP_*` variables are part of the public configuration surface:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `GEMINI_TASK_ACP_CLIENT_ADAPTER` | Auto-selected by client | `generic` or `t3`. Other values are ignored. |
-| `GEMINI_TASK_ACP_T3_PROMPT_MODE` | `compact` | T3 client prompt trimming mode: `compact` (default, trims unavailable tools and redundant prose from the T3 envelope while keeping interaction mode, `<user_request>` body, and absolute-path rendering rules) or `raw` (pass through verbatim). Unknown values fall back to `compact`. |
-| `GEMINI_TASK_ACP_DELETE_ON_CLOSE` | `off` | `session/close` auto-delete policy: `off` (default, only releases and marks non-empty delegated conversations pending deletion for `gc-chats --apply`, zero focus stealing); `delegated` / `all` opt in to auto-delete (only delegated, or all conversations with a `chatUUID`, respectively; briefly steals focus via Gemini's delete confirmation dialog). Unknown values warn and fall back to `off`. |
-| `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION` | on | `0` / `false` / `no` disables interactive Keychain authorization (for headless or CI probes). Requires prior "Always Allow" authorization. |
-| `GEMINI_TASK_ACP_AUTO_WAKE` | on | `0` / `false` / `no` disables briefly waking an unlocked sleeping display via `/usr/bin/caffeinate -u -t 2` before AX operations. Any other value (including unset) keeps auto-wake enabled; a locked screen is never unlocked. |
-| `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT` | `30` | Seconds to wait for the cross-process AX queue lock `<stateDir>/ax-ui.lock` before an AX operation times out. Only finite positive values are accepted; invalid or non-positive values fall back to `30`. |
-| `GEMINI_TASK_ACP_SCRATCH_DIRS` | empty | Colon-separated directories. When `cwd` equals or is inside one, the generic adapter treats the session as scratch and skips the `[Working Directory: ...]` prefix on the first turn. |
-| `GEMINI_TASK_ACP_MODELS` | empty (dynamic discovery) | Comma-separated model list overriding dynamic discovery. When unset, no model names are hardcoded; switchable models are discovered authoritatively via Gemini.app's `Edit → Next Model` (`⇧⌘]`) cycle (cached per app version and account in `<stateDir>/model-picker-cache.json`, with the AX model-picker popover as fallback when the menu item is absent), falling back to the live observed model plus Gemini plist `seenNewModelBadgeIDs`. Local DB model attributions are never used as switchable candidates. |
-| `GEMINI_TASK_ACP_TRACE_CONTENT` | off | `1` / `true` / `on` enables opt-in `TurnTrace` content JSONL (`last-trace.jsonl` / `traces/*.jsonl`); alternatively create `<LOG_DIR>/trace-content.enabled`. |
+| `GEMINI_TASK_ACP_DELETE_ON_CLOSE` | `off` | Overrides `delete-on-close` (`off` \| `delegated` \| `all`). |
+| `GEMINI_TASK_ACP_AUTO_WAKE` | on | Overrides `auto-wake` (`0` / `false` / `no` disables briefly waking an unlocked sleeping display). |
 
-<details>
-<summary>Advanced, timing, path, and debugging environment variables</summary>
+Internal runtime, adapter, state/log/trace, timing, debugging, build, and test environment variables (including `GEMINI_TASK_ACP_T3_PROMPT_MODE`, `GEMINI_TASK_ACP_MODELS`, `GEMINI_TASK_ACP_TRACE_CONTENT`, `GEMINI_TASK_ACP_CLIENT_ADAPTER`, `GEMINI_TASK_ACP_SCRATCH_DIRS`, `GEMINI_TASK_ACP_KEYCHAIN_INTERACTION`, and `GEMINI_TASK_ACP_STATE_DIR`) are listed in [`CONTRIBUTING.md`](../CONTRIBUTING.md#internal-and-buildtest-environment-variables).
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `GEMINI_TASK_ACP_BIN` | Bundled `vendor/gemini-task-acp` | Override the binary path launched by the npm wrapper script (for example, to point to a locally built `.build/gemini-task-acp`). |
-| `GEMINI_TASK_ACP_TURN_TIMEOUT` | unlimited | Whole-turn timeout in seconds. Unset, non-numeric, or `<= 0` means no cap. |
-| `GEMINI_TASK_ACP_ERROR_GRACE` | `15` | End the turn after an observation error persists this many seconds. `0` fails on the first error sample. Negative or invalid values fall back to `15`. |
-| `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | How long DB content must stay stable before flush (seconds). Invalid or non-positive values fall back to `2.0`. |
-| `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE` | `0.15` | Settle time (seconds) after proto reports complete/stopped. Invalid or non-positive values fall back to `0.15`. |
-| `GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT` | `12` | Timeout in seconds for `session/close` to delete the conversation and confirm the DB entry disappears, range `1...30` (default `12`). |
-| `GEMINI_TASK_ACP_GC_MIN_AGE` | `3600` | Default minimum age in seconds for `gc-chats` and `doctor` to consider a record expired (non-negative, default `3600`; closed pending-deletion records with `closedAt` are exempt). |
-| `GEMINI_TASK_ACP_STATE_DIR` | `~/.config/gemini-task-acp` | Directory containing `sessions.json`, `model-picker-cache.json`, the cross-process lock files (`sessions.lock`, `ax-ui.lock`), and the one-shot Accessibility request/result files written by `setup t3` and consumed by the launched provider. `setup t3` resolves the marker directory from the T3 provider's own `environment` (`GEMINI_TASK_ACP_STATE_DIR`/`HOME`), not from the terminal running setup; set it in the T3 provider environment (absolute path) to override. |
-| `GEMINI_TASK_ACP_LOG_DIR` | `~/.config/gemini-task-acp` | Log directory: writes `bridge.log` (and its sibling rotation lock `bridge.log.lock`), `last-turn.log`, and timestamped per-turn logs under `turns/` (keeping the latest 30). Metadata only, no prompt or reply text. |
-| `GEMINI_TASK_ACP_LOG` | `(see LOG_DIR)/last-turn.log` | Override the `last-turn.log` path; when `LOG_DIR` is unset, the log directory is derived from its parent. Truncates `last-turn.log` at each turn start, max 200 lines per file. Never writes stdout. |
-| `GEMINI_TASK_ACP_BRIDGE_LOG` | `(see LOG_DIR)/bridge.log` | Override the persistent out-of-turn metadata log path (`bridge.log`, 256 KiB rotating, `0700`/`0600`, `O_NOFOLLOW`). Set `0` / `false` / `no` / `off` / `none` to disable file persistence while keeping `stderr` output. |
-| `GEMINI_TASK_ACP_TRACE_DIR` | `<LOG_DIR>/traces` | Override the trace archive directory. |
-| `GEMINI_TASK_ACP_CHAT_STORE` | `~/Library/Caches/com.google.GeminiMacOS/Gemini/<alias>/ChatInfo2.store` | Directly specify the read-only `ChatInfo2.store` path. |
-| `GEMINI_TASK_ACP_USER_ALIAS` | Auto-detected | Gemini account alias. Prefers `account_config`; otherwise `user1` if the cache dir contains `ChatInfo2.store` (else the first sorted dir); falls back to `user1` if none. |
-| `GEMINI_TASK_ACP_ACCOUNT_CONFIG` | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | Account config path. The active alias is protobuf field 4. |
-| `GEMINI_TASK_ACP_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | Plist containing associated-folder bookmarks. |
-| `GEMINI_TASK_ACP_CODESIGN_IDENTITY` | empty | Signing identity name read by `scripts/codesign-local.sh`. In the `Makefile`, a non-empty `CODESIGN_IDENTITY` takes precedence; direct `codesign-local.sh` calls read this variable. |
-| `CODESIGN_IDENTITY` | empty | `Makefile` signing identity. When non-empty, it takes precedence over `GEMINI_TASK_ACP_CODESIGN_IDENTITY`. |
+## Accessibility One-Shot Request Flow
 
-</details>
+`setup` (also accepted via the silent alias `setup t3`) does **not** use an environment variable to trigger Accessibility prompts. Instead, when run from an interactive terminal, it writes a short-lived one-shot request file (`accessibility-prompt-request.json`) into the T3 provider's state directory. The T3-launched `gemini-task-acp` process validates its ancestor chain, atomically claims and removes the marker, and requests macOS Accessibility under the T3 launcher's responsible process before serving ACP.
+
+`gemini-task-acp doctor` is strictly read-only: it never writes settings, prompts Keychain, or requests Accessibility. It reports both the current shell's Accessibility trust state and the last recorded ACP-host snapshot (`hostAccessibility`).
 
 ## T3 Client Variables
 
-T3 clients also pass these two variables (with the `T3CODE_` prefix):
+T3 setups and clients use these external ecosystem variables:
 
 | Variable | Description |
 | --- | --- |
-| `T3CODE_HOME` | T3 data root. Scratch sessions live under `scratch/`. Defaults to `~/.t3`. |
+| `T3CODE_HOME` | T3 data root used by `setup` / `uninstall` and scratch detection (`scratch/`). Defaults to `~/.t3`. |
+| `T3_PORT` | Local T3 server port checked by `setup` / `uninstall` when selecting RPC vs file mode. Defaults to `3773`. |
 | `T3CODE_THREAD_ID` | Current thread id. Unnamed clients can use it to select the T3 adapter; `threadId` in `params` / `_meta` / `mcpServers` is also used for detection. |
 
 ## Client Adapter Detection
 
 - Clients whose name or title matches `t3 code` / `t3code` / `t3-code` / `t3_code`, or is exactly `t3`, automatically use `T3CodeClientAdapter` (`chat3` and `git3` do not match). Unnamed clients carrying `T3CODE_THREAD_ID` or `T3CODE_HOME` also select the T3 adapter.
 - Non-T3 clients that report their own name (such as Zed, Neovim, or JetBrains) stay on `GenericClientAdapter`, even if they inherit `T3CODE_HOME` or `T3CODE_THREAD_ID`.
-- On top of generic behavior, the T3 adapter treats `<T3CODE_HOME>/scratch` as folderless (skipping `[Working Directory: ...]`), derives local session titles from `<user_request>`, and trims the top-level T3 prompt envelope according to `GEMINI_TASK_ACP_T3_PROMPT_MODE`.
+- On top of generic behavior, the T3 adapter treats `<T3CODE_HOME>/scratch` as folderless (skipping `[Working Directory: ...]`), derives local session titles from `<user_request>`, and trims the top-level T3 prompt envelope (internal override: `GEMINI_TASK_ACP_T3_PROMPT_MODE`, see [`CONTRIBUTING.md`](../CONTRIBUTING.md#internal-and-buildtest-environment-variables)).
 
 ## Language / Locale
 
-Output defaults to **English**. Simplified Chinese is selected only through standard POSIX/gettext locale environment variables—there is **no** custom `GEMINI_TASK_ACP_LANG` variable.
+Output defaults to **English**. Simplified Chinese is selected only through standard POSIX/gettext locale environment variables—there is **no** custom locale environment variable.
 
 ### Resolution rules
 
@@ -89,7 +85,7 @@ LC_ALL=C.UTF-8 LANGUAGE=zh_CN gemini-task-acp doctor
 
 ### What is localized vs. invariant English
 
-- **Localized** (follows resolved locale): human-readable CLI output (`doctor`, `gc-chats`, `probe-db`, `--help`), ACP client-visible messages, `BaseTurnPresenter` reply chrome labels, and user-visible errors (including error text surfaced in the T3 sidebar).
+- **Localized** (follows resolved locale): human-readable CLI output (`doctor`, `config`, `help`, `--help`), ACP client-visible messages, `BaseTurnPresenter` reply chrome labels, and user-visible errors (including error text surfaced in the T3 sidebar).
 - **Invariant English** (never localized): JSON / `--json` keys and values, JSON-RPC `code` and `data`, metadata keys, exit codes, `StderrLog` / `TurnLog` diagnostics, and `doctor` status badges (`PASS` / `WARN` / `FAIL` / `INFO` / `SKIP`).
 
 ### Locale-independent AX matching

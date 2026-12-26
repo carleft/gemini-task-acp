@@ -52,7 +52,6 @@ enum DoctorCommand {
         return run(
             arguments,
             healthProvider: { driver.health() },
-            decryptCheckProvider: { driver.checkDecrypt() },
             sessionCleanupProvider: {
                 GCChatsCommand.inspectReclaimable(sessions: sessions, chatExists: { chatUUID in
                     guard let exists = try chatStore.withReader({ reader in
@@ -72,7 +71,6 @@ enum DoctorCommand {
     static func run(
         _ arguments: [String],
         healthProvider: @escaping () -> EnvironmentReport,
-        decryptCheckProvider: @escaping () -> DecryptCheckReport,
         sessionCleanupProvider: (() -> SessionCleanupReport)? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = NSHomeDirectory(),
@@ -80,76 +78,28 @@ enum DoctorCommand {
         locale: AppLocale = L10n.current,
         writeStdout: @escaping (Data) -> Void
     ) -> Int32 {
+        _ = environment
+        _ = homeDirectory
         if arguments.contains("--help") || arguments.contains("-h") {
             writeStdout(Data((helpText(locale: locale) + "\n").utf8))
             return 0
         }
         var json = false
-        var checkDecrypt = false
-        var bundleMode = false
-        var bundleOutPath: String? = nil
-        var index = 0
-        while index < arguments.count {
-            let argument = arguments[index]
+        for argument in arguments {
             if argument == "--json" {
                 json = true
-            } else if argument == "--check-decrypt" {
-                checkDecrypt = true
-            } else if argument == "--bundle" {
-                bundleMode = true
-                if index + 1 < arguments.count && !arguments[index + 1].hasPrefix("-") {
-                    let next = arguments[index + 1]
-                    guard let cleaned = RuntimeConfig.cleaned(next) else {
-                        StderrLog.write(L10n.doctorErrorBundlePath(locale: locale), prefixed: false)
-                        return 2
-                    }
-                    bundleOutPath = cleaned
-                    index += 1
-                }
-            } else if argument.hasPrefix("--bundle=") {
-                bundleMode = true
-                let raw = String(argument.dropFirst("--bundle=".count))
-                guard let cleaned = RuntimeConfig.cleaned(raw) else {
-                    StderrLog.write(L10n.doctorErrorBundlePath(locale: locale), prefixed: false)
-                    return 2
-                }
-                bundleOutPath = cleaned
             } else {
                 StderrLog.write(L10n.doctorUnknownArgument(argument, locale: locale), prefixed: false)
                 return 2
             }
-            index += 1
-        }
-        if bundleMode {
-            let bundleOptions = BugreportOptions(
-                outPath: bundleOutPath,
-                turnsCount: 5,
-                checkDecrypt: checkDecrypt,
-                outputDirectory: false,
-                json: json,
-                help: false
-            )
-            return BugreportCommand.execute(
-                options: bundleOptions,
-                healthProvider: healthProvider,
-                decryptCheckProvider: decryptCheckProvider,
-                sessionCleanupProvider: sessionCleanupProvider,
-                environment: environment,
-                homeDirectory: homeDirectory,
-                locale: locale,
-                writeStdout: writeStdout
-            )
         }
         var report = healthProvider()
-        if checkDecrypt {
-            report.decryptCheck = decryptCheckProvider()
-        }
         if let sessionCleanupProvider {
             report.sessionCleanup = sessionCleanupProvider()
         }
         if json {
             guard let data = try? JSONSerialization.data(
-                withJSONObject: report.jsonObject(checkDecryptFailed: checkDecrypt && report.decryptCheck?.ok == false),
+                withJSONObject: report.jsonObject(),
                 options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             ) else {
                 StderrLog.write("doctor failed to encode report")
@@ -159,9 +109,6 @@ enum DoctorCommand {
             writeStdout(Data("\n".utf8))
         } else {
             writeStdout(Data((render(report, colorEnabled: colorEnabled, locale: locale) + "\n").utf8))
-        }
-        if checkDecrypt, report.decryptCheck?.ok == false {
-            return 1
         }
         return 0
     }

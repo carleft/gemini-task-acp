@@ -792,8 +792,15 @@ final class ReduceAXOperationsTests {
         )
         XCTAssertFalse(containsFuncDeclaration(agentDriver, name: "recentModelNames"), "AgentDriver still declares dead func recentModelNames")
         XCTAssertFalse(containsFuncDeclaration(decryptorSource, name: "recentModelNames"), "ChatMessageDecryptor still declares dead func recentModelNames")
-        XCTAssertFalse(session.contains("decryptor."), "GeminiAXDriver+Session (healthImpl) must never call decryptor without --check-decrypt")
-        XCTAssertFalse(session.contains("keystore"), "GeminiAXDriver+Session (healthImpl) must never touch keystore")
+        XCTAssertFalse(session.contains("decryptor."), "GeminiAXDriver+Session (healthImpl) must never call decryptor")
+        XCTAssertTrue(
+            session.contains("keystore.probeLoad(allowInteraction: false)"),
+            "GeminiAXDriver+Session (healthImpl) should only run non-interactive keystore probe"
+        )
+        XCTAssertFalse(
+            session.contains("allowInteraction: true"),
+            "GeminiAXDriver+Session (healthImpl) must never trigger interactive keystore prompts"
+        )
         XCTAssertTrue(
             containsFuncDeclaration(session, name: "startNewTaskImpl"),
             "startNewTaskImpl declaration must be preserved"

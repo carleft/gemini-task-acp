@@ -2046,7 +2046,6 @@ final class DBReplySourceTests {
     }
 
     func testDoctorCLIExitCodes() throws {
-        var decryptCalls = 0
         let healthy = EnvironmentReport(
             accessibilityTrusted: true,
             geminiInstalled: true,
@@ -2056,25 +2055,6 @@ final class DBReplySourceTests {
             storePath: "/tmp/hermetic-doctor.store",
             storeReadable: true
         )
-        let okDecrypt = DecryptCheckReport(
-            ok: true,
-            mode: "auto",
-            alias: nil,
-            storePath: "/tmp/hermetic-doctor.store",
-            keystoreState: "loaded",
-            loadedKeyVersions: [1],
-            topLevelVarints: [:]
-        )
-        let failedDecrypt = DecryptCheckReport(
-            ok: false,
-            mode: "auto",
-            alias: nil,
-            storePath: "/tmp/hermetic-doctor.store",
-            keystoreState: "unloaded",
-            loadedKeyVersions: [],
-            topLevelVarints: [:],
-            error: "keystore unavailable"
-        )
         var stdout = Data()
         let writeStdout: (Data) -> Void = { stdout.append($0) }
 
@@ -2082,12 +2062,10 @@ final class DBReplySourceTests {
             DoctorCommand.run(
                 [],
                 healthProvider: { healthy },
-                decryptCheckProvider: { decryptCalls += 1; return okDecrypt },
                 writeStdout: writeStdout
             ),
             0
         )
-        XCTAssertEqual(decryptCalls, 0)
         let plainText = String(data: stdout, encoding: .utf8) ?? ""
         XCTAssertTrue(plainText.contains("doctor (read-only)"))
         XCTAssertFalse(plainText.contains("\u{1B}"))
@@ -2097,7 +2075,6 @@ final class DBReplySourceTests {
             DoctorCommand.run(
                 [],
                 healthProvider: { healthy },
-                decryptCheckProvider: { decryptCalls += 1; return okDecrypt },
                 colorEnabled: true,
                 writeStdout: writeStdout
             ),
@@ -2111,7 +2088,6 @@ final class DBReplySourceTests {
             DoctorCommand.run(
                 ["--json"],
                 healthProvider: { healthy },
-                decryptCheckProvider: { decryptCalls += 1; return okDecrypt },
                 colorEnabled: true,
                 writeStdout: writeStdout
             ),
@@ -2126,39 +2102,28 @@ final class DBReplySourceTests {
             DoctorCommand.run(
                 ["--bad-flag"],
                 healthProvider: { healthy },
-                decryptCheckProvider: { decryptCalls += 1; return okDecrypt },
                 writeStdout: { _ in }
             ),
             2
         )
 
-        decryptCalls = 0
-        stdout = Data()
         XCTAssertEqual(
             DoctorCommand.run(
-                ["--check-decrypt", "--json"],
+                ["--check-decrypt"],
                 healthProvider: { healthy },
-                decryptCheckProvider: { decryptCalls += 1; return okDecrypt },
-                writeStdout: writeStdout
+                writeStdout: { _ in }
             ),
-            0
+            2
         )
-        XCTAssertEqual(decryptCalls, 1)
-        let okJSON = try JSONSerialization.jsonObject(with: stdout) as? [String: Any]
-        XCTAssertEqual(okJSON?["ok"] as? Bool, true)
 
-        stdout = Data()
         XCTAssertEqual(
             DoctorCommand.run(
-                ["--check-decrypt", "--json"],
+                ["--bundle", "/tmp/out.zip"],
                 healthProvider: { healthy },
-                decryptCheckProvider: { failedDecrypt },
-                writeStdout: writeStdout
+                writeStdout: { _ in }
             ),
-            1
+            2
         )
-        let failedJSON = try JSONSerialization.jsonObject(with: stdout) as? [String: Any]
-        XCTAssertEqual(failedJSON?["ok"] as? Bool, false)
     }
 
     func testProbeDBCLIExitCodes() {

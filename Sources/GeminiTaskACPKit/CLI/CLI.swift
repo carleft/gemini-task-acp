@@ -11,11 +11,25 @@ public enum GeminiTaskACPCLI {
         case "--help", "-h":
             FileHandle.standardOutput.write(Data(helpText().utf8))
             return 0
+        case "help":
+            if args.count > 1 {
+                StderrLog.write(
+                    L10n.cliHelpUnexpectedArg(args[1], productName: Product.name),
+                    prefixed: false
+                )
+                return 2
+            }
+            FileHandle.standardOutput.write(Data(helpText().utf8))
+            return 0
         case "--version", "-v", "-V":
             FileHandle.standardOutput.write(Data((Product.cliVersionLine + "\n").utf8))
             return 0
+        case "config":
+            return ConfigCommand.run(Array(args.dropFirst()))
         case "doctor":
             return DoctorCommand.run(Array(args.dropFirst()))
+        case "authorize-keychain":
+            return AuthorizeKeychainCommand.run(Array(args.dropFirst()))
         case "bugreport":
             return BugreportCommand.run(Array(args.dropFirst()))
         case "probe-db":
