@@ -75,8 +75,10 @@ final class AXProcessLock {
 
     let lockURL: URL
     private let pathKey: String
+    private let onContention: (() -> Void)?
 
-    init(directory: URL = RuntimeConfig.stateDirectory()) {
+    init(directory: URL = RuntimeConfig.stateDirectory(), onContention: (() -> Void)? = nil) {
+        self.onContention = onContention
         self.lockURL = directory.appendingPathComponent(Self.lockFileName)
         self.pathKey = self.lockURL.standardizedFileURL.path
     }
@@ -114,11 +116,21 @@ final class AXProcessLock {
             return .failed(errno: EIO)
         }
 
-        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, S_IRUSR | S_IWUSR)
         guard fd >= 0 else {
             let err = errno
             Self.releaseInProcessSlot(pathKey: pathKey)
             StderrLog.write("ax_lock_open_or_flock_failed op=\(op) errno=\(err)")
+            return .failed(errno: err)
+        }
+
+        var st = stat()
+        let statResult = fstat(fd, &st)
+        guard statResult == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            let err = statResult == 0 ? EINVAL : errno
+            close(fd)
+            Self.releaseInProcessSlot(pathKey: pathKey)
+            StderrLog.write("ax_lock_invalid_file op=\(op) errno=\(err)")
             return .failed(errno: err)
         }
 
@@ -142,6 +154,7 @@ final class AXProcessLock {
                 continue
             }
             if err == EWOULDBLOCK || err == EAGAIN {
+                if backoffIndex == 0 { onContention?() }
                 if shouldCancel?() == true {
                     close(fd)
                     Self.releaseInProcessSlot(pathKey: pathKey)

@@ -119,6 +119,7 @@ enum DBTurnCoordinator {
             }
             return dbObservation(
                 snapshot: snapshot,
+                origin: .assistant,
                 approval: resolvedApproval,
                 blocksFinish: resolvedApproval != nil,
                 error: surfacedError,
@@ -131,6 +132,7 @@ enum DBTurnCoordinator {
                 if let held = state.lastDBSnapshot {
                     return dbObservation(
                         snapshot: held,
+                        origin: .heldAfterAssistant,
                         approval: holdPreservingApproval(approval, snapshot: held),
                         stopVisible: true,
                         blocksFinish: true,
@@ -139,6 +141,7 @@ enum DBTurnCoordinator {
                     )
                 }
                 return pendingObservation(
+                    origin: .heldAfterAssistant,
                     approval: approval,
                     byteSize: baselineByteSize,
                     diagnostic: "awaiting-assistant-row"
@@ -244,6 +247,7 @@ enum DBTurnCoordinator {
 
     private static func dbObservation(
         snapshot: DBReplySnapshot,
+        origin: TurnObservationOrigin = .none,
         approval: ApprovalRequest?,
         stopVisible: Bool? = nil,
         blocksFinish: Bool,
@@ -261,6 +265,7 @@ enum DBTurnCoordinator {
             blocksFinish: blocksFinish,
             error: error,
             replyFromDB: true,
+            origin: origin,
             dbDiagnostic: diagnostic,
             dbCompletion: snapshot.completionSignal,
             thoughts: thoughtLines(snapshot.thoughtText),
@@ -313,6 +318,7 @@ enum DBTurnCoordinator {
     }
 
     private static func pendingObservation(
+        origin: TurnObservationOrigin = .none,
         approval: ApprovalRequest?,
         byteSize: Int,
         diagnostic: String
@@ -327,6 +333,7 @@ enum DBTurnCoordinator {
             blocksFinish: true,
             error: nil,
             replyFromDB: true,
+            origin: origin,
             dbDiagnostic: diagnostic,
             dbCompletion: .streaming
         )

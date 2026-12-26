@@ -3,6 +3,10 @@ import SQLite3
 
 final class AcpServerTests {
     func runAll() throws {
+        for freeze in FrozenDriver.Freeze.allCases {
+            try testFrozenAssistantReleasesQueuedTurn(freeze)
+        }
+        try testCancelAndDeadlineDuringExpiringRead()
         try testTurnTimeoutIsOptionalAndConfigurable()
         try testPersistentObservationErrorEndsTurnAfterGrace()
         try testTransientObservationErrorDoesNotEndTurn()
@@ -2697,5 +2701,249 @@ final class AcpServerTests {
             XCTAssertTrue(FileManager.default.fileExists(atPath: innerRoot.appendingPathComponent("logs/last-turn.log").path))
             XCTAssertTrue(FileManager.default.fileExists(atPath: innerRoot.appendingPathComponent("logs/last-trace.jsonl").path))
         }
+    }
+}
+
+private extension AcpServerTests {
+    final class FrozenDriver: AgentDriver {
+        enum Freeze: CaseIterable {
+            case repeatedStreaming, permanentHold, confirmationHold
+            case consentHold, consentConfirmationHold, consentNoise, consentReady
+            case truncatedComplete, terminalNoise, completeAtExpiry, shortSettle
+            case confirmationHardFailure, confirmationBusy, confirmationBusyOnce, busyThenProgress
+        }
+        let pollInterval: TimeInterval = 0.01
+        let firstSample = DispatchSemaphore(value: 0)
+        let freeze: Freeze
+        private var turn = 0
+        private var state = TurnReplyState()
+        var onSecondRead: (() -> Void)?
+        private var confirming = false
+        private(set) var confirmations = 0
+        private var advanced = false
+        private(set) var selectedStops: [String] = []
+        private var reads = 0
+        private(set) var holds = 0
+        private(set) var stops: [String] = []
+        private(set) var bindings: [String] = []
+
+        init(_ freeze: Freeze) { self.freeze = freeze }
+        func health() -> EnvironmentReport { EnvironmentReport() }
+        func currentModelName() -> String? { "Neon" }
+        func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+            turn += 1
+            bindings.append(existingChatUUID)
+            return existingChatUUID.isEmpty ? "chat-\(turn)" : existingChatUUID
+        }
+        func observation(chatUUID: String) -> TurnObservation {
+            guard turn == 1 else {
+                return TurnObservation(markdown: "done", stopVisible: false, byteSize: 4, replyFromDB: true, dbCompletion: .complete)
+            }
+            reads += 1
+            if reads == 2 { onSecondRead?() }
+            if confirming { confirmations += 1 }
+            var snapshot = DBReplySnapshot(
+                markdown: "partial", pk: 7, opt: 1, messageIndex: 1, byteSize: 7, rowCount: 1,
+                hasTaskArtifacts: false, activityBlockCount: 0, thoughtField19Count: 0, thoughtField21Count: 0,
+                topLevelVarints: [:], keyVersion: 1, cipherBytes: 8, plainBytes: 7,
+                completionSignal: .complete
+            )
+            var result: DBReplyReadResult?
+            switch freeze {
+            case .permanentHold, .repeatedStreaming:
+                snapshot.completionSignal = .streaming
+                if freeze == .permanentHold && reads > 1 { result = .noNewRow() }
+            case .confirmationHold:
+                if confirming { result = .noNewRow() }
+            case .consentHold, .consentConfirmationHold, .consentNoise, .consentReady:
+                snapshot.completionSignal = .streaming
+                if freeze == .consentHold {
+                    snapshot.remyToolCalls = [DecodedToolCall(name: "read_file", summary: "synthetic-private-summary")]
+                }
+                snapshot.hasToolConsentBlock = true
+                snapshot.goalStatus = .blocked
+                snapshot.waitingForUser = true
+                if (freeze == .consentHold && reads > 1) || (freeze == .consentConfirmationHold && confirming) {
+                    result = .noNewRow()
+                }
+                if freeze == .consentNoise {
+                    snapshot.unhandledMessageTreeFields = [
+                        UnhandledMessageTreeField(fieldNumber: 91, wireType: 2, byteSize: 10 + reads % 2)
+                    ]
+                }
+            case .truncatedComplete:
+                snapshot.completionSignal = reads == 1 ? .streaming : .complete
+                snapshot.markdown = reads == 1 ? "partial line\nheld tail" : "part"
+            case .terminalNoise:
+                snapshot.byteSize += reads % 2
+            case .shortSettle:
+                break
+            case .busyThenProgress:
+                if confirmations == 1 && !confirming && !advanced {
+                    Thread.sleep(forTimeInterval: 0.3)
+                    advanced = true
+                }
+                if advanced { snapshot.markdown = "advanced" }
+                if confirming && confirmations <= 2 { result = .transientError("busy") }
+            case .completeAtExpiry:
+                // Let calmSince form on read 2, then cross the deadline on the ready read.
+                if reads == 3 { Thread.sleep(forTimeInterval: 0.3) }
+            case .confirmationHardFailure:
+                if confirming { result = .hardFailure("fixture") }
+            case .confirmationBusy, .confirmationBusyOnce:
+                if confirming && (freeze == .confirmationBusy || confirmations == 1) {
+                    result = .transientError("busy")
+                }
+            }
+            if case .noNewRow = result { holds += 1 }
+            confirming = true
+            let sample = DBTurnCoordinator.observation(
+                state: &state, result: result ?? .decrypted(snapshot), now: Double(reads * 200)
+            )
+            if reads == 1 { firstSample.signal() }
+            return sample
+        }
+        func waitForNextPoll(timeout: TimeInterval) {
+            confirming = false
+            Thread.sleep(forTimeInterval: timeout)
+        }
+        func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+        func stopSelectedConversation(chatUUID: String) -> Bool {
+            selectedStops.append(chatUUID)
+            return stopConversation(chatUUID: chatUUID)
+        }
+        func stopConversation(chatUUID: String) -> Bool {
+            stops.append(chatUUID)
+            return false
+        }
+    }
+
+    func testCancelAndDeadlineDuringExpiringRead() throws {
+        for cancel in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let driver = FrozenDriver(.repeatedStreaming)
+            let control = TurnControl()
+            driver.onSecondRead = {
+                if cancel {
+                    control.cancel()
+                } else {
+                    Thread.sleep(forTimeInterval: 0.2)
+                }
+            }
+            let store = SessionStore(directory: root, environment: [:])
+            let server = AcpSessionServer(
+                driver: driver, sessions: store, mock: true, transport: RecordingTransport(),
+                environment: ["GEMINI_TASK_ACP_MODELS": "Neon", "GEMINI_TASK_ACP_STALL_TIMEOUT": "0.001",
+                              "GEMINI_TASK_ACP_TURN_TIMEOUT": "0.15", "LC_ALL": "C"]
+            )
+            let record = SessionRecord(sessionId: "a", chatUUID: "", cwd: root.path, model: "Neon",
+                                       title: "", createdAt: 1, updatedAt: 1, turnCount: 0)
+            store.upsert(record)
+            let outcome = server.runTurn(record: record, text: "test", control: control)
+            if cancel {
+                XCTAssertEqual(outcome.stopReason, "cancelled")
+                XCTAssertNil(outcome.failure)
+            } else {
+                XCTAssertEqual(outcome.failure, L10n.acpTurnTimeout(seconds: "0.15", locale: .en))
+            }
+            XCTAssertNil(outcome.errorData)
+            XCTAssertEqual(driver.stops, ["chat-1"])
+        }
+    }
+
+    func testFrozenAssistantReleasesQueuedTurn(_ freeze: FrozenDriver.Freeze) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = FrozenDriver(freeze)
+        let resume = DispatchSemaphore(value: 0)
+        driver.onSecondRead = { _ = resume.wait(timeout: .now() + 2) }
+        let harness = try PipeServerHarness(stateDir: root, environment: [
+            "GEMINI_TASK_ACP_MODELS": "Neon", "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("turn.log").path,
+            "GEMINI_TASK_ACP_STALL_TIMEOUT": [.shortSettle, .consentReady].contains(freeze) ? "0.001" : "0.25",
+            "GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE": "0.1", "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.01",
+        ], driver: driver)
+        defer { harness.shutdown() }
+        harness.send(["id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        XCTAssertNotNil(harness.waitForResponse(id: 1, timeout: 2))
+        func session(_ id: Int) -> String {
+            harness.send(["id": id, "method": "session/new", "params": ["cwd": root.path, "mcpServers": []]])
+            let result = harness.waitForResponse(id: id, timeout: 2)?["result"] as? [String: Any]
+            return result?["sessionId"] as? String ?? ""
+        }
+        func prompt(_ id: Int, _ sessionID: String) {
+            harness.send(["id": id, "method": "session/prompt",
+                          "params": ["sessionId": sessionID, "prompt": [["type": "text", "text": "test"]]]])
+        }
+        let a = session(2), b = session(3)
+        XCTAssertNotEqual(a, b)
+        prompt(4, a)
+        XCTAssertEqual(driver.firstSample.wait(timeout: .now() + 2), .success)
+        prompt(5, a)
+        prompt(6, b)
+        let busy = harness.waitForResponse(id: 5, timeout: 1)?["error"] as? [String: Any]
+        XCTAssertEqual(busy?["code"] as? Int, -32603)
+        XCTAssertEqual(busy?["message"] as? String, L10n.acpTurnAlreadyInProgress(locale: .en))
+        XCTAssertNil(harness.waitForResponse(id: 6, timeout: 0.05))
+        resume.signal()
+        guard let response = harness.waitForResponse(id: 4, timeout: 2) else {
+            XCTFail("testFrozenAssistantReleasesQueuedTurn(\(freeze)) A still busy after 2s")
+            XCTAssertNil(harness.waitForResponse(id: 6, timeout: 0))
+            harness.send(["method": "session/cancel", "params": ["sessionId": a]])
+            XCTAssertNotNil(harness.waitForResponse(id: 4, timeout: 2))
+            XCTAssertNotNil(harness.waitForResponse(id: 6, timeout: 2))
+            return
+        }
+        let error = response["error"] as? [String: Any]
+        let succeeds = [.consentReady, .completeAtExpiry, .shortSettle, .confirmationBusyOnce, .busyThenProgress].contains(freeze)
+        if succeeds {
+            XCTAssertEqual((response["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+        } else {
+            XCTAssertEqual(error?["code"] as? Int, -32603)
+            switch freeze {
+            case .confirmationHardFailure:
+                XCTAssertEqual(error?["message"] as? String, "DB reply read failed: fixture")
+            case .confirmationBusy:
+                XCTAssertEqual(error?["message"] as? String, "DB reply temporarily unavailable: confirmation timeout")
+            default:
+                XCTAssertEqual((error?["data"] as? [String: Any])?["reason"] as? String, "post_assistant_stall")
+            }
+        }
+        func expectSuccess(_ id: Int) {
+            let result = harness.waitForResponse(id: id, timeout: 2)?["result"] as? [String: Any]
+            XCTAssertEqual(result?["stopReason"] as? String, "end_turn")
+        }
+        expectSuccess(6)
+        prompt(7, a)
+        expectSuccess(7)
+        switch freeze {
+        case .permanentHold, .confirmationHold, .consentHold, .consentConfirmationHold:
+            XCTAssertGreaterThan(driver.holds, 1)
+        case .confirmationHardFailure, .completeAtExpiry, .shortSettle, .consentReady:
+            XCTAssertEqual(driver.confirmations, 1)
+        case .confirmationBusy:
+            XCTAssertGreaterThan(driver.confirmations, 1)
+        case .confirmationBusyOnce:
+            XCTAssertEqual(driver.confirmations, 2)
+        case .busyThenProgress:
+            XCTAssertEqual(driver.confirmations, 3)
+        default:
+            XCTAssertEqual(driver.confirmations, 0)
+        }
+        XCTAssertEqual(driver.stops, succeeds ? [] : ["chat-1"])
+        XCTAssertEqual(driver.selectedStops, driver.stops)
+        XCTAssertEqual(harness.responseCount(id: 4), 1)
+        if freeze == .consentHold {
+            let dir = root.appendingPathComponent("turns")
+            let archives = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            let logs = try archives.map { try String(contentsOf: $0, encoding: .utf8) }.joined()
+            XCTAssertTrue(logs.contains("tool_call_update"))
+            XCTAssertFalse(logs.contains("toolCallIdSuffix"))
+            XCTAssertFalse(logs.contains("synthetic-private-summary"))
+            XCTAssertFalse(logs.contains(root.path))
+        }
+        XCTAssertEqual(driver.bindings, ["", "", "chat-1"])
     }
 }

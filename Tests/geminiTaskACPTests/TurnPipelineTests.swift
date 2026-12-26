@@ -2,6 +2,11 @@ import Foundation
 
 final class TurnPipelineTests {
     func runAll() throws {
+        testStallConfiguration()
+        testStallWindowsAndNoise()
+        testStallProgressAndConfirmation()
+        testStallWaitsAndRecovery()
+        testShortStallTimeoutRespectsEngineWindows()
         testNormalStreamingPhases()
         testMultipleThoughtStatusChunksSingleObsSeq()
         testLateThoughtAfterAnswerT3VsGeneric()
@@ -1076,7 +1081,6 @@ final class TurnPipelineTests {
         // Case 1: finalSample gains a pendingActionCard -> continuePolling without finishing.
         var withCard = prev
         withCard.pendingActionCard = DecodedActionCard(cardID: "http://googleusercontent.com/action_card_content/confirm")
-        var permissions = PermissionGate()
         let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
         let cardStep = coordinator.confirmAndFinalize(
             previousSample: prev,
@@ -1087,7 +1091,7 @@ final class TurnPipelineTests {
             turnId: "t-confirm",
             obsSeq: 2,
             control: TurnControl(),
-            permissions: &permissions,
+            recovering: false,
             dispatch: { _ in },
             finishClientCancel: { .stop("cancelled") },
             finishEnded: { _ in .stop("end_turn") }
@@ -1113,7 +1117,7 @@ final class TurnPipelineTests {
             turnId: "t-confirm",
             obsSeq: 3,
             control: TurnControl(),
-            permissions: &permissions,
+            recovering: false,
             dispatch: { dispatchedEvents.append(contentsOf: $0.events) },
             finishClientCancel: { .stop("cancelled") },
             finishEnded: { _ in .stop("end_turn") }
@@ -3087,5 +3091,180 @@ private final class RecordingPermissionTransport: AcpTransport {
             }
             return false
         }
+    }
+}
+
+private extension TurnPipelineTests {
+    func testStallConfiguration() {
+        XCTAssertNil(RuntimeConfig.turnTimeout(environment: [:]))
+        XCTAssertEqual(RuntimeConfig.stallTimeout(environment: [:]), 600)
+        let key = "GEMINI_TASK_ACP_STALL_TIMEOUT"
+        for value in ["", "bad", "nan", "inf", "-inf", "0", "-0.01", "1e309", "1e308"] {
+            XCTAssertEqual(RuntimeConfig.stallTimeout(environment: [key: value]), 600, value)
+        }
+        XCTAssertEqual(RuntimeConfig.stallTimeout(environment: [key: " 0.25 "]), 0.25)
+        XCTAssertFalse(TurnPollPolicy.timeoutLabel(1e100).isEmpty)
+        XCTAssertTrue(L10n.acpPostAssistantStall(seconds: "600", locale: .zhHans).contains("600 秒"))
+        XCTAssertTrue(L10n.acpPostAssistantStall(seconds: "600", locale: .zhHans).contains("重试"))
+    }
+
+    func testStallWindowsAndNoise() {
+        var row = obs(markdown: "a", stop: true, completion: .streaming)
+        row.origin = .assistant
+        row.latestRowPK = 5
+        row.rowCount = 3
+        row.activityBlockCount = 2
+        row.operationCount = 4
+        func check(_ sample: TurnObservation, _ window: TimeInterval) {
+            var now = 0.0
+            var watchdog = TurnStallWatchdog(timeout: 10, clock: { now })
+            XCTAssertNil(watchdog.observe(sample))
+            var noisy = sample
+            noisy.byteSize += 5
+            noisy.unhandledMessageTreeFields = [UnhandledMessageTreeField(fieldNumber: 91, wireType: 2, byteSize: 15)]
+            noisy.dbDiagnostic = "opt=42"
+            noisy.stopVisible.toggle()
+            noisy.latestRowPK = 1
+            noisy.rowCount = 1
+            noisy.activityBlockCount = 1
+            noisy.operationCount = 1
+            now = 4
+            XCTAssertNil(watchdog.observe(noisy))
+            var hold = sample
+            hold.origin = .heldAfterAssistant
+            hold.blocksFinish = true
+            now = 8
+            XCTAssertNil(watchdog.observe(hold))
+            now = window - 0.001
+            XCTAssertNil(watchdog.observe(sample))
+            now = window
+            XCTAssertEqual(watchdog.observe(sample)?.window, window)
+            XCTAssertEqual(watchdog.observe(hold)?.elapsed, window)
+        }
+        check(row, 10)
+        row.goalStatus = .running
+        check(row, 30)
+        row.goalStatus = .unspecified
+        row.deliveryStatus = 1
+        check(row, 30)
+        row.deliveryStatus = 2
+        row.remyToolCalls = [DecodedToolCall(name: "tool")]
+        check(row, 30)
+        row.remyTaskComplete = true
+        check(row, 10)
+        row.remyTaskComplete = false
+        for status in [RemyGoalStatus.done, .failed] {
+            row.goalStatus = status
+            check(row, 10)
+        }
+    }
+
+    func testStallProgressAndConfirmation() {
+        var now = 0.0
+        var watchdog = TurnStallWatchdog(timeout: 10, clock: { now })
+        var row = obs(thought: "t", markdown: "a", stop: true, completion: .streaming)
+        XCTAssertNil(watchdog.observe(row))
+        now = 1000
+        XCTAssertNil(watchdog.observe(row))
+        row.origin = .assistant
+        XCTAssertNil(watchdog.observe(row))
+        let edits: [(inout TurnObservation) -> Void] = [
+            { $0.markdown = "b" }, { $0.thoughtText = "u" }, { $0.thoughts = ["v"] },
+            { $0.remyStatusLines = ["A"] }, { $0.remyStatusLines = ["B"] },
+            { $0.goalStatus = .done }, { $0.deliveryStatus = 2 }, { $0.remyTaskComplete = true },
+            { $0.remyToolCalls = [DecodedToolCall(name: "a")] }, { $0.remyToolCalls[0].name = "b" },
+            { $0.generatedImages = [DecodedGeneratedImage(dedupKey: "1", blockSource: "x")] },
+            { $0.documentArtifacts = [DecodedDocumentArtifact(inlineContent: "a")] },
+            { $0.documentArtifacts[0].inlineContent = "b" }, { $0.latestRowPK = 42 },
+            { $0.activityBlockCount += 1 }, { $0.operationCount += 1 }, { $0.rowCount += 1 },
+        ]
+        for edit in edits {
+            now += 10
+            edit(&row)
+            XCTAssertNil(watchdog.observe(row))
+        }
+        now += 10
+        row.stopVisible = false
+        row.dbCompletion = .complete
+        XCTAssertNil(watchdog.observe(row))
+        var hold = row
+        hold.origin = .heldAfterAssistant
+        hold.blocksFinish = true
+        for _ in 1...9 {
+            now += 1
+            XCTAssertNil(watchdog.observe(hold))
+            XCTAssertNil(watchdog.observe(row))
+        }
+        now += 1
+        XCTAssertEqual(watchdog.observe(row)?.origin, .assistant)
+        XCTAssertEqual(watchdog.observe(hold)?.origin, .heldAfterAssistant)
+        let engine = TurnEngine(dbCompleteSettle: 0)
+        let complete = obs(markdown: "done", stop: false, completion: .complete)
+        _ = engine.process(TurnEngineInput(observation: complete, obsSeq: 1, now: now))
+        let ready = engine.process(TurnEngineInput(observation: complete, obsSeq: 2, now: now + 1))
+        XCTAssertEqual(ready.phase, .complete)
+        XCTAssertTrue(ready.readyToFinish)
+        XCTAssertEqual(engine.markFailed(reason: "post_assistant_stall").phase, .failed)
+        var uncached = TurnStallWatchdog(timeout: 10, clock: { now })
+        XCTAssertNil(uncached.observe(hold))
+        now += 10
+        XCTAssertEqual(uncached.observe(hold)?.window, 10)
+    }
+
+    func testShortStallTimeoutRespectsEngineWindows() {
+        let engine = TurnEngine(dbSettle: 2, dbCompleteSettle: 0.25, emptyWait: 6, unresolvedConsentGrace: 4)
+        var row = obs(markdown: "", stop: false, completion: .complete)
+        row.origin = .assistant
+        func check(_ sample: TurnObservation, expected: TimeInterval) {
+            var now = 0.0
+            var watchdog = TurnStallWatchdog(timeout: 0.01, clock: { now })
+            let minimum = engine.minimumFinishWindow(for: sample)
+            XCTAssertNil(watchdog.observe(sample, minimumWindow: minimum))
+            XCTAssertNil(watchdog.observe(sample, minimumWindow: minimum))
+            now = expected - 0.001
+            XCTAssertNil(watchdog.observe(sample, minimumWindow: minimum))
+            now = expected
+            XCTAssertEqual(watchdog.observe(sample, minimumWindow: minimum)?.window, expected)
+        }
+        check(row, expected: 6)
+        row.markdown = "settling"
+        check(row, expected: 0.25)
+        row.dbCompletion = .stopped
+        check(row, expected: 0.25)
+        row.dbCompletion = .unknown
+        check(row, expected: 2)
+        row.dbCompletion = .streaming
+        row.goalStatus = .blocked
+        row.waitingForInput = true
+        row.hasToolConsentBlock = true
+        check(row, expected: 4)
+    }
+
+    func testStallWaitsAndRecovery() {
+        var now = 0.0
+        var watchdog = TurnStallWatchdog(timeout: 10, clock: { now })
+        var row = obs(markdown: "", stop: true, completion: .streaming)
+        row.origin = .assistant
+        row.goalStatus = .blocked
+        row.hasElicitationsBlock = true
+        XCTAssertNil(watchdog.observe(row))
+        enum Wait: CaseIterable { case input, browser, approval, recovery }
+        for mode in Wait.allCases {
+            var wait = row
+            wait.waitingForInput = mode == .input
+            wait.browserWaitingForUser = mode == .browser
+            if mode == .approval {
+                wait.approval = ApprovalRequest(kind: "execute", title: "Run?", target: "test", identity: "test")
+            }
+            now += 10
+            XCTAssertNil(watchdog.observe(wait, waiting: mode == .recovery))
+            now += 500
+            XCTAssertNil(watchdog.observe(wait, waiting: mode == .recovery))
+            XCTAssertNil(watchdog.observe(row))
+            now += 9
+            XCTAssertNil(watchdog.observe(row))
+        }
+        now += 1
+        XCTAssertEqual(watchdog.observe(row)?.elapsed, 10)
     }
 }

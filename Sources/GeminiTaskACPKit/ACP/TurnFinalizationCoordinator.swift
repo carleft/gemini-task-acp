@@ -24,7 +24,7 @@ struct TurnFinalizationCoordinator {
         turnId: String,
         obsSeq: Int,
         control: TurnControl,
-        permissions: inout PermissionGate,
+        recovering: Bool,
         dispatch: (TurnEngineOutput) -> Void,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
         finishEnded: (String) -> TurnExecutor.TurnOutcome
@@ -36,13 +36,7 @@ struct TurnFinalizationCoordinator {
             || finalSample.approval != nil
             || finalSample.pendingActionCard != nil
             || (finalSample.waitingForInput && !unresolvedConsentFinish)
-            || permissions.blocksFinish(
-                cardVisible: finalSample.approval != nil,
-                stopVisible: finalSample.stopVisible,
-                answer: finalSample.markdown,
-                byteSize: finalSample.byteSize,
-                now: finalNow
-            ) {
+            || recovering {
             return .continuePolling
         }
         if (wasUnresolvedConsentReady || unresolvedConsentFinish) && (changed || !unresolvedConsentFinish) {
@@ -87,14 +81,7 @@ struct TurnFinalizationCoordinator {
             && !finalSample.stopVisible
             && !finalSample.blocksFinish
             && finalSample.approval == nil
-            && !finalSample.waitingForInput
-            && !permissions.blocksFinish(
-                cardVisible: false,
-                stopVisible: finalSample.stopVisible,
-                answer: finalSample.markdown,
-                byteSize: finalSample.byteSize,
-                now: finalNow
-            ) {
+            && !finalSample.waitingForInput {
             if control.isCancelled() {
                 return .finish(finishClientCancel())
             }

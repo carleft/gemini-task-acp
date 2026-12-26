@@ -110,3 +110,13 @@ This document records the key architectural and security decisions in `gemini-ta
 - **Rejected alternatives**: Keeping `config list/get/set/unset` + 5 keys + `config --json`, keeping 12 extra `setup` flags / 4 extra `uninstall` flags / TCC reset helpers, keeping Keychain/bundle side effects in `doctor`, or adding `version` / `help <command>` aliases.
 - **Consequences**: End-user docs and `--help` stay minimal, `doctor` is safe in any shell or CI context, `setup` handles first-run Keychain authorization and one-shot Accessibility explicitly, and `config` persists only the two user-facing UX toggles.
 - **Code evidence**: [UserConfig.swift](../Sources/GeminiTaskACPKit/Support/UserConfig.swift), [ConfigCommand.swift](../Sources/GeminiTaskACPKit/CLI/ConfigCommand.swift), [AuthorizeKeychainCommand.swift](../Sources/GeminiTaskACPKit/CLI/AuthorizeKeychainCommand.swift), [DoctorCommand.swift](../Sources/GeminiTaskACPKit/CLI/DoctorCommand.swift), [CLI.swift](../Sources/GeminiTaskACPKit/CLI/CLI.swift), [setup-t3.js](../packaging/npm/bin/setup-t3.js), [uninstall-t3.js](../packaging/npm/bin/uninstall-t3.js)
+
+## 14. Bound silence after the first assistant row
+
+A tool-only or empty assistant row satisfies the 120-second first-response check. Repeated reads of a frozen row or a missing confirmation read can then occupy the serialized turn queue indefinitely. A fixed turn deadline would also interrupt healthy long tasks.
+
+Use a per-turn monotonic clock in the ACP poll loop. Start at the first decrypted assistant row and reset on changed content, task state, or new row or activity counts. Compare values in memory so equal-length edits count. A cached hold, byte-size jitter and WAL wakeups provide no evidence of progress. A real completion still needs confirmation. A hold during that read remains subject to the same clock.
+
+Allow ten minutes of silence by default. A streaming row with a running goal, unfinished tools or pending delivery gets thirty minutes total from the last change. Static flags grant this extension once. Suspend the clock for permission handling, recovery and explicit user waits. Keep the existing consent fallback and optional whole-turn deadline. On expiry, attempt Stop once and fail the turn with `post_assistant_stall`, retaining the session binding even if Stop fails.
+
+A task with no observable heartbeat can exceed its allowance while still running. Operators can raise the internal timeout in [CONTRIBUTING.md](../CONTRIBUTING.md). A failed Stop can leave Gemini working after the bridge releases the queue.

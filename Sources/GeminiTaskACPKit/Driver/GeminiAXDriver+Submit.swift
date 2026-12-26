@@ -11,17 +11,31 @@ extension LiveGeminiAXDriver {
         attachments: [PromptAttachment] = []
     ) throws -> String {
         let startedAt = CFAbsoluteTimeGetCurrent()
-        StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mount=\(mountDir) attachments=\(attachments.count)")
+        StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mounted=\(mountDir.isEmpty ? 0 : 1) attachments=\(attachments.count)")
         let context = try requireApp()
         if signInScreenVisible(application: context.application, window: context.window) {
             throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
         }
         ensureWALWatch()
 
+        func liveSelection() -> SidebarSelectionReadResult {
+            guard let window = GeminiAX.mainWindow(in: context.application) else { return .unreadable }
+            return readSelectedSidebarChatUUID(in: window)
+        }
+
+        func selectionGuard(_ target: SendSelectionGuard.Target) -> SendSelectionGuard {
+            SendSelectionGuard(
+                target: target,
+                clearCachedSelection: { self.cache.clearSelectedChat(clearLastKnown: false) },
+                readSelection: liveSelection
+            )
+        }
+
         if existingChatUUID.isEmpty {
             let beforeStore = try snapshotStoreBeforeNewChat()
             let tNewTaskStart = CFAbsoluteTimeGetCurrent()
             try startNewTask(application: context.application, window: context.window)
+            let initialSelection = liveSelection()
             let newTaskMs = Int(((CFAbsoluteTimeGetCurrent() - tNewTaskStart) * 1000).rounded())
             StderrLog.write("new task ready (\(newTaskMs)ms)")
 
@@ -71,7 +85,8 @@ extension LiveGeminiAXDriver {
                             before: beforeStore.bindingSnapshot,
                             minCreatedTimestamp: minCreated
                         )
-                    }
+                    },
+                    selectionGuard: selectionGuard(.newTask(initial: initialSelection))
                 )
             } catch {
                 if !attachments.isEmpty, !attachedRoots.isEmpty {
@@ -188,11 +203,7 @@ extension LiveGeminiAXDriver {
                 dbNewUserRowCheck: {
                     self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed)
                 },
-                preSendChatCheck: {
-                    self.cache.clearSelectedChat(clearLastKnown: false)
-                    guard let (_, currentWin) = self.cachedWindow(for: context.app) else { return false }
-                    return self.isSelectedChat(existingChatUUID, in: currentWin)
-                }
+                selectionGuard: selectionGuard(.followup(candidateIDs: locateCandidateIDs(existingChatUUID)))
             )
         } catch {
             if !attachments.isEmpty, !attachedRoots.isEmpty {

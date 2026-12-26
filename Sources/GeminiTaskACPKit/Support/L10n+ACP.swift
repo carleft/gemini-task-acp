@@ -141,6 +141,14 @@ extension L10n {
         )
     }
 
+    static func acpPostAssistantStall(seconds: String, locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "Gemini made no progress for \(seconds) seconds. Check the task in Gemini before retrying.",
+            zh: "Gemini 已有 \(seconds) 秒没有新进展。请先在 Gemini 中检查任务状态，然后重试。"
+        )
+    }
+
     static func acpTurnTimeout(seconds: String, locale: AppLocale = L10n.current) -> String {
         pick(
             locale,

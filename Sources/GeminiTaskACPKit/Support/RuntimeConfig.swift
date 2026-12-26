@@ -29,6 +29,12 @@ enum RuntimeConfig {
         return seconds
     }
 
+    static func stallTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
+        guard let raw = cleaned(environment["GEMINI_TASK_ACP_STALL_TIMEOUT"]),
+              let seconds = TimeInterval(raw), seconds > 0, (3 * seconds).isFinite else { return 600 }
+        return seconds
+    }
+
     /// `GEMINI_TASK_ACP_ERROR_GRACE` in seconds before a persistent observation error ends the turn.
     /// `0` fails on the first error sample; unset, negative, or invalid uses 15s.
     static func errorGrace(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {

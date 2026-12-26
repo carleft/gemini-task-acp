@@ -205,23 +205,64 @@ final class TurnExecutor {
         var errorGraceTracker = TurnErrorGraceTracker(graceInterval: errorGrace)
         let deadline = turnTimeout.map { Date().addingTimeInterval($0) }
         var lastSample = TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
-        while deadline.map({ Date() < $0 }) ?? true {
-            if control.isCancelled() {
-                return finishClientCancelTurn(
-                    chatUUID: chatUUID,
-                    engine: engine,
-                    presenter: presenter,
-                    stored: stored,
-                    turnId: turnId,
-                    obsSeq: obsSeq,
-                    sample: lastSample,
-                    trace: trace,
-                    imageExport: imageExport,
-                    control: control,
-                    counters: &counters,
-                    polls: polls
-                )
+        let stallTimeout = RuntimeConfig.stallTimeout(environment: environment)
+        var watchdog = TurnStallWatchdog(timeout: stallTimeout)
+        // Successful primary reads reset Storage's transient timer even when every
+        // confirmation is busy. Keep a separate grace across unchanged primaries.
+        var confirmationErrors = TurnErrorGraceTracker(
+            graceInterval: min(stallTimeout, DBTurnCoordinator.defaultTransientGrace)
+        )
+        var stall: TurnStallWatchdog.Expiry?
+
+        // PermissionGate mutates on resume. Share one decision per read with the finish path.
+        func observeProgress(_ sample: TurnObservation, now: TimeInterval) -> Bool {
+            let recovering = !sample.blocksFinish && sample.approval == nil && permissions.blocksFinish(
+                cardVisible: false, stopVisible: sample.stopVisible,
+                answer: sample.markdown, byteSize: sample.byteSize, now: now
+            )
+            stall = watchdog.observe(
+                sample, waiting: recovering,
+                minimumWindow: engine.minimumFinishWindow(for: sample)
+            )
+            if watchdog.didReset { confirmationErrors.reset() }
+            return recovering
+        }
+
+        func failObservation(_ sample: TurnObservation, shouldStop: Bool) -> TurnOutcome {
+            if shouldStop {
+                _ = driver.stopSelectedConversation(chatUUID: chatUUID)
             }
+            dispatch(
+                output: engine.markFailed(reason: "error"),
+                presenter: presenter,
+                sessionId: stored.sessionId,
+                turnId: turnId,
+                obsSeq: obsSeq,
+                sample: sample,
+                trace: trace,
+                chatUUID: chatUUID,
+                imageExport: imageExport,
+                control: control,
+                counters: &counters
+            )
+            trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: "error")
+            let outcome = failureAnnotator.annotate(
+                message: L10n.Errors.renderMessage(sample.error ?? "error", locale: locale),
+                plausible: GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: sample.error),
+                reason: "observation_error",
+                turnId: turnId,
+                obsSeq: obsSeq,
+                locale: locale
+            )
+            recorder.logEnd(
+                trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "error",
+                sample: sample, engine: engine, polls: polls, counters: counters
+            )
+            return outcome
+        }
+
+        while deadline.map({ Date() < $0 }) ?? true {
+            if control.isCancelled() { break }
             let observeStarted = Date()
             let sample = driver.observation(chatUUID: chatUUID)
             lastSample = sample
@@ -263,41 +304,13 @@ final class TurnExecutor {
             if sample.error != nil {
                 let errorEval = errorGraceTracker.evaluate(diagnostic: sample.dbDiagnostic)
                 if errorEval.shouldFail {
-                    if errorEval.shouldStopConversation {
-                        _ = driver.stopConversation(chatUUID: chatUUID)
-                    }
-                    dispatch(
-                        output: engine.markFailed(reason: "error"),
-                        presenter: presenter,
-                        sessionId: stored.sessionId,
-                        turnId: turnId,
-                        obsSeq: obsSeq,
-                        sample: sample,
-                        trace: trace,
-                        chatUUID: chatUUID,
-                        imageExport: imageExport,
-                        control: control,
-                        counters: &counters
-                    )
-                    trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: "error")
-                    let outcome = failureAnnotator.annotate(
-                        message: L10n.Errors.renderMessage(sample.error ?? "error", locale: locale),
-                        plausible: GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: sample.error),
-                        reason: "observation_error",
-                        turnId: turnId,
-                        obsSeq: obsSeq,
-                        locale: locale
-                    )
-                    recorder.logEnd(
-                        trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "error",
-                        sample: sample, engine: engine, polls: polls, counters: counters
-                    )
-                    return outcome
+                    return failObservation(sample, shouldStop: errorEval.shouldStopConversation)
                 }
                 driver.waitForNextPoll(timeout: driver.pollInterval)
                 continue
             }
             errorGraceTracker.reset()
+            let recovering = observeProgress(sample, now: now)
             if let approval = sample.approval {
                 let output = engine.process(TurnEngineInput(
                     observation: sample,
@@ -546,17 +559,8 @@ final class TurnExecutor {
                     turnId: turnId, obsSeq: obsSeq, polls: polls, counters: counters
                 )
             }
-            if sample.blocksFinish {
-                driver.waitForNextPoll(timeout: pollTimeout(for: sample))
-                continue
-            }
-            if permissions.blocksFinish(
-                cardVisible: false,
-                stopVisible: sample.stopVisible,
-                answer: sample.markdown,
-                byteSize: sample.byteSize,
-                now: now
-            ) {
+            if sample.blocksFinish || recovering {
+                if stall != nil { break }
                 driver.waitForNextPoll(timeout: pollTimeout(for: sample))
                 continue
             }
@@ -576,7 +580,21 @@ final class TurnExecutor {
                     first: false,
                     lastFingerprint: &lastDbFingerprint
                 )
+                if finalSample.error != nil || finalSample.dbDiagnostic == "transient-error" {
+                    let errorEval = confirmationErrors.evaluate(diagnostic: finalSample.dbDiagnostic)
+                    if errorEval.shouldFail {
+                        var failed = finalSample
+                        if failed.error == nil {
+                            failed.error = "DB reply temporarily unavailable: confirmation timeout"
+                        }
+                        return failObservation(failed, shouldStop: errorEval.shouldStopConversation)
+                    }
+                    driver.waitForNextPoll(timeout: driver.pollInterval)
+                    continue
+                }
+                if finalSample.origin == .assistant { confirmationErrors.reset() }
                 let finalNow = Date().timeIntervalSince1970
+                let finalRecovering = observeProgress(finalSample, now: finalNow)
                 let step = finalizationCoordinator.confirmAndFinalize(
                     previousSample: sample,
                     finalSample: finalSample,
@@ -586,7 +604,7 @@ final class TurnExecutor {
                     turnId: turnId,
                     obsSeq: obsSeq,
                     control: control,
-                    permissions: &permissions,
+                    recovering: finalRecovering,
                     dispatch: { output in
                         dispatch(
                             output: output,
@@ -626,19 +644,39 @@ final class TurnExecutor {
                         )
                     }
                 )
-                switch step {
-                case .finish(let outcome):
-                    return outcome
-                case .continuePolling:
-                    driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
-                    continue
-                }
+                if case .finish(let outcome) = step { return outcome }
             }
-            driver.waitForNextPoll(timeout: pollTimeout(for: sample))
+            if stall != nil { break }
+            driver.waitForNextPoll(timeout: pollTimeout(for: lastSample))
         }
-        _ = driver.stopConversation(chatUUID: chatUUID)
+        // Cancellation and the explicit whole-turn deadline take priority even
+        // when they arrive during the same read that exhausted the idle window.
+        if control.isCancelled() {
+            return finishClientCancelTurn(
+                chatUUID: chatUUID,
+                engine: engine,
+                presenter: presenter,
+                stored: stored,
+                turnId: turnId,
+                obsSeq: obsSeq,
+                sample: lastSample,
+                trace: trace,
+                imageExport: imageExport,
+                control: control,
+                counters: &counters,
+                polls: polls
+            )
+        }
+        if let deadline, Date() >= deadline { stall = nil }
+        let stopped = driver.stopSelectedConversation(chatUUID: chatUUID)
+        let reason = stall == nil ? "timeout" : "post_assistant_stall"
+        var fields = "because=\(reason)"
+        if let stall {
+            fields += " window=\(Self.timeoutLabel(stall.window)) elapsed=\(Self.timeoutLabel(stall.elapsed))"
+            fields += " origin=\(stall.origin.rawValue) polls=\(polls) stop=\(stopped ? 1 : 0)"
+        }
         dispatch(
-            output: engine.markFailed(reason: "timeout"),
+            output: engine.markFailed(reason: reason),
             presenter: presenter,
             sessionId: stored.sessionId,
             turnId: turnId,
@@ -650,19 +688,21 @@ final class TurnExecutor {
             control: control,
             counters: &counters
         )
-        trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: "timeout")
-        trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "timeout")
-        turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=timeout")
+        trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: reason)
+        trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: reason)
+        turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: fields)
         let outcome = failureAnnotator.annotate(
-            message: L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale),
+            message: stall.map { L10n.acpPostAssistantStall(seconds: Self.timeoutLabel($0.window), locale: locale) }
+                ?? L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale),
+            errorData: stall == nil ? nil : ["reason": reason],
             plausible: true,
-            reason: "timeout",
+            reason: reason,
             turnId: turnId,
             obsSeq: obsSeq,
             locale: locale
         )
         recorder.logEnd(
-            trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "timeout",
+            trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: reason,
             sample: nil, engine: engine, polls: polls, counters: counters
         )
         return outcome

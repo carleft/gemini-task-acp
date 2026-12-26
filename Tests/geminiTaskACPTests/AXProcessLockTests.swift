@@ -8,6 +8,7 @@ final class AXProcessLockTests {
         try testTimeoutWaitReturnsTimedOutWithinBounds()
         try testInProcessTwoThreadContentionAndReentrancyNoDeadlock()
         try testCloexecAndReleaseOnThrow()
+        try testRejectsSymlinkAndNonRegularFileWithoutLeakingSlot()
         testRuntimeConfigStateDirAutoWakeAndAXLockTimeout()
         testDisplayWakeCoordinatorAutoWakeOptOut()
         testAXLockErrorLocalization()
@@ -230,6 +231,42 @@ final class AXProcessLockTests {
         } else {
             XCTAssertTrue(false, "Expected lock to be released after throwing")
         }
+    }
+
+    private func testRejectsSymlinkAndNonRegularFileWithoutLeakingSlot() throws {
+        let dir = try makeTempDir("ax-lock-type")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lock = AXProcessLock(directory: dir)
+        func replaceAndAcquire() throws {
+            try FileManager.default.removeItem(at: lock.lockURL)
+            guard case .acquired(let token, _) = lock.acquire(op: "regular", timeout: 0) else {
+                XCTAssertTrue(false, "Failed opens and validation must release the in-process slot")
+                return
+            }
+            token.release()
+        }
+
+        let sentinel = dir.appendingPathComponent("sentinel")
+        let payload = Data("unchanged".utf8)
+        try payload.write(to: sentinel)
+        try FileManager.default.createSymbolicLink(at: lock.lockURL, withDestinationURL: sentinel)
+        if case .failed(let code) = lock.acquire(op: "symlink", timeout: 0) {
+            XCTAssertEqual(code, ELOOP)
+        } else {
+            XCTAssertTrue(false, "A symlink must fail before writing diagnostics")
+        }
+        let after = try Data(contentsOf: sentinel)
+        XCTAssertEqual(after, payload)
+        try replaceAndAcquire()
+        try FileManager.default.removeItem(at: lock.lockURL)
+
+        XCTAssertEqual(mkfifo(lock.lockURL.path, S_IRUSR | S_IWUSR), 0)
+        if case .failed(let code) = lock.acquire(op: "fifo", timeout: 0) {
+            XCTAssertEqual(code, EINVAL)
+        } else {
+            XCTAssertTrue(false, "A non-regular descriptor must fail validation")
+        }
+        try replaceAndAcquire()
     }
 
     private func testRuntimeConfigStateDirAutoWakeAndAXLockTimeout() {

@@ -198,7 +198,6 @@ struct TurnEventEmitter {
                     rawInput: rawInput,
                     contentText: contentText
                 )
-                let suffix = toolCallId.count <= 6 ? toolCallId : String(toolCallId.suffix(6))
                 trace.recordToolCallSend(
                     isUpdate: isUpdate,
                     toolCallId: toolCallId,
@@ -211,7 +210,7 @@ struct TurnEventEmitter {
                     turnId: turnId,
                     obsSeq: obsSeq,
                     event: "acp_send",
-                    fields: "kind=\(isUpdate ? "tool_call_update" : "tool_call") toolCallIdLen=\(toolCallId.count) toolCallIdSuffix=\(suffix) toolKind=\(kind) status=\(status) source=f31_tool"
+                    fields: "kind=\(isUpdate ? "tool_call_update" : "tool_call") toolKind=\(kind) status=\(status) source=f31_tool"
                 )
             case .richMedia(let text, let messageId, let source, let cumulative):
                 emit(sessionId: sessionId, kind: "agent_message_chunk", text: text, messageId: messageId)
