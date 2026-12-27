@@ -57,10 +57,7 @@ struct TurnPermissionFlow {
                 "status": "pending",
                 "rawInput": rawInput,
             ],
-            "options": [
-                ["optionId": "allow-once", "name": "Allow once", "kind": "allow_once"],
-                ["optionId": "reject-once", "name": "Reject once", "kind": "reject_once"],
-            ],
+            "options": PermissionOfferedOption.acpPayload(),
         ]
         let optionCount = (params["options"] as? [Any])?.count ?? 0
         turnLog.layer(
@@ -103,16 +100,20 @@ struct TurnPermissionFlow {
             responseSummary = "outcome=no_response_or_failed"
             choice = .cancelled
         } else {
-            switch AcpCodec.permissionDecision(response) {
+            let decoded = AcpCodec.permissionDecisionDetailed(
+                response,
+                offeredOptions: PermissionOfferedOption.standardRequest
+            )
+            switch decoded.choice {
             case .some(true):
                 decision = "allow"
                 outcome = "selected"
-                responseSummary = "outcome=selected optionId=allow-once"
+                responseSummary = "outcome=selected optionId=\(decoded.matchedOptionId ?? PermissionOfferedOption.allowOnce.optionId)"
                 choice = .allow
             case .some(false):
                 decision = "reject"
                 outcome = "selected"
-                responseSummary = "outcome=selected optionId=reject-once"
+                responseSummary = "outcome=selected optionId=\(decoded.matchedOptionId ?? PermissionOfferedOption.rejectOnce.optionId)"
                 choice = .reject
             case .none:
                 decision = "cancelled"

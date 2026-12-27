@@ -23,7 +23,7 @@ final class AcpSessionServer {
     private var adapterOverrideLocked = false
     private var clientTitle = ""
     private var clientName = ""
-    private var active: [String: TurnControl] = [:]
+    private var active: [String: ActiveTurn] = [:]
     var runningSessionId: String?
     /// Chat ids learned during an in-flight turn, including a first submit that has not been stored yet.
     private var turnChatUUIDs: [String: String] = [:]
@@ -31,6 +31,10 @@ final class AcpSessionServer {
     private var releaseAfterTurn: Set<String> = []
     /// Sessions with a queued `session/close` waiting for an active turn to exit.
     private var pendingCloseSessions: Set<String> = []
+    /// `session/close` request ids waiting for one shared cleanup pass.
+    private var pendingCloseResponseIDs: [String: [Any]] = [:]
+    /// Leases acquired for idle `session/close` and released after finalize.
+    private var closeHeldLeases: [String: SessionTurnLease] = [:]
     /// Tracks queued and in-flight `session/close` cleanup work for bounded EOF draining.
     private let closeGroup = DispatchGroup()
     private var inFlightCloseCount = 0
@@ -90,6 +94,7 @@ final class AcpSessionServer {
     }
 
     func serve() -> Int32 {
+        SessionTurnLease.sweepStale(directory: sessions.directory)
         PromptInputImageStore.shared.sweepStaleTempFiles()
         let mode = mock ? " --mock" : ""
         StderrLog.write("\(Product.cliVersionLine) ACP v1\(mode)")
@@ -103,7 +108,7 @@ final class AcpSessionServer {
 
     private func cancelActiveTurnsOnEOF() {
         lock.lock()
-        let activeControls = Array(active.values)
+        let activeControls = active.values.map(\.control)
         lock.unlock()
         for control in activeControls {
             control.cancel()
@@ -385,9 +390,34 @@ final class AcpSessionServer {
             candidates: inputs.candidates
         )
         let state = modelCatalogState(selected: resolved, inputs: inputs)
-        record.model = (state.models["currentModelId"] as? String) ?? resolved
-        sessions.upsert(record)
-        transport.respond(id: id, result: sessionResult(record, includeID: false, state: state))
+        let sanitizedModel = (state.models["currentModelId"] as? String) ?? resolved
+        let identity = record
+        sessions.mutate(sessionId) { row in
+            if row.threadId == nil, let threadId = identity.threadId {
+                row.threadId = threadId
+            }
+            if row.clientKind == nil
+                || (row.clientKind == .generic && identity.clientKind != .generic)
+                || (identity.clientKind == .t3Delegated && row.clientKind != .t3Delegated)
+            {
+                row.clientKind = identity.clientKind
+            }
+            row.model = sanitizedModel
+            row.requestedModel = nil
+            row.updatedAt = Date().timeIntervalSince1970
+            row.closedAt = nil
+        }
+        guard let refreshed = sessions.get(sessionId) else {
+            respondOutOfTurnError(
+                method: "session/resume",
+                id: id,
+                code: -32002,
+                reason: "unknown_session",
+                message: L10n.acpUnknownSession(locale: locale)
+            )
+            return
+        }
+        transport.respond(id: id, result: sessionResult(refreshed, includeID: false, state: state))
     }
 
     private func setConfigOption(id: Any, params: [String: Any]) {
@@ -613,8 +643,24 @@ final class AcpSessionServer {
         return result
     }
 
+    private func respondTurnAlreadyInProgress(method: String, id: Any, sessionId: String) {
+        respondOutOfTurnError(
+            method: method,
+            id: id,
+            code: -32603,
+            reason: "turn_already_in_progress",
+            sessionId: sessionId,
+            message: L10n.acpTurnAlreadyInProgress(locale: locale)
+        )
+    }
+
+    private func respondSessionLeaseFailed(method: String, id: Any, sessionId: String, errno err: Int32) {
+        StderrLog.write("\(method) error code=-32603 reason=session_lease_failed sessionId=\(sessionId) errno=\(err)")
+        transport.respondError(id: id, code: -32603, message: L10n.acpTurnFailed(locale: locale))
+    }
+
     private func startPrompt(id: Any, params: [String: Any]) {
-        guard let sessionId = params["sessionId"] as? String, let record = sessions.get(sessionId) else {
+        guard let sessionId = params["sessionId"] as? String else {
             respondOutOfTurnError(
                 method: "session/prompt",
                 id: id,
@@ -624,6 +670,49 @@ final class AcpSessionServer {
             )
             return
         }
+
+        lock.lock()
+        let locallyBusy = active[sessionId] != nil || pendingCloseSessions.contains(sessionId)
+        lock.unlock()
+        if locallyBusy {
+            respondTurnAlreadyInProgress(method: "session/prompt", id: id, sessionId: sessionId)
+            return
+        }
+
+        let leaseResult = SessionTurnLease.tryAcquire(directory: sessions.directory, sessionId: sessionId)
+        var acquiredLease: SessionTurnLease?
+        defer {
+            if let acquiredLease { acquiredLease.release() }
+        }
+        switch leaseResult {
+        case .acquired(let lease):
+            acquiredLease = lease
+        case .busy:
+            respondTurnAlreadyInProgress(method: "session/prompt", id: id, sessionId: sessionId)
+            return
+        case .failed(let err):
+            respondSessionLeaseFailed(method: "session/prompt", id: id, sessionId: sessionId, errno: err)
+            return
+        }
+
+        let record: SessionRecord
+        do {
+            guard let fresh = try sessions.getFresh(sessionId) else {
+                respondOutOfTurnError(
+                    method: "session/prompt",
+                    id: id,
+                    code: -32002,
+                    reason: "unknown_session",
+                    message: L10n.acpUnknownSession(locale: locale)
+                )
+                return
+            }
+            record = fresh
+        } catch {
+            respondSessionLeaseFailed(method: "session/prompt", id: id, sessionId: sessionId, errno: EIO)
+            return
+        }
+
         let parsed = AcpCodec.parsePrompt(params["prompt"], locale: locale)
         if !parsed.imageErrors.isEmpty {
             StderrLog.write("prompt_image_rejected count=\(parsed.imageErrors.count)")
@@ -662,20 +751,16 @@ final class AcpSessionServer {
         let turnAdapter = currentAdapter()
         let ready = backfillSessionIdentity(sessionId: sessionId, fallback: record, params: params)
         let control = TurnControl()
+        let admission = ActiveTurn(control: control, lease: acquiredLease!)
+        acquiredLease = nil
+
         lock.lock()
-        if active[sessionId] != nil {
+        if active[sessionId] != nil || pendingCloseSessions.contains(sessionId) {
             lock.unlock()
-            respondOutOfTurnError(
-                method: "session/prompt",
-                id: id,
-                code: -32603,
-                reason: "turn_already_in_progress",
-                sessionId: sessionId,
-                message: L10n.acpTurnAlreadyInProgress(locale: locale)
-            )
+            respondTurnAlreadyInProgress(method: "session/prompt", id: id, sessionId: sessionId)
             return
         }
-        active[sessionId] = control
+        active[sessionId] = admission
         lock.unlock()
 
         var dispatched = false
@@ -684,7 +769,12 @@ final class AcpSessionServer {
             if !dispatched {
                 PromptInputImageStore.shared.cleanup(attachments)
                 lock.lock()
-                active[sessionId] = nil
+                if let entry = active[sessionId], entry.control === control {
+                    if !entry.closeOwnsLease {
+                        entry.lease.release()
+                    }
+                    active[sessionId] = nil
+                }
                 lock.unlock()
             }
         }
@@ -709,6 +799,16 @@ final class AcpSessionServer {
         turnQueue.async { [weak self] in
             defer { PromptInputImageStore.shared.cleanup(turnAttachments) }
             guard let self else { return }
+            self.lock.lock()
+            guard let entry = self.active[sessionId],
+                  entry.control === control,
+                  entry.phase == .queued
+            else {
+                self.lock.unlock()
+                return
+            }
+            entry.phase = .running
+            self.lock.unlock()
             let outcome = self.runTurn(
                 record: ready,
                 text: text,
@@ -717,7 +817,7 @@ final class AcpSessionServer {
                 attachments: turnAttachments,
                 unhandledPromptBlocks: unhandledBlocks
             )
-            self.deliver(outcome, id: id, sessionId: sessionId)
+            self.deliver(outcome, id: id, sessionId: sessionId, control: control)
         }
     }
 
@@ -742,7 +842,12 @@ final class AcpSessionServer {
         StderrLog.write(formatted)
     }
 
-    private func deliver(_ outcome: TurnOutcome, id: Any, sessionId: String) {
+    private func deliver(_ outcome: TurnOutcome, id: Any, sessionId: String, control: TurnControl) {
+        lock.lock()
+        let stopBarrier = active[sessionId]?.stopBarrier
+        lock.unlock()
+        stopBarrier?.wait()
+
         lock.lock()
         let trackedBeforeClear = (turnChatUUIDs[sessionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         lock.unlock()
@@ -758,13 +863,21 @@ final class AcpSessionServer {
                 }
             }
         }
+        var leaseToRelease: SessionTurnLease?
         lock.lock()
-        active[sessionId] = nil
         let pendingRelease = releaseAfterTurn.remove(sessionId) != nil
         let hasPendingClose = pendingCloseSessions.contains(sessionId)
         let tracked = turnChatUUIDs.removeValue(forKey: sessionId) ?? ""
         if hasPendingClose, !tracked.isEmpty {
             closedTurnChatUUIDs[sessionId] = tracked
+        }
+        if let entry = active[sessionId], entry.control === control {
+            if entry.closeOwnsLease {
+                closeHeldLeases[sessionId] = entry.lease
+            } else {
+                leaseToRelease = entry.lease
+            }
+            active[sessionId] = nil
         }
         lock.unlock()
         if pendingRelease && !hasPendingClose {
@@ -774,6 +887,7 @@ final class AcpSessionServer {
             }
         }
         syncObservedModelAfterTurn(sessionId: sessionId, trackedChatUUID: tracked)
+        leaseToRelease?.release()
         if let reason = outcome.stopReason {
             transport.respond(id: id, result: ["stopReason": reason])
         } else {
@@ -978,11 +1092,17 @@ final class AcpSessionServer {
     private func cancel(_ params: [String: Any]) {
         guard let sessionId = params["sessionId"] as? String else { return }
         lock.lock()
-        let control = active[sessionId]
+        let entry = active[sessionId]
+        let control = entry?.control
         let isRunning = runningSessionId == sessionId
+        let stopBarrier = entry?.stopBarrier
+        if isRunning {
+            stopBarrier?.enter()
+        }
         lock.unlock()
         control?.cancel()
         if isRunning {
+            defer { stopBarrier?.leave() }
             lock.lock()
             let tracked = turnChatUUIDs[sessionId] ?? ""
             lock.unlock()
@@ -999,48 +1119,95 @@ final class AcpSessionServer {
             if let id { transport.respond(id: id, result: [:]) }
             return
         }
-        cancel(params)
 
         lock.lock()
-        let targetActive = active[sessionId] != nil
+        if let id {
+            pendingCloseResponseIDs[sessionId, default: []].append(id)
+        }
+        if pendingCloseSessions.contains(sessionId) {
+            lock.unlock()
+            return
+        }
+        let activeEntry = active[sessionId]
+        if activeEntry != nil {
+            activeEntry?.closeOwnsLease = true
+            releaseAfterTurn.insert(sessionId)
+            pendingCloseSessions.insert(sessionId)
+            let tracked = closedTurnChatUUIDs[sessionId] ?? turnChatUUIDs[sessionId] ?? ""
+            if !tracked.isEmpty {
+                closedTurnChatUUIDs[sessionId] = tracked
+            }
+            lock.unlock()
+            cancel(params)
+            enqueueCloseCleanup(sessionId: sessionId)
+            return
+        }
         lock.unlock()
+
+        cancel(params)
+
+        let leaseResult = SessionTurnLease.tryAcquire(directory: sessions.directory, sessionId: sessionId)
+        switch leaseResult {
+        case .busy:
+            if let id {
+                respondTurnAlreadyInProgress(method: "session/close", id: id, sessionId: sessionId)
+            } else {
+                StderrLog.write("session/close skipped reason=turn_already_in_progress sessionId=\(sessionId)")
+            }
+            lock.lock()
+            pendingCloseResponseIDs[sessionId] = []
+            lock.unlock()
+            return
+        case .failed(let err):
+            if let id {
+                respondSessionLeaseFailed(method: "session/close", id: id, sessionId: sessionId, errno: err)
+            } else {
+                StderrLog.write("session/close skipped reason=session_lease_failed sessionId=\(sessionId) errno=\(err)")
+            }
+            lock.lock()
+            pendingCloseResponseIDs[sessionId] = []
+            lock.unlock()
+            return
+        case .acquired(let lease):
+            lock.lock()
+            closeHeldLeases[sessionId] = lease
+            pendingCloseSessions.insert(sessionId)
+            lock.unlock()
+        }
 
         let target = closeTarget(sessionId: sessionId)
         let needsAXDelete = target.shouldDelete && !target.chatUUID.isEmpty
 
-        // Fast path: the target has no in-flight turn and needs no AX deletion. Complete
-        // immediately instead of queueing behind unrelated turns (keeps stdin responsive).
-        if !targetActive && !needsAXDelete {
-            if target.chatUUID.isEmpty {
-                sessions.remove(sessionId)
-            } else {
-                driver.releaseSession(chatUUID: target.chatUUID)
-                if target.policy == .off && target.record?.isDelegated == true {
-                    markPendingCleanup(sessionId: sessionId, chatUUID: target.chatUUID)
-                }
-            }
-            if let id {
-                transport.respond(id: id, result: [:])
-            }
+        if !needsAXDelete {
+            performIdleCloseFastPath(sessionId: sessionId, target: target)
             return
         }
 
+        enqueueCloseCleanup(sessionId: sessionId)
+    }
+
+    private func performIdleCloseFastPath(
+        sessionId: String,
+        target: (record: SessionRecord?, chatUUID: String, tracked: String, policy: DeleteOnClosePolicy, shouldDelete: Bool)
+    ) {
+        if target.chatUUID.isEmpty {
+            sessions.remove(sessionId)
+        } else {
+            driver.releaseSession(chatUUID: target.chatUUID)
+            if target.policy == .off && target.record?.isDelegated == true {
+                markPendingCleanup(sessionId: sessionId, chatUUID: target.chatUUID)
+            }
+        }
+        finishCloseResponses(sessionId: sessionId)
+    }
+
+    private func enqueueCloseCleanup(sessionId: String) {
         let timeout = RuntimeConfig.deleteOnCloseTimeout(environment: runtimeEnvironment)
         let closeDeadline = CFAbsoluteTimeGetCurrent() + timeout
-
         closeGroup.enter()
         lock.lock()
         inFlightCloseCount += 1
-        if targetActive {
-            releaseAfterTurn.insert(sessionId)
-        }
-        pendingCloseSessions.insert(sessionId)
-        if !target.tracked.isEmpty {
-            closedTurnChatUUIDs[sessionId] = target.tracked
-        }
         lock.unlock()
-
-        // Strong capture: the response and cleanup must never be dropped with `self`.
         turnQueue.async {
             defer {
                 self.lock.lock()
@@ -1049,9 +1216,20 @@ final class AcpSessionServer {
                 self.closeGroup.leave()
             }
             self.finalizeCloseSession(sessionId: sessionId, closeDeadline: closeDeadline)
-            if let id {
-                self.transport.respond(id: id, result: [:])
-            }
+            self.finishCloseResponses(sessionId: sessionId)
+        }
+    }
+
+    private func finishCloseResponses(sessionId: String) {
+        lock.lock()
+        pendingCloseSessions.remove(sessionId)
+        releaseAfterTurn.remove(sessionId)
+        let lease = closeHeldLeases.removeValue(forKey: sessionId)
+        let ids = pendingCloseResponseIDs.removeValue(forKey: sessionId) ?? []
+        lock.unlock()
+        lease?.release()
+        for responseID in ids {
+            transport.respond(id: responseID, result: [:])
         }
     }
 
@@ -1123,8 +1301,6 @@ final class AcpSessionServer {
 
     private func finalizeCloseSession(sessionId: String, closeDeadline: CFAbsoluteTime) {
         lock.lock()
-        pendingCloseSessions.remove(sessionId)
-        releaseAfterTurn.remove(sessionId)
         let tracked = closedTurnChatUUIDs.removeValue(forKey: sessionId)
             ?? turnChatUUIDs.removeValue(forKey: sessionId)
             ?? ""
@@ -1182,6 +1358,25 @@ final class AcpSessionServer {
         if policy == .off && record?.isDelegated == true {
             markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID)
         }
+    }
+}
+
+private enum TurnAdmissionPhase {
+    case queued
+    case running
+}
+
+private final class ActiveTurn {
+    let control: TurnControl
+    let lease: SessionTurnLease
+    var phase: TurnAdmissionPhase
+    var closeOwnsLease = false
+    let stopBarrier = DispatchGroup()
+
+    init(control: TurnControl, lease: SessionTurnLease) {
+        self.control = control
+        self.lease = lease
+        self.phase = .queued
     }
 }
 

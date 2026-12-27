@@ -50,6 +50,9 @@ const DOCTOR_CHECK_TIMEOUT_MS = 8000;
 const KEYCHAIN_CHECK_TIMEOUT_MS = 120000;
 const OVERRIDE_GEMINI_ENGLISH_CMD =
   "defaults write com.google.GeminiMacOS AppleLanguages -array en";
+// A host Accessibility snapshot is a point-in-time check written by the T3-launched
+// provider. Older receipts are reported as stale instead of as a current grant state.
+const HOST_ACCESSIBILITY_SNAPSHOT_STALE_AFTER_SECONDS = 24 * 60 * 60;
 
 const USAGE = `Configure the gemini-task-acp provider in T3 Code.
 
@@ -600,17 +603,66 @@ function runAuthorizeKeychain(doctorBin, env, addCleanup, timeoutMs = KEYCHAIN_C
   });
 }
 
-function formatDoctorSummaryLines(report, options = {}) {
-  const { keychainResult = null, keychainSkipped = null } = options;
-  const lines = [];
+function formatSnapshotAge(ageSeconds) {
+  if (ageSeconds < 60) return "just now";
+  if (ageSeconds < 3600) return `${Math.floor(ageSeconds / 60)}m ago`;
+  if (ageSeconds < 86400) return `${Math.floor(ageSeconds / 3600)}h ago`;
+  return `${Math.floor(ageSeconds / 86400)}d ago`;
+}
 
+function describeHostAccessibility(host, nowMs = Date.now()) {
+  if (!isPlainObject(host) || typeof host.trusted !== "boolean") {
+    return { state: "missing", trusted: null, ageSeconds: null };
+  }
+  const updatedAt = host.updatedAt;
+  if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt) || updatedAt <= 0) {
+    return { state: "unconfirmed", trusted: host.trusted, ageSeconds: null };
+  }
+  const ageSeconds = Math.max(0, Math.floor(nowMs / 1000) - Math.floor(updatedAt));
+  if (ageSeconds > HOST_ACCESSIBILITY_SNAPSHOT_STALE_AFTER_SECONDS) {
+    return { state: "stale", trusted: host.trusted, ageSeconds };
+  }
+  return {
+    state: host.trusted ? "trusted" : "untrusted",
+    trusted: host.trusted,
+    ageSeconds,
+  };
+}
+
+function formatHostAccessibilityLine(hostState) {
+  if (hostState.state === "missing") {
+    return "  [next] Accessibility (T3 host launcher): unconfirmed — no T3-launched provider receipt recorded yet; rerun `gemini-task-acp setup` from an interactive terminal and start T3 Code";
+  }
+  if (hostState.state === "unconfirmed") {
+    return `  [next] Accessibility (T3 host launcher): unconfirmed — receipt has no timestamp (last recorded as ${
+      hostState.trusted ? "granted" : "not granted"
+    }); rerun \`gemini-task-acp setup\` from an interactive terminal and start T3 Code`;
+  }
+  const age = formatSnapshotAge(hostState.ageSeconds);
+  if (hostState.state === "stale") {
+    return `  [warn] Accessibility (T3 host launcher): last recorded as ${
+      hostState.trusted ? "granted" : "not granted"
+    } ${age} (stale) — rerun \`gemini-task-acp setup\` from an interactive terminal and start T3 Code to refresh`;
+  }
+  if (hostState.state === "trusted") {
+    return `  [ok] Accessibility (T3 host launcher): granted for the T3-launched provider (last recorded ${age})`;
+  }
+  return `  [!!] Accessibility (T3 host launcher): not granted for the T3-launched provider (last recorded ${age}) — rerun \`gemini-task-acp setup\` from an interactive terminal`;
+}
+
+function formatDoctorSummaryLines(report, options = {}) {
+  const { keychainResult = null, keychainSkipped = null, now = Date.now() } = options;
+  const lines = [];
+  const hostState = describeHostAccessibility(report.hostAccessibility, now);
+
+  lines.push(formatHostAccessibilityLine(hostState));
   if (report.accessibilityTrusted === true) {
     lines.push(
-      `  [ok] Accessibility: granted for this terminal/shell process (T3's provider uses the T3 launcher's own grant; see the Accessibility guidance above)`
+      "  [ok] Accessibility: granted for this terminal/shell process (separate from the T3 launcher's grant)"
     );
   } else {
     lines.push(
-      `  [!!] Accessibility: not granted for this terminal/shell process — T3's provider uses the T3 launcher's own grant; enable T3 in ${SETTINGS_PANE_PATH}`
+      "  [!!] Accessibility: not granted for this terminal/shell process (separate from the T3 launcher's grant)"
     );
   }
 
@@ -721,13 +773,25 @@ function formatDoctorSummaryLines(report, options = {}) {
     );
   }
 
-  // The initial doctor snapshot predates interactive authorization.
+  // The initial doctor snapshot predates interactive authorization. A confirmed host
+  // receipt describes the T3-launched provider; the terminal's AX check does not.
+  const hostConfirmedTrusted = hostState.state === "trusted";
+  const hostConfirmedUntrusted = hostState.state === "untrusted";
+  const providerAccessibilityOk = hostConfirmedTrusted
+    ? true
+    : hostConfirmedUntrusted
+      ? false
+      : report.accessibilityTrusted === true;
+  const keychainAuthorized =
+    keychainResult?.keychainAuthorized === true || keychainState === "authorized";
   const allReady =
     !decryptFailed &&
-    (report.ready === true || (keychainResult?.keychainAuthorized === true &&
-      report.accessibilityTrusted && report.geminiInstalled && report.geminiRunning &&
-      report.mainWindow && !report.screenLocked && !report.displayAsleep &&
-      report.storeReadable && report.geminiSignedIn !== false)) &&
+    (report.ready === true
+      ? !hostConfirmedUntrusted
+      : keychainAuthorized && providerAccessibilityOk &&
+        report.geminiInstalled && report.geminiRunning && report.mainWindow &&
+        !report.screenLocked && !report.displayAsleep && report.storeReadable &&
+        report.geminiSignedIn !== false) &&
     report.taskMode !== false &&
     report.geminiUILanguageSupport !== "unsupported";
   if (decryptFailed) {

@@ -732,11 +732,12 @@ final class TurnExecutor {
         } else {
             sessions.upsert(stored)
         }
+        let terminal = TurnTerminalOutcome.fromFinishBecause(because)
         recorder.logEnd(
-            trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "end_turn", because: because,
+            trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: terminal.acpStopReason, because: because,
             sample: sample, engine: engine, polls: polls, counters: counters
         )
-        return .stop("end_turn")
+        return .stop(terminal.acpStopReason)
     }
 
     func pollTimeout(for sample: TurnObservation) -> TimeInterval {

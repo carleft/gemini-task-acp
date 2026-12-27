@@ -45,7 +45,17 @@ struct TurnSubmissionCoordinator {
         unhandledPromptBlocks: [UnhandledPromptBlock],
         environment: [String: String]
     ) -> TurnSubmissionResult {
-        var stored = sessions.get(record.sessionId) ?? record
+        var stored: SessionRecord
+        do {
+            guard let fresh = try sessions.getFresh(record.sessionId) else {
+                let locale = L10n.resolve(environment: environment)
+                return .finished(.failure(L10n.acpUnknownSession(locale: locale)))
+            }
+            stored = fresh
+        } catch {
+            let locale = L10n.resolve(environment: environment)
+            return .finished(.failure(L10n.acpTurnFailed(locale: locale)))
+        }
         let firstTurn = stored.chatUUID.isEmpty
         let selected = adapter ?? host.currentAdapter()
         let scratchFirstTurn = firstTurn && selected.isFolderlessSession(

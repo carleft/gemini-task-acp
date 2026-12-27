@@ -75,7 +75,8 @@ final class TurnPipelineTests {
             needsReconcile: false,
             needsConfirmRead: false,
             canFinish: false,
-            because: ""
+            because: "",
+            terminal: nil
         )
         for frame in frames {
             seq += 1

@@ -139,6 +139,10 @@ struct SessionRecord: Codable, Equatable {
     }
 }
 
+enum SessionStoreReadError: Error {
+    case unreadable
+}
+
 /// Thread-safe `sessionId` map.
 /// `GEMINI_TASK_ACP_STATE_DIR` overrides the directory; otherwise `~/.config/gemini-task-acp`.
 /// Writes `sessions.json` by replacing a temp file.
@@ -188,6 +192,16 @@ final class SessionStore {
         lock.lock()
         defer { lock.unlock() }
         reloadIfChangedOnDiskLocked()
+        return sessions[sessionId]
+    }
+
+    /// Reloads from disk and returns the row only when the store read succeeds.
+    func getFresh(_ sessionId: String) throws -> SessionRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard reloadFromDisk() else {
+            throw SessionStoreReadError.unreadable
+        }
         return sessions[sessionId]
     }
 

@@ -143,25 +143,66 @@ enum AcpCodec {
     }
 
     /// `true` allows once, `false` rejects once, `nil` means cancelled, unrecognized, or timed out.
-    static func permissionDecision(_ message: [String: Any]?) -> Bool? {
-        guard let message, message["error"] == nil else { return nil }
-        guard let result = message["result"] as? [String: Any] else { return nil }
-        if let text = result["outcome"] as? String {
-            return allowToken(text)
-        }
-        guard let outcome = result["outcome"] as? [String: Any] else { return nil }
-        let kind = (outcome["outcome"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if kind == "cancelled" { return nil }
-        let option = (outcome["optionId"] as? String) ?? (outcome["kind"] as? String) ?? ""
-        if option.isEmpty { return nil }
-        return allowToken(option)
+    static func permissionDecision(
+        _ message: [String: Any]?,
+        offeredOptions: [PermissionOfferedOption] = PermissionOfferedOption.standardRequest
+    ) -> Bool? {
+        permissionDecisionDetailed(message, offeredOptions: offeredOptions).choice
     }
 
-    static func allowToken(_ raw: String) -> Bool? {
-        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "-", with: "_")
-        if token.contains("reject") || token.contains("deny") { return false }
-        if token.contains("allow") { return true }
-        return nil
+    static func permissionDecisionDetailed(
+        _ message: [String: Any]?,
+        offeredOptions: [PermissionOfferedOption] = PermissionOfferedOption.standardRequest
+    ) -> PermissionDecision {
+        guard let message, message["error"] == nil else {
+            return PermissionDecision(choice: nil, matchedOptionId: nil)
+        }
+        guard let result = message["result"] as? [String: Any] else {
+            return PermissionDecision(choice: nil, matchedOptionId: nil)
+        }
+        // Legacy: some clients send `result.outcome` as a bare option kind string (see unit tests).
+        if let text = result["outcome"] as? String {
+            guard let matched = PermissionOfferedOption.matchingLegacyToken(text, in: offeredOptions) else {
+                return PermissionDecision(choice: nil, matchedOptionId: nil)
+            }
+            return PermissionDecision(choice: matched.allows, matchedOptionId: matched.optionId)
+        }
+        guard let outcome = result["outcome"] as? [String: Any] else {
+            return PermissionDecision(choice: nil, matchedOptionId: nil)
+        }
+        let outcomeKind = (outcome["outcome"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let optionIdRaw = outcome["optionId"] as? String
+        let kindRaw = outcome["kind"] as? String
+
+        if outcomeKind == "cancelled" {
+            if optionIdRaw != nil || kindRaw != nil {
+                return PermissionDecision(choice: nil, matchedOptionId: nil)
+            }
+            return PermissionDecision(choice: nil, matchedOptionId: nil)
+        }
+        if !outcomeKind.isEmpty && outcomeKind != "selected" {
+            return PermissionDecision(choice: nil, matchedOptionId: nil)
+        }
+
+        if let optionId = optionIdRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !optionId.isEmpty {
+            guard let byId = PermissionOfferedOption.matching(optionId: optionId, in: offeredOptions) else {
+                return PermissionDecision(choice: nil, matchedOptionId: nil)
+            }
+            if let kindRaw,
+               let byKind = PermissionOfferedOption.matchingKind(kindRaw, in: offeredOptions),
+               byKind != byId {
+                return PermissionDecision(choice: nil, matchedOptionId: nil)
+            }
+            return PermissionDecision(choice: byId.allows, matchedOptionId: byId.optionId)
+        }
+
+        if let kindRaw,
+           let byKind = PermissionOfferedOption.matchingKind(kindRaw, in: offeredOptions) {
+            return PermissionDecision(choice: byKind.allows, matchedOptionId: byKind.optionId)
+        }
+
+        return PermissionDecision(choice: nil, matchedOptionId: nil)
     }
 
     static func normalizeImageMIME(_ raw: String?) -> String? {

@@ -983,6 +983,40 @@ def run_ax_contention(binary, shared_env, cwd):
             prompt(a, sid_a, 3)
             await_signal(a, "entered")
 
+            def load_session_row(session_id):
+                with open(state / "sessions.json", encoding="utf-8") as handle:
+                    rows = json.load(handle)
+                return next(row for row in rows if row["sessionId"] == session_id)
+
+            def turn_in_progress(frame):
+                err = frame.get("error")
+                return (
+                    err
+                    and err.get("code") == -32603
+                    and "turn in progress" in err.get("message", "").lower()
+                )
+
+            def expect_session_prompt_busy(server, session_id, request_id):
+                prompt(server, session_id, request_id)
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    frame = server.read(1)
+                    if frame.get("id") == request_id:
+                        check(turn_in_progress(frame), frame)
+                        return frame
+                check(False, f"timed out waiting for session lease busy response id={request_id}")
+
+            sid_s = sid_a
+            s_snapshot = load_session_row(sid_s)
+            check(s_snapshot.get("chatUUID", "") == "" and s_snapshot.get("turnCount", 0) == 0, s_snapshot)
+            expect_session_prompt_busy(b, sid_s, 51)
+            check(not signal(b, "waiting").exists(), "session lease busy should not wait on AX lock")
+            check(not signal(b, "entered").exists(), "session lease busy should not enter submit")
+            check(all("event=send_prompt" not in line for line in b.stderr), b.stderr)
+            check(load_session_row(sid_s) == s_snapshot, "session row changed under lease conflict")
+            close_busy = b.request("session/close", {"sessionId": sid_s}, 52)
+            check(turn_in_progress(close_busy), close_busy)
+
             # The waiting marker comes from the first EWOULDBLOCK on the real flock.
             prompt(b, sid_b, 3)
             await_signal(b, "waiting")
@@ -1009,22 +1043,81 @@ def run_ax_contention(binary, shared_env, cwd):
             hold.unlink()
             await_signal(b, "entered")
             check(completed(a, 3) == "pong" and completed(b, 5) == "pong", "submit after release failed")
+            shared_row = load_session_row(sid_s)
+            uuid_u = shared_row.get("chatUUID", "")
+            check(uuid_u and shared_row.get("turnCount") == 1, shared_row)
 
-            prompt(a, sid_a, 4, "[mock-approval]")
+            prompt(a, sid_s, 56, "[mock-approval]")
             await_signal(a, "entered")
             while True:
-                permission = a.read(3)
+                permission = a.read(2)
                 if permission.get("method") != "session/update":
                     break
             check(permission.get("method") == "session/request_permission", "missing permission request")
-            prompt(b, sid_b, 6)
+            expect_session_prompt_busy(b, sid_s, 57)
+            mid_row = load_session_row(sid_s)
+            check(mid_row.get("chatUUID") == uuid_u and mid_row.get("turnCount") == 2, mid_row)
+            prompt(b, sid_b, 58)
             await_signal(b, "entered")
             check(not signal(b, "waiting").exists(), "AX lock held during permission wait")
-            check(completed(b, 6) == "pong", "client permission wait blocked another process")
+            check(completed(b, 58) == "pong", "client permission wait blocked another process")
             option = next(o for o in permission["params"]["options"] if o["kind"] == "allow_once")
             a.send({"id": permission["id"], "result": {"outcome": {
                 "outcome": "selected", "optionId": option["optionId"]}}})
-            check("approved" in completed(a, 4), "permission flow failed after concurrent submit")
+            check("approved" in completed(a, 56), "permission flow failed after concurrent submit")
+            prompt(b, sid_s, 59)
+            await_signal(b, "entered")
+            check(completed(b, 59) == "pong", "follow-up prompt on S failed after approval")
+            check(load_session_row(sid_s)["turnCount"] == 3, load_session_row(sid_s))
+
+            prompt(a, sid_s, 60, "[mock-approval]")
+            await_signal(a, "entered")
+            while True:
+                permission_kill = a.read(2)
+                if permission_kill.get("method") != "session/update":
+                    break
+            check(permission_kill.get("method") == "session/request_permission", permission_kill)
+            expect_session_prompt_busy(b, sid_s, 61)
+            check(not (state / "mock-ax-active").exists(), "mock AX sentinel present before kill")
+            before_retry = load_session_row(sid_s)["turnCount"]
+            a.kill()
+            a.proc.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                lease_dir = state / "session-leases"
+                if lease_dir.is_dir():
+                    break
+                time.sleep(0.05)
+            prompt(b, sid_s, 62)
+            await_signal(b, "entered")
+            check(completed(b, 62) == "pong", "B failed to recover session after A died")
+            recovered = load_session_row(sid_s)
+            check(
+                recovered.get("chatUUID") == uuid_u
+                and recovered.get("turnCount") == before_retry + 1,
+                recovered,
+            )
+
+            prompt(b, sid_b, 63, "[mock-approval]")
+            await_signal(b, "entered")
+            while True:
+                hold_perm = b.read(2)
+                if hold_perm.get("method") != "session/update":
+                    break
+            check(hold_perm.get("method") == "session/request_permission", hold_perm)
+            stale_name = f"{'0' * 64}.lock"
+            stale_path = state / "session-leases" / stale_name
+            stale_path.parent.mkdir(parents=True, exist_ok=True)
+            stale_path.write_bytes(b"")
+            os.chmod(stale_path, 0o600)
+            c, _ = start()
+            check(not stale_path.exists(), "startup sweep did not remove unlocked stale lease file")
+            b.send({"id": hold_perm["id"], "result": {"outcome": {
+                "outcome": "selected", "optionId": next(
+                    o for o in hold_perm["params"]["options"] if o["kind"] == "allow_once"
+                )["optionId"]}}})
+            check(completed(b, 63), "approval held for sweep test failed")
+            servers.append(c)
         finally:
             for server in servers:
                 signal(server, "hold").unlink(missing_ok=True)

@@ -3184,3 +3184,118 @@ test("setup reports missing assistant history separately from failed decryption"
   assert.match(summary(null, true), /decrypt verified/);
   assert.doesNotMatch(summary(null, true), /Fix the item/);
 });
+
+test("setup summary separates the T3 host receipt from the terminal Accessibility check", () => {
+  const now = Date.UTC(2026, 11, 27, 12, 0, 0);
+  const nowSeconds = Math.floor(now / 1000);
+  const baseReport = {
+    ready: false,
+    geminiInstalled: true,
+    geminiVersion: "1.159.5.1849",
+    geminiVersionCompatibility: "verified",
+    geminiUILanguage: "en",
+    geminiUILanguageSupport: "supported",
+    geminiRunning: true,
+    mainWindow: true,
+    taskMode: true,
+    geminiSignedIn: true,
+    screenLocked: false,
+    displayAsleep: false,
+    storeReadable: true,
+    keychain: { state: "authorized" },
+  };
+  const summarize = (hostAccessibility, accessibilityTrusted) =>
+    setupModule
+      .formatDoctorSummaryLines(
+        { ...baseReport, accessibilityTrusted, hostAccessibility },
+        { now },
+      )
+      .join("\n");
+
+  const hostTrustedTerminalUntrusted = summarize(
+    { trusted: true, promptRequested: true, updatedAt: nowSeconds - 30 },
+    false,
+  );
+  assert.match(
+    hostTrustedTerminalUntrusted,
+    /\[ok\] Accessibility \(T3 host launcher\): granted for the T3-launched provider \(last recorded just now\)/,
+  );
+  assert.match(
+    hostTrustedTerminalUntrusted,
+    /\[!!\] Accessibility: not granted for this terminal\/shell process \(separate from the T3 launcher's grant\)/,
+  );
+  assert.doesNotMatch(hostTrustedTerminalUntrusted, /enable T3/i);
+  assert.doesNotMatch(hostTrustedTerminalUntrusted, /Fix the item/);
+
+  const hostUntrustedTerminalTrusted = summarize(
+    { trusted: false, promptRequested: true, updatedAt: nowSeconds - 30 },
+    true,
+  );
+  assert.match(
+    hostUntrustedTerminalTrusted,
+    /\[!!\] Accessibility \(T3 host launcher\): not granted for the T3-launched provider \(last recorded just now\)/,
+  );
+  assert.match(
+    hostUntrustedTerminalTrusted,
+    /\[ok\] Accessibility: granted for this terminal\/shell process \(separate from the T3 launcher's grant\)/,
+  );
+  assert.doesNotMatch(hostUntrustedTerminalTrusted, /enable T3/i);
+
+  const noReceipt = summarize(null, false);
+  assert.match(noReceipt, /\[next\] Accessibility \(T3 host launcher\): unconfirmed — no T3-launched provider receipt recorded yet/);
+  assert.match(noReceipt, /\[!!\] Accessibility: not granted for this terminal\/shell process/);
+  assert.doesNotMatch(noReceipt, /enable T3/i);
+
+  const stale = summarize(
+    { trusted: true, promptRequested: true, updatedAt: nowSeconds - 2 * 24 * 60 * 60 },
+    true,
+  );
+  assert.match(
+    stale,
+    /\[warn\] Accessibility \(T3 host launcher\): last recorded as granted 2d ago \(stale\)/,
+  );
+  assert.doesNotMatch(stale, /\[ok\] Accessibility \(T3 host launcher\)/);
+});
+
+test("setup readiness summary does not recommend enabling T3 when the host receipt is trusted but the terminal is untrusted", async (t) => {
+  const tmp = makeTmp(t);
+  const baseDir = path.join(tmp, ".t3");
+  const port = await getClosedPort();
+  const doctorStub = makeDoctorStub(tmp, {
+    report: {
+      ok: false,
+      ready: false,
+      accessibilityTrusted: false,
+      hostAccessibility: {
+        trusted: true,
+        promptRequested: true,
+        updatedAt: Math.floor(Date.now() / 1000) - 5,
+      },
+      geminiInstalled: true,
+      geminiVersion: "1.159.5.1849",
+      geminiVersionCompatibility: "verified",
+      geminiUILanguage: "en",
+      geminiUILanguageSupport: "supported",
+      geminiRunning: true,
+      mainWindow: true,
+      taskMode: true,
+      geminiSignedIn: true,
+      screenLocked: false,
+      displayAsleep: false,
+      storeReadable: true,
+      keychain: { state: "authorized" },
+    },
+  });
+
+  const res = runNode(
+    SETUP_SCRIPT,
+    ["--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH],
+    minimalEnv(tmp, null, { GEMINI_TASK_ACP_BIN: doctorStub }),
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const summary = res.stdout.slice(res.stdout.indexOf("Quick readiness check"));
+  assert.match(summary, /\[ok\] Accessibility \(T3 host launcher\): granted/);
+  assert.match(summary, /\[!!\] Accessibility: not granted for this terminal\/shell process/);
+  assert.doesNotMatch(summary, /enable T3/i);
+  assert.doesNotMatch(summary, /Fix the item/);
+});

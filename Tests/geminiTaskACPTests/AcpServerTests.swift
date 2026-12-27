@@ -1524,22 +1524,55 @@ final class AcpServerTests {
     }
 
     func testPermissionDecision() {
+        let offered = PermissionOfferedOption.standardRequest
         let allow = AcpCodec.permissionDecision([
             "result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]],
-        ])
+        ], offeredOptions: offered)
         XCTAssertTrue(allow == true)
         let allowKind = AcpCodec.permissionDecision([
             "result": ["outcome": "allow_once"],
-        ])
+        ], offeredOptions: offered)
         XCTAssertTrue(allowKind == true)
         let reject = AcpCodec.permissionDecision([
             "result": ["outcome": ["outcome": "selected", "optionId": "reject-once"]],
-        ])
+        ], offeredOptions: offered)
         XCTAssertTrue(reject == false)
         XCTAssertNil(AcpCodec.permissionDecision([
             "result": ["outcome": ["outcome": "cancelled"]],
-        ]))
-        XCTAssertNil(AcpCodec.permissionDecision(nil))
+        ], offeredOptions: offered))
+        XCTAssertNil(AcpCodec.permissionDecision(nil, offeredOptions: offered))
+
+        for badId in ["allow-always", "allow-session", "custom-allow", "allow-anything"] {
+            XCTAssertNil(
+                AcpCodec.permissionDecision([
+                    "result": ["outcome": ["outcome": "selected", "optionId": badId]],
+                ], offeredOptions: offered),
+                "unoffered \(badId) must cancel"
+            )
+        }
+        XCTAssertNil(AcpCodec.permissionDecision([
+            "result": ["outcome": ["outcome": "cancelled", "optionId": "allow-once"]],
+        ], offeredOptions: offered))
+        XCTAssertNil(AcpCodec.permissionDecision([
+            "result": ["outcome": [
+                "outcome": "selected",
+                "optionId": "allow-once",
+                "kind": "reject_once",
+            ]],
+        ], offeredOptions: offered))
+        XCTAssertNil(AcpCodec.permissionDecision(["error": ["code": -1]], offeredOptions: offered))
+        XCTAssertNil(AcpCodec.permissionDecision([
+            "result": ["outcome": ["outcome": "mystery"]],
+        ], offeredOptions: offered))
+        XCTAssertNil(AcpCodec.permissionDecision([
+            "result": ["outcome": "allow-anything"],
+        ], offeredOptions: offered))
+
+        let detailed = AcpCodec.permissionDecisionDetailed([
+            "result": ["outcome": ["outcome": "selected", "optionId": "reject-once"]],
+        ], offeredOptions: offered)
+        XCTAssertEqual(detailed.matchedOptionId, "reject-once")
+        XCTAssertEqual(detailed.choice, false)
     }
 
     func testDoctorReportsSignedOutState() {
