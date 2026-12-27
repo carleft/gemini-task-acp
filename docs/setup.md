@@ -77,6 +77,8 @@ If desktop-launched T3 Code cannot find the command, set `commandPath` to the ab
 
 </details>
 
+**Keep the Gemini name and icon (optional).** To reuse T3 Code’s **Gemini CLI** registry entry, set its executable to the absolute path from `which gemini-task-acp`. If T3 Code appends `--acp`, leave extra arguments empty. Only `--acp` is supported as a Gemini CLI launch flag. It starts the same ACP stdio server as the no-argument command. The default `setup` and **Local ACP command** need no changes.
+
 ## 3. Grant first-run permissions and verify
 
 The first setup may request Accessibility for the T3 launcher and Keychain access to read locally encrypted Gemini replies. Verify with `gemini-task-acp doctor` after granting permissions. The details below explain why the permissions are needed and how to recover if macOS does not prompt.
