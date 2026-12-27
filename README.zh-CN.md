@@ -37,7 +37,9 @@ gemini-task-acp setup
 
 **安装前请确认**：桥接程序支持 macOS 14+，通过 npm 安装需要 Node.js 18+；本机 Gemini.app 仍需满足其自身的硬件、系统和账号要求，且使用期间屏幕必须解锁。参见[使用要求及局限性](#requirements)。
 
-![gemini-task-acp 将 Gemini.app 桥接到 T3 Code 等 ACP 客户端](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/hero.jpg)
+[![观看 Gemini.app Task 模式在 T3 Code 中的 25 秒演示](docs/assets/demo-cover.png)](https://github.com/user-attachments/assets/f663b16b-2167-417e-bba8-c3596060d895)
+
+[观看 25 秒演示](https://github.com/user-attachments/assets/f663b16b-2167-417e-bba8-c3596060d895)：数据分析与图像生成（使用 v0.3.1 录制，等待时间已压缩）。
 
 <a id="why-gemini-task"></a>
 ## 为什么是 Gemini Task？
