@@ -9,12 +9,29 @@ struct TurnDispatchCounters {
 
 /// Emits ACP `session/update` notifications and records presenter emit/drop decisions.
 struct TurnEventEmitter {
+    private static let acpToolCallStatuses: Set<String> = [
+        "pending", "in_progress", "completed", "failed",
+    ]
+
     private let transport: AcpTransport
     private let turnLog: TurnLog
 
     init(transport: AcpTransport, turnLog: TurnLog) {
         self.transport = transport
         self.turnLog = turnLog
+    }
+
+    private static func wireToolCallStatus(
+        _ status: String,
+        contentText: String?
+    ) -> (status: String, contentText: String?) {
+        if status == "cancelled" {
+            let fallback = "Turn stopped before this tool call finished."
+            let content = (contentText?.isEmpty == false) ? contentText : fallback
+            return ("failed", content)
+        }
+        precondition(acpToolCallStatuses.contains(status), "invalid ACP tool call status: \(status)")
+        return (status, contentText)
     }
 
     func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) {
@@ -44,17 +61,18 @@ struct TurnEventEmitter {
         rawInput: [String: String],
         contentText: String?
     ) {
+        let wired = Self.wireToolCallStatus(status, contentText: contentText)
         var update: [String: Any] = [
             "sessionUpdate": isUpdate ? "tool_call_update" : "tool_call",
             "toolCallId": toolCallId,
             "title": title,
             "kind": kind,
-            "status": status,
+            "status": wired.status,
         ]
         if !rawInput.isEmpty {
             update["rawInput"] = rawInput
         }
-        if let contentText, !contentText.isEmpty {
+        if let contentText = wired.contentText, !contentText.isEmpty {
             update["content"] = [
                 [
                     "type": "content",
@@ -188,6 +206,7 @@ struct TurnEventEmitter {
                     fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(cumulative) reflowed=\(reflowed ? 1 : 0) source=-"
                 )
             case .toolCall(let toolCallId, let title, let kind, let status, let isUpdate, let rawInput, let contentText, _):
+                let wired = Self.wireToolCallStatus(status, contentText: contentText)
                 emitToolCall(
                     sessionId: sessionId,
                     toolCallId: toolCallId,
@@ -202,7 +221,7 @@ struct TurnEventEmitter {
                     isUpdate: isUpdate,
                     toolCallId: toolCallId,
                     toolKind: kind,
-                    status: status,
+                    status: wired.status,
                     obsSeq: obsSeq
                 )
                 turnLog.layer(
@@ -210,7 +229,7 @@ struct TurnEventEmitter {
                     turnId: turnId,
                     obsSeq: obsSeq,
                     event: "acp_send",
-                    fields: "kind=\(isUpdate ? "tool_call_update" : "tool_call") toolKind=\(kind) status=\(status) source=f31_tool"
+                    fields: "kind=\(isUpdate ? "tool_call_update" : "tool_call") toolKind=\(kind) status=\(wired.status) source=f31_tool"
                 )
             case .richMedia(let text, let messageId, let source, let cumulative):
                 emit(sessionId: sessionId, kind: "agent_message_chunk", text: text, messageId: messageId)

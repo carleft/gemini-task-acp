@@ -24,6 +24,7 @@ struct TurnEngineOutput: Equatable {
     var needsConfirmRead: Bool
     var canFinish: Bool
     var because: String
+    var terminal: TurnTerminalOutcome?
 }
 
 /// Client-independent turn state machine. Owns thought dedup, answer diffs, and settle.
@@ -142,18 +143,6 @@ final class TurnEngine {
         }
         emitImages(sample, obsSeq: input.obsSeq, into: &events)
 
-        let answerTextStarted = !sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let blockedOnConsent = sample.goalStatus == .blocked
-            || (sample.hasToolConsentBlock && sample.goalStatus != .running && sample.goalStatus != .done)
-            || sample.pendingActionCard != nil
-            || sample.approval != nil
-            || sample.waitingForInput
-        if sample.remyTaskComplete
-            || (sample.dbCompletion == .complete && !sample.stopVisible)
-            || (answerTextStarted && !blockedOnConsent) {
-            completeOpenToolCalls(status: "completed", obsSeq: input.obsSeq, into: &events)
-        }
-
         let next = nextPhase(sample: sample, update: update, interrupt: input.interrupt)
         if next != phase {
             events.append(.phaseChanged(from: phase, to: next, reason: phaseReason(sample: sample, interrupt: input.interrupt, next: next)))
@@ -165,6 +154,7 @@ final class TurnEngine {
 
         let reconcile = needsReconcile(update)
         let ready = readyToFinish(sample, update: update, now: input.now, consentReady: consentReady)
+
         let because = finishBecause(sample, consentReady: consentReady)
         return TurnEngineOutput(
             phase: phase,
@@ -174,7 +164,8 @@ final class TurnEngine {
             needsReconcile: reconcile,
             needsConfirmRead: ready && !input.commitFinal,
             canFinish: input.commitFinal && ready && !reconcile,
-            because: because
+            because: because,
+            terminal: nil
         )
     }
 
@@ -186,26 +177,28 @@ final class TurnEngine {
         committed.commitFinal = true
         var output = process(committed)
         if output.canFinish {
+            let terminal = TurnTerminalOutcome.fromFinishBecause(output.because)
+            output.terminal = terminal
             if output.because == Self.unresolvedConsentBlockReason {
-                completeOpenToolCalls(
-                    status: "failed",
-                    obsSeq: input.obsSeq,
-                    failureReason: localizedUnresolvedConsentToolFailureReason,
-                    into: &output.events
-                )
                 emitUnresolvedConsentNoticeIfNeeded(update: &output.update, into: &output.events)
-            } else {
-                completeOpenToolCalls(status: "completed", obsSeq: input.obsSeq, into: &output.events)
             }
+            completeOpenToolCalls(
+                status: terminal.openToolStatus,
+                obsSeq: input.obsSeq,
+                failureReason: terminal.openToolStatus == "failed"
+                    ? localizedUnresolvedConsentToolFailureReason
+                    : nil,
+                into: &output.events
+            )
             emitFollowUpIfNeeded(into: &output.events)
             emitFinalRichMediaIfNeeded(into: &output.events)
             let previousPhase = phase
-            let reason = output.because
-            if previousPhase != .complete {
-                output.events.append(.phaseChanged(from: previousPhase, to: .complete, reason: reason))
+            let reason = terminal.because
+            if previousPhase != terminal.phase {
+                output.events.append(.phaseChanged(from: previousPhase, to: terminal.phase, reason: reason))
             }
-            phase = .complete
-            output.phase = .complete
+            phase = terminal.phase
+            output.phase = terminal.phase
             if !hasEnded {
                 output.events.append(.turnEnded(reason: reason))
                 hasEnded = true
@@ -214,8 +207,10 @@ final class TurnEngine {
         return output
     }
 
+    var turnHasEnded: Bool { hasEnded }
+
     func markStopped(reason: String) -> TurnEngineOutput {
-        if hasEnded || phase == .complete {
+        if hasEnded {
             return frozenTerminalOutput()
         }
         let previousPhase = phase
@@ -266,6 +261,7 @@ final class TurnEngine {
             events.append(.turnEnded(reason: reason))
             hasEnded = true
         }
+        let terminal = TurnTerminalOutcome.fromFinishBecause(reason)
         return TurnEngineOutput(
             phase: .complete,
             events: events,
@@ -274,7 +270,8 @@ final class TurnEngine {
             needsReconcile: false,
             needsConfirmRead: false,
             canFinish: false,
-            because: reason
+            because: reason,
+            terminal: terminal
         )
     }
 
@@ -327,20 +324,22 @@ final class TurnEngine {
             needsReconcile: false,
             needsConfirmRead: false,
             canFinish: false,
-            because: reason
+            because: reason,
+            terminal: TurnTerminalOutcome.fromFinishBecause(reason)
         )
     }
 
     private func frozenTerminalOutput() -> TurnEngineOutput {
         TurnEngineOutput(
-            phase: .complete,
+            phase: phase,
             events: [],
             update: lastUpdate,
             readyToFinish: false,
             needsReconcile: needsReconcile(lastUpdate),
             needsConfirmRead: false,
             canFinish: false,
-            because: "complete"
+            because: "complete",
+            terminal: nil
         )
     }
 
@@ -369,7 +368,8 @@ final class TurnEngine {
             needsReconcile: needsReconcile(lastUpdate),
             needsConfirmRead: false,
             canFinish: false,
-            because: reason
+            because: reason,
+            terminal: nil
         )
     }
 

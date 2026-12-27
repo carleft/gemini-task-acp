@@ -787,7 +787,12 @@ final class ToolCallImageTests {
         answered.stopVisible = false
         answered.dbCompletion = .complete
         let out4 = engine.process(TurnEngineInput(observation: answered, obsSeq: 4, now: 4))
-        XCTAssertTrue(out4.events.contains {
+        XCTAssertFalse(out4.events.contains {
+            if case .toolCall(_, _, let status, _, _) = $0 { return status == "completed" }
+            return false
+        })
+        let out5 = engine.finish(TurnEngineInput(observation: answered, obsSeq: 5, now: 5, commitFinal: true))
+        XCTAssertTrue(out5.events.contains {
             if case .toolCall(_, _, let status, _, _) = $0 { return status == "completed" }
             return false
         })
@@ -1595,18 +1600,26 @@ final class ToolCallImageTests {
         let toolIdx = out.events.firstIndex { if case .toolCall(_, let isUpdate, _, _, _) = $0 { return !isUpdate }; return false }
         let thoughtIdx = out.events.firstIndex { if case .thoughtDelta = $0 { return true }; return false }
         let answerIdx = out.events.firstIndex { if case .answerDelta = $0 { return true }; return false }
-        let completeIdx = out.events.firstIndex {
-            if case .toolCall(_, let isUpdate, let status, _, _) = $0 { return isUpdate && status == "completed" }
-            return false
-        }
         XCTAssertNotNil(toolIdx)
         XCTAssertNotNil(thoughtIdx)
         XCTAssertNotNil(answerIdx)
-        XCTAssertNotNil(completeIdx)
-        if let toolIdx, let thoughtIdx, let answerIdx, let completeIdx {
+        XCTAssertFalse(out.events.contains {
+            if case .toolCall(_, let isUpdate, let status, _, _) = $0 { return isUpdate && status == "completed" }
+            return false
+        })
+        if let toolIdx, let thoughtIdx, let answerIdx {
             XCTAssertTrue(toolIdx < thoughtIdx, "tool call must emit before thought on the same poll")
             XCTAssertTrue(thoughtIdx < answerIdx, "thought must emit before answerDelta on the same poll")
-            XCTAssertTrue(answerIdx < completeIdx, "tool call completion must emit after answerDelta on the same poll")
+        }
+        let finished = engine.finish(TurnEngineInput(observation: sample, obsSeq: 2, now: 2, commitFinal: true))
+        let completeIdx = finished.events.firstIndex {
+            if case .toolCall(_, let isUpdate, let status, _, _) = $0 { return isUpdate && status == "completed" }
+            return false
+        }
+        XCTAssertNotNil(completeIdx)
+        if let answerIdx = finished.events.firstIndex(where: { if case .answerDelta = $0 { return true }; return false }),
+           let completeIdx {
+            XCTAssertTrue(answerIdx < completeIdx, "tool call completion must emit after answerDelta on commit")
         }
     }
 
@@ -1950,7 +1963,12 @@ final class ToolCallImageTests {
         poll2.stopVisible = false
         poll2.dbCompletion = .complete
         let out2 = engine.process(TurnEngineInput(observation: poll2, obsSeq: 2, now: 2))
-        let completed = t3.present(out2.events, obsSeq: 2).events.compactMap { event -> (String, String, String)? in
+        XCTAssertFalse(out2.events.contains {
+            if case .toolCall(_, let isUpdate, let status, _, _) = $0 { return isUpdate && status == "completed" }
+            return false
+        })
+        let finished = engine.finish(TurnEngineInput(observation: poll2, obsSeq: 3, now: 3, commitFinal: true))
+        let completed = t3.present(finished.events, obsSeq: 3).events.compactMap { event -> (String, String, String)? in
             if case .toolCall(let id, _, let kind, let status, let isUpdate, _, _, _) = event, isUpdate {
                 return (id, kind, status)
             }

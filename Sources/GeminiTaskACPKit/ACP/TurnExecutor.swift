@@ -633,8 +633,7 @@ final class TurnExecutor {
                             imageExport: imageExport,
                             control: control,
                             counters: &counters,
-                            polls: polls,
-                            skipMarkStoppedIfComplete: true
+                            polls: polls
                         )
                     },
                     finishEnded: { because in
@@ -726,17 +725,27 @@ final class TurnExecutor {
         let now = Date().timeIntervalSince1970
         stored.updatedAt = now
         if sessions.get(stored.sessionId) != nil {
-            sessions.mutate(stored.sessionId) { record in
+            switch sessions.mutate(stored.sessionId, { record in
                 record.updatedAt = now
+            }) {
+            case .written, .unchanged:
+                break
+            case .notFound:
+                StderrLog.write("turn end persistence skipped missing sessionId=\(stored.sessionId)")
+            case .failed:
+                StderrLog.write("turn end persistence failed sessionId=\(stored.sessionId)")
             }
         } else {
-            sessions.upsert(stored)
+            StderrLog.write(
+                "turn end persistence skipped missing sessionId=\(stored.sessionId); not recreating from stale snapshot"
+            )
         }
+        let terminal = TurnTerminalOutcome.fromFinishBecause(because)
         recorder.logEnd(
-            trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "end_turn", because: because,
+            trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: terminal.acpStopReason, because: because,
             sample: sample, engine: engine, polls: polls, counters: counters
         )
-        return .stop("end_turn")
+        return .stop(terminal.acpStopReason)
     }
 
     func pollTimeout(for sample: TurnObservation) -> TimeInterval {
@@ -809,27 +818,24 @@ final class TurnExecutor {
         imageExport: ImageExportTurnState,
         control: TurnControl,
         counters: inout TurnDispatchCounters,
-        polls: Int,
-        skipMarkStoppedIfComplete: Bool = false
+        polls: Int
     ) -> TurnOutcome {
         _ = driver.stopConversation(chatUUID: chatUUID)
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=client")
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "client")
-        if !skipMarkStoppedIfComplete || engine.phase != .complete {
-            dispatch(
-                output: engine.markStopped(reason: "client"),
-                presenter: presenter,
-                sessionId: stored.sessionId,
-                turnId: turnId,
-                obsSeq: obsSeq,
-                sample: sample,
-                trace: trace,
-                chatUUID: chatUUID,
-                imageExport: imageExport,
-                control: control,
-                counters: &counters
-            )
-        }
+        dispatch(
+            output: engine.markStopped(reason: "client"),
+            presenter: presenter,
+            sessionId: stored.sessionId,
+            turnId: turnId,
+            obsSeq: obsSeq,
+            sample: sample,
+            trace: trace,
+            chatUUID: chatUUID,
+            imageExport: imageExport,
+            control: control,
+            counters: &counters
+        )
         recorder.logEnd(
             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "client",
             sample: sample, engine: engine, polls: polls, counters: counters

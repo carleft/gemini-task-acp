@@ -1,5 +1,8 @@
 import Darwin
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 
 final class AXProcessLockTests {
     func runAll() throws {
@@ -13,6 +16,11 @@ final class AXProcessLockTests {
         testDisplayWakeCoordinatorAutoWakeOptOut()
         testAXLockErrorLocalization()
         try testTurnSubmissionCoordinatorHandlesAXLockCancelled()
+        try testSessionTurnLeaseAcquireReleaseAndSweep()
+        try testSessionTurnLeaseRejectsUnsafePaths()
+        try testSessionTurnLeaseStaleInodeRejected()
+        try testSessionStoreGetFreshAndCoordinatorFreshRead()
+        try testCancelDuringFirstSendStopsDespitePersistenceFailure()
     }
 
     private func makeTempDir(_ prefix: String) throws -> URL {
@@ -391,6 +399,7 @@ final class AXProcessLockTests {
             updatedAt: now,
             turnCount: 0
         )
+        sessions.upsert(record)
         let result = coordinator.submit(
             host: NoopHost(),
             record: record,
@@ -409,4 +418,354 @@ final class AXProcessLockTests {
             XCTAssertTrue(false, "Expected .finished(.stop(\"cancelled\")), got submitted")
         }
     }
+
+    private func stateDirectory(for dir: URL) -> URL {
+        dir.appendingPathComponent("state", isDirectory: true)
+    }
+
+    private func testSessionTurnLeaseAcquireReleaseAndSweep() throws {
+        let root = try makeTempDir("session-lease")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = stateDirectory(for: root)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+
+        let longID = String(repeating: "a", count: 300)
+        let pathLike = "/tmp/../../etc/passwd"
+        let nfc = "caf\u{00E9}"
+        let nfd = "cafe\u{0301}"
+        XCTAssertEqual(SessionTurnLease.lockFileName(for: nfc), SessionTurnLease.lockFileName(for: nfd))
+        XCTAssertNotEqual(SessionTurnLease.lockFileName(for: "ABC"), SessionTurnLease.lockFileName(for: "abc"))
+
+        for sessionId in [longID, pathLike, nfc] {
+            switch SessionTurnLease.tryAcquire(directory: state, sessionId: sessionId) {
+            case .acquired(let lease):
+                let fd = lease.fileDescriptor
+                XCTAssertTrue(fd >= 0)
+                let flags = fcntl(fd, F_GETFD)
+                XCTAssertNotEqual(flags, -1)
+                XCTAssertEqual(flags & FD_CLOEXEC, FD_CLOEXEC)
+                var st = stat()
+                XCTAssertEqual(fstat(fd, &st), 0)
+                XCTAssertEqual(st.st_mode & 0o777, 0o600)
+                let leaseDir = state.appendingPathComponent(SessionTurnLease.leasesDirectoryName)
+                var dst = stat()
+                XCTAssertEqual(lstat(leaseDir.path, &dst), 0)
+                XCTAssertEqual(dst.st_mode & 0o7777, 0o700)
+                XCTAssertEqual(st.st_mode & 0o7777, 0o600)
+                lease.release()
+                lease.release()
+            default:
+                XCTFail("expected acquire for \(sessionId)")
+            }
+        }
+
+        let wideDir = root.appendingPathComponent("wide-parent/leaf")
+        try FileManager.default.createDirectory(at: wideDir, withIntermediateDirectories: true)
+        let parentDir = wideDir.deletingLastPathComponent()
+        XCTAssertEqual(chmod(parentDir.path, 0o755), 0)
+        XCTAssertEqual(chmod(wideDir.path, 0o755), 0)
+        if let fd = BridgeLogStore.openSecureDirectoryFD(wideDir.path, enforceLeafMode0700: true) {
+            close(fd)
+        } else {
+            XCTFail("expected openSecureDirectoryFD to tighten wide leaf directory")
+        }
+        var leafStat = stat()
+        XCTAssertEqual(lstat(wideDir.path, &leafStat), 0)
+        XCTAssertEqual(leafStat.st_mode & 0o7777, 0o700)
+        var parentStat = stat()
+        XCTAssertEqual(lstat(parentDir.path, &parentStat), 0)
+        XCTAssertEqual(parentStat.st_mode & 0o7777, 0o755)
+        if chflags(wideDir.path, UInt32(UF_IMMUTABLE)) == 0 {
+            defer { _ = chflags(wideDir.path, 0) }
+            XCTAssertNil(BridgeLogStore.openSecureDirectoryFD(wideDir.path, enforceLeafMode0700: true))
+        }
+
+        let staleName = SessionTurnLease.lockFileName(for: "sweep-me")
+        let stalePath = state
+            .appendingPathComponent(SessionTurnLease.leasesDirectoryName)
+            .appendingPathComponent(staleName)
+        try FileManager.default.createDirectory(
+            at: stalePath.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let orphanFD = open(stalePath.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        XCTAssertTrue(orphanFD >= 0)
+        close(orphanFD)
+        SessionTurnLease.sweepStale(directory: state)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stalePath.path))
+
+        switch SessionTurnLease.tryAcquire(directory: state, sessionId: "holder") {
+        case .acquired(let holder):
+            switch SessionTurnLease.tryAcquire(directory: state, sessionId: "holder") {
+            case .busy:
+                holder.release()
+            default:
+                holder.release()
+                XCTFail("expected busy while session lease is already held")
+            }
+        default:
+            XCTFail("expected local holder")
+        }
+    }
+
+    private func testSessionTurnLeaseRejectsUnsafePaths() throws {
+        let root = try makeTempDir("session-lease-unsafe")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = stateDirectory(for: root)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        let leaseDir = state.appendingPathComponent(SessionTurnLease.leasesDirectoryName)
+        try FileManager.default.createDirectory(at: leaseDir, withIntermediateDirectories: true)
+        let name = SessionTurnLease.lockFileName(for: "unsafe")
+
+        try FileManager.default.createSymbolicLink(
+            at: leaseDir.appendingPathComponent(name),
+            withDestinationURL: leaseDir.appendingPathComponent("target")
+        )
+        switch SessionTurnLease.tryAcquire(directory: state, sessionId: "unsafe") {
+        case .failed:
+            break
+        default:
+            XCTFail("symlink lock file must be rejected")
+        }
+
+        let fifoPath = leaseDir.appendingPathComponent(SessionTurnLease.lockFileName(for: "fifo"))
+        try? FileManager.default.removeItem(at: fifoPath)
+        XCTAssertEqual(mkfifo(fifoPath.path, 0o600), 0)
+        switch SessionTurnLease.tryAcquire(directory: state, sessionId: "fifo") {
+        case .failed:
+            break
+        default:
+            XCTFail("fifo lock file must be rejected")
+        }
+    }
+
+    private func testSessionTurnLeaseStaleInodeRejected() throws {
+        let root = try makeTempDir("session-lease-inode")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = stateDirectory(for: root)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        let leaseDir = state.appendingPathComponent(SessionTurnLease.leasesDirectoryName)
+        try FileManager.default.createDirectory(at: leaseDir, withIntermediateDirectories: true)
+        let name = SessionTurnLease.lockFileName(for: "race")
+        let path = leaseDir.appendingPathComponent(name)
+
+        let oldFD = open(path.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        XCTAssertTrue(oldFD >= 0)
+        while flock(oldFD, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            XCTFail("failed to lock old fd")
+            return
+        }
+        try FileManager.default.removeItem(at: path)
+        let newFD = open(path.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        XCTAssertTrue(newFD >= 0)
+        defer { close(newFD) }
+
+        let leaseDirFD = dirfdForLeaseDir(leaseDir)
+        defer { close(leaseDirFD) }
+        XCTAssertNil(SessionTurnLease.matchingIdentity(fd: oldFD, dirfd: leaseDirFD, name: name))
+
+        switch SessionTurnLease.tryAcquire(directory: state, sessionId: "race") {
+        case .acquired(let lease):
+            lease.release()
+        case .busy:
+            break
+        default:
+            XCTFail("expected acquire of new inode or busy with stale holder")
+        }
+        flock(oldFD, LOCK_UN)
+        close(oldFD)
+    }
+
+    private func dirfdForLeaseDir(_ leaseDir: URL) -> Int32 {
+        let fd = open(leaseDir.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY)
+        XCTAssertTrue(fd >= 0)
+        return fd
+    }
+
+    private func testCancelDuringFirstSendStopsDespitePersistenceFailure() throws {
+        let root = try makeTempDir("cancel-submit-stop")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SessionStore(directory: root, environment: [:])
+        let now = Date().timeIntervalSince1970
+        XCTAssertEqual(
+            store.upsert(SessionRecord(
+                sessionId: "sess_cancel_send",
+                chatUUID: "",
+                cwd: "/tmp/work",
+                model: "Neon",
+                title: "",
+                createdAt: now,
+                updatedAt: now,
+                turnCount: 0
+            )),
+            .written
+        )
+        let control = TurnControl()
+        let driver = CancelBeforeReturnUUIDDriver(control: control, storeDir: root)
+        let turnLog = TurnLog()
+        let coordinator = TurnSubmissionCoordinator(
+            driver: driver,
+            sessions: store,
+            turnLog: turnLog,
+            recorder: TurnTraceRecorder(turnLog: turnLog)
+        )
+        let record = store.get("sess_cancel_send")!
+        let result = coordinator.submit(
+            host: NoopHostForFresh(),
+            record: record,
+            text: "hello",
+            control: control,
+            adapter: GenericClientAdapter(),
+            attachments: [],
+            unhandledPromptBlocks: [],
+            environment: [:]
+        )
+        if case .finished(let outcome) = result {
+            XCTAssertEqual(outcome.errorData?["code"] as? String, "PERSISTENCE_FAILED")
+            XCTAssertEqual(outcome.errorData?["maybeSent"] as? Bool, true)
+        } else {
+            XCTFail("expected persistence failure after cancelled submit, got \(result)")
+        }
+        XCTAssertEqual(driver.submitCount, 1)
+        XCTAssertEqual(driver.stopTargets, ["chat-cancel-submit-u"])
+    }
+
+    private func testSessionStoreGetFreshAndCoordinatorFreshRead() throws {
+        let dir = try makeTempDir("session-fresh-read")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeA = SessionStore(directory: dir, environment: [:])
+        let now = Date().timeIntervalSince1970
+        var record = SessionRecord(
+            sessionId: "fresh-bind",
+            chatUUID: "",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Pro",
+            title: "",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0
+        )
+        storeA.upsert(record)
+
+        let storeB = SessionStore(directory: dir, environment: [:])
+        record.chatUUID = "bound-uuid-from-b"
+        storeB.upsert(record)
+
+        var stale = record
+        stale.chatUUID = ""
+        XCTAssertEqual(stale.chatUUID, "")
+
+        let driver = CancelSubmitDriverForFresh()
+        let turnLog = TurnLog()
+        let coordinator = TurnSubmissionCoordinator(
+            driver: driver,
+            sessions: storeA,
+            turnLog: turnLog,
+            recorder: TurnTraceRecorder(turnLog: turnLog)
+        )
+        let result = coordinator.submit(
+            host: NoopHostForFresh(),
+            record: stale,
+            text: "hello",
+            control: TurnControl(),
+            adapter: GenericClientAdapter(),
+            attachments: [],
+            unhandledPromptBlocks: [],
+            environment: [:]
+        )
+        if case .submitted(let submitted) = result {
+            XCTAssertEqual(submitted.chatUUID, driver.submittedExistingUUID)
+        } else {
+            XCTFail("expected submitted turn using fresh store binding")
+        }
+
+        let corrupt = dir.appendingPathComponent("sessions.json")
+        try Data("not-json".utf8).write(to: corrupt)
+        let storeC = SessionStore(directory: dir, environment: [:])
+        do {
+            _ = try storeC.getFresh("fresh-bind")
+            XCTFail("expected unreadable store")
+        } catch SessionStoreReadError.unreadable {
+            XCTAssertTrue(true)
+        }
+    }
+}
+
+private final class CancelBeforeReturnUUIDDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    let control: TurnControl
+    let storeDir: URL
+    var submitCount = 0
+    var stopTargets: [String] = []
+    init(control: TurnControl, storeDir: URL) {
+        self.control = control
+        self.storeDir = storeDir
+    }
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { nil }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        throw DriverError(message: "unexpected")
+    }
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment],
+        shouldCancel: (() -> Bool)?
+    ) throws -> String {
+        submitCount += 1
+        control.cancel()
+        let sessionsURL = storeDir.appendingPathComponent("sessions.json")
+        try? FileManager.default.removeItem(at: sessionsURL)
+        try? FileManager.default.createDirectory(at: sessionsURL, withIntermediateDirectories: true)
+        return "chat-cancel-submit-u"
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        .success
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        stopTargets.append(chatUUID)
+        return true
+    }
+}
+
+private final class CancelSubmitDriverForFresh: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    var submittedExistingUUID = ""
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { nil }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        throw DriverError(message: "unexpected")
+    }
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment],
+        shouldCancel: (() -> Bool)?
+    ) throws -> String {
+        submittedExistingUUID = existingChatUUID
+        return existingChatUUID.isEmpty ? "new-chat" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        .success
+    }
+    func stopConversation(chatUUID: String) -> Bool { true }
+}
+
+private final class NoopHostForFresh: TurnExecutionHost {
+    func currentAdapter() -> ClientAdapter { GenericClientAdapter() }
+    func beginTurnLifecycle(sessionId: String) {}
+    func recordTurnChatUUID(sessionId: String, chatUUID: String) {}
+    func completeTurnLifecycle(sessionId: String) -> (shouldRelease: Bool, trackedChatUUID: String) { (false, "") }
 }

@@ -3,12 +3,77 @@ import Foundation
 
 final class PermissionCancelTests {
     func runAll() throws {
+        testPermissionMalformedSelectionsFailClosed()
         testTurnControlCancelHandlers()
         testJsonRpcTransportFastExitDoesNotWriteFrame()
         try testSessionCancelUnblocksPermissionAndNextTurnSucceeds()
         try testTurnDeadlineBoundsPermissionWait()
         try testEOFUnblocksPendingPermissionWaitCleanly()
         try testSessionCloseDuringPendingPermissionCompletesWithoutHanging()
+    }
+
+    private func testPermissionMalformedSelectionsFailClosed() {
+        let offered = PermissionOfferedOption.standardRequest
+        let badPayloads: [[String: Any]] = [
+            [
+                "result": [
+                    "outcome": [
+                        "outcome": "selected",
+                        "optionId": "allow-once",
+                        "kind": "reject_always",
+                    ] as [String: Any],
+                ],
+            ],
+            [
+                "result": [
+                    "outcome": [
+                        "outcome": "selected",
+                        "optionId": false,
+                        "kind": "allow_once",
+                    ] as [String: Any],
+                ],
+            ],
+            [
+                "result": [
+                    "outcome": [
+                        "outcome": "selected",
+                        "kind": "allow_once",
+                    ] as [String: Any],
+                ],
+            ],
+            [
+                "result": [
+                    "outcome": [
+                        "outcome": "selected",
+                        "optionId": " allow-once ",
+                    ] as [String: Any],
+                ],
+            ],
+            [
+                "result": ["outcome": " ALLOW-ONCE "],
+            ],
+            [
+                "result": [
+                    "outcome": [
+                        "outcome": "selected",
+                        "optionId": "allow-once",
+                        "kind": NSNull(),
+                    ] as [String: Any],
+                ],
+            ],
+        ]
+        for payload in badPayloads {
+            XCTAssertNil(
+                AcpCodec.permissionDecision(payload, offeredOptions: offered),
+                "malformed permission payload must fail closed: \(payload)"
+            )
+        }
+        XCTAssertTrue(
+            AcpCodec.permissionDecision(
+                ["result": ["outcome": "allow_once"]],
+                offeredOptions: offered
+            ) == true
+        )
     }
 
     private func testTurnControlCancelHandlers() {

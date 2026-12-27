@@ -149,7 +149,7 @@
       <line x1="12" y1="19.5" x2="21" y2="19.5"/>
     </g>
     <text x="480" y="185" font-family="'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace" font-size="17" font-weight="700" fill="#FFFFFF">gemini-task-acp</text>
-    <text x="480" y="205" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">Local Bridge Process</text>
+    <text x="480" y="205" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">Local Bridge · per-session flock</text>
 
     <!-- Sub-card A: Control Plane -->
     <rect x="442" y="236" width="264" height="182" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.75"/>

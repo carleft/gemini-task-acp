@@ -49,6 +49,19 @@ struct TurnFinalizationCoordinator {
             dispatch(stepOutput)
             return .continuePolling
         }
+        if changed {
+            let stepOutput = engine.process(TurnEngineInput(
+                observation: finalSample,
+                obsSeq: obsSeq,
+                now: finalNow,
+                interrupt: finalSample.waitingForInput ? .waitingForUser : nil
+            ))
+            dispatch(stepOutput)
+            return .continuePolling
+        }
+        if control.isCancelled() {
+            return .finish(finishClientCancel())
+        }
         var finalOutput = engine.finish(TurnEngineInput(
             observation: finalSample,
             obsSeq: obsSeq,
@@ -57,6 +70,13 @@ struct TurnFinalizationCoordinator {
         ))
         dispatch(finalOutput)
         if finalOutput.needsReconcile {
+            if control.isCancelled() {
+                if engine.turnHasEnded {
+                    recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
+                    return .finish(finishEnded(finalOutput.because))
+                }
+                return .finish(finishClientCancel())
+            }
             finalOutput = engine.finish(TurnEngineInput(
                 observation: finalSample,
                 obsSeq: obsSeq,
@@ -75,23 +95,14 @@ struct TurnFinalizationCoordinator {
             )
             return .continuePolling
         }
-        if finalOutput.update.reflowed
-            && finalSample.replyFromDB
-            && finalSample.dbCompletion != .streaming
-            && !finalSample.stopVisible
-            && !finalSample.blocksFinish
-            && finalSample.approval == nil
-            && !finalSample.waitingForInput {
-            if control.isCancelled() {
-                return .finish(finishClientCancel())
-            }
-            recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
-            return .finish(finishEnded("reflow"))
-        }
-        if changed || !finalOutput.readyToFinish {
+        if !finalOutput.canFinish && (changed || !finalOutput.readyToFinish) {
             return .continuePolling
         }
         if control.isCancelled() {
+            if engine.turnHasEnded {
+                recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
+                return .finish(finishEnded(finalOutput.because))
+            }
             return .finish(finishClientCancel())
         }
         recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)

@@ -75,7 +75,8 @@ final class TurnPipelineTests {
             needsReconcile: false,
             needsConfirmRead: false,
             canFinish: false,
-            because: ""
+            because: "",
+            terminal: nil
         )
         for frame in frames {
             seq += 1
@@ -1200,8 +1201,8 @@ final class TurnPipelineTests {
         step1.remyToolCalls = [doneCall]
         step1.goalStatus = .running
         let out1 = engine.process(TurnEngineInput(observation: step1, obsSeq: 1, now: 1.0))
-        XCTAssertTrue(out1.events.contains {
-            if case .toolCall(let call, true, "completed", _, _) = $0 { return call.toolCallId == "tc-done" }
+        XCTAssertFalse(out1.events.contains {
+            if case .toolCall(_, true, "completed", _, _) = $0 { return true }
             return false
         })
 
@@ -1219,8 +1220,7 @@ final class TurnPipelineTests {
             if case .toolCall(let call, true, "failed", _, _) = event { return call.toolCallId }
             return nil
         }
-        XCTAssertEqual(Set(failedIDs), Set(["tc-open-a", "tc-open-b"]))
-        XCTAssertFalse(failedIDs.contains("tc-done"))
+        XCTAssertEqual(Set(failedIDs), Set(["tc-done", "tc-open-a", "tc-open-b"]))
 
         // Duplicate finish is idempotent (no duplicate turnEnded).
         let again = engine.finish(TurnEngineInput(observation: step2, obsSeq: 5, now: 4.7, commitFinal: true))
