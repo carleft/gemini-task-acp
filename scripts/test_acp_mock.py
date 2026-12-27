@@ -548,6 +548,12 @@ def run_cli_help_check(binary):
         help_env = None
         expected_cmds = ("gemini-task-acp", "config", "doctor", "help", "--version", "--help")
 
+    # Use the exact launch arguments in isolated state directories. Only initialize, never open a session.
+    for args in ([], ["--acp"]):
+        run_with_server(binary, None, lambda server: initialize(server, 1, 1), args=args)
+        if use_wrapper:
+            run_with_server("node", help_env, lambda server: initialize(server, 1, 1), args=[wrapper, *args])
+
     help_run = run_cli(binary, ["--help"], extra_env=help_env, cmd_prefix=help_prefix)
     check(help_run.returncode == 0, f"--help exit={help_run.returncode}: {help_run.stderr}")
     for expected in expected_cmds:
@@ -561,9 +567,12 @@ def run_cli_help_check(binary):
     help_sub = run_cli(binary, ["help"], extra_env=help_env, cmd_prefix=help_prefix)
     check(help_sub.returncode == 0, f"help exit={help_sub.returncode}: {help_sub.stderr}")
     check(help_sub.stdout == help_run.stdout, f"help != --help: {help_sub.stdout!r} vs {help_run.stdout!r}")
-    for rejected in (["help", "doctor"], ["help", "setup"], ["help", "gc-chats"], ["version"], ["acp"], ["bogus-command"]):
+    for rejected in (
+        ["help", "doctor"], ["help", "setup"], ["help", "gc-chats"], ["version"], ["acp"], ["bogus-command"],
+        ["--unknown"], ["--acp", "extra"], ["--acp", "--acp"], ["--acp", "--mock"], ["--acp", "--version"],
+    ):
         run_res = run_cli(binary, rejected)
-        check(run_res.returncode == 2, f"{rejected} exit={run_res.returncode}")
+        check(run_res.returncode == 2 and not run_res.stdout, f"{rejected} exit={run_res.returncode}, stdout={run_res.stdout!r}")
     for flag in ("--version", "-V", "-v"):
         version_run = run_cli(binary, [flag])
         check(

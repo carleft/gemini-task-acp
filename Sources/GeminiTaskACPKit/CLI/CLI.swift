@@ -4,7 +4,7 @@ public enum GeminiTaskACPCLI {
     public static func run(arguments: [String]) -> Int32 {
         let mock = arguments.contains("--mock")
         let args = arguments.filter { $0 != "--mock" }
-        if args.isEmpty {
+        if args.isEmpty || arguments == ["--acp"] {
             return AcpServer.run(mock: mock)
         }
         switch args[0] {

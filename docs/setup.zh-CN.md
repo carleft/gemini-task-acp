@@ -77,6 +77,8 @@ ACP v1 没有「有更新可用」的推送通知，因此用 `npm update -g gem
 
 </details>
 
+**保留 Gemini 名称和图标（可选）。** 若要复用 T3 Code 的 **Gemini CLI** 注册项，请将可执行文件设为 `which gemini-task-acp` 输出的绝对路径。若 T3 Code 自动追加 `--acp`，额外参数留空即可。仅兼容 `--acp` 这一个启动参数，启动的 ACP stdio 服务与无参数时相同。默认 `setup` 和 **本地 ACP 命令** 配置无需调整。
+
 ## 3. 首次授权并验证
 
 首次接入时，macOS 可能需要为 T3 启动器授予辅助功能权限，并授权钥匙串以读取本机加密的 Gemini 回复。完成授权后用 `gemini-task-acp doctor` 验证。下方展开可查看权限原理和弹窗未出现时的排查方法。
