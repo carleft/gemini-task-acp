@@ -143,13 +143,6 @@ final class TurnEngine {
         }
         emitImages(sample, obsSeq: input.obsSeq, into: &events)
 
-        let answerTextStarted = !sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let blockedOnConsent = sample.goalStatus == .blocked
-            || (sample.hasToolConsentBlock && sample.goalStatus != .running && sample.goalStatus != .done)
-            || sample.pendingActionCard != nil
-            || sample.approval != nil
-            || sample.waitingForInput
-
         let next = nextPhase(sample: sample, update: update, interrupt: input.interrupt)
         if next != phase {
             events.append(.phaseChanged(from: phase, to: next, reason: phaseReason(sample: sample, interrupt: input.interrupt, next: next)))
@@ -161,21 +154,6 @@ final class TurnEngine {
 
         let reconcile = needsReconcile(update)
         let ready = readyToFinish(sample, update: update, now: input.now, consentReady: consentReady)
-
-        let stoppedTerminal = sample.dbCompletion == .stopped || sample.wasStopped
-        if !stoppedTerminal {
-            let inferDbOrRemy = sample.remyTaskComplete
-                || (sample.dbCompletion == .complete && !sample.stopVisible)
-            let inferAnswer = answerTextStarted && !blockedOnConsent
-            let deferDbOrRemy = !input.commitFinal && ready && inferDbOrRemy
-            let deferAnswer = !input.commitFinal
-                && inferAnswer
-                && sample.dbCompletion == .streaming
-                && !sample.stopVisible
-            if (inferDbOrRemy && !deferDbOrRemy) || (inferAnswer && !deferAnswer) {
-                completeOpenToolCalls(status: "completed", obsSeq: input.obsSeq, into: &events)
-            }
-        }
 
         let because = finishBecause(sample, consentReady: consentReady)
         return TurnEngineOutput(
@@ -229,8 +207,10 @@ final class TurnEngine {
         return output
     }
 
+    var turnHasEnded: Bool { hasEnded }
+
     func markStopped(reason: String) -> TurnEngineOutput {
-        if hasEnded || phase == .complete {
+        if hasEnded {
             return frozenTerminalOutput()
         }
         let previousPhase = phase

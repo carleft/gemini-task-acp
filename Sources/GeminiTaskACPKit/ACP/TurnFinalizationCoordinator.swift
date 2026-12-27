@@ -49,19 +49,7 @@ struct TurnFinalizationCoordinator {
             dispatch(stepOutput)
             return .continuePolling
         }
-        let canAttemptCompleteReflow =
-            changed
-            && finalSample.replyFromDB
-            && previousSample.dbCompletion == .complete
-            && !previousSample.wasStopped
-            && finalSample.dbCompletion == .complete
-            && !finalSample.wasStopped
-            && !finalSample.stopVisible
-            && !finalSample.blocksFinish
-            && finalSample.approval == nil
-            && !finalSample.waitingForInput
-            && previousSample.markdown != finalSample.markdown
-        if changed && !canAttemptCompleteReflow {
+        if changed {
             let stepOutput = engine.process(TurnEngineInput(
                 observation: finalSample,
                 obsSeq: obsSeq,
@@ -82,6 +70,13 @@ struct TurnFinalizationCoordinator {
         ))
         dispatch(finalOutput)
         if finalOutput.needsReconcile {
+            if control.isCancelled() {
+                if engine.turnHasEnded {
+                    recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
+                    return .finish(finishEnded(finalOutput.because))
+                }
+                return .finish(finishClientCancel())
+            }
             finalOutput = engine.finish(TurnEngineInput(
                 observation: finalSample,
                 obsSeq: obsSeq,
@@ -100,25 +95,14 @@ struct TurnFinalizationCoordinator {
             )
             return .continuePolling
         }
-        if finalOutput.update.reflowed
-            && finalSample.replyFromDB
-            && finalSample.dbCompletion != .streaming
-            && finalSample.dbCompletion != .stopped
-            && !finalSample.wasStopped
-            && !finalSample.stopVisible
-            && !finalSample.blocksFinish
-            && finalSample.approval == nil
-            && !finalSample.waitingForInput {
-            if control.isCancelled() {
-                return .finish(finishClientCancel())
-            }
-            recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
-            return .finish(finishEnded("reflow"))
-        }
         if !finalOutput.canFinish && (changed || !finalOutput.readyToFinish) {
             return .continuePolling
         }
         if control.isCancelled() {
+            if engine.turnHasEnded {
+                recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
+                return .finish(finishEnded(finalOutput.because))
+            }
             return .finish(finishClientCancel())
         }
         recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)

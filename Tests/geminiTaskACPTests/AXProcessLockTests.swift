@@ -450,12 +450,34 @@ final class AXProcessLockTests {
                 let leaseDir = state.appendingPathComponent(SessionTurnLease.leasesDirectoryName)
                 var dst = stat()
                 XCTAssertEqual(lstat(leaseDir.path, &dst), 0)
-                XCTAssertEqual(dst.st_mode & 0o777, 0o700)
+                XCTAssertEqual(dst.st_mode & 0o7777, 0o700)
+                XCTAssertEqual(st.st_mode & 0o7777, 0o600)
                 lease.release()
                 lease.release()
             default:
                 XCTFail("expected acquire for \(sessionId)")
             }
+        }
+
+        let wideDir = root.appendingPathComponent("wide-parent/leaf")
+        try FileManager.default.createDirectory(at: wideDir, withIntermediateDirectories: true)
+        let parentDir = wideDir.deletingLastPathComponent()
+        XCTAssertEqual(chmod(parentDir.path, 0o755), 0)
+        XCTAssertEqual(chmod(wideDir.path, 0o755), 0)
+        if let fd = BridgeLogStore.openSecureDirectoryFD(wideDir.path, enforceLeafMode0700: true) {
+            close(fd)
+        } else {
+            XCTFail("expected openSecureDirectoryFD to tighten wide leaf directory")
+        }
+        var leafStat = stat()
+        XCTAssertEqual(lstat(wideDir.path, &leafStat), 0)
+        XCTAssertEqual(leafStat.st_mode & 0o7777, 0o700)
+        var parentStat = stat()
+        XCTAssertEqual(lstat(parentDir.path, &parentStat), 0)
+        XCTAssertEqual(parentStat.st_mode & 0o7777, 0o755)
+        if chflags(wideDir.path, UInt32(UF_IMMUTABLE)) == 0 {
+            defer { _ = chflags(wideDir.path, 0) }
+            XCTAssertNil(BridgeLogStore.openSecureDirectoryFD(wideDir.path, enforceLeafMode0700: true))
         }
 
         let staleName = SessionTurnLease.lockFileName(for: "sweep-me")

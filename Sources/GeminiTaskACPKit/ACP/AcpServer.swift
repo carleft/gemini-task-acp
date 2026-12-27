@@ -852,7 +852,32 @@ final class AcpSessionServer {
                 )
                 return
             }
-            record = fresh
+            switch recoverUnresolvedLocalChatBinding(sessionId: sessionId) {
+            case .none:
+                record = fresh
+            case .reconciled:
+                guard let reconciled = try sessions.getFresh(sessionId) else {
+                    respondOutOfTurnError(
+                        method: "session/prompt",
+                        id: id,
+                        code: -32002,
+                        reason: "unknown_session",
+                        message: L10n.acpUnknownSession(locale: locale)
+                    )
+                    return
+                }
+                record = reconciled
+            case .conflictingBinding, .missingRow, .persistenceFailed:
+                respondOutOfTurnError(
+                    method: "session/prompt",
+                    id: id,
+                    code: -32603,
+                    reason: "session_persistence_failed",
+                    sessionId: sessionId,
+                    message: L10n.acpTurnFailed(locale: locale)
+                )
+                return
+            }
         } catch {
             respondSessionLeaseFailed(method: "session/prompt", id: id, sessionId: sessionId, errno: EIO)
             return
@@ -1047,7 +1072,6 @@ final class AcpSessionServer {
                 )
             }
         }
-        var leaseToRelease: SessionTurnLease?
         lock.lock()
         let pendingRelease = releaseAfterTurn.remove(sessionId) != nil
         let hasPendingClose = pendingCloseSessions.contains(sessionId)
@@ -1072,12 +1096,11 @@ final class AcpSessionServer {
             if entry.closeOwnsLease {
                 closeHeldLeases[sessionId] = entry.lease
             } else {
-                leaseToRelease = entry.lease
+                entry.lease.release()
             }
             active[sessionId] = nil
         }
         lock.unlock()
-        leaseToRelease?.release()
         if let reason = outcome.stopReason {
             transport.respond(id: id, result: ["stopReason": reason])
         } else {
@@ -1434,7 +1457,7 @@ final class AcpSessionServer {
                 StderrLog.write("session/close skipped reason=turn_already_in_progress sessionId=\(sessionId)")
             }
             lock.lock()
-            pendingCloseResponseIDs[sessionId] = []
+            pendingCloseResponseIDs.removeValue(forKey: sessionId)
             lock.unlock()
             return
         case .failed(let err):
@@ -1444,7 +1467,7 @@ final class AcpSessionServer {
                 StderrLog.write("session/close skipped reason=session_lease_failed sessionId=\(sessionId) errno=\(err)")
             }
             lock.lock()
-            pendingCloseResponseIDs[sessionId] = []
+            pendingCloseResponseIDs.removeValue(forKey: sessionId)
             lock.unlock()
             return
         case .acquired(let lease):
@@ -1506,12 +1529,76 @@ final class AcpSessionServer {
         }
     }
 
+    private enum UnresolvedLocalChatBindingRecovery {
+        case none
+        case reconciled
+        case conflictingBinding
+        case missingRow
+        case persistenceFailed
+    }
+
+    @discardableResult
+    private func recoverUnresolvedLocalChatBinding(sessionId: String) -> UnresolvedLocalChatBindingRecovery {
+        lock.lock()
+        let local = (unresolvedLocalChatBindings[sessionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.unlock()
+        guard !local.isEmpty else { return .none }
+
+        var conflict = false
+        let writeResult = sessions.mutate(sessionId) { record in
+            let stored = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if stored.isEmpty {
+                record.chatUUID = local
+                record.updatedAt = Date().timeIntervalSince1970
+            } else if !ChatIDNormalizer.idsMatch(stored, local) {
+                conflict = true
+            }
+        }
+        if conflict {
+            StderrLog.write(
+                "unresolved local chat binding conflicts with store sessionId=\(sessionId) localLen=\(local.count)"
+            )
+            return .conflictingBinding
+        }
+        switch writeResult {
+        case .notFound:
+            StderrLog.write("unresolved local chat binding row missing sessionId=\(sessionId)")
+            return .missingRow
+        case .failed:
+            StderrLog.write("unresolved local chat binding persistence failed sessionId=\(sessionId)")
+            return .persistenceFailed
+        case .written, .unchanged:
+            lock.lock()
+            unresolvedLocalChatBindings.removeValue(forKey: sessionId)
+            lock.unlock()
+            return .reconciled
+        }
+    }
+
+    private func closeRecoveryOutcome(sessionId: String) -> CloseCleanupOutcome? {
+        switch recoverUnresolvedLocalChatBinding(sessionId: sessionId) {
+        case .none, .reconciled:
+            return nil
+        case .conflictingBinding, .missingRow:
+            return .sessionReadFailed
+        case .persistenceFailed:
+            return .persistenceFailed
+        }
+    }
+
     @discardableResult
     private func performIdleCloseFastPath(
         sessionId: String,
         target: CloseTargetSnapshot
     ) -> CloseCleanupOutcome {
-        if target.chatUUID.isEmpty {
+        if let blocked = closeRecoveryOutcome(sessionId: sessionId) {
+            finishCloseResponses(sessionId: sessionId, cleanupOutcome: blocked)
+            return blocked
+        }
+        let storedChat = sessions.get(sessionId)?.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetChat = target.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chatUUID = targetChat.isEmpty ? storedChat : targetChat
+        if chatUUID.isEmpty {
             switch sessions.remove(sessionId) {
             case .written, .unchanged, .notFound:
                 break
@@ -1521,9 +1608,9 @@ final class AcpSessionServer {
                 return .persistenceFailed
             }
         } else {
-            driver.releaseSession(chatUUID: target.chatUUID)
+            driver.releaseSession(chatUUID: chatUUID)
             if target.policy == .off && target.record?.isDelegated == true {
-                if case .persistenceFailed = markPendingCleanup(sessionId: sessionId, chatUUID: target.chatUUID) {
+                if case .persistenceFailed = markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID) {
                     finishCloseResponses(sessionId: sessionId, cleanupOutcome: .persistenceFailed)
                     return .persistenceFailed
                 }
@@ -1563,8 +1650,8 @@ final class AcpSessionServer {
         }
         let lease = closeHeldLeases.removeValue(forKey: sessionId)
         let ids = pendingCloseResponseIDs.removeValue(forKey: sessionId) ?? []
-        lock.unlock()
         lease?.release()
+        lock.unlock()
         for responseID in ids {
             switch cleanupOutcome {
             case .success:
@@ -1688,6 +1775,9 @@ final class AcpSessionServer {
         case .failure(let outcome):
             return outcome
         case .success(let snapshot):
+            if let blocked = closeRecoveryOutcome(sessionId: sessionId) {
+                return blocked
+            }
             let record = snapshot.record
             let chatUUID = snapshot.chatUUID
             let policy = snapshot.policy
@@ -1719,7 +1809,7 @@ final class AcpSessionServer {
                         }
                     }
                     StderrLog.write(
-                        "session/close: close_delete_budget_exhausted sessionId=\(sessionId) chatUUID=\(chatUUID) remaining=\(String(format: "%.2f", remaining))s; marked pending deletion and retained record for gc-chats cleanup"
+                        "session/close: close_delete_budget_exhausted sessionId=\(sessionId) chatUUID=\(chatUUID) remaining=\(String(format: "%.2f", remaining))s; retained record for gc-chats cleanup"
                     )
                     return .success
                 }
@@ -1744,7 +1834,7 @@ final class AcpSessionServer {
                     }
                 }
                 StderrLog.write(
-                    "session/close: failed or timed out deleting chat; marked pending deletion and retained record for gc-chats cleanup sessionId=\(sessionId) chatUUID=\(chatUUID)"
+                    "session/close: failed or timed out deleting chat; retained record for gc-chats cleanup sessionId=\(sessionId) chatUUID=\(chatUUID)"
                 )
                 return .success
             }

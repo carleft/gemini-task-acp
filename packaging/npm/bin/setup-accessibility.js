@@ -474,12 +474,18 @@ function formatAccessibilityGuidance({
     return lines;
   }
 
+  if (stage === "claimed") {
+    lines.push(
+      "  [..] Accessibility: request delivered to the T3-launched provider; final result is unconfirmed — still waiting for the T3-launched provider to report it."
+    );
+    lines.push(
+      "  Wait for the T3-launched provider to finish its Accessibility check, then run `gemini-task-acp doctor` to confirm the final result."
+    );
+    return lines;
+  }
+
   if (stage === "complete") {
     lines.push("  [!!] Accessibility: not granted for the T3-launched provider.");
-  } else if (stage === "claimed") {
-    lines.push(
-      "  [..] Accessibility: request delivered to the T3-launched provider; permission is still needed."
-    );
   } else if (stage === "queued") {
     lines.push(
       "  [..] Accessibility: request queued for the next T3-launched provider."

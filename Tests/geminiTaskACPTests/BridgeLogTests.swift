@@ -19,6 +19,7 @@ final class BridgeLogTests {
         try testAcpSessionNewFailsWhenSessionsUnreadable()
         try testAcpSetTitleFailsWhenSessionLockUnavailable()
         try testPostSubmitPersistenceFailureSurfacesMaybeSent()
+        try testFullServerRecoversUnresolvedLocalChatBindingAfterPersistenceFailure()
         try testTurnExecutorEndedDoesNotRecreateMissingSessionRow()
     }
 
@@ -628,6 +629,153 @@ final class BridgeLogTests {
         XCTAssertEqual(store.get("sess_maybe")?.chatUUID, "")
     }
 
+    func testFullServerRecoversUnresolvedLocalChatBindingAfterPersistenceFailure() throws {
+        let root = try makeTempDir("full-server-maybe-sent-recovery")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SessionStore(directory: root, environment: [:])
+        let now = Date().timeIntervalSince1970
+        let baseRecord = SessionRecord(
+            sessionId: "sess_maybe",
+            chatUUID: "",
+            cwd: "/tmp/work",
+            model: "Neon",
+            title: "",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0
+        )
+        XCTAssertEqual(store.upsert(baseRecord), .written)
+        let driver = MaybeSentFullServerDriver(storeDir: root)
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: store,
+            mock: true,
+            transport: transport,
+            environment: [
+                "GEMINI_TASK_ACP_DB_SETTLE": "0",
+                "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0",
+            ]
+        )
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": ["sessionId": "sess_maybe", "prompt": [["type": "text", "text": "one"]]],
+        ])
+        let first = transport.waitForResponse(id: 2, timeout: 5)
+        XCTAssertNotNil((first?["error"] as? [String: Any])?["data"] as? [String: Any])
+        let errData = (first?["error"] as? [String: Any])?["data"] as? [String: Any]
+        XCTAssertEqual(errData?["maybeSent"] as? Bool, true)
+        XCTAssertEqual(driver.submitCount, 1)
+        XCTAssertEqual(store.get("sess_maybe")?.chatUUID, "")
+        try waitUntilSessionTurnLeaseFree(directory: store.directory, sessionId: "sess_maybe", timeout: 5)
+
+        try restoreBrokenSessionsJSON(store: store, record: baseRecord)
+        driver.breakPersistenceOnSubmit = false
+        let broken = root.appendingPathComponent("sessions.json")
+        try? FileManager.default.removeItem(at: broken)
+        try FileManager.default.createDirectory(at: broken, withIntermediateDirectories: true)
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": ["sessionId": "sess_maybe", "prompt": [["type": "text", "text": "blocked"]]],
+        ])
+        let blockedPrompt = transport.waitForResponse(id: 4, timeout: 3)
+        XCTAssertNotNil(blockedPrompt?["error"])
+        XCTAssertEqual(driver.submitCount, 1)
+
+        try restoreBrokenSessionsJSON(
+            store: store,
+            record: SessionRecord(
+                sessionId: "sess_maybe",
+                chatUUID: "chat-other",
+                cwd: "/tmp/work",
+                model: "Neon",
+                title: "",
+                createdAt: now,
+                updatedAt: now,
+                turnCount: 0
+            )
+        )
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/prompt",
+            "params": ["sessionId": "sess_maybe", "prompt": [["type": "text", "text": "conflict"]]],
+        ])
+        let conflictResp = transport.waitForResponse(id: 5, timeout: 3)
+        XCTAssertEqual((conflictResp?["error"] as? [String: Any])?["code"] as? Int, -32603)
+        XCTAssertEqual(driver.submitCount, 1)
+
+        try restoreBrokenSessionsJSON(store: store, record: baseRecord)
+        server.handle(["jsonrpc": "2.0", "id": 10, "method": "session/close", "params": ["sessionId": "sess_maybe"]])
+        let close1 = transport.waitForResponse(id: 10, timeout: 3)
+        XCTAssertNotNil(close1)
+        XCTAssertNil(close1?["error"])
+        XCTAssertEqual(store.get("sess_maybe")?.chatUUID, driver.boundChatUUID)
+        XCTAssertNil(store.get("sess_maybe")?.closedAt)
+
+        server.handle(["jsonrpc": "2.0", "id": 11, "method": "session/close", "params": ["sessionId": "sess_maybe"]])
+        let close2 = transport.waitForResponse(id: 11, timeout: 3)
+        XCTAssertNotNil(close2)
+        XCTAssertNil(close2?["error"])
+
+        let host = TrackingTurnHost()
+        let turnLog = TurnLog()
+        let coordinator = TurnSubmissionCoordinator(
+            driver: driver,
+            sessions: store,
+            turnLog: turnLog,
+            recorder: TurnTraceRecorder(turnLog: turnLog)
+        )
+        guard let recovered = store.get("sess_maybe") else {
+            XCTFail("expected session after close recovery")
+            return
+        }
+        let followUp = coordinator.submit(
+            host: host,
+            record: recovered,
+            text: "reuse-uuid",
+            control: TurnControl(),
+            adapter: GenericClientAdapter(),
+            attachments: [],
+            unhandledPromptBlocks: [],
+            environment: [:]
+        )
+        guard case .submitted(let submitted) = followUp else {
+            XCTFail("expected submit after close recovery, got \(followUp)")
+            return
+        }
+        XCTAssertEqual(submitted.chatUUID, driver.boundChatUUID)
+        XCTAssertEqual(driver.submitCount, 2)
+        XCTAssertEqual(driver.submittedExistingUUIDs.last, driver.boundChatUUID)
+    }
+
+    private func waitUntilSessionTurnLeaseFree(directory: URL, sessionId: String, timeout: TimeInterval) throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            switch SessionTurnLease.tryAcquire(directory: directory, sessionId: sessionId) {
+            case .acquired(let lease):
+                lease.release()
+                return
+            case .busy, .failed:
+                usleep(20_000)
+            }
+        }
+        XCTFail("session lease did not become free within \(timeout)s")
+    }
+
+    private func restoreBrokenSessionsJSON(store: SessionStore, record: SessionRecord) throws {
+        let broken = store.directory.appendingPathComponent("sessions.json")
+        if FileManager.default.fileExists(atPath: broken.path) {
+            try? FileManager.default.removeItem(at: broken)
+        }
+        XCTAssertEqual(store.upsert(record), .written)
+    }
+
     func testTurnExecutorEndedDoesNotRecreateMissingSessionRow() throws {
         let root = try makeTempDir("turn-end-missing-row")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -675,6 +823,62 @@ private final class TrackingTurnHost: TurnExecutionHost {
     func completeTurnLifecycle(sessionId: String) -> (shouldRelease: Bool, trackedChatUUID: String) {
         (false, trackedChatUUID)
     }
+}
+
+private final class MaybeSentFullServerDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    let storeDir: URL
+    let boundChatUUID = "chat-bound-after-send"
+    var submitCount = 0
+    var submittedExistingUUIDs: [String] = []
+    var breakPersistenceOnSubmit = true
+    private var observationCalls = 0
+
+    init(storeDir: URL) { self.storeDir = storeDir }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { nil }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        try submit(
+            existingChatUUID: existingChatUUID,
+            mountDir: mountDir,
+            model: model,
+            prompt: prompt,
+            attachments: []
+        )
+    }
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment],
+        shouldCancel: (() -> Bool)?
+    ) throws -> String {
+        submitCount += 1
+        submittedExistingUUIDs.append(existingChatUUID)
+        if breakPersistenceOnSubmit {
+            let sessionsURL = storeDir.appendingPathComponent("sessions.json")
+            try? FileManager.default.removeItem(at: sessionsURL)
+            try FileManager.default.createDirectory(at: sessionsURL, withIntermediateDirectories: true)
+        }
+        return boundChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        observationCalls += 1
+        let text = "ok-\(observationCalls)"
+        return TurnObservation(
+            markdown: text,
+            stopVisible: true,
+            byteSize: text.utf8.count,
+            replyFromDB: true,
+            dbCompletion: .complete
+        )
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+    func stopConversation(chatUUID: String) -> Bool { true }
+    func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool { true }
+    func releaseSession(chatUUID: String) {}
 }
 
 private final class BreakStoreOnSubmitDriver: AgentDriver {

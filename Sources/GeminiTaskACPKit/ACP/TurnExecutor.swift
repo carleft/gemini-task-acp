@@ -633,8 +633,7 @@ final class TurnExecutor {
                             imageExport: imageExport,
                             control: control,
                             counters: &counters,
-                            polls: polls,
-                            skipMarkStoppedIfComplete: true
+                            polls: polls
                         )
                     },
                     finishEnded: { because in
@@ -819,27 +818,24 @@ final class TurnExecutor {
         imageExport: ImageExportTurnState,
         control: TurnControl,
         counters: inout TurnDispatchCounters,
-        polls: Int,
-        skipMarkStoppedIfComplete: Bool = false
+        polls: Int
     ) -> TurnOutcome {
         _ = driver.stopConversation(chatUUID: chatUUID)
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=client")
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "client")
-        if !skipMarkStoppedIfComplete || engine.phase != .complete {
-            dispatch(
-                output: engine.markStopped(reason: "client"),
-                presenter: presenter,
-                sessionId: stored.sessionId,
-                turnId: turnId,
-                obsSeq: obsSeq,
-                sample: sample,
-                trace: trace,
-                chatUUID: chatUUID,
-                imageExport: imageExport,
-                control: control,
-                counters: &counters
-            )
-        }
+        dispatch(
+            output: engine.markStopped(reason: "client"),
+            presenter: presenter,
+            sessionId: stored.sessionId,
+            turnId: turnId,
+            obsSeq: obsSeq,
+            sample: sample,
+            trace: trace,
+            chatUUID: chatUUID,
+            imageExport: imageExport,
+            control: control,
+            counters: &counters
+        )
         recorder.logEnd(
             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "client",
             sample: sample, engine: engine, polls: polls, counters: counters

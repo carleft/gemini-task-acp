@@ -149,7 +149,7 @@ final class SessionTurnLease {
         guard fstat(dirfd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFDIR,
               st.st_uid == geteuid(),
-              (st.st_mode & 0o777) == 0o700
+              (st.st_mode & 0o7777) == 0o700
         else {
             return false
         }
@@ -194,10 +194,11 @@ final class SessionTurnLease {
             return .failed(errno: EINVAL)
         }
         guard fchmod(fd, 0o600) == 0 else {
+            let err = errno
             close(fd)
-            return .failed(errno: errno == 0 ? EIO : errno)
+            return .failed(errno: err == 0 ? EIO : err)
         }
-        guard fstat(fd, &st) == 0, (st.st_mode & 0o777) == 0o600 else {
+        guard fstat(fd, &st) == 0, (st.st_mode & 0o7777) == 0o600 else {
             close(fd)
             return .failed(errno: EINVAL)
         }

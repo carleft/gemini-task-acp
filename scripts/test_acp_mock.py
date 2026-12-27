@@ -1101,6 +1101,7 @@ def run_ax_contention(binary, shared_env, cwd):
             check("approved" in completed(a, 70), "permission flow on S failed after R7 cancel")
             requeued, _ = collect_turn(a, 75, timeout=8)
             check(requeued["result"]["stopReason"] == "end_turn", requeued)
+            await_signal(a, "entered")
 
             prompt(a, sid_s, 60, "[mock-approval]")
             await_signal(a, "entered")

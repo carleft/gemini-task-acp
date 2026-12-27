@@ -11,9 +11,13 @@ final class ChatHistoryCleanupTests {
         try testAcpServerPersistsAndBackfillsSessionIdentity()
         try testSessionCloseFullMatrix()
         try testSessionCloseDuringActiveTurnCancelsThenDeletes()
+        try testSessionCloseNearDeliveryReleasesLeaseAndCoalescesResponseIDs()
         try testSessionCloseNotificationWithoutID()
         try testSessionCloseIdempotentUnknownAndFastPath()
         try testSessionCloseBudgetExhaustedSkipsDeleteAndKeepsRecord()
+        try testSessionCloseBudgetExhaustedMissingRowDoesNotClaimMarkedPending()
+        try testSessionCloseDeleteStubMissingRowDoesNotClaimMarkedPending()
+        try testIdleSessionCloseLeaseFailureDoesNotLeakPendingCloseIDs()
         try testGCChatsFullScenarios()
         try testGCChatsHelpAndReadOnlyDBFailure()
         try testDoctorReadOnlySessionCleanupSummary()
@@ -22,6 +26,7 @@ final class ChatHistoryCleanupTests {
         testDeleteMenuAttemptCoordinatorBackgroundFirstAndFallback()
         testShowMenuHandleSynchronizationAndSettling()
         try testServeDrainsPendingCloseSessionOnEOF()
+        try testRunningTurnCloseBlocksPeerLeaseUntilDeleteCompletes()
         try testSessionRecordClosedAtRoundTripAndReactivationClearsClosedAt()
         try testGCChatsAndDoctorTreatClosedAtAsImmediatelyReclaimable()
         try testSessionCloseDefaultOffDuringActiveTurnMarksClosedAtWithoutDelete()
@@ -2033,5 +2038,399 @@ final class ChatHistoryCleanupTests {
         XCTAssertEqual(gcCode, 0)
         XCTAssertEqual(gcDeleted, ["chat-first-cancel-then-close"])
         XCTAssertNil(SessionStore(directory: stateDir, environment: [:]).get(sid))
+    }
+
+    private func pendingCloseResponseIDKeys(on server: AcpSessionServer) -> [String] {
+        for child in Mirror(reflecting: server).children {
+            if child.label == "pendingCloseResponseIDs", let map = child.value as? [String: [Any]] {
+                return Array(map.keys)
+            }
+        }
+        return []
+    }
+
+    func testSessionCloseNearDeliveryReleasesLeaseAndCoalescesResponseIDs() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("close-lease-handoff-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class BlockingDeleteDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            private let lock = NSLock()
+            private var observed = false
+            let sawObservation = DispatchSemaphore(value: 0)
+            let releaseObservation = DispatchSemaphore(value: 0)
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-lease-handoff" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                lock.lock()
+                let first = !observed
+                observed = true
+                lock.unlock()
+                if first {
+                    sawObservation.signal()
+                    _ = releaseObservation.wait(timeout: .now() + 5)
+                }
+                return TurnObservation(markdown: "working", stopVisible: true, byteSize: 7, replyFromDB: true, dbCompletion: .streaming)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool { true }
+            func releaseSession(chatUUID: String) {}
+        }
+
+        let stateDir = root.appendingPathComponent("state")
+        let driver = BlockingDeleteDriver()
+        let store = SessionStore(directory: stateDir, environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: [
+                "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("lease-handoff.log").path,
+                "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated",
+            ]
+        )
+        server.handle([
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+        ])
+        server.handle([
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": ["cwd": cwd.path, "threadId": "thread:delegated-task:lease-handoff"],
+        ])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        server.handle([
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": ["sessionId": sid, "prompt": [["type": "text", "text": "go"]]],
+        ])
+        XCTAssertEqual(driver.sawObservation.wait(timeout: .now() + 3), .success)
+
+        server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sid]])
+        server.handle(["jsonrpc": "2.0", "id": 5, "method": "session/close", "params": ["sessionId": sid]])
+        server.handle(["jsonrpc": "2.0", "method": "session/close", "params": ["sessionId": sid]])
+        switch SessionTurnLease.tryAcquire(directory: store.directory, sessionId: sid) {
+        case .busy:
+            break
+        case .acquired(let lease):
+            XCTFail("lease must stay held until close responds")
+            lease.release()
+        case .failed(let err):
+            XCTFail("unexpected lease failure errno=\(err)")
+        }
+
+        driver.releaseObservation.signal()
+        let promptResp = transport.waitForResponse(id: 3, timeout: 3)
+        XCTAssertEqual((promptResp?["result"] as? [String: Any])?["stopReason"] as? String, "cancelled")
+        let close4 = transport.waitForResponse(id: 4, timeout: 3)
+        let close5 = transport.waitForResponse(id: 5, timeout: 3)
+        XCTAssertNotNil(close4)
+        XCTAssertNotNil(close5)
+
+        switch SessionTurnLease.tryAcquire(directory: store.directory, sessionId: sid) {
+        case .acquired(let lease):
+            lease.release()
+        case .busy:
+            XCTFail("lease must be re-acquirable immediately after close responds")
+        case .failed(let err):
+            XCTFail("unexpected lease failure errno=\(err)")
+        }
+        XCTAssertEqual(pendingCloseResponseIDKeys(on: server), [])
+    }
+
+    func testSessionCloseBudgetExhaustedMissingRowDoesNotClaimMarkedPending() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("close-budget-missing-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class SlowTurnDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            let sawObservation = DispatchSemaphore(value: 0)
+            let releaseObservation = DispatchSemaphore(value: 0)
+            private let lock = NSLock()
+            private var observed = false
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-budget-missing" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                lock.lock()
+                let first = !observed
+                observed = true
+                lock.unlock()
+                if first {
+                    sawObservation.signal()
+                    _ = releaseObservation.wait(timeout: .now() + 5)
+                }
+                return TurnObservation(markdown: "working", stopVisible: true, byteSize: 7, replyFromDB: true, dbCompletion: .streaming)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool { true }
+            func releaseSession(chatUUID: String) {}
+        }
+
+        let logPath = root.appendingPathComponent("budget-missing.log")
+        let stateDir = root.appendingPathComponent("state")
+        let driver = SlowTurnDriver()
+        let store = SessionStore(directory: stateDir, environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: [
+                "GEMINI_TASK_ACP_LOG": logPath.path,
+                "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated",
+                "GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT": "1",
+            ]
+        )
+        server.handle([
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+        ])
+        server.handle([
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": ["cwd": cwd.path, "threadId": "thread:delegated-task:budget-missing"],
+        ])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        server.handle([
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": ["sessionId": sid, "prompt": [["type": "text", "text": "go"]]],
+        ])
+        XCTAssertEqual(driver.sawObservation.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(store.remove(sid), .written)
+
+        server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sid]])
+        usleep(1_100_000)
+        driver.releaseObservation.signal()
+        _ = transport.waitForResponse(id: 3, timeout: 3)
+        let closeResp = transport.waitForResponse(id: 4, timeout: 3)
+        XCTAssertNotNil(closeResp)
+        XCTAssertNil(closeResp?["error"])
+        let log = (try? String(contentsOf: logPath, encoding: .utf8)) ?? ""
+        XCTAssertFalse(log.contains("marked pending deletion and retained record"))
+    }
+
+    func testSessionCloseDeleteStubMissingRowDoesNotClaimMarkedPending() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("close-delete-missing-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class RemovingDeleteDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            let store: SessionStore
+            let sessionId: String
+            init(store: SessionStore, sessionId: String) {
+                self.store = store
+                self.sessionId = sessionId
+            }
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String { "chat-delete-missing" }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "ok", stopVisible: true, byteSize: 2, replyFromDB: true, dbCompletion: .complete)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
+                _ = store.remove(sessionId)
+                return false
+            }
+            func releaseSession(chatUUID: String) {}
+        }
+
+        let logPath = root.appendingPathComponent("delete-missing.log")
+        let stateDir = root.appendingPathComponent("state")
+        let store = SessionStore(directory: stateDir, environment: [:])
+        store.upsert(SessionRecord(
+            sessionId: "s_del_miss",
+            chatUUID: "chat-delete-missing",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: 1,
+            updatedAt: 1,
+            turnCount: 1,
+            threadId: "thread:delegated-task:delete-missing",
+            clientKind: .t3Delegated
+        ))
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: RemovingDeleteDriver(store: store, sessionId: "s_del_miss"),
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: [
+                "GEMINI_TASK_ACP_LOG": logPath.path,
+                "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated",
+            ]
+        )
+        server.handle([
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+        ])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/close", "params": ["sessionId": "s_del_miss"]])
+        let closeResp = transport.waitForResponse(id: 2, timeout: 3)
+        XCTAssertNotNil(closeResp)
+        XCTAssertNil(closeResp?["error"])
+        let log = (try? String(contentsOf: logPath, encoding: .utf8)) ?? ""
+        XCTAssertFalse(log.contains("marked pending deletion and retained record"))
+        XCTAssertNil(store.get("s_del_miss"))
+    }
+
+    func testIdleSessionCloseLeaseFailureDoesNotLeakPendingCloseIDs() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("close-lease-leak-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let stateDir = root.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        let leasePath = stateDir.appendingPathComponent("session-leases")
+        try Data("not-a-directory".utf8).write(to: leasePath)
+
+        let store = SessionStore(directory: stateDir, environment: [:])
+        store.upsert(SessionRecord(
+            sessionId: "s_lease_fail",
+            chatUUID: "chat-lease-fail",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Neon",
+            title: "",
+            createdAt: 1,
+            updatedAt: 1,
+            turnCount: 1
+        ))
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: MockAgentDriver(),
+            sessions: store,
+            mock: true,
+            transport: transport,
+            environment: [:]
+        )
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/close", "params": ["sessionId": "s_lease_fail"]])
+        let failResp = transport.waitForResponse(id: 2, timeout: 2)
+        XCTAssertNotNil(failResp?["error"])
+        XCTAssertEqual(pendingCloseResponseIDKeys(on: server), [])
+        server.handle(["jsonrpc": "2.0", "method": "session/close", "params": ["sessionId": "s_lease_fail"]])
+        XCTAssertEqual(pendingCloseResponseIDKeys(on: server), [])
+
+        try? FileManager.default.removeItem(at: leasePath)
+        try FileManager.default.createDirectory(at: leasePath, withIntermediateDirectories: true)
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/close", "params": ["sessionId": "s_lease_fail"]])
+        let okResp = transport.waitForResponse(id: 3, timeout: 2)
+        XCTAssertNotNil(okResp)
+        XCTAssertNil(okResp?["error"])
+        XCTAssertEqual(pendingCloseResponseIDKeys(on: server), [])
+    }
+
+    func testRunningTurnCloseBlocksPeerLeaseUntilDeleteCompletes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("running-delete-lease-\(UUID().uuidString)")
+        let cwd = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class SlowDeleteDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.02
+            let sawObservation = DispatchSemaphore(value: 0)
+            let releaseObservation = DispatchSemaphore(value: 0)
+            let deleteEntered = DispatchSemaphore(value: 0)
+            let releaseDelete = DispatchSemaphore(value: 0)
+            private let lock = NSLock()
+            private var observed = false
+
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "chat-running-delete" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                lock.lock()
+                let first = !observed
+                observed = true
+                lock.unlock()
+                if first {
+                    sawObservation.signal()
+                    _ = releaseObservation.wait(timeout: .now() + 5)
+                }
+                return TurnObservation(markdown: "working", stopVisible: true, byteSize: 7, replyFromDB: true, dbCompletion: .streaming)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
+                deleteEntered.signal()
+                _ = releaseDelete.wait(timeout: .now() + 5)
+                return true
+            }
+            func releaseSession(chatUUID: String) {}
+        }
+
+        let stateDir = root.appendingPathComponent("state")
+        let driver = SlowDeleteDriver()
+        let store = SessionStore(directory: stateDir, environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: store,
+            mock: false,
+            transport: transport,
+            environment: [
+                "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated",
+                "GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT": "5",
+            ]
+        )
+        server.handle([
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": 1, "clientInfo": ["name": "T3 Code"]],
+        ])
+        server.handle([
+            "jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": ["cwd": cwd.path, "threadId": "thread:delegated-task:running-delete"],
+        ])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        server.handle([
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": ["sessionId": sid, "prompt": [["type": "text", "text": "go"]]],
+        ])
+        XCTAssertEqual(driver.sawObservation.wait(timeout: .now() + 3), .success)
+        server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sid]])
+        driver.releaseObservation.signal()
+        _ = transport.waitForResponse(id: 3, timeout: 3)
+        XCTAssertEqual(driver.deleteEntered.wait(timeout: .now() + 3), .success)
+
+        var peerSawBusy = false
+        switch SessionTurnLease.tryAcquire(directory: store.directory, sessionId: sid) {
+        case .busy:
+            peerSawBusy = true
+        case .acquired(let lease):
+            XCTFail("peer must not acquire lease while close delete is in flight")
+            lease.release()
+        case .failed(let err):
+            XCTFail("unexpected lease failure errno=\(err)")
+        }
+        driver.releaseDelete.signal()
+        let closeResp = transport.waitForResponse(id: 4, timeout: 3)
+        XCTAssertNotNil(closeResp)
+        XCTAssertNil(closeResp?["error"])
+        XCTAssertTrue(peerSawBusy)
+        switch SessionTurnLease.tryAcquire(directory: store.directory, sessionId: sid) {
+        case .acquired(let lease):
+            lease.release()
+        default:
+            XCTFail("lease must be released after close completes")
+        }
     }
 }

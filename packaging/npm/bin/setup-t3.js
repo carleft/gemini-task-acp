@@ -653,26 +653,33 @@ function normalizeHostReceipt(value) {
 
 // Reads the last provider-written Accessibility receipt in the state directory the provider
 // actually uses. Mirrors the Swift result parser so an unreadable or malformed file is "missing".
+// Only a final `complete` result is an authorization receipt; `claimed` merely means the
+// T3-launched provider picked up the request and the outcome is still unknown.
 function readHostAccessibilityReceipt(stateDir) {
   if (!stateDir) return null;
   const parsed = secureReadJson(path.join(stateDir, RESULT_FILE));
   if (!isPlainObject(parsed)) return null;
   if (parsed.schemaVersion !== SCHEMA_VERSION) return null;
-  if (parsed.stage !== "claimed" && parsed.stage !== "complete") return null;
+  if (parsed.stage !== "complete") return null;
   if (typeof parsed.nonce !== "string" || !HOST_RECEIPT_NONCE_RE.test(parsed.nonce)) return null;
   return normalizeHostReceipt(parsed);
 }
 
-// Only a nonce-matched ack from this run is a verified host receipt. Timeouts and missing
-// timestamps stay unknown instead of being reported as a grant state.
+// Only a nonce-matched final ack from this run is a verified host receipt. `claimed` progress,
+// timeouts and missing timestamps stay unknown instead of being reported as a grant state.
 function hostAccessibilityFromAck(ackResult) {
   if (!isPlainObject(ackResult)) return null;
-  if (ackResult.stage !== "claimed" && ackResult.stage !== "complete") return null;
+  if (ackResult.stage !== "complete") return null;
   return normalizeHostReceipt(ackResult);
 }
 
-function formatNonInteractiveAccessibilityLines(stateDir, { includeInteractiveHint = false } = {}) {
-  const hostState = describeHostAccessibility(readHostAccessibilityReceipt(stateDir), Date.now());
+function formatNonInteractiveAccessibilityLines(
+  stateDir,
+  { includeInteractiveHint = false, hostAccessibility } = {},
+) {
+  const hostReceipt =
+    hostAccessibility === undefined ? readHostAccessibilityReceipt(stateDir) : hostAccessibility;
+  const hostState = describeHostAccessibility(hostReceipt, Date.now());
   if (hostState.state === "trusted") {
     return [
       `  [ok] Accessibility (T3 host launcher): granted for the T3-launched provider (last recorded ${formatSnapshotAge(hostState.ageSeconds)}).`,
@@ -716,10 +723,17 @@ function formatDoctorSummaryLines(report, options = {}) {
     keychainResult = null,
     keychainSkipped = null,
     now = Date.now(),
-    hostAccessibility = null,
   } = options;
   const lines = [];
-  const hostReceipt = isPlainObject(hostAccessibility) ? hostAccessibility : report.hostAccessibility;
+  // Setup entry points always pass the provider-scoped receipt or an explicit null. Only a
+  // standalone caller that omits the option may fall back to the terminal doctor snapshot, which
+  // describes the terminal environment's state directory rather than the T3-launched provider's.
+  const hostReceipt =
+    options.hostAccessibility === undefined
+      ? report.hostAccessibility
+      : isPlainObject(options.hostAccessibility)
+        ? options.hostAccessibility
+        : null;
   const hostState = describeHostAccessibility(hostReceipt, now);
 
   lines.push(formatHostAccessibilityLine(hostState));
@@ -1019,10 +1033,12 @@ async function execute(opts, env, addCleanup) {
     if (!launcherAvailable) {
       await printManualGuidance();
     } else if (!interactive) {
+      const hostAccessibility = readHostAccessibilityReceipt(stateDir);
       console.log("");
       console.log("Accessibility (T3-launched provider):");
       for (const line of formatNonInteractiveAccessibilityLines(stateDir, {
         includeInteractiveHint: true,
+        hostAccessibility,
       })) {
         console.log(line);
       }
@@ -1050,7 +1066,14 @@ async function execute(opts, env, addCleanup) {
         await printManualGuidance();
       }
     }
-    if (!opts.noCheck) await printPostSetupCheck(opts, commandPath, env, addCleanup);
+    // The provider runs with its own state directory, which may differ from the terminal's
+    // GEMINI_TASK_ACP_STATE_DIR and from the terminal doctor snapshot. File mode never waits
+    // for an acknowledgement, so only a provider-scoped complete snapshot (or explicit null)
+    // may reach the readiness summary.
+    const hostAccessibility = readHostAccessibilityReceipt(stateDir);
+    if (!opts.noCheck) {
+      await printPostSetupCheck(opts, commandPath, env, addCleanup, { hostAccessibility });
+    }
     return 0;
   }
 
@@ -1178,9 +1201,10 @@ async function execute(opts, env, addCleanup) {
     } else if (!launcherAvailable) {
       await printManualGuidance();
     } else if (!interactive) {
+      const hostAccessibility = readHostAccessibilityReceipt(stateDir);
       console.log("");
       console.log("Accessibility (T3-launched provider):");
-      for (const line of formatNonInteractiveAccessibilityLines(stateDir)) {
+      for (const line of formatNonInteractiveAccessibilityLines(stateDir, { hostAccessibility })) {
         console.log(line);
       }
     } else if (stateDirMissing) {
@@ -1216,9 +1240,14 @@ async function execute(opts, env, addCleanup) {
       removeRpcCleanup = null;
     }
   }
+  // A nonce-matched complete ack from this run takes priority. Otherwise only a provider-scoped
+  // complete snapshot is allowed; a claimed/timeout ack stays an explicit null (unknown).
+  const hostAccessibility = pendingRequest
+    ? hostAccessibilityFromAck(ackResult)
+    : readHostAccessibilityReceipt(stateDir);
   if (!opts.noCheck) {
     await printPostSetupCheck(opts, commandPath, env, addCleanup, {
-      hostAccessibility: hostAccessibilityFromAck(ackResult),
+      hostAccessibility,
     });
   }
   return 0;

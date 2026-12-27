@@ -249,7 +249,12 @@ enum BridgeLogStore {
             close(currentFD)
             guard nextFD >= 0 else { return nil }
             if created || (isLeaf && enforceLeafMode0700) {
-                _ = fchmod(nextFD, 0o700)
+                if fchmod(nextFD, 0o700) != 0 {
+                    let savedErrno = errno
+                    close(nextFD)
+                    errno = savedErrno
+                    return nil
+                }
             }
             currentFD = nextFD
         }
