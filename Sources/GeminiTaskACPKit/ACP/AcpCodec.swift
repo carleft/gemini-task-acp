@@ -171,39 +171,30 @@ enum AcpCodec {
         guard let outcome = result["outcome"] as? [String: Any] else {
             return PermissionDecision(choice: nil, matchedOptionId: nil)
         }
-        let outcomeKind = (outcome["outcome"] as? String ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let optionIdRaw = outcome["optionId"] as? String
-        let kindRaw = outcome["kind"] as? String
-
-        if outcomeKind == "cancelled" {
-            if optionIdRaw != nil || kindRaw != nil {
+        guard let outcomeDiscriminator = outcome["outcome"] as? String else {
+            return PermissionDecision(choice: nil, matchedOptionId: nil)
+        }
+        if outcomeDiscriminator == "cancelled" {
+            if outcome["optionId"] != nil || outcome.keys.contains("kind") {
                 return PermissionDecision(choice: nil, matchedOptionId: nil)
             }
             return PermissionDecision(choice: nil, matchedOptionId: nil)
         }
-        if !outcomeKind.isEmpty && outcomeKind != "selected" {
+        guard outcomeDiscriminator == "selected" else {
             return PermissionDecision(choice: nil, matchedOptionId: nil)
         }
-
-        if let optionId = optionIdRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !optionId.isEmpty {
-            guard let byId = PermissionOfferedOption.matching(optionId: optionId, in: offeredOptions) else {
+        guard let optionId = outcome["optionId"] as? String else {
+            return PermissionDecision(choice: nil, matchedOptionId: nil)
+        }
+        guard let byId = PermissionOfferedOption.matching(optionId: optionId, in: offeredOptions) else {
+            return PermissionDecision(choice: nil, matchedOptionId: nil)
+        }
+        if outcome.keys.contains("kind") {
+            guard let kindValue = outcome["kind"] as? String, kindValue == byId.kind else {
                 return PermissionDecision(choice: nil, matchedOptionId: nil)
             }
-            if let kindRaw,
-               let byKind = PermissionOfferedOption.matchingKind(kindRaw, in: offeredOptions),
-               byKind != byId {
-                return PermissionDecision(choice: nil, matchedOptionId: nil)
-            }
-            return PermissionDecision(choice: byId.allows, matchedOptionId: byId.optionId)
         }
-
-        if let kindRaw,
-           let byKind = PermissionOfferedOption.matchingKind(kindRaw, in: offeredOptions) {
-            return PermissionDecision(choice: byKind.allows, matchedOptionId: byKind.optionId)
-        }
-
-        return PermissionDecision(choice: nil, matchedOptionId: nil)
+        return PermissionDecision(choice: byId.allows, matchedOptionId: byId.optionId)
     }
 
     static func normalizeImageMIME(_ raw: String?) -> String? {

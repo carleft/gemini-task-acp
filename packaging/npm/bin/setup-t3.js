@@ -35,6 +35,9 @@ const {
   DEFAULT_ACK_TIMEOUT_MS,
   DEFAULT_TTL_SECONDS,
   SETTINGS_PANE_PATH,
+  RESULT_FILE,
+  SCHEMA_VERSION,
+  secureReadJson,
   resolveProviderStateDirectory,
   createRequest: createAccessibilityRequest,
   readResult: readAccessibilityResult,
@@ -629,6 +632,64 @@ function describeHostAccessibility(host, nowMs = Date.now()) {
   };
 }
 
+const HOST_RECEIPT_NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
+function normalizeHostReceipt(value) {
+  if (!isPlainObject(value)) return null;
+  if (typeof value.trusted !== "boolean" || typeof value.promptRequested !== "boolean") return null;
+  if (
+    typeof value.updatedAt !== "number" ||
+    !Number.isFinite(value.updatedAt) ||
+    value.updatedAt <= 0
+  ) {
+    return null;
+  }
+  return {
+    trusted: value.trusted,
+    promptRequested: value.promptRequested,
+    updatedAt: value.updatedAt,
+  };
+}
+
+// Reads the last provider-written Accessibility receipt in the state directory the provider
+// actually uses. Mirrors the Swift result parser so an unreadable or malformed file is "missing".
+function readHostAccessibilityReceipt(stateDir) {
+  if (!stateDir) return null;
+  const parsed = secureReadJson(path.join(stateDir, RESULT_FILE));
+  if (!isPlainObject(parsed)) return null;
+  if (parsed.schemaVersion !== SCHEMA_VERSION) return null;
+  if (parsed.stage !== "claimed" && parsed.stage !== "complete") return null;
+  if (typeof parsed.nonce !== "string" || !HOST_RECEIPT_NONCE_RE.test(parsed.nonce)) return null;
+  return normalizeHostReceipt(parsed);
+}
+
+// Only a nonce-matched ack from this run is a verified host receipt. Timeouts and missing
+// timestamps stay unknown instead of being reported as a grant state.
+function hostAccessibilityFromAck(ackResult) {
+  if (!isPlainObject(ackResult)) return null;
+  if (ackResult.stage !== "claimed" && ackResult.stage !== "complete") return null;
+  return normalizeHostReceipt(ackResult);
+}
+
+function formatNonInteractiveAccessibilityLines(stateDir, { includeInteractiveHint = false } = {}) {
+  const hostState = describeHostAccessibility(readHostAccessibilityReceipt(stateDir), Date.now());
+  if (hostState.state === "trusted") {
+    return [
+      `  [ok] Accessibility (T3 host launcher): granted for the T3-launched provider (last recorded ${formatSnapshotAge(hostState.ageSeconds)}).`,
+    ];
+  }
+  const lines = [
+    "  [!!] Non-interactive terminal: no Accessibility request was written.",
+    `  Enable the T3 entry in ${SETTINGS_PANE_PATH}.`,
+  ];
+  if (includeInteractiveHint) {
+    lines.push(
+      "  Run `gemini-task-acp setup` from an interactive terminal to queue a request for the next T3 launch."
+    );
+  }
+  return lines;
+}
+
 function formatHostAccessibilityLine(hostState) {
   if (hostState.state === "missing") {
     return "  [next] Accessibility (T3 host launcher): unconfirmed — no T3-launched provider receipt recorded yet; rerun `gemini-task-acp setup` from an interactive terminal and start T3 Code";
@@ -651,9 +712,15 @@ function formatHostAccessibilityLine(hostState) {
 }
 
 function formatDoctorSummaryLines(report, options = {}) {
-  const { keychainResult = null, keychainSkipped = null, now = Date.now() } = options;
+  const {
+    keychainResult = null,
+    keychainSkipped = null,
+    now = Date.now(),
+    hostAccessibility = null,
+  } = options;
   const lines = [];
-  const hostState = describeHostAccessibility(report.hostAccessibility, now);
+  const hostReceipt = isPlainObject(hostAccessibility) ? hostAccessibility : report.hostAccessibility;
+  const hostState = describeHostAccessibility(hostReceipt, now);
 
   lines.push(formatHostAccessibilityLine(hostState));
   if (report.accessibilityTrusted === true) {
@@ -774,20 +841,16 @@ function formatDoctorSummaryLines(report, options = {}) {
   }
 
   // The initial doctor snapshot predates interactive authorization. A confirmed host
-  // receipt describes the T3-launched provider; the terminal's AX check does not.
+  // receipt describes the T3-launched provider; the terminal's AX check and terminal
+  // doctor readiness do not. Missing, stale or unconfirmed receipts stay unconfirmed.
   const hostConfirmedTrusted = hostState.state === "trusted";
-  const hostConfirmedUntrusted = hostState.state === "untrusted";
-  const providerAccessibilityOk = hostConfirmedTrusted
-    ? true
-    : hostConfirmedUntrusted
-      ? false
-      : report.accessibilityTrusted === true;
+  const providerAccessibilityOk = hostConfirmedTrusted;
   const keychainAuthorized =
     keychainResult?.keychainAuthorized === true || keychainState === "authorized";
   const allReady =
     !decryptFailed &&
     (report.ready === true
-      ? !hostConfirmedUntrusted
+      ? hostConfirmedTrusted
       : keychainAuthorized && providerAccessibilityOk &&
         report.geminiInstalled && report.geminiRunning && report.mainWindow &&
         !report.screenLocked && !report.displayAsleep && report.storeReadable &&
@@ -809,7 +872,7 @@ function formatDoctorSummaryLines(report, options = {}) {
   return lines;
 }
 
-async function printPostSetupCheck(opts, commandPath, env, addCleanup) {
+async function printPostSetupCheck(opts, commandPath, env, addCleanup, options = {}) {
   const candidates = resolveDoctorCandidates(opts, commandPath, env);
   for (const doctorBin of candidates) {
     const report = await runReadOnlyDoctor(doctorBin, env, addCleanup);
@@ -843,7 +906,11 @@ async function printPostSetupCheck(opts, commandPath, env, addCleanup) {
           ? "Quick readiness check:"
           : "Quick readiness check (read-only):"
       );
-      for (const line of formatDoctorSummaryLines(report, { keychainResult, keychainSkipped })) {
+      for (const line of formatDoctorSummaryLines(report, {
+        keychainResult,
+        keychainSkipped,
+        hostAccessibility: options.hostAccessibility,
+      })) {
         console.log(line);
       }
       return;
@@ -954,11 +1021,11 @@ async function execute(opts, env, addCleanup) {
     } else if (!interactive) {
       console.log("");
       console.log("Accessibility (T3-launched provider):");
-      console.log("  [!!] Non-interactive terminal: no Accessibility request was written.");
-      console.log(`  Enable the T3 entry in ${SETTINGS_PANE_PATH}.`);
-      console.log(
-        "  Run `gemini-task-acp setup` from an interactive terminal to queue a request for the next T3 launch."
-      );
+      for (const line of formatNonInteractiveAccessibilityLines(stateDir, {
+        includeInteractiveHint: true,
+      })) {
+        console.log(line);
+      }
     } else if (!stateDir) {
       await printManualGuidance();
     } else {
@@ -1113,8 +1180,9 @@ async function execute(opts, env, addCleanup) {
     } else if (!interactive) {
       console.log("");
       console.log("Accessibility (T3-launched provider):");
-      console.log("  [!!] Non-interactive terminal: no Accessibility request was written.");
-      console.log(`  Enable the T3 entry in ${SETTINGS_PANE_PATH}.`);
+      for (const line of formatNonInteractiveAccessibilityLines(stateDir)) {
+        console.log(line);
+      }
     } else if (stateDirMissing) {
       await printManualGuidance();
     } else if (shouldRequestAccessibility && !pendingRequest) {
@@ -1148,7 +1216,11 @@ async function execute(opts, env, addCleanup) {
       removeRpcCleanup = null;
     }
   }
-  if (!opts.noCheck) await printPostSetupCheck(opts, commandPath, env, addCleanup);
+  if (!opts.noCheck) {
+    await printPostSetupCheck(opts, commandPath, env, addCleanup, {
+      hostAccessibility: hostAccessibilityFromAck(ackResult),
+    });
+  }
   return 0;
 }
 

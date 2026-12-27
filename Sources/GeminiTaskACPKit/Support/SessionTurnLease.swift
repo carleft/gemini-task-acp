@@ -116,11 +116,12 @@ final class SessionTurnLease {
             return
         }
 
-        if let identity, dirToClose >= 0, identityStillMatches(dirfd: dirToClose, fd: fdToUnlock, name: name, identity: identity) {
-            _ = unlinkat(dirToClose, name, 0)
-        }
-        _ = flock(fdToUnlock, LOCK_UN)
-        close(fdToUnlock)
+        Self.unlinkIfMatchingIdentityAndUnlock(
+            dirfd: dirToClose,
+            fd: fdToUnlock,
+            name: name,
+            identity: identity
+        )
         if dirToClose >= 0 {
             close(dirToClose)
         }
@@ -148,7 +149,7 @@ final class SessionTurnLease {
         guard fstat(dirfd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFDIR,
               st.st_uid == geteuid(),
-              (st.st_mode & 0o022) == 0
+              (st.st_mode & 0o777) == 0o700
         else {
             return false
         }
@@ -192,7 +193,14 @@ final class SessionTurnLease {
             close(fd)
             return .failed(errno: EINVAL)
         }
-        _ = fchmod(fd, 0o600)
+        guard fchmod(fd, 0o600) == 0 else {
+            close(fd)
+            return .failed(errno: errno == 0 ? EIO : errno)
+        }
+        guard fstat(fd, &st) == 0, (st.st_mode & 0o777) == 0o600 else {
+            close(fd)
+            return .failed(errno: EINVAL)
+        }
 
         while true {
             if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
@@ -214,7 +222,7 @@ final class SessionTurnLease {
         return .acquired(fd: fd, identity: identity)
     }
 
-    private static func matchingIdentity(fd: Int32, dirfd: Int32, name: String) -> (dev: dev_t, ino: ino_t)? {
+    static func matchingIdentity(fd: Int32, dirfd: Int32, name: String) -> (dev: dev_t, ino: ino_t)? {
         var fdStat = stat()
         var nameStat = stat()
         guard fstat(fd, &fdStat) == 0,
@@ -230,21 +238,33 @@ final class SessionTurnLease {
         return (fdStat.st_dev, fdStat.st_ino)
     }
 
-    private func identityStillMatches(
+    private static func identityStillMatches(
         dirfd: Int32,
         fd: Int32,
         name: String,
         identity: (dev: dev_t, ino: ino_t)
     ) -> Bool {
-        guard let current = Self.matchingIdentity(fd: fd, dirfd: dirfd, name: name) else { return false }
+        guard let current = matchingIdentity(fd: fd, dirfd: dirfd, name: name) else { return false }
         return current.dev == identity.dev && current.ino == identity.ino
+    }
+
+    private static func unlinkIfMatchingIdentityAndUnlock(
+        dirfd: Int32,
+        fd: Int32,
+        name: String,
+        identity: (dev: dev_t, ino: ino_t)?
+    ) {
+        if let identity, dirfd >= 0, identityStillMatches(dirfd: dirfd, fd: fd, name: name, identity: identity) {
+            _ = unlinkat(dirfd, name, 0)
+        }
+        _ = flock(fd, LOCK_UN)
+        close(fd)
     }
 
     private static func sweepOne(dirfd: Int32, fileName: String) {
         switch tryOpenAndLock(dirfd: dirfd, fileName: fileName, create: false) {
         case .acquired(let fd, let identity):
             let lease = SessionTurnLease(dirfd: -1, fd: fd, fileName: fileName, identity: identity)
-            // sweep holds dirfd separately; release only unlocks/unlinks the file fd
             lease.releaseSweepFile(dirfd: dirfd)
         case .busy, .retry, .failed:
             break
@@ -266,10 +286,11 @@ final class SessionTurnLease {
         lock.unlock()
 
         guard fdToUnlock >= 0 else { return }
-        if let identity, identityStillMatches(dirfd: dirfd, fd: fdToUnlock, name: name, identity: identity) {
-            _ = unlinkat(dirfd, name, 0)
-        }
-        _ = flock(fdToUnlock, LOCK_UN)
-        close(fdToUnlock)
+        Self.unlinkIfMatchingIdentityAndUnlock(
+            dirfd: dirfd,
+            fd: fdToUnlock,
+            name: name,
+            identity: identity
+        )
     }
 }

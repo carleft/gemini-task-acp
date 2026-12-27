@@ -1079,8 +1079,8 @@ def run_ax_contention(binary, shared_env, cwd):
                 if perm_r7.get("method") != "session/update":
                     break
             check(perm_r7.get("method") == "session/request_permission", perm_r7)
-            a.send({"id": 71, "method": "session/list", "params": {}})
             prompt(a, sid_b, 72, "queued-on-a")
+            a.send({"id": 71, "method": "session/list", "params": {}})
             while True:
                 list_frame = a.read(2)
                 if list_frame.get("id") == 71 and "result" in list_frame:

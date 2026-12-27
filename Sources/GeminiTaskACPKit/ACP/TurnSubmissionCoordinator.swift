@@ -144,11 +144,19 @@ struct TurnSubmissionCoordinator {
             let isUnavailableModel = driverError?.unavailableModel == true
             if isUnavailableModel, let consumed = consumedRequestedModel {
                 let now = Date().timeIntervalSince1970
-                _ = sessions.mutate(stored.sessionId) { record in
+                let resetResult = sessions.mutate(stored.sessionId) { record in
                     if RuntimeConfig.cleaned(record.requestedModel) == consumed {
                         record.requestedModel = nil
                         record.updatedAt = now
                     }
+                }
+                switch resetResult {
+                case .written, .unchanged, .notFound:
+                    break
+                case .failed:
+                    StderrLog.write(
+                        "unavailable-model requestedModel reset failed sessionId=\(stored.sessionId)"
+                    )
                 }
             }
             let maybeSent = isMaybeSent ? 1 : 0
@@ -218,6 +226,7 @@ struct TurnSubmissionCoordinator {
         if control.isCancelled() {
             let persistedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
             let now = Date().timeIntervalSince1970
+            defer { _ = driver.stopConversation(chatUUID: chatUUID) }
             if let persistError = Self.persistBindingAfterSend(
                 sessions: sessions,
                 sessionId: stored.sessionId,
@@ -226,11 +235,13 @@ struct TurnSubmissionCoordinator {
                 fallbackTitle: nil,
                 incrementTurnCount: false,
                 now: now,
-                environment: environment
+                environment: environment,
+                turnId: turnId,
+                trace: trace,
+                recorder: recorder
             ) {
                 return persistError
             }
-            _ = driver.stopConversation(chatUUID: chatUUID)
             turnLog.layer("engine", turnId: turnId, obsSeq: 0, event: "cancel", fields: "because=client")
             trace.recordEngineEvent(event: "cancel", obsSeq: 0, reason: "client")
             recorder.logEnd(
@@ -249,7 +260,10 @@ struct TurnSubmissionCoordinator {
             fallbackTitle: fallbackTitle,
             incrementTurnCount: true,
             now: now,
-            environment: environment
+            environment: environment,
+            turnId: turnId,
+            trace: trace,
+            recorder: recorder
         ) {
             return persistError
         }
@@ -274,28 +288,21 @@ struct TurnSubmissionCoordinator {
         fallbackTitle: String?,
         incrementTurnCount: Bool,
         now: TimeInterval,
-        environment: [String: String]
+        environment: [String: String],
+        turnId: String,
+        trace: TurnTrace,
+        recorder: TurnTraceRecorder
     ) -> TurnSubmissionResult? {
-        guard sessions.get(sessionId) != nil else {
-            StderrLog.write("post-submit session row missing sessionId=\(sessionId); not recreating from stale snapshot")
-            return maybeSentPersistenceFailure(environment: environment)
-        }
         let trimmedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let existing = sessions.get(sessionId) {
-            let bound = existing.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !bound.isEmpty, !trimmedChatUUID.isEmpty, !ChatIDNormalizer.idsMatch(bound, trimmedChatUUID) {
-                StderrLog.write(
-                    "post-submit chatUUID conflict sessionId=\(sessionId) storedLen=\(bound.count) incomingLen=\(trimmedChatUUID.count)"
-                )
-                return maybeSentPersistenceFailure(environment: environment)
-            }
-        }
+        var conflict = false
         let writeResult = sessions.mutate(sessionId) { record in
+            let bound = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !bound.isEmpty, !trimmedChatUUID.isEmpty, !ChatIDNormalizer.idsMatch(bound, trimmedChatUUID) {
+                conflict = true
+                return
+            }
             if !trimmedChatUUID.isEmpty {
-                let existing = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-                if existing.isEmpty || ChatIDNormalizer.idsMatch(existing, trimmedChatUUID) {
-                    record.chatUUID = trimmedChatUUID
-                }
+                record.chatUUID = trimmedChatUUID
             }
             if let consumed = consumedRequestedModel,
                RuntimeConfig.cleaned(record.requestedModel) == consumed {
@@ -311,23 +318,60 @@ struct TurnSubmissionCoordinator {
                 record.title = fallbackTitle
             }
         }
+        if conflict {
+            StderrLog.write(
+                "post-submit chatUUID conflict sessionId=\(sessionId) incomingLen=\(trimmedChatUUID.count)"
+            )
+            return postSendPersistenceFailure(
+                environment: environment,
+                turnId: turnId,
+                trace: trace,
+                recorder: recorder
+            )
+        }
         switch writeResult {
         case .written, .unchanged:
             return nil
         case .notFound:
             StderrLog.write("post-submit session row missing during mutate sessionId=\(sessionId)")
-            return maybeSentPersistenceFailure(environment: environment)
+            return postSendPersistenceFailure(
+                environment: environment,
+                turnId: turnId,
+                trace: trace,
+                recorder: recorder
+            )
         case .failed:
             StderrLog.write("post-submit session persistence failed sessionId=\(sessionId)")
-            return maybeSentPersistenceFailure(environment: environment)
+            return postSendPersistenceFailure(
+                environment: environment,
+                turnId: turnId,
+                trace: trace,
+                recorder: recorder
+            )
         }
     }
 
-    private static func maybeSentPersistenceFailure(environment: [String: String]) -> TurnSubmissionResult {
+    private static func postSendPersistenceFailure(
+        environment: [String: String],
+        turnId: String,
+        trace: TurnTrace,
+        recorder: TurnTraceRecorder
+    ) -> TurnSubmissionResult {
         let locale = L10n.resolve(environment: environment)
+        recorder.logEnd(
+            trace: trace,
+            turnId: turnId,
+            obsSeq: 0,
+            stopReason: "failure",
+            because: "post_submit_persistence",
+            sample: nil,
+            engine: nil,
+            polls: 0,
+            counters: TurnDispatchCounters()
+        )
         return .finished(.failure(
             L10n.acpTurnFailed(locale: locale),
-            data: ["code": "MAYBE_SENT", "maybeSent": true]
+            data: ["code": "PERSISTENCE_FAILED", "maybeSent": true]
         ))
     }
 }

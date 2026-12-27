@@ -3172,7 +3172,8 @@ test("legacy --no-restart updates an enabled instance without disable or probe",
 
 test("setup reports missing assistant history separately from failed decryption", () => {
   const report = { ready: false, accessibilityTrusted: true, geminiInstalled: true, geminiRunning: true,
-    mainWindow: true, storeReadable: true, keychain: { state: "unauthorized" } };
+    mainWindow: true, storeReadable: true, keychain: { state: "unauthorized" },
+    hostAccessibility: { trusted: true, promptRequested: true, updatedAt: Math.floor(Date.now() / 1000) } };
   const summary = (error, decryptVerified = false) => setupModule.formatDoctorSummaryLines(report, {
     keychainResult: { keychainAuthorized: true, error, decryptVerified },
   }).join("\n");
@@ -3299,3 +3300,179 @@ test("setup readiness summary does not recommend enabling T3 when the host recei
   assert.doesNotMatch(summary, /enable T3/i);
   assert.doesNotMatch(summary, /Fix the item/);
 });
+
+test("setup readiness requires a fresh trusted host receipt even when terminal Accessibility is trusted", () => {
+  const now = Date.UTC(2026, 11, 27, 12, 0, 0);
+  const nowSeconds = Math.floor(now / 1000);
+  const baseReport = {
+    ready: true,
+    accessibilityTrusted: true,
+    geminiInstalled: true,
+    geminiRunning: true,
+    mainWindow: true,
+    taskMode: true,
+    geminiSignedIn: true,
+    screenLocked: false,
+    displayAsleep: false,
+    storeReadable: true,
+    geminiUILanguageSupport: "supported",
+    keychain: { state: "authorized" },
+  };
+  const summarize = (hostAccessibility) =>
+    setupModule
+      .formatDoctorSummaryLines(
+        { ...baseReport, hostAccessibility },
+        { now, keychainResult: { keychainAuthorized: true, decryptVerified: true } },
+      )
+      .join("\n");
+
+  const cases = [
+    ["missing", null],
+    ["unconfirmed", { trusted: true, promptRequested: true }],
+    ["stale", { trusted: true, promptRequested: true, updatedAt: nowSeconds - 2 * 24 * 60 * 60 }],
+  ];
+  for (const [label, receipt] of cases) {
+    const summary = summarize(receipt);
+    assert.match(
+      summary,
+      /\[ok\] Accessibility: granted for this terminal\/shell process/,
+      `${label}: terminal AX is still reported as granted`,
+    );
+    assert.doesNotMatch(
+      summary,
+      /\[ok\] Accessibility \(T3 host launcher\)/,
+      `${label}: host receipt must not be reported as confirmed`,
+    );
+    assert.match(
+      summary,
+      /\[next\] Fix the item\(s\) above/,
+      `${label}: provider readiness must stay unconfirmed`,
+    );
+  }
+
+  const freshTrusted = summarize({
+    trusted: true,
+    promptRequested: true,
+    updatedAt: nowSeconds - 30,
+  });
+  assert.match(freshTrusted, /\[ok\] Accessibility \(T3 host launcher\): granted/);
+  assert.doesNotMatch(freshTrusted, /\[next\] Fix the item\(s\) above/);
+});
+
+test("non-interactive file mode drops enable-T3 advice only for a fresh trusted host receipt", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const stateDir = path.join(home, ".config", "gemini-task-acp");
+  const { resultPath } = accessibilityPaths(stateDir);
+  makeFakeLauncher(baseDir);
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(stateDir, 0o700);
+  const port = await getClosedPort();
+  const env = minimalEnv(home);
+  const args = [
+    "--mode", "file", "--base-dir", baseDir, "--port", String(port), "--command-path", COMMAND_PATH,
+  ];
+
+  writeAckResult(stateDir, "a".repeat(48), {
+    stage: "complete",
+    trusted: true,
+    promptRequested: false,
+  });
+  const fresh = runNode(SETUP_SCRIPT, args, env);
+  const freshOutput = fresh.stdout + fresh.stderr;
+  assert.equal(fresh.status, 0, freshOutput);
+  assert.match(
+    freshOutput,
+    /\[ok\] Accessibility \(T3 host launcher\): granted for the T3-launched provider/,
+  );
+  assert.doesNotMatch(freshOutput, /Enable the T3 entry/);
+  assert.doesNotMatch(freshOutput, /no Accessibility request was written/);
+  assert.equal(fs.existsSync(path.join(stateDir, "accessibility-prompt-request.json")), false);
+
+  const staleReceipt = {
+    schemaVersion: 1,
+    nonce: "b".repeat(48),
+    stage: "complete",
+    trusted: true,
+    promptRequested: false,
+    updatedAt: Math.floor(Date.now() / 1000) - 2 * 24 * 60 * 60,
+  };
+  fs.writeFileSync(resultPath, JSON.stringify(staleReceipt) + "\n", "utf8");
+  fs.chmodSync(resultPath, 0o600);
+  const stale = runNode(SETUP_SCRIPT, args, env);
+  const staleOutput = stale.stdout + stale.stderr;
+  assert.equal(stale.status, 0, staleOutput);
+  assert.match(staleOutput, /Enable the T3 entry/);
+  assert.doesNotMatch(staleOutput, /\[ok\] Accessibility \(T3 host launcher\)/);
+});
+
+test(
+  "rpc mode in a TTY reflects the nonce-matched ack in the readiness summary",
+  { skip: RPC_SKIP, timeout: 30000 },
+  async (t) => {
+    let ctxRef = null;
+    const ctx = await setupRpcEnv(t, {
+      withLauncher: true,
+      probeDelayMs: 50,
+      onUpdateSettings: (msg) => {
+        if (!ctxRef) return;
+        const inst = msg.payload?.providerInstanceMutation?.instance;
+        if (!inst || inst.enabled !== true) return;
+        const paths = accessibilityPaths(ctxRef.stateDir);
+        if (!fs.existsSync(paths.requestPath)) return;
+        const request = JSON.parse(fs.readFileSync(paths.requestPath, "utf8"));
+        fs.unlinkSync(paths.requestPath);
+        writeAckResult(ctxRef.stateDir, request.nonce, {
+          stage: "complete",
+          trusted: true,
+          promptRequested: false,
+        });
+      },
+    });
+    ctxRef = ctx;
+    const doctorStub = makeDoctorStub(ctx.home, {
+      report: {
+        ok: false,
+        ready: false,
+        accessibilityTrusted: false,
+        hostAccessibility: null,
+        geminiInstalled: true,
+        geminiRunning: true,
+        mainWindow: true,
+        taskMode: true,
+        geminiSignedIn: true,
+        screenLocked: false,
+        displayAsleep: false,
+        storeReadable: true,
+        geminiUILanguageSupport: "supported",
+        keychain: { state: "authorized" },
+      },
+    });
+    const env = { ...ctx.env, GEMINI_TASK_ACP_BIN: doctorStub };
+    const res = await runNodeTtyAsync(
+      SETUP_SCRIPT,
+      [
+        "--mode",
+        "rpc",
+        "--base-dir",
+        ctx.baseDir,
+        "--port",
+        String(ctx.port),
+        "--command-path",
+        COMMAND_PATH,
+        "--timeout",
+        "10",
+      ],
+      env,
+    );
+    const output = res.stdout + res.stderr;
+    assert.equal(res.status, 0, output);
+    const summary = output.slice(output.indexOf("Quick readiness check"));
+    assert.match(
+      summary,
+      /\[ok\] Accessibility \(T3 host launcher\): granted for the T3-launched provider/,
+    );
+    assert.doesNotMatch(summary, /\[next\] Accessibility \(T3 host launcher\): unconfirmed/);
+    assert.doesNotMatch(summary, /\[next\] Fix the item\(s\) above/);
+  },
+);

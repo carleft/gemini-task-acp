@@ -621,7 +621,7 @@ final class BridgeLogTests {
             XCTFail("expected finished persistence failure, got \(result)")
             return
         }
-        XCTAssertEqual(outcome.errorData?["code"] as? String, "MAYBE_SENT")
+        XCTAssertEqual(outcome.errorData?["code"] as? String, "PERSISTENCE_FAILED")
         XCTAssertEqual(outcome.errorData?["maybeSent"] as? Bool, true)
         XCTAssertEqual(host.trackedChatUUID, "chat-bound-after-send")
         XCTAssertEqual(driver.submitCount, 1)

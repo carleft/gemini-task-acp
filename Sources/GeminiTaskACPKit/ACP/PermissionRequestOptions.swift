@@ -50,21 +50,12 @@ enum PermissionOfferedOption: Equatable {
     }
 
     static func matchingKind(_ kind: String, in offered: [PermissionOfferedOption]) -> PermissionOfferedOption? {
-        let normalized = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return offered.first { $0.kind.lowercased() == normalized }
+        offered.first { $0.kind == kind }
     }
 
-    /// Legacy ACP clients may send `result.outcome` as a bare kind string (e.g. `"allow_once"`).
+    /// Legacy ACP clients may send `result.outcome` as a bare option `kind` string (e.g. `"allow_once"`).
     static func matchingLegacyToken(_ raw: String, in offered: [PermissionOfferedOption]) -> PermissionOfferedOption? {
-        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            .replacingOccurrences(of: "-", with: "_")
-        for option in offered {
-            let idToken = option.optionId.lowercased().replacingOccurrences(of: "-", with: "_")
-            if token == idToken || token == option.kind.lowercased() {
-                return option
-            }
-        }
-        return nil
+        offered.first { $0.kind == raw }
     }
 }
 

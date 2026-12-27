@@ -50,6 +50,7 @@ final class AcpServerTests {
         try testServerEnvironmentOverrideIsolatesTurnLogTraceAndSkipsUnchangedPostTurnModelSync()
         try testInitializeAdvertisesSessionListCapability()
         try testSessionListFiltersByCanonicalCwdAndISO8601UpdatedAt()
+        try testSessionListRejectsInvalidCwdFilter()
     }
 
     func testTurnTimeoutIsOptionalAndConfigurable() throws {
@@ -3046,5 +3047,34 @@ private extension AcpServerTests {
         ])
         let filtered = (transport.response(id: 3)?["result"] as? [String: Any])?["sessions"] as? [[String: Any]] ?? []
         XCTAssertEqual(filtered.map { $0["sessionId"] as? String }, ["sess_a"])
+    }
+
+    func testSessionListRejectsInvalidCwdFilter() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("session-list-invalid-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: MockAgentDriver(),
+            sessions: store,
+            mock: true,
+            transport: transport
+        )
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/list",
+            "params": ["cwd": ""],
+        ])
+        XCTAssertEqual((transport.response(id: 2)?["error"] as? [String: Any])?["code"] as? Int, -32602)
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/list",
+            "params": ["cwd": false],
+        ])
+        XCTAssertEqual((transport.response(id: 3)?["error"] as? [String: Any])?["code"] as? Int, -32602)
     }
 }

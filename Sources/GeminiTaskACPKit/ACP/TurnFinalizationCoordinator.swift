@@ -49,6 +49,31 @@ struct TurnFinalizationCoordinator {
             dispatch(stepOutput)
             return .continuePolling
         }
+        let canAttemptCompleteReflow =
+            changed
+            && finalSample.replyFromDB
+            && previousSample.dbCompletion == .complete
+            && !previousSample.wasStopped
+            && finalSample.dbCompletion == .complete
+            && !finalSample.wasStopped
+            && !finalSample.stopVisible
+            && !finalSample.blocksFinish
+            && finalSample.approval == nil
+            && !finalSample.waitingForInput
+            && previousSample.markdown != finalSample.markdown
+        if changed && !canAttemptCompleteReflow {
+            let stepOutput = engine.process(TurnEngineInput(
+                observation: finalSample,
+                obsSeq: obsSeq,
+                now: finalNow,
+                interrupt: finalSample.waitingForInput ? .waitingForUser : nil
+            ))
+            dispatch(stepOutput)
+            return .continuePolling
+        }
+        if control.isCancelled() {
+            return .finish(finishClientCancel())
+        }
         var finalOutput = engine.finish(TurnEngineInput(
             observation: finalSample,
             obsSeq: obsSeq,
@@ -78,6 +103,8 @@ struct TurnFinalizationCoordinator {
         if finalOutput.update.reflowed
             && finalSample.replyFromDB
             && finalSample.dbCompletion != .streaming
+            && finalSample.dbCompletion != .stopped
+            && !finalSample.wasStopped
             && !finalSample.stopVisible
             && !finalSample.blocksFinish
             && finalSample.approval == nil
@@ -88,7 +115,7 @@ struct TurnFinalizationCoordinator {
             recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
             return .finish(finishEnded("reflow"))
         }
-        if changed || !finalOutput.readyToFinish {
+        if !finalOutput.canFinish && (changed || !finalOutput.readyToFinish) {
             return .continuePolling
         }
         if control.isCancelled() {

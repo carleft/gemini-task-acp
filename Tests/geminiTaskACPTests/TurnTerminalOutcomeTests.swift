@@ -12,6 +12,12 @@ final class TurnTerminalOutcomeTests {
         testUnresolvedConsentBlockFinish()
         testClientCancelRacesConfirmRead()
         testFinishIdempotentAndNextTurnClean()
+        testConfirmReadCompletionChangeDefersTerminalCommit()
+        testConfirmReadThoughtMetadataDriftDefersWithoutStranding()
+        testStoppedReflowWaitsForStableTerminal()
+        testCompletedReflowFastPathEndTurn()
+        testDeferredToolCompletionUntilCommit()
+        testWireToolStatusNeverCancelled()
     }
 
     func testMappingTable() {
@@ -238,6 +244,276 @@ final class TurnTerminalOutcomeTests {
         XCTAssertEqual(first.terminal?.acpStopReason, "end_turn")
         let second = engine.finish(TurnEngineInput(observation: sample, obsSeq: 3, now: 3, commitFinal: true))
         XCTAssertFalse(second.events.contains { if case .turnEnded = $0 { return true }; return false })
+    }
+
+    func testConfirmReadCompletionChangeDefersTerminalCommit() {
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("term-complete-stopped-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let coordinator = TurnFinalizationCoordinator(
+            turnLog: TurnLog(environment: [:], directory: logDir),
+            recorder: TurnTraceRecorder(turnLog: TurnLog(environment: [:], directory: logDir))
+        )
+        let engine = TurnEngine(thoughtPrefix: "term-confirm-shift", dbSettle: 0, dbCompleteSettle: 0)
+        var settled = terminalObs(markdown: "Alpha", completion: .complete)
+        settled.byteSize = 5
+        settled.stopVisible = false
+        _ = engine.process(TurnEngineInput(observation: settled, obsSeq: 1, now: 1))
+
+        var stoppedConfirm = settled
+        stoppedConfirm.dbCompletion = .stopped
+        stoppedConfirm.wasStopped = true
+        var turnEndedDuringShift = 0
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let shiftStep = coordinator.confirmAndFinalize(
+            previousSample: settled,
+            finalSample: stoppedConfirm,
+            finalNow: 2,
+            engine: engine,
+            trace: trace,
+            turnId: "confirm-shift",
+            obsSeq: 2,
+            control: TurnControl(),
+            recovering: false,
+            dispatch: { output in
+                turnEndedDuringShift += output.events.filter { if case .turnEnded = $0 { return true }; return false }.count
+            },
+            finishClientCancel: { .stop("cancelled") },
+            finishEnded: { _ in .stop("end_turn") }
+        )
+        if case .continuePolling = shiftStep {
+            XCTAssertEqual(turnEndedDuringShift, 0, "must not commit terminal on material change")
+        } else {
+            TestLog.fail("expected continuePolling when completion changes during confirm-read")
+        }
+
+        var finishEndedCalls = 0
+        var turnEndedOnFinish = 0
+        let stableStep = coordinator.confirmAndFinalize(
+            previousSample: stoppedConfirm,
+            finalSample: stoppedConfirm,
+            finalNow: 3,
+            engine: engine,
+            trace: trace,
+            turnId: "confirm-shift",
+            obsSeq: 3,
+            control: TurnControl(),
+            recovering: false,
+            dispatch: { output in
+                turnEndedOnFinish += output.events.filter { if case .turnEnded = $0 { return true }; return false }.count
+            },
+            finishClientCancel: { .stop("cancelled") },
+            finishEnded: { because in
+                finishEndedCalls += 1
+                XCTAssertEqual(because, "db-stopped")
+                return .stop("cancelled")
+            }
+        )
+        if case .finish(let outcome) = stableStep {
+            XCTAssertEqual(outcome.stopReason, "cancelled")
+        } else {
+            TestLog.fail("expected finish after stable stopped confirmation")
+        }
+        XCTAssertEqual(finishEndedCalls, 1)
+        XCTAssertEqual(turnEndedOnFinish, 1)
+    }
+
+    func testConfirmReadThoughtMetadataDriftDefersWithoutStranding() {
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("term-thought-drift-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let coordinator = TurnFinalizationCoordinator(
+            turnLog: TurnLog(environment: [:], directory: logDir),
+            recorder: TurnTraceRecorder(turnLog: TurnLog(environment: [:], directory: logDir))
+        )
+        let engine = TurnEngine(thoughtPrefix: "term-thought-drift", dbSettle: 0, dbCompleteSettle: 0)
+        var settled = terminalObs(markdown: "Alpha", completion: .complete)
+        settled.byteSize = 5
+        settled.thoughtText = "Thinking 1"
+        _ = engine.process(TurnEngineInput(observation: settled, obsSeq: 1, now: 1))
+
+        var drifted = settled
+        drifted.thoughtText = "Thinking 2"
+        var turnEndedDuringDrift = 0
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let driftStep = coordinator.confirmAndFinalize(
+            previousSample: settled,
+            finalSample: drifted,
+            finalNow: 2,
+            engine: engine,
+            trace: trace,
+            turnId: "thought-drift",
+            obsSeq: 2,
+            control: TurnControl(),
+            recovering: false,
+            dispatch: { output in
+                turnEndedDuringDrift += output.events.filter { if case .turnEnded = $0 { return true }; return false }.count
+            },
+            finishClientCancel: { .stop("cancelled") },
+            finishEnded: { _ in .stop("end_turn") }
+        )
+        if case .continuePolling = driftStep {
+            XCTAssertEqual(turnEndedDuringDrift, 0, "must not commit terminal on thought metadata drift")
+        } else {
+            TestLog.fail("expected continuePolling on thoughtText-only drift during confirm-read")
+        }
+
+        var finishCalls = 0
+        var turnEndedOnStable = 0
+        let stableStep = coordinator.confirmAndFinalize(
+            previousSample: drifted,
+            finalSample: drifted,
+            finalNow: 3,
+            engine: engine,
+            trace: trace,
+            turnId: "thought-drift",
+            obsSeq: 3,
+            control: TurnControl(),
+            recovering: false,
+            dispatch: { output in
+                turnEndedOnStable += output.events.filter { if case .turnEnded = $0 { return true }; return false }.count
+            },
+            finishClientCancel: { .stop("cancelled") },
+            finishEnded: { because in
+                finishCalls += 1
+                XCTAssertEqual(because, "db-complete")
+                return .stop("end_turn")
+            }
+        )
+        if case .finish(let outcome) = stableStep {
+            XCTAssertEqual(outcome.stopReason, "end_turn")
+        } else {
+            TestLog.fail("expected clean finish on stable confirmation after thoughtText drift")
+        }
+        XCTAssertEqual(finishCalls, 1)
+        XCTAssertEqual(turnEndedOnStable, 1)
+    }
+
+    func testStoppedReflowWaitsForStableTerminal() {
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("term-stopped-reflow-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let coordinator = TurnFinalizationCoordinator(
+            turnLog: TurnLog(environment: [:], directory: logDir),
+            recorder: TurnTraceRecorder(turnLog: TurnLog(environment: [:], directory: logDir))
+        )
+        let engine = TurnEngine(thoughtPrefix: "term-stopped-reflow", dbSettle: 0, dbCompleteSettle: 0)
+        var prev = terminalObs(markdown: "Alpha", completion: .stopped)
+        prev.wasStopped = true
+        _ = engine.process(TurnEngineInput(observation: prev, obsSeq: 1, now: 1))
+        var reflowed = prev
+        reflowed.markdown = "Bravo"
+        reflowed.byteSize = 5
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        var reflowEndedCalled = false
+        let step = coordinator.confirmAndFinalize(
+            previousSample: prev,
+            finalSample: reflowed,
+            finalNow: 2,
+            engine: engine,
+            trace: trace,
+            turnId: "stopped-reflow",
+            obsSeq: 2,
+            control: TurnControl(),
+            recovering: false,
+            dispatch: { _ in },
+            finishClientCancel: { .stop("cancelled") },
+            finishEnded: { because in
+                reflowEndedCalled = true
+                XCTAssertEqual(because, "reflow")
+                return .stop("end_turn")
+            }
+        )
+        if case .continuePolling = step {
+            XCTAssertFalse(reflowEndedCalled)
+        } else {
+            TestLog.fail("stopped reflow must not use reflow end_turn shortcut")
+        }
+    }
+
+    func testCompletedReflowFastPathEndTurn() {
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("term-complete-reflow-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let coordinator = TurnFinalizationCoordinator(
+            turnLog: TurnLog(environment: [:], directory: logDir),
+            recorder: TurnTraceRecorder(turnLog: TurnLog(environment: [:], directory: logDir))
+        )
+        let engine = TurnEngine(thoughtPrefix: "term-complete-reflow", dbSettle: 0, dbCompleteSettle: 0)
+        var prev = terminalObs(markdown: "Alpha", completion: .complete)
+        _ = engine.process(TurnEngineInput(observation: prev, obsSeq: 1, now: 1))
+        var reflowed = prev
+        reflowed.markdown = "Bravo"
+        reflowed.byteSize = 5
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        var becauseSeen = ""
+        let step = coordinator.confirmAndFinalize(
+            previousSample: prev,
+            finalSample: reflowed,
+            finalNow: 2,
+            engine: engine,
+            trace: trace,
+            turnId: "complete-reflow",
+            obsSeq: 2,
+            control: TurnControl(),
+            recovering: false,
+            dispatch: { _ in },
+            finishClientCancel: { .stop("cancelled") },
+            finishEnded: { because in
+                becauseSeen = because
+                return .stop("end_turn")
+            }
+        )
+        if case .finish(let outcome) = step {
+            XCTAssertEqual(becauseSeen, "reflow")
+            XCTAssertEqual(outcome.stopReason, "end_turn")
+        } else {
+            TestLog.fail("expected reflow fast-path finish for complete terminal rewrite")
+        }
+    }
+
+    func testDeferredToolCompletionUntilCommit() {
+        let engine = TurnEngine(thoughtPrefix: "term-defer-tools", dbSettle: 0, dbCompleteSettle: 0)
+        var sample = terminalObs(markdown: "partial", completion: .stopped)
+        sample.wasStopped = true
+        sample.remyTaskComplete = true
+        let openCall = DecodedToolCall(toolCallId: "tc-defer", name: "run", summary: "Run")
+        sample.remyToolCalls = [openCall]
+        let probe = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1, commitFinal: false))
+        XCTAssertFalse(probe.events.contains {
+            if case .toolCall(_, true, "completed", _, _) = $0 { return true }
+            return false
+        })
+        let finished = engine.finish(TurnEngineInput(observation: sample, obsSeq: 2, now: 2, commitFinal: true))
+        XCTAssertTrue(finished.events.contains {
+            if case .toolCall(let call, true, "cancelled", _, _) = $0 { return call.toolCallId == "tc-defer" }
+            return false
+        })
+    }
+
+    func testWireToolStatusNeverCancelled() {
+        let transport = RecordingTransport()
+        let emitter = TurnEventEmitter(
+            transport: transport,
+            turnLog: TurnLog(environment: [:], directory: FileManager.default.temporaryDirectory.path)
+        )
+        let allowed: Set<String> = ["pending", "in_progress", "completed", "failed"]
+        emitter.emitToolCall(
+            sessionId: "s-wire",
+            toolCallId: "tc-wire",
+            title: "Run",
+            kind: "execute",
+            status: "cancelled",
+            isUpdate: true,
+            rawInput: [:],
+            contentText: nil
+        )
+        XCTAssertEqual(transport.recordedUpdates().count, 1)
+        let update = (transport.recordedUpdates()[0]["params"] as? [String: Any])?["update"] as? [String: Any]
+        let wireStatus = update?["status"] as? String ?? ""
+        XCTAssertNotEqual(wireStatus, "cancelled")
+        XCTAssertTrue(allowed.contains(wireStatus), "wire status must be ACP v1: \(wireStatus)")
+        XCTAssertEqual(wireStatus, "failed")
     }
 
     private func assertTerminal(

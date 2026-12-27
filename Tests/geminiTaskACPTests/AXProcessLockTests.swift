@@ -20,6 +20,7 @@ final class AXProcessLockTests {
         try testSessionTurnLeaseRejectsUnsafePaths()
         try testSessionTurnLeaseStaleInodeRejected()
         try testSessionStoreGetFreshAndCoordinatorFreshRead()
+        try testCancelDuringFirstSendStopsDespitePersistenceFailure()
     }
 
     private func makeTempDir(_ prefix: String) throws -> URL {
@@ -538,9 +539,12 @@ final class AXProcessLockTests {
         XCTAssertTrue(newFD >= 0)
         defer { close(newFD) }
 
+        let leaseDirFD = dirfdForLeaseDir(leaseDir)
+        defer { close(leaseDirFD) }
+        XCTAssertNil(SessionTurnLease.matchingIdentity(fd: oldFD, dirfd: leaseDirFD, name: name))
+
         switch SessionTurnLease.tryAcquire(directory: state, sessionId: "race") {
         case .acquired(let lease):
-            XCTAssertNotEqual(lease.fileDescriptor, oldFD)
             lease.release()
         case .busy:
             break
@@ -549,6 +553,60 @@ final class AXProcessLockTests {
         }
         flock(oldFD, LOCK_UN)
         close(oldFD)
+    }
+
+    private func dirfdForLeaseDir(_ leaseDir: URL) -> Int32 {
+        let fd = open(leaseDir.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY)
+        XCTAssertTrue(fd >= 0)
+        return fd
+    }
+
+    private func testCancelDuringFirstSendStopsDespitePersistenceFailure() throws {
+        let root = try makeTempDir("cancel-submit-stop")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SessionStore(directory: root, environment: [:])
+        let now = Date().timeIntervalSince1970
+        XCTAssertEqual(
+            store.upsert(SessionRecord(
+                sessionId: "sess_cancel_send",
+                chatUUID: "",
+                cwd: "/tmp/work",
+                model: "Neon",
+                title: "",
+                createdAt: now,
+                updatedAt: now,
+                turnCount: 0
+            )),
+            .written
+        )
+        let control = TurnControl()
+        let driver = CancelBeforeReturnUUIDDriver(control: control, storeDir: root)
+        let turnLog = TurnLog()
+        let coordinator = TurnSubmissionCoordinator(
+            driver: driver,
+            sessions: store,
+            turnLog: turnLog,
+            recorder: TurnTraceRecorder(turnLog: turnLog)
+        )
+        let record = store.get("sess_cancel_send")!
+        let result = coordinator.submit(
+            host: NoopHostForFresh(),
+            record: record,
+            text: "hello",
+            control: control,
+            adapter: GenericClientAdapter(),
+            attachments: [],
+            unhandledPromptBlocks: [],
+            environment: [:]
+        )
+        if case .finished(let outcome) = result {
+            XCTAssertEqual(outcome.errorData?["code"] as? String, "PERSISTENCE_FAILED")
+            XCTAssertEqual(outcome.errorData?["maybeSent"] as? Bool, true)
+        } else {
+            XCTFail("expected persistence failure after cancelled submit, got \(result)")
+        }
+        XCTAssertEqual(driver.submitCount, 1)
+        XCTAssertEqual(driver.stopTargets, ["chat-cancel-submit-u"])
     }
 
     private func testSessionStoreGetFreshAndCoordinatorFreshRead() throws {
@@ -610,6 +668,48 @@ final class AXProcessLockTests {
         } catch SessionStoreReadError.unreadable {
             XCTAssertTrue(true)
         }
+    }
+}
+
+private final class CancelBeforeReturnUUIDDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    let control: TurnControl
+    let storeDir: URL
+    var submitCount = 0
+    var stopTargets: [String] = []
+    init(control: TurnControl, storeDir: URL) {
+        self.control = control
+        self.storeDir = storeDir
+    }
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { nil }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        throw DriverError(message: "unexpected")
+    }
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment],
+        shouldCancel: (() -> Bool)?
+    ) throws -> String {
+        submitCount += 1
+        control.cancel()
+        let sessionsURL = storeDir.appendingPathComponent("sessions.json")
+        try? FileManager.default.removeItem(at: sessionsURL)
+        try? FileManager.default.createDirectory(at: sessionsURL, withIntermediateDirectories: true)
+        return "chat-cancel-submit-u"
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        .success
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        stopTargets.append(chatUUID)
+        return true
     }
 }
 
