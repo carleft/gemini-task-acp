@@ -269,8 +269,15 @@ enum GCChatsCommand {
                 }
                 summary.emptyShellCount += 1
                 if options.apply {
-                    sessions.remove(record.sessionId)
-                    summary.deletedShellCount += 1
+                    switch sessions.remove(record.sessionId) {
+                    case .written, .unchanged, .notFound:
+                        summary.deletedShellCount += 1
+                    case .failed:
+                        summary.failedCount += 1
+                        StderrLog.write(
+                            "gc-chats: failed to remove empty-shell sessionId=\(record.sessionId)"
+                        )
+                    }
                 }
                 continue
             }
@@ -301,8 +308,15 @@ enum GCChatsCommand {
             case .success(false):
                 summary.staleRegistryCount += 1
                 if options.apply {
-                    sessions.remove(record.sessionId)
-                    summary.deletedStaleRegistryCount += 1
+                    switch sessions.remove(record.sessionId) {
+                    case .written, .unchanged, .notFound:
+                        summary.deletedStaleRegistryCount += 1
+                    case .failed:
+                        summary.failedCount += 1
+                        StderrLog.write(
+                            "gc-chats: failed to remove stale-registry sessionId=\(record.sessionId)"
+                        )
+                    }
                 }
             case .success(true):
                 let firstSeen = seenLiveChats.insert(chatUUID).inserted
@@ -327,7 +341,15 @@ enum GCChatsCommand {
                         }
                     }
                     if deleted {
-                        sessions.remove(record.sessionId)
+                        switch sessions.remove(record.sessionId) {
+                        case .written, .unchanged, .notFound:
+                            break
+                        case .failed:
+                            summary.failedCount += 1
+                            StderrLog.write(
+                                "gc-chats: failed to remove deleted-chat sessionId=\(record.sessionId) chatUUID=\(chatUUID)"
+                            )
+                        }
                     }
                 }
             }

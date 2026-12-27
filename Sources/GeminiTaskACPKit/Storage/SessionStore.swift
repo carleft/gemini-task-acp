@@ -143,6 +143,19 @@ enum SessionStoreReadError: Error {
     case unreadable
 }
 
+enum SessionStoreWriteResult: Equatable {
+    case written
+    case unchanged
+    case notFound
+    case failed(SessionStoreWriteFailure)
+}
+
+enum SessionStoreWriteFailure: Equatable {
+    case lockUnavailable
+    case unreadable
+    case saveFailed
+}
+
 /// Thread-safe `sessionId` map.
 /// `GEMINI_TASK_ACP_STATE_DIR` overrides the directory; otherwise `~/.config/gemini-task-acp`.
 /// Writes `sessions.json` by replacing a temp file.
@@ -245,12 +258,12 @@ final class SessionStore {
     /// A non-empty stored `title` is write-once here: `upsert` never replaces it with an
     /// empty title or a stale snapshot (for example a turn that started before
     /// `session/set_title`). Use `mutate(_:_:)` for explicit title updates.
-    func upsert(_ record: SessionRecord) {
+    func upsert(_ record: SessionRecord) -> SessionStoreWriteResult {
         lock.lock()
         defer { lock.unlock() }
-        guard let fileLock = acquireFileLock() else { return }
+        guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
         defer { releaseFileLock(fileLock) }
-        guard reloadFromDisk() else { return }
+        guard reloadFromDisk() else { return .failed(.unreadable) }
         var incoming = record
         incoming.requestedModel = RuntimeConfig.cleaned(incoming.requestedModel)
         incoming.threadId = RuntimeConfig.cleaned(incoming.threadId)
@@ -266,33 +279,49 @@ final class SessionStore {
                 incoming.clientKind = existingKind
             }
         }
+        let snapshot = sessions
         sessions[incoming.sessionId] = incoming
-        saveLocked()
+        guard saveLocked() else {
+            sessions = snapshot
+            return .failed(.saveFailed)
+        }
+        return .written
     }
 
     /// Explicit in-place update path, including title changes.
-    func mutate(_ sessionId: String, _ body: (inout SessionRecord) -> Void) {
+    func mutate(_ sessionId: String, _ body: (inout SessionRecord) -> Void) -> SessionStoreWriteResult {
         lock.lock()
         defer { lock.unlock() }
-        guard let fileLock = acquireFileLock() else { return }
+        guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
         defer { releaseFileLock(fileLock) }
-        guard reloadFromDisk() else { return }
-        guard let existing = sessions[sessionId] else { return }
+        guard reloadFromDisk() else { return .failed(.unreadable) }
+        guard let existing = sessions[sessionId] else { return .notFound }
         var record = existing
         body(&record)
-        guard record != existing else { return }
+        guard record != existing else { return .unchanged }
+        let snapshot = sessions
         sessions[sessionId] = record
-        saveLocked()
+        guard saveLocked() else {
+            sessions = snapshot
+            return .failed(.saveFailed)
+        }
+        return .written
     }
 
-    func remove(_ sessionId: String) {
+    func remove(_ sessionId: String) -> SessionStoreWriteResult {
         lock.lock()
         defer { lock.unlock() }
-        guard let fileLock = acquireFileLock() else { return }
+        guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
         defer { releaseFileLock(fileLock) }
-        guard reloadFromDisk() else { return }
+        guard reloadFromDisk() else { return .failed(.unreadable) }
+        guard sessions[sessionId] != nil else { return .notFound }
+        let snapshot = sessions
         sessions.removeValue(forKey: sessionId)
-        saveLocked()
+        guard saveLocked() else {
+            sessions = snapshot
+            return .failed(.saveFailed)
+        }
+        return .written
     }
 
     private func statDisk() -> DiskStatResult {
@@ -426,26 +455,27 @@ final class SessionStore {
         close(fd)
     }
 
-    private func saveLocked() {
+    @discardableResult
+    private func saveLocked() -> Bool {
         let records = sessions.values.sorted { $0.sessionId < $1.sessionId }
-        guard let data = try? JSONEncoder().encode(records) else { return }
+        guard let data = try? JSONEncoder().encode(records) else { return false }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
             StderrLog.write("failed to create session directory \(error)")
-            return
+            return false
         }
         let destination = sessionsURL.path
         var existing = stat()
         if lstat(destination, &existing) == 0, (existing.st_mode & S_IFMT) != S_IFREG {
             StderrLog.write("refusing to write non-regular sessions.json")
-            return
+            return false
         }
         let temporary = directory.appendingPathComponent("sessions.json.\(getpid()).\(UUID().uuidString).tmp").path
         let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             StderrLog.write("failed to open temp sessions.json errno=\(errno)")
-            return
+            return false
         }
         var closed = false
         defer {
@@ -457,7 +487,7 @@ final class SessionStore {
             let err = errno
             unlink(temporary)
             StderrLog.write("failed to write temp sessions.json errno=\(err)")
-            return
+            return false
         }
         var writtenStat = stat()
         let gotStat = (fstat(fd, &writtenStat) == 0)
@@ -468,10 +498,11 @@ final class SessionStore {
             let err = errno
             unlink(temporary)
             StderrLog.write("failed to replace sessions.json errno=\(err)")
-            return
+            return false
         }
         lastParseFailureFingerprint = nil
         lastLoadedState = gotStat ? .present(FileFingerprint(stat: writtenStat)) : nil
+        return true
     }
 }
 

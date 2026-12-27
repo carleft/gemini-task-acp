@@ -726,11 +726,20 @@ final class TurnExecutor {
         let now = Date().timeIntervalSince1970
         stored.updatedAt = now
         if sessions.get(stored.sessionId) != nil {
-            sessions.mutate(stored.sessionId) { record in
+            switch sessions.mutate(stored.sessionId, { record in
                 record.updatedAt = now
+            }) {
+            case .written, .unchanged:
+                break
+            case .notFound:
+                StderrLog.write("turn end persistence skipped missing sessionId=\(stored.sessionId)")
+            case .failed:
+                StderrLog.write("turn end persistence failed sessionId=\(stored.sessionId)")
             }
         } else {
-            sessions.upsert(stored)
+            StderrLog.write(
+                "turn end persistence skipped missing sessionId=\(stored.sessionId); not recreating from stale snapshot"
+            )
         }
         let terminal = TurnTerminalOutcome.fromFinishBecause(because)
         recorder.logEnd(

@@ -48,6 +48,8 @@ final class AcpServerTests {
         try testF13PermissionFlowPassesButtonIDsAndHandlesAllowAndReject()
         try testF13PermissionFlowClickFailureDoesNotHang()
         try testServerEnvironmentOverrideIsolatesTurnLogTraceAndSkipsUnchangedPostTurnModelSync()
+        try testInitializeAdvertisesSessionListCapability()
+        try testSessionListFiltersByCanonicalCwdAndISO8601UpdatedAt()
     }
 
     func testTurnTimeoutIsOptionalAndConfigurable() throws {
@@ -1508,6 +1510,8 @@ final class AcpServerTests {
         XCTAssertEqual(capabilities?["loadSession"] as? Bool, false)
         let prompt = capabilities?["promptCapabilities"] as? [String: Any]
         let sessionCaps = capabilities?["sessionCapabilities"] as? [String: Any]
+        let listCap = sessionCaps?["list"] as? [String: Any]
+        XCTAssertEqual(listCap?.isEmpty, true)
         let titleCap = sessionCaps?["title"] as? [String: Any]
         XCTAssertEqual(titleCap?.isEmpty, true)
         XCTAssertEqual(prompt?["image"] as? Bool, true)
@@ -2978,5 +2982,69 @@ private extension AcpServerTests {
             XCTAssertFalse(logs.contains(root.path))
         }
         XCTAssertEqual(driver.bindings, ["", "", "chat-1"])
+    }
+
+    func testInitializeAdvertisesSessionListCapability() {
+        let sessionCaps = (AcpCodec.initializeResult(requestedVersion: 1)["agentCapabilities"] as? [String: Any])?[
+            "sessionCapabilities"
+        ] as? [String: Any]
+        XCTAssertNotNil(sessionCaps?["list"] as? [String: Any])
+    }
+
+    func testSessionListFiltersByCanonicalCwdAndISO8601UpdatedAt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("session-list-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cwdA = root.appendingPathComponent("projA")
+        let cwdB = root.appendingPathComponent("projB")
+        try FileManager.default.createDirectory(at: cwdA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cwdB, withIntermediateDirectories: true)
+        let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
+        let now = Date().timeIntervalSince1970
+        let canonicalA = FolderAuthResolver.canonical(cwdA.path)
+        _ = store.upsert(SessionRecord(
+            sessionId: "sess_a",
+            chatUUID: "",
+            cwd: canonicalA,
+            model: "Neon",
+            title: "A",
+            createdAt: now,
+            updatedAt: now + 10,
+            turnCount: 0
+        ))
+        _ = store.upsert(SessionRecord(
+            sessionId: "sess_b",
+            chatUUID: "",
+            cwd: FolderAuthResolver.canonical(cwdB.path),
+            model: "Neon",
+            title: "B",
+            createdAt: now,
+            updatedAt: now + 5,
+            turnCount: 0
+        ))
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(
+            driver: MockAgentDriver(),
+            sessions: store,
+            mock: true,
+            transport: transport
+        )
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/list", "params": [:]])
+        let allRows = (transport.response(id: 2)?["result"] as? [String: Any])?["sessions"] as? [[String: Any]] ?? []
+        XCTAssertEqual(allRows.count, 2)
+        for row in allRows {
+            XCTAssertTrue(row["updatedAt"] is String, "updatedAt must be ISO-8601 string")
+            XCTAssertNil(row["updatedAt"] as? Double)
+        }
+        let filterCwd = cwdA.path + "/"
+        server.handle([
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/list",
+            "params": ["cwd": filterCwd],
+        ])
+        let filtered = (transport.response(id: 3)?["result"] as? [String: Any])?["sessions"] as? [[String: Any]] ?? []
+        XCTAssertEqual(filtered.map { $0["sessionId"] as? String }, ["sess_a"])
     }
 }

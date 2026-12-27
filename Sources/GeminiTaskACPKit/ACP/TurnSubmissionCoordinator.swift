@@ -144,7 +144,7 @@ struct TurnSubmissionCoordinator {
             let isUnavailableModel = driverError?.unavailableModel == true
             if isUnavailableModel, let consumed = consumedRequestedModel {
                 let now = Date().timeIntervalSince1970
-                sessions.mutate(stored.sessionId) { record in
+                _ = sessions.mutate(stored.sessionId) { record in
                     if RuntimeConfig.cleaned(record.requestedModel) == consumed {
                         record.requestedModel = nil
                         record.updatedAt = now
@@ -218,16 +218,17 @@ struct TurnSubmissionCoordinator {
         if control.isCancelled() {
             let persistedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
             let now = Date().timeIntervalSince1970
-            sessions.mutate(stored.sessionId) { record in
-                if !persistedChatUUID.isEmpty {
-                    record.chatUUID = persistedChatUUID
-                }
-                if let consumed = consumedRequestedModel,
-                   RuntimeConfig.cleaned(record.requestedModel) == consumed {
-                    record.requestedModel = nil
-                }
-                record.updatedAt = now
-                record.closedAt = nil
+            if let persistError = Self.persistBindingAfterSend(
+                sessions: sessions,
+                sessionId: stored.sessionId,
+                chatUUID: persistedChatUUID,
+                consumedRequestedModel: consumedRequestedModel,
+                fallbackTitle: nil,
+                incrementTurnCount: false,
+                now: now,
+                environment: environment
+            ) {
+                return persistError
             }
             _ = driver.stopConversation(chatUUID: chatUUID)
             turnLog.layer("engine", turnId: turnId, obsSeq: 0, event: "cancel", fields: "because=client")
@@ -240,32 +241,19 @@ struct TurnSubmissionCoordinator {
         }
         let now = Date().timeIntervalSince1970
         let fallbackTitle = selected.extractPromptSummary(text, limit: 24)
-        if sessions.get(stored.sessionId) != nil {
-            sessions.mutate(stored.sessionId) { record in
-                record.chatUUID = chatUUID
-                if let consumed = consumedRequestedModel,
-                   RuntimeConfig.cleaned(record.requestedModel) == consumed {
-                    record.requestedModel = nil
-                }
-                record.turnCount += 1
-                record.updatedAt = now
-                record.closedAt = nil
-                if record.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    record.title = fallbackTitle
-                }
-            }
-            stored = sessions.get(stored.sessionId) ?? stored
-        } else {
-            stored.chatUUID = chatUUID
-            stored.requestedModel = nil
-            stored.turnCount += 1
-            stored.updatedAt = now
-            stored.closedAt = nil
-            if stored.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                stored.title = fallbackTitle
-            }
-            sessions.upsert(stored)
+        if let persistError = Self.persistBindingAfterSend(
+            sessions: sessions,
+            sessionId: stored.sessionId,
+            chatUUID: chatUUID,
+            consumedRequestedModel: consumedRequestedModel,
+            fallbackTitle: fallbackTitle,
+            incrementTurnCount: true,
+            now: now,
+            environment: environment
+        ) {
+            return persistError
         }
+        stored = sessions.get(stored.sessionId) ?? stored
         return .submitted(SubmittedTurn(
             stored: stored,
             selected: selected,
@@ -275,6 +263,71 @@ struct TurnSubmissionCoordinator {
             trace: trace,
             dbSettle: dbSettle,
             dbCompleteSettle: dbCompleteSettle
+        ))
+    }
+
+    private static func persistBindingAfterSend(
+        sessions: SessionStore,
+        sessionId: String,
+        chatUUID: String,
+        consumedRequestedModel: String?,
+        fallbackTitle: String?,
+        incrementTurnCount: Bool,
+        now: TimeInterval,
+        environment: [String: String]
+    ) -> TurnSubmissionResult? {
+        guard sessions.get(sessionId) != nil else {
+            StderrLog.write("post-submit session row missing sessionId=\(sessionId); not recreating from stale snapshot")
+            return maybeSentPersistenceFailure(environment: environment)
+        }
+        let trimmedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing = sessions.get(sessionId) {
+            let bound = existing.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !bound.isEmpty, !trimmedChatUUID.isEmpty, !ChatIDNormalizer.idsMatch(bound, trimmedChatUUID) {
+                StderrLog.write(
+                    "post-submit chatUUID conflict sessionId=\(sessionId) storedLen=\(bound.count) incomingLen=\(trimmedChatUUID.count)"
+                )
+                return maybeSentPersistenceFailure(environment: environment)
+            }
+        }
+        let writeResult = sessions.mutate(sessionId) { record in
+            if !trimmedChatUUID.isEmpty {
+                let existing = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+                if existing.isEmpty || ChatIDNormalizer.idsMatch(existing, trimmedChatUUID) {
+                    record.chatUUID = trimmedChatUUID
+                }
+            }
+            if let consumed = consumedRequestedModel,
+               RuntimeConfig.cleaned(record.requestedModel) == consumed {
+                record.requestedModel = nil
+            }
+            if incrementTurnCount {
+                record.turnCount += 1
+            }
+            record.updatedAt = now
+            record.closedAt = nil
+            if let fallbackTitle,
+               record.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                record.title = fallbackTitle
+            }
+        }
+        switch writeResult {
+        case .written, .unchanged:
+            return nil
+        case .notFound:
+            StderrLog.write("post-submit session row missing during mutate sessionId=\(sessionId)")
+            return maybeSentPersistenceFailure(environment: environment)
+        case .failed:
+            StderrLog.write("post-submit session persistence failed sessionId=\(sessionId)")
+            return maybeSentPersistenceFailure(environment: environment)
+        }
+    }
+
+    private static func maybeSentPersistenceFailure(environment: [String: String]) -> TurnSubmissionResult {
+        let locale = L10n.resolve(environment: environment)
+        return .finished(.failure(
+            L10n.acpTurnFailed(locale: locale),
+            data: ["code": "MAYBE_SENT", "maybeSent": true]
         ))
     }
 }

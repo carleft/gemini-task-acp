@@ -55,6 +55,7 @@ enum AcpCodec {
                     "embeddedContext": true,
                 ],
                 "sessionCapabilities": [
+                    "list": [:] as [String: Any],
                     "resume": [:] as [String: Any],
                     "title": [:] as [String: Any],
                     "close": [:] as [String: Any],

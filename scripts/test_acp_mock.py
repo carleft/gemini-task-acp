@@ -261,6 +261,7 @@ def initialize(server, version, request_id, client_info=None):
     check(result["agentCapabilities"]["promptCapabilities"]["embeddedContext"] is True, response)
     check(result["agentCapabilities"]["sessionCapabilities"]["title"] == {}, response)
     check(result["agentCapabilities"]["sessionCapabilities"]["resume"] == {}, response)
+    check(result["agentCapabilities"]["sessionCapabilities"]["list"] == {}, response)
     check(result["authMethods"] == [], response)
     return result
 
@@ -1069,6 +1070,37 @@ def run_ax_contention(binary, shared_env, cwd):
             await_signal(b, "entered")
             check(completed(b, 59) == "pong", "follow-up prompt on S failed after approval")
             check(load_session_row(sid_s)["turnCount"] == 3, load_session_row(sid_s))
+
+            # R7: queued cancel releases the session lease immediately while another turn waits on permission.
+            prompt(a, sid_s, 70, "[mock-approval]")
+            await_signal(a, "entered")
+            while True:
+                perm_r7 = a.read(2)
+                if perm_r7.get("method") != "session/update":
+                    break
+            check(perm_r7.get("method") == "session/request_permission", perm_r7)
+            a.send({"id": 71, "method": "session/list", "params": {}})
+            prompt(a, sid_b, 72, "queued-on-a")
+            while True:
+                list_frame = a.read(2)
+                if list_frame.get("id") == 71 and "result" in list_frame:
+                    break
+            check("sessions" in list_frame.get("result", {}), list_frame)
+            expect_session_prompt_busy(b, sid_b, 73)
+            a.send({"method": "session/cancel", "params": {"sessionId": sid_b}})
+            cancelled_r7, _ = collect_turn(a, 72, timeout=2)
+            check(cancelled_r7["result"]["stopReason"] == "cancelled", cancelled_r7)
+            prompt(b, sid_b, 74)
+            await_signal(b, "entered")
+            check(completed(b, 74) == "pong", "B should run T after queued cancel released lease")
+            prompt(a, sid_b, 75, "requeued-on-a")
+            a.send({"id": perm_r7["id"], "result": {"outcome": {
+                "outcome": "selected", "optionId": next(
+                    o for o in perm_r7["params"]["options"] if o["kind"] == "allow_once"
+                )["optionId"]}}})
+            check("approved" in completed(a, 70), "permission flow on S failed after R7 cancel")
+            requeued, _ = collect_turn(a, 75, timeout=8)
+            check(requeued["result"]["stopReason"] == "end_turn", requeued)
 
             prompt(a, sid_s, 60, "[mock-approval]")
             await_signal(a, "entered")

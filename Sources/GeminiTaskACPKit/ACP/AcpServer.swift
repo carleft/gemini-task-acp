@@ -190,12 +190,19 @@ final class AcpSessionServer {
             )
         case "session/list":
             guard requireInitialized(method: method, id: id) else { return }
-            let sessions = self.sessions.all().map { record -> [String: Any] in
+            let filterRaw = (params["cwd"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let filterCwd = filterRaw.isEmpty ? nil : FolderAuthResolver.canonical(filterRaw)
+            var records = self.sessions.all()
+            if let filterCwd {
+                records = records.filter { FolderAuthResolver.canonical($0.cwd) == filterCwd }
+            }
+            let sessions = records.map { record -> [String: Any] in
                 [
                     "sessionId": record.sessionId,
                     "cwd": record.cwd,
                     "title": record.title,
-                    "updatedAt": record.updatedAt,
+                    "updatedAt": Self.sessionListISO8601(record.updatedAt),
                 ]
             }
             transport.respond(id: id, result: ["sessions": sessions])
@@ -337,8 +344,26 @@ final class AcpSessionServer {
             threadId: threadId,
             clientKind: clientKind
         )
-        sessions.upsert(record)
-        transport.respond(id: id, result: sessionResult(record, includeID: true, state: state))
+        switch sessions.upsert(record) {
+        case .written, .unchanged:
+            transport.respond(id: id, result: sessionResult(record, includeID: true, state: state))
+        case .notFound:
+            respondOutOfTurnError(
+                method: "session/new",
+                id: id,
+                code: -32603,
+                reason: "session_persistence_failed",
+                message: L10n.acpTurnFailed(locale: locale)
+            )
+        case .failed:
+            respondOutOfTurnError(
+                method: "session/new",
+                id: id,
+                code: -32603,
+                reason: "session_persistence_failed",
+                message: L10n.acpTurnFailed(locale: locale)
+            )
+        }
     }
 
     private func resumeSession(id: Any, params: [String: Any]) {
@@ -392,7 +417,7 @@ final class AcpSessionServer {
         let state = modelCatalogState(selected: resolved, inputs: inputs)
         let sanitizedModel = (state.models["currentModelId"] as? String) ?? resolved
         let identity = record
-        sessions.mutate(sessionId) { row in
+        let writeResult = sessions.mutate(sessionId) { row in
             if row.threadId == nil, let threadId = identity.threadId {
                 row.threadId = threadId
             }
@@ -406,6 +431,30 @@ final class AcpSessionServer {
             row.requestedModel = nil
             row.updatedAt = Date().timeIntervalSince1970
             row.closedAt = nil
+        }
+        switch writeResult {
+        case .written, .unchanged:
+            break
+        case .notFound:
+            respondOutOfTurnError(
+                method: "session/resume",
+                id: id,
+                code: -32002,
+                reason: "unknown_session",
+                sessionId: sessionId,
+                message: L10n.acpUnknownSession(locale: locale)
+            )
+            return
+        case .failed:
+            respondOutOfTurnError(
+                method: "session/resume",
+                id: id,
+                code: -32603,
+                reason: "session_persistence_failed",
+                sessionId: sessionId,
+                message: L10n.acpTurnFailed(locale: locale)
+            )
+            return
         }
         guard let refreshed = sessions.get(sessionId) else {
             respondOutOfTurnError(
@@ -466,10 +515,32 @@ final class AcpSessionServer {
             return
         }
         let now = Date().timeIntervalSince1970
-        sessions.mutate(sessionId) { record in
+        switch sessions.mutate(sessionId, { record in
             record.model = canonicalModel
             record.requestedModel = canonicalModel
             record.updatedAt = now
+        }) {
+        case .written, .unchanged:
+            break
+        case .notFound:
+            respondOutOfTurnError(
+                method: "session/set_config_option",
+                id: id,
+                code: -32002,
+                reason: "unknown_session",
+                message: L10n.acpUnknownSession(locale: locale)
+            )
+            return
+        case .failed:
+            respondOutOfTurnError(
+                method: "session/set_config_option",
+                id: id,
+                code: -32603,
+                reason: "session_persistence_failed",
+                sessionId: sessionId,
+                message: L10n.acpTurnFailed(locale: locale)
+            )
+            return
         }
         let state = modelCatalogState(selected: canonicalModel, inputs: inputs)
         transport.respond(id: id, result: ["configOptions": state.configOptions, "models": state.models])
@@ -509,12 +580,31 @@ final class AcpSessionServer {
             return
         }
         let now = Date().timeIntervalSince1970
-        sessions.mutate(sessionId) { record in
+        switch sessions.mutate(sessionId, { record in
             record.model = canonicalModel
             record.requestedModel = canonicalModel
             record.updatedAt = now
+        }) {
+        case .written, .unchanged:
+            transport.respond(id: id, result: [:])
+        case .notFound:
+            respondOutOfTurnError(
+                method: "session/set_model",
+                id: id,
+                code: -32002,
+                reason: "unknown_session",
+                message: L10n.acpUnknownSession(locale: locale)
+            )
+        case .failed:
+            respondOutOfTurnError(
+                method: "session/set_model",
+                id: id,
+                code: -32603,
+                reason: "session_persistence_failed",
+                sessionId: sessionId,
+                message: L10n.acpTurnFailed(locale: locale)
+            )
         }
-        transport.respond(id: id, result: [:])
     }
 
     private struct ModelCatalogInputs {
@@ -652,6 +742,17 @@ final class AcpSessionServer {
             sessionId: sessionId,
             message: L10n.acpTurnAlreadyInProgress(locale: locale)
         )
+    }
+
+    private static let sessionListISO8601Formatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter
+    }()
+
+    private static func sessionListISO8601(_ unixSeconds: Double) -> String {
+        sessionListISO8601Formatter.string(from: Date(timeIntervalSince1970: unixSeconds))
     }
 
     private func respondSessionLeaseFailed(method: String, id: Any, sessionId: String, errno err: Int32) {
@@ -793,12 +894,16 @@ final class AcpSessionServer {
                 return
             }
         }
-        let turnAttachments = attachments
-        let unhandledBlocks = parsed.unhandledBlocks
+        admission.promptRPCId = id
+        admission.promptText = text
+        admission.promptAdapter = turnAdapter
+        admission.promptAttachments = attachments
+        admission.promptUnhandledBlocks = parsed.unhandledBlocks
         dispatched = true
         turnQueue.async { [weak self] in
-            defer { PromptInputImageStore.shared.cleanup(turnAttachments) }
             guard let self else { return }
+            var stagedAttachments: [PromptAttachment] = []
+            defer { PromptInputImageStore.shared.cleanup(stagedAttachments) }
             self.lock.lock()
             guard let entry = self.active[sessionId],
                   entry.control === control,
@@ -808,16 +913,21 @@ final class AcpSessionServer {
                 return
             }
             entry.phase = .running
+            let promptRPCId = entry.promptRPCId ?? id
+            let turnText = entry.promptText
+            let turnAdapterQueued = entry.promptAdapter ?? self.currentAdapter()
+            stagedAttachments = entry.promptAttachments
+            let unhandledBlocks = entry.promptUnhandledBlocks
             self.lock.unlock()
             let outcome = self.runTurn(
                 record: ready,
-                text: text,
+                text: turnText,
                 control: control,
-                adapter: turnAdapter,
-                attachments: turnAttachments,
+                adapter: turnAdapterQueued,
+                attachments: stagedAttachments,
                 unhandledPromptBlocks: unhandledBlocks
             )
-            self.deliver(outcome, id: id, sessionId: sessionId, control: control)
+            self.deliver(outcome, id: promptRPCId, sessionId: sessionId, control: control)
         }
     }
 
@@ -856,11 +966,18 @@ final class AcpSessionServer {
            existing.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             let now = Date().timeIntervalSince1970
-            sessions.mutate(sessionId) { record in
+            switch sessions.mutate(sessionId, { record in
                 if record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     record.chatUUID = trackedBeforeClear
                     record.updatedAt = now
                 }
+            }) {
+            case .written, .unchanged, .notFound:
+                break
+            case .failed:
+                StderrLog.write(
+                    "deliver chatUUID backfill persistence failed sessionId=\(sessionId) trackedLen=\(trackedBeforeClear.count)"
+                )
             }
         }
         var leaseToRelease: SessionTurnLease?
@@ -928,13 +1045,19 @@ final class AcpSessionServer {
         let sanitized = (state.models["currentModelId"] as? String) ?? observed
         var updated = false
         let now = Date().timeIntervalSince1970
-        sessions.mutate(sessionId) { record in
+        switch sessions.mutate(sessionId, { record in
             guard RuntimeConfig.cleaned(record.requestedModel) == nil else { return }
             let previous = ModelNameNormalizer.normalizeRaw(record.model)
             guard previous.caseInsensitiveCompare(sanitized) != .orderedSame else { return }
             record.model = sanitized
             record.updatedAt = now
             updated = true
+        }) {
+        case .written, .unchanged:
+            break
+        case .notFound, .failed:
+            StderrLog.write("post-turn model sync persistence failed sessionId=\(sessionId)")
+            return
         }
         guard updated else { return }
         transport.notify(
@@ -983,11 +1106,38 @@ final class AcpSessionServer {
             )
             return
         }
-        sessions.mutate(sessionId) { record in
+        let previousTitle = sessions.get(sessionId)?.title
+        switch sessions.mutate(sessionId, { record in
             record.title = trimmed
             record.updatedAt = Date().timeIntervalSince1970
+        }) {
+        case .written, .unchanged:
+            transport.respond(id: id, result: ["title": trimmed])
+        case .notFound:
+            respondOutOfTurnError(
+                method: "session/set_title",
+                id: id,
+                code: -32002,
+                reason: "unknown_session",
+                message: L10n.acpUnknownSession(locale: locale)
+            )
+        case .failed:
+            if let previousTitle {
+                StderrLog.write(
+                    "session/set_title persistence failed sessionId=\(sessionId) keeping title=\(previousTitle.count) chars"
+                )
+            } else {
+                StderrLog.write("session/set_title persistence failed sessionId=\(sessionId)")
+            }
+            respondOutOfTurnError(
+                method: "session/set_title",
+                id: id,
+                code: -32603,
+                reason: "session_persistence_failed",
+                sessionId: sessionId,
+                message: L10n.acpTurnFailed(locale: locale)
+            )
         }
-        transport.respond(id: id, result: ["title": trimmed])
     }
 
     private func rememberClient(_ params: [String: Any]) {
@@ -1053,7 +1203,7 @@ final class AcpSessionServer {
         let current = sessions.get(sessionId) ?? fallback
         let updated = applyIdentityBackfill(current, params: params)
         if updated.threadId != current.threadId || updated.clientKind != current.clientKind {
-            sessions.mutate(sessionId) { record in
+            switch sessions.mutate(sessionId, { record in
                 if record.threadId == nil {
                     record.threadId = updated.threadId
                 }
@@ -1063,8 +1213,15 @@ final class AcpSessionServer {
                 {
                     record.clientKind = updated.clientKind
                 }
+            }) {
+            case .written, .unchanged:
+                return sessions.get(sessionId) ?? updated
+            case .notFound, .failed:
+                StderrLog.write(
+                    "prompt identity backfill persistence failed sessionId=\(sessionId) reason=store_write"
+                )
+                return updated
             }
-            return sessions.get(sessionId) ?? updated
         }
         return current
     }
@@ -1092,6 +1249,23 @@ final class AcpSessionServer {
     private func cancel(_ params: [String: Any]) {
         guard let sessionId = params["sessionId"] as? String else { return }
         lock.lock()
+        if let entry = active[sessionId], entry.phase == .queued {
+            guard let promptRPCId = entry.promptRPCId else {
+                lock.unlock()
+                return
+            }
+            let lease = entry.lease
+            let attachments = entry.promptAttachments
+            let closeOwnsLease = entry.closeOwnsLease
+            active.removeValue(forKey: sessionId)
+            lock.unlock()
+            PromptInputImageStore.shared.cleanup(attachments)
+            if !closeOwnsLease {
+                lease.release()
+            }
+            transport.respond(id: promptRPCId, result: ["stopReason": "cancelled"])
+            return
+        }
         let entry = active[sessionId]
         let control = entry?.control
         let isRunning = runningSessionId == sessionId
@@ -1191,7 +1365,12 @@ final class AcpSessionServer {
         target: (record: SessionRecord?, chatUUID: String, tracked: String, policy: DeleteOnClosePolicy, shouldDelete: Bool)
     ) {
         if target.chatUUID.isEmpty {
-            sessions.remove(sessionId)
+            switch sessions.remove(sessionId) {
+            case .written, .unchanged, .notFound:
+                break
+            case .failed:
+                StderrLog.write("session/close idle fast-path remove failed sessionId=\(sessionId)")
+            }
         } else {
             driver.releaseSession(chatUUID: target.chatUUID)
             if target.policy == .off && target.record?.isDelegated == true {
@@ -1267,7 +1446,7 @@ final class AcpSessionServer {
         let cleanedChatUUID = chatUUID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var newlyMarked = false
         var isDelegated = false
-        sessions.mutate(sessionId) { record in
+        switch sessions.mutate(sessionId, { record in
             if record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                !cleanedChatUUID.isEmpty
             {
@@ -1278,6 +1457,15 @@ final class AcpSessionServer {
                 newlyMarked = true
             }
             isDelegated = record.isDelegated
+        }) {
+        case .written, .unchanged:
+            break
+        case .notFound:
+            StderrLog.write("markPendingCleanup skipped missing sessionId=\(sessionId)")
+            return
+        case .failed:
+            StderrLog.write("markPendingCleanup persistence failed sessionId=\(sessionId)")
+            return
         }
         guard newlyMarked else { return }
         lock.lock()
@@ -1312,7 +1500,12 @@ final class AcpSessionServer {
 
         // 1. Empty chatUUID shell: remove from sessions.json directly without touching Gemini AX.
         if chatUUID.isEmpty {
-            sessions.remove(sessionId)
+            switch sessions.remove(sessionId) {
+            case .written, .unchanged, .notFound:
+                break
+            case .failed:
+                StderrLog.write("session/close remove empty shell failed sessionId=\(sessionId)")
+            }
             return
         }
 
@@ -1341,7 +1534,12 @@ final class AcpSessionServer {
             let deleted = driver.deleteConversation(chatUUID: chatUUID, timeout: remaining)
             driver.releaseSession(chatUUID: chatUUID)
             if deleted {
-                sessions.remove(sessionId)
+                switch sessions.remove(sessionId) {
+                case .written, .unchanged, .notFound:
+                    break
+                case .failed:
+                    StderrLog.write("session/close remove persisted record failed sessionId=\(sessionId)")
+                }
             } else {
                 if record != nil {
                     markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID)
@@ -1372,6 +1570,11 @@ private final class ActiveTurn {
     var phase: TurnAdmissionPhase
     var closeOwnsLease = false
     let stopBarrier = DispatchGroup()
+    var promptRPCId: Any?
+    var promptText = ""
+    var promptAdapter: ClientAdapter?
+    var promptAttachments: [PromptAttachment] = []
+    var promptUnhandledBlocks: [UnhandledPromptBlock] = []
 
     init(control: TurnControl, lease: SessionTurnLease) {
         self.control = control
