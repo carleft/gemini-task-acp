@@ -37,7 +37,9 @@ gemini-task-acp setup
 
 **Before installing:** the bridge runs on macOS 14+ with Node.js 18+; Gemini.app itself must support your Mac and account, and your screen must stay unlocked. See [requirements and limitations](#requirements).
 
-![gemini-task-acp bridging Gemini.app to T3 Code and other ACP clients](https://raw.githubusercontent.com/carleft/gemini-task-acp/main/docs/assets/hero.jpg)
+[![Watch the 25-second Gemini.app Task mode demo in T3 Code](docs/assets/demo-cover.png)](https://github.com/user-attachments/assets/f663b16b-2167-417e-bba8-c3596060d895)
+
+[Watch the 25-second demo](https://github.com/user-attachments/assets/f663b16b-2167-417e-bba8-c3596060d895) · Data analysis and image generation (recorded on v0.3.1; wait times shortened).
 
 <a id="why-gemini-task"></a>
 ## Why Gemini Task?
