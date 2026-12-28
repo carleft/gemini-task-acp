@@ -7,10 +7,10 @@ The [Quick Start](../README.md#quick-start) is sufficient for ordinary T3 Code u
 ## 1. Install
 
 ```sh
-npm i -g gemini-task-acp
+npm i -g gemini-task-acp@latest
 ```
 
-A global install is recommended; use `npx` only as a fallback (details below).
+A global install is recommended (the same command also upgrades to the latest release); use `npx` only as a fallback (details below).
 
 <details>
 <summary><code>npx</code> fallback and Keychain authorization</summary>
@@ -36,7 +36,7 @@ To remove a custom instance created this way, use `gemini-task-acp uninstall t3 
 
 When run from an interactive terminal and setup will start or restart the provider, `setup` also writes a one-shot Accessibility request for the T3 launcher; the T3-launched provider consumes it and asks macOS for the Accessibility prompt under T3's own responsible process. See [Grant first-run permissions and verify](#3-grant-first-run-permissions-and-verify).
 
-ACP v1 has no push "update available" notification, so after upgrading with `npm update -g gemini-task-acp`, re-run `gemini-task-acp setup` (or toggle/restart the provider in T3) so T3 loads the new binary and reads its updated version.
+ACP v1 has no push "update available" notification, so after upgrading with `npm i -g gemini-task-acp@latest`, re-run `gemini-task-acp setup` (or toggle/restart the provider in T3) so T3 loads the new binary and reads its updated version.
 
 </details>
 
@@ -77,7 +77,10 @@ If desktop-launched T3 Code cannot find the command, set `commandPath` to the ab
 
 </details>
 
-**Keep the Gemini name and icon (optional).** To reuse T3 Code’s **Gemini CLI** registry entry, set its executable to the absolute path from `which gemini-task-acp`. If T3 Code appends `--acp`, leave extra arguments empty. Only `--acp` is supported as a Gemini CLI launch flag. It starts the same ACP stdio server as the no-argument command. The default `setup` and **Local ACP command** need no changes.
+<a id="keep-gemini-icon"></a>
+### Keep the Gemini name and icon (optional)
+
+To reuse T3 Code’s **Gemini CLI** registry entry, set its executable to the absolute path from `which gemini-task-acp`. If T3 Code appends `--acp`, leave extra arguments empty. Only `--acp` is supported as a Gemini CLI launch flag. It starts the same ACP stdio server as the no-argument command. The default `setup` and **Local ACP command** need no changes.
 
 ## 3. Grant first-run permissions and verify
 
@@ -91,7 +94,7 @@ The first setup may request Accessibility for the T3 launcher and Keychain acces
    - If no prompt appears, a stale or mismatched **T3** / `t3` Accessibility entry may exist (for example from an earlier ad-hoc-signed build or official T3). Quit T3, open **System Settings → Privacy & Security → Accessibility**, remove the old T3/`t3` entry with the minus button (this may affect official T3's existing grant), relaunch T3, and rerun `gemini-task-acp setup`; then enable the new T3 entry. If no T3 entry exists, add the launcher path with the plus button or rely on the next T3-launched request.
    - `setup` **never** resets TCC. Remove stale entries manually in System Settings as described above.
    - `gemini-task-acp doctor` runs in your terminal, so its `accessibilityTrusted` field reports the terminal/shell process's Accessibility scope—not T3's provider. Use the `setup` Accessibility guidance to judge the T3 launcher's grant.
-   - The `setup` output includes a read-only launcher signature summary (identifier, team ID or `ad-hoc`, short CDHash; never certificate-authority names). An ad-hoc-signed custom T3 launcher changes code identity on every rebuild/update, which can invalidate the grant. For a stable grant, sign the external custom T3 launcher with a fixed Apple Development identity and a unique stable identifier; see [Local Code Signing](CONTRIBUTING.md#local-code-signing-reducing-keychain-prompts-on-rebuild). This repository's own signing affects Keychain prompts, not Accessibility.
+   - The `setup` output includes a read-only launcher signature summary (identifier, team ID or `ad-hoc`, short CDHash; never certificate-authority names). An ad-hoc-signed custom T3 launcher changes code identity on every rebuild/update, which can invalidate the grant. For a stable grant, sign the external custom T3 launcher with a fixed Apple Development identity and a unique stable identifier; see [Local Code Signing](../CONTRIBUTING.md#local-code-signing-reducing-keychain-prompts-on-rebuild). This repository's own signing affects Keychain prompts, not Accessibility.
 2. **Keychain:** In an interactive terminal, `gemini-task-acp setup` requests Keychain access for `Gemini Keys` (the macOS prompt is titled `Gemini Safe Storage`). Authenticate with your login password or Touch ID and choose **Always Allow**. If authorization is denied, fails, or times out, re-run `gemini-task-acp setup` from an interactive terminal.
 3. **Verify:**
    ```sh
@@ -116,3 +119,12 @@ Zed, Neovim, and JetBrains use the same `gemini-task-acp` command. For Zed, add 
 ```
 
 Non-T3 clients automatically use `GenericClientAdapter`.
+
+<a id="more-troubleshooting"></a>
+## 5. Additional troubleshooting
+
+- **Reply stuck or empty:** Inspect `~/.config/gemini-task-acp/last-turn.log` (metadata only), run `gemini-task-acp doctor`, and if Keychain is not authorized re-run `gemini-task-acp setup` from an interactive terminal. For issue attachments, maintainers can collect a redacted bundle via `gemini-task-acp bugreport`.
+- **Custom T3 loses Accessibility after rebuild/update:** An ad-hoc-signed launcher changes code identity and invalidates its grant. Sign the external custom T3 launcher with a fixed Apple Development identity and a unique stable identifier; see [Local Code Signing](../CONTRIBUTING.md#local-code-signing-reducing-keychain-prompts-on-rebuild).
+- **Screen locked, display asleep, or signed out:** Unlock the Mac, keep the display awake or check `auto-wake` in [`configuration.md`](configuration.md), and open and sign in to `Gemini.app`; run `gemini-task-acp doctor --json`.
+- **Unsupported `Gemini.app` UI language:** Built-in AX matching covers English and Simplified Chinese (`zh-Hans`). For another UI language, switch `Gemini.app` alone to English with `defaults write com.google.GeminiMacOS AppleLanguages -array en`, then restart `Gemini.app`.
+- **Gatekeeper warning for a downloaded archive:** Prefer `npm i -g gemini-task-acp@latest` over a browser-downloaded unnotarized archive.
