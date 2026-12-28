@@ -3,41 +3,49 @@ import Foundation
 
 extension LiveGeminiAXDriver {
     func snapshotStoreBeforeNewChat(binding: NewChatStoreSnapshot? = nil) throws -> StoreSnapshot {
-        guard let snapshot = try chatStore.withReader({ reader -> StoreSnapshot in
-            let captured = try binding ?? reader.newChatStoreSnapshot()
-            let latest = try? reader.latestChatUUID()
-            let count = latest.flatMap { id in try? reader.messageCount(chatUUID: id) } ?? 0
-            var assistantMeta: AssistantMessageMeta?
-            var assistantMetaValid = true
-            var userMeta: MessageMeta?
-            var userMetaValid = true
-            if let latest, !latest.isEmpty {
-                do {
-                    assistantMeta = try reader.latestAssistantMeta(chatUUID: latest)
-                    assistantMetaValid = true
-                } catch {
-                    assistantMetaValid = false
+        let maybeSnapshot: StoreSnapshot?
+        do {
+            maybeSnapshot = try chatStore.withReader({ reader -> StoreSnapshot in
+                let captured = try binding ?? reader.newChatStoreSnapshot()
+                let latest = try? reader.latestChatUUID()
+                let count = latest.flatMap { id in try? reader.messageCount(chatUUID: id) } ?? 0
+                var assistantMeta: AssistantMessageMeta?
+                var assistantMetaValid = true
+                var userMeta: MessageMeta?
+                var userMetaValid = true
+                if let latest, !latest.isEmpty {
+                    do {
+                        assistantMeta = try reader.latestAssistantMeta(chatUUID: latest)
+                        assistantMetaValid = true
+                    } catch {
+                        assistantMetaValid = false
+                    }
+                    do {
+                        userMeta = try reader.latestUserMeta(chatUUID: latest)
+                        userMetaValid = true
+                    } catch {
+                        userMetaValid = false
+                    }
                 }
-                do {
-                    userMeta = try reader.latestUserMeta(chatUUID: latest)
-                    userMetaValid = true
-                } catch {
-                    userMetaValid = false
-                }
-            }
-            return StoreSnapshot(
-                maxRowID: captured.maxChatRowID,
-                recentIDs: captured.allChatUUIDs,
-                latestUUID: latest,
-                latestCount: count,
-                latestAssistantMeta: assistantMeta,
-                latestAssistantMetaValid: assistantMetaValid,
-                latestUserMeta: userMeta,
-                latestUserMetaValid: userMetaValid,
-                maxMessagePK: captured.maxMessagePK,
-                emptyChatUUIDs: captured.emptyChatUUIDs
-            )
-        }) else {
+                return StoreSnapshot(
+                    maxRowID: captured.maxChatRowID,
+                    recentIDs: captured.allChatUUIDs,
+                    latestUUID: latest,
+                    latestCount: count,
+                    latestAssistantMeta: assistantMeta,
+                    latestAssistantMetaValid: assistantMetaValid,
+                    latestUserMeta: userMeta,
+                    latestUserMetaValid: userMetaValid,
+                    maxMessagePK: captured.maxMessagePK,
+                    emptyChatUUIDs: captured.emptyChatUUIDs
+                )
+            })
+        } catch let error as DriverError {
+            throw error
+        } catch {
+            throw DriverError(message: "Unable to read Gemini session database snapshot.", stage: .dbSnapshotFailed)
+        }
+        guard let snapshot = maybeSnapshot else {
             throw DriverError(message: "Unable to read Gemini session database snapshot.", stage: .dbSnapshotFailed)
         }
         return snapshot

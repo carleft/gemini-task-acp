@@ -2396,10 +2396,13 @@ final class TurnPipelineTests {
         XCTAssertEqual(outcome.stopReason, "end_turn")
         XCTAssertEqual(transport.permissionRequestCount, 0)
         XCTAssertEqual(driver.recordedAllows, [false])
+        XCTAssertEqual(driver.stopSelectedCalls, 0)
+        XCTAssertEqual(driver.stopCalls, 0)
         XCTAssertTrue(capturedLog.contains("postClickCard=declined"), capturedLog)
         XCTAssertTrue(capturedLog.contains("postClickStopAX=0"), capturedLog)
         XCTAssertTrue(capturedLog.contains("secondary=none"), capturedLog)
         XCTAssertTrue(capturedLog.contains("settleMode=ax-fast"), capturedLog)
+        XCTAssertTrue(capturedLog.contains("stopRequested=0 stopResult=-"), capturedLog)
     }
 
     func testPostClickConvergenceCalmPeriodReset() {
@@ -2937,6 +2940,7 @@ private final class HostConsentScriptDriver: AgentDriver {
     var stopVisibleWhileApproved: Bool = true
     var recordedAllows: [Bool] = []
     var stopCalls = 0
+    var stopSelectedCalls = 0
     var resolveResult: ToolCardResolveResult = .success
     var resolveScript: ((Int) -> ToolCardResolveResult)? = nil
     var probePostClickHandler: ((String, ApprovalRequest) -> PostClickAXProbe?)? = nil
@@ -3019,6 +3023,13 @@ private final class HostConsentScriptDriver: AgentDriver {
         stopCalls += 1
         lock.unlock()
         return true
+    }
+
+    func stopSelectedConversation(chatUUID: String) -> Bool {
+        lock.lock()
+        stopSelectedCalls += 1
+        lock.unlock()
+        return stopConversation(chatUUID: chatUUID)
     }
 
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {

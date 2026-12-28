@@ -38,6 +38,18 @@ final class TimeoutDiagnosticsTests {
         testScreenLockYieldsToTurnDeadline()
         try testNoUserRowTimeoutNilProbeCancelFinishesClientCancel()
         try testNoUserRowTimeoutTurnDeadlineDuringProbeYields()
+        testConvergenceRereadRecoversWhenNewReplyMarkdownAppears()
+        testScreenLockTransientWhileUnlockedBurnsRetryEvenAfterPriorWait()
+        testUnlockRetryRejectsHeldAndTransientThenAllowsFreshA()
+        testUnlockRetryRejectsContextMismatch()
+        testScreenLockTransientFourRoundsExhausts()
+        testConvergenceRereadRecoversOnMaterialActivityGrowth()
+        testNewTextUpdatesActivityHighWater()
+        try testTurnTimeoutKeepsNoUserRowSafeguardAcrossTransientRead()
+        testComposerWriteCoordinatorTracksWindowAndComposerFound()
+        testSendButtonPressCoordinatorRecordsFirstPressTimestampOnly()
+        try testLiveSnapshotFailureMapsToDbSnapshotFailedStage()
+        try testConvergenceTimeoutLogsFailedStopResult()
     }
 
     func testRuntimeErrorKindLogTokenOmitsAssociatedValues() {
@@ -870,14 +882,27 @@ final class TimeoutDiagnosticsTests {
     }
 
     func testNoUserRowTimeoutSnapshotInvariantDiscardsControlsWhenNotMatch() {
-        let otherNil = NoUserRowTimeoutSnapshot(
+        let otherNil = NoUserRowTimeoutDiagnostics.snapshot(
             selected: .other,
-            stopAX: nil,
-            sendEnabled: nil,
-            composer: nil,
+            stopAX: false,
+            sendEnabled: true,
+            composer: .nonempty,
             recentUser: .none
         )
+        XCTAssertNil(otherNil.stopAX)
+        XCTAssertNil(otherNil.sendEnabled)
+        XCTAssertNil(otherNil.composer)
         XCTAssertTrue(NoUserRowTimeoutDiagnostics.controlsNilUnlessSelectedMatch(otherNil))
+        let noneNil = NoUserRowTimeoutDiagnostics.snapshot(
+            selected: .none,
+            stopAX: true,
+            sendEnabled: false,
+            composer: .empty,
+            recentUser: .unknown
+        )
+        XCTAssertNil(noneNil.stopAX)
+        XCTAssertNil(noneNil.sendEnabled)
+        XCTAssertNil(noneNil.composer)
         let otherWithControls = NoUserRowTimeoutSnapshot(
             selected: .other,
             stopAX: false,
@@ -886,13 +911,16 @@ final class TimeoutDiagnosticsTests {
             recentUser: .none
         )
         XCTAssertFalse(NoUserRowTimeoutDiagnostics.controlsNilUnlessSelectedMatch(otherWithControls))
-        let match = NoUserRowTimeoutSnapshot(
+        let match = NoUserRowTimeoutDiagnostics.snapshot(
             selected: .match,
             stopAX: false,
             sendEnabled: true,
             composer: .nonempty,
             recentUser: .none
         )
+        XCTAssertEqual(match.stopAX, false)
+        XCTAssertEqual(match.sendEnabled, true)
+        XCTAssertEqual(match.composer, .nonempty)
         XCTAssertTrue(NoUserRowTimeoutDiagnostics.controlsNilUnlessSelectedMatch(match))
     }
 
@@ -1029,15 +1057,33 @@ final class TimeoutDiagnosticsTests {
             return XCTFail("expected recovery continueLoop")
         }
         XCTAssertEqual(convergenceHits, 0)
-        XCTAssertNil(approvalClick.convergence)
+        XCTAssertEqual(approvalClick.convergence?.rereadRecoveryDeferred, true)
         XCTAssertEqual(driver.stopSelectedCalls, 0)
         let content = (try? String(contentsOf: logDir.appendingPathComponent("turn.log"), encoding: .utf8)) ?? ""
-        XCTAssertTrue(content.contains("consent_convergence_recovered_on_reread reason=approval_cleared"), content)
+        XCTAssertTrue(content.contains("consent_convergence_recovered_on_reread reason=approval_cleared deferred=1"), content)
+        // Simulate a one-read flicker (A -> nil -> A): the second A poll must terminate cleanly without re-clicking.
+        let step2 = poll(
+            flow: flow,
+            approval: approval,
+            sample: stuckApprovalSample(approval: approval),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishConvergenceTimeout: { _ in
+                convergenceHits += 1
+                return .stop("end_turn")
+            }
+        )
+        guard case .finish = step2 else {
+            return XCTFail("expected bounded timeout on A -> nil -> A flicker")
+        }
+        XCTAssertEqual(convergenceHits, 1)
+        XCTAssertNil(approvalClick.convergence)
     }
 
     func testConvergenceRecoveredOnRereadWhenDedupKeyChanged() {
         let approval = inTaskToolApproval(identity: "reread-dedup-changed")
         let other = inTaskToolApproval(identity: "reread-dedup-other")
+        var convergenceHits = 0
         let driver = PermissionConvergenceTestDriver(approval: approval)
         driver.observationScript = [stuckApprovalSample(approval: other)]
         let flow = makeFlow(driver: driver, approval: approval, readOnlyProbe: { _, _ in nil })
@@ -1051,11 +1097,32 @@ final class TimeoutDiagnosticsTests {
             sample: stuckApprovalSample(approval: approval),
             permissions: &permissions,
             approvalClick: &approvalClick,
-            finishConvergenceTimeout: { _ in .stop("end_turn") }
+            finishConvergenceTimeout: { _ in
+                convergenceHits += 1
+                return .stop("end_turn")
+            }
         )
-        guard case .continueLoop = step else {
-            return XCTFail("expected recovery on dedup change")
+        guard case .continueLoop(let skip) = step, skip else {
+            return XCTFail("expected deferred recovery on dedup change")
         }
+        XCTAssertEqual(convergenceHits, 0)
+        XCTAssertEqual(approvalClick.convergence?.rereadRecoveryDeferred, true)
+        // Simulate A -> B -> A flicker: must terminate bounded without re-claiming or re-clicking A.
+        let step2 = poll(
+            flow: flow,
+            approval: approval,
+            sample: stuckApprovalSample(approval: approval),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishConvergenceTimeout: { _ in
+                convergenceHits += 1
+                return .stop("end_turn")
+            }
+        )
+        guard case .finish = step2 else {
+            return XCTFail("expected bounded timeout on A -> B -> A flicker")
+        }
+        XCTAssertEqual(convergenceHits, 1)
         XCTAssertNil(approvalClick.convergence)
     }
 
@@ -1131,7 +1198,7 @@ final class TimeoutDiagnosticsTests {
     }
 
     func testFastSettledSkipsStopSelectedOnConvergenceTimeout() {
-        let convergence = PostClickConvergence(
+        var convergence = PostClickConvergence(
             dedupKey: "k",
             clickedAt: 0,
             reasonCode: "requires-user-consent",
@@ -1142,8 +1209,9 @@ final class TimeoutDiagnosticsTests {
             semantics: ToolConsentActionSemantics.inTaskTool.rawValue,
             fastSettled: true
         )
-        let stopRequested = !convergence.fastSettled
-        XCTAssertFalse(stopRequested)
+        XCTAssertEqual(convergence.settleModeToken(at: 10, timeout: 45), "ax-fast")
+        convergence.fastSettled = false
+        XCTAssertEqual(convergence.settleModeToken(at: 46, timeout: 45), "timeout")
     }
 
     func testMaterialActivityProgressExtendsWithoutNewReply() {
@@ -1332,6 +1400,33 @@ final class TimeoutDiagnosticsTests {
         }
         XCTAssertEqual(resolveCalls, 1, "no extra resolve while locked")
         XCTAssertEqual(approvalClick.retry?.completedPollRounds ?? 0, 0)
+        XCTAssertEqual(approvalClick.retry?.requiresFreshObservation, true)
+        // Drive a second poll with a fresh decrypted assistant observation to verify resumed click executes.
+        let outcome2 = flow.handleApprovalPoll(
+            approval: approval,
+            sample: stuckApprovalSample(approval: approval),
+            sessionId: "s",
+            chatUUID: "c",
+            turnId: "t",
+            obsSeq: 2,
+            turnDeadline: nil,
+            trace: TurnTrace(logDir: NSTemporaryDirectory(), env: [:]),
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            convergenceTimeout: 12,
+            allowConvergenceTimeout: 45,
+            fastSettleCalmPeriod: 0,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) },
+            finishConvergenceTimeout: { _ in .stop("end_turn") }
+        )
+        guard case .continueLoop = outcome2 else {
+            return XCTFail("expected continueLoop after resumed click")
+        }
+        XCTAssertEqual(resolveCalls, 2)
+        XCTAssertNotNil(approvalClick.convergence)
     }
 
     func testScreenLockWaitCancelRoutesClientCancel() {
@@ -1343,7 +1438,7 @@ final class TimeoutDiagnosticsTests {
             approval: approval,
             screenLockedCheck: { true },
             screenLockWaitCap: 5,
-            screenLockPollInterval: 0.05
+            screenLockPollInterval: 5.0
         )
         var permissions = PermissionGate()
         var approvalClick = ApprovalClickCoordinator(policy: .instant)
@@ -1372,7 +1467,7 @@ final class TimeoutDiagnosticsTests {
         guard case .finish(let step) = outcome, step.stopReason == "cancelled" else {
             return XCTFail("expected client cancel")
         }
-        XCTAssertTrue(elapsedMs < 500)
+        XCTAssertTrue(elapsedMs < 500, "expected semaphore wake well before 5s poll interval, got \(elapsedMs)ms")
     }
 
     func testScreenLockBudgetExhaustedFailsNonDrift() {
@@ -1383,7 +1478,7 @@ final class TimeoutDiagnosticsTests {
             driver: driver,
             approval: approval,
             screenLockedCheck: { true },
-            screenLockWaitCap: 0,
+            screenLockWaitCap: 0.05,
             screenLockPollInterval: 0.02
         )
         var permissions = PermissionGate()
@@ -1414,6 +1509,7 @@ final class TimeoutDiagnosticsTests {
             return XCTFail("expected failure when lock budget exhausted")
         }
         XCTAssertEqual(failureReason, "screen-locked")
+        XCTAssertTrue(approvalClick.screenLockWaitedSeconds >= 0.05)
     }
 
     func testScreenLockYieldsToTurnDeadline() {
@@ -1502,7 +1598,17 @@ final class TimeoutDiagnosticsTests {
             screenLockPollInterval: 0.02
         )
         var permissions = PermissionGate()
+        _ = permissions.claim(approval)
         var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        approvalClick.retry = ApprovalClickRetryTracker(
+            dedupKey: approval.dedupKey,
+            allow: true,
+            completedPollRounds: 1,
+            nextAttemptAt: Date().timeIntervalSince1970 - 1,
+            allowActionField: approval.allowActionField,
+            isHostLevelConsent: approval.isHostLevelConsent,
+            semantics: approval.actionSemantics.rawValue
+        )
         approvalClick.screenLockWaitedSeconds = 10
         let step = flow.handleApprovalPoll(
             approval: approval,
@@ -1524,8 +1630,285 @@ final class TimeoutDiagnosticsTests {
         guard case .continueLoop(let skip) = step, !skip else {
             return XCTFail("expected backed-off retry when OS is unlocked after prior wait")
         }
-        XCTAssertEqual(approvalClick.retry?.completedPollRounds, 1)
+        XCTAssertEqual(approvalClick.retry?.completedPollRounds, 2)
         XCTAssertEqual(approvalClick.screenLockWaitedSeconds, 10)
+    }
+
+    func testUnlockRetryRejectsHeldAndTransientThenAllowsFreshA() {
+        let approval = inTaskToolApproval(identity: "unlock-reval")
+        var resolveCalls = 0
+        let driver = ScreenLockPermissionDriver(approval: approval) {
+            resolveCalls += 1
+            return .success
+        }
+        let flow = makeFlow(driver: driver, approval: approval, screenLockedCheck: { false })
+        var permissions = PermissionGate()
+        _ = permissions.claim(approval)
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        approvalClick.armRetryAfterUnlock(
+            approval: approval,
+            allow: true,
+            now: Date().timeIntervalSince1970,
+            revalidationTimeout: 15
+        )
+        var held = stuckApprovalSample(approval: approval)
+        held.origin = .heldAfterAssistant
+        let heldStep = poll(flow: flow, approval: approval, sample: held, permissions: &permissions, approvalClick: &approvalClick)
+        guard case .continueLoop = heldStep else {
+            return XCTFail("expected wait on held snapshot after unlock")
+        }
+        XCTAssertEqual(resolveCalls, 0)
+        var transient = stuckApprovalSample(approval: approval)
+        transient.origin = .none
+        transient.dbDiagnostic = "transient-error"
+        let transientStep = poll(flow: flow, approval: approval, sample: transient, permissions: &permissions, approvalClick: &approvalClick)
+        guard case .continueLoop = transientStep else {
+            return XCTFail("expected wait on transient snapshot after unlock")
+        }
+        XCTAssertEqual(resolveCalls, 0)
+        let freshStep = poll(flow: flow, approval: approval, sample: stuckApprovalSample(approval: approval), permissions: &permissions, approvalClick: &approvalClick)
+        guard case .continueLoop = freshStep else {
+            return XCTFail("expected resumed click on fresh assistant observation")
+        }
+        XCTAssertEqual(resolveCalls, 1)
+    }
+
+    func testUnlockRetryRejectsContextMismatch() {
+        let approval = inTaskToolApproval(identity: "unlock-ctx")
+        var changed = approval
+        changed.actionSemantics = .connectExternalApp
+        var resolveCalls = 0
+        let driver = ScreenLockPermissionDriver(approval: approval) {
+            resolveCalls += 1
+            return .success
+        }
+        let flow = makeFlow(driver: driver, approval: approval, screenLockedCheck: { false })
+        var permissions = PermissionGate()
+        _ = permissions.claim(approval)
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        approvalClick.armRetryAfterUnlock(
+            approval: approval,
+            allow: true,
+            now: Date().timeIntervalSince1970,
+            revalidationTimeout: 15
+        )
+        let step = poll(flow: flow, approval: changed, sample: stuckApprovalSample(approval: changed), permissions: &permissions, approvalClick: &approvalClick)
+        guard case .finish(let outcome) = step, outcome.failure != nil else {
+            return XCTFail("expected failure when decision context changed while locked")
+        }
+        XCTAssertEqual(resolveCalls, 0)
+    }
+
+    func testScreenLockTransientFourRoundsExhausts() {
+        let approval = inTaskToolApproval(identity: "screen-lock-4-rounds")
+        var resolveCalls = 0
+        let driver = ScreenLockPermissionDriver(approval: approval) {
+            resolveCalls += 1
+            return .failure("screen-locked")
+        }
+        let flow = makeFlow(driver: driver, approval: approval, screenLockedCheck: { false })
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        for round in 1...3 {
+            let step = poll(flow: flow, approval: approval, sample: stuckApprovalSample(approval: approval), permissions: &permissions, approvalClick: &approvalClick)
+            guard case .continueLoop = step else {
+                return XCTFail("expected continue on round \(round)")
+            }
+            XCTAssertEqual(approvalClick.retry?.completedPollRounds, round)
+        }
+        let finalStep = poll(flow: flow, approval: approval, sample: stuckApprovalSample(approval: approval), permissions: &permissions, approvalClick: &approvalClick)
+        guard case .finish(let outcome) = finalStep, outcome.failure != nil else {
+            return XCTFail("expected exhaustion on round 4")
+        }
+        XCTAssertEqual(resolveCalls, 4)
+    }
+
+    func testConvergenceRereadRecoversOnMaterialActivityGrowth() {
+        let approval = inTaskToolApproval(identity: "reread-activity")
+        var convergenceHits = 0
+        let driver = PermissionConvergenceTestDriver(approval: approval)
+        var progressed = stuckApprovalSample(approval: approval)
+        progressed.activityBlockCount = 1
+        driver.observationScript = [progressed]
+        let flow = makeFlow(driver: driver, approval: approval, readOnlyProbe: { _, _ in nil })
+        var permissions = PermissionGate()
+        _ = permissions.claim(approval)
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        beginConvergence(approvalClick: &approvalClick, approval: approval, clickedAtOffset: -46)
+        let step = poll(
+            flow: flow,
+            approval: approval,
+            sample: stuckApprovalSample(approval: approval),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishConvergenceTimeout: { _ in
+                convergenceHits += 1
+                return .stop("end_turn")
+            }
+        )
+        guard case .continueLoop(let skip) = step, skip else {
+            return XCTFail("expected recovery on reread material activity growth")
+        }
+        XCTAssertEqual(convergenceHits, 0)
+        XCTAssertEqual(approvalClick.convergence?.lastActivityBlockCount, 1)
+        XCTAssertEqual(approvalClick.convergence?.hasObservedNewReply, false)
+    }
+
+    func testNewTextUpdatesActivityHighWater() {
+        let approval = inTaskToolApproval(identity: "text-high-water")
+        let flow = makeFlow(approval: approval)
+        var permissions = PermissionGate()
+        _ = permissions.claim(approval)
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        beginConvergence(approvalClick: &approvalClick, approval: approval, clickedAtOffset: -5)
+        var sample = stuckApprovalSample(approval: approval)
+        sample.markdown = "new streaming text"
+        sample.activityBlockCount = 3
+        sample.remyToolCalls = [DecodedToolCall(toolCallId: "t1", name: "read", summary: "r")]
+        let step = poll(flow: flow, approval: approval, sample: sample, permissions: &permissions, approvalClick: &approvalClick)
+        guard case .continueLoop = step else {
+            return XCTFail("expected continue on new reply text")
+        }
+        XCTAssertEqual(approvalClick.convergence?.lastActivityBlockCount, 3)
+        XCTAssertEqual(approvalClick.convergence?.lastToolCallCount, 1)
+        // Repeating the same counts must not count as material progress.
+        XCTAssertFalse(approvalClick.convergence?.recordMaterialActivityProgress(sample: sample, at: Date().timeIntervalSince1970 + 1) ?? true)
+    }
+
+    func testTurnTimeoutKeepsNoUserRowSafeguardAcrossTransientRead() throws {
+        let driver = NoUserRowTransientTurnTimeoutDriver()
+        let dir = try makeTempDir("turn-timeout-nur-transient")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logFile = dir.appendingPathComponent("turn.log").path
+        let turnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: dir.path)
+        let store = SessionStore(directory: dir, environment: [:])
+        let executor = TurnExecutor(
+            driver: driver,
+            sessions: store,
+            transport: RecordingTransport(),
+            turnLog: turnLog,
+            environmentOverride: [
+                "GEMINI_TASK_ACP_TURN_TIMEOUT": "0.08",
+                "GEMINI_TASK_ACP_LOG": logFile,
+                "GEMINI_TASK_ACP_ERROR_GRACE": "0",
+            ]
+        )
+        let now = Date().timeIntervalSince1970
+        let record = SessionRecord(
+            sessionId: "sess-nur-transient",
+            chatUUID: "c-nur-t",
+            cwd: "/tmp",
+            mountDir: "/tmp",
+            model: "Neon",
+            title: "",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0
+        )
+        XCTAssertEqual(store.upsert(record), .written)
+        _ = executor.runTurn(host: TimeoutDiagnosticsNoopHost(), record: record, text: "hi", control: TurnControl())
+        XCTAssertEqual(driver.stopSelectedCalls, 0)
+    }
+
+    func testComposerWriteCoordinatorTracksWindowAndComposerFound() {
+        let noWin = ComposerWriteCoordinator.writeWithRetry(
+            maxAttempts: 2,
+            backoffSeconds: [],
+            sleep: { _ in },
+            invalidateCache: {},
+            attemptWrite: { _ in
+                ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: 1, windowFound: false, composerFound: false)
+            }
+        )
+        XCTAssertFalse(noWin.lastWindowFound)
+        XCTAssertFalse(noWin.lastComposerFound)
+
+        let noComposer = ComposerWriteCoordinator.writeWithRetry(
+            maxAttempts: 2,
+            backoffSeconds: [],
+            sleep: { _ in },
+            invalidateCache: {},
+            attemptWrite: { _ in
+                ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: 1, windowFound: true, composerFound: false)
+            }
+        )
+        XCTAssertTrue(noComposer.lastWindowFound)
+        XCTAssertFalse(noComposer.lastComposerFound)
+    }
+
+    func testSendButtonPressCoordinatorRecordsFirstPressTimestampOnly() {
+        var beforeCount = 0
+        var pressCount = 0
+        let outcome = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
+            initial: "b1",
+            refresh: { "b2" },
+            validate: {},
+            onBeforeFirstPress: { beforeCount += 1 },
+            press: { _ in
+                pressCount += 1
+                return pressCount == 1 ? -25200 : 0
+            }
+        )
+        XCTAssertEqual(outcome, .pressedAfterRefresh)
+        XCTAssertEqual(pressCount, 2)
+        XCTAssertEqual(beforeCount, 1)
+    }
+
+    func testLiveSnapshotFailureMapsToDbSnapshotFailedStage() throws {
+        let dir = try makeTempDir("empty-sqlite")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbFile = dir.appendingPathComponent("empty.store")
+        XCTAssertTrue(FileManager.default.createFile(atPath: dbFile.path, contents: Data()))
+        let store = PersistentChatStore(pathProvider: { dbFile.path })
+        let driver = LiveGeminiAXDriver(chatStore: store, sessions: SessionStore(directory: dir, environment: [:]))
+        do {
+            _ = try driver.snapshotStoreBeforeNewChat()
+            XCTFail("expected snapshotStoreBeforeNewChat to throw DriverError")
+        } catch let err as DriverError {
+            XCTAssertEqual(err.stage, .dbSnapshotFailed)
+        } catch {
+            XCTFail("expected DriverError with dbSnapshotFailed stage, got \(type(of: error))")
+        }
+    }
+
+    func testConvergenceTimeoutLogsFailedStopResult() throws {
+        let approval = inTaskToolApproval(identity: "stop-selected-failed")
+        let driver = ConvergenceStopTelemetryDriver(approval: approval)
+        driver.stopSelectedResult = false
+        let dir = try makeTempDir("conv-stop-failed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logFile = dir.appendingPathComponent("turn.log").path
+        let turnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: dir.path)
+        let store = SessionStore(directory: dir, environment: [:])
+        let executor = TurnExecutor(
+            driver: driver,
+            sessions: store,
+            transport: RecordingPermissionTransport(),
+            turnLog: turnLog,
+            environmentOverride: [
+                "GEMINI_ACP_TEST_MODE": "1",
+                "GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT": "0.05",
+                "GEMINI_TASK_ACP_ALLOW_PERMISSION_CONVERGENCE_TIMEOUT": "0.05",
+                "GEMINI_TASK_ACP_LOG": logFile,
+            ]
+        )
+        let now = Date().timeIntervalSince1970
+        let record = SessionRecord(
+            sessionId: "sess-conv-stop-fail",
+            chatUUID: "c-conv-fail",
+            cwd: "/tmp",
+            mountDir: "/tmp",
+            model: "Neon",
+            title: "",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0
+        )
+        XCTAssertEqual(store.upsert(record), .written)
+        _ = executor.runTurn(host: TimeoutDiagnosticsNoopHost(), record: record, text: "hi", control: TurnControl())
+        XCTAssertEqual(driver.stopSelectedCalls, 1)
+        let content = try String(contentsOfFile: logFile, encoding: .utf8)
+        XCTAssertTrue(content.contains("stopRequested=1 stopResult=0"), content)
     }
 
     func testNoUserRowTimeoutNilProbeCancelFinishesClientCancel() throws {
@@ -1604,6 +1987,8 @@ final class TimeoutDiagnosticsTests {
         XCTAssertEqual(store.upsert(record), .written)
         let outcome = executor.runTurn(host: TimeoutDiagnosticsNoopHost(), record: record, text: "hi", control: TurnControl())
         XCTAssertNotNil(outcome.failure)
+        XCTAssertEqual(driver.probeCalls, 1)
+        XCTAssertEqual(driver.stopSelectedCalls, 0)
         let content = try String(contentsOfFile: logFile, encoding: .utf8)
         XCTAssertFalse(content.contains("no_user_row_timeout"), content)
     }
@@ -1658,6 +2043,7 @@ final class TimeoutDiagnosticsTests {
             approval: approval,
             blocksFinish: true,
             replyFromDB: true,
+            origin: .assistant,
             dbCompletion: .streaming
         )
     }
@@ -1943,6 +2329,7 @@ private final class ConvergenceStopTelemetryDriver: AgentDriver {
     private var polls = 0
     var stopSelectedCalls = 0
     var stopConversationCalls = 0
+    var stopSelectedResult = true
 
     init(approval: ApprovalRequest) { self.approval = approval }
 
@@ -1965,6 +2352,7 @@ private final class ConvergenceStopTelemetryDriver: AgentDriver {
             approval: approval,
             blocksFinish: true,
             replyFromDB: true,
+            origin: .assistant,
             dbCompletion: .streaming
         )
     }
@@ -1982,9 +2370,10 @@ private final class ConvergenceStopTelemetryDriver: AgentDriver {
     func stopSelectedConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         stopSelectedCalls += 1
-        return true
+        return stopSelectedResult
     }
 }
+
 
 private final class NoUserRowTurnTimeoutStopDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.01
@@ -2023,6 +2412,7 @@ private final class NoUserRowTurnTimeoutStopDriver: AgentDriver {
     }
 }
 
+
 private final class ScreenLockPermissionDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.01
     let approval: ApprovalRequest
@@ -2050,6 +2440,7 @@ private final class ScreenLockPermissionDriver: AgentDriver {
             approval: approval,
             blocksFinish: true,
             replyFromDB: true,
+            origin: .assistant,
             dbCompletion: .streaming
         )
     }
@@ -2104,8 +2495,8 @@ private final class NoUserRowTimeoutNilProbeCancelDriver: AgentDriver {
 private final class NoUserRowTimeoutSlowProbeDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.01
     private var observationCalls = 0
-    var probeEnteredAfterDeadline = false
-    private let turnStarted = Date()
+    var probeCalls = 0
+    var stopSelectedCalls = 0
     func health() -> EnvironmentReport { EnvironmentReport() }
     func currentModelName() -> String? { "Neon" }
     func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
@@ -2132,14 +2523,51 @@ private final class NoUserRowTimeoutSlowProbeDriver: AgentDriver {
         .success
     }
     func stopConversation(chatUUID: String) -> Bool { _ = chatUUID; return true }
+    func stopSelectedConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        stopSelectedCalls += 1
+        return true
+    }
     func probeNoUserRowTimeoutState(chatUUID: String, shouldCancel: (() -> Bool)?) -> NoUserRowTimeoutSnapshot? {
         _ = chatUUID
-        while Date().timeIntervalSince(turnStarted) < 0.13 {
+        probeCalls += 1
+        let enteredAt = Date()
+        while Date().timeIntervalSince(enteredAt) < 0.16 {
             if shouldCancel?() == true { return nil }
             Thread.sleep(forTimeInterval: 0.005)
         }
-        probeEnteredAfterDeadline = Date().timeIntervalSince(turnStarted) > 0.12
         return nil
+    }
+}
+
+private final class NoUserRowTransientTurnTimeoutDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    private var observationCalls = 0
+    var stopSelectedCalls = 0
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        return existingChatUUID.isEmpty ? "c-nur-t" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        observationCalls += 1
+        if observationCalls == 1 {
+            return TurnObservation(markdown: "", stopVisible: true, byteSize: 0, dbDiagnostic: "no-user-row")
+        }
+        return TurnObservation(markdown: "", stopVisible: true, byteSize: 0, dbDiagnostic: "transient-error")
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        .success
+    }
+    func stopConversation(chatUUID: String) -> Bool { _ = chatUUID; return true }
+    func stopSelectedConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        stopSelectedCalls += 1
+        return true
     }
 }
 
@@ -2150,6 +2578,7 @@ private final class PermissionConvergenceTestDriver: AgentDriver {
     private var observationIndex = 0
     var stopSelectedCalls = 0
     var stopConversationCalls = 0
+    var stopSelectedResult = true
 
     init(approval: ApprovalRequest) {
         self.approval = approval
@@ -2178,6 +2607,7 @@ private final class PermissionConvergenceTestDriver: AgentDriver {
             approval: approval,
             blocksFinish: true,
             replyFromDB: true,
+            origin: .assistant,
             dbCompletion: .streaming
         )
     }
@@ -2195,6 +2625,6 @@ private final class PermissionConvergenceTestDriver: AgentDriver {
     func stopSelectedConversation(chatUUID: String) -> Bool {
         _ = chatUUID
         stopSelectedCalls += 1
-        return true
+        return stopSelectedResult
     }
 }

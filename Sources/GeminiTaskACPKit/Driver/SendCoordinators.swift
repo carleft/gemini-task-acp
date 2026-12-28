@@ -26,6 +26,7 @@ enum ComposerWriteCoordinator {
         var succeeded: Bool
         var axErrorRaw: Int32 = 0
         var readBackLen: Int = 0
+        var windowFound: Bool = true
         var composerFound: Bool = true
         var composerEnabled: Bool = true
     }
@@ -35,6 +36,8 @@ enum ComposerWriteCoordinator {
         var attempts: Int
         var lastErrorRaw: Int32
         var lastReadBackLen: Int
+        var lastWindowFound: Bool = true
+        var lastComposerFound: Bool = true
     }
 
     static let defaultBackoffSeconds: [TimeInterval] = [0.10, 0.20]
@@ -67,6 +70,8 @@ enum ComposerWriteCoordinator {
         let total = max(1, maxAttempts)
         var lastErr: Int32 = 0
         var lastLen = 0
+        var lastWindowFound = true
+        var lastComposerFound = true
         for attempt in 0..<total {
             if attempt > 0 {
                 let idx = min(attempt - 1, max(0, backoffSeconds.count - 1))
@@ -77,11 +82,20 @@ enum ComposerWriteCoordinator {
             let outcome = attemptWrite(attempt)
             lastErr = outcome.axErrorRaw
             lastLen = outcome.readBackLen
+            lastWindowFound = outcome.windowFound
+            lastComposerFound = outcome.composerFound
             if outcome.succeeded {
                 return Result(succeeded: true, attempts: attempt + 1, lastErrorRaw: 0, lastReadBackLen: outcome.readBackLen)
             }
         }
-        return Result(succeeded: false, attempts: total, lastErrorRaw: lastErr, lastReadBackLen: lastLen)
+        return Result(
+            succeeded: false,
+            attempts: total,
+            lastErrorRaw: lastErr,
+            lastReadBackLen: lastLen,
+            lastWindowFound: lastWindowFound,
+            lastComposerFound: lastComposerFound
+        )
     }
 }
 
@@ -177,6 +191,31 @@ enum NoUserRowTimeoutDiagnostics {
             "composer=\(optionalComposerToken(snapshot.composer))",
             "recentUser=\(snapshot.recentUser.rawValue)",
         ].joined(separator: " ")
+    }
+
+    static func snapshot(
+        selected: TimeoutSelectedChatState,
+        stopAX: Bool?,
+        sendEnabled: Bool?,
+        composer: TimeoutComposerState?,
+        recentUser: TimeoutRecentUserState
+    ) -> NoUserRowTimeoutSnapshot {
+        guard selected == .match else {
+            return NoUserRowTimeoutSnapshot(
+                selected: selected,
+                stopAX: nil,
+                sendEnabled: nil,
+                composer: nil,
+                recentUser: recentUser
+            )
+        }
+        return NoUserRowTimeoutSnapshot(
+            selected: .match,
+            stopAX: stopAX,
+            sendEnabled: sendEnabled,
+            composer: composer,
+            recentUser: recentUser
+        )
     }
 
     static func controlsNilUnlessSelectedMatch(_ snapshot: NoUserRowTimeoutSnapshot) -> Bool {
@@ -307,9 +346,11 @@ enum SendButtonPressCoordinator {
         initial: Button,
         refresh: () -> Button?,
         validate: () throws -> Void,
+        onBeforeFirstPress: (() -> Void)? = nil,
         press: (Button) -> Int32
     ) rethrows -> Outcome {
         try validate()
+        onBeforeFirstPress?()
         let first = press(initial)
         if first == 0 { return .pressedFirstTry }
         guard let refreshed = refresh() else { return .failed(first) }

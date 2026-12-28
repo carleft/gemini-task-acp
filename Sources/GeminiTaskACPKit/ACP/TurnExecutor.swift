@@ -219,6 +219,7 @@ final class TurnExecutor {
         var stall: TurnStallWatchdog.Expiry?
         let turnLoopStartedAt = Date()
         var noUserRowWaitStartedAt: Date? = nil
+        var inPendingUserRowPhase = false
 
         // PermissionGate mutates on resume. Share one decision per read with the finish path.
         func observeProgress(_ sample: TurnObservation, now: TimeInterval) -> Bool {
@@ -237,7 +238,8 @@ final class TurnExecutor {
         func failObservation(
             _ sample: TurnObservation,
             shouldStop: Bool,
-            noUserRowTimeoutSnapshot: NoUserRowTimeoutSnapshot? = nil
+            noUserRowTimeoutSnapshot: NoUserRowTimeoutSnapshot? = nil,
+            preProbeWaitMs: Int? = nil
         ) -> TurnOutcome {
             if shouldStop {
                 _ = driver.stopSelectedConversation(chatUUID: chatUUID)
@@ -245,7 +247,7 @@ final class TurnExecutor {
             if sample.dbDiagnostic == "no-user-row-timeout" {
                 let timeoutSec = DBTurnCoordinator.resolvedNoUserRowTimeout(environment: environment)
                 let waitAnchor = noUserRowWaitStartedAt ?? turnLoopStartedAt
-                let waitMs = max(0, Int((Date().timeIntervalSince(waitAnchor) * 1000).rounded()))
+                let waitMs = preProbeWaitMs ?? max(0, Int((Date().timeIntervalSince(waitAnchor) * 1000).rounded()))
                 let probeFields = NoUserRowTimeoutDiagnostics.logFields(snapshot: noUserRowTimeoutSnapshot)
                 turnLog.layer(
                     "engine",
@@ -344,6 +346,7 @@ final class TurnExecutor {
                                 polls: polls
                             )
                         }
+                        let preProbeWaitMs = max(0, Int((Date().timeIntervalSince(noUserRowWaitStartedAt ?? turnLoopStartedAt) * 1000).rounded()))
                         let timeoutSnapshot = driver.probeNoUserRowTimeoutState(
                             chatUUID: chatUUID,
                             shouldCancel: { control.isCancelled() }
@@ -370,7 +373,8 @@ final class TurnExecutor {
                         return failObservation(
                             sample,
                             shouldStop: errorEval.shouldStopConversation,
-                            noUserRowTimeoutSnapshot: timeoutSnapshot
+                            noUserRowTimeoutSnapshot: timeoutSnapshot,
+                            preProbeWaitMs: preProbeWaitMs
                         )
                     }
                     return failObservation(sample, shouldStop: errorEval.shouldStopConversation)
@@ -380,10 +384,22 @@ final class TurnExecutor {
             }
             errorGraceTracker.reset()
             if sample.dbDiagnostic == "no-user-row" {
+                inPendingUserRowPhase = true
                 if noUserRowWaitStartedAt == nil {
                     noUserRowWaitStartedAt = Date()
                 }
-            } else if sample.dbDiagnostic != "no-user-row-timeout" {
+            } else if sample.dbDiagnostic == "no-user-row-timeout" {
+                inPendingUserRowPhase = true
+            } else if sample.dbDiagnostic == "transient-error" || sample.dbDiagnostic == "transient-timeout" {
+                // Keep pending-user phase and wait anchor intact across inconclusive DB reads.
+            } else if sample.dbDiagnostic == "awaiting-assistant-row"
+                || sample.dbDiagnostic == "no-assistant-row-timeout"
+                || sample.origin == .assistant
+                || sample.origin == .heldAfterAssistant
+                || sample.latestRowPK != nil
+                || !sample.markdown.isEmpty
+                || sample.dbDiagnostic != nil {
+                inPendingUserRowPhase = false
                 noUserRowWaitStartedAt = nil
             }
             let recovering = observeProgress(sample, now: now)
@@ -762,8 +778,7 @@ final class TurnExecutor {
             )
         }
         if let deadline, Date() >= deadline { stall = nil }
-        let skipStopForNoUserRow = stall == nil
-            && (lastSample.dbDiagnostic == "no-user-row" || lastSample.dbDiagnostic == "no-user-row-timeout")
+        let skipStopForNoUserRow = stall == nil && inPendingUserRowPhase
         let stopped = skipStopForNoUserRow ? false : driver.stopSelectedConversation(chatUUID: chatUUID)
         let reason = stall == nil ? "timeout" : "post_assistant_stall"
         var fields = "because=\(reason)"

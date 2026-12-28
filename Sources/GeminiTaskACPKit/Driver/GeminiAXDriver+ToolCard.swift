@@ -472,7 +472,8 @@ extension LiveGeminiAXDriver {
             if GeminiAX.runningApplication() == nil { return fail("no-app") }
             if isScreenLocked() { return fail("screen-locked") }
             if isDisplayAsleep() { return fail("display-asleep") }
-            StderrLog.write("resolveTool requireApp failed err=\(error)")
+            let errKind = (error as? DriverError)?.kind?.logToken ?? (error as? DriverError)?.stage?.rawValue ?? "unknown"
+            StderrLog.write("resolveTool requireApp failed errKind=\(errKind)")
             return fail("no-window")
         }
         return preservingFocus("resolveToolImpl", settleMs: 40) {
@@ -538,7 +539,8 @@ extension LiveGeminiAXDriver {
                         )
                         return (true, search)
                     } catch {
-                        StderrLog.write("resolveTool focus failed chat=\(targetUUID) err=\(error)")
+                        let errKind = (error as? DriverError)?.kind?.logToken ?? (error as? DriverError)?.stage?.rawValue ?? "unknown"
+                        StderrLog.write("resolveTool focus failed chat=\(targetUUID) errKind=\(errKind)")
                         return (false, nil)
                     }
                 },

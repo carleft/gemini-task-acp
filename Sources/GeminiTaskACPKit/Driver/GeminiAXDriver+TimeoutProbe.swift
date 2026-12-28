@@ -3,71 +3,85 @@ import Foundation
 
 extension LiveGeminiAXDriver {
     func probeNoUserRowTimeoutState(chatUUID: String, shouldCancel: (() -> Bool)?) -> NoUserRowTimeoutSnapshot? {
-        let recentUser = computeTimeoutRecentUser(chatUUID: chatUUID)
+        let context = computeTimeoutRecentUser(chatUUID: chatUUID)
         if shouldCancel?() == true { return nil }
         guard !isScreenLocked(), !isDisplayAsleep(), AXIsProcessTrusted() else {
-            return NoUserRowTimeoutSnapshot(
+            return NoUserRowTimeoutDiagnostics.snapshot(
                 selected: .unknown,
                 stopAX: nil,
                 sendEnabled: nil,
                 composer: nil,
-                recentUser: recentUser
+                recentUser: context.recentUser
             )
         }
         let timeout = min(1.5, RuntimeConfig.axLockTimeout())
+        var cancelledInLock = false
         let snapshot = tryWithAXLock(
             op: "probeNoUserRowTimeoutState",
             timeout: timeout,
             shouldCancel: shouldCancel
         ) {
-            self.probeNoUserRowTimeoutStateLocked(chatUUID: chatUUID, recentUser: recentUser)
+            let lockedResult = self.probeNoUserRowTimeoutStateLocked(
+                chatUUID: chatUUID,
+                recentUser: context.recentUser,
+                candidateIDs: context.candidateIDs,
+                shouldCancel: shouldCancel
+            )
+            if lockedResult == nil {
+                cancelledInLock = true
+            }
+            return lockedResult
         }
-        guard let snapshot else {
-            if shouldCancel?() == true { return nil }
-            return NoUserRowTimeoutSnapshot(
+        if cancelledInLock || shouldCancel?() == true { return nil }
+        guard let outer = snapshot, let inner = outer else {
+            return NoUserRowTimeoutDiagnostics.snapshot(
                 selected: .unknown,
                 stopAX: nil,
                 sendEnabled: nil,
                 composer: nil,
-                recentUser: recentUser
+                recentUser: context.recentUser
             )
         }
-        return snapshot
+        return inner
     }
 
-    private func computeTimeoutRecentUser(chatUUID: String) -> TimeoutRecentUserState {
+    private func computeTimeoutRecentUser(chatUUID: String) -> (recentUser: TimeoutRecentUserState, candidateIDs: Set<String>) {
         sync {
+            let candidateIDs = chatUUID.isEmpty ? Set<String>() : locateCandidateIDs(chatUUID)
             guard !chatUUID.isEmpty,
                   let baseline = baselines[chatUUID],
                   baseline.dbBaselineValid,
-                  let started = baseline.turnStartedAt else {
-                return .unknown
+                  let cutoff = sendPressedAtByChat[chatUUID] ?? baseline.turnStartedAt else {
+                return (.unknown, candidateIDs)
             }
-            let startedRef = Date(timeIntervalSince1970: started).timeIntervalSinceReferenceDate
-            let candidateIDs = locateCandidateIDs(chatUUID)
+            let cutoffRef = Date(timeIntervalSince1970: cutoff).timeIntervalSinceReferenceDate
             do {
                 guard let chats = try chatStore.withReader({ reader in
                     try reader.newUserMessageChats(
                         afterMessagePK: baseline.dbUserPK ?? 0,
-                        minCreatedTimestamp: startedRef
+                        minCreatedTimestamp: cutoffRef
                     )
                 }) else {
-                    return .unknown
+                    return (.unknown, candidateIDs)
                 }
-                return NoUserRowTimeoutDiagnostics.classifyRecentUser(candidateIDs: candidateIDs, chats: chats)
+                return (NoUserRowTimeoutDiagnostics.classifyRecentUser(candidateIDs: candidateIDs, chats: chats), candidateIDs)
             } catch {
-                return .unknown
+                return (.unknown, candidateIDs)
             }
         }
     }
 
     private func probeNoUserRowTimeoutStateLocked(
         chatUUID: String,
-        recentUser: TimeoutRecentUserState
-    ) -> NoUserRowTimeoutSnapshot {
-        guard let app = GeminiAX.runningApplication(),
+        recentUser: TimeoutRecentUserState,
+        candidateIDs: Set<String>,
+        shouldCancel: (() -> Bool)?
+    ) -> NoUserRowTimeoutSnapshot? {
+        if shouldCancel?() == true { return nil }
+        guard !isScreenLocked(), !isDisplayAsleep(),
+              let app = GeminiAX.runningApplication(),
               let (_, window) = cachedWindow(for: app) else {
-            return NoUserRowTimeoutSnapshot(
+            return NoUserRowTimeoutDiagnostics.snapshot(
                 selected: .unknown,
                 stopAX: nil,
                 sendEnabled: nil,
@@ -75,7 +89,6 @@ extension LiveGeminiAXDriver {
                 recentUser: recentUser
             )
         }
-        let candidateIDs = locateCandidateIDs(chatUUID)
         func readSelectionState() -> TimeoutSelectedChatState {
             if agentViewIsActive(in: window) { return .other }
             let sidebar = cachedSidebarContainer(in: window)
@@ -94,8 +107,18 @@ extension LiveGeminiAXDriver {
         }
 
         let firstSel = readSelectionState()
+        if shouldCancel?() == true { return nil }
+        guard !isScreenLocked(), !isDisplayAsleep() else {
+            return NoUserRowTimeoutDiagnostics.snapshot(
+                selected: .unknown,
+                stopAX: nil,
+                sendEnabled: nil,
+                composer: nil,
+                recentUser: recentUser
+            )
+        }
         if firstSel != .match {
-            return NoUserRowTimeoutSnapshot(
+            return NoUserRowTimeoutDiagnostics.snapshot(
                 selected: firstSel,
                 stopAX: nil,
                 sendEnabled: nil,
@@ -107,6 +130,7 @@ extension LiveGeminiAXDriver {
         let content = cachedContentContainer(in: window)
         let stopAX = findStopFast(in: window, content: content) != nil
 
+        if shouldCancel?() == true { return nil }
         var cachedSendButton: AXUIElement?
         let sendEnabled: Bool? = {
             guard let button = CachedAXValidation.resolveSendButton(
@@ -131,6 +155,7 @@ extension LiveGeminiAXDriver {
             return axBool(button, kAXEnabledAttribute)
         }()
 
+        if shouldCancel?() == true { return nil }
         let composerState: TimeoutComposerState? = {
             guard let composer = cachedComposer(in: window),
                   axIsLiveElement(composer, requireVisibleFrame: true),
@@ -145,19 +170,19 @@ extension LiveGeminiAXDriver {
             return .unknown
         }()
 
-        let secondSel = readSelectionState()
-        if secondSel != .match {
-            return NoUserRowTimeoutSnapshot(
-                selected: secondSel,
+        if shouldCancel?() == true { return nil }
+        guard !isScreenLocked(), !isDisplayAsleep() else {
+            return NoUserRowTimeoutDiagnostics.snapshot(
+                selected: .unknown,
                 stopAX: nil,
                 sendEnabled: nil,
                 composer: nil,
                 recentUser: recentUser
             )
         }
-
-        return NoUserRowTimeoutSnapshot(
-            selected: .match,
+        let secondSel = readSelectionState()
+        return NoUserRowTimeoutDiagnostics.snapshot(
+            selected: secondSel,
             stopAX: stopAX,
             sendEnabled: sendEnabled,
             composer: composerState,

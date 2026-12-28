@@ -31,6 +31,8 @@ final class LiveGeminiAXDriver: AgentDriver {
     var sessionRecency: [String] = []
     static let maxCachedSessions = 64
     var armedBaseline: TurnBaseline?
+    var armedSendPressedAt: TimeInterval?
+    var sendPressedAtByChat: [String: TimeInterval] = [:]
     var lastObservedGeneration: UInt64 = 0
     var cache = AXCache()
     var healthTracker = AXHealthTracker()

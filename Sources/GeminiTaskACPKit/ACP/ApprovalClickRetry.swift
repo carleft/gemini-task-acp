@@ -36,9 +36,23 @@ struct ApprovalClickRetryTracker: Equatable {
     /// Completed poll-level click rounds (including the first failed attempt).
     var completedPollRounds: Int
     var nextAttemptAt: TimeInterval
+    /// Set after waking from a screen lock so a stale/held/transient observation
+    /// cannot replay the previous decision onto a different card.
+    var requiresFreshObservation: Bool = false
+    var revalidationDeadline: TimeInterval? = nil
+    var allowActionField: UInt64? = nil
+    var isHostLevelConsent: Bool = false
+    var semantics: String = ""
 
     func matches(_ approval: ApprovalRequest) -> Bool {
         dedupKey == approval.dedupKey
+    }
+
+    func matchesDecisionContext(_ approval: ApprovalRequest) -> Bool {
+        dedupKey == approval.dedupKey
+            && allowActionField == approval.allowActionField
+            && isHostLevelConsent == approval.isHostLevelConsent
+            && semantics == approval.actionSemantics.rawValue
     }
 
     mutating func beginRoundFailure(at now: TimeInterval, policy: ApprovalClickRetryPolicy) {
@@ -55,7 +69,10 @@ struct ApprovalClickRetryTracker: Equatable {
             dedupKey: approval.dedupKey,
             allow: allow,
             completedPollRounds: 1,
-            nextAttemptAt: now + policy.pollBackoff
+            nextAttemptAt: now + policy.pollBackoff,
+            allowActionField: approval.allowActionField,
+            isHostLevelConsent: approval.isHostLevelConsent,
+            semantics: approval.actionSemantics.rawValue
         )
     }
 }
@@ -96,6 +113,9 @@ struct PostClickConvergence: Equatable {
     var lastActivityBlockCount: Int = 0
     var lastRemyStatusLineCount: Int = 0
     var lastToolCallCount: Int = 0
+    /// Allows at most one deferred timeout when a final DB reread sees the card
+    /// cleared or replaced, preventing unbounded loops on a one-read flicker.
+    var rereadRecoveryDeferred: Bool = false
 
     init(
         dedupKey: String,
@@ -143,6 +163,12 @@ struct PostClickConvergence: Equatable {
         self.lastToolCallCount = lastToolCallCount
     }
 
+    mutating func updateActivityHighWater(sample: TurnObservation) {
+        lastActivityBlockCount = max(lastActivityBlockCount, sample.activityBlockCount)
+        lastRemyStatusLineCount = max(lastRemyStatusLineCount, sample.remyStatusLines.count)
+        lastToolCallCount = max(lastToolCallCount, sample.remyToolCalls.count)
+    }
+
     mutating func recordMaterialActivityProgress(sample: TurnObservation, at now: TimeInterval) -> Bool {
         if isHostLevelDeny { return false }
         if let outcome = lastSecondaryOutcome {
@@ -157,9 +183,7 @@ struct PostClickConvergence: Equatable {
             || sample.remyStatusLines.count > lastRemyStatusLineCount
             || sample.remyToolCalls.count > lastToolCallCount
         guard activityGrew else { return false }
-        lastActivityBlockCount = max(lastActivityBlockCount, sample.activityBlockCount)
-        lastRemyStatusLineCount = max(lastRemyStatusLineCount, sample.remyStatusLines.count)
-        lastToolCallCount = max(lastToolCallCount, sample.remyToolCalls.count)
+        updateActivityHighWater(sample: sample)
         clickedAt = now
         declinedOrGoneSince = nil
         return true
@@ -326,6 +350,36 @@ struct ApprovalClickCoordinator {
     ) {
         lastFailureReason = reason
         retry = ApprovalClickRetryTracker.start(approval: approval, allow: allow, now: now, policy: policy)
+    }
+
+    mutating func armRetryAfterUnlock(
+        approval: ApprovalRequest,
+        allow: Bool,
+        now: TimeInterval,
+        revalidationTimeout: TimeInterval
+    ) {
+        let deadline = now + max(0, revalidationTimeout)
+        if var active = retry, active.matches(approval), active.allow == allow {
+            active.nextAttemptAt = now
+            active.requiresFreshObservation = true
+            active.revalidationDeadline = deadline
+            active.allowActionField = approval.allowActionField
+            active.isHostLevelConsent = approval.isHostLevelConsent
+            active.semantics = approval.actionSemantics.rawValue
+            retry = active
+        } else {
+            retry = ApprovalClickRetryTracker(
+                dedupKey: approval.dedupKey,
+                allow: allow,
+                completedPollRounds: 0,
+                nextAttemptAt: now,
+                requiresFreshObservation: true,
+                revalidationDeadline: deadline,
+                allowActionField: approval.allowActionField,
+                isHostLevelConsent: approval.isHostLevelConsent,
+                semantics: approval.actionSemantics.rawValue
+            )
+        }
     }
 
     /// When the same approval is still visible on a later poll and permission was already requested.

@@ -40,12 +40,13 @@ extension LiveGeminiAXDriver {
         dbNewUserRowCheck: (() -> Bool)? = nil,
         selectionGuard: SendSelectionGuard
     ) throws -> WriteSendReport {
+        armedSendPressedAt = nil
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard hasText || hasAttachments else {
             throw DriverError(message: "Both prompt and image attachments are empty", stage: .composerWriteFailed)
         }
         guard let (_, initialWindow) = cachedWindow(for: app) else {
-            throw DriverError(message: "Task input box not found", stage: .composerNotFound)
+            throw DriverError(message: "Gemini main window not found", kind: .noMainWindow)
         }
         if signInScreenVisible(application: application, window: initialWindow) {
             throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
@@ -75,7 +76,7 @@ extension LiveGeminiAXDriver {
                     guard let (_, refreshedWin) = self.cachedWindow(for: app) else {
                         totalLocateMs += Int(((CFAbsoluteTimeGetCurrent() - tLocate) * 1000).rounded())
                         StderrLog.write("writeComposer attempt=\(attempt + 1) no_window")
-                        return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: AXError.invalidUIElement.rawValue, readBackLen: 0, composerFound: false, composerEnabled: false)
+                        return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: AXError.invalidUIElement.rawValue, readBackLen: 0, windowFound: false, composerFound: false, composerEnabled: false)
                     }
                     activeWindow = refreshedWin
                     if attempt > 0 {
@@ -119,7 +120,7 @@ extension LiveGeminiAXDriver {
                         totalWriteMs += Int(((CFAbsoluteTimeGetCurrent() - tWrite) * 1000).rounded())
                     }
                     let stillLive = axIsLiveElement(foundComposer, requireVisibleFrame: true)
-                    StderrLog.write("writeComposer retry attempt=\(attempt + 1) axErr=\(error.rawValue) live=\(stillLive ? 1 : 0) readBackLen=\(readBackLen)")
+                    StderrLog.write("writeComposer retry attempt=\(attempt + 1) axErr=\(error.rawValue) live=\(stillLive ? 1 : 0)")
                     return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: error.rawValue, readBackLen: readBackLen)
                 }
             )
@@ -129,7 +130,13 @@ extension LiveGeminiAXDriver {
                 if sawTimeout {
                     recordAXOperationHealth(op: "write_composer", elapsedMs: totalLocateMs + totalWriteMs, timedOut: true)
                 }
-                StderrLog.write("writeComposer failed attempts=\(writeResult.attempts) locateComposerMs=\(totalLocateMs) writeMs=\(totalWriteMs) axErr=\(writeResult.lastErrorRaw) readBackLen=\(writeResult.lastReadBackLen)")
+                StderrLog.write("writeComposer failed attempts=\(writeResult.attempts) locateComposerMs=\(totalLocateMs) writeMs=\(totalWriteMs) axErr=\(writeResult.lastErrorRaw)")
+                if !writeResult.lastWindowFound {
+                    throw DriverError(message: "Gemini main window not found", kind: .noMainWindow)
+                }
+                if !writeResult.lastComposerFound {
+                    throw DriverError(message: "Task input box not found", stage: .composerNotFound)
+                }
                 throw DriverError(
                     message: "Failed to write to task input box (axErr=\(writeResult.lastErrorRaw))",
                     stage: .composerWriteFailed
@@ -209,6 +216,9 @@ extension LiveGeminiAXDriver {
                 return freshSend
             },
             validate: selectionGuard.validate,
+            onBeforeFirstPress: {
+                self.armedSendPressedAt = Date().timeIntervalSince1970
+            },
             press: { button in
                 let err = axPress(button)
                 if axIsTimeoutError(err) { sawTimeout = true }

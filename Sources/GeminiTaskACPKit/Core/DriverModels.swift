@@ -112,6 +112,16 @@ struct TurnObservation: Equatable {
     var documentArtifacts: [DecodedDocumentArtifact] = []
     var webSources: [DecodedWebSource] = []
     var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+
+    /// True only when this sample comes from a fresh decrypted assistant DB row
+    /// rather than a held snapshot, transient error, or hard failure.
+    var isFreshAssistantObservation: Bool {
+        origin == .assistant
+            && error == nil
+            && dbDiagnostic != "transient-error"
+            && dbDiagnostic != "transient-timeout"
+            && dbDiagnostic != "hard-failure"
+    }
 }
 
 public struct PromptAttachment: Equatable, Sendable {
