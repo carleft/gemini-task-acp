@@ -168,7 +168,14 @@ struct TurnSubmissionCoordinator {
             } else {
                 errorData = nil
             }
-            turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=0 err=1 maybeSent=\(maybeSent)")
+            let errKindToken = driverError?.kind?.logToken ?? "unknown"
+            turnLog.layer(
+                "acp",
+                turnId: turnId,
+                obsSeq: 0,
+                event: "send_prompt",
+                fields: "elapsedMs=\(sendMs) ok=0 err=1 maybeSent=\(maybeSent) errKind=\(errKindToken)"
+            )
             trace.begin(
                 sessionId: stored.sessionId,
                 chatUUID: stored.chatUUID,

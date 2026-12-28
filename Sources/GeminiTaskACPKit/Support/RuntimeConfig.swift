@@ -64,15 +64,43 @@ enum RuntimeConfig {
     static let permissionConvergenceTimeoutKey = "GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT"
     static let defaultPermissionConvergenceTimeout: TimeInterval = 12.0
 
-    /// `GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT` in seconds before a post-click non-converging
-    /// host-level deny, unexpected secondary dialog, or normal click whose DB approval stays stuck
-    /// blocked triggers controlled turn completion.
+    /// `GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT` in seconds before a post-click
+    /// host-level deny or unexpected secondary dialog (defensive cancel / cancel-not-found / untouched)
+    /// ends the turn. Normal allow/deny and folder-sheet flows use
+    /// `GEMINI_TASK_ACP_ALLOW_PERMISSION_CONVERGENCE_TIMEOUT` instead.
     /// Default is 12s; non-negative finite values are accepted.
     static func permissionConvergenceTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = first([permissionConvergenceTimeoutKey], environment: environment)?.value,
               let seconds = TimeInterval(raw),
               seconds.isFinite,
               seconds >= 0 else { return defaultPermissionConvergenceTimeout }
+        return seconds
+    }
+
+    static let allowPermissionConvergenceTimeoutKey = "GEMINI_TASK_ACP_ALLOW_PERMISSION_CONVERGENCE_TIMEOUT"
+    static let defaultAllowPermissionConvergenceTimeout: TimeInterval = 45.0
+
+    /// `GEMINI_TASK_ACP_ALLOW_PERMISSION_CONVERGENCE_TIMEOUT` in seconds before a normal
+    /// (non-host-level-deny) permission click whose DB approval stays stuck blocked ends the turn.
+    /// Default is 45s; non-negative finite values are accepted.
+    static func allowPermissionConvergenceTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
+        guard let raw = first([allowPermissionConvergenceTimeoutKey], environment: environment)?.value,
+              let seconds = TimeInterval(raw),
+              seconds.isFinite,
+              seconds >= 0 else { return defaultAllowPermissionConvergenceTimeout }
+        return seconds
+    }
+
+    static let noUserRowTimeoutKey = "GEMINI_TASK_ACP_NO_USER_ROW_TIMEOUT"
+    static let defaultNoUserRowTimeout: TimeInterval = 45.0
+
+    /// `GEMINI_TASK_ACP_NO_USER_ROW_TIMEOUT` in seconds while waiting for a new user row in the DB.
+    /// Default is 45s; values must be finite and strictly positive.
+    static func noUserRowTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
+        guard let raw = first([noUserRowTimeoutKey], environment: environment)?.value,
+              let seconds = TimeInterval(raw),
+              seconds.isFinite,
+              seconds > 0 else { return defaultNoUserRowTimeout }
         return seconds
     }
 

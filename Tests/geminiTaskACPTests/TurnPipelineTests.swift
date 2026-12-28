@@ -1479,6 +1479,7 @@ final class TurnPipelineTests {
             permissions: &permissions,
             approvalClick: &approvalClick,
             convergenceTimeout: 0.0,
+            allowConvergenceTimeout: 0.0,
             finishClientCancel: { .stop("cancelled") },
             finishPermissionCancel: { .stop("cancelled") },
             failPermissionClick: { .failure($0) },
@@ -2333,6 +2334,7 @@ final class TurnPipelineTests {
             permissions: &permissions,
             approvalClick: &approvalClick,
             convergenceTimeout: 12.0,
+            allowConvergenceTimeout: 12.0,
             finishClientCancel: { .stop("cancelled") },
             finishPermissionCancel: { .stop("cancelled") },
             failPermissionClick: { .failure($0) },
@@ -2734,6 +2736,7 @@ final class TurnPipelineTests {
             "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0",
             "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
             "GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT": convergenceTimeout,
+            "GEMINI_TASK_ACP_ALLOW_PERMISSION_CONVERGENCE_TIMEOUT": convergenceTimeout,
         ]) {
             let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
             let server = AcpSessionServer(

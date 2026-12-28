@@ -24,6 +24,8 @@ protocol AgentDriver: AnyObject {
     func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult
     /// Lightweight post-click AX probe (card state, real AX stop button, unexpected secondary dialog).
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe?
+    /// Read-only post-click probe: never presses Cancel on unexpected secondary dialogs.
+    func probePostClickStateReadOnly(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe?
     func stopConversation(chatUUID: String) -> Bool
     /// Automatic failure handling must never navigate to a different conversation.
     func stopSelectedConversation(chatUUID: String) -> Bool
@@ -187,6 +189,11 @@ extension AgentDriver {
     }
     func lastImageExportLogFields() -> String { "" }
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
+        _ = chatUUID
+        _ = expected
+        return nil
+    }
+    func probePostClickStateReadOnly(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
         _ = chatUUID
         _ = expected
         return nil

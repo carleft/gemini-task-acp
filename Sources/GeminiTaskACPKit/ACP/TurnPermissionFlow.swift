@@ -12,6 +12,7 @@ struct TurnPermissionFlow {
     private let turnLog: TurnLog
     private let recorder: TurnTraceRecorder
     private let probePostClick: ((String, ApprovalRequest) -> PostClickAXProbe?)?
+    private let probePostClickReadOnly: ((String, ApprovalRequest) -> PostClickAXProbe?)?
 
     static func isNonRetryableReason(_ reason: String) -> Bool {
         reason == "host-level-deny-blind-id-blocked" || reason == "host-level-allow-blocked"
@@ -22,13 +23,15 @@ struct TurnPermissionFlow {
         transport: AcpTransport,
         turnLog: TurnLog,
         recorder: TurnTraceRecorder,
-        probePostClick: ((String, ApprovalRequest) -> PostClickAXProbe?)? = nil
+        probePostClick: ((String, ApprovalRequest) -> PostClickAXProbe?)? = nil,
+        probePostClickReadOnly: ((String, ApprovalRequest) -> PostClickAXProbe?)? = nil
     ) {
         self.driver = driver
         self.transport = transport
         self.turnLog = turnLog
         self.recorder = recorder
         self.probePostClick = probePostClick
+        self.probePostClickReadOnly = probePostClickReadOnly
     }
 
     func requestPermission(
@@ -153,6 +156,7 @@ struct TurnPermissionFlow {
         permissions: inout PermissionGate,
         approvalClick: inout ApprovalClickCoordinator,
         convergenceTimeout: TimeInterval = RuntimeConfig.defaultPermissionConvergenceTimeout,
+        allowConvergenceTimeout: TimeInterval = RuntimeConfig.defaultAllowPermissionConvergenceTimeout,
         fastSettleCalmPeriod: TimeInterval = PostClickConvergence.defaultFastSettleCalmPeriod,
         locale: AppLocale = L10n.current,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
@@ -259,6 +263,10 @@ struct TurnPermissionFlow {
             }
         } else {
             if var convergence = approvalClick.convergence, convergence.matches(approval) {
+                let effectiveTimeout = convergence.effectiveConvergenceTimeout(
+                    convergenceTimeout: convergenceTimeout,
+                    allowConvergenceTimeout: allowConvergenceTimeout
+                )
                 if convergence.hasNewReplyText(currentMarkdown: sample.markdown) {
                     // Never clear convergence while sample.approval is still active:
                     // Gemini may append a short hint on the same row and then stall.
@@ -269,14 +277,38 @@ struct TurnPermissionFlow {
                     convergence.hasObservedNewReply = true
                     convergence.declinedOrGoneSince = nil
                     approvalClick.convergence = convergence
-                    if convergence.isTotalCapExceeded(at: pollNow, timeout: convergenceTimeout) {
-                        approvalClick.clearConvergence()
-                        return .finish(finishConvergenceTimeout(convergence))
+                    if convergence.isTotalCapExceeded(at: pollNow, timeout: effectiveTimeout) {
+                        return finalizeNonHostConvergenceTimeout(
+                            convergence: &convergence,
+                            approval: approval,
+                            chatUUID: chatUUID,
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            pollNow: pollNow,
+                            effectiveTimeout: effectiveTimeout,
+                            turnDeadline: turnDeadline,
+                            control: control,
+                            approvalClick: &approvalClick,
+                            finishClientCancel: finishClientCancel,
+                            finishConvergenceTimeout: finishConvergenceTimeout
+                        )
                     }
                     return .continueLoop(skipDriverPollWait: false)
                 }
                 if convergence.isHostLevelDeny {
-                    if let probe = probePostClick?(chatUUID, approval) {
+                    if control.isCancelled() {
+                        approvalClick.clearConvergence()
+                        return .finish(finishClientCancel())
+                    }
+                    let probeResult = probePostClick?(chatUUID, approval)
+                    if control.isCancelled() {
+                        approvalClick.clearConvergence()
+                        return .finish(finishClientCancel())
+                    }
+                    if turnDeadline.map({ Date() >= $0 }) == true {
+                        return .continueLoop(skipDriverPollWait: true)
+                    }
+                    if let probe = probeResult {
                         let prevCard = convergence.lastPostClickCardState
                         let prevStop = convergence.lastPostClickStopAX
                         let prevObservedSecondary = convergence.lastObservedProbeSecondaryOutcome ?? .none
@@ -300,9 +332,30 @@ struct TurnPermissionFlow {
                         approvalClick.convergence = convergence
                     }
                 }
-                if convergence.isTimedOut(at: pollNow, timeout: convergenceTimeout) {
-                    approvalClick.clearConvergence()
-                    return .finish(finishConvergenceTimeout(convergence))
+                if convergence.isTimedOut(at: pollNow, timeout: effectiveTimeout) {
+                    if convergence.isHostLevelDeny {
+                        convergence.resolvedSettleMode = convergence.settleModeToken(
+                            at: pollNow,
+                            timeout: effectiveTimeout
+                        )
+                        approvalClick.convergence = convergence
+                        approvalClick.clearConvergence()
+                        return .finish(finishConvergenceTimeout(convergence))
+                    }
+                    return finalizeNonHostConvergenceTimeout(
+                        convergence: &convergence,
+                        approval: approval,
+                        chatUUID: chatUUID,
+                        turnId: turnId,
+                        obsSeq: obsSeq,
+                        pollNow: pollNow,
+                        effectiveTimeout: effectiveTimeout,
+                        turnDeadline: turnDeadline,
+                        control: control,
+                        approvalClick: &approvalClick,
+                        finishClientCancel: finishClientCancel,
+                        finishConvergenceTimeout: finishConvergenceTimeout
+                    )
                 }
                 return .continueLoop(skipDriverPollWait: false)
             }
@@ -373,6 +426,59 @@ struct TurnPermissionFlow {
             }
         }
         return .continueLoop(skipDriverPollWait: skipDriverPollWait)
+    }
+
+    private func finalizeNonHostConvergenceTimeout(
+        convergence: inout PostClickConvergence,
+        approval: ApprovalRequest,
+        chatUUID: String,
+        turnId: String,
+        obsSeq: Int,
+        pollNow: TimeInterval,
+        effectiveTimeout: TimeInterval,
+        turnDeadline: Date?,
+        control: TurnControl,
+        approvalClick: inout ApprovalClickCoordinator,
+        finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        finishConvergenceTimeout: (PostClickConvergence) -> TurnExecutor.TurnOutcome
+    ) -> TurnPermissionStepResult {
+        convergence.resolvedSettleMode = convergence.settleModeToken(at: pollNow, timeout: effectiveTimeout)
+        approvalClick.convergence = convergence
+        if control.isCancelled() {
+            approvalClick.clearConvergence()
+            return .finish(finishClientCancel())
+        }
+        let probeResult = probePostClickReadOnly?(chatUUID, approval)
+        if control.isCancelled() {
+            approvalClick.clearConvergence()
+            return .finish(finishClientCancel())
+        }
+        if turnDeadline.map({ Date() >= $0 }) == true {
+            return .continueLoop(skipDriverPollWait: true)
+        }
+        if let probe = probeResult {
+            let prevCard = convergence.lastPostClickCardState
+            let prevStop = convergence.lastPostClickStopAX
+            let prevObservedSecondary = convergence.lastObservedProbeSecondaryOutcome ?? .none
+            convergence.lastPostClickCardState = probe.cardState
+            convergence.lastPostClickStopAX = probe.stopVisibleAX
+            convergence.lastObservedProbeSecondaryOutcome = probe.secondaryDialogOutcome
+            approvalClick.convergence = convergence
+            if prevCard != probe.cardState || prevStop != probe.stopVisibleAX || prevObservedSecondary != probe.secondaryDialogOutcome {
+                recorder.logPostClickProbe(probe: probe, turnId: turnId, obsSeq: obsSeq)
+            }
+        } else if probePostClickReadOnly != nil {
+            turnLog.layer(
+                "ax",
+                turnId: turnId,
+                obsSeq: obsSeq,
+                event: "post_click_probe",
+                fields: "probe=unavailable"
+            )
+        }
+        let finished = convergence
+        approvalClick.clearConvergence()
+        return .finish(finishConvergenceTimeout(finished))
     }
 
     private func applyPermissionClick(
@@ -470,7 +576,7 @@ struct TurnPermissionFlow {
             reasonCode = "requires-user-consent"
             failureDetail = L10n.acpSecondaryDialogCancelledDetail(locale: locale)
             noticeText = L10n.acpSecondaryDialogCancelledNotice(locale: locale)
-        case .none, .pressedFolderSheet:
+        case .pressedFolderSheet, .none:
             if isHostDeny {
                 if approval.actionSemantics == .connectExternalApp {
                     reasonCode = "app-connection-required"

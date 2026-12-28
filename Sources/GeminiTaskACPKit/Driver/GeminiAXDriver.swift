@@ -242,7 +242,14 @@ final class LiveGeminiAXDriver: AgentDriver {
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
         let timeout = min(1.5, RuntimeConfig.axLockTimeout())
         return tryWithAXLock(op: "probePostClickState", timeout: timeout) {
-            probePostClickStateImpl(chatUUID: chatUUID, expected: expected)
+            probePostClickStateImpl(chatUUID: chatUUID, expected: expected, allowDefensiveCancel: true)
+        } ?? nil
+    }
+
+    func probePostClickStateReadOnly(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
+        let timeout = min(1.5, RuntimeConfig.axLockTimeout())
+        return tryWithAXLock(op: "probePostClickStateReadOnly", timeout: timeout) {
+            probePostClickStateImpl(chatUUID: chatUUID, expected: expected, allowDefensiveCancel: false)
         } ?? nil
     }
 

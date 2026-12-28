@@ -91,6 +91,8 @@ struct PostClickConvergence: Equatable {
     /// Latest observed probe outcome (sticky audit field above is kept separately).
     var lastObservedProbeSecondaryOutcome: SecondaryDialogOutcome? = nil
     var fastSettled: Bool = false
+    /// Frozen at timeout finish so a slow probe cannot relabel settle mode across the cap boundary.
+    var resolvedSettleMode: String? = nil
 
     init(
         dedupKey: String,
@@ -109,7 +111,8 @@ struct PostClickConvergence: Equatable {
         lastPostClickStopAX: Bool? = nil,
         lastSecondaryOutcome: SecondaryDialogOutcome? = nil,
         lastObservedProbeSecondaryOutcome: SecondaryDialogOutcome? = nil,
-        fastSettled: Bool = false
+        fastSettled: Bool = false,
+        resolvedSettleMode: String? = nil
     ) {
         self.dedupKey = dedupKey
         self.clickedAt = clickedAt
@@ -128,6 +131,7 @@ struct PostClickConvergence: Equatable {
         self.lastSecondaryOutcome = lastSecondaryOutcome
         self.lastObservedProbeSecondaryOutcome = lastObservedProbeSecondaryOutcome
         self.fastSettled = fastSettled
+        self.resolvedSettleMode = resolvedSettleMode
     }
 
     func matches(_ approval: ApprovalRequest) -> Bool {
@@ -212,6 +216,24 @@ struct PostClickConvergence: Equatable {
 
     func isTimedOut(at now: TimeInterval, timeout: TimeInterval) -> Bool {
         (now - clickedAt >= timeout) || isTotalCapExceeded(at: now, timeout: timeout)
+    }
+
+    func effectiveConvergenceTimeout(
+        convergenceTimeout: TimeInterval,
+        allowConvergenceTimeout: TimeInterval
+    ) -> TimeInterval {
+        if isHostLevelDeny { return convergenceTimeout }
+        guard let lastSecondaryOutcome else {
+            return allowConvergenceTimeout
+        }
+        switch lastSecondaryOutcome {
+        case .defensiveCancelledUnexpectedDialog,
+             .unexpectedDialogCancelNotFound,
+             .unexpectedDialogUntouched:
+            return convergenceTimeout
+        case .pressedFolderSheet, .none:
+            return allowConvergenceTimeout
+        }
     }
 }
 
