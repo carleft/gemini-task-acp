@@ -7,10 +7,10 @@
 ## 1. 安装
 
 ```sh
-npm i -g gemini-task-acp
+npm i -g gemini-task-acp@latest
 ```
 
-推荐全局安装；仅在无法使用全局安装时才回退到 `npx`（详见下方）。
+推荐全局安装（升级到最新版本也用同一条命令）；仅在无法使用全局安装时才回退到 `npx`（详见下方）。
 
 <details>
 <summary><code>npx</code> 回退与钥匙串授权</summary>
@@ -36,7 +36,7 @@ gemini-task-acp setup
 
 在交互式终端中运行且本次 setup 会启动或重启 Provider 时，`setup` 还会为 T3 启动器写入一次性的辅助功能请求；由 T3 启动的 Provider 会消费该请求，并以 T3 自己的责任进程身份向 macOS 请求辅助功能弹窗。详见[首次授权并验证](#3-首次授权并验证)。
 
-ACP v1 没有「有更新可用」的推送通知，因此用 `npm update -g gemini-task-acp` 升级后，请重新运行 `gemini-task-acp setup`（或在 T3 中切换/重启该 Provider），让 T3 加载新二进制并读取更新后的版本。
+ACP v1 没有「有更新可用」的推送通知，因此用 `npm i -g gemini-task-acp@latest` 升级后，请重新运行 `gemini-task-acp setup`（或在 T3 中切换/重启该 Provider），让 T3 加载新二进制并读取更新后的版本。
 
 </details>
 
@@ -77,7 +77,10 @@ ACP v1 没有「有更新可用」的推送通知，因此用 `npm update -g gem
 
 </details>
 
-**保留 Gemini 名称和图标（可选）。** 若要复用 T3 Code 的 **Gemini CLI** 注册项，请将可执行文件设为 `which gemini-task-acp` 输出的绝对路径。若 T3 Code 自动追加 `--acp`，额外参数留空即可。仅兼容 `--acp` 这一个启动参数，启动的 ACP stdio 服务与无参数时相同。默认 `setup` 和 **本地 ACP 命令** 配置无需调整。
+<a id="keep-gemini-icon"></a>
+### 保留 Gemini 名称和图标（可选）
+
+若要复用 T3 Code 的 **Gemini CLI** 注册项，请将可执行文件设为 `which gemini-task-acp` 输出的绝对路径。若 T3 Code 自动追加 `--acp`，额外参数留空即可。仅兼容 `--acp` 这一个启动参数，启动的 ACP stdio 服务与无参数时相同。默认 `setup` 和 **本地 ACP 命令** 配置无需调整。
 
 ## 3. 首次授权并验证
 
@@ -91,7 +94,7 @@ ACP v1 没有「有更新可用」的推送通知，因此用 `npm update -g gem
    - 如果没有出现弹窗，可能存在过期或不匹配的 **T3** / `t3` 辅助功能条目（例如来自之前 ad-hoc 签名的构建或官方 T3）。请退出 T3，打开 **系统设置 → 隐私与安全性 → 辅助功能**，用减号删除旧的 T3/`t3` 条目（这可能影响官方 T3 的既有授权），重新启动 T3，然后重新运行 `gemini-task-acp setup`，再启用新的 T3 条目。若没有 T3 条目，可用加号添加启动器路径，或等待下一次 T3 启动时投递的请求。
    - `setup` **从不**重置 TCC；如需清理旧记录，请按上述步骤在系统设置中手动移除。
    - `gemini-task-acp doctor` 在你的终端中运行，因此其 `accessibilityTrusted` 字段只反映终端/shell 进程的辅助功能范围，不代表 T3 的 Provider。请以 `setup` 的辅助功能指引判断 T3 启动器的授权状态。
-   - `setup` 的输出包含只读的启动器签名摘要（identifier、team ID 或 `ad-hoc`、短 CDHash；绝不输出证书颁发机构名称）。ad-hoc 签名的自定义 T3 启动器在每次重新构建/更新后代码身份都会改变，可能导致授权失效。如需稳定授权，请使用固定的 Apple Development 身份和唯一稳定的 identifier 为外部自定义 T3 启动器签名；参见 [CONTRIBUTING.md](https://github.com/carleft/gemini-task-acp/blob/main/CONTRIBUTING.md#local-code-signing-reducing-keychain-prompts-on-rebuild)。本仓库自身的签名只影响钥匙串弹窗，不影响辅助功能。
+   - `setup` 的输出包含只读的启动器签名摘要（identifier、team ID 或 `ad-hoc`、短 CDHash；绝不输出证书颁发机构名称）。ad-hoc 签名的自定义 T3 启动器在每次重新构建/更新后代码身份都会改变，可能导致授权失效。如需稳定授权，请使用固定的 Apple Development 身份和唯一稳定的 identifier 为外部自定义 T3 启动器签名；参见 [CONTRIBUTING.md](../CONTRIBUTING.md#local-code-signing-reducing-keychain-prompts-on-rebuild)。本仓库自身的签名只影响钥匙串弹窗，不影响辅助功能。
 2. **钥匙串：** 在交互式终端中，`gemini-task-acp setup` 会请求访问钥匙串条目 `Gemini Keys`（macOS 弹窗标题为 `Gemini Safe Storage`）。请使用登录密码或触控 ID 验证，并选择 **「始终允许」**。若授权被拒绝、失败或超时，请在交互式终端重新运行 `gemini-task-acp setup`。
 3. **验证：**
    ```sh
@@ -116,3 +119,12 @@ Zed、Neovim 与 JetBrains 使用同一个 `gemini-task-acp` 命令。在 Zed �
 ```
 
 非 T3 客户端会自动使用 `GenericClientAdapter`。
+
+<a id="more-troubleshooting"></a>
+## 5. 其他排查
+
+- **回复卡住或为空：** 查看 `~/.config/gemini-task-acp/last-turn.log`（仅元数据）并运行 `gemini-task-acp doctor`；若钥匙串未授权，请在交互式终端重新运行 `gemini-task-acp setup`。提交 Issue 时，维护者可通过 `gemini-task-acp bugreport` 收集脱敏诊断包。
+- **自定义 T3 重新构建/更新后丢失辅助功能授权：** ad-hoc 签名的启动器会改变代码身份并使授权失效。请使用固定的 Apple Development 身份和唯一稳定的 identifier 为外部自定义 T3 启动器签名；参见 [CONTRIBUTING.md](../CONTRIBUTING.md#local-code-signing-reducing-keychain-prompts-on-rebuild)。
+- **锁屏、显示器休眠或未登录：** 解锁 Mac，保持显示器唤醒或在 [`configuration.md`](configuration.md) 中检查 `auto-wake`，并打开、登录 `Gemini.app`；运行 `gemini-task-acp doctor --json`。
+- **`Gemini.app` 界面语言不受支持：** 内置 AX 控件词表仅覆盖英文与简体中文（`zh-Hans`）。若使用其他界面语言，可仅对 `Gemini.app` 切换为英文：`defaults write com.google.GeminiMacOS AppleLanguages -array en`，随后重启 `Gemini.app`。
+- **下载归档触发 Gatekeeper 警告：** 优先通过 `npm i -g gemini-task-acp@latest` 安装，避免使用浏览器下载的未公证归档。

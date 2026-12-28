@@ -2,7 +2,7 @@
 
 `gemini-task-acp` works out of the box with sensible defaults. You can persist the 2 public settings via `gemini-task-acp config` or override them with environment variables (empty strings are treated as unset).
 
-For a quick overview, see the [Commands and common configuration](../README.md#commands-and-common-configuration) section in `README.md`.
+For a quick overview, see the [Commands](../README.md#commands-and-common-configuration) section in `README.md`.
 
 ## Persistent Config (`config.json`)
 
