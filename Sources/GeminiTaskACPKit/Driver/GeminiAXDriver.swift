@@ -38,6 +38,9 @@ final class LiveGeminiAXDriver: AgentDriver {
     var healthTracker = AXHealthTracker()
     var lastImageExportDiagnostics = ""
     var lastSubmitDiagnosticsValue: SubmitDiagnostics?
+    var pendingDeleteBatchFocusSnapshot: FocusSnapshot?
+    var pendingDeleteBatchGeminiPID: pid_t = 0
+    var pendingDeleteBatchSidebarWasCollapsed = false
     private let preClickDialogsLock = NSLock()
     private var preClickDialogsByChat: [String: [AXUIElement]] = [:]
 

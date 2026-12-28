@@ -1,5 +1,22 @@
 import Foundation
 
+enum DeleteConversationOutcome: Equatable {
+    case deleted
+    case alreadyDeleted
+    case skipped
+    case transientFailure(reason: String)
+    case permanentFailure(reason: String)
+
+    var isSuccess: Bool {
+        switch self {
+        case .deleted, .alreadyDeleted:
+            return true
+        case .skipped, .transientFailure, .permanentFailure:
+            return false
+        }
+    }
+}
+
 protocol AgentDriver: AnyObject {
     var pollInterval: TimeInterval { get }
     var fastPollInterval: TimeInterval { get }
@@ -40,6 +57,15 @@ protocol AgentDriver: AnyObject {
     func releaseSession(chatUUID: String)
     /// Deletes a conversation in Gemini.app and verifies removal from the read-only DB.
     func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool
+    /// Detailed variant supporting batch restore deferral and under-lock re-verification.
+    func deleteConversationDetailed(
+        chatUUID: String,
+        timeout: TimeInterval,
+        deferRestore: Bool,
+        shouldProceed: (() -> Bool)?
+    ) -> DeleteConversationOutcome
+    /// Restores any sidebar/focus state deferred across a batch of `deleteConversationDetailed` calls.
+    func finishDeleteBatch()
     /// Copies a generated image out of Gemini.app through the AX `Copy image` action.
     func exportGeneratedImage(
         chatUUID: String,
@@ -154,6 +180,19 @@ extension AgentDriver {
         _ = timeout
         return false
     }
+    func deleteConversationDetailed(
+        chatUUID: String,
+        timeout: TimeInterval,
+        deferRestore: Bool,
+        shouldProceed: (() -> Bool)?
+    ) -> DeleteConversationOutcome {
+        _ = deferRestore
+        if shouldProceed?() == false {
+            return .skipped
+        }
+        return deleteConversation(chatUUID: chatUUID, timeout: timeout) ? .deleted : .transientFailure(reason: "delete_failed")
+    }
+    func finishDeleteBatch() {}
     func exportGeneratedImage(
         chatUUID: String,
         image: DecodedGeneratedImage,
