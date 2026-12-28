@@ -1386,7 +1386,11 @@ final class TurnPipelineTests {
         let log = TurnLog(environment: [:], directory: logDir)
         let recorder = TurnTraceRecorder(turnLog: log)
         let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
-        let driver = HostConsentScriptDriver(approval: approval, approvalPolls: .max)
+        let driver = HostConsentScriptDriver(
+            approval: approval,
+            approvalPolls: .max,
+            markdownAfterFirstPoll: "Gemini declined inline."
+        )
         let transport = RecordingPermissionTransport()
         let flow = TurnPermissionFlow(driver: driver, transport: transport, turnLog: log, recorder: recorder)
 
@@ -1436,6 +1440,7 @@ final class TurnPipelineTests {
         var updatedSample = firstSample
         updatedSample.markdown = "Gemini declined inline."
         updatedSample.byteSize = updatedSample.markdown.count
+        _ = driver.observation(chatUUID: "c-b1")
         let step2 = flow.handleApprovalPoll(
             approval: approval,
             sample: updatedSample,

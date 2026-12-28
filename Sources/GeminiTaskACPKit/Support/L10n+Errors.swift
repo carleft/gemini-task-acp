@@ -241,6 +241,7 @@ extension L10n {
             "Window unavailable": "窗口不可用",
             "Main window disappeared during the operation": "主窗口在操作过程中消失了",
             "macOS is locked; WindowServer will not expose the main window to Accessibility.": "macOS 正在锁屏，WindowServer 不会把主窗口交给辅助功能。",
+            "macOS screen stayed locked while applying the permission decision; unlock your Mac and retry or handle it in Gemini.app": "应用权限决定时 macOS 仍处于锁屏状态；请解锁 Mac 后重试，或在 Gemini.app 中手动处理。",
             "The display is asleep; the main window is temporarily unreadable.": "显示器正在休眠，主窗口暂时不可读。",
 
             // Composer & send

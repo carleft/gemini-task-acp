@@ -496,15 +496,19 @@ final class TurnExecutor {
                             timeout: effectiveTimeout
                         )
                         if convergence.hasObservedNewReply {
-                            if sample.stopVisible {
-                                _ = driver.stopConversation(chatUUID: chatUUID)
+                            let stopRequested = sample.stopVisible && !convergence.fastSettled
+                            let stopResultToken: String
+                            if stopRequested {
+                                stopResultToken = driver.stopSelectedConversation(chatUUID: chatUUID) ? "1" : "0"
+                            } else {
+                                stopResultToken = "-"
                             }
                             turnLog.layer(
                                 "engine",
                                 turnId: turnId,
                                 obsSeq: obsSeq,
                                 event: "consent_convergence_reply_settled",
-                                fields: "reason=\(convergence.reasonCode) actionField=\(convergence.allowActionField.map(String.init) ?? "none") semantics=\(convergence.semantics) comp=\(sample.dbCompletion.label) postClickCard=\(postClickCardToken) postClickStopAX=\(postClickStopToken) secondary=\(secondaryToken) probeSecondary=\(probeSecondaryToken) settleMode=\(settleModeToken)"
+                                fields: "reason=\(convergence.reasonCode) actionField=\(convergence.allowActionField.map(String.init) ?? "none") semantics=\(convergence.semantics) comp=\(sample.dbCompletion.label) postClickCard=\(postClickCardToken) postClickStopAX=\(postClickStopToken) secondary=\(secondaryToken) probeSecondary=\(probeSecondaryToken) settleMode=\(settleModeToken) stopRequested=\(stopRequested ? 1 : 0) stopResult=\(stopResultToken)"
                             )
                             trace.recordEngineEvent(event: "consent_convergence_reply_settled", obsSeq: obsSeq, reason: convergence.reasonCode)
                             dispatch(
@@ -538,13 +542,19 @@ final class TurnExecutor {
                                 counters: counters
                             )
                         }
-                        _ = driver.stopConversation(chatUUID: chatUUID)
+                        let stopRequested = !convergence.fastSettled
+                        let stopResultToken: String
+                        if stopRequested {
+                            stopResultToken = driver.stopSelectedConversation(chatUUID: chatUUID) ? "1" : "0"
+                        } else {
+                            stopResultToken = "-"
+                        }
                         turnLog.layer(
                             "engine",
                             turnId: turnId,
                             obsSeq: obsSeq,
                             event: "consent_convergence_timeout",
-                            fields: "reason=\(convergence.reasonCode) actionField=\(convergence.allowActionField.map(String.init) ?? "none") semantics=\(convergence.semantics) postClickCard=\(postClickCardToken) postClickStopAX=\(postClickStopToken) secondary=\(secondaryToken) probeSecondary=\(probeSecondaryToken) settleMode=\(settleModeToken)"
+                            fields: "reason=\(convergence.reasonCode) actionField=\(convergence.allowActionField.map(String.init) ?? "none") semantics=\(convergence.semantics) postClickCard=\(postClickCardToken) postClickStopAX=\(postClickStopToken) secondary=\(secondaryToken) probeSecondary=\(probeSecondaryToken) settleMode=\(settleModeToken) stopRequested=\(stopRequested ? 1 : 0) stopResult=\(stopResultToken)"
                         )
                         trace.recordEngineEvent(event: "consent_convergence_timeout", obsSeq: obsSeq, reason: convergence.reasonCode)
                         dispatch(
@@ -752,7 +762,9 @@ final class TurnExecutor {
             )
         }
         if let deadline, Date() >= deadline { stall = nil }
-        let stopped = driver.stopSelectedConversation(chatUUID: chatUUID)
+        let skipStopForNoUserRow = stall == nil
+            && (lastSample.dbDiagnostic == "no-user-row" || lastSample.dbDiagnostic == "no-user-row-timeout")
+        let stopped = skipStopForNoUserRow ? false : driver.stopSelectedConversation(chatUUID: chatUUID)
         let reason = stall == nil ? "timeout" : "post_assistant_stall"
         var fields = "because=\(reason)"
         if let stall {

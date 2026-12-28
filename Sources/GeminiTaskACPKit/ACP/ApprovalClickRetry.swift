@@ -93,6 +93,9 @@ struct PostClickConvergence: Equatable {
     var fastSettled: Bool = false
     /// Frozen at timeout finish so a slow probe cannot relabel settle mode across the cap boundary.
     var resolvedSettleMode: String? = nil
+    var lastActivityBlockCount: Int = 0
+    var lastRemyStatusLineCount: Int = 0
+    var lastToolCallCount: Int = 0
 
     init(
         dedupKey: String,
@@ -112,7 +115,10 @@ struct PostClickConvergence: Equatable {
         lastSecondaryOutcome: SecondaryDialogOutcome? = nil,
         lastObservedProbeSecondaryOutcome: SecondaryDialogOutcome? = nil,
         fastSettled: Bool = false,
-        resolvedSettleMode: String? = nil
+        resolvedSettleMode: String? = nil,
+        lastActivityBlockCount: Int = 0,
+        lastRemyStatusLineCount: Int = 0,
+        lastToolCallCount: Int = 0
     ) {
         self.dedupKey = dedupKey
         self.clickedAt = clickedAt
@@ -132,6 +138,31 @@ struct PostClickConvergence: Equatable {
         self.lastObservedProbeSecondaryOutcome = lastObservedProbeSecondaryOutcome
         self.fastSettled = fastSettled
         self.resolvedSettleMode = resolvedSettleMode
+        self.lastActivityBlockCount = lastActivityBlockCount
+        self.lastRemyStatusLineCount = lastRemyStatusLineCount
+        self.lastToolCallCount = lastToolCallCount
+    }
+
+    mutating func recordMaterialActivityProgress(sample: TurnObservation, at now: TimeInterval) -> Bool {
+        if isHostLevelDeny { return false }
+        if let outcome = lastSecondaryOutcome {
+            switch outcome {
+            case .pressedFolderSheet, .none:
+                break
+            default:
+                return false
+            }
+        }
+        let activityGrew = sample.activityBlockCount > lastActivityBlockCount
+            || sample.remyStatusLines.count > lastRemyStatusLineCount
+            || sample.remyToolCalls.count > lastToolCallCount
+        guard activityGrew else { return false }
+        lastActivityBlockCount = max(lastActivityBlockCount, sample.activityBlockCount)
+        lastRemyStatusLineCount = max(lastRemyStatusLineCount, sample.remyStatusLines.count)
+        lastToolCallCount = max(lastToolCallCount, sample.remyToolCalls.count)
+        clickedAt = now
+        declinedOrGoneSince = nil
+        return true
     }
 
     func matches(_ approval: ApprovalRequest) -> Bool {
@@ -242,6 +273,7 @@ struct ApprovalClickCoordinator {
     var retry: ApprovalClickRetryTracker?
     var convergence: PostClickConvergence?
     var lastFailureReason: String?
+    var screenLockWaitedSeconds: TimeInterval = 0
     let policy: ApprovalClickRetryPolicy
 
     init(
@@ -259,6 +291,7 @@ struct ApprovalClickCoordinator {
     mutating func clearRetry() {
         retry = nil
         lastFailureReason = nil
+        screenLockWaitedSeconds = 0
     }
 
     mutating func clearConvergence() {
@@ -268,18 +301,21 @@ struct ApprovalClickCoordinator {
     mutating func beginConvergence(_ state: PostClickConvergence) {
         retry = nil
         lastFailureReason = nil
+        screenLockWaitedSeconds = 0
         convergence = state
     }
 
     mutating func recordSuccessfulClick() {
         retry = nil
         lastFailureReason = nil
+        screenLockWaitedSeconds = 0
     }
 
     mutating func recordNonRetryableFailure(reason: String) {
         retry = nil
         convergence = nil
         lastFailureReason = reason
+        screenLockWaitedSeconds = 0
     }
 
     mutating func recordFirstClickFailure(
