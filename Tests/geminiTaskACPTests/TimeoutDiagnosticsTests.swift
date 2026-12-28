@@ -14,6 +14,14 @@ final class TimeoutDiagnosticsTests {
         testTotalCapReadOnlyProbeFreezesSettleModeAndProbeSecondary()
         testSecondaryDistinctFromProbeSecondary()
         try testNoUserRowTimeoutTurnLogFields()
+        testSendConfirmSignalEvaluatorPrecedence()
+        try testTurnSubmissionCoordinatorSuccessLogsConfirmBinding()
+        try testSubmitFailureStageLogsErrKindWithoutLeakingMessage()
+        testStagedDriverErrorL10nPreservesAxErrAndChatUUID()
+        testNoUserRowTimeoutDiagnosticsClassifyRecentUser()
+        testNoUserRowTimeoutSnapshotInvariantDiscardsControlsWhenNotMatch()
+        try testNoUserRowTimeoutProbeLogsFields()
+        try testNoUserRowTimeoutCancelDuringProbeFinishesClientCancel()
     }
 
     func testRuntimeErrorKindLogTokenOmitsAssociatedValues() {
@@ -585,6 +593,385 @@ final class TimeoutDiagnosticsTests {
         XCTAssertTrue(line.contains("timeoutSec="), line)
         XCTAssertTrue(line.contains("waitMs="), line)
         XCTAssertFalse(line.contains("stop="), line)
+        XCTAssertTrue(line.contains("probe=unavailable"), line)
+        XCTAssertTrue(line.contains("selected=unknown"), line)
+        XCTAssertTrue(line.contains("recentUser=unknown"), line)
+    }
+
+    func testSendConfirmSignalEvaluatorPrecedence() {
+        let base = (
+            hasText: true,
+            hasAttachments: false,
+            attachmentChipsDropped: false,
+            composerStatus: SendConfirmSignalEvaluator.ComposerStatus.nonEmpty,
+            sendButtonDisabled: false
+        )
+        XCTAssertEqual(
+            SendConfirmSignalEvaluator.evaluate(
+                stopButtonVisible: true,
+                dbNewUserRowConfirmed: true,
+                hasText: base.hasText,
+                hasAttachments: base.hasAttachments,
+                attachmentChipsDropped: base.attachmentChipsDropped,
+                composerStatus: base.composerStatus,
+                sendButtonDisabled: base.sendButtonDisabled
+            ),
+            .stopAX
+        )
+        XCTAssertEqual(
+            SendConfirmSignalEvaluator.evaluate(
+                stopButtonVisible: false,
+                dbNewUserRowConfirmed: true,
+                hasText: base.hasText,
+                hasAttachments: base.hasAttachments,
+                attachmentChipsDropped: base.attachmentChipsDropped,
+                composerStatus: base.composerStatus,
+                sendButtonDisabled: base.sendButtonDisabled
+            ),
+            .dbUser
+        )
+        XCTAssertEqual(
+            SendConfirmSignalEvaluator.evaluate(
+                stopButtonVisible: false,
+                dbNewUserRowConfirmed: false,
+                hasText: false,
+                hasAttachments: true,
+                attachmentChipsDropped: true,
+                composerStatus: .nonEmpty,
+                sendButtonDisabled: false
+            ),
+            .chipsDropped
+        )
+        XCTAssertEqual(
+            SendConfirmSignalEvaluator.evaluate(
+                stopButtonVisible: false,
+                dbNewUserRowConfirmed: false,
+                hasText: true,
+                hasAttachments: false,
+                attachmentChipsDropped: false,
+                composerStatus: .emptyAttachedVerified,
+                sendButtonDisabled: true
+            ),
+            .emptyAndDisabled
+        )
+        XCTAssertNil(
+            SendConfirmSignalEvaluator.evaluate(
+                stopButtonVisible: false,
+                dbNewUserRowConfirmed: false,
+                hasText: false,
+                hasAttachments: true,
+                attachmentChipsDropped: false,
+                composerStatus: .nonEmpty,
+                sendButtonDisabled: false
+            )
+        )
+    }
+
+    func testTurnSubmissionCoordinatorSuccessLogsConfirmBinding() throws {
+        final class SuccessDiagnosticsDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.01
+            let diagnostics: SubmitDiagnostics
+            init(diagnostics: SubmitDiagnostics) { self.diagnostics = diagnostics }
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { nil }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                _ = mountDir
+                _ = model
+                _ = prompt
+                return existingChatUUID.isEmpty ? "new-bound" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                _ = chatUUID
+                return TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                .success
+            }
+            func stopConversation(chatUUID: String) -> Bool { _ = chatUUID; return true }
+            func lastSubmitDiagnostics() -> SubmitDiagnostics? { diagnostics }
+        }
+
+        let cases: [(SubmitDiagnostics, String, String)] = [
+            (SubmitDiagnostics(confirm: .stopAX, binding: .existing), "confirm=stopAX", "binding=existing"),
+            (SubmitDiagnostics(confirm: .dbUser, binding: .newWithUser), "confirm=dbUser", "binding=newWithUser"),
+            (SubmitDiagnostics(confirm: .dbFallback, binding: .newWithoutUser), "confirm=dbFallback", "binding=newWithoutUser"),
+        ]
+        for (diag, confirmToken, bindingToken) in cases {
+            let dir = try makeTempDir("send-prompt-success-diag")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let logFile = dir.appendingPathComponent("turn.log").path
+            let turnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: dir.path)
+            let store = SessionStore(directory: dir, environment: [:])
+            let coordinator = TurnSubmissionCoordinator(
+                driver: SuccessDiagnosticsDriver(diagnostics: diag),
+                sessions: store,
+                turnLog: turnLog,
+                recorder: TurnTraceRecorder(turnLog: turnLog)
+            )
+            let now = Date().timeIntervalSince1970
+            let record = SessionRecord(
+                sessionId: "sess-\(diag.binding.rawValue)",
+                chatUUID: diag.binding == .existing ? "c1" : "",
+                cwd: "/tmp",
+                mountDir: nil,
+                model: "Pro",
+                title: "",
+                createdAt: now,
+                updatedAt: now,
+                turnCount: 0
+            )
+            XCTAssertEqual(store.upsert(record), .written)
+            let result = coordinator.submit(
+                host: TimeoutDiagnosticsNoopHost(),
+                record: record,
+                text: "hello",
+                control: TurnControl(),
+                adapter: GenericClientAdapter(),
+                attachments: [],
+                unhandledPromptBlocks: [],
+                environment: [:]
+            )
+            guard case .submitted = result else {
+                XCTFail("expected submitted for \(diag)")
+                continue
+            }
+            let content = try String(contentsOfFile: logFile, encoding: .utf8)
+            XCTAssertTrue(content.contains("send_prompt"), content)
+            XCTAssertTrue(content.contains(confirmToken), content)
+            XCTAssertTrue(content.contains(bindingToken), content)
+        }
+    }
+
+    func testSubmitFailureStageLogsErrKindWithoutLeakingMessage() throws {
+        let stages: [SubmitFailureStage] = [
+            .sidebarFocusFailed,
+            .selectionDrifted,
+            .composerWriteFailed,
+            .sendButtonUnavailable,
+            .sendClickFailed,
+        ]
+        for stage in stages {
+            let dir = try makeTempDir("send-prompt-stage-\(stage.rawValue)")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let logFile = dir.appendingPathComponent("turn.log").path
+            let turnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: dir.path)
+            let store = SessionStore(directory: dir, environment: [:])
+            final class StageFailDriver: AgentDriver {
+                let pollInterval: TimeInterval = 0.01
+                let stage: SubmitFailureStage
+                init(stage: SubmitFailureStage) { self.stage = stage }
+                func health() -> EnvironmentReport { EnvironmentReport() }
+                func currentModelName() -> String? { nil }
+                func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                    _ = existingChatUUID
+                    _ = mountDir
+                    _ = model
+                    _ = prompt
+                    throw DriverError(message: "SECRET_RAW_MESSAGE_SHOULD_NOT_LOG", stage: stage)
+                }
+                func observation(chatUUID: String) -> TurnObservation {
+                    _ = chatUUID
+                    return TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+                }
+                func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                    .success
+                }
+                func stopConversation(chatUUID: String) -> Bool { _ = chatUUID; return true }
+            }
+            let coordinator = TurnSubmissionCoordinator(
+                driver: StageFailDriver(stage: stage),
+                sessions: store,
+                turnLog: turnLog,
+                recorder: TurnTraceRecorder(turnLog: turnLog)
+            )
+            let now = Date().timeIntervalSince1970
+            let record = SessionRecord(
+                sessionId: "sess-\(stage.rawValue)",
+                chatUUID: "",
+                cwd: "/tmp",
+                mountDir: nil,
+                model: "Pro",
+                title: "",
+                createdAt: now,
+                updatedAt: now,
+                turnCount: 0
+            )
+            XCTAssertEqual(store.upsert(record), .written)
+            coordinator.submit(
+                host: TimeoutDiagnosticsNoopHost(),
+                record: record,
+                text: "hello",
+                control: TurnControl(),
+                adapter: GenericClientAdapter(),
+                attachments: [],
+                unhandledPromptBlocks: [],
+                environment: [:]
+            )
+            let content = try String(contentsOfFile: logFile, encoding: .utf8)
+            XCTAssertTrue(content.contains("errKind=\(stage.rawValue)"), content)
+            XCTAssertFalse(content.contains("SECRET_RAW_MESSAGE_SHOULD_NOT_LOG"), content)
+        }
+    }
+
+    func testStagedDriverErrorL10nPreservesAxErrAndChatUUID() {
+        let sidebar = DriverError(
+            message: "Failed to select conversation in sidebar (axErr=-25204)",
+            stage: .sidebarFocusFailed
+        )
+        let renderedSidebar = L10n.Errors.render(sidebar, locale: .zhHans)
+        XCTAssertTrue(renderedSidebar.contains("axErr="))
+
+        let notFound = DriverError(
+            message: "Conversation not found in sidebar: secret-chat-uuid",
+            stage: .sidebarChatNotFound
+        )
+        let renderedChat = L10n.Errors.render(notFound, locale: .zhHans)
+        XCTAssertTrue(renderedChat.contains("secret-chat-uuid"))
+    }
+
+    func testNoUserRowTimeoutDiagnosticsClassifyRecentUser() {
+        let boundChat = "bound-chat"
+        let otherChat = "other-chat"
+        let candidates: Set<String> = [boundChat]
+        let chats = [
+            NewUserMessageCandidate(chatUUID: boundChat, chatRowID: 1, messagePK: 10, createdTimestamp: 100),
+        ]
+        XCTAssertEqual(
+            NoUserRowTimeoutDiagnostics.classifyRecentUser(candidateIDs: candidates, chats: chats),
+            .bound
+        )
+        let otherOnly = [
+            NewUserMessageCandidate(chatUUID: otherChat, chatRowID: 2, messagePK: 11, createdTimestamp: 101),
+        ]
+        XCTAssertEqual(
+            NoUserRowTimeoutDiagnostics.classifyRecentUser(candidateIDs: candidates, chats: otherOnly),
+            .otherOnly
+        )
+        XCTAssertEqual(
+            NoUserRowTimeoutDiagnostics.classifyRecentUser(candidateIDs: candidates, chats: []),
+            .none
+        )
+    }
+
+    func testNoUserRowTimeoutSnapshotInvariantDiscardsControlsWhenNotMatch() {
+        let otherNil = NoUserRowTimeoutSnapshot(
+            selected: .other,
+            stopAX: nil,
+            sendEnabled: nil,
+            composer: nil,
+            recentUser: .none
+        )
+        XCTAssertTrue(NoUserRowTimeoutDiagnostics.controlsNilUnlessSelectedMatch(otherNil))
+        let otherWithControls = NoUserRowTimeoutSnapshot(
+            selected: .other,
+            stopAX: false,
+            sendEnabled: true,
+            composer: .nonempty,
+            recentUser: .none
+        )
+        XCTAssertFalse(NoUserRowTimeoutDiagnostics.controlsNilUnlessSelectedMatch(otherWithControls))
+        let match = NoUserRowTimeoutSnapshot(
+            selected: .match,
+            stopAX: false,
+            sendEnabled: true,
+            composer: .nonempty,
+            recentUser: .none
+        )
+        XCTAssertTrue(NoUserRowTimeoutDiagnostics.controlsNilUnlessSelectedMatch(match))
+    }
+
+    func testNoUserRowTimeoutProbeLogsFields() throws {
+        let snapshot = NoUserRowTimeoutSnapshot(
+            selected: .match,
+            stopAX: false,
+            sendEnabled: true,
+            composer: .nonempty,
+            recentUser: .none
+        )
+        let driver = NoUserRowTimeoutProbeScriptDriver(snapshot: snapshot)
+        let dir = try makeTempDir("no-user-row-probe-log")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logFile = dir.appendingPathComponent("turn.log").path
+        let turnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: dir.path)
+        let store = SessionStore(directory: dir, environment: [:])
+        let executor = TurnExecutor(
+            driver: driver,
+            sessions: store,
+            transport: RecordingTransport(),
+            turnLog: turnLog,
+            environmentOverride: [
+                "GEMINI_TASK_ACP_TURN_TIMEOUT": "30",
+                "GEMINI_TASK_ACP_LOG": logFile,
+                "GEMINI_TASK_ACP_ERROR_GRACE": "0",
+            ]
+        )
+        let now = Date().timeIntervalSince1970
+        let record = SessionRecord(
+            sessionId: "sess-nur-probe",
+            chatUUID: "c-nur",
+            cwd: "/tmp",
+            mountDir: "/tmp",
+            model: "Neon",
+            title: "",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0
+        )
+        XCTAssertEqual(store.upsert(record), .written)
+        _ = executor.runTurn(host: TimeoutDiagnosticsNoopHost(), record: record, text: "hi", control: TurnControl())
+        let content = try String(contentsOfFile: logFile, encoding: .utf8)
+        let line = content.split(separator: "\n").first { $0.contains("no_user_row_timeout") }.map(String.init)
+        XCTAssertNotNil(line, content)
+        XCTAssertTrue(line!.contains("selected=match"), line!)
+        XCTAssertTrue(line!.contains("stopAX=0"), line!)
+        XCTAssertTrue(line!.contains("sendEnabled=1"), line!)
+        XCTAssertTrue(line!.contains("composer=nonempty"), line!)
+        XCTAssertTrue(line!.contains("recentUser=none"), line!)
+    }
+
+    func testNoUserRowTimeoutCancelDuringProbeFinishesClientCancel() throws {
+        let control = TurnControl()
+        let driver = NoUserRowTimeoutCancelProbeDriver(onProbe: { control.cancel() })
+        let dir = try makeTempDir("no-user-row-probe-cancel")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logFile = dir.appendingPathComponent("turn.log").path
+        let turnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: dir.path)
+        let store = SessionStore(directory: dir, environment: [:])
+        let executor = TurnExecutor(
+            driver: driver,
+            sessions: store,
+            transport: RecordingTransport(),
+            turnLog: turnLog,
+            environmentOverride: [
+                "GEMINI_TASK_ACP_TURN_TIMEOUT": "30",
+                "GEMINI_TASK_ACP_LOG": logFile,
+                "GEMINI_TASK_ACP_ERROR_GRACE": "0",
+            ]
+        )
+        let now = Date().timeIntervalSince1970
+        let record = SessionRecord(
+            sessionId: "sess-nur-probe-cancel",
+            chatUUID: "c-nur",
+            cwd: "/tmp",
+            mountDir: "/tmp",
+            model: "Neon",
+            title: "",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0
+        )
+        XCTAssertEqual(store.upsert(record), .written)
+        let outcome = executor.runTurn(
+            host: TimeoutDiagnosticsNoopHost(),
+            record: record,
+            text: "hi",
+            control: control
+        )
+        XCTAssertEqual(outcome.stopReason, "cancelled")
+        XCTAssertNil(outcome.failure)
+        let content = try String(contentsOfFile: logFile, encoding: .utf8)
+        XCTAssertFalse(content.contains("no_user_row_timeout"), content)
+        XCTAssertTrue(content.contains("cancel because=client"), content)
     }
 
     // MARK: - Helpers
@@ -753,6 +1140,89 @@ private final class TimeoutDiagnosticsNoopHost: TurnExecutionHost {
     func beginTurnLifecycle(sessionId: String) {}
     func recordTurnChatUUID(sessionId: String, chatUUID: String) {}
     func completeTurnLifecycle(sessionId: String) -> (shouldRelease: Bool, trackedChatUUID: String) { (false, "") }
+}
+
+private final class NoUserRowTimeoutProbeScriptDriver: AgentDriver {
+    let snapshot: NoUserRowTimeoutSnapshot
+    private var observationCalls = 0
+    init(snapshot: NoUserRowTimeoutSnapshot) { self.snapshot = snapshot }
+    let pollInterval: TimeInterval = 0.01
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        return existingChatUUID.isEmpty ? "c-nur" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        observationCalls += 1
+        if observationCalls == 1 {
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, dbDiagnostic: "no-user-row")
+        }
+        return TurnObservation(
+            markdown: "",
+            stopVisible: true,
+            byteSize: 0,
+            error: "Timed out waiting for new user message in Gemini DB (no-user-row-timeout; chat may be misbound or send failed)",
+            dbDiagnostic: "no-user-row-timeout"
+        )
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        .success
+    }
+    func stopConversation(chatUUID: String) -> Bool { _ = chatUUID; return true }
+    func probeNoUserRowTimeoutState(chatUUID: String, shouldCancel: (() -> Bool)?) -> NoUserRowTimeoutSnapshot? {
+        _ = chatUUID
+        _ = shouldCancel
+        return snapshot
+    }
+}
+
+private final class NoUserRowTimeoutCancelProbeDriver: AgentDriver {
+    let onProbe: () -> Void
+    private var observationCalls = 0
+    init(onProbe: @escaping () -> Void) { self.onProbe = onProbe }
+    let pollInterval: TimeInterval = 0.01
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        return existingChatUUID.isEmpty ? "c-nur" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        observationCalls += 1
+        if observationCalls == 1 {
+            return TurnObservation(markdown: "", stopVisible: false, byteSize: 0, dbDiagnostic: "no-user-row")
+        }
+        return TurnObservation(
+            markdown: "",
+            stopVisible: true,
+            byteSize: 0,
+            error: "Timed out waiting for new user message in Gemini DB (no-user-row-timeout; chat may be misbound or send failed)",
+            dbDiagnostic: "no-user-row-timeout"
+        )
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        .success
+    }
+    func stopConversation(chatUUID: String) -> Bool { _ = chatUUID; return true }
+    func probeNoUserRowTimeoutState(chatUUID: String, shouldCancel: (() -> Bool)?) -> NoUserRowTimeoutSnapshot? {
+        _ = chatUUID
+        _ = shouldCancel
+        onProbe()
+        return NoUserRowTimeoutSnapshot(
+            selected: .match,
+            stopAX: false,
+            sendEnabled: true,
+            composer: .nonempty,
+            recentUser: .none
+        )
+    }
 }
 
 private final class NoUserRowTimeoutScriptDriver: AgentDriver {

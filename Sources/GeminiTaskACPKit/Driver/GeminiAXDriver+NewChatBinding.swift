@@ -38,7 +38,7 @@ extension LiveGeminiAXDriver {
                 emptyChatUUIDs: captured.emptyChatUUIDs
             )
         }) else {
-            throw DriverError(message: "Unable to read Gemini session database snapshot.")
+            throw DriverError(message: "Unable to read Gemini session database snapshot.", stage: .dbSnapshotFailed)
         }
         return snapshot
     }
@@ -104,7 +104,7 @@ extension LiveGeminiAXDriver {
         before: NewChatStoreSnapshot,
         previousLatest: String?,
         turnStartedAt: Date
-    ) throws -> String {
+    ) throws -> (chatUUID: String, hasUserRow: Bool) {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let deadline = startedAt + 8
         var lastSidebarCheck = startedAt
@@ -156,7 +156,7 @@ extension LiveGeminiAXDriver {
                 ).contains(where: { $0.chatUUID == previousLatest })
             }) ?? false
             if recentUser {
-                return previousLatest
+                return (previousLatest, true)
             }
         }
         throw DriverError(
@@ -175,7 +175,7 @@ extension LiveGeminiAXDriver {
         allowAmbiguousFallback: Bool,
         performSidebarAX: Bool,
         deadline: CFAbsoluteTime
-    ) -> String? {
+    ) -> (chatUUID: String, hasUserRow: Bool)? {
         let loaded: (
             messages: [NewUserMessageCandidate],
             rows: [NewChatRowCandidate]
@@ -208,8 +208,12 @@ extension LiveGeminiAXDriver {
             allowSidebarFallback: allowSidebarFallback
         )
 
-        func dbOnly(selectedSidebarUUID: String?) -> String? {
-            NewChatBindingSupport.selectNewChatUUID(
+        func bindingResult(_ chatUUID: String) -> (chatUUID: String, hasUserRow: Bool) {
+            (chatUUID, messageChatUUIDs.contains(chatUUID))
+        }
+
+        func dbOnly(selectedSidebarUUID: String?) -> (chatUUID: String, hasUserRow: Bool)? {
+            guard let chosen = NewChatBindingSupport.selectNewChatUUID(
                 before: before,
                 newUserMessages: messages,
                 newChatRows: rows,
@@ -220,7 +224,8 @@ extension LiveGeminiAXDriver {
                 allowPriority2WithoutMessages: allowPriority2WithoutMessages,
                 allowSidebarFallback: false,
                 allowAmbiguousFallback: allowAmbiguousFallback
-            )
+            ) else { return nil }
+            return bindingResult(chosen)
         }
 
         if axPlan == .none {
@@ -283,7 +288,7 @@ extension LiveGeminiAXDriver {
                 ))
             }
             let built = NewChatBindingSupport.sidebarCandidates(from: bindingRows)
-            return NewChatBindingSupport.selectNewChatUUID(
+            guard let chosen = NewChatBindingSupport.selectNewChatUUID(
                 before: before,
                 newUserMessages: messages,
                 newChatRows: rows,
@@ -294,7 +299,8 @@ extension LiveGeminiAXDriver {
                 allowPriority2WithoutMessages: allowPriority2WithoutMessages,
                 allowSidebarFallback: true,
                 allowAmbiguousFallback: allowAmbiguousFallback
-            )
+            ) else { return nil }
+            return bindingResult(chosen)
         }
     }
 }

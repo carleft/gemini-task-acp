@@ -35,6 +35,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     var cache = AXCache()
     var healthTracker = AXHealthTracker()
     var lastImageExportDiagnostics = ""
+    var lastSubmitDiagnosticsValue: SubmitDiagnostics?
     private let preClickDialogsLock = NSLock()
     private var preClickDialogsByChat: [String: [AXUIElement]] = [:]
 
@@ -253,6 +254,10 @@ final class LiveGeminiAXDriver: AgentDriver {
         } ?? nil
     }
 
+    func lastSubmitDiagnostics() -> SubmitDiagnostics? {
+        sync { lastSubmitDiagnosticsValue }
+    }
+
     func stopSelectedConversation(chatUUID: String) -> Bool {
         stopConversation(chatUUID: chatUUID, allowFocus: false)
     }
@@ -449,7 +454,7 @@ extension AXProcessLock {
                 kind: .axLockTimeout(seconds: seconds)
             )
         case .failed(let code):
-            throw DriverError(message: "Failed to acquire AX process lock (errno=\(code))")
+            throw DriverError(message: "Failed to acquire AX process lock (errno=\(code))", stage: .axLockFailed)
         }
     }
 }

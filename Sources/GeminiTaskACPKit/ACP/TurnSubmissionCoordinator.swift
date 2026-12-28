@@ -103,7 +103,16 @@ struct TurnSubmissionCoordinator {
                 shouldCancel: { control.isCancelled() }
             )
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
-            turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=1")
+            let submitDiag = driver.lastSubmitDiagnostics()
+            let confirmToken = submitDiag?.confirm.rawValue ?? "unknown"
+            let bindingToken = submitDiag?.binding.rawValue ?? "unknown"
+            turnLog.layer(
+                "acp",
+                turnId: turnId,
+                obsSeq: 0,
+                event: "send_prompt",
+                fields: "elapsedMs=\(sendMs) ok=1 confirm=\(confirmToken) binding=\(bindingToken)"
+            )
             host.recordTurnChatUUID(sessionId: stored.sessionId, chatUUID: chatUUID)
         } catch {
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
@@ -168,7 +177,7 @@ struct TurnSubmissionCoordinator {
             } else {
                 errorData = nil
             }
-            let errKindToken = driverError?.kind?.logToken ?? "unknown"
+            let errKindToken = driverError?.kind?.logToken ?? driverError?.stage?.rawValue ?? "unknown"
             turnLog.layer(
                 "acp",
                 turnId: turnId,

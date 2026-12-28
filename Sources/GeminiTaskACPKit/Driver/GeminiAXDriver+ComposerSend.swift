@@ -42,10 +42,10 @@ extension LiveGeminiAXDriver {
     ) throws -> WriteSendReport {
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard hasText || hasAttachments else {
-            throw DriverError(message: "Both prompt and image attachments are empty")
+            throw DriverError(message: "Both prompt and image attachments are empty", stage: .composerWriteFailed)
         }
         guard let (_, initialWindow) = cachedWindow(for: app) else {
-            throw DriverError(message: "Task input box not found")
+            throw DriverError(message: "Task input box not found", stage: .composerNotFound)
         }
         if signInScreenVisible(application: application, window: initialWindow) {
             throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
@@ -130,12 +130,15 @@ extension LiveGeminiAXDriver {
                     recordAXOperationHealth(op: "write_composer", elapsedMs: totalLocateMs + totalWriteMs, timedOut: true)
                 }
                 StderrLog.write("writeComposer failed attempts=\(writeResult.attempts) locateComposerMs=\(totalLocateMs) writeMs=\(totalWriteMs) axErr=\(writeResult.lastErrorRaw) readBackLen=\(writeResult.lastReadBackLen)")
-                throw DriverError(message: "Failed to write to task input box (axErr=\(writeResult.lastErrorRaw))")
+                throw DriverError(
+                    message: "Failed to write to task input box (axErr=\(writeResult.lastErrorRaw))",
+                    stage: .composerWriteFailed
+                )
             }
         } else {
             let tLocate = CFAbsoluteTimeGetCurrent()
             guard let foundComposer = cachedComposer(in: activeWindow) else {
-                throw DriverError(message: "Task input box not found")
+                throw DriverError(message: "Task input box not found", stage: .composerNotFound)
             }
             totalLocateMs = Int(((CFAbsoluteTimeGetCurrent() - tLocate) * 1000).rounded())
             activeComposer = foundComposer
@@ -146,17 +149,22 @@ extension LiveGeminiAXDriver {
                 recordAXOperationHealth(op: "clear_composer", elapsedMs: totalLocateMs, timedOut: true)
             }
             guard clearErr == .success else {
-                throw DriverError(message: "Failed to clear task input box (axErr=\(clearErr.rawValue))")
+                throw DriverError(
+                    message: "Failed to clear task input box (axErr=\(clearErr.rawValue))",
+                    stage: .composerWriteFailed
+                )
             }
             let cleared = waitUntil(0.35, intervalUs: 15_000) {
                 axString(foundComposer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             totalWriteMs = Int(((CFAbsoluteTimeGetCurrent() - tWrite) * 1000).rounded())
-            guard cleared else { throw DriverError(message: "Task input box still contains draft text") }
+            guard cleared else {
+                throw DriverError(message: "Task input box still contains draft text", stage: .composerWriteFailed)
+            }
         }
 
         guard activeComposer != nil else {
-            throw DriverError(message: "Task input box not found")
+            throw DriverError(message: "Task input box not found", stage: .composerNotFound)
         }
         var sendButton: AXUIElement?
         let content = cachedContentContainer(in: activeWindow)
@@ -183,7 +191,7 @@ extension LiveGeminiAXDriver {
             }
             return axBool(button, kAXEnabledAttribute) ?? false
         }), let send = sendButton else {
-            throw DriverError(message: "Send button is unavailable")
+            throw DriverError(message: "Send button is unavailable", stage: .sendButtonUnavailable)
         }
 
         let pressOutcome = try SendButtonPressCoordinator.pressOnceOrRefreshOnError(
@@ -211,24 +219,18 @@ extension LiveGeminiAXDriver {
             if sawTimeout {
                 recordAXOperationHealth(op: "press_send", elapsedMs: totalLocateMs + totalWriteMs, timedOut: true)
             }
-            throw DriverError(message: "Failed to click send (axErr=\(rawErr))")
+            throw DriverError(message: "Failed to click send (axErr=\(rawErr))", stage: .sendClickFailed)
         }
 
+        var confirmReason: SubmitConfirmReason?
         var lastDBCheckAt: CFAbsoluteTime = 0
         var lastDBCheckGen: UInt64 = eventMonitor.currentGeneration()
         let isSendConfirmed: () -> Bool = {
             let currentContent = self.cachedContentContainer(in: activeWindow)
             let stopButtonVisible = self.findStopFast(in: activeWindow, content: currentContent) != nil
             if stopButtonVisible {
-                return SendConfirmSignalEvaluator.isConfirmed(
-                    stopButtonVisible: true,
-                    dbNewUserRowConfirmed: false,
-                    hasText: hasText,
-                    hasAttachments: hasAttachments,
-                    attachmentChipsDropped: false,
-                    composerStatus: .nonEmpty,
-                    sendButtonDisabled: false
-                )
+                confirmReason = .stopAX
+                return true
             }
 
             var attachmentChipsDropped = false
@@ -319,7 +321,7 @@ extension LiveGeminiAXDriver {
                 }
             }
 
-            return SendConfirmSignalEvaluator.isConfirmed(
+            let reason = SendConfirmSignalEvaluator.evaluate(
                 stopButtonVisible: false,
                 dbNewUserRowConfirmed: dbNewUserRowConfirmed,
                 hasText: hasText,
@@ -328,6 +330,10 @@ extension LiveGeminiAXDriver {
                 composerStatus: composerStatus,
                 sendButtonDisabled: sendButtonDisabled
             )
+            if let reason {
+                confirmReason = reason
+            }
+            return reason != nil
         }
         let confirmed = SendConfirmCoordinator.confirmSend(
             waitPrimary: { self.waitUntil(4, intervalUs: 20_000, isSendConfirmed) },
@@ -343,7 +349,8 @@ extension LiveGeminiAXDriver {
             writeMs: totalWriteMs,
             axErr: lastWriteErr,
             writeAttempts: writeAttempts,
-            timedOut: sawTimeout
+            timedOut: sawTimeout,
+            confirmReason: confirmReason
         )
     }
 

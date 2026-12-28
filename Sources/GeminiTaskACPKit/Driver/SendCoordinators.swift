@@ -105,12 +105,122 @@ enum FollowupSendConfirmCoordinator {
 
 /// Pure decision helper preventing visible detached ("ghost") SwiftUI composer nodes
 /// from falsely confirming a send without `stop_button`, a DB user row, or verified button state.
+enum SubmitConfirmReason: String, Equatable, Sendable {
+    case stopAX
+    case dbUser
+    case emptyAndDisabled
+    case chipsDropped
+    case dbFallback
+    case unknown
+}
+
+enum SubmitBindingKind: String, Equatable, Sendable {
+    case existing
+    case newWithUser
+    case newWithoutUser
+    case unknown
+}
+
+struct SubmitDiagnostics: Equatable, Sendable {
+    var confirm: SubmitConfirmReason
+    var binding: SubmitBindingKind
+}
+
+enum TimeoutSelectedChatState: String, Equatable, Sendable {
+    case match
+    case other
+    case none
+    case unknown
+}
+
+enum TimeoutComposerState: String, Equatable, Sendable {
+    case empty
+    case nonempty
+    case unknown
+}
+
+enum TimeoutRecentUserState: String, Equatable, Sendable {
+    case bound
+    case otherOnly
+    case none
+    case unknown
+}
+
+struct NoUserRowTimeoutSnapshot: Equatable, Sendable {
+    var selected: TimeoutSelectedChatState
+    var stopAX: Bool?
+    var sendEnabled: Bool?
+    var composer: TimeoutComposerState?
+    var recentUser: TimeoutRecentUserState = .unknown
+}
+
+enum NoUserRowTimeoutDiagnostics {
+    static func classifyRecentUser(
+        candidateIDs: Set<String>,
+        chats: [NewUserMessageCandidate]
+    ) -> TimeoutRecentUserState {
+        if chats.isEmpty { return .none }
+        if chats.contains(where: { SidebarLocate.matchesAny($0.chatUUID, candidateIDs: candidateIDs) }) {
+            return .bound
+        }
+        return .otherOnly
+    }
+
+    static func logFields(snapshot: NoUserRowTimeoutSnapshot?) -> String {
+        guard let snapshot else {
+            return "probe=unavailable selected=unknown stopAX=- sendEnabled=- composer=- recentUser=unknown"
+        }
+        return [
+            "selected=\(snapshot.selected.rawValue)",
+            "stopAX=\(boolToken(snapshot.stopAX))",
+            "sendEnabled=\(boolToken(snapshot.sendEnabled))",
+            "composer=\(optionalComposerToken(snapshot.composer))",
+            "recentUser=\(snapshot.recentUser.rawValue)",
+        ].joined(separator: " ")
+    }
+
+    static func controlsNilUnlessSelectedMatch(_ snapshot: NoUserRowTimeoutSnapshot) -> Bool {
+        snapshot.selected == .match
+            || (snapshot.stopAX == nil && snapshot.sendEnabled == nil && snapshot.composer == nil)
+    }
+
+    private static func boolToken(_ value: Bool?) -> String {
+        guard let value else { return "-" }
+        return value ? "1" : "0"
+    }
+
+    private static func optionalComposerToken(_ value: TimeoutComposerState?) -> String {
+        guard let value else { return "-" }
+        return value.rawValue
+    }
+}
+
 enum SendConfirmSignalEvaluator {
     enum ComposerStatus: Equatable {
         case unreadable
         case nonEmpty
         case emptyAttachedVerified
         case emptyPotentiallyGhost
+    }
+
+    static func evaluate(
+        stopButtonVisible: Bool,
+        dbNewUserRowConfirmed: Bool,
+        hasText: Bool,
+        hasAttachments: Bool,
+        attachmentChipsDropped: Bool,
+        composerStatus: ComposerStatus,
+        sendButtonDisabled: Bool
+    ) -> SubmitConfirmReason? {
+        if stopButtonVisible { return .stopAX }
+        if dbNewUserRowConfirmed { return .dbUser }
+        if !hasText && hasAttachments {
+            return attachmentChipsDropped ? .chipsDropped : nil
+        }
+        if hasText, composerStatus == .emptyAttachedVerified, sendButtonDisabled {
+            return .emptyAndDisabled
+        }
+        return nil
     }
 
     static func isConfirmed(
@@ -122,21 +232,15 @@ enum SendConfirmSignalEvaluator {
         composerStatus: ComposerStatus,
         sendButtonDisabled: Bool
     ) -> Bool {
-        if stopButtonVisible || dbNewUserRowConfirmed {
-            return true
-        }
-        if !hasText && hasAttachments {
-            return attachmentChipsDropped
-        }
-        if hasText {
-            switch composerStatus {
-            case .emptyAttachedVerified:
-                return sendButtonDisabled
-            case .unreadable, .nonEmpty, .emptyPotentiallyGhost:
-                return false
-            }
-        }
-        return false
+        evaluate(
+            stopButtonVisible: stopButtonVisible,
+            dbNewUserRowConfirmed: dbNewUserRowConfirmed,
+            hasText: hasText,
+            hasAttachments: hasAttachments,
+            attachmentChipsDropped: attachmentChipsDropped,
+            composerStatus: composerStatus,
+            sendButtonDisabled: sendButtonDisabled
+        ) != nil
     }
 }
 
@@ -182,7 +286,10 @@ final class SendSelectionGuard {
         }
         guard matches else {
             StderrLog.write("writeAndSend aborted: selected chat drifted before send")
-            throw DriverError(message: "Selected conversation changed before sending; aborted to avoid sending to the wrong chat.")
+            throw DriverError(
+                message: "Selected conversation changed before sending; aborted to avoid sending to the wrong chat.",
+                stage: .selectionDrifted
+            )
         }
     }
 }
@@ -219,4 +326,5 @@ struct WriteSendReport: Equatable {
     var axErr: Int32 = 0
     var writeAttempts: Int = 1
     var timedOut: Bool = false
+    var confirmReason: SubmitConfirmReason? = nil
 }

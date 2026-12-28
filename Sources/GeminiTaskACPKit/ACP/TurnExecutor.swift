@@ -234,7 +234,11 @@ final class TurnExecutor {
             return recovering
         }
 
-        func failObservation(_ sample: TurnObservation, shouldStop: Bool) -> TurnOutcome {
+        func failObservation(
+            _ sample: TurnObservation,
+            shouldStop: Bool,
+            noUserRowTimeoutSnapshot: NoUserRowTimeoutSnapshot? = nil
+        ) -> TurnOutcome {
             if shouldStop {
                 _ = driver.stopSelectedConversation(chatUUID: chatUUID)
             }
@@ -242,12 +246,13 @@ final class TurnExecutor {
                 let timeoutSec = DBTurnCoordinator.resolvedNoUserRowTimeout(environment: environment)
                 let waitAnchor = noUserRowWaitStartedAt ?? turnLoopStartedAt
                 let waitMs = max(0, Int((Date().timeIntervalSince(waitAnchor) * 1000).rounded()))
+                let probeFields = NoUserRowTimeoutDiagnostics.logFields(snapshot: noUserRowTimeoutSnapshot)
                 turnLog.layer(
                     "engine",
                     turnId: turnId,
                     obsSeq: obsSeq,
                     event: "no_user_row_timeout",
-                    fields: "timeoutSec=\(timeoutSec) waitMs=\(waitMs)"
+                    fields: "timeoutSec=\(timeoutSec) waitMs=\(waitMs) \(probeFields)"
                 )
             }
             dispatch(
@@ -322,6 +327,52 @@ final class TurnExecutor {
             if sample.error != nil {
                 let errorEval = errorGraceTracker.evaluate(diagnostic: sample.dbDiagnostic)
                 if errorEval.shouldFail {
+                    if sample.dbDiagnostic == "no-user-row-timeout" {
+                        if control.isCancelled() {
+                            return finishClientCancelTurn(
+                                chatUUID: chatUUID,
+                                engine: engine,
+                                presenter: presenter,
+                                stored: stored,
+                                turnId: turnId,
+                                obsSeq: obsSeq,
+                                sample: sample,
+                                trace: trace,
+                                imageExport: imageExport,
+                                control: control,
+                                counters: &counters,
+                                polls: polls
+                            )
+                        }
+                        let timeoutSnapshot = driver.probeNoUserRowTimeoutState(
+                            chatUUID: chatUUID,
+                            shouldCancel: { control.isCancelled() }
+                        )
+                        if control.isCancelled() {
+                            return finishClientCancelTurn(
+                                chatUUID: chatUUID,
+                                engine: engine,
+                                presenter: presenter,
+                                stored: stored,
+                                turnId: turnId,
+                                obsSeq: obsSeq,
+                                sample: sample,
+                                trace: trace,
+                                imageExport: imageExport,
+                                control: control,
+                                counters: &counters,
+                                polls: polls
+                            )
+                        }
+                        if let deadline, Date() >= deadline {
+                            break
+                        }
+                        return failObservation(
+                            sample,
+                            shouldStop: errorEval.shouldStopConversation,
+                            noUserRowTimeoutSnapshot: timeoutSnapshot
+                        )
+                    }
                     return failObservation(sample, shouldStop: errorEval.shouldStopConversation)
                 }
                 driver.waitForNextPoll(timeout: driver.pollInterval)

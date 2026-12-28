@@ -124,7 +124,10 @@ extension LiveGeminiAXDriver {
             return search
         }
         guard let item = search.item else {
-            throw DriverError(message: "Conversation not found in sidebar: \(chatUUID)")
+            throw DriverError(
+                message: "Conversation not found in sidebar: \(chatUUID)",
+                stage: .sidebarChatNotFound
+            )
         }
         if axBool(item, kAXSelectedAttribute) == true {
             cache.clearConversationRefs()
@@ -170,7 +173,10 @@ extension LiveGeminiAXDriver {
             if let axErr = AXError(rawValue: rawErr), axIsTimeoutError(axErr) {
                 recordAXOperationHealth(op: "focus_press", elapsedMs: 0, timedOut: true)
             }
-            throw DriverError(message: "Failed to select conversation in sidebar (axErr=\(rawErr))")
+            throw DriverError(
+                message: "Failed to select conversation in sidebar (axErr=\(rawErr))",
+                stage: .sidebarFocusFailed
+            )
         }
         succeeded = true
         return search

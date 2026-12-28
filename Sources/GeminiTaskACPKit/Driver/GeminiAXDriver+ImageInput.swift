@@ -95,7 +95,7 @@ extension LiveGeminiAXDriver {
                     throw DriverError(message: "Gemini main window not found while attaching images", kind: .noMainWindow)
                 }
                 guard let composer = cachedComposer(in: window) else {
-                    throw DriverError(message: "Task input box not found while attaching images")
+                    throw DriverError(message: "Task input box not found while attaching images", stage: .composerNotFound)
                 }
                 let roots = composerAttachmentRoots(from: composer)
                 lastRoots = roots
@@ -107,7 +107,10 @@ extension LiveGeminiAXDriver {
                 let expectedBefore = lastExpectedChangeCount ?? snapshotChangeCount
                 if pasteboard.changeCount != expectedBefore {
                     foreignClipboardMutation = true
-                    throw DriverError(message: "Clipboard was modified by another app; aborted image paste to avoid overwriting it")
+                    throw DriverError(
+                        message: "Clipboard was modified by another app; aborted image paste to avoid overwriting it",
+                        stage: .imageAttachFailed
+                    )
                 }
                 pasteboard.clearContents()
                 let afterClearCount = pasteboard.changeCount
@@ -120,7 +123,7 @@ extension LiveGeminiAXDriver {
                         ImageExportSupport.restorePasteboard(pasteboard, snapshot: snapshot)
                     }
                     foreignClipboardMutation = true
-                    throw DriverError(message: "Failed to write image file URL to clipboard")
+                    throw DriverError(message: "Failed to write image file URL to clipboard", stage: .imageAttachFailed)
                 }
 
                 try pasteViaComposerContextMenu(application: application, composer: composer)
@@ -132,7 +135,10 @@ extension LiveGeminiAXDriver {
                     settleTimeout: ImageInputSupport.uploadSettleTimeoutSeconds
                 )
                 guard appeared else {
-                    throw DriverError(message: "No attachment chip detected after pasting image (\(index + 1)/\(attachments.count))")
+                    throw DriverError(
+                        message: "No attachment chip detected after pasting image (\(index + 1)/\(attachments.count))",
+                        stage: .imageAttachFailed
+                    )
                 }
                 addedChipCount += 1
             }
@@ -142,7 +148,10 @@ extension LiveGeminiAXDriver {
                     !self.hasBusyIndicator(in: lastRoots)
                 }
                 guard settled else {
-                    throw DriverError(message: "Image attachment upload indicator did not disappear within the timeout")
+                    throw DriverError(
+                        message: "Image attachment upload indicator did not disappear within the timeout",
+                        stage: .imageAttachFailed
+                    )
                 }
             }
         } catch {
@@ -208,17 +217,17 @@ extension LiveGeminiAXDriver {
         let finishWait = ImageInputSupport.pasteMenuFinishWaitSeconds
         guard appeared, let menu = foundMenu else {
             _ = finished.wait(timeout: .now() + finishWait)
-            throw DriverError(message: "Input box context menu did not appear; cannot paste image")
+            throw DriverError(message: "Input box context menu did not appear; cannot paste image", stage: .imageAttachFailed)
         }
         guard let pasteItem = foundPasteItem else {
             _ = axCancel(menu)
             _ = finished.wait(timeout: .now() + finishWait)
-            throw DriverError(message: "Paste menu item not found in input box context menu")
+            throw DriverError(message: "Paste menu item not found in input box context menu", stage: .imageAttachFailed)
         }
         if axBool(pasteItem, kAXEnabledAttribute) == false {
             _ = axCancel(menu)
             _ = finished.wait(timeout: .now() + finishWait)
-            throw DriverError(message: "Paste menu item in input box context menu is disabled")
+            throw DriverError(message: "Paste menu item in input box context menu is disabled", stage: .imageAttachFailed)
         }
         let pressStatus = axPress(pasteItem)
         if pressStatus != .success {
@@ -226,10 +235,10 @@ extension LiveGeminiAXDriver {
         }
         guard finished.wait(timeout: .now() + finishWait) == .success else {
             _ = axCancel(menu)
-            throw DriverError(message: "Input box context menu did not close within the timeout")
+            throw DriverError(message: "Input box context menu did not close within the timeout", stage: .imageAttachFailed)
         }
         guard pressStatus == .success else {
-            throw DriverError(message: "Failed to press Paste menu item in input box context menu")
+            throw DriverError(message: "Failed to press Paste menu item in input box context menu", stage: .imageAttachFailed)
         }
     }
 
