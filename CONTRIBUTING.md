@@ -176,7 +176,9 @@ Public configuration keys and the 2 public env vars live in [`docs/configuration
 | `GEMINI_TASK_ACP_IMAGE_AX_EXPORT` | on | Internal toggle used by tests for AX original image export. |
 | `GEMINI_TASK_ACP_DECODE_F13_CONSENT` | on | Internal toggle used by tests for `f13` consent decoding. |
 | `GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE` | `4.0` | Internal grace timeout (seconds) used by tests for unresolved consent cards. |
-| `GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT` | `12.0` | Internal timeout (seconds) used by tests for post-click permission convergence. |
+| `GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT` | `12.0` | Timeout (seconds) for post-click convergence on host-level denies and unexpected secondary dialogs (non-negative finite values). |
+| `GEMINI_TASK_ACP_ALLOW_PERMISSION_CONVERGENCE_TIMEOUT` | `45.0` | Timeout (seconds) for post-click convergence on normal allow/deny clicks and expected folder sheets (non-negative finite values). |
+| `GEMINI_TASK_ACP_NO_USER_ROW_TIMEOUT` | `45.0` | Timeout (seconds) while waiting for a new user row to appear in the DB after submission (positive finite values). |
 | `GEMINI_TASK_ACP_BIN` | Bundled `vendor/gemini-task-acp` | Override the binary path launched by the npm wrapper script (for example, `.build/gemini-task-acp`). |
 | `GEMINI_TASK_ACP_OPEN_BIN` | `/usr/bin/open` | Test override for the macOS `open` binary used by `setup`. |
 | `GEMINI_TASK_ACP_TEST_BINARY` | `.build/gemini-task-acp` | Override binary path used by `scripts/test_acp_mock.py`. |

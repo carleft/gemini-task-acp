@@ -853,13 +853,6 @@ struct TurnPermissionFlow {
             if var active = approvalClick.retry, active.matches(approval), active.allow == allow {
                 active.nextAttemptAt = now
                 approvalClick.retry = active
-            } else if approvalClick.retry == nil {
-                approvalClick.retry = ApprovalClickRetryTracker(
-                    dedupKey: approval.dedupKey,
-                    allow: allow,
-                    completedPollRounds: 0,
-                    nextAttemptAt: now
-                )
             } else {
                 approvalClick.retry = ApprovalClickRetryTracker(
                     dedupKey: approval.dedupKey,

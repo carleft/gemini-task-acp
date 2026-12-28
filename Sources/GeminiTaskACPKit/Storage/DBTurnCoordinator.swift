@@ -57,7 +57,7 @@ enum DBTurnCoordinator {
         override: TimeInterval? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> TimeInterval {
-        if let override, override > 0 { return override }
+        if let override, override.isFinite, override > 0 { return override }
         return RuntimeConfig.noUserRowTimeout(environment: environment)
     }
 
@@ -66,7 +66,7 @@ enum DBTurnCoordinator {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> TimeInterval {
         _ = environment
-        if let override, override > 0 { return override }
+        if let override, override.isFinite, override > 0 { return override }
         return defaultNoAssistantRowTimeout
     }
 
