@@ -3,42 +3,50 @@ import Foundation
 
 extension LiveGeminiAXDriver {
     func snapshotStoreBeforeNewChat(binding: NewChatStoreSnapshot? = nil) throws -> StoreSnapshot {
-        guard let snapshot = try chatStore.withReader({ reader -> StoreSnapshot in
-            let captured = try binding ?? reader.newChatStoreSnapshot()
-            let latest = try? reader.latestChatUUID()
-            let count = latest.flatMap { id in try? reader.messageCount(chatUUID: id) } ?? 0
-            var assistantMeta: AssistantMessageMeta?
-            var assistantMetaValid = true
-            var userMeta: MessageMeta?
-            var userMetaValid = true
-            if let latest, !latest.isEmpty {
-                do {
-                    assistantMeta = try reader.latestAssistantMeta(chatUUID: latest)
-                    assistantMetaValid = true
-                } catch {
-                    assistantMetaValid = false
+        let maybeSnapshot: StoreSnapshot?
+        do {
+            maybeSnapshot = try chatStore.withReader({ reader -> StoreSnapshot in
+                let captured = try binding ?? reader.newChatStoreSnapshot()
+                let latest = try? reader.latestChatUUID()
+                let count = latest.flatMap { id in try? reader.messageCount(chatUUID: id) } ?? 0
+                var assistantMeta: AssistantMessageMeta?
+                var assistantMetaValid = true
+                var userMeta: MessageMeta?
+                var userMetaValid = true
+                if let latest, !latest.isEmpty {
+                    do {
+                        assistantMeta = try reader.latestAssistantMeta(chatUUID: latest)
+                        assistantMetaValid = true
+                    } catch {
+                        assistantMetaValid = false
+                    }
+                    do {
+                        userMeta = try reader.latestUserMeta(chatUUID: latest)
+                        userMetaValid = true
+                    } catch {
+                        userMetaValid = false
+                    }
                 }
-                do {
-                    userMeta = try reader.latestUserMeta(chatUUID: latest)
-                    userMetaValid = true
-                } catch {
-                    userMetaValid = false
-                }
-            }
-            return StoreSnapshot(
-                maxRowID: captured.maxChatRowID,
-                recentIDs: captured.allChatUUIDs,
-                latestUUID: latest,
-                latestCount: count,
-                latestAssistantMeta: assistantMeta,
-                latestAssistantMetaValid: assistantMetaValid,
-                latestUserMeta: userMeta,
-                latestUserMetaValid: userMetaValid,
-                maxMessagePK: captured.maxMessagePK,
-                emptyChatUUIDs: captured.emptyChatUUIDs
-            )
-        }) else {
-            throw DriverError(message: "Unable to read Gemini session database snapshot.")
+                return StoreSnapshot(
+                    maxRowID: captured.maxChatRowID,
+                    recentIDs: captured.allChatUUIDs,
+                    latestUUID: latest,
+                    latestCount: count,
+                    latestAssistantMeta: assistantMeta,
+                    latestAssistantMetaValid: assistantMetaValid,
+                    latestUserMeta: userMeta,
+                    latestUserMetaValid: userMetaValid,
+                    maxMessagePK: captured.maxMessagePK,
+                    emptyChatUUIDs: captured.emptyChatUUIDs
+                )
+            })
+        } catch let error as DriverError {
+            throw error
+        } catch {
+            throw DriverError(message: "Unable to read Gemini session database snapshot.", stage: .dbSnapshotFailed)
+        }
+        guard let snapshot = maybeSnapshot else {
+            throw DriverError(message: "Unable to read Gemini session database snapshot.", stage: .dbSnapshotFailed)
         }
         return snapshot
     }
@@ -104,7 +112,7 @@ extension LiveGeminiAXDriver {
         before: NewChatStoreSnapshot,
         previousLatest: String?,
         turnStartedAt: Date
-    ) throws -> String {
+    ) throws -> (chatUUID: String, hasUserRow: Bool) {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let deadline = startedAt + 8
         var lastSidebarCheck = startedAt
@@ -156,7 +164,7 @@ extension LiveGeminiAXDriver {
                 ).contains(where: { $0.chatUUID == previousLatest })
             }) ?? false
             if recentUser {
-                return previousLatest
+                return (previousLatest, true)
             }
         }
         throw DriverError(
@@ -175,7 +183,7 @@ extension LiveGeminiAXDriver {
         allowAmbiguousFallback: Bool,
         performSidebarAX: Bool,
         deadline: CFAbsoluteTime
-    ) -> String? {
+    ) -> (chatUUID: String, hasUserRow: Bool)? {
         let loaded: (
             messages: [NewUserMessageCandidate],
             rows: [NewChatRowCandidate]
@@ -208,8 +216,12 @@ extension LiveGeminiAXDriver {
             allowSidebarFallback: allowSidebarFallback
         )
 
-        func dbOnly(selectedSidebarUUID: String?) -> String? {
-            NewChatBindingSupport.selectNewChatUUID(
+        func bindingResult(_ chatUUID: String) -> (chatUUID: String, hasUserRow: Bool) {
+            (chatUUID, messageChatUUIDs.contains(chatUUID))
+        }
+
+        func dbOnly(selectedSidebarUUID: String?) -> (chatUUID: String, hasUserRow: Bool)? {
+            guard let chosen = NewChatBindingSupport.selectNewChatUUID(
                 before: before,
                 newUserMessages: messages,
                 newChatRows: rows,
@@ -220,7 +232,8 @@ extension LiveGeminiAXDriver {
                 allowPriority2WithoutMessages: allowPriority2WithoutMessages,
                 allowSidebarFallback: false,
                 allowAmbiguousFallback: allowAmbiguousFallback
-            )
+            ) else { return nil }
+            return bindingResult(chosen)
         }
 
         if axPlan == .none {
@@ -283,7 +296,7 @@ extension LiveGeminiAXDriver {
                 ))
             }
             let built = NewChatBindingSupport.sidebarCandidates(from: bindingRows)
-            return NewChatBindingSupport.selectNewChatUUID(
+            guard let chosen = NewChatBindingSupport.selectNewChatUUID(
                 before: before,
                 newUserMessages: messages,
                 newChatRows: rows,
@@ -294,7 +307,8 @@ extension LiveGeminiAXDriver {
                 allowPriority2WithoutMessages: allowPriority2WithoutMessages,
                 allowSidebarFallback: true,
                 allowAmbiguousFallback: allowAmbiguousFallback
-            )
+            ) else { return nil }
+            return bindingResult(chosen)
         }
     }
 }

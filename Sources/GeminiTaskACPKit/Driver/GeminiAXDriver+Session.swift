@@ -665,12 +665,15 @@ extension LiveGeminiAXDriver {
                signInScreenVisible(application: application, window: current) {
                 throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
             }
-            throw DriverError(message: "New chat did not enter an editable state")
+            throw DriverError(message: "New chat did not enter an editable state", stage: .newChatTransitionFailed)
         }
         if let failFastReason {
             let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - pressedAt) * 1000).rounded())
             StderrLog.write("newTask failFast reason=\(failFastReason) elapsedMs=\(elapsedMs)")
-            throw DriverError(message: "Could not confirm new chat transition (\(failFastReason))")
+            throw DriverError(
+                message: "Could not confirm new chat transition (\(failFastReason))",
+                stage: .newChatTransitionFailed
+            )
         }
         if let current = cache.window ?? GeminiAX.mainWindow(in: application), !inTaskMode(current) {
             let root = cachedContentContainer(in: current)
@@ -687,7 +690,7 @@ extension LiveGeminiAXDriver {
                    signInScreenVisible(application: application, window: win) {
                     throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
                 }
-                throw DriverError(message: "Did not switch to Task mode")
+                throw DriverError(message: "Did not switch to Task mode", stage: .newChatTransitionFailed)
             }
         }
         // Unconditionally clear stale conversation/composer references on exit so writeAndSend resolves fresh AX handles.
@@ -739,20 +742,26 @@ extension LiveGeminiAXDriver {
             }
         }
         guard inTaskMode(window) else {
-            throw DriverError(message: "Cannot switch models: Gemini.app is not in Task mode")
+            throw DriverError(
+                message: "Cannot switch models: Gemini.app is not in Task mode",
+                stage: .modelSwitchFailed
+            )
         }
         guard !signInScreenVisible(application: application, window: window) else {
             throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
         }
         let initialSeen = ModelNameNormalizer.normalizeRaw(uiCurrent ?? "")
         guard !initialSeen.isEmpty else {
-            throw DriverError(message: "Cannot read current model before cycling; aborting Next Model switch.")
+            throw DriverError(
+                message: "Cannot read current model before cycling; aborting Next Model switch.",
+                stage: .modelSwitchFailed
+            )
         }
         guard axAttr(application, kAXMenuBarAttribute) != nil else {
-            throw DriverError(message: "No menu bar available to switch models")
+            throw DriverError(message: "No menu bar available to switch models", stage: .modelSwitchFailed)
         }
         guard let next = nextModelMenuItem(application: application) else {
-            throw DriverError(message: "\"Next Model\" menu item not found")
+            throw DriverError(message: "\"Next Model\" menu item not found", stage: .modelSwitchFailed)
         }
         var before = initialSeen
         var cycleCapture = PickerCycleCapture(initial: initialSeen)

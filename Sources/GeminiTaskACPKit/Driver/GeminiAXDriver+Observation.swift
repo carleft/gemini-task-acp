@@ -170,11 +170,17 @@ extension LiveGeminiAXDriver {
     func commitBaseline(chatUUID: String) {
         decryptor.release(chatUUID: chatUUID)
         baselines[chatUUID] = armedBaseline ?? .empty
+        if let pressedAt = armedSendPressedAt {
+            sendPressedAtByChat[chatUUID] = pressedAt
+        } else {
+            sendPressedAtByChat.removeValue(forKey: chatUUID)
+        }
         var replyState = TurnReplyState()
         replyState.noNewRowWaitStartedAt = CFAbsoluteTimeGetCurrent()
         turnReplyStates[chatUUID] = replyState
         touchSession(chatUUID)
         armedBaseline = nil
+        armedSendPressedAt = nil
     }
 
     /// Keeps per-conversation caches bounded so long-running processes never retain
@@ -187,6 +193,7 @@ extension LiveGeminiAXDriver {
         guard overflow > 0 else { return }
         for key in sessionRecency.prefix(overflow) {
             baselines.removeValue(forKey: key)
+            sendPressedAtByChat.removeValue(forKey: key)
             lastSubmittedBaselineByChat.removeValue(forKey: key)
             turnReplyStates.removeValue(forKey: key)
             removePreClickDialogs(for: key)

@@ -31,10 +31,13 @@ final class LiveGeminiAXDriver: AgentDriver {
     var sessionRecency: [String] = []
     static let maxCachedSessions = 64
     var armedBaseline: TurnBaseline?
+    var armedSendPressedAt: TimeInterval?
+    var sendPressedAtByChat: [String: TimeInterval] = [:]
     var lastObservedGeneration: UInt64 = 0
     var cache = AXCache()
     var healthTracker = AXHealthTracker()
     var lastImageExportDiagnostics = ""
+    var lastSubmitDiagnosticsValue: SubmitDiagnostics?
     private let preClickDialogsLock = NSLock()
     private var preClickDialogsByChat: [String: [AXUIElement]] = [:]
 
@@ -242,8 +245,19 @@ final class LiveGeminiAXDriver: AgentDriver {
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
         let timeout = min(1.5, RuntimeConfig.axLockTimeout())
         return tryWithAXLock(op: "probePostClickState", timeout: timeout) {
-            probePostClickStateImpl(chatUUID: chatUUID, expected: expected)
+            probePostClickStateImpl(chatUUID: chatUUID, expected: expected, allowDefensiveCancel: true)
         } ?? nil
+    }
+
+    func probePostClickStateReadOnly(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
+        let timeout = min(1.5, RuntimeConfig.axLockTimeout())
+        return tryWithAXLock(op: "probePostClickStateReadOnly", timeout: timeout) {
+            probePostClickStateImpl(chatUUID: chatUUID, expected: expected, allowDefensiveCancel: false)
+        } ?? nil
+    }
+
+    func lastSubmitDiagnostics() -> SubmitDiagnostics? {
+        sync { lastSubmitDiagnosticsValue }
     }
 
     func stopSelectedConversation(chatUUID: String) -> Bool {
@@ -442,7 +456,7 @@ extension AXProcessLock {
                 kind: .axLockTimeout(seconds: seconds)
             )
         case .failed(let code):
-            throw DriverError(message: "Failed to acquire AX process lock (errno=\(code))")
+            throw DriverError(message: "Failed to acquire AX process lock (errno=\(code))", stage: .axLockFailed)
         }
     }
 }

@@ -112,6 +112,16 @@ struct TurnObservation: Equatable {
     var documentArtifacts: [DecodedDocumentArtifact] = []
     var webSources: [DecodedWebSource] = []
     var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+
+    /// True only when this sample comes from a fresh decrypted assistant DB row
+    /// rather than a held snapshot, transient error, or hard failure.
+    var isFreshAssistantObservation: Bool {
+        origin == .assistant
+            && error == nil
+            && dbDiagnostic != "transient-error"
+            && dbDiagnostic != "transient-timeout"
+            && dbDiagnostic != "hard-failure"
+    }
 }
 
 public struct PromptAttachment: Equatable, Sendable {
@@ -172,6 +182,21 @@ public struct ExportedGeneratedImage: Equatable, Sendable {
     }
 }
 
+enum SubmitFailureStage: String, Equatable, Sendable {
+    case axLockFailed
+    case dbSnapshotFailed
+    case newChatTransitionFailed
+    case sidebarChatNotFound
+    case sidebarFocusFailed
+    case selectionDrifted
+    case modelSwitchFailed
+    case imageAttachFailed
+    case composerNotFound
+    case composerWriteFailed
+    case sendButtonUnavailable
+    case sendClickFailed
+}
+
 struct DriverError: Error, LocalizedRuntimeError, CustomStringConvertible {
     var message: String
     /// True when the send action was triggered and could not be confirmed, so upper layers must not auto-resend.
@@ -179,6 +204,7 @@ struct DriverError: Error, LocalizedRuntimeError, CustomStringConvertible {
     /// True when the requested model is unavailable in Gemini's picker and retrying it would keep failing.
     var unavailableModel: Bool = false
     var kind: RuntimeErrorKind? = nil
+    var stage: SubmitFailureStage? = nil
     var description: String { message }
     var errorKind: RuntimeErrorKind? { kind }
     var invariantMessage: String { message }

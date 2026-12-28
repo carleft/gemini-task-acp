@@ -5,6 +5,11 @@ enum TurnPermissionStepResult {
     case finish(TurnExecutor.TurnOutcome)
 }
 
+private enum PermissionClickStep {
+    case continueLoop(skipDriverPollWait: Bool)
+    case finish(TurnExecutor.TurnOutcome)
+}
+
 /// Coordinates ACP permission reverse-requests and Gemini.app tool-card click retries during a turn.
 struct TurnPermissionFlow {
     private let driver: AgentDriver
@@ -12,6 +17,18 @@ struct TurnPermissionFlow {
     private let turnLog: TurnLog
     private let recorder: TurnTraceRecorder
     private let probePostClick: ((String, ApprovalRequest) -> PostClickAXProbe?)?
+    private let probePostClickReadOnly: ((String, ApprovalRequest) -> PostClickAXProbe?)?
+    private let screenLockedCheck: () -> Bool
+    private let screenLockWaitCap: TimeInterval
+    private let screenLockPollInterval: TimeInterval
+    private let screenLockRevalidationTimeout: TimeInterval
+
+    private static let permissionScreenLockFailureMessage =
+        "macOS screen stayed locked while applying the permission decision; unlock your Mac and retry or handle it in Gemini.app"
+    private static let permissionRevalidationTimeoutMessage =
+        "permission request could not be revalidated from Gemini DB after screen unlock; please handle it manually in Gemini.app"
+    private static let permissionContextChangedMessage =
+        "permission request changed while screen was locked; please handle it manually in Gemini.app"
 
     static func isNonRetryableReason(_ reason: String) -> Bool {
         reason == "host-level-deny-blind-id-blocked" || reason == "host-level-allow-blocked"
@@ -22,13 +39,23 @@ struct TurnPermissionFlow {
         transport: AcpTransport,
         turnLog: TurnLog,
         recorder: TurnTraceRecorder,
-        probePostClick: ((String, ApprovalRequest) -> PostClickAXProbe?)? = nil
+        probePostClick: ((String, ApprovalRequest) -> PostClickAXProbe?)? = nil,
+        probePostClickReadOnly: ((String, ApprovalRequest) -> PostClickAXProbe?)? = nil,
+        screenLockedCheck: @escaping () -> Bool = isScreenLocked,
+        screenLockWaitCap: TimeInterval = 180.0,
+        screenLockPollInterval: TimeInterval = 2.0,
+        screenLockRevalidationTimeout: TimeInterval = 15.0
     ) {
         self.driver = driver
         self.transport = transport
         self.turnLog = turnLog
         self.recorder = recorder
         self.probePostClick = probePostClick
+        self.probePostClickReadOnly = probePostClickReadOnly
+        self.screenLockedCheck = screenLockedCheck
+        self.screenLockWaitCap = screenLockWaitCap
+        self.screenLockPollInterval = screenLockPollInterval
+        self.screenLockRevalidationTimeout = screenLockRevalidationTimeout
     }
 
     func requestPermission(
@@ -153,6 +180,7 @@ struct TurnPermissionFlow {
         permissions: inout PermissionGate,
         approvalClick: inout ApprovalClickCoordinator,
         convergenceTimeout: TimeInterval = RuntimeConfig.defaultPermissionConvergenceTimeout,
+        allowConvergenceTimeout: TimeInterval = RuntimeConfig.defaultAllowPermissionConvergenceTimeout,
         fastSettleCalmPeriod: TimeInterval = PostClickConvergence.defaultFastSettleCalmPeriod,
         locale: AppLocale = L10n.current,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
@@ -182,7 +210,7 @@ struct TurnPermissionFlow {
                     obsSeq: obsSeq,
                     reason: "deny-host-consent:\(approval.actionSemantics.rawValue)"
                 )
-                if let outcome = applyPermissionClick(
+                switch applyPermissionClick(
                     allow: false,
                     decisionOverride: "deny-host-consent",
                     approval: approval,
@@ -190,6 +218,7 @@ struct TurnPermissionFlow {
                     chatUUID: chatUUID,
                     turnId: turnId,
                     obsSeq: obsSeq,
+                    turnDeadline: turnDeadline,
                     control: control,
                     permissions: &permissions,
                     approvalClick: &approvalClick,
@@ -198,9 +227,11 @@ struct TurnPermissionFlow {
                     onClickFailureReason: onClickFailureReason,
                     failPermissionClick: failPermissionClick
                 ) {
+                case .finish(let outcome):
                     return .finish(outcome)
+                case .continueLoop(let skip):
+                    return .continueLoop(skipDriverPollWait: skip)
                 }
-                return .continueLoop(skipDriverPollWait: false)
             }
             switch requestPermission(
                 sessionId: sessionId,
@@ -212,7 +243,7 @@ struct TurnPermissionFlow {
                 turnDeadline: turnDeadline
             ) {
             case .allow:
-                if let outcome = applyPermissionClick(
+                switch applyPermissionClick(
                     allow: true,
                     decisionOverride: nil,
                     approval: approval,
@@ -220,6 +251,7 @@ struct TurnPermissionFlow {
                     chatUUID: chatUUID,
                     turnId: turnId,
                     obsSeq: obsSeq,
+                    turnDeadline: turnDeadline,
                     control: control,
                     permissions: &permissions,
                     approvalClick: &approvalClick,
@@ -228,10 +260,13 @@ struct TurnPermissionFlow {
                     onClickFailureReason: onClickFailureReason,
                     failPermissionClick: failPermissionClick
                 ) {
+                case .finish(let outcome):
                     return .finish(outcome)
+                case .continueLoop(let skip):
+                    skipDriverPollWait = skip
                 }
             case .reject:
-                if let outcome = applyPermissionClick(
+                switch applyPermissionClick(
                     allow: false,
                     decisionOverride: nil,
                     approval: approval,
@@ -239,6 +274,7 @@ struct TurnPermissionFlow {
                     chatUUID: chatUUID,
                     turnId: turnId,
                     obsSeq: obsSeq,
+                    turnDeadline: turnDeadline,
                     control: control,
                     permissions: &permissions,
                     approvalClick: &approvalClick,
@@ -247,7 +283,10 @@ struct TurnPermissionFlow {
                     onClickFailureReason: onClickFailureReason,
                     failPermissionClick: failPermissionClick
                 ) {
+                case .finish(let outcome):
                     return .finish(outcome)
+                case .continueLoop(let skip):
+                    skipDriverPollWait = skip
                 }
             case .cancelled:
                 approvalClick.clearRetry()
@@ -259,6 +298,10 @@ struct TurnPermissionFlow {
             }
         } else {
             if var convergence = approvalClick.convergence, convergence.matches(approval) {
+                let effectiveTimeout = convergence.effectiveConvergenceTimeout(
+                    convergenceTimeout: convergenceTimeout,
+                    allowConvergenceTimeout: allowConvergenceTimeout
+                )
                 if convergence.hasNewReplyText(currentMarkdown: sample.markdown) {
                     // Never clear convergence while sample.approval is still active:
                     // Gemini may append a short hint on the same row and then stall.
@@ -268,15 +311,62 @@ struct TurnPermissionFlow {
                     convergence.baselineMarkdown = sample.markdown
                     convergence.hasObservedNewReply = true
                     convergence.declinedOrGoneSince = nil
+                    convergence.updateActivityHighWater(sample: sample)
                     approvalClick.convergence = convergence
-                    if convergence.isTotalCapExceeded(at: pollNow, timeout: convergenceTimeout) {
-                        approvalClick.clearConvergence()
-                        return .finish(finishConvergenceTimeout(convergence))
+                    if convergence.isTotalCapExceeded(at: pollNow, timeout: effectiveTimeout) {
+                        return finalizeNonHostConvergenceTimeout(
+                            convergence: &convergence,
+                            approval: approval,
+                            sample: sample,
+                            chatUUID: chatUUID,
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            pollNow: pollNow,
+                            effectiveTimeout: effectiveTimeout,
+                            turnDeadline: turnDeadline,
+                            control: control,
+                            approvalClick: &approvalClick,
+                            finishClientCancel: finishClientCancel,
+                            finishConvergenceTimeout: finishConvergenceTimeout
+                        )
+                    }
+                    return .continueLoop(skipDriverPollWait: false)
+                }
+                if convergence.recordMaterialActivityProgress(sample: sample, at: pollNow) {
+                    approvalClick.convergence = convergence
+                    if convergence.isTotalCapExceeded(at: pollNow, timeout: effectiveTimeout) {
+                        return finalizeNonHostConvergenceTimeout(
+                            convergence: &convergence,
+                            approval: approval,
+                            sample: sample,
+                            chatUUID: chatUUID,
+                            turnId: turnId,
+                            obsSeq: obsSeq,
+                            pollNow: pollNow,
+                            effectiveTimeout: effectiveTimeout,
+                            turnDeadline: turnDeadline,
+                            control: control,
+                            approvalClick: &approvalClick,
+                            finishClientCancel: finishClientCancel,
+                            finishConvergenceTimeout: finishConvergenceTimeout
+                        )
                     }
                     return .continueLoop(skipDriverPollWait: false)
                 }
                 if convergence.isHostLevelDeny {
-                    if let probe = probePostClick?(chatUUID, approval) {
+                    if control.isCancelled() {
+                        approvalClick.clearConvergence()
+                        return .finish(finishClientCancel())
+                    }
+                    let probeResult = probePostClick?(chatUUID, approval)
+                    if control.isCancelled() {
+                        approvalClick.clearConvergence()
+                        return .finish(finishClientCancel())
+                    }
+                    if turnDeadline.map({ Date() >= $0 }) == true {
+                        return .continueLoop(skipDriverPollWait: true)
+                    }
+                    if let probe = probeResult {
                         let prevCard = convergence.lastPostClickCardState
                         let prevStop = convergence.lastPostClickStopAX
                         let prevObservedSecondary = convergence.lastObservedProbeSecondaryOutcome ?? .none
@@ -300,11 +390,53 @@ struct TurnPermissionFlow {
                         approvalClick.convergence = convergence
                     }
                 }
-                if convergence.isTimedOut(at: pollNow, timeout: convergenceTimeout) {
-                    approvalClick.clearConvergence()
-                    return .finish(finishConvergenceTimeout(convergence))
+                if convergence.isTimedOut(at: pollNow, timeout: effectiveTimeout) {
+                    if convergence.isHostLevelDeny {
+                        convergence.resolvedSettleMode = convergence.settleModeToken(
+                            at: pollNow,
+                            timeout: effectiveTimeout
+                        )
+                        approvalClick.convergence = convergence
+                        approvalClick.clearConvergence()
+                        return .finish(finishConvergenceTimeout(convergence))
+                    }
+                    return finalizeNonHostConvergenceTimeout(
+                        convergence: &convergence,
+                        approval: approval,
+                        sample: sample,
+                        chatUUID: chatUUID,
+                        turnId: turnId,
+                        obsSeq: obsSeq,
+                        pollNow: pollNow,
+                        effectiveTimeout: effectiveTimeout,
+                        turnDeadline: turnDeadline,
+                        control: control,
+                        approvalClick: &approvalClick,
+                        finishClientCancel: finishClientCancel,
+                        finishConvergenceTimeout: finishConvergenceTimeout
+                    )
                 }
                 return .continueLoop(skipDriverPollWait: false)
+            }
+            if var active = approvalClick.retry, active.matches(approval), active.requiresFreshObservation {
+                if !active.matchesDecisionContext(approval) {
+                    approvalClick.clearRetry()
+                    onClickFailureReason?("screen-locked")
+                    return .finish(failPermissionClick(Self.permissionContextChangedMessage))
+                }
+                if sample.isFreshAssistantObservation {
+                    active.requiresFreshObservation = false
+                    active.revalidationDeadline = nil
+                    active.nextAttemptAt = pollNow
+                    approvalClick.retry = active
+                } else {
+                    if let revalDeadline = active.revalidationDeadline, pollNow >= revalDeadline {
+                        approvalClick.clearRetry()
+                        onClickFailureReason?("screen-locked")
+                        return .finish(failPermissionClick(Self.permissionRevalidationTimeoutMessage))
+                    }
+                    return .continueLoop(skipDriverPollWait: false)
+                }
             }
             switch approvalClick.pollAction(approval: approval, now: pollNow) {
             case .idle:
@@ -354,6 +486,20 @@ struct TurnPermissionFlow {
                         approvalClick: &approvalClick,
                         locale: locale
                     )
+                } else if resolve.reason == "screen-locked" {
+                    return handleScreenLockedResolveFailure(
+                        allow: allow,
+                        approval: approval,
+                        turnId: turnId,
+                        obsSeq: obsSeq,
+                        turnDeadline: turnDeadline,
+                        control: control,
+                        now: nowAfterClick,
+                        approvalClick: &approvalClick,
+                        finishClientCancel: finishClientCancel,
+                        onClickFailureReason: onClickFailureReason,
+                        failPermissionClick: failPermissionClick
+                    )
                 } else if Self.isNonRetryableReason(resolve.reason) {
                     approvalClick.recordNonRetryableFailure(reason: resolve.reason)
                     let message = "permission click blocked (\(resolve.reason)); please handle it manually in Gemini.app"
@@ -375,6 +521,111 @@ struct TurnPermissionFlow {
         return .continueLoop(skipDriverPollWait: skipDriverPollWait)
     }
 
+    private func finalizeNonHostConvergenceTimeout(
+        convergence: inout PostClickConvergence,
+        approval: ApprovalRequest,
+        sample: TurnObservation,
+        chatUUID: String,
+        turnId: String,
+        obsSeq: Int,
+        pollNow: TimeInterval,
+        effectiveTimeout: TimeInterval,
+        turnDeadline: Date?,
+        control: TurnControl,
+        approvalClick: inout ApprovalClickCoordinator,
+        finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        finishConvergenceTimeout: (PostClickConvergence) -> TurnExecutor.TurnOutcome
+    ) -> TurnPermissionStepResult {
+        convergence.resolvedSettleMode = convergence.settleModeToken(at: pollNow, timeout: effectiveTimeout)
+        approvalClick.convergence = convergence
+        if control.isCancelled() {
+            approvalClick.clearConvergence()
+            return .finish(finishClientCancel())
+        }
+        let probeResult = probePostClickReadOnly?(chatUUID, approval)
+        if control.isCancelled() {
+            approvalClick.clearConvergence()
+            return .finish(finishClientCancel())
+        }
+        if turnDeadline.map({ Date() >= $0 }) == true {
+            return .continueLoop(skipDriverPollWait: true)
+        }
+        let refreshed = driver.observation(chatUUID: chatUUID)
+        if control.isCancelled() {
+            approvalClick.clearConvergence()
+            return .finish(finishClientCancel())
+        }
+        if turnDeadline.map({ Date() >= $0 }) == true {
+            return .continueLoop(skipDriverPollWait: true)
+        }
+        if refreshed.error == nil {
+            if !convergence.rereadRecoveryDeferred,
+               (refreshed.approval == nil || refreshed.approval?.dedupKey != approval.dedupKey) {
+                // Keep convergence (and its original cap) alive until the executor observes
+                // the cleared/changed card on an ordinary poll; defer at most once so a
+                // one-read flicker (A -> nil/B -> A) never hangs or re-clicks A.
+                convergence.rereadRecoveryDeferred = true
+                convergence.resolvedSettleMode = nil
+                approvalClick.convergence = convergence
+                let recoveryReason = refreshed.approval == nil ? "approval_cleared" : "approval_changed"
+                turnLog.layer(
+                    "engine",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "consent_convergence_recovered_on_reread",
+                    fields: "reason=\(recoveryReason) deferred=1"
+                )
+                return .continueLoop(skipDriverPollWait: true)
+            }
+            if refreshed.approval?.dedupKey == approval.dedupKey {
+                let refreshedMarkdown = refreshed.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                let sampleMarkdown = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasNewText = refreshedMarkdown != sampleMarkdown
+                    && convergence.hasNewReplyText(currentMarkdown: refreshed.markdown)
+                let nowAfterReread = Date().timeIntervalSince1970
+                let activityGrew = convergence.recordMaterialActivityProgress(sample: refreshed, at: nowAfterReread)
+                if hasNewText {
+                    convergence.updateActivityHighWater(sample: refreshed)
+                }
+                if (hasNewText || activityGrew),
+                   !convergence.isTotalCapExceeded(at: pollNow, timeout: effectiveTimeout) {
+                    convergence.clickedAt = nowAfterReread
+                    if hasNewText {
+                        convergence.baselineMarkdown = refreshed.markdown
+                        convergence.hasObservedNewReply = true
+                    }
+                    convergence.declinedOrGoneSince = nil
+                    convergence.resolvedSettleMode = nil
+                    approvalClick.convergence = convergence
+                    return .continueLoop(skipDriverPollWait: true)
+                }
+            }
+        }
+        if let probe = probeResult {
+            let prevCard = convergence.lastPostClickCardState
+            let prevStop = convergence.lastPostClickStopAX
+            let prevObservedSecondary = convergence.lastObservedProbeSecondaryOutcome ?? .none
+            convergence.lastPostClickCardState = probe.cardState
+            convergence.lastPostClickStopAX = probe.stopVisibleAX
+            convergence.lastObservedProbeSecondaryOutcome = probe.secondaryDialogOutcome
+            approvalClick.convergence = convergence
+            if prevCard != probe.cardState || prevStop != probe.stopVisibleAX || prevObservedSecondary != probe.secondaryDialogOutcome {
+                recorder.logPostClickProbe(probe: probe, turnId: turnId, obsSeq: obsSeq)
+            }
+        } else if probePostClickReadOnly != nil {
+            turnLog.layer(
+                "ax",
+                turnId: turnId,
+                obsSeq: obsSeq,
+                event: "post_click_probe",
+                fields: "probe=unavailable"
+            )
+        }
+        let finished = convergence
+        approvalClick.clearConvergence()
+        return .finish(finishConvergenceTimeout(finished))
+    }
+
     private func applyPermissionClick(
         allow: Bool,
         decisionOverride: String?,
@@ -383,6 +634,7 @@ struct TurnPermissionFlow {
         chatUUID: String,
         turnId: String,
         obsSeq: Int,
+        turnDeadline: Date?,
         control: TurnControl,
         permissions: inout PermissionGate,
         approvalClick: inout ApprovalClickCoordinator,
@@ -390,7 +642,7 @@ struct TurnPermissionFlow {
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
         onClickFailureReason: ((String?) -> Void)? = nil,
         failPermissionClick: (String) -> TurnExecutor.TurnOutcome
-    ) -> TurnExecutor.TurnOutcome? {
+    ) -> PermissionClickStep {
         let resolve = clickToolCard(
             chatUUID: chatUUID,
             allow: allow,
@@ -399,7 +651,7 @@ struct TurnPermissionFlow {
             policy: approvalClick.policy
         )
         if control.isCancelled() {
-            return finishClientCancel()
+            return .finish(finishClientCancel())
         }
         recorder.logPermissionClick(
             allow: allow,
@@ -421,14 +673,30 @@ struct TurnPermissionFlow {
                 approvalClick: &approvalClick,
                 locale: locale
             )
-            return nil
+            return .continueLoop(skipDriverPollWait: false)
+        }
+        if resolve.reason == "screen-locked" {
+            let step = handleScreenLockedResolveFailure(
+                    allow: allow,
+                    approval: approval,
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    turnDeadline: turnDeadline,
+                    control: control,
+                    now: nowAfterClick,
+                    approvalClick: &approvalClick,
+                    finishClientCancel: finishClientCancel,
+                    onClickFailureReason: onClickFailureReason,
+                    failPermissionClick: failPermissionClick
+                )
+            return mapScreenLockedStep(step)
         }
         if Self.isNonRetryableReason(resolve.reason) {
             approvalClick.recordNonRetryableFailure(reason: resolve.reason)
             let message = "permission click blocked (\(resolve.reason)); please handle it manually in Gemini.app"
             StderrLog.write("ax: resolveToolCard non-retryable reason=\(resolve.reason) kind=\(approval.kind)")
             onClickFailureReason?(resolve.reason)
-            return failPermissionClick(message)
+            return .finish(failPermissionClick(message))
         }
         approvalClick.recordFirstClickFailure(approval: approval, allow: allow, now: nowAfterClick, reason: resolve.reason)
         if approvalClick.retry?.exhausted(policy: approvalClick.policy) == true {
@@ -437,10 +705,19 @@ struct TurnPermissionFlow {
             let message = "failed to click the \(decision) button in Gemini.app after \(rounds) attempt(s); try clicking it manually in Gemini.app"
             StderrLog.write("ax: resolveToolCard failed reason=\(resolve.reason) kind=\(approval.kind)")
             onClickFailureReason?(resolve.reason)
-            return failPermissionClick(message)
+            return .finish(failPermissionClick(message))
         }
         StderrLog.write("ax: resolveToolCard will retry reason=\(resolve.reason) kind=\(approval.kind)")
-        return nil
+        return .continueLoop(skipDriverPollWait: false)
+    }
+
+    private func mapScreenLockedStep(_ step: TurnPermissionStepResult) -> PermissionClickStep {
+        switch step {
+        case .finish(let outcome):
+            return .finish(outcome)
+        case .continueLoop(let skip):
+            return .continueLoop(skipDriverPollWait: skip)
+        }
     }
 
     private func maybeBeginConvergence(
@@ -470,7 +747,7 @@ struct TurnPermissionFlow {
             reasonCode = "requires-user-consent"
             failureDetail = L10n.acpSecondaryDialogCancelledDetail(locale: locale)
             noticeText = L10n.acpSecondaryDialogCancelledNotice(locale: locale)
-        case .none, .pressedFolderSheet:
+        case .pressedFolderSheet, .none:
             if isHostDeny {
                 if approval.actionSemantics == .connectExternalApp {
                     reasonCode = "app-connection-required"
@@ -498,8 +775,158 @@ struct TurnPermissionFlow {
             allowActionField: approval.allowActionField,
             semantics: approval.actionSemantics.rawValue,
             isHostLevelDeny: isHostDeny,
-            lastSecondaryOutcome: resolve.secondaryDialogOutcome == .none ? nil : resolve.secondaryDialogOutcome
+            lastSecondaryOutcome: resolve.secondaryDialogOutcome == .none ? nil : resolve.secondaryDialogOutcome,
+            lastActivityBlockCount: sample.activityBlockCount,
+            lastRemyStatusLineCount: sample.remyStatusLines.count,
+            lastToolCallCount: sample.remyToolCalls.count
         ))
+    }
+
+    private func handleScreenLockedResolveFailure(
+        allow: Bool,
+        approval: ApprovalRequest,
+        turnId: String,
+        obsSeq: Int,
+        turnDeadline: Date?,
+        control: TurnControl,
+        now: TimeInterval,
+        approvalClick: inout ApprovalClickCoordinator,
+        finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        onClickFailureReason: ((String?) -> Void)?,
+        failPermissionClick: (String) -> TurnExecutor.TurnOutcome
+    ) -> TurnPermissionStepResult {
+        if control.isCancelled() {
+            return .finish(finishClientCancel())
+        }
+        if turnDeadline.map({ Date() >= $0 }) == true {
+            return .continueLoop(skipDriverPollWait: true)
+        }
+        if !screenLockedCheck() {
+            if approvalClick.retry?.matches(approval) == true {
+                let action = approvalClick.recordRetryClickFailure(now: now, reason: "screen-locked")
+                if case .failTurn(let message) = action {
+                    onClickFailureReason?("screen-locked")
+                    return .finish(failPermissionClick(message))
+                }
+            } else {
+                approvalClick.recordFirstClickFailure(approval: approval, allow: allow, now: now, reason: "screen-locked")
+                if approvalClick.retry?.exhausted(policy: approvalClick.policy) == true {
+                    let decision = allow ? "allow" : "deny"
+                    let rounds = approvalClick.retry?.completedPollRounds ?? 1
+                    let message = "failed to click the \(decision) button in Gemini.app after \(rounds) attempt(s); try clicking it manually in Gemini.app"
+                    onClickFailureReason?("screen-locked")
+                    return .finish(failPermissionClick(message))
+                }
+            }
+            return .continueLoop(skipDriverPollWait: false)
+        }
+        return handleScreenLockedClickFailure(
+            allow: allow,
+            approval: approval,
+            turnId: turnId,
+            obsSeq: obsSeq,
+            turnDeadline: turnDeadline,
+            control: control,
+            approvalClick: &approvalClick,
+            finishClientCancel: finishClientCancel,
+            onClickFailureReason: onClickFailureReason,
+            failPermissionClick: failPermissionClick
+        )
+    }
+
+    private func handleScreenLockedClickFailure(
+        allow: Bool,
+        approval: ApprovalRequest,
+        turnId: String,
+        obsSeq: Int,
+        turnDeadline: Date?,
+        control: TurnControl,
+        approvalClick: inout ApprovalClickCoordinator,
+        finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        onClickFailureReason: ((String?) -> Void)?,
+        failPermissionClick: (String) -> TurnExecutor.TurnOutcome
+    ) -> TurnPermissionStepResult {
+        if control.isCancelled() {
+            return .finish(finishClientCancel())
+        }
+        if turnDeadline.map({ Date() >= $0 }) == true {
+            return .continueLoop(skipDriverPollWait: true)
+        }
+        let capRemaining = max(0, screenLockWaitCap - approvalClick.screenLockWaitedSeconds)
+        let deadlineRemaining = turnDeadline.map { max(0, $0.timeIntervalSinceNow) } ?? .infinity
+        let waitBudget = min(capRemaining, deadlineRemaining)
+        if waitBudget <= 0 {
+            onClickFailureReason?("screen-locked")
+            return .finish(failPermissionClick(Self.permissionScreenLockFailureMessage))
+        }
+        turnLog.layer(
+            "acp",
+            turnId: turnId,
+            obsSeq: obsSeq,
+            event: "permission_wait_screen_locked",
+            fields: "budgetSec=\(Int(waitBudget.rounded())) waitedSec=\(Int(approvalClick.screenLockWaitedSeconds.rounded()))"
+        )
+        StderrLog.write(
+            "acp: permission_wait_screen_locked budgetSec=\(Int(waitBudget.rounded())) waitedSec=\(Int(approvalClick.screenLockWaitedSeconds.rounded()))"
+        )
+        let waitStarted = ProcessInfo.processInfo.systemUptime
+        let waitEnd = waitStarted + waitBudget
+        let semaphore = DispatchSemaphore(value: 0)
+        let cancelToken = control.addCancelHandler { semaphore.signal() }
+        defer { control.removeCancelHandler(cancelToken) }
+        var waitOutcome = "timeout"
+        loop: while true {
+            if control.isCancelled() {
+                waitOutcome = "cancelled"
+                break loop
+            }
+            if !screenLockedCheck() {
+                waitOutcome = "unlocked"
+                break loop
+            }
+            let monotonicNow = ProcessInfo.processInfo.systemUptime
+            if monotonicNow >= waitEnd {
+                if turnDeadline.map({ Date() >= $0 }) == true {
+                    waitOutcome = "deadline"
+                } else {
+                    waitOutcome = screenLockedCheck() ? "timeout" : "unlocked"
+                }
+                break loop
+            }
+            let slice = min(screenLockPollInterval, waitEnd - monotonicNow)
+            _ = semaphore.wait(timeout: .now() + slice)
+        }
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - waitStarted)
+        approvalClick.screenLockWaitedSeconds += elapsed
+        if waitOutcome == "timeout", turnDeadline.map({ Date() >= $0 }) == true {
+            waitOutcome = "deadline"
+        }
+        let waitedMs = max(0, Int((elapsed * 1000).rounded()))
+        turnLog.layer(
+            "acp",
+            turnId: turnId,
+            obsSeq: obsSeq,
+            event: "permission_wait_screen_unlocked",
+            fields: "waitedMs=\(waitedMs) outcome=\(waitOutcome)"
+        )
+        StderrLog.write("acp: permission_wait_screen_unlocked waitedMs=\(waitedMs) outcome=\(waitOutcome)")
+        switch waitOutcome {
+        case "cancelled":
+            return .finish(finishClientCancel())
+        case "deadline":
+            return .continueLoop(skipDriverPollWait: true)
+        case "unlocked":
+            approvalClick.armRetryAfterUnlock(
+                approval: approval,
+                allow: allow,
+                now: Date().timeIntervalSince1970,
+                revalidationTimeout: screenLockRevalidationTimeout
+            )
+            return .continueLoop(skipDriverPollWait: true)
+        default:
+            onClickFailureReason?("screen-locked")
+            return .finish(failPermissionClick(Self.permissionScreenLockFailureMessage))
+        }
     }
 
     private func waitForApprovalClickRetry(
@@ -528,7 +955,9 @@ struct TurnPermissionFlow {
         for attempt in 0..<attempts {
             if control.isCancelled() { return .failure("cancelled") }
             let resolve = driver.resolveToolCard(chatUUID: chatUUID, allow: allow, expected: approval)
-            if resolve.ok || Self.isNonRetryableReason(resolve.reason) { return resolve }
+            if resolve.ok || Self.isNonRetryableReason(resolve.reason) || resolve.reason == "screen-locked" {
+                return resolve
+            }
             last = resolve
             if attempt + 1 < attempts, policy.intraRoundDelay > 0 {
                 Thread.sleep(forTimeInterval: policy.intraRoundDelay)

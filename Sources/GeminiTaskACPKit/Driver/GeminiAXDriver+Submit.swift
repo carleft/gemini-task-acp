@@ -10,6 +10,7 @@ extension LiveGeminiAXDriver {
         prompt: String,
         attachments: [PromptAttachment] = []
     ) throws -> String {
+        lastSubmitDiagnosticsValue = nil
         let startedAt = CFAbsoluteTimeGetCurrent()
         StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mounted=\(mountDir.isEmpty ? 0 : 1) attachments=\(attachments.count)")
         let context = try requireApp()
@@ -142,24 +143,29 @@ extension LiveGeminiAXDriver {
             let uuidMs = Int(((CFAbsoluteTimeGetCurrent() - tUUIDStart) * 1000).rounded())
             if let reused = beforeStore.latestUUID,
                !reused.isEmpty,
-               captured == reused {
-                applyReusedExistingChatBaseline(chatUUID: captured, preSend: beforeStore)
+               captured.chatUUID == reused {
+                applyReusedExistingChatBaseline(chatUUID: captured.chatUUID, preSend: beforeStore)
                 let armed = armedBaseline ?? .empty
-                lastSubmittedBaselineByChat[captured] = StopTurnBaseline(
+                lastSubmittedBaselineByChat[captured.chatUUID] = StopTurnBaseline(
                     userPK: armed.dbUserPK ?? 0,
                     assistantPK: armed.dbAssistantPK ?? 0,
                     valid: armed.dbBaselineValid
                 )
             } else {
-                lastSubmittedBaselineByChat[captured] = StopTurnBaseline(userPK: 0, assistantPK: 0)
+                lastSubmittedBaselineByChat[captured.chatUUID] = StopTurnBaseline(userPK: 0, assistantPK: 0)
             }
-            commitBaseline(chatUUID: captured)
+            let confirm: SubmitConfirmReason = newChatOutcome == .confirmedByDB
+                ? .dbFallback
+                : (writeReport.confirmReason ?? .unknown)
+            let binding: SubmitBindingKind = captured.hasUserRow ? .newWithUser : .newWithoutUser
+            lastSubmitDiagnosticsValue = SubmitDiagnostics(confirm: confirm, binding: binding)
+            commitBaseline(chatUUID: captured.chatUUID)
             cache.clearConversationRefs()
-            cache.setSelectedChat(captured, button: nil)
+            cache.setSelectedChat(captured.chatUUID, button: nil)
             let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
-            StderrLog.write("captured \(captured) timing total=\(totalMs)ms newTaskMs=\(newTaskMs) modelMs=\(modelMs) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) sendMs=\(sendMs) uuidMs=\(uuidMs) writeConfirmed=\(writeReport.confirmed ? 1 : 0) axErr=\(writeReport.axErr)")
+            StderrLog.write("captured \(captured.chatUUID) timing total=\(totalMs)ms newTaskMs=\(newTaskMs) modelMs=\(modelMs) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) sendMs=\(sendMs) uuidMs=\(uuidMs) writeConfirmed=\(writeReport.confirmed ? 1 : 0) axErr=\(writeReport.axErr) confirm=\(confirm.rawValue) binding=\(binding.rawValue)")
             recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
-            return captured
+            return captured.chatUUID
         }
 
         let tFocusStart = CFAbsoluteTimeGetCurrent()
@@ -240,9 +246,14 @@ extension LiveGeminiAXDriver {
             )
         }
         let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
+        let confirm: SubmitConfirmReason = followupOutcome == .confirmedByDB
+            ? .dbFallback
+            : (writeReport.confirmReason ?? .unknown)
+        let binding: SubmitBindingKind = .existing
+        lastSubmitDiagnosticsValue = SubmitDiagnostics(confirm: confirm, binding: binding)
         commitBaseline(chatUUID: existingChatUUID)
         let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
-        StderrLog.write("followup sent timing total=\(totalMs)ms focusMs=\(focusMs) modelMs=\(modelMs) baselineMs=\(baseMs) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) sendMs=\(sendMs) writeConfirmed=\(writeReport.confirmed ? 1 : 0) axErr=\(writeReport.axErr)")
+        StderrLog.write("followup sent timing total=\(totalMs)ms focusMs=\(focusMs) modelMs=\(modelMs) baselineMs=\(baseMs) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) sendMs=\(sendMs) writeConfirmed=\(writeReport.confirmed ? 1 : 0) axErr=\(writeReport.axErr) confirm=\(confirm.rawValue) binding=\(binding.rawValue)")
         recordAXOperationHealth(op: "submit_followup", elapsedMs: totalMs, timedOut: writeReport.timedOut)
         return existingChatUUID
     }

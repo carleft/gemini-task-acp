@@ -36,9 +36,23 @@ struct ApprovalClickRetryTracker: Equatable {
     /// Completed poll-level click rounds (including the first failed attempt).
     var completedPollRounds: Int
     var nextAttemptAt: TimeInterval
+    /// Set after waking from a screen lock so a stale/held/transient observation
+    /// cannot replay the previous decision onto a different card.
+    var requiresFreshObservation: Bool = false
+    var revalidationDeadline: TimeInterval? = nil
+    var allowActionField: UInt64? = nil
+    var isHostLevelConsent: Bool = false
+    var semantics: String = ""
 
     func matches(_ approval: ApprovalRequest) -> Bool {
         dedupKey == approval.dedupKey
+    }
+
+    func matchesDecisionContext(_ approval: ApprovalRequest) -> Bool {
+        dedupKey == approval.dedupKey
+            && allowActionField == approval.allowActionField
+            && isHostLevelConsent == approval.isHostLevelConsent
+            && semantics == approval.actionSemantics.rawValue
     }
 
     mutating func beginRoundFailure(at now: TimeInterval, policy: ApprovalClickRetryPolicy) {
@@ -55,7 +69,10 @@ struct ApprovalClickRetryTracker: Equatable {
             dedupKey: approval.dedupKey,
             allow: allow,
             completedPollRounds: 1,
-            nextAttemptAt: now + policy.pollBackoff
+            nextAttemptAt: now + policy.pollBackoff,
+            allowActionField: approval.allowActionField,
+            isHostLevelConsent: approval.isHostLevelConsent,
+            semantics: approval.actionSemantics.rawValue
         )
     }
 }
@@ -91,6 +108,14 @@ struct PostClickConvergence: Equatable {
     /// Latest observed probe outcome (sticky audit field above is kept separately).
     var lastObservedProbeSecondaryOutcome: SecondaryDialogOutcome? = nil
     var fastSettled: Bool = false
+    /// Frozen at timeout finish so a slow probe cannot relabel settle mode across the cap boundary.
+    var resolvedSettleMode: String? = nil
+    var lastActivityBlockCount: Int = 0
+    var lastRemyStatusLineCount: Int = 0
+    var lastToolCallCount: Int = 0
+    /// Allows at most one deferred timeout when a final DB reread sees the card
+    /// cleared or replaced, preventing unbounded loops on a one-read flicker.
+    var rereadRecoveryDeferred: Bool = false
 
     init(
         dedupKey: String,
@@ -109,7 +134,11 @@ struct PostClickConvergence: Equatable {
         lastPostClickStopAX: Bool? = nil,
         lastSecondaryOutcome: SecondaryDialogOutcome? = nil,
         lastObservedProbeSecondaryOutcome: SecondaryDialogOutcome? = nil,
-        fastSettled: Bool = false
+        fastSettled: Bool = false,
+        resolvedSettleMode: String? = nil,
+        lastActivityBlockCount: Int = 0,
+        lastRemyStatusLineCount: Int = 0,
+        lastToolCallCount: Int = 0
     ) {
         self.dedupKey = dedupKey
         self.clickedAt = clickedAt
@@ -128,6 +157,36 @@ struct PostClickConvergence: Equatable {
         self.lastSecondaryOutcome = lastSecondaryOutcome
         self.lastObservedProbeSecondaryOutcome = lastObservedProbeSecondaryOutcome
         self.fastSettled = fastSettled
+        self.resolvedSettleMode = resolvedSettleMode
+        self.lastActivityBlockCount = lastActivityBlockCount
+        self.lastRemyStatusLineCount = lastRemyStatusLineCount
+        self.lastToolCallCount = lastToolCallCount
+    }
+
+    mutating func updateActivityHighWater(sample: TurnObservation) {
+        lastActivityBlockCount = max(lastActivityBlockCount, sample.activityBlockCount)
+        lastRemyStatusLineCount = max(lastRemyStatusLineCount, sample.remyStatusLines.count)
+        lastToolCallCount = max(lastToolCallCount, sample.remyToolCalls.count)
+    }
+
+    mutating func recordMaterialActivityProgress(sample: TurnObservation, at now: TimeInterval) -> Bool {
+        if isHostLevelDeny { return false }
+        if let outcome = lastSecondaryOutcome {
+            switch outcome {
+            case .pressedFolderSheet, .none:
+                break
+            default:
+                return false
+            }
+        }
+        let activityGrew = sample.activityBlockCount > lastActivityBlockCount
+            || sample.remyStatusLines.count > lastRemyStatusLineCount
+            || sample.remyToolCalls.count > lastToolCallCount
+        guard activityGrew else { return false }
+        updateActivityHighWater(sample: sample)
+        clickedAt = now
+        declinedOrGoneSince = nil
+        return true
     }
 
     func matches(_ approval: ApprovalRequest) -> Bool {
@@ -213,6 +272,24 @@ struct PostClickConvergence: Equatable {
     func isTimedOut(at now: TimeInterval, timeout: TimeInterval) -> Bool {
         (now - clickedAt >= timeout) || isTotalCapExceeded(at: now, timeout: timeout)
     }
+
+    func effectiveConvergenceTimeout(
+        convergenceTimeout: TimeInterval,
+        allowConvergenceTimeout: TimeInterval
+    ) -> TimeInterval {
+        if isHostLevelDeny { return convergenceTimeout }
+        guard let lastSecondaryOutcome else {
+            return allowConvergenceTimeout
+        }
+        switch lastSecondaryOutcome {
+        case .defensiveCancelledUnexpectedDialog,
+             .unexpectedDialogCancelNotFound,
+             .unexpectedDialogUntouched:
+            return convergenceTimeout
+        case .pressedFolderSheet, .none:
+            return allowConvergenceTimeout
+        }
+    }
 }
 
 /// Pure decision logic for permission-click retries and post-click convergence across poll cycles.
@@ -220,6 +297,7 @@ struct ApprovalClickCoordinator {
     var retry: ApprovalClickRetryTracker?
     var convergence: PostClickConvergence?
     var lastFailureReason: String?
+    var screenLockWaitedSeconds: TimeInterval = 0
     let policy: ApprovalClickRetryPolicy
 
     init(
@@ -237,6 +315,7 @@ struct ApprovalClickCoordinator {
     mutating func clearRetry() {
         retry = nil
         lastFailureReason = nil
+        screenLockWaitedSeconds = 0
     }
 
     mutating func clearConvergence() {
@@ -246,18 +325,21 @@ struct ApprovalClickCoordinator {
     mutating func beginConvergence(_ state: PostClickConvergence) {
         retry = nil
         lastFailureReason = nil
+        screenLockWaitedSeconds = 0
         convergence = state
     }
 
     mutating func recordSuccessfulClick() {
         retry = nil
         lastFailureReason = nil
+        screenLockWaitedSeconds = 0
     }
 
     mutating func recordNonRetryableFailure(reason: String) {
         retry = nil
         convergence = nil
         lastFailureReason = reason
+        screenLockWaitedSeconds = 0
     }
 
     mutating func recordFirstClickFailure(
@@ -268,6 +350,36 @@ struct ApprovalClickCoordinator {
     ) {
         lastFailureReason = reason
         retry = ApprovalClickRetryTracker.start(approval: approval, allow: allow, now: now, policy: policy)
+    }
+
+    mutating func armRetryAfterUnlock(
+        approval: ApprovalRequest,
+        allow: Bool,
+        now: TimeInterval,
+        revalidationTimeout: TimeInterval
+    ) {
+        let deadline = now + max(0, revalidationTimeout)
+        if var active = retry, active.matches(approval), active.allow == allow {
+            active.nextAttemptAt = now
+            active.requiresFreshObservation = true
+            active.revalidationDeadline = deadline
+            active.allowActionField = approval.allowActionField
+            active.isHostLevelConsent = approval.isHostLevelConsent
+            active.semantics = approval.actionSemantics.rawValue
+            retry = active
+        } else {
+            retry = ApprovalClickRetryTracker(
+                dedupKey: approval.dedupKey,
+                allow: allow,
+                completedPollRounds: 0,
+                nextAttemptAt: now,
+                requiresFreshObservation: true,
+                revalidationDeadline: deadline,
+                allowActionField: approval.allowActionField,
+                isHostLevelConsent: approval.isHostLevelConsent,
+                semantics: approval.actionSemantics.rawValue
+            )
+        }
     }
 
     /// When the same approval is still visible on a later poll and permission was already requested.

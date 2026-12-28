@@ -29,6 +29,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("TurnLog", { try TurnLogTests().runAll() }),
     ("TurnTrace", { try TurnTraceTests().runAll() }),
     ("TurnPipeline", { try TurnPipelineTests().runAll() }),
+    ("TimeoutDiagnostics", { try TimeoutDiagnosticsTests().runAll() }),
     ("TurnTerminalOutcome", { try TurnTerminalOutcomeTests().runAll() }),
     ("ToolCallImage", { try ToolCallImageTests().runAll() }),
     ("DBConsentCard", { try DBConsentCardTests().runAll() }),

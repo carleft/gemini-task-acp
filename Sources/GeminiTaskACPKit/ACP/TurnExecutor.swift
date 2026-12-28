@@ -88,6 +88,9 @@ final class TurnExecutor {
             recorder: recorder,
             probePostClick: { [driver] uuid, req in
                 driver.probePostClickState(chatUUID: uuid, expected: req)
+            },
+            probePostClickReadOnly: { [driver] uuid, req in
+                driver.probePostClickStateReadOnly(chatUUID: uuid, expected: req)
             }
         )
         self.submissionCoordinator = TurnSubmissionCoordinator(
@@ -198,6 +201,7 @@ final class TurnExecutor {
         var permissions = PermissionGate()
         let clickRetryPolicy = approvalClickRetryPolicy ?? ApprovalClickRetryPolicy.from(environment: environment)
         let convergenceTimeout = RuntimeConfig.permissionConvergenceTimeout(environment: environment)
+        let allowConvergenceTimeout = RuntimeConfig.allowPermissionConvergenceTimeout(environment: environment)
         var approvalClick = ApprovalClickCoordinator(policy: clickRetryPolicy)
         var lastLog = Date.distantPast
         let turnTimeout = RuntimeConfig.turnTimeout(environment: environment)
@@ -213,6 +217,9 @@ final class TurnExecutor {
             graceInterval: min(stallTimeout, DBTurnCoordinator.defaultTransientGrace)
         )
         var stall: TurnStallWatchdog.Expiry?
+        let turnLoopStartedAt = Date()
+        var noUserRowWaitStartedAt: Date? = nil
+        var inPendingUserRowPhase = false
 
         // PermissionGate mutates on resume. Share one decision per read with the finish path.
         func observeProgress(_ sample: TurnObservation, now: TimeInterval) -> Bool {
@@ -228,9 +235,27 @@ final class TurnExecutor {
             return recovering
         }
 
-        func failObservation(_ sample: TurnObservation, shouldStop: Bool) -> TurnOutcome {
+        func failObservation(
+            _ sample: TurnObservation,
+            shouldStop: Bool,
+            noUserRowTimeoutSnapshot: NoUserRowTimeoutSnapshot? = nil,
+            preProbeWaitMs: Int? = nil
+        ) -> TurnOutcome {
             if shouldStop {
                 _ = driver.stopSelectedConversation(chatUUID: chatUUID)
+            }
+            if sample.dbDiagnostic == "no-user-row-timeout" {
+                let timeoutSec = DBTurnCoordinator.resolvedNoUserRowTimeout(environment: environment)
+                let waitAnchor = noUserRowWaitStartedAt ?? turnLoopStartedAt
+                let waitMs = preProbeWaitMs ?? max(0, Int((Date().timeIntervalSince(waitAnchor) * 1000).rounded()))
+                let probeFields = NoUserRowTimeoutDiagnostics.logFields(snapshot: noUserRowTimeoutSnapshot)
+                turnLog.layer(
+                    "engine",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "no_user_row_timeout",
+                    fields: "timeoutSec=\(timeoutSec) waitMs=\(waitMs) \(probeFields)"
+                )
             }
             dispatch(
                 output: engine.markFailed(reason: "error"),
@@ -304,12 +329,79 @@ final class TurnExecutor {
             if sample.error != nil {
                 let errorEval = errorGraceTracker.evaluate(diagnostic: sample.dbDiagnostic)
                 if errorEval.shouldFail {
+                    if sample.dbDiagnostic == "no-user-row-timeout" {
+                        if control.isCancelled() {
+                            return finishClientCancelTurn(
+                                chatUUID: chatUUID,
+                                engine: engine,
+                                presenter: presenter,
+                                stored: stored,
+                                turnId: turnId,
+                                obsSeq: obsSeq,
+                                sample: sample,
+                                trace: trace,
+                                imageExport: imageExport,
+                                control: control,
+                                counters: &counters,
+                                polls: polls
+                            )
+                        }
+                        let preProbeWaitMs = max(0, Int((Date().timeIntervalSince(noUserRowWaitStartedAt ?? turnLoopStartedAt) * 1000).rounded()))
+                        let timeoutSnapshot = driver.probeNoUserRowTimeoutState(
+                            chatUUID: chatUUID,
+                            shouldCancel: { control.isCancelled() }
+                        )
+                        if control.isCancelled() {
+                            return finishClientCancelTurn(
+                                chatUUID: chatUUID,
+                                engine: engine,
+                                presenter: presenter,
+                                stored: stored,
+                                turnId: turnId,
+                                obsSeq: obsSeq,
+                                sample: sample,
+                                trace: trace,
+                                imageExport: imageExport,
+                                control: control,
+                                counters: &counters,
+                                polls: polls
+                            )
+                        }
+                        if let deadline, Date() >= deadline {
+                            break
+                        }
+                        return failObservation(
+                            sample,
+                            shouldStop: errorEval.shouldStopConversation,
+                            noUserRowTimeoutSnapshot: timeoutSnapshot,
+                            preProbeWaitMs: preProbeWaitMs
+                        )
+                    }
                     return failObservation(sample, shouldStop: errorEval.shouldStopConversation)
                 }
                 driver.waitForNextPoll(timeout: driver.pollInterval)
                 continue
             }
             errorGraceTracker.reset()
+            if sample.dbDiagnostic == "no-user-row" {
+                inPendingUserRowPhase = true
+                if noUserRowWaitStartedAt == nil {
+                    noUserRowWaitStartedAt = Date()
+                }
+            } else if sample.dbDiagnostic == "no-user-row-timeout" {
+                inPendingUserRowPhase = true
+            } else if sample.dbDiagnostic == "transient-error" || sample.dbDiagnostic == "transient-timeout" {
+                // Keep pending-user phase and wait anchor intact across inconclusive DB reads.
+            } else if sample.dbDiagnostic == "awaiting-assistant-row"
+                || sample.dbDiagnostic == "no-assistant-row-timeout"
+                || sample.origin == .assistant
+                || sample.origin == .heldAfterAssistant
+                || sample.latestRowPK != nil
+                || !sample.markdown.isEmpty
+                || sample.dbDiagnostic != nil {
+                inPendingUserRowPhase = false
+                noUserRowWaitStartedAt = nil
+            }
             let recovering = observeProgress(sample, now: now)
             if let approval = sample.approval {
                 let output = engine.process(TurnEngineInput(
@@ -345,6 +437,7 @@ final class TurnExecutor {
                     permissions: &permissions,
                     approvalClick: &approvalClick,
                     convergenceTimeout: convergenceTimeout,
+                    allowConvergenceTimeout: allowConvergenceTimeout,
                     locale: locale,
                     finishClientCancel: {
                         finishClientCancelTurn(
@@ -409,17 +502,29 @@ final class TurnExecutor {
                         let postClickCardToken = convergence.lastPostClickCardState?.rawValue ?? "-"
                         let postClickStopToken = convergence.lastPostClickStopAX.map { $0 ? "1" : "0" } ?? "-"
                         let secondaryToken = convergence.lastSecondaryOutcome?.logToken ?? "none"
-                        let settleModeToken = convergence.settleModeToken(at: Date().timeIntervalSince1970, timeout: convergenceTimeout)
+                        let probeSecondaryToken = convergence.lastObservedProbeSecondaryOutcome?.logToken ?? "-"
+                        let effectiveTimeout = convergence.effectiveConvergenceTimeout(
+                            convergenceTimeout: convergenceTimeout,
+                            allowConvergenceTimeout: allowConvergenceTimeout
+                        )
+                        let settleModeToken = convergence.resolvedSettleMode ?? convergence.settleModeToken(
+                            at: Date().timeIntervalSince1970,
+                            timeout: effectiveTimeout
+                        )
                         if convergence.hasObservedNewReply {
-                            if sample.stopVisible {
-                                _ = driver.stopConversation(chatUUID: chatUUID)
+                            let stopRequested = sample.stopVisible && !convergence.fastSettled
+                            let stopResultToken: String
+                            if stopRequested {
+                                stopResultToken = driver.stopSelectedConversation(chatUUID: chatUUID) ? "1" : "0"
+                            } else {
+                                stopResultToken = "-"
                             }
                             turnLog.layer(
                                 "engine",
                                 turnId: turnId,
                                 obsSeq: obsSeq,
                                 event: "consent_convergence_reply_settled",
-                                fields: "reason=\(convergence.reasonCode) actionField=\(convergence.allowActionField.map(String.init) ?? "none") semantics=\(convergence.semantics) comp=\(sample.dbCompletion.label) postClickCard=\(postClickCardToken) postClickStopAX=\(postClickStopToken) secondary=\(secondaryToken) settleMode=\(settleModeToken)"
+                                fields: "reason=\(convergence.reasonCode) actionField=\(convergence.allowActionField.map(String.init) ?? "none") semantics=\(convergence.semantics) comp=\(sample.dbCompletion.label) postClickCard=\(postClickCardToken) postClickStopAX=\(postClickStopToken) secondary=\(secondaryToken) probeSecondary=\(probeSecondaryToken) settleMode=\(settleModeToken) stopRequested=\(stopRequested ? 1 : 0) stopResult=\(stopResultToken)"
                             )
                             trace.recordEngineEvent(event: "consent_convergence_reply_settled", obsSeq: obsSeq, reason: convergence.reasonCode)
                             dispatch(
@@ -453,13 +558,19 @@ final class TurnExecutor {
                                 counters: counters
                             )
                         }
-                        _ = driver.stopConversation(chatUUID: chatUUID)
+                        let stopRequested = !convergence.fastSettled
+                        let stopResultToken: String
+                        if stopRequested {
+                            stopResultToken = driver.stopSelectedConversation(chatUUID: chatUUID) ? "1" : "0"
+                        } else {
+                            stopResultToken = "-"
+                        }
                         turnLog.layer(
                             "engine",
                             turnId: turnId,
                             obsSeq: obsSeq,
                             event: "consent_convergence_timeout",
-                            fields: "reason=\(convergence.reasonCode) actionField=\(convergence.allowActionField.map(String.init) ?? "none") semantics=\(convergence.semantics) postClickCard=\(postClickCardToken) postClickStopAX=\(postClickStopToken) secondary=\(secondaryToken) settleMode=\(settleModeToken)"
+                            fields: "reason=\(convergence.reasonCode) actionField=\(convergence.allowActionField.map(String.init) ?? "none") semantics=\(convergence.semantics) postClickCard=\(postClickCardToken) postClickStopAX=\(postClickStopToken) secondary=\(secondaryToken) probeSecondary=\(probeSecondaryToken) settleMode=\(settleModeToken) stopRequested=\(stopRequested ? 1 : 0) stopResult=\(stopResultToken)"
                         )
                         trace.recordEngineEvent(event: "consent_convergence_timeout", obsSeq: obsSeq, reason: convergence.reasonCode)
                         dispatch(
@@ -667,7 +778,8 @@ final class TurnExecutor {
             )
         }
         if let deadline, Date() >= deadline { stall = nil }
-        let stopped = driver.stopSelectedConversation(chatUUID: chatUUID)
+        let skipStopForNoUserRow = stall == nil && inPendingUserRowPhase
+        let stopped = skipStopForNoUserRow ? false : driver.stopSelectedConversation(chatUUID: chatUUID)
         let reason = stall == nil ? "timeout" : "post_assistant_stall"
         var fields = "because=\(reason)"
         if let stall {

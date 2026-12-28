@@ -24,6 +24,8 @@ protocol AgentDriver: AnyObject {
     func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult
     /// Lightweight post-click AX probe (card state, real AX stop button, unexpected secondary dialog).
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe?
+    /// Read-only post-click probe: never presses Cancel on unexpected secondary dialogs.
+    func probePostClickStateReadOnly(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe?
     func stopConversation(chatUUID: String) -> Bool
     /// Automatic failure handling must never navigate to a different conversation.
     func stopSelectedConversation(chatUUID: String) -> Bool
@@ -56,6 +58,10 @@ protocol AgentDriver: AnyObject {
     func turnBaselineAssistantPK(chatUUID: String) -> Int64?
     /// Last AX image-export selection diagnostics for `image_export` logs.
     func lastImageExportLogFields() -> String
+    /// Submit confirmation provenance from the most recent successful `submit`.
+    func lastSubmitDiagnostics() -> SubmitDiagnostics?
+    /// Timeout-only read-only AX + DB snapshot for `no-user-row-timeout` diagnostics.
+    func probeNoUserRowTimeoutState(chatUUID: String, shouldCancel: (() -> Bool)?) -> NoUserRowTimeoutSnapshot?
     /// Reports interactive Keychain access phases so the ACP client can tell the user why a turn is waiting.
     func setKeychainInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?)
 }
@@ -97,7 +103,7 @@ extension AgentDriver {
         attachments: [PromptAttachment]
     ) throws -> String {
         if !attachments.isEmpty {
-            throw DriverError(message: "prompt attachments are not supported by this driver")
+            throw DriverError(message: "prompt attachments are not supported by this driver", stage: .imageAttachFailed)
         }
         return try submit(
             existingChatUUID: existingChatUUID,
@@ -186,7 +192,18 @@ extension AgentDriver {
         return nil
     }
     func lastImageExportLogFields() -> String { "" }
+    func lastSubmitDiagnostics() -> SubmitDiagnostics? { nil }
+    func probeNoUserRowTimeoutState(chatUUID: String, shouldCancel: (() -> Bool)?) -> NoUserRowTimeoutSnapshot? {
+        _ = chatUUID
+        _ = shouldCancel
+        return nil
+    }
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
+        _ = chatUUID
+        _ = expected
+        return nil
+    }
+    func probePostClickStateReadOnly(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
         _ = chatUUID
         _ = expected
         return nil

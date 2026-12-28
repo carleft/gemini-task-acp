@@ -45,7 +45,7 @@ struct TurnReplyState: Equatable {
 /// come from the decrypted chat-store row.
 enum DBTurnCoordinator {
     static let defaultTransientGrace: TimeInterval = 3.0
-    static let defaultNoUserRowTimeout: TimeInterval = 18.0
+    static let defaultNoUserRowTimeout: TimeInterval = RuntimeConfig.defaultNoUserRowTimeout
     static let defaultNoAssistantRowTimeout: TimeInterval = 120.0
     static let deliveryFailureError = "Gemini message send/response failed"
     static let noUserRowTimeoutError =
@@ -57,9 +57,8 @@ enum DBTurnCoordinator {
         override: TimeInterval? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> TimeInterval {
-        _ = environment
-        if let override, override > 0 { return override }
-        return defaultNoUserRowTimeout
+        if let override, override.isFinite, override > 0 { return override }
+        return RuntimeConfig.noUserRowTimeout(environment: environment)
     }
 
     static func resolvedNoAssistantRowTimeout(
@@ -67,7 +66,7 @@ enum DBTurnCoordinator {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> TimeInterval {
         _ = environment
-        if let override, override > 0 { return override }
+        if let override, override.isFinite, override > 0 { return override }
         return defaultNoAssistantRowTimeout
     }
 

@@ -472,7 +472,8 @@ extension LiveGeminiAXDriver {
             if GeminiAX.runningApplication() == nil { return fail("no-app") }
             if isScreenLocked() { return fail("screen-locked") }
             if isDisplayAsleep() { return fail("display-asleep") }
-            StderrLog.write("resolveTool requireApp failed err=\(error)")
+            let errKind = (error as? DriverError)?.kind?.logToken ?? (error as? DriverError)?.stage?.rawValue ?? "unknown"
+            StderrLog.write("resolveTool requireApp failed errKind=\(errKind)")
             return fail("no-window")
         }
         return preservingFocus("resolveToolImpl", settleMs: 40) {
@@ -538,7 +539,8 @@ extension LiveGeminiAXDriver {
                         )
                         return (true, search)
                     } catch {
-                        StderrLog.write("resolveTool focus failed chat=\(targetUUID) err=\(error)")
+                        let errKind = (error as? DriverError)?.kind?.logToken ?? (error as? DriverError)?.stage?.rawValue ?? "unknown"
+                        StderrLog.write("resolveTool focus failed chat=\(targetUUID) errKind=\(errKind)")
                         return (false, nil)
                     }
                 },
@@ -799,7 +801,11 @@ extension LiveGeminiAXDriver {
         return ToolCardMatching.applyChildTextFallback(to: base, childTexts: childTexts)
     }
 
-    func probePostClickStateImpl(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
+    func probePostClickStateImpl(
+        chatUUID: String,
+        expected: ApprovalRequest,
+        allowDefensiveCancel: Bool = true
+    ) -> PostClickAXProbe? {
         guard let application = GeminiAX.runningApplication(),
               let (axApp, window) = cachedWindow(for: application) else {
             return nil
@@ -819,11 +825,13 @@ extension LiveGeminiAXDriver {
             for dialog in newDialogs {
                 if expected.kind == "folder", dialog.isSheet { continue }
                 sawUnexpectedDialog = true
+                if !allowDefensiveCancel { continue }
                 var buttons: [AXUIElement] = []
                 axFindAll(dialog.element, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
                 if buttons.isEmpty { continue }
                 let snapshots = buttons.map(buttonSnapshot)
-                if let match = ToolCardMatching.selectUnexpectedDialogCancelButton(buttons: snapshots) {
+                if allowDefensiveCancel,
+                   let match = ToolCardMatching.selectUnexpectedDialogCancelButton(buttons: snapshots) {
                     let pressErr = preservingFocus("probePostClickCancel", settleMs: 40) {
                         axPress(buttons[match.index])
                     }
@@ -835,7 +843,11 @@ extension LiveGeminiAXDriver {
                 }
             }
             if secondaryOutcome == .none, sawUnexpectedDialog {
-                secondaryOutcome = sawFailedCancelPress ? .unexpectedDialogUntouched : .unexpectedDialogCancelNotFound
+                if allowDefensiveCancel {
+                    secondaryOutcome = sawFailedCancelPress ? .unexpectedDialogUntouched : .unexpectedDialogCancelNotFound
+                } else {
+                    secondaryOutcome = .unexpectedDialogUntouched
+                }
             }
         }
 

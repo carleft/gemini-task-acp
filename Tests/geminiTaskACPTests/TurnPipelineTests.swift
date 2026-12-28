@@ -1386,7 +1386,11 @@ final class TurnPipelineTests {
         let log = TurnLog(environment: [:], directory: logDir)
         let recorder = TurnTraceRecorder(turnLog: log)
         let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
-        let driver = HostConsentScriptDriver(approval: approval, approvalPolls: .max)
+        let driver = HostConsentScriptDriver(
+            approval: approval,
+            approvalPolls: .max,
+            markdownAfterFirstPoll: "Gemini declined inline."
+        )
         let transport = RecordingPermissionTransport()
         let flow = TurnPermissionFlow(driver: driver, transport: transport, turnLog: log, recorder: recorder)
 
@@ -1436,6 +1440,7 @@ final class TurnPipelineTests {
         var updatedSample = firstSample
         updatedSample.markdown = "Gemini declined inline."
         updatedSample.byteSize = updatedSample.markdown.count
+        _ = driver.observation(chatUUID: "c-b1")
         let step2 = flow.handleApprovalPoll(
             approval: approval,
             sample: updatedSample,
@@ -1479,6 +1484,7 @@ final class TurnPipelineTests {
             permissions: &permissions,
             approvalClick: &approvalClick,
             convergenceTimeout: 0.0,
+            allowConvergenceTimeout: 0.0,
             finishClientCancel: { .stop("cancelled") },
             finishPermissionCancel: { .stop("cancelled") },
             failPermissionClick: { .failure($0) },
@@ -2333,6 +2339,7 @@ final class TurnPipelineTests {
             permissions: &permissions,
             approvalClick: &approvalClick,
             convergenceTimeout: 12.0,
+            allowConvergenceTimeout: 12.0,
             finishClientCancel: { .stop("cancelled") },
             finishPermissionCancel: { .stop("cancelled") },
             failPermissionClick: { .failure($0) },
@@ -2389,10 +2396,13 @@ final class TurnPipelineTests {
         XCTAssertEqual(outcome.stopReason, "end_turn")
         XCTAssertEqual(transport.permissionRequestCount, 0)
         XCTAssertEqual(driver.recordedAllows, [false])
+        XCTAssertEqual(driver.stopSelectedCalls, 0)
+        XCTAssertEqual(driver.stopCalls, 0)
         XCTAssertTrue(capturedLog.contains("postClickCard=declined"), capturedLog)
         XCTAssertTrue(capturedLog.contains("postClickStopAX=0"), capturedLog)
         XCTAssertTrue(capturedLog.contains("secondary=none"), capturedLog)
         XCTAssertTrue(capturedLog.contains("settleMode=ax-fast"), capturedLog)
+        XCTAssertTrue(capturedLog.contains("stopRequested=0 stopResult=-"), capturedLog)
     }
 
     func testPostClickConvergenceCalmPeriodReset() {
@@ -2734,6 +2744,7 @@ final class TurnPipelineTests {
             "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0",
             "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
             "GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT": convergenceTimeout,
+            "GEMINI_TASK_ACP_ALLOW_PERMISSION_CONVERGENCE_TIMEOUT": convergenceTimeout,
         ]) {
             let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
             let server = AcpSessionServer(
@@ -2929,6 +2940,7 @@ private final class HostConsentScriptDriver: AgentDriver {
     var stopVisibleWhileApproved: Bool = true
     var recordedAllows: [Bool] = []
     var stopCalls = 0
+    var stopSelectedCalls = 0
     var resolveResult: ToolCardResolveResult = .success
     var resolveScript: ((Int) -> ToolCardResolveResult)? = nil
     var probePostClickHandler: ((String, ApprovalRequest) -> PostClickAXProbe?)? = nil
@@ -3011,6 +3023,13 @@ private final class HostConsentScriptDriver: AgentDriver {
         stopCalls += 1
         lock.unlock()
         return true
+    }
+
+    func stopSelectedConversation(chatUUID: String) -> Bool {
+        lock.lock()
+        stopSelectedCalls += 1
+        lock.unlock()
+        return stopConversation(chatUUID: chatUUID)
     }
 
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe? {
