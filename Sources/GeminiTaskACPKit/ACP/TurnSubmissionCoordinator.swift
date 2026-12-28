@@ -329,6 +329,7 @@ struct TurnSubmissionCoordinator {
             }
             record.updatedAt = now
             record.closedAt = nil
+            record.pendingDeleteAt = nil
             if let fallbackTitle,
                record.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 record.title = fallbackTitle
