@@ -138,7 +138,8 @@ extension LiveGeminiAXDriver {
 
         let axResult: AXDeleteStageResult = tryWithAXLock(
             op: "deleteConversation",
-            timeout: min(remaining(), RuntimeConfig.axLockTimeout())
+            timeout: min(remaining(), RuntimeConfig.axLockTimeout()),
+            priority: .low
         ) {
             preservingFocus("deleteConversation", settleMs: 60, watchMs: 800) {
             guard let context = try? requireApp() else {

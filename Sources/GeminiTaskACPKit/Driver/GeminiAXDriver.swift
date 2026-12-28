@@ -202,6 +202,22 @@ final class LiveGeminiAXDriver: AgentDriver {
         expected: ApprovalRequest?,
         shouldCancel: (() -> Bool)?
     ) -> ToolCardResolveResult {
+        resolveToolCard(
+            chatUUID: chatUUID,
+            allow: allow,
+            expected: expected,
+            shouldCancel: shouldCancel,
+            lockTimeout: nil
+        )
+    }
+
+    func resolveToolCard(
+        chatUUID: String?,
+        allow: Bool,
+        expected: ApprovalRequest?,
+        shouldCancel: (() -> Bool)?,
+        lockTimeout: TimeInterval?
+    ) -> ToolCardResolveResult {
         let actionField = expected?.allowActionField
         let semantics = expected?.actionSemantics.rawValue ?? ToolConsentActionSemantics.inTaskTool.rawValue
         if allow, expected?.isHostLevelConsent == true {
@@ -212,9 +228,19 @@ final class LiveGeminiAXDriver: AgentDriver {
                 actionSemantics: semantics
             )
         }
+        let baseTimeout = RuntimeConfig.axLockTimeout()
+        let effectiveTimeout = lockTimeout.map { min(baseTimeout, max(0, $0)) } ?? baseTimeout
         do {
-            return try withAXLock(op: "resolveToolCard", timeout: RuntimeConfig.axLockTimeout(), shouldCancel: shouldCancel) {
-                resolveToolImpl(chatUUID: chatUUID, allow: allow, expected: expected)
+            return try withAXLock(op: "resolveToolCard", timeout: effectiveTimeout, shouldCancel: shouldCancel) {
+                if shouldCancel?() == true {
+                    return ToolCardResolveResult(
+                        ok: false,
+                        reason: "ax-lock-cancelled",
+                        allowActionField: actionField,
+                        actionSemantics: semantics
+                    )
+                }
+                return resolveToolImpl(chatUUID: chatUUID, allow: allow, expected: expected)
             }
         } catch let error as DriverError {
             let reason: String
@@ -377,6 +403,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     func withAXLock<T>(
         op: String,
         timeout: TimeInterval? = nil,
+        priority: AXLockPriority = .high,
         shouldCancel: (() -> Bool)? = nil,
         _ body: () throws -> T
     ) throws -> T {
@@ -387,7 +414,7 @@ final class LiveGeminiAXDriver: AgentDriver {
         }
         let effectiveTimeout = timeout ?? RuntimeConfig.axLockTimeout()
         let acquiredGuard = try axProcessLock.acquireForDriver(
-            op: op, timeout: effectiveTimeout, shouldCancel: shouldCancel
+            op: op, timeout: effectiveTimeout, priority: priority, shouldCancel: shouldCancel
         )
         defer { acquiredGuard.release() }
         return try sync {
@@ -401,6 +428,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     func tryWithAXLock<T>(
         op: String,
         timeout: TimeInterval,
+        priority: AXLockPriority = .high,
         shouldCancel: (() -> Bool)? = nil,
         _ body: () -> T
     ) -> T? {
@@ -409,7 +437,12 @@ final class LiveGeminiAXDriver: AgentDriver {
             defer { axLockDepth -= 1 }
             return body()
         }
-        guard case .acquired(let token, _) = axProcessLock.acquire(op: op, timeout: timeout, shouldCancel: shouldCancel) else {
+        guard case .acquired(let token, _) = axProcessLock.acquire(
+            op: op,
+            timeout: timeout,
+            priority: priority,
+            shouldCancel: shouldCancel
+        ) else {
             return nil
         }
         defer { token.release() }
@@ -440,8 +473,13 @@ extension AXProcessLock {
         return RuntimeConfig.turnTimeout().map { min(baseTimeout, $0) } ?? baseTimeout
     }
 
-    func acquireForDriver(op: String, timeout: TimeInterval, shouldCancel: (() -> Bool)?) throws -> LockGuard {
-        switch acquire(op: op, timeout: timeout, shouldCancel: shouldCancel) {
+    func acquireForDriver(
+        op: String,
+        timeout: TimeInterval,
+        priority: AXLockPriority = .high,
+        shouldCancel: (() -> Bool)?
+    ) throws -> LockGuard {
+        switch acquire(op: op, timeout: timeout, priority: priority, shouldCancel: shouldCancel) {
         case .acquired(let token, _):
             return token
         case .cancelled:

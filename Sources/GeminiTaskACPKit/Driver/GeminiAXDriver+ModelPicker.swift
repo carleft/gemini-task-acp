@@ -99,7 +99,7 @@ extension LiveGeminiAXDriver {
         }
 
         let timeout = min(2.0, RuntimeConfig.axLockTimeout())
-        let outcome: PickerProbeOutcome = tryWithAXLock(op: "pickerModels", timeout: timeout) {
+        let outcome: PickerProbeOutcome = tryWithAXLock(op: "pickerModels", timeout: timeout, priority: .low) {
             guard let app = GeminiAX.runningApplication(),
                   let (application, window) = cachedWindow(for: app)
             else {

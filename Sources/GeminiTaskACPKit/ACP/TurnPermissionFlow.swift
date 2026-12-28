@@ -457,10 +457,14 @@ struct TurnPermissionFlow {
                     allow: allow,
                     approval: approval,
                     control: control,
+                    turnDeadline: turnDeadline,
                     policy: approvalClick.policy
                 )
                 if control.isCancelled() {
                     return .finish(finishClientCancel())
+                }
+                if !resolve.ok, turnDeadline.map({ Date() >= $0 }) == true {
+                    return .continueLoop(skipDriverPollWait: true)
                 }
                 recorder.logPermissionClick(
                     allow: allow,
@@ -648,10 +652,14 @@ struct TurnPermissionFlow {
             allow: allow,
             approval: approval,
             control: control,
+            turnDeadline: turnDeadline,
             policy: approvalClick.policy
         )
         if control.isCancelled() {
             return .finish(finishClientCancel())
+        }
+        if !resolve.ok, turnDeadline.map({ Date() >= $0 }) == true {
+            return .continueLoop(skipDriverPollWait: true)
         }
         recorder.logPermissionClick(
             allow: allow,
@@ -948,20 +956,35 @@ struct TurnPermissionFlow {
         allow: Bool,
         approval: ApprovalRequest,
         control: TurnControl,
+        turnDeadline: Date?,
         policy: ApprovalClickRetryPolicy
     ) -> ToolCardResolveResult {
         let attempts = max(1, policy.intraRoundAttempts)
         var last = ToolCardResolveResult.failure("card-not-found")
+        let shouldCancel: () -> Bool = {
+            if control.isCancelled() { return true }
+            if let turnDeadline, Date() >= turnDeadline { return true }
+            return false
+        }
         for attempt in 0..<attempts {
             if control.isCancelled() { return .failure("cancelled") }
-            let resolve = driver.resolveToolCard(chatUUID: chatUUID, allow: allow, expected: approval)
-            if resolve.ok || Self.isNonRetryableReason(resolve.reason) || resolve.reason == "screen-locked" {
+            if let turnDeadline, Date() >= turnDeadline { return .failure("turn-deadline-exceeded") }
+            let remainingLockTimeout = turnDeadline.map { max(0, $0.timeIntervalSinceNow) }
+            let resolve = driver.resolveToolCard(
+                chatUUID: chatUUID,
+                allow: allow,
+                expected: approval,
+                shouldCancel: shouldCancel,
+                lockTimeout: remainingLockTimeout
+            )
+            if resolve.ok || Self.isNonRetryableReason(resolve.reason) || resolve.reason == "screen-locked" || resolve.reason == "ax-lock-cancelled" {
                 return resolve
             }
             last = resolve
             if attempt + 1 < attempts, policy.intraRoundDelay > 0 {
                 Thread.sleep(forTimeInterval: policy.intraRoundDelay)
                 if control.isCancelled() { return .failure("cancelled") }
+                if let turnDeadline, Date() >= turnDeadline { return .failure("turn-deadline-exceeded") }
             }
         }
         StderrLog.write("ax: resolveToolCard failed after \(attempts) intra-round attempts kind=\(approval.kind) reason=\(last.reason)")

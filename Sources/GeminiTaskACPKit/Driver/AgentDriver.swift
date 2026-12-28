@@ -22,6 +22,13 @@ protocol AgentDriver: AnyObject {
     func waitForNextPoll(timeout: TimeInterval)
     func endObservation()
     func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult
+    func resolveToolCard(
+        chatUUID: String?,
+        allow: Bool,
+        expected: ApprovalRequest?,
+        shouldCancel: (() -> Bool)?,
+        lockTimeout: TimeInterval?
+    ) -> ToolCardResolveResult
     /// Lightweight post-click AX probe (card state, real AX stop button, unexpected secondary dialog).
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe?
     /// Read-only post-click probe: never presses Cancel on unexpected secondary dialogs.
@@ -210,6 +217,17 @@ extension AgentDriver {
     }
     func resolveToolCard(allow: Bool) -> ToolCardResolveResult {
         resolveToolCard(chatUUID: nil, allow: allow, expected: nil)
+    }
+    func resolveToolCard(
+        chatUUID: String?,
+        allow: Bool,
+        expected: ApprovalRequest?,
+        shouldCancel: (() -> Bool)?,
+        lockTimeout: TimeInterval?
+    ) -> ToolCardResolveResult {
+        _ = shouldCancel
+        _ = lockTimeout
+        return resolveToolCard(chatUUID: chatUUID, allow: allow, expected: expected)
     }
 }
 
