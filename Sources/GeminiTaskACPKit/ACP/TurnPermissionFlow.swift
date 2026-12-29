@@ -442,8 +442,9 @@ struct TurnPermissionFlow {
             case .idle:
                 break
             case .waitUntil(let retryDeadline):
+                let retryUptime = ProcessInfo.processInfo.systemUptime + max(0, retryDeadline - pollNow)
                 waitForApprovalClickRetry(
-                    until: retryDeadline,
+                    until: retryUptime,
                     turnDeadline: turnDeadline,
                     control: control
                 )
@@ -457,10 +458,14 @@ struct TurnPermissionFlow {
                     allow: allow,
                     approval: approval,
                     control: control,
+                    turnDeadline: turnDeadline,
                     policy: approvalClick.policy
                 )
                 if control.isCancelled() {
                     return .finish(finishClientCancel())
+                }
+                if !resolve.ok, turnDeadline.map({ Date() >= $0 }) == true {
+                    return .continueLoop(skipDriverPollWait: true)
                 }
                 recorder.logPermissionClick(
                     allow: allow,
@@ -648,10 +653,14 @@ struct TurnPermissionFlow {
             allow: allow,
             approval: approval,
             control: control,
+            turnDeadline: turnDeadline,
             policy: approvalClick.policy
         )
         if control.isCancelled() {
             return .finish(finishClientCancel())
+        }
+        if !resolve.ok, turnDeadline.map({ Date() >= $0 }) == true {
+            return .continueLoop(skipDriverPollWait: true)
         }
         recorder.logPermissionClick(
             allow: allow,
@@ -930,14 +939,22 @@ struct TurnPermissionFlow {
     }
 
     private func waitForApprovalClickRetry(
-        until retryDeadline: TimeInterval,
+        until retryUptime: TimeInterval,
         turnDeadline: Date?,
-        control: TurnControl
+        control: TurnControl,
+        deadlineUptime: TimeInterval? = nil
     ) {
-        while Date().timeIntervalSince1970 < retryDeadline {
-            if turnDeadline.map({ Date() >= $0 }) == true { return }
+        let effectiveUptime = deadlineUptime ?? turnDeadline.map {
+            ProcessInfo.processInfo.systemUptime + $0.timeIntervalSinceNow
+        }
+        while ProcessInfo.processInfo.systemUptime < retryUptime {
+            if let effectiveUptime, ProcessInfo.processInfo.systemUptime >= effectiveUptime { return }
             if control.isCancelled() { return }
-            let remaining = retryDeadline - Date().timeIntervalSince1970
+            var remaining = retryUptime - ProcessInfo.processInfo.systemUptime
+            if let effectiveUptime {
+                remaining = min(remaining, effectiveUptime - ProcessInfo.processInfo.systemUptime)
+            }
+            if remaining <= 0 { return }
             driver.waitForNextPoll(timeout: min(0.1, max(0, remaining)))
             if control.isCancelled() { return }
         }
@@ -948,20 +965,56 @@ struct TurnPermissionFlow {
         allow: Bool,
         approval: ApprovalRequest,
         control: TurnControl,
+        turnDeadline: Date?,
         policy: ApprovalClickRetryPolicy
     ) -> ToolCardResolveResult {
         let attempts = max(1, policy.intraRoundAttempts)
         var last = ToolCardResolveResult.failure("card-not-found")
+        let deadlineUptime = turnDeadline.map {
+            ProcessInfo.processInfo.systemUptime + $0.timeIntervalSinceNow
+        }
+        func deadlineExceeded() -> Bool {
+            if let turnDeadline, Date() >= turnDeadline { return true }
+            guard let deadlineUptime else { return false }
+            return ProcessInfo.processInfo.systemUptime >= deadlineUptime
+        }
+        let shouldCancel: () -> Bool = {
+            if control.isCancelled() { return true }
+            if deadlineExceeded() { return true }
+            return false
+        }
         for attempt in 0..<attempts {
             if control.isCancelled() { return .failure("cancelled") }
-            let resolve = driver.resolveToolCard(chatUUID: chatUUID, allow: allow, expected: approval)
+            if deadlineExceeded() { return .failure("turn-deadline-exceeded") }
+            let remainingLockTimeout = deadlineUptime.map {
+                max(0, $0 - ProcessInfo.processInfo.systemUptime)
+            }
+            let resolve = driver.resolveToolCard(
+                chatUUID: chatUUID,
+                allow: allow,
+                expected: approval,
+                shouldCancel: shouldCancel,
+                lockTimeout: remainingLockTimeout
+            )
+            if resolve.reason == "ax-lock-cancelled" {
+                if control.isCancelled() { return .failure("cancelled") }
+                if deadlineExceeded() { return .failure("turn-deadline-exceeded") }
+                return resolve
+            }
             if resolve.ok || Self.isNonRetryableReason(resolve.reason) || resolve.reason == "screen-locked" {
                 return resolve
             }
             last = resolve
             if attempt + 1 < attempts, policy.intraRoundDelay > 0 {
-                Thread.sleep(forTimeInterval: policy.intraRoundDelay)
+                let retryUptime = ProcessInfo.processInfo.systemUptime + policy.intraRoundDelay
+                waitForApprovalClickRetry(
+                    until: retryUptime,
+                    turnDeadline: turnDeadline,
+                    control: control,
+                    deadlineUptime: deadlineUptime
+                )
                 if control.isCancelled() { return .failure("cancelled") }
+                if deadlineExceeded() { return .failure("turn-deadline-exceeded") }
             }
         }
         StderrLog.write("ax: resolveToolCard failed after \(attempts) intra-round attempts kind=\(approval.kind) reason=\(last.reason)")

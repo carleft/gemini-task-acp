@@ -3,7 +3,18 @@ import Foundation
 final class TurnControl {
     private let lock = NSLock()
     private var cancelled = false
+    private var stopClaimed = false
     private var cancelHandlers: [UUID: () -> Void] = [:]
+
+    /// Claims the single AX `stopConversation` call for this turn so concurrent `cancel(_:)`
+    /// and turn-loop exit paths never acquire `ax-ui.lock` twice for the same cancellation.
+    func claimStopConversation() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if stopClaimed { return false }
+        stopClaimed = true
+        return true
+    }
 
     @discardableResult
     func addCancelHandler(_ handler: @escaping () -> Void) -> UUID {
@@ -456,7 +467,9 @@ final class TurnExecutor {
                         )
                     },
                     finishPermissionCancel: {
-                        _ = driver.stopConversation(chatUUID: chatUUID)
+                        if control.claimStopConversation() {
+                            _ = driver.stopConversation(chatUUID: chatUUID)
+                        }
                         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=permission")
                         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "permission")
                         dispatch(
@@ -779,7 +792,11 @@ final class TurnExecutor {
         }
         if let deadline, Date() >= deadline { stall = nil }
         let skipStopForNoUserRow = stall == nil && inPendingUserRowPhase
-        let stopped = skipStopForNoUserRow ? false : driver.stopSelectedConversation(chatUUID: chatUUID)
+        let stopped = skipStopForNoUserRow
+            ? false
+            : (!chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && control.claimStopConversation()
+                ? driver.stopSelectedConversation(chatUUID: chatUUID)
+                : false)
         let reason = stall == nil ? "timeout" : "post_assistant_stall"
         var fields = "because=\(reason)"
         if let stall {
@@ -932,7 +949,9 @@ final class TurnExecutor {
         counters: inout TurnDispatchCounters,
         polls: Int
     ) -> TurnOutcome {
-        _ = driver.stopConversation(chatUUID: chatUUID)
+        if control.claimStopConversation() {
+            _ = driver.stopConversation(chatUUID: chatUUID)
+        }
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=client")
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "client")
         dispatch(

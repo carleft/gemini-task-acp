@@ -1,5 +1,22 @@
 import Foundation
 
+enum DeleteConversationOutcome: Equatable {
+    case deleted
+    case alreadyDeleted
+    case skipped
+    case transientFailure(reason: String)
+    case permanentFailure(reason: String)
+
+    var isSuccess: Bool {
+        switch self {
+        case .deleted, .alreadyDeleted:
+            return true
+        case .skipped, .transientFailure, .permanentFailure:
+            return false
+        }
+    }
+}
+
 protocol AgentDriver: AnyObject {
     var pollInterval: TimeInterval { get }
     var fastPollInterval: TimeInterval { get }
@@ -22,6 +39,13 @@ protocol AgentDriver: AnyObject {
     func waitForNextPoll(timeout: TimeInterval)
     func endObservation()
     func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult
+    func resolveToolCard(
+        chatUUID: String?,
+        allow: Bool,
+        expected: ApprovalRequest?,
+        shouldCancel: (() -> Bool)?,
+        lockTimeout: TimeInterval?
+    ) -> ToolCardResolveResult
     /// Lightweight post-click AX probe (card state, real AX stop button, unexpected secondary dialog).
     func probePostClickState(chatUUID: String, expected: ApprovalRequest) -> PostClickAXProbe?
     /// Read-only post-click probe: never presses Cancel on unexpected secondary dialogs.
@@ -33,6 +57,15 @@ protocol AgentDriver: AnyObject {
     func releaseSession(chatUUID: String)
     /// Deletes a conversation in Gemini.app and verifies removal from the read-only DB.
     func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool
+    /// Detailed variant supporting batch restore deferral and under-lock re-verification.
+    func deleteConversationDetailed(
+        chatUUID: String,
+        timeout: TimeInterval,
+        deferRestore: Bool,
+        shouldProceed: (() -> Bool)?
+    ) -> DeleteConversationOutcome
+    /// Restores any sidebar/focus state deferred across a batch of `deleteConversationDetailed` calls.
+    func finishDeleteBatch()
     /// Copies a generated image out of Gemini.app through the AX `Copy image` action.
     func exportGeneratedImage(
         chatUUID: String,
@@ -147,6 +180,19 @@ extension AgentDriver {
         _ = timeout
         return false
     }
+    func deleteConversationDetailed(
+        chatUUID: String,
+        timeout: TimeInterval,
+        deferRestore: Bool,
+        shouldProceed: (() -> Bool)?
+    ) -> DeleteConversationOutcome {
+        _ = deferRestore
+        if shouldProceed?() == false {
+            return .skipped
+        }
+        return deleteConversation(chatUUID: chatUUID, timeout: timeout) ? .deleted : .transientFailure(reason: "delete_failed")
+    }
+    func finishDeleteBatch() {}
     func exportGeneratedImage(
         chatUUID: String,
         image: DecodedGeneratedImage,
@@ -210,6 +256,17 @@ extension AgentDriver {
     }
     func resolveToolCard(allow: Bool) -> ToolCardResolveResult {
         resolveToolCard(chatUUID: nil, allow: allow, expected: nil)
+    }
+    func resolveToolCard(
+        chatUUID: String?,
+        allow: Bool,
+        expected: ApprovalRequest?,
+        shouldCancel: (() -> Bool)?,
+        lockTimeout: TimeInterval?
+    ) -> ToolCardResolveResult {
+        _ = shouldCancel
+        _ = lockTimeout
+        return resolveToolCard(chatUUID: chatUUID, allow: allow, expected: expected)
     }
 }
 

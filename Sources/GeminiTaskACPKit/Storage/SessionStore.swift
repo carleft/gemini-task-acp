@@ -38,6 +38,7 @@ struct SessionRecord: Codable, Equatable {
     var threadId: String? = nil
     var clientKind: SessionClientKind? = nil
     var closedAt: Double? = nil
+    var pendingDeleteAt: Double? = nil
 
     var isDelegated: Bool {
         clientKind == .t3Delegated || SessionClientKind.isDelegatedThreadID(threadId)
@@ -56,7 +57,8 @@ struct SessionRecord: Codable, Equatable {
         turnCount: Int,
         threadId: String? = nil,
         clientKind: SessionClientKind? = nil,
-        closedAt: Double? = nil
+        closedAt: Double? = nil,
+        pendingDeleteAt: Double? = nil
     ) {
         self.sessionId = sessionId
         self.chatUUID = chatUUID
@@ -71,6 +73,7 @@ struct SessionRecord: Codable, Equatable {
         self.threadId = RuntimeConfig.cleaned(threadId)
         self.clientKind = clientKind
         self.closedAt = closedAt
+        self.pendingDeleteAt = pendingDeleteAt
     }
 
     init(from decoder: Decoder) throws {
@@ -93,6 +96,7 @@ struct SessionRecord: Codable, Equatable {
             clientKind = nil
         }
         closedAt = try container.decodeIfPresent(Double.self, forKey: .closedAt)
+        pendingDeleteAt = try container.decodeIfPresent(Double.self, forKey: .pendingDeleteAt)
         var decodedTitle = try container.decode(String.self, forKey: .title)
         if decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let legacy = try container.decodeIfPresent(String.self, forKey: .lastSyncedTitle) {
@@ -119,6 +123,7 @@ struct SessionRecord: Codable, Equatable {
         try container.encodeIfPresent(RuntimeConfig.cleaned(threadId), forKey: .threadId)
         try container.encodeIfPresent(clientKind, forKey: .clientKind)
         try container.encodeIfPresent(closedAt, forKey: .closedAt)
+        try container.encodeIfPresent(pendingDeleteAt, forKey: .pendingDeleteAt)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -136,6 +141,7 @@ struct SessionRecord: Codable, Equatable {
         case threadId
         case clientKind
         case closedAt
+        case pendingDeleteAt
     }
 }
 
@@ -192,6 +198,8 @@ final class SessionStore {
     private var sessions: [String: SessionRecord] = [:]
     private var lastLoadedState: DiskState?
     private var lastParseFailureFingerprint: FileFingerprint?
+    private var lastReloadHadCorruptEntry = false
+    private var preservedCorruptRawObjects: [Any] = []
 
     private var sessionsURL: URL { directory.appendingPathComponent("sessions.json") }
     private var lockURL: URL { directory.appendingPathComponent("sessions.lock") }
@@ -247,6 +255,32 @@ final class SessionStore {
         lock.lock()
         defer { lock.unlock() }
         reloadIfChangedOnDiskLocked()
+        return sessions.values.sorted { lhs, rhs in
+            if lhs.updatedAt == rhs.updatedAt { return lhs.sessionId < rhs.sessionId }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
+    /// Reloads from disk and returns all rows only when the store read succeeds.
+    func allFresh() throws -> [SessionRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard reloadFromDisk() else {
+            throw SessionStoreReadError.unreadable
+        }
+        return sessions.values.sorted { lhs, rhs in
+            if lhs.updatedAt == rhs.updatedAt { return lhs.sessionId < rhs.sessionId }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
+    /// Reloads from disk and returns all rows only when the store read succeeds with zero skipped corrupt rows.
+    func allFreshStrict() throws -> [SessionRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard reloadFromDisk(), !lastReloadHadCorruptEntry else {
+            throw SessionStoreReadError.unreadable
+        }
         return sessions.values.sorted { lhs, rhs in
             if lhs.updatedAt == rhs.updatedAt { return lhs.sessionId < rhs.sessionId }
             return lhs.updatedAt > rhs.updatedAt
@@ -366,8 +400,10 @@ final class SessionStore {
             let err = errno
             if err == ENOENT || err == ENOTDIR {
                 sessions = [:]
+                preservedCorruptRawObjects = []
                 lastLoadedState = .missing
                 lastParseFailureFingerprint = nil
+                lastReloadHadCorruptEntry = false
                 return true
             }
             return false
@@ -407,15 +443,26 @@ final class SessionStore {
             return false
         }
         var loaded: [String: SessionRecord] = [:]
+        var preservedRaw: [Any] = []
+        var hadCorruptEntry = false
         let decoder = JSONDecoder()
         for object in array {
             guard let recordData = try? JSONSerialization.data(withJSONObject: object),
                   let record = try? decoder.decode(SessionRecord.self, from: recordData) else {
+                hadCorruptEntry = true
+                preservedRaw.append(object)
+                continue
+            }
+            if loaded[record.sessionId] != nil {
+                hadCorruptEntry = true
+                preservedRaw.append(object)
                 continue
             }
             loaded[record.sessionId] = record
         }
         sessions = loaded
+        preservedCorruptRawObjects = preservedRaw
+        lastReloadHadCorruptEntry = hadCorruptEntry
         lastParseFailureFingerprint = nil
         lastLoadedState = mutatedInPlace ? nil : .present(fp)
         return true
@@ -458,7 +505,20 @@ final class SessionStore {
     @discardableResult
     private func saveLocked() -> Bool {
         let records = sessions.values.sorted { $0.sessionId < $1.sessionId }
-        guard let data = try? JSONEncoder().encode(records) else { return false }
+        guard let encoded = try? JSONEncoder().encode(records) else { return false }
+        let data: Data
+        if preservedCorruptRawObjects.isEmpty {
+            data = encoded
+        } else {
+            guard var array = (try? JSONSerialization.jsonObject(with: encoded)) as? [Any] else {
+                return false
+            }
+            array.append(contentsOf: preservedCorruptRawObjects)
+            guard let merged = try? JSONSerialization.data(withJSONObject: array) else {
+                return false
+            }
+            data = merged
+        }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {

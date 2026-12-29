@@ -215,7 +215,8 @@ enum BridgeLogStore {
     static func openSecureDirectoryFD(
         _ rawDir: String,
         enforceLeafMode0700: Bool,
-        createMissing: Bool = true
+        createMissing: Bool = true,
+        fchmodIfNeeded: Bool = true
     ) -> Int32? {
         guard !rawDir.isEmpty else { return nil }
         let dir = normalizedPath(rawDir)
@@ -249,11 +250,26 @@ enum BridgeLogStore {
             close(currentFD)
             guard nextFD >= 0 else { return nil }
             if created || (isLeaf && enforceLeafMode0700) {
-                if fchmod(nextFD, 0o700) != 0 {
-                    let savedErrno = errno
-                    close(nextFD)
-                    errno = savedErrno
-                    return nil
+                if fchmodIfNeeded {
+                    if fchmod(nextFD, 0o700) != 0 {
+                        let savedErrno = errno
+                        close(nextFD)
+                        errno = savedErrno
+                        return nil
+                    }
+                } else {
+                    var st = stat()
+                    errno = 0
+                    let fstatRC = fstat(nextFD, &st)
+                    guard fstatRC == 0,
+                          (st.st_mode & S_IFMT) == S_IFDIR,
+                          st.st_uid == geteuid(),
+                          (st.st_mode & 0o077) == 0 else {
+                        let savedErrno = fstatRC == 0 ? EACCES : errno
+                        close(nextFD)
+                        errno = savedErrno
+                        return nil
+                    }
                 }
             }
             currentFD = nextFD

@@ -4,7 +4,24 @@ enum AcpServer {
     static func run(mock: Bool) -> Int32 {
         let sessions = SessionStore()
         let driver: AgentDriver = mock ? MockAgentDriver() : LiveGeminiAXDriver(sessions: sessions)
-        let server = AcpSessionServer(driver: driver, sessions: sessions, mock: mock)
+        let sweepTrigger: (() -> Void)? = mock ? nil : {
+            let launched = DetachedProcessLauncher.launchDetachedSelf(
+                arguments: ["gc-chats", "--drain-pending"],
+                extraEnvironment: [
+                    "GEMINI_TASK_ACP_KEYCHAIN_INTERACTION": "0",
+                    "GEMINI_TASK_ACP_STATE_DIR": sessions.directory.path,
+                ]
+            )
+            if launched == nil {
+                StderrLog.write("session/close: failed to spawn detached sweeper; run 'gemini-task-acp gc-chats --drain-pending' to drain pending deletes")
+            }
+        }
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: sessions,
+            mock: mock,
+            deleteSweepTrigger: sweepTrigger
+        )
         AccessibilityPromptCoordinator.startIfNeeded(mock: mock)
         return server.serve()
     }
@@ -51,19 +68,22 @@ final class AcpSessionServer {
     let turnLog: TurnLog
     private let turnExecutor: TurnExecutor
     private var adapter: ClientAdapter = GenericClientAdapter()
+    private let deleteSweepTrigger: (() -> Void)?
 
     init(
         driver: AgentDriver,
         sessions: SessionStore,
         mock: Bool,
         transport: AcpTransport = JsonRpcTransport(),
-        environment: [String: String]? = nil
+        environment: [String: String]? = nil,
+        deleteSweepTrigger: (() -> Void)? = nil
     ) {
         self.driver = driver
         self.sessions = sessions
         self.mock = mock
         self.transport = transport
         self.environmentOverride = environment
+        self.deleteSweepTrigger = deleteSweepTrigger
         let turnLog = TurnLog(
             environment: environment ?? ProcessInfo.processInfo.environment,
             fallbackStateDirectory: sessions.directory.path
@@ -241,7 +261,9 @@ final class AcpSessionServer {
                 let filterCwd = FolderAuthResolver.canonical(trimmed)
                 records = records.filter { $0.cwd == filterCwd }
             }
-            let sessions = records.map { record -> [String: Any] in
+            let sessions = records
+                .filter { $0.pendingDeleteAt == nil }
+                .map { record -> [String: Any] in
                 [
                     "sessionId": record.sessionId,
                     "cwd": record.cwd,
@@ -411,13 +433,58 @@ final class AcpSessionServer {
     }
 
     private func resumeSession(id: Any, params: [String: Any]) {
-        guard let sessionId = params["sessionId"] as? String, var record = sessions.get(sessionId) else {
+        guard let sessionId = params["sessionId"] as? String else {
             respondOutOfTurnError(
                 method: "session/resume",
                 id: id,
                 code: -32002,
                 reason: "unknown_session",
                 message: L10n.acpUnknownSession(locale: locale)
+            )
+            return
+        }
+
+        lock.lock()
+        let locallyBusy = active[sessionId] != nil || pendingCloseSessions.contains(sessionId)
+        lock.unlock()
+        if locallyBusy {
+            respondTurnAlreadyInProgress(method: "session/resume", id: id, sessionId: sessionId)
+            return
+        }
+        var resumeLease: SessionTurnLease?
+        defer { resumeLease?.release() }
+        switch SessionTurnLease.tryAcquire(directory: sessions.directory, sessionId: sessionId) {
+        case .acquired(let lease):
+            resumeLease = lease
+        case .busy:
+            respondTurnAlreadyInProgress(method: "session/resume", id: id, sessionId: sessionId)
+            return
+        case .failed(let err):
+            respondSessionLeaseFailed(method: "session/resume", id: id, sessionId: sessionId, errno: err)
+            return
+        }
+
+        var record: SessionRecord
+        do {
+            guard let fresh = try sessions.getFresh(sessionId) else {
+                respondOutOfTurnError(
+                    method: "session/resume",
+                    id: id,
+                    code: -32002,
+                    reason: "unknown_session",
+                    message: L10n.acpUnknownSession(locale: locale)
+                )
+                return
+            }
+            record = fresh
+        } catch {
+            respondOutOfTurnError(
+                method: "session/resume",
+                id: id,
+                code: -32603,
+                reason: "session_read_failed",
+                sessionId: sessionId,
+                message: L10n.acpTurnFailed(locale: locale)
             )
             return
         }
@@ -449,8 +516,41 @@ final class AcpSessionServer {
         }
         maybeUpgradeAdapter(params: params, prompt: "")
         record = applyIdentityBackfill(record, params: params)
+        // Clear pendingDeleteAt / closedAt BEFORE probing AX so a detached sweeper cannot race resume.
+        if record.pendingDeleteAt != nil || record.closedAt != nil {
+            let preClear = sessions.mutate(sessionId) { row in
+                row.updatedAt = Date().timeIntervalSince1970
+                row.closedAt = nil
+                row.pendingDeleteAt = nil
+            }
+            switch preClear {
+            case .written, .unchanged:
+                break
+            case .notFound:
+                respondOutOfTurnError(
+                    method: "session/resume",
+                    id: id,
+                    code: -32002,
+                    reason: "unknown_session",
+                    sessionId: sessionId,
+                    message: L10n.acpUnknownSession(locale: locale)
+                )
+                return
+            case .failed:
+                respondOutOfTurnError(
+                    method: "session/resume",
+                    id: id,
+                    code: -32603,
+                    reason: "session_persistence_failed",
+                    sessionId: sessionId,
+                    message: L10n.acpTurnFailed(locale: locale)
+                )
+                return
+            }
+        }
         record.updatedAt = Date().timeIntervalSince1970
         record.closedAt = nil
+        record.pendingDeleteAt = nil
         record.requestedModel = nil
         let inputs = loadModelCatalogInputs()
         let resolved = resolveResumedObservedModel(
@@ -475,6 +575,7 @@ final class AcpSessionServer {
             row.requestedModel = nil
             row.updatedAt = Date().timeIntervalSince1970
             row.closedAt = nil
+            row.pendingDeleteAt = nil
         }
         switch writeResult {
         case .written, .unchanged:
@@ -1092,9 +1193,11 @@ final class AcpSessionServer {
         }
         syncObservedModelAfterTurn(sessionId: sessionId, trackedChatUUID: tracked)
         lock.lock()
+        var shouldFinalizeCloseInline = false
         if let entry = active[sessionId], entry.control === control {
             if entry.closeOwnsLease {
                 closeHeldLeases[sessionId] = entry.lease
+                shouldFinalizeCloseInline = entry.closeFinalizeInDeliver
             } else {
                 entry.lease.release()
             }
@@ -1110,6 +1213,21 @@ final class AcpSessionServer {
                 message: outcome.failure ?? L10n.acpTurnFailed(locale: locale),
                 data: outcome.errorData
             )
+        }
+        if shouldFinalizeCloseInline {
+            defer {
+                lock.lock()
+                inFlightCloseCount -= 1
+                lock.unlock()
+                closeGroup.leave()
+            }
+            // Finalize the closed session immediately as its turn exits instead of queuing behind
+            // unrelated prompts (e.g. a queued turn B waiting on user permission).
+            let (closeOutcome, shouldTriggerSweep) = finalizeCloseSession(sessionId: sessionId)
+            finishCloseResponses(sessionId: sessionId, cleanupOutcome: closeOutcome)
+            if shouldTriggerSweep {
+                deleteSweepTrigger?()
+            }
         }
     }
 
@@ -1406,8 +1524,12 @@ final class AcpSessionServer {
             let tracked = turnChatUUIDs[sessionId] ?? ""
             lock.unlock()
             let stored = sessions.get(sessionId)?.chatUUID ?? ""
-            let chatUUID = stored.isEmpty ? tracked : stored
-            _ = driver.stopConversation(chatUUID: chatUUID)
+            let chatUUID = (stored.isEmpty ? tracked : stored).trimmingCharacters(in: .whitespacesAndNewlines)
+            // Only consume the one-shot stop claim when a real target chatUUID is known;
+            // first-submit cancellation defers to TurnSubmissionCoordinator once bound.
+            if !chatUUID.isEmpty, control?.claimStopConversation() ?? true {
+                _ = driver.stopConversation(chatUUID: chatUUID)
+            }
         }
         return false
     }
@@ -1430,7 +1552,14 @@ final class AcpSessionServer {
         }
         let activeEntry = active[sessionId]
         if activeEntry != nil {
+            let finalizeInDeliver = (activeEntry?.phase == .running)
             activeEntry?.closeOwnsLease = true
+            activeEntry?.closeFinalizeInDeliver = finalizeInDeliver
+            if finalizeInDeliver {
+                // Register in closeGroup immediately so EOF drain waits for inline close in deliver.
+                closeGroup.enter()
+                inFlightCloseCount += 1
+            }
             releaseAfterTurn.insert(sessionId)
             pendingCloseSessions.insert(sessionId)
             let tracked = closedTurnChatUUIDs[sessionId] ?? turnChatUUIDs[sessionId] ?? ""
@@ -1439,7 +1568,7 @@ final class AcpSessionServer {
             }
             lock.unlock()
             let removedQueued = cancel(params)
-            if !removedQueued {
+            if !removedQueued && !finalizeInDeliver {
                 enqueueCloseCleanup(sessionId: sessionId)
             }
             return
@@ -1481,12 +1610,7 @@ final class AcpSessionServer {
         case .failure(let outcome):
             finishCloseResponses(sessionId: sessionId, cleanupOutcome: outcome)
         case .success(let target):
-            let needsAXDelete = target.shouldDelete && !target.chatUUID.isEmpty
-            if !needsAXDelete {
-                _ = performIdleCloseFastPath(sessionId: sessionId, target: target)
-            } else {
-                enqueueCloseCleanup(sessionId: sessionId)
-            }
+            _ = performIdleCloseFastPath(sessionId: sessionId, target: target)
         }
     }
 
@@ -1520,12 +1644,7 @@ final class AcpSessionServer {
         case .failure(let outcome):
             finishCloseResponses(sessionId: sessionId, cleanupOutcome: outcome)
         case .success(let target):
-            let needsAXDelete = target.shouldDelete && !target.chatUUID.isEmpty
-            if needsAXDelete {
-                enqueueCloseCleanup(sessionId: sessionId)
-            } else {
-                _ = performIdleCloseFastPath(sessionId: sessionId, target: target)
-            }
+            _ = performIdleCloseFastPath(sessionId: sessionId, target: target)
         }
     }
 
@@ -1598,6 +1717,7 @@ final class AcpSessionServer {
         let storedChat = sessions.get(sessionId)?.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let targetChat = target.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
         let chatUUID = targetChat.isEmpty ? storedChat : targetChat
+        var shouldTriggerSweep = false
         if chatUUID.isEmpty {
             switch sessions.remove(sessionId) {
             case .written, .unchanged, .notFound:
@@ -1608,21 +1728,31 @@ final class AcpSessionServer {
                 return .persistenceFailed
             }
         } else {
-            driver.releaseSession(chatUUID: chatUUID)
-            if target.policy == .off && target.record?.isDelegated == true {
+            if target.shouldDelete {
+                if target.record != nil {
+                    if case .persistenceFailed = markPendingDelete(sessionId: sessionId, chatUUID: chatUUID) {
+                        finishCloseResponses(sessionId: sessionId, cleanupOutcome: .persistenceFailed)
+                        return .persistenceFailed
+                    }
+                    shouldTriggerSweep = true
+                }
+            } else if target.policy == .off && target.record?.isDelegated == true {
                 if case .persistenceFailed = markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID) {
                     finishCloseResponses(sessionId: sessionId, cleanupOutcome: .persistenceFailed)
                     return .persistenceFailed
                 }
             }
+            driver.releaseSession(chatUUID: chatUUID)
         }
         finishCloseResponses(sessionId: sessionId, cleanupOutcome: .success)
+        if shouldTriggerSweep {
+            // Trigger AFTER releasing closeHeldLeases so the detached sweeper can claim the session lease cleanly.
+            deleteSweepTrigger?()
+        }
         return .success
     }
 
     private func enqueueCloseCleanup(sessionId: String) {
-        let timeout = RuntimeConfig.deleteOnCloseTimeout(environment: runtimeEnvironment)
-        let closeDeadline = CFAbsoluteTimeGetCurrent() + timeout
         closeGroup.enter()
         lock.lock()
         inFlightCloseCount += 1
@@ -1634,8 +1764,11 @@ final class AcpSessionServer {
                 self.lock.unlock()
                 self.closeGroup.leave()
             }
-            let outcome = self.finalizeCloseSession(sessionId: sessionId, closeDeadline: closeDeadline)
+            let (outcome, shouldTriggerSweep) = self.finalizeCloseSession(sessionId: sessionId)
             self.finishCloseResponses(sessionId: sessionId, cleanupOutcome: outcome)
+            if shouldTriggerSweep {
+                self.deleteSweepTrigger?()
+            }
         }
     }
 
@@ -1770,13 +1903,39 @@ final class AcpSessionServer {
         return .success
     }
 
-    private func finalizeCloseSession(sessionId: String, closeDeadline: CFAbsoluteTime) -> CloseCleanupOutcome {
+    private func markPendingDelete(sessionId: String, chatUUID: String?) -> CloseCleanupOutcome {
+        let now = Date().timeIntervalSince1970
+        let trimmed = chatUUID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let result = sessions.mutate(sessionId) { record in
+            if record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !trimmed.isEmpty {
+                record.chatUUID = trimmed
+            }
+            if record.closedAt == nil {
+                record.closedAt = now
+            }
+            record.pendingDeleteAt = now
+        }
+        switch result {
+        case .written, .unchanged:
+            return .success
+        case .notFound:
+            StderrLog.write("markPendingDelete skipped missing sessionId=\(sessionId)")
+            return .success
+        case .failed:
+            StderrLog.write("markPendingDelete persistence failed sessionId=\(sessionId)")
+            return .persistenceFailed
+        }
+    }
+
+    private func finalizeCloseSession(
+        sessionId: String
+    ) -> (outcome: CloseCleanupOutcome, triggerSweep: Bool) {
         switch closeTarget(sessionId: sessionId) {
         case .failure(let outcome):
-            return outcome
+            return (outcome, false)
         case .success(let snapshot):
             if let blocked = closeRecoveryOutcome(sessionId: sessionId) {
-                return blocked
+                return (blocked, false)
             }
             let record = snapshot.record
             let chatUUID = snapshot.chatUUID
@@ -1787,66 +1946,40 @@ final class AcpSessionServer {
             if chatUUID.isEmpty {
                 switch sessions.remove(sessionId) {
                 case .written, .unchanged, .notFound:
-                    return .success
+                    return (.success, false)
                 case .failed:
                     StderrLog.write("session/close remove empty shell failed sessionId=\(sessionId)")
-                    return .persistenceFailed
+                    return (.persistenceFailed, false)
                 }
             }
 
-            // 2. Policy requests deletion: delete via driver, release session, and remove record only on success.
+            // 2. Policy requests deletion: mark pendingDeleteAt atomically, release in-memory driver
+            // refs after persistence succeeds, and let the detached single-instance sweeper delete
+            // outside the host's RPC timeout.
             if shouldDelete {
-                let remaining = closeDeadline - CFAbsoluteTimeGetCurrent()
-                if remaining <= 0.5 {
-                    driver.releaseSession(chatUUID: chatUUID)
-                    if record != nil {
-                        let mark = markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID)
-                        if mark == .persistenceFailed {
-                            StderrLog.write(
-                                "session/close: close_delete_budget_exhausted persistence failed sessionId=\(sessionId) chatUUID=\(chatUUID)"
-                            )
-                            return .persistenceFailed
-                        }
-                    }
-                    StderrLog.write(
-                        "session/close: close_delete_budget_exhausted sessionId=\(sessionId) chatUUID=\(chatUUID) remaining=\(String(format: "%.2f", remaining))s; retained record for gc-chats cleanup"
-                    )
-                    return .success
-                }
-                let deleted = driver.deleteConversation(chatUUID: chatUUID, timeout: remaining)
-                driver.releaseSession(chatUUID: chatUUID)
-                if deleted {
-                    switch sessions.remove(sessionId) {
-                    case .written, .unchanged, .notFound:
-                        return .success
-                    case .failed:
-                        StderrLog.write("session/close remove persisted record failed sessionId=\(sessionId)")
-                        return .persistenceFailed
-                    }
-                }
                 if record != nil {
-                    let mark = markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID)
+                    let mark = markPendingDelete(sessionId: sessionId, chatUUID: chatUUID)
                     if mark == .persistenceFailed {
                         StderrLog.write(
-                            "session/close: delete failed and mark pending persistence failed sessionId=\(sessionId) chatUUID=\(chatUUID)"
+                            "session/close: markPendingDelete persistence failed sessionId=\(sessionId) chatUUID=\(chatUUID)"
                         )
-                        return .persistenceFailed
+                        return (.persistenceFailed, false)
                     }
+                    driver.releaseSession(chatUUID: chatUUID)
+                    return (.success, true)
                 }
-                StderrLog.write(
-                    "session/close: failed or timed out deleting chat; retained record for gc-chats cleanup sessionId=\(sessionId) chatUUID=\(chatUUID)"
-                )
-                return .success
+                driver.releaseSession(chatUUID: chatUUID)
+                return (.success, false)
             }
 
-            // 3. Policy preserves chat: release driver; under default `off`, mark delegated records as pending cleanup.
-            driver.releaseSession(chatUUID: chatUUID)
+            // 3. Policy preserves chat: under default `off`, mark delegated records as pending cleanup.
             if policy == .off && record?.isDelegated == true {
                 if markPendingCleanup(sessionId: sessionId, chatUUID: chatUUID) == .persistenceFailed {
-                    return .persistenceFailed
+                    return (.persistenceFailed, false)
                 }
             }
-            return .success
+            driver.releaseSession(chatUUID: chatUUID)
+            return (.success, false)
         }
     }
 }
@@ -1861,6 +1994,7 @@ private final class ActiveTurn {
     let lease: SessionTurnLease
     var phase: TurnAdmissionPhase
     var closeOwnsLease = false
+    var closeFinalizeInDeliver = false
     let stopBarrier = DispatchGroup()
     var promptRPCId: Any?
     var promptText = ""

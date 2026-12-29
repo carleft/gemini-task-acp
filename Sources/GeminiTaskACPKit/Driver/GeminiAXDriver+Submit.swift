@@ -14,6 +14,7 @@ extension LiveGeminiAXDriver {
         let startedAt = CFAbsoluteTimeGetCurrent()
         StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mounted=\(mountDir.isEmpty ? 0 : 1) attachments=\(attachments.count)")
         let context = try requireApp()
+        dismissOrphanedDeleteSheetIfPresent(in: context.window)
         if signInScreenVisible(application: context.application, window: context.window) {
             throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
         }
