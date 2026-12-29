@@ -42,6 +42,13 @@ final class TimeoutDiagnosticsTests {
         testScreenLockTransientWhileUnlockedBurnsRetryEvenAfterPriorWait()
         testUnlockRetryRejectsHeldAndTransientThenAllowsFreshA()
         testUnlockRetryRejectsContextMismatch()
+        testUnlockRetryRejectsTargetChangeWithSameDedupKey()
+        testNormalRetryRejectsTargetChangeWithSameDedupKey()
+        testReleaseSessionClearsSendPressedAtByChat()
+        testToolCardMatchingRejectsConcreteTargetConflicts()
+        testFolderAndMultilineCommandParsingAndMatching()
+        testLongCommandIndentationAndPunctuatedPaths()
+        testIntraRoundRetryReReadsDBAndAbortsOnChangedTarget()
         testScreenLockTransientFourRoundsExhausts()
         testConvergenceRereadRecoversOnMaterialActivityGrowth()
         testNewTextUpdatesActivityHighWater()
@@ -1607,7 +1614,8 @@ final class TimeoutDiagnosticsTests {
             nextAttemptAt: Date().timeIntervalSince1970 - 1,
             allowActionField: approval.allowActionField,
             isHostLevelConsent: approval.isHostLevelConsent,
-            semantics: approval.actionSemantics.rawValue
+            semantics: approval.actionSemantics.rawValue,
+            expectedApproval: approval
         )
         approvalClick.screenLockWaitedSeconds = 10
         let step = flow.handleApprovalPoll(
@@ -1697,6 +1705,474 @@ final class TimeoutDiagnosticsTests {
             return XCTFail("expected failure when decision context changed while locked")
         }
         XCTAssertEqual(resolveCalls, 0)
+    }
+
+    func testUnlockRetryRejectsTargetChangeWithSameDedupKey() {
+        func makeCard(_ path: String) -> ApprovalRequest {
+            ApprovalRequest.fromDBActionCard(
+                DecodedActionCard(
+                    cardID: "",
+                    title: "Allow folder access?",
+                    body: "Review folder",
+                    allowLabel: "Allow",
+                    denyLabel: "Reject",
+                    actionKindCode: 5,
+                    targetPath: path
+                ),
+                pk: 123,
+                toolCalls: []
+            )
+        }
+        let cardA = makeCard("/tmp/A")
+        let cardB = makeCard("/tmp/B")
+        XCTAssertEqual(cardA.dedupKey, cardB.dedupKey)
+        XCTAssertNotEqual(cardA.target, cardB.target)
+
+        var lockChecks = 0
+        var resolveCalls = 0
+        let driver = ScreenLockPermissionDriver(approval: cardA) {
+            resolveCalls += 1
+            return resolveCalls == 1 ? .failure("screen-locked") : .success
+        }
+        let flow = makeFlow(driver: driver, approval: cardA, screenLockedCheck: {
+            lockChecks += 1
+            return lockChecks < 2
+        })
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .production)
+        let firstStep = poll(
+            flow: flow,
+            approval: cardA,
+            sample: stuckApprovalSample(approval: cardA),
+            permissions: &permissions,
+            approvalClick: &approvalClick
+        )
+        guard case .continueLoop = firstStep else {
+            return XCTFail("expected screen-lock arming on first poll")
+        }
+        XCTAssertEqual(approvalClick.retry?.requiresFreshObservation, true)
+
+        let secondStep = poll(
+            flow: flow,
+            approval: cardB,
+            sample: stuckApprovalSample(approval: cardB),
+            permissions: &permissions,
+            approvalClick: &approvalClick
+        )
+        guard case .finish(let outcome) = secondStep, outcome.failure != nil else {
+            return XCTFail("expected failure when approval target changed while screen was locked")
+        }
+        XCTAssertEqual(resolveCalls, 1, "driver must not be called again with changed target /tmp/B")
+    }
+
+    func testNormalRetryRejectsTargetChangeWithSameDedupKey() {
+        func makeCard(_ path: String) -> ApprovalRequest {
+            ApprovalRequest.fromDBActionCard(
+                DecodedActionCard(
+                    cardID: "",
+                    title: "Allow folder access?",
+                    body: "Review folder",
+                    allowLabel: "Allow",
+                    denyLabel: "Reject",
+                    actionKindCode: 5,
+                    targetPath: path
+                ),
+                pk: 456,
+                toolCalls: []
+            )
+        }
+        let cardA = makeCard("/tmp/A")
+        let cardB = makeCard("/tmp/B")
+        var resolveCalls = 0
+        let driver = ScreenLockPermissionDriver(approval: cardA) {
+            resolveCalls += 1
+            return .failure("card-not-found")
+        }
+        let flow = makeFlow(driver: driver, approval: cardA, screenLockedCheck: { false })
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        let firstStep = poll(
+            flow: flow,
+            approval: cardA,
+            sample: stuckApprovalSample(approval: cardA),
+            permissions: &permissions,
+            approvalClick: &approvalClick
+        )
+        guard case .continueLoop = firstStep else {
+            return XCTFail("expected retry scheduled on first transient failure")
+        }
+        let secondStep = poll(
+            flow: flow,
+            approval: cardB,
+            sample: stuckApprovalSample(approval: cardB),
+            permissions: &permissions,
+            approvalClick: &approvalClick
+        )
+        guard case .finish(let outcome) = secondStep, outcome.failure != nil else {
+            return XCTFail("expected failure when approval target changed before retry")
+        }
+        XCTAssertEqual(resolveCalls, 1, "driver must not retry allow=true on changed target /tmp/B")
+    }
+
+    func testReleaseSessionClearsSendPressedAtByChat() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("release-send-ts-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SessionStore(directory: dir, environment: [:])
+        let live = LiveGeminiAXDriver(sessions: store)
+        let now = Date().timeIntervalSince1970
+        for index in 0..<16 {
+            let id = "chat-\(index)"
+            live.armedSendPressedAt = now + Double(index)
+            live.commitBaseline(chatUUID: id)
+            live.releaseSession(chatUUID: id)
+        }
+        XCTAssertEqual(live.baselines.count, 0)
+        XCTAssertEqual(live.sendPressedAtByChat.count, 0)
+    }
+
+    func testToolCardMatchingRejectsConcreteTargetConflicts() {
+        func makeFolderCard(_ path: String, cardID: String = "") -> ApprovalRequest {
+            ApprovalRequest.fromDBActionCard(
+                DecodedActionCard(
+                    cardID: cardID,
+                    title: "Allow folder access?",
+                    body: "Review folder",
+                    allowLabel: "Allow",
+                    denyLabel: "Reject",
+                    actionKindCode: 5,
+                    targetPath: path
+                ),
+                pk: 123,
+                toolCalls: []
+            )
+        }
+        let expectedA = makeFolderCard("/tmp/A")
+        let observedB = ToolConfirmation.parseApproval("Allow access to /tmp/B")!
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedB, expected: expectedA))
+
+        let observedDifferentParentSameBase = ToolConfirmation.parseApproval("Allow access to /other/A")!
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedDifferentParentSameBase, expected: expectedA))
+
+        let observedBareMismatch = ApprovalRequest(
+            kind: "folder",
+            title: "Allow access to B",
+            target: "B",
+            identity: "folder:B"
+        )
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedBareMismatch, expected: expectedA))
+
+        let observedBareMatch = ApprovalRequest(
+            kind: "folder",
+            title: "Allow access to A",
+            target: "A",
+            identity: "folder:A"
+        )
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(observedBareMatch, expected: expectedA))
+
+        let observedTrailingSlash = ToolConfirmation.parseApproval("Allow access to /tmp/A/")!
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(observedTrailingSlash, expected: expectedA))
+
+        let observedPlaceholder = ApprovalRequest(
+            kind: "folder",
+            title: "Allow access to folder",
+            target: "folders",
+            identity: "folder:folders"
+        )
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedPlaceholder, expected: expectedA))
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(observedPlaceholder, expected: observedPlaceholder))
+
+        // Same dedupKey and same title with different concrete targets must fail closed.
+        let cardBSameKey = makeFolderCard("/tmp/B")
+        XCTAssertEqual(expectedA.dedupKey, cardBSameKey.dedupKey)
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(cardBSameKey, expected: expectedA))
+
+        // Commands with concrete target conflicts (including substring extensions) must fail closed.
+        let expectedCmd = ToolConfirmation.parseApproval("Run echo alpha?")!
+        let observedCmdBeta = ToolConfirmation.parseApproval("Run echo beta?")!
+        let observedCmdInjected = ToolConfirmation.parseApproval("Run echo alpha && rm -rf /?")!
+        let observedCmdBackticks = ApprovalRequest(
+            kind: "execute",
+            title: "Run echo alpha?",
+            target: "`echo alpha`",
+            identity: "execute:echo alpha"
+        )
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedCmdBeta, expected: expectedCmd))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedCmdInjected, expected: expectedCmd))
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(observedCmdBackticks, expected: expectedCmd))
+
+        // Cross-kind collision with identical target text must fail closed.
+        let executeWithFolderPath = ApprovalRequest(
+            kind: "execute",
+            title: "Run /tmp/A?",
+            target: "/tmp/A",
+            identity: "execute:/tmp/A"
+        )
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(executeWithFolderPath, expected: expectedA))
+    }
+
+    func testFolderAndMultilineCommandParsingAndMatching() {
+        func makeFolderCard(_ path: String) -> ApprovalRequest {
+            ApprovalRequest.fromDBActionCard(
+                DecodedActionCard(
+                    cardID: "",
+                    title: "Allow folder access?",
+                    body: "Review folder",
+                    allowLabel: "Allow",
+                    denyLabel: "Reject",
+                    actionKindCode: 5,
+                    targetPath: path
+                ),
+                pk: 123,
+                toolCalls: []
+            )
+        }
+        let folderA = makeFolderCard("/tmp/A")
+        let folderAB = makeFolderCard("/tmp/A B")
+
+        let parsedSame = ToolConfirmation.parseApproval("Allow access to /tmp/A?")!
+        XCTAssertEqual(parsedSame.target, "/tmp/A")
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(parsedSame, expected: folderA))
+
+        let parsedSpace = ToolConfirmation.parseApproval("Allow access to /tmp/A B?")!
+        XCTAssertEqual(parsedSpace.target, "/tmp/A B")
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(parsedSpace, expected: folderAB))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(parsedSpace, expected: folderA))
+
+        let parsedComma = ToolConfirmation.parseApproval("Connect folders\n/tmp/A,docs")!
+        XCTAssertEqual(parsedComma.target, "/tmp/A,docs")
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(parsedComma, expected: folderA))
+
+        let parsedBullet = ToolConfirmation.parseApproval("Allow access to the following folder(s):\n• /tmp/A B")!
+        XCTAssertEqual(parsedBullet.target, "/tmp/A B")
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(parsedBullet, expected: folderAB))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(parsedBullet, expected: folderA))
+
+        let parsedZhSame = ToolConfirmation.parseApproval("要授予对“/tmp/A”的访问权限吗？")!
+        XCTAssertEqual(parsedZhSame.target, "/tmp/A")
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(parsedZhSame, expected: folderA))
+
+        let parsedZhOther = ToolConfirmation.parseApproval("要授予对“/tmp/B”的访问权限吗？")!
+        XCTAssertEqual(parsedZhOther.target, "/tmp/B")
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(parsedZhOther, expected: folderA))
+
+        let parsedInternalQ = ToolConfirmation.parseApproval("Allow access to /tmp/A?B?")!
+        XCTAssertEqual(parsedInternalQ.target, "/tmp/A?B")
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(parsedInternalQ, expected: folderA))
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(parsedInternalQ, expected: makeFolderCard("/tmp/A?B")))
+
+        let parsedDotLine = ToolConfirmation.parseApproval("Connect folders\n/tmp/A.")!
+        XCTAssertEqual(parsedDotLine.target, "/tmp/A.")
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(parsedDotLine, expected: folderA))
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(parsedDotLine, expected: makeFolderCard("/tmp/A.")))
+
+        let parsedDotEn = ToolConfirmation.parseApproval("Allow access to /tmp/A.?")!
+        XCTAssertEqual(parsedDotEn.target, "/tmp/A.")
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(parsedDotEn, expected: folderA))
+
+        let parsedContainsFolder = ToolConfirmation.parseApproval("Allow access to TestFolder?")!
+        XCTAssertEqual(parsedContainsFolder.target, "TestFolder")
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(parsedContainsFolder, expected: makeFolderCard("/tmp/TestFolder")))
+
+        let expectedCmd = ApprovalRequest.fromDBActionCard(
+            DecodedActionCard(title: "Run Command", detailLabel: "Command", detailText: "echo alpha", actionKindCode: 2),
+            pk: 1,
+            toolCalls: []
+        )
+        let cmdEnSame = ToolConfirmation.parseApproval("Run Command\nCommand\necho alpha")!
+        let cmdEnBody = ToolConfirmation.parseApproval("Run Command\nAllow the following command\nCommand\necho alpha")!
+        let cmdEnOther = ToolConfirmation.parseApproval("Run Command\nCommand\necho beta")!
+        let cmdZhBody = ToolConfirmation.parseApproval("运行命令\n允许运行以下命令\n此命令可能会修改文件\n命令\necho alpha")!
+        let cmdZhOther = ToolConfirmation.parseApproval("运行命令\n命令\necho beta")!
+        let cmdMultiline = ToolConfirmation.parseApproval("Run Command\nCommand\necho alpha\necho beta")!
+        let cmdEmpty = ToolConfirmation.parseApproval("Run Command")!
+        XCTAssertEqual(cmdEnSame.target, "echo alpha")
+        XCTAssertEqual(cmdEnBody.target, "echo alpha")
+        XCTAssertEqual(cmdEnOther.target, "echo beta")
+        XCTAssertEqual(cmdZhBody.target, "echo alpha")
+        XCTAssertEqual(cmdZhOther.target, "echo beta")
+        XCTAssertEqual(cmdEmpty.target, "command")
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(cmdEnSame, expected: expectedCmd))
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(cmdEnBody, expected: expectedCmd))
+        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(cmdZhBody, expected: expectedCmd))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(cmdEnOther, expected: expectedCmd))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(cmdZhOther, expected: expectedCmd))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(cmdMultiline, expected: expectedCmd))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(cmdEmpty, expected: expectedCmd))
+    }
+
+    func testLongCommandIndentationAndPunctuatedPaths() {
+        func checkCommand(_ db: String, _ ax: String, _ wanted: Bool) {
+            let expected = ApprovalRequest.fromDBActionCard(
+                DecodedActionCard(title: "Run Command", detailLabel: "Command", detailText: db, actionKindCode: 2),
+                pk: 1,
+                toolCalls: []
+            )
+            let parsed = ToolConfirmation.parseApproval("Run Command\nCommand\n" + ax)!
+            XCTAssertEqual(ToolCardMatching.requestMatchesExpected(parsed, expected: expected), wanted)
+        }
+        for length in [420, 421, 610] {
+            let cmd = "echo " + String(repeating: "a", count: length - 25)
+            checkCommand(cmd, cmd, true)
+        }
+        let python = "python3 - <<'PY'\nif True:\n    print(42)\nPY"
+        checkCommand(python, python, true)
+        checkCommand("cat <<'EOF'\nhello\nEOF", "cat <<'EOF'\n  hello\nEOF", false)
+        checkCommand("echo alpha", "cat <<'EOF'\nRun echo alpha?\nEOF", false)
+        checkCommand("echo alpha", "echo alpha\necho beta", false)
+
+        func checkFolder(_ path: String, _ ax: String, _ wanted: Bool) {
+            let expected = ApprovalRequest.fromDBActionCard(
+                DecodedActionCard(title: "Connect folders", actionKindCode: 5, targetPath: path),
+                pk: 1,
+                toolCalls: []
+            )
+            let parsed = ToolConfirmation.parseApproval(ax)!
+            XCTAssertEqual(ToolCardMatching.requestMatchesExpected(parsed, expected: expected), wanted)
+        }
+        checkFolder("/tmp/A", "Allow access to /tmp/A? B?", false)
+        checkFolder("/tmp/A? B", "Allow access to /tmp/A? B?", true)
+        checkFolder("/tmp/A", "允许访问 /tmp/A?B？", false)
+        checkFolder("/tmp/A?B", "要授予对“/tmp/A?B”的访问权限吗？", true)
+    }
+
+    func testIntraRoundRetryReReadsDBAndAbortsOnChangedTarget() {
+        func makeCard(_ path: String) -> ApprovalRequest {
+            ApprovalRequest.fromDBActionCard(
+                DecodedActionCard(
+                    cardID: "",
+                    title: "Allow folder access?",
+                    body: "Review folder",
+                    allowLabel: "Allow",
+                    denyLabel: "Reject",
+                    actionKindCode: 5,
+                    targetPath: path
+                ),
+                pk: 789,
+                toolCalls: []
+            )
+        }
+        let cardA = makeCard("/tmp/A")
+        let cardB = makeCard("/tmp/B")
+        XCTAssertEqual(cardA.dedupKey, cardB.dedupKey)
+
+        let policy = ApprovalClickRetryPolicy(
+            maxPollRounds: 4,
+            pollBackoff: 0,
+            intraRoundAttempts: 3,
+            intraRoundDelay: 0
+        )
+
+        // 1. Target mutates in DB before attempt 0 (while waiting for user) -> immediate abort with 0 clicks.
+        var firstResolveCalls = 0
+        var firstObsCalls = 0
+        let firstDriver = ScreenLockPermissionDriver(approval: cardA) {
+            firstResolveCalls += 1
+            return .success
+        }
+        firstDriver.observationScript = {
+            firstObsCalls += 1
+            return self.stuckApprovalSample(approval: cardB)
+        }
+        let firstFlow = makeFlow(driver: firstDriver, approval: cardA, screenLockedCheck: { false })
+        var firstPermissions = PermissionGate()
+        var firstClick = ApprovalClickCoordinator(policy: policy)
+        let firstStep = poll(
+            flow: firstFlow,
+            approval: cardA,
+            sample: stuckApprovalSample(approval: cardA),
+            permissions: &firstPermissions,
+            approvalClick: &firstClick
+        )
+        guard case .finish(let firstOutcome) = firstStep, firstOutcome.failure != nil else {
+            return XCTFail("expected non-retryable failure when DB target changed before first click")
+        }
+        XCTAssertEqual(firstObsCalls, 1, "DB must be re-read before first click")
+        XCTAssertEqual(firstResolveCalls, 0, "driver must not click when DB target already changed")
+
+        // 2. Target mutates in DB between attempt 0 and attempt 1 -> immediate non-retryable abort.
+        var resolveCalls = 0
+        var obsCalls = 0
+        let driver = ScreenLockPermissionDriver(approval: cardA) {
+            resolveCalls += 1
+            return .failure("card-not-found")
+        }
+        driver.observationScript = {
+            obsCalls += 1
+            return self.stuckApprovalSample(approval: obsCalls == 1 ? cardA : cardB)
+        }
+        let flow = makeFlow(driver: driver, approval: cardA, screenLockedCheck: { false })
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: policy)
+        let step = poll(
+            flow: flow,
+            approval: cardA,
+            sample: stuckApprovalSample(approval: cardA),
+            permissions: &permissions,
+            approvalClick: &approvalClick
+        )
+        guard case .finish(let outcome) = step, outcome.failure != nil else {
+            return XCTFail("expected non-retryable failure when DB target changed during intra-round retry")
+        }
+        XCTAssertEqual(obsCalls, 2, "DB must be re-read before attempt 0 and attempt 1")
+        XCTAssertEqual(resolveCalls, 1, "driver must not retry once DB target changed")
+
+        // 3. Approval clears in DB before attempt 0 -> stops without clicking.
+        var clearResolveCalls = 0
+        var clearObsCalls = 0
+        let clearDriver = ScreenLockPermissionDriver(approval: cardA) {
+            clearResolveCalls += 1
+            return .failure("card-not-found")
+        }
+        clearDriver.observationScript = {
+            clearObsCalls += 1
+            var cleared = self.stuckApprovalSample(approval: cardA)
+            cleared.approval = nil
+            return cleared
+        }
+        let clearFlow = makeFlow(driver: clearDriver, approval: cardA, screenLockedCheck: { false })
+        var clearPermissions = PermissionGate()
+        var clearClick = ApprovalClickCoordinator(policy: policy)
+        let clearStep = poll(
+            flow: clearFlow,
+            approval: cardA,
+            sample: stuckApprovalSample(approval: cardA),
+            permissions: &clearPermissions,
+            approvalClick: &clearClick
+        )
+        guard case .continueLoop = clearStep else {
+            return XCTFail("expected loop to defer to outer poll when DB card disappeared")
+        }
+        XCTAssertEqual(clearObsCalls, 1)
+        XCTAssertEqual(clearResolveCalls, 0)
+
+        // 4. Held .noNewRow snapshot (stale cached approval) must not authorize clicking.
+        var heldResolveCalls = 0
+        var heldObsCalls = 0
+        let heldDriver = ScreenLockPermissionDriver(approval: cardA) {
+            heldResolveCalls += 1
+            return .success
+        }
+        heldDriver.observationScript = {
+            heldObsCalls += 1
+            var held = self.stuckApprovalSample(approval: cardA)
+            held.origin = .heldAfterAssistant
+            return held
+        }
+        let heldFlow = makeFlow(driver: heldDriver, approval: cardA, screenLockedCheck: { false })
+        var heldPermissions = PermissionGate()
+        var heldClick = ApprovalClickCoordinator(policy: policy)
+        let heldStep = poll(
+            flow: heldFlow,
+            approval: cardA,
+            sample: stuckApprovalSample(approval: cardA),
+            permissions: &heldPermissions,
+            approvalClick: &heldClick
+        )
+        guard case .continueLoop = heldStep else {
+            return XCTFail("expected held cached observation to refuse clicking")
+        }
+        XCTAssertEqual(heldObsCalls, 1)
+        XCTAssertEqual(heldResolveCalls, 0)
     }
 
     func testScreenLockTransientFourRoundsExhausts() {
@@ -2417,6 +2893,7 @@ private final class ScreenLockPermissionDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.01
     let approval: ApprovalRequest
     let resolveScript: () -> ToolCardResolveResult
+    var observationScript: (() -> TurnObservation)?
 
     init(approval: ApprovalRequest, resolveScript: @escaping () -> ToolCardResolveResult) {
         self.approval = approval
@@ -2433,6 +2910,7 @@ private final class ScreenLockPermissionDriver: AgentDriver {
     }
     func observation(chatUUID: String) -> TurnObservation {
         _ = chatUUID
+        if let observationScript { return observationScript() }
         return TurnObservation(
             markdown: "waiting",
             stopVisible: true,

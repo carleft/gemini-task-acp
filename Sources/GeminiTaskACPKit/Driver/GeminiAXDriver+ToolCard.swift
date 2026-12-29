@@ -230,6 +230,124 @@ enum ToolCardMatching {
         }
         return fallbackParse(text)
     }
+
+    private static func normalizeCardText(_ text: String) -> String {
+        GeminiUICatalog.stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func stripSurroundingBackticks(_ text: String) -> String {
+        var out = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while out.hasPrefix("`") { out.removeFirst() }
+        while out.hasSuffix("`") { out.removeLast() }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func normalizePathForComparison(_ path: String) -> String {
+        var out = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        while out.count > 1 && out.hasSuffix("/") {
+            out.removeLast()
+        }
+        return out
+    }
+
+    private static func isPlaceholderTarget(_ target: String, kind: String) -> Bool {
+        let lower = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return true }
+        if kind == "folder", lower == "folders" { return true }
+        if (kind == "command" || kind == "execute"), lower == "command" { return true }
+        return false
+    }
+
+    private static func isFolderKind(_ kind: String) -> Bool {
+        kind == "folder"
+    }
+
+    private static func isCommandKind(_ kind: String) -> Bool {
+        kind == "command" || kind == "execute"
+    }
+
+    private static func targetsAreCompatible(
+        requestTarget rawRequestTarget: String,
+        requestKind: String,
+        expectedTarget rawExpectedTarget: String,
+        expectedKind: String
+    ) -> Bool {
+        let requestTarget = stripSurroundingBackticks(rawRequestTarget)
+        let expectedTarget = stripSurroundingBackticks(rawExpectedTarget)
+        if requestTarget == expectedTarget { return true }
+        if isFolderKind(expectedKind) || isFolderKind(requestKind) {
+            let normReq = normalizePathForComparison(requestTarget)
+            let normExp = normalizePathForComparison(expectedTarget)
+            if normReq == normExp { return true }
+            let reqIsAbs = normReq.hasPrefix("/")
+            let expIsAbs = normExp.hasPrefix("/")
+            // Both absolute: require exact normalized path equality (reject /tmp/a/b vs /tmp/c/b and /tmp/A vs /tmp/B).
+            if reqIsAbs && expIsAbs {
+                return false
+            }
+            // One absolute, one bare folder name (no '/'): allow basename match when UI omits parent directories.
+            if expIsAbs && !reqIsAbs && !normReq.contains("/") {
+                let base = (normExp as NSString).lastPathComponent
+                return !base.isEmpty && base == normReq
+            }
+            if reqIsAbs && !expIsAbs && !normExp.contains("/") {
+                let base = (normReq as NSString).lastPathComponent
+                return !base.isEmpty && base == normExp
+            }
+            return false
+        }
+        if isCommandKind(expectedKind) || isCommandKind(requestKind) {
+            return requestTarget == expectedTarget
+        }
+        let normReq = normalizePathForComparison(requestTarget)
+        let normExp = normalizePathForComparison(expectedTarget)
+        if normReq.hasPrefix("/") && normExp.hasPrefix("/") {
+            return normReq == normExp
+        }
+        return requestTarget == expectedTarget
+    }
+
+    /// Strict AX-to-DB card matcher. When both sides carry concrete non-placeholder targets,
+    /// any target conflict fails closed immediately without falling back to title/kind/dedupKey.
+    static func requestMatchesExpected(_ request: ApprovalRequest, expected: ApprovalRequest) -> Bool {
+        let expectedTitle = normalizeCardText(expected.title)
+        let requestTitle = normalizeCardText(request.title)
+        let expectedTarget = normalizeCardText(expected.target)
+        let requestTarget = normalizeCardText(request.target)
+
+        let expectedHasConcreteTarget = !isPlaceholderTarget(expectedTarget, kind: expected.kind)
+        let requestHasConcreteTarget = !isPlaceholderTarget(requestTarget, kind: request.kind)
+        if expectedHasConcreteTarget {
+            guard requestHasConcreteTarget else {
+                // Never accept an unverified placeholder card ("command" / "folders") when DB named a concrete target.
+                return false
+            }
+            guard targetsAreCompatible(
+                requestTarget: requestTarget,
+                requestKind: request.kind,
+                expectedTarget: expectedTarget,
+                expectedKind: expected.kind
+            ) else {
+                return false
+            }
+            let kindsCompatible = expected.kind == request.kind
+                || (isCommandKind(expected.kind) && isCommandKind(request.kind))
+                || expected.kind == "tool"
+                || request.kind == "tool"
+            return kindsCompatible
+        }
+
+        if !expectedTitle.isEmpty, requestTitle.contains(expectedTitle) || expectedTitle.contains(requestTitle) {
+            return true
+        }
+        if isFolderKind(expected.kind), ToolConfirmation.isFolderPrompt(request.title) {
+            return true
+        }
+        if isCommandKind(expected.kind), isCommandKind(request.kind) {
+            return true
+        }
+        return request.dedupKey == expected.dedupKey
+    }
 }
 
 /// Pure decision helper for tool-card chat alignment & self-healing focus before clicking.
@@ -1050,33 +1168,7 @@ extension LiveGeminiAXDriver {
     }
 
     private func requestMatchesExpected(_ request: ApprovalRequest, expected: ApprovalRequest) -> Bool {
-        func norm(_ text: String) -> String {
-            GeminiUICatalog.stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let expectedTitle = norm(expected.title)
-        let requestTitle = norm(request.title)
-        if !expectedTitle.isEmpty, requestTitle.contains(expectedTitle) || expectedTitle.contains(requestTitle) {
-            return true
-        }
-        let target = norm(expected.target)
-        let requestTarget = norm(request.target)
-        if !target.isEmpty {
-            if requestTarget == target || requestTarget.contains(target) || target.contains(requestTarget) {
-                return true
-            }
-            let base = (target as NSString).lastPathComponent
-            if !base.isEmpty, requestTarget.contains(base) || requestTitle.contains(base) {
-                return true
-            }
-        }
-        if expected.kind == "folder", ToolConfirmation.isFolderPrompt(request.title) {
-            return true
-        }
-        if expected.kind == "command" || expected.kind == "execute",
-           request.kind == "execute" || request.kind == "command" {
-            return true
-        }
-        return request.dedupKey == expected.dedupKey
+        ToolCardMatching.requestMatchesExpected(request, expected: expected)
     }
 
     /// Click-only fallback when AX text is a localized consent card the catalog parser misses.

@@ -610,7 +610,7 @@ private final class ToolPermissionGapDriver: AgentDriver {
 
         let obs: TurnObservation
         switch poll {
-        case 1:
+        case 1, 2:
             let toolSnapshot = DBReplySnapshot(
                 markdown: "",
                 pk: 901,
@@ -644,8 +644,8 @@ private final class ToolPermissionGapDriver: AgentDriver {
                 now: 1_000,
                 log: { _ in }
             )
-        case 2, 3:
-            let gapTime: TimeInterval = poll == 2 ? 1_150 : 1_250
+        case 3, 4:
+            let gapTime: TimeInterval = poll == 3 ? 1_150 : 1_250
             obs = DBTurnCoordinator.observation(
                 state: &currentState,
                 result: .noNewRow(userRowConfirmed: true),

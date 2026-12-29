@@ -796,6 +796,7 @@ extension AXProcessLockTests {
         var receivedLockTimeout: TimeInterval?
         var shouldCancelDuringCall: Bool?
         var onResolve: (() -> ToolCardResolveResult)?
+        var stubObservation: TurnObservation?
 
         func health() -> EnvironmentReport { EnvironmentReport() }
         func currentModelName() -> String? { nil }
@@ -803,7 +804,7 @@ extension AXProcessLockTests {
             throw DriverError(message: "unexpected")
         }
         func observation(chatUUID: String) -> TurnObservation {
-            TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+            stubObservation ?? TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
         }
         func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
             XCTAssertTrue(false, "Expected 5-arg resolveToolCard with shouldCancel and lockTimeout to be dispatched")
@@ -931,6 +932,7 @@ extension AXProcessLockTests {
 
         // Case 1: active deadline is clamped and forwarded; cancel mid-call finishes as client cancel.
         let spyCancel = SpyResolveLockDriver()
+        spyCancel.stubObservation = sample
         let control = TurnControl()
         spyCancel.onResolve = {
             control.cancel()
@@ -987,6 +989,7 @@ extension AXProcessLockTests {
 
         // Case 2: deadline expiring during resolve returns continueLoop(skipDriverPollWait: true) without failing turn.
         let spyDeadline = SpyResolveLockDriver()
+        spyDeadline.stubObservation = sample
         let deadlineBox = Date().addingTimeInterval(0.08)
         spyDeadline.onResolve = {
             Thread.sleep(forTimeInterval: 0.12)

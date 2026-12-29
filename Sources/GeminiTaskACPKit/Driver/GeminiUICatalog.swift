@@ -268,6 +268,24 @@ enum GeminiUICatalog {
     static func parse(_ text: String) -> ApprovalRequest? {
         let trimmed = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
+        let rawLines = trimmed.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        if let rawHeader = rawLines.first {
+            let header = rawHeader.trimmingCharacters(in: .whitespaces)
+            if matches(header, prefixes: ["run command", "运行命令"]) {
+                let bodyLines = rawLines.dropFirst()
+                let commandLines: ArraySlice<String>
+                if let labelIndex = bodyLines.firstIndex(where: {
+                    let lower = $0.trimmingCharacters(in: .whitespaces).lowercased()
+                    return lower == "command" || lower == "命令"
+                }) {
+                    commandLines = bodyLines[(labelIndex + 1)...]
+                } else {
+                    commandLines = bodyLines
+                }
+                let extracted = commandLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                return request(kind: "execute", title: header, target: extracted.isEmpty ? "command" : extracted)
+            }
+        }
         let lines = trimmed.split(whereSeparator: \.isNewline).map {
             String($0).trimmingCharacters(in: .whitespacesAndNewlines)
         }.filter { !$0.isEmpty }
@@ -325,9 +343,6 @@ enum GeminiUICatalog {
             "要让 gemini 执行此操作来完成任务",
         ]) {
             return request(kind: "execute", title: lines.first ?? trimmed, target: "action")
-        }
-        if matches(trimmed, prefixes: ["run command", "运行命令"]) {
-            return request(kind: "execute", title: lines.first ?? "Run Command", target: "command")
         }
         return nil
     }
@@ -487,19 +502,65 @@ enum GeminiUICatalog {
         return false
     }
 
+    private static func trimTrailingPathPunctuation(_ raw: String) -> String {
+        var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while path.count > 1, let last = path.last, ".,;；。?？”」』\"".contains(last) {
+            path.removeLast()
+        }
+        return path.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func folderTarget(_ text: String) -> String? {
         let normalized = stripUnicodeBidiFormatting(text)
-        let paths = absolutePaths(normalized)
-        if !paths.isEmpty { return paths.joined(separator: ", ") }
-        if let name = firstCapture(normalized, #"(?i)allow access to\s+([^?\n]+?)\s*[?？]"#), !isGenericFolderName(name) {
-            return stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = normalized.split(whereSeparator: \.isNewline).map {
+            String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+        // 1. Bulleted or standalone absolute path lines preserve spaces, commas, dots, and '?' in folder names.
+        var linePaths: [String] = []
+        for line in lines {
+            let candidate: String?
+            if let captured = firstCapture(line, #"^[•\-*]\s*(/(?!/)[^\r\n]+)$"#) {
+                candidate = captured
+            } else if line.hasPrefix("/") && !line.hasPrefix("//") {
+                candidate = line
+            } else {
+                candidate = nil
+            }
+            if let candidate {
+                let cleaned = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.count > 1 && !linePaths.contains(cleaned) {
+                    linePaths.append(cleaned)
+                }
+            }
+        }
+        if !linePaths.isEmpty {
+            return linePaths.joined(separator: ", ")
+        }
+        // 2. Structured prompt captures preserve spaces, trailing dots, and internal '?'.
+        if let name = firstCapture(normalized, #"(?i)allow access to\s+([^\r\n]+?)[?？]?[ \t]*(?=\r?\n|$)"#) {
+            let cleaned = stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.hasPrefix("/") || !isGenericFolderName(cleaned) {
+                return cleaned
+            }
         }
         if let name = firstCapture(normalized, #"(?i)see and control\s+(.+?)\s+to complete"#), !isGenericFolderName(name) {
             return stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let name = firstCapture(normalized, #"允许访问\s*([^：:\n?？]+)"#), !isGenericFolderName(name) {
-            return stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let name = firstCapture(normalized, #"要授予对\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*的访问权限吗"#) {
+            let cleaned = stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.hasPrefix("/") || !isGenericFolderName(cleaned) {
+                return cleaned
+            }
         }
+        if let name = firstCapture(normalized, #"允许访问\s*([^：:\r\n]+?)[?？]?[ \t]*(?=\r?\n|$)"#) {
+            let cleaned = stripUnicodeBidiFormatting(name).trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.hasPrefix("/") || !isGenericFolderName(cleaned) {
+                return cleaned
+            }
+        }
+        // 3. Fallback absolute path scan.
+        let paths = absolutePaths(normalized)
+        if !paths.isEmpty { return paths.joined(separator: ", ") }
         if isFolderPrompt(normalized) { return "folders" }
         return nil
     }
@@ -510,8 +571,7 @@ enum GeminiUICatalog {
         var paths: [String] = []
         for match in regex.matches(in: text, range: range) {
             guard let found = Range(match.range(at: 1), in: text) else { continue }
-            var path = String(text[found])
-            while let last = path.last, ".,;；。".contains(last) { path.removeLast() }
+            let path = trimTrailingPathPunctuation(String(text[found]))
             if path.count > 1 && !paths.contains(path) { paths.append(path) }
         }
         return paths
@@ -803,7 +863,13 @@ enum GeminiUICatalog {
 
     private static func isGenericFolderName(_ name: String) -> Bool {
         let folded = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return folded.isEmpty || folded.contains("folder") || folded.contains("文件夹")
+        let generics: Set<String> = [
+            "", "folder", "folders", "this folder", "the folder",
+            "the following folder", "the following folders", "the following folder(s)",
+            "selected folder", "selected folders",
+            "文件夹", "此文件夹", "该文件夹", "以下文件夹", "所选文件夹",
+        ]
+        return generics.contains(folded)
     }
 
     private static func folder(_ text: String, target: String) -> ApprovalRequest {

@@ -29,9 +29,13 @@ struct TurnPermissionFlow {
         "permission request could not be revalidated from Gemini DB after screen unlock; please handle it manually in Gemini.app"
     private static let permissionContextChangedMessage =
         "permission request changed while screen was locked; please handle it manually in Gemini.app"
+    private static let permissionContextChangedBeforeRetryMessage =
+        "permission request changed before retrying the decision; please handle it manually in Gemini.app"
 
     static func isNonRetryableReason(_ reason: String) -> Bool {
-        reason == "host-level-deny-blind-id-blocked" || reason == "host-level-allow-blocked"
+        reason == "host-level-deny-blind-id-blocked"
+            || reason == "host-level-allow-blocked"
+            || reason == "permission-context-changed"
     }
 
     init(
@@ -418,24 +422,31 @@ struct TurnPermissionFlow {
                 }
                 return .continueLoop(skipDriverPollWait: false)
             }
-            if var active = approvalClick.retry, active.matches(approval), active.requiresFreshObservation {
+            if var active = approvalClick.retry, active.matches(approval) {
                 if !active.matchesDecisionContext(approval) {
+                    let wasScreenLock = active.requiresFreshObservation
                     approvalClick.clearRetry()
-                    onClickFailureReason?("screen-locked")
-                    return .finish(failPermissionClick(Self.permissionContextChangedMessage))
+                    onClickFailureReason?(wasScreenLock ? "screen-locked" : "permission-context-changed")
+                    return .finish(failPermissionClick(
+                        wasScreenLock
+                            ? Self.permissionContextChangedMessage
+                            : Self.permissionContextChangedBeforeRetryMessage
+                    ))
                 }
-                if sample.isFreshAssistantObservation {
-                    active.requiresFreshObservation = false
-                    active.revalidationDeadline = nil
-                    active.nextAttemptAt = pollNow
-                    approvalClick.retry = active
-                } else {
-                    if let revalDeadline = active.revalidationDeadline, pollNow >= revalDeadline {
-                        approvalClick.clearRetry()
-                        onClickFailureReason?("screen-locked")
-                        return .finish(failPermissionClick(Self.permissionRevalidationTimeoutMessage))
+                if active.requiresFreshObservation {
+                    if sample.isFreshAssistantObservation {
+                        active.requiresFreshObservation = false
+                        active.revalidationDeadline = nil
+                        active.nextAttemptAt = pollNow
+                        approvalClick.retry = active
+                    } else {
+                        if let revalDeadline = active.revalidationDeadline, pollNow >= revalDeadline {
+                            approvalClick.clearRetry()
+                            onClickFailureReason?("screen-locked")
+                            return .finish(failPermissionClick(Self.permissionRevalidationTimeoutMessage))
+                        }
+                        return .continueLoop(skipDriverPollWait: false)
                     }
-                    return .continueLoop(skipDriverPollWait: false)
                 }
             }
             switch approvalClick.pollAction(approval: approval, now: pollNow) {
@@ -986,6 +997,24 @@ struct TurnPermissionFlow {
         for attempt in 0..<attempts {
             if control.isCancelled() { return .failure("cancelled") }
             if deadlineExceeded() { return .failure("turn-deadline-exceeded") }
+            // Re-read the DB before EVERY click attempt (including attempt 0, because
+            // session/request_permission waits for the user and the card may have changed meanwhile).
+            let refreshed = driver.observation(chatUUID: chatUUID)
+            if control.isCancelled() { return .failure("cancelled") }
+            if deadlineExceeded() { return .failure("turn-deadline-exceeded") }
+            // Only accept a fresh assistant DB observation before clicking so a cached/held
+            // .noNewRow snapshot (for example after the next user message arrived with no
+            // assistant row yet) can never authorize clicking an outdated card.
+            guard refreshed.isFreshAssistantObservation,
+                  let currentApproval = refreshed.approval else {
+                return last
+            }
+            guard currentApproval == approval else {
+                if currentApproval.dedupKey == approval.dedupKey {
+                    return .failure("permission-context-changed")
+                }
+                return last
+            }
             let remainingLockTimeout = deadlineUptime.map {
                 max(0, $0 - ProcessInfo.processInfo.systemUptime)
             }

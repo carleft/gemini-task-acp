@@ -36,6 +36,10 @@ final class ChatHistoryCleanupTests {
         try testFirstTurnCancelBeforeSessionClosePersistsChatUUIDAndIsReclaimable()
         try testDecoupledSweeperDrainPendingAndSafetyGuards()
         try testDetachedProcessLauncherIsolation()
+        try testManualGCRevalidatesResumedLeasedAndSharedSessions()
+        try testManualGCApplyDrainsPendingQueuedWhileHoldingLock()
+        try testManualGCDelegatedOnlyDoesNotDrainPreExistingMainPending()
+        try testDrainPendingWaitsForManualGCLockAndDeletesPendingMainSession()
     }
 
     // 1. AcpCodec advertises sessionCapabilities.close
@@ -2657,5 +2661,357 @@ final class ChatHistoryCleanupTests {
             usleep(25_000)
         }
         XCTAssertEqual(Int32(recorded), childSID, "marker must record the detached child's own session id, got '\(recorded)'")
+    }
+
+    func testManualGCRevalidatesResumedLeasedAndSharedSessions() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("manual-gc-guards-\(UUID().uuidString)")
+        let stateDir = root.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let now = Date().timeIntervalSince1970
+        let store = SessionStore(directory: stateDir, environment: [:])
+
+        // 1. Session closed when snapshot is taken, then resumed during chatExists lookup.
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_resumed", chatUUID: "chat-resumed", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 10, updatedAt: now, turnCount: 1,
+            threadId: "thread:delegated-task:resumed", clientKind: .t3Delegated,
+            closedAt: now - 1, pendingDeleteAt: now - 1
+        ))
+        // 2. Closed delegated session whose lease is actively held.
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_leased", chatUUID: "chat-leased", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 10, updatedAt: now, turnCount: 1,
+            threadId: "thread:delegated-task:leased", clientKind: .t3Delegated,
+            closedAt: now - 1, pendingDeleteAt: now - 1
+        ))
+        // 3. Closed delegated session sharing a chatUUID with a protected main session.
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_shared_del", chatUUID: "chat-shared-main", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 7200, updatedAt: now - 7200, turnCount: 1,
+            threadId: "thread:delegated-task:shared", clientKind: .t3Delegated,
+            closedAt: now - 1, pendingDeleteAt: nil
+        ))
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_shared_main", chatUUID: "chat-shared-main", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 7200, updatedAt: now - 7200, turnCount: 1,
+            threadId: "thread:main-protected", clientKind: .t3Main,
+            closedAt: nil, pendingDeleteAt: nil
+        ))
+        // 4. Eligible delegated session whose delete proceeds normally.
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_ok", chatUUID: "chat-ok", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 7200, updatedAt: now - 7200, turnCount: 1,
+            threadId: "thread:delegated-task:ok", clientKind: .t3Delegated,
+            closedAt: now - 1, pendingDeleteAt: nil
+        ))
+
+        guard case .acquired(let activeLease) = SessionTurnLease.tryAcquire(directory: stateDir, sessionId: "s_leased") else {
+            XCTFail("expected to acquire active lease on s_leased")
+            return
+        }
+        defer { activeLease.release() }
+
+        var deletedChats: [String] = []
+        let summary = GCChatsCommand.execute(
+            options: GCChatsOptions(apply: true, all: false, olderThan: 3600),
+            sessions: store,
+            now: now,
+            chatExists: { chatUUID in
+                if chatUUID == "chat-resumed" {
+                    _ = store.mutate("s_resumed") {
+                        $0.closedAt = nil
+                        $0.pendingDeleteAt = nil
+                        $0.updatedAt = now
+                    }
+                }
+                return true
+            },
+            deleteChat: { chatUUID in
+                deletedChats.append(chatUUID)
+                return true
+            }
+        )
+
+        XCTAssertEqual(summary.failedCount, 0)
+        XCTAssertEqual(deletedChats, ["chat-ok"])
+        XCTAssertNotNil(store.get("s_resumed"), "resumed session must survive manual GC")
+        XCTAssertNotNil(store.get("s_leased"), "leased session must survive manual GC")
+        XCTAssertNotNil(store.get("s_shared_del"), "delegated sibling sharing main chat must survive --delegated-only")
+        XCTAssertNotNil(store.get("s_shared_main"), "main session must survive --delegated-only")
+        XCTAssertNil(store.get("s_ok"), "eligible session must be deleted and removed")
+
+        // Verify deleteChatDetailed's under-lock shouldProceed check blocks a late resume.
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_late_resume", chatUUID: "chat-late-resume", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 7200, updatedAt: now - 7200, turnCount: 1,
+            threadId: "thread:delegated-task:late", clientKind: .t3Delegated,
+            closedAt: now - 1, pendingDeleteAt: nil
+        ))
+        var ignored: Set<GCChatsCommand.PendingDeleteKey> = []
+        let lateSummary = GCChatsCommand.execute(
+            options: GCChatsOptions(apply: true, all: false, olderThan: 3600),
+            sessions: store,
+            now: now,
+            chatExists: { _ in true },
+            deleteChatDetailed: { chatUUID, _, shouldProceed in
+                XCTAssertEqual(chatUUID, "chat-late-resume")
+                _ = store.mutate("s_late_resume") {
+                    $0.closedAt = nil
+                    $0.updatedAt = now
+                }
+                XCTAssertFalse(shouldProceed(), "shouldProceed must turn false when resumed before AX lock")
+                return .skipped
+            },
+            attemptedPendingKeys: &ignored
+        )
+        XCTAssertEqual(lateSummary.failedCount, 0)
+        XCTAssertEqual(lateSummary.deletedChatCount, 0)
+        XCTAssertNotNil(store.get("s_late_resume"))
+    }
+
+    func testManualGCApplyDrainsPendingQueuedWhileHoldingLock() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("manual-gc-drain-\(UUID().uuidString)")
+        let stateDir = root.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let now = Date().timeIntervalSince1970
+        let store = SessionStore(directory: stateDir, environment: [:])
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_old", chatUUID: "chat-old", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 7200, updatedAt: now - 7200, turnCount: 1,
+            threadId: "thread:delegated-task:old", clientKind: .t3Delegated
+        ))
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_recent", chatUUID: "chat-recent", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now, updatedAt: now, turnCount: 1,
+            threadId: "thread:delegated-task:recent", clientKind: .t3Delegated
+        ))
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_fail_pending", chatUUID: "chat-fail-pending", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 7200, updatedAt: now - 7200, turnCount: 1,
+            threadId: "thread:delegated-task:fail", clientKind: .t3Delegated,
+            closedAt: now - 1, pendingDeleteAt: now - 1
+        ))
+
+        var concurrentSweeperDeleteCalls = 0
+        var concurrentSweeperResult: Int32 = -1
+        var deletedCalls: [String] = []
+        let exitCode = GCChatsCommand.runManualApplyWithLock(
+            arguments: ["--apply", "--older-than", "3600"],
+            sessions: store,
+            now: now,
+            lockTimeout: 2,
+            chatExists: { _ in true },
+            deleteChatDetailed: { chatUUID, _, shouldProceed in
+                guard shouldProceed() else { return .skipped }
+                deletedCalls.append(chatUUID)
+                if chatUUID == "chat-old" {
+                    // Simulate a close + detached sweeper arriving while manual GC holds gc.lock.
+                    _ = store.mutate("s_recent") {
+                        $0.closedAt = now
+                        $0.pendingDeleteAt = now
+                    }
+                    concurrentSweeperResult = GCChatsCommand.drainPending(
+                        sessions: store,
+                        chatExists: { _ in true },
+                        deleteChatDetailed: { _, _, _ in
+                            concurrentSweeperDeleteCalls += 1
+                            return .deleted
+                        }
+                    )
+                    return .deleted
+                }
+                if chatUUID == "chat-fail-pending" {
+                    return .transientFailure(reason: "ax_lock_timeout")
+                }
+                return .deleted
+            },
+            writeStdout: { _ in }
+        )
+
+        XCTAssertEqual(exitCode, 1, "manual failure on chat-fail-pending must be preserved")
+        XCTAssertEqual(concurrentSweeperResult, 0)
+        XCTAssertEqual(concurrentSweeperDeleteCalls, 0, "concurrent sweeper must back off while manual GC holds gc.lock")
+        XCTAssertNil(store.get("s_old"))
+        XCTAssertNil(store.get("s_recent"), "manual GC must drain newly queued pendingDeleteAt after releasing gc.lock")
+        XCTAssertNotNil(store.get("s_fail_pending")?.pendingDeleteAt, "transient failure must retain pendingDeleteAt")
+        XCTAssertEqual(
+            deletedCalls.filter { $0 == "chat-fail-pending" }.count,
+            1,
+            "failed pendingDeleteAt record already attempted by manual pass must not be retried immediately"
+        )
+        XCTAssertTrue(deletedCalls.contains("chat-recent"))
+    }
+
+    func testManualGCDelegatedOnlyDoesNotDrainPreExistingMainPending() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("manual-gc-scope-\(UUID().uuidString)")
+        let stateDir = root.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let now = Date().timeIntervalSince1970
+        let store = SessionStore(directory: stateDir, environment: [:])
+        // Pre-existing main chat with pendingDeleteAt must NOT be swept by --delegated-only.
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_main_pre", chatUUID: "chat-main-pre", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 10, updatedAt: now, turnCount: 1,
+            threadId: "thread:main-1", clientKind: .t3Main,
+            closedAt: now - 1, pendingDeleteAt: now - 1
+        ))
+        // Pre-existing old delegated chat to trigger a manual delete window.
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_old_del", chatUUID: "chat-old-del", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 7200, updatedAt: now - 7200, turnCount: 1,
+            threadId: "thread:delegated-task:old", clientKind: .t3Delegated
+        ))
+        // Recent delegated chat that closes DURING the manual pass.
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_new_del", chatUUID: "chat-new-del", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now, updatedAt: now, turnCount: 1,
+            threadId: "thread:delegated-task:new", clientKind: .t3Delegated
+        ))
+
+        var deletedTargets: [String] = []
+        var output = Data()
+        let rc = GCChatsCommand.runManualApplyWithLock(
+            arguments: ["--apply", "--delegated-only", "--json"],
+            sessions: store,
+            environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "off"],
+            now: now,
+            lockTimeout: 2,
+            chatExists: { _ in true },
+            deleteChatDetailed: { chatUUID, _, shouldProceed in
+                guard shouldProceed() else { return .skipped }
+                deletedTargets.append(chatUUID)
+                if chatUUID == "chat-old-del" {
+                    _ = store.mutate("s_new_del") {
+                        $0.closedAt = now
+                        $0.pendingDeleteAt = now
+                    }
+                }
+                return .deleted
+            },
+            writeStdout: { output.append($0) }
+        )
+
+        XCTAssertEqual(rc, 0)
+        guard let report = (try? JSONSerialization.jsonObject(with: output)) as? [String: Any] else {
+            return XCTFail("expected json summary")
+        }
+        XCTAssertEqual(report["deletedChatCount"] as? Int, 1)
+        XCTAssertEqual(report["skippedNonDelegatedCount"] as? Int, 1)
+        XCTAssertFalse(deletedTargets.contains("chat-main-pre"), "pre-existing main pending chat must not be swept by --delegated-only")
+        XCTAssertTrue(deletedTargets.contains("chat-old-del"))
+        XCTAssertTrue(deletedTargets.contains("chat-new-del"), "newly queued close during lock window must still be caught up")
+        XCTAssertNotNil(store.get("s_main_pre"))
+        XCTAssertNil(store.get("s_old_del"))
+        XCTAssertNil(store.get("s_new_del"))
+
+        // With no eligible delegated chats, --apply --delegated-only --json reports 0 and deletes nothing.
+        var noOpDeleted: [String] = []
+        var noOpOutput = Data()
+        let noOpRC = GCChatsCommand.runManualApplyWithLock(
+            arguments: ["--apply", "--delegated-only", "--json"],
+            sessions: store,
+            environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "off"],
+            now: now,
+            lockTimeout: 2,
+            chatExists: { _ in true },
+            deleteChatDetailed: { chatUUID, _, shouldProceed in
+                guard shouldProceed() else { return .skipped }
+                noOpDeleted.append(chatUUID)
+                return .deleted
+            },
+            writeStdout: { noOpOutput.append($0) }
+        )
+        XCTAssertEqual(noOpRC, 0)
+        XCTAssertEqual(noOpDeleted, [])
+        XCTAssertNotNil(store.get("s_main_pre"))
+    }
+
+    func testDrainPendingWaitsForManualGCLockAndDeletesPendingMainSession() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("delayed-sweeper-\(UUID().uuidString)")
+        let stateDir = root.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let now = Date().timeIntervalSince1970
+        let manualStore = SessionStore(directory: stateDir, environment: [:])
+        let sweeperStore = SessionStore(directory: stateDir, environment: [:])
+        _ = manualStore.upsert(SessionRecord(
+            sessionId: "s_main", chatUUID: "chat-main", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 10, updatedAt: now, turnCount: 1,
+            threadId: "thread:main-1", clientKind: .t3Main,
+            closedAt: now - 1, pendingDeleteAt: now - 1
+        ))
+        _ = manualStore.upsert(SessionRecord(
+            sessionId: "s_old_del", chatUUID: "chat-old-del", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 7200, updatedAt: now - 7200, turnCount: 1,
+            threadId: "thread:delegated-task:old", clientKind: .t3Delegated
+        ))
+
+        let sweeperStarted = DispatchSemaphore(value: 0)
+        let sweeperDone = DispatchSemaphore(value: 0)
+        var sweeperRC: Int32 = -1
+        var sweeperDeleted: [String] = []
+        var manualDeleted: [String] = []
+
+        let manualRC = GCChatsCommand.runManualApplyWithLock(
+            arguments: ["--apply", "--delegated-only"],
+            sessions: manualStore,
+            now: now,
+            lockTimeout: 2,
+            chatExists: { _ in true },
+            deleteChatDetailed: { chatUUID, _, shouldProceed in
+                guard shouldProceed() else { return .skipped }
+                manualDeleted.append(chatUUID)
+                if chatUUID == "chat-old-del" {
+                    // Spawn delayed sweeper while manual GC holds gc.lock.
+                    DispatchQueue.global().async {
+                        sweeperStarted.signal()
+                        sweeperRC = GCChatsCommand.drainPending(
+                            sessions: sweeperStore,
+                            chatExists: { _ in true },
+                            deleteChatDetailed: { id, _, check in
+                                guard check() else { return .skipped }
+                                sweeperDeleted.append(id)
+                                return .deleted
+                            },
+                            lockTimeout: 3.0
+                        )
+                        sweeperDone.signal()
+                    }
+                    _ = sweeperStarted.wait(timeout: .now() + 2.0)
+                    // Keep holding gc.lock briefly so sweeper hits lock contention and must wait.
+                    Thread.sleep(forTimeInterval: 0.15)
+                }
+                return .deleted
+            },
+            writeStdout: { _ in }
+        )
+
+        XCTAssertEqual(manualRC, 0)
+        XCTAssertEqual(manualDeleted, ["chat-old-del"], "manual --delegated-only must not touch main session")
+        XCTAssertEqual(sweeperDone.wait(timeout: .now() + 4.0), .success, "waiting sweeper must finish after manual GC unlocks")
+        XCTAssertEqual(sweeperRC, 0)
+        XCTAssertEqual(sweeperDeleted, ["chat-main"], "delayed sweeper must wait for gc.lock and drain pending main session")
+        XCTAssertNil(sweeperStore.get("s_main"))
+        XCTAssertNil(manualStore.get("s_old_del"))
+
+        // Non-zero lockTimeout returns 1 when lock cannot be acquired in time.
+        guard let heldFD = GCChatsCommand.tryAcquireGCLock(directory: stateDir, timeout: 0) else {
+            return XCTFail("expected to hold gc.lock")
+        }
+        defer { GCChatsCommand.releaseGCLock(heldFD) }
+        let timedOutRC = GCChatsCommand.drainPending(
+            sessions: sweeperStore,
+            chatExists: { _ in true },
+            deleteChatDetailed: { _, _, _ in .skipped },
+            lockTimeout: 0.1
+        )
+        XCTAssertEqual(timedOutRC, 1, "drainPending with lockTimeout>0 must report timeout rather than silently succeeding")
     }
 }

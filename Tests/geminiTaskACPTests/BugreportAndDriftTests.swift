@@ -1010,7 +1010,8 @@ final class BugreportAndDriftTests {
                 markdown: "",
                 stopVisible: true,
                 byteSize: 0,
-                approval: approval
+                approval: approval,
+                origin: .assistant
             )
             driver.resolveResult = .failure("card-not-found")
             let transport = NullTransport()
@@ -1056,7 +1057,8 @@ final class BugreportAndDriftTests {
                 markdown: "",
                 stopVisible: true,
                 byteSize: 0,
-                approval: approval
+                approval: approval,
+                origin: .assistant
             )
             driver.resolveResult = .failure("screen-locked")
             let transport = NullTransport()
@@ -1124,7 +1126,8 @@ final class BugreportAndDriftTests {
                 markdown: "",
                 stopVisible: true,
                 byteSize: 0,
-                approval: approval
+                approval: approval,
+                origin: .assistant
             )
             driver.resolveResult = .failure("card-not-found")
             let transport = NullTransport()
