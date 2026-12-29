@@ -1,5 +1,10 @@
 import Foundation
 
+struct PromptPreparationResult: Equatable {
+    var text: String
+    var compactSkipReason: String? = nil
+}
+
 /// Per-client policy for folder auth, prompt preparation, and prompt summaries.
 protocol ClientAdapter: AnyObject {
     var id: String { get }
@@ -7,6 +12,7 @@ protocol ClientAdapter: AnyObject {
     func isFolderlessSession(cwd: String, environment: [String: String], home: String) -> Bool
     func extractPromptSummary(_ prompt: String, limit: Int) -> String
     func preparePrompt(_ text: String) -> String
+    func preparePromptDetailed(_ text: String) -> PromptPreparationResult
     func makeTurnPresenter(turnTag: String, locale: AppLocale) -> TurnPresenter
 }
 
@@ -14,7 +20,11 @@ extension ClientAdapter {
     var promptModeLabel: String { "passthrough" }
 
     func preparePrompt(_ text: String) -> String {
-        text
+        preparePromptDetailed(text).text
+    }
+
+    func preparePromptDetailed(_ text: String) -> PromptPreparationResult {
+        PromptPreparationResult(text: text)
     }
 
     func makeTurnPresenter(turnTag: String) -> TurnPresenter {

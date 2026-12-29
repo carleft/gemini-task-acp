@@ -25,6 +25,9 @@ final class ClientAdapterTests {
         testT3PromptCRLFInstructionsStillCompacted()
         testT3PromptLiteralClosingTagAndRuntimeInfoInsideUserRequest()
         testT3PromptFollowUpWithoutUserRequestPassesThrough()
+        testT3PromptOuterEnvelopeTrailingFooterAndUnknownBlocks()
+        testT3PromptCompactionSkipReasons()
+        testT3PromptPreparePromptDetailedGenericPassthrough()
     }
 
     func testAdaptersMakeTurnPresenters() {
@@ -819,6 +822,8 @@ final class ClientAdapterTests {
             compacted
         )
         XCTAssertTrue(compacted.contains("<user_request>\n保留指令原文\n</user_request>"), compacted)
+        let detailed = adapter.preparePromptDetailed(envelope)
+        XCTAssertEqual(detailed.compactSkipReason, "instructions_heading_unmatched")
     }
 
     func testT3PromptCRLFInstructionsStillCompacted() {
@@ -874,5 +879,150 @@ final class ClientAdapterTests {
         XCTAssertEqual(adapter.preparePrompt(followUp), followUp)
         let withLinking = "Second request.\n\n<pull_request_linking>keep</pull_request_linking>"
         XCTAssertEqual(adapter.preparePrompt(withLinking), withLinking)
+    }
+
+    func testT3PromptOuterEnvelopeTrailingFooterAndUnknownBlocks() {
+        let adapter = T3CodeClientAdapter(environment: [:])
+        let t3FeedbackFooter = "Use `t3_feedback` only when the user asks you to send T3 feedback."
+        let adjacentCore = makeFullT3Envelope(includePRLinking: false)
+            .replacingOccurrences(of: "</user_request>\n\n<runtime_info>", with: "</user_request><runtime_info>")
+        let envelope = """
+        \(adjacentCore)
+
+        <pull_request_linking>
+        Link each PR you create, take over, or push to: link_pull_request.
+        </pull_request_linking>
+        \(t3FeedbackFooter)
+        """
+        let detailed = adapter.preparePromptDetailed(envelope)
+        XCTAssertNil(detailed.compactSkipReason, detailed.compactSkipReason ?? "")
+        let compacted = detailed.text
+        XCTAssertFalse(compacted.contains("## T3 Code browser"), compacted)
+        XCTAssertFalse(compacted.contains("<pull_request_linking>"), compacted)
+        XCTAssertFalse(compacted.contains("acpRegistry harness"), compacted)
+        XCTAssertTrue(compacted.contains("请帮我实现一个快速排序算法并补充单元测试。"), compacted)
+        XCTAssertTrue(compacted.contains(t3FeedbackFooter), compacted)
+        XCTAssertTrue(compacted.contains("[http.ts:42](/abs/path/http.ts:42)"), compacted)
+
+        let futureFooter = "T3 v2 footer: keep this verbatim even when compaction runs."
+        let unknownEnvelope = makeFullT3Envelope(includePRLinking: false) + "\n\n\(futureFooter)\n<t3_new_block>keep</t3_new_block>"
+        let futureDetailed = adapter.preparePromptDetailed(unknownEnvelope)
+        XCTAssertNil(futureDetailed.compactSkipReason)
+        let futureCompacted = futureDetailed.text
+        XCTAssertFalse(futureCompacted.contains("## T3 Code browser"), futureCompacted)
+        XCTAssertTrue(futureCompacted.contains(futureFooter), futureCompacted)
+        XCTAssertTrue(futureCompacted.contains("<t3_new_block>keep</t3_new_block>"), futureCompacted)
+
+        let externalTrailing = makeFullT3Envelope(includePRLinking: false)
+            + "\n<external_context>\nkeep me\n</external_context>"
+        let externalCompacted = adapter.preparePrompt(externalTrailing)
+        XCTAssertTrue(externalCompacted.contains("<external_context>\nkeep me\n</external_context>"), externalCompacted)
+        XCTAssertFalse(externalCompacted.contains("## T3 Code browser"), externalCompacted)
+
+        // Follow-up turn (no leading instructions) with <runtime_info> + plain-text footer.
+        let followUpWithFooter = """
+        <user_request>
+        follow up question
+        </user_request>
+        <runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness, as Neon. No need to mention this otherwise.</runtime_info>
+        \(t3FeedbackFooter)
+        """
+        let followUpDetailed = adapter.preparePromptDetailed(followUpWithFooter)
+        XCTAssertNil(followUpDetailed.compactSkipReason)
+        XCTAssertFalse(followUpDetailed.text.contains("acpRegistry harness"), followUpDetailed.text)
+        XCTAssertTrue(followUpDetailed.text.contains("follow up question"), followUpDetailed.text)
+        XCTAssertTrue(followUpDetailed.text.contains(t3FeedbackFooter), followUpDetailed.text)
+
+        // Leading instructions + <user_request> + newline plain-text footer (no <runtime_info> between).
+        let noRuntimeWithFooter = """
+        <t3_code_instructions>
+        ## T3 Code interaction mode: Default
+
+        Prefer making reasonable assumptions.
+
+        ## T3 Code browser
+
+        When browser work was asked, `preview_*` is the browser.
+        </t3_code_instructions>
+
+        <user_request>
+        direct footer
+        </user_request>
+        \(t3FeedbackFooter)
+        """
+        let noRuntimeDetailed = adapter.preparePromptDetailed(noRuntimeWithFooter)
+        XCTAssertNil(noRuntimeDetailed.compactSkipReason)
+        XCTAssertFalse(noRuntimeDetailed.text.contains("## T3 Code browser"), noRuntimeDetailed.text)
+        XCTAssertTrue(noRuntimeDetailed.text.contains("direct footer"), noRuntimeDetailed.text)
+        XCTAssertTrue(noRuntimeDetailed.text.contains(t3FeedbackFooter), noRuntimeDetailed.text)
+    }
+
+    func testT3PromptCompactionSkipReasons() {
+        let adapter = T3CodeClientAdapter(environment: [:])
+        let padding = String(repeating: "x", count: 520)
+        let t3Instructions = "<t3_code_instructions>\n## T3 Code interaction mode: Default\n\nBody.\n</t3_code_instructions>"
+
+        let leadingProse = "Intro prose before tags.\n\n\(t3Instructions)\n\n<user_request>\n\(padding)\n</user_request>"
+        XCTAssertEqual(
+            adapter.preparePromptDetailed(leadingProse).compactSkipReason,
+            "leading_non_tag_text"
+        )
+
+        let unclosed = """
+        <workspace_folders>
+        <t3_code_instructions>
+        \(padding)
+        </t3_code_instructions>
+        <user_request>
+        hi
+        </user_request>
+        """
+        XCTAssertEqual(
+            adapter.preparePromptDetailed(unclosed).compactSkipReason,
+            "unclosed_wrapper_tag"
+        )
+
+        let missingAnchor = """
+        <t3_code_instructions>
+        ## T3 Code interaction mode: Default
+
+        \(padding)
+        </t3_code_instructions>
+        """
+        XCTAssertEqual(
+            adapter.preparePromptDetailed(missingAnchor).compactSkipReason,
+            "no_user_request_anchor"
+        )
+
+        let nonHarnessRuntime = """
+        <t3_code_instructions>
+        ## T3 Code interaction mode: Default
+
+        Prefer making reasonable assumptions.
+        </t3_code_instructions>
+
+        <user_request>
+        keep runtime
+        </user_request>
+
+        <runtime_info>Third-party runtime guidance without a harness marker should stay verbatim.</runtime_info>
+        """
+        let nonHarnessCompacted = adapter.preparePrompt(nonHarnessRuntime)
+        XCTAssertTrue(
+            nonHarnessCompacted.contains(
+                "<runtime_info>Third-party runtime guidance without a harness marker should stay verbatim.</runtime_info>"
+            ),
+            nonHarnessCompacted
+        )
+
+        XCTAssertNil(T3CodeClientAdapter(promptMode: .raw).preparePromptDetailed(makeFullT3Envelope()).compactSkipReason)
+        XCTAssertNil(GenericClientAdapter().preparePromptDetailed(makeFullT3Envelope()).compactSkipReason)
+    }
+
+    func testT3PromptPreparePromptDetailedGenericPassthrough() {
+        let envelope = makeFullT3Envelope()
+        let generic = GenericClientAdapter().preparePromptDetailed(envelope)
+        XCTAssertEqual(generic.text, envelope)
+        XCTAssertNil(generic.compactSkipReason)
     }
 }
