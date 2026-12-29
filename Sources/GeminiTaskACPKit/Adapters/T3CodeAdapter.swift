@@ -40,18 +40,24 @@ final class T3CodeClientAdapter: ClientAdapter {
 
     func extractPromptSummary(_ prompt: String, limit: Int) -> String {
         let source: String
-        if let envelope = Self.parseEnvelope(prompt) {
-            source = envelope.userRequestInner
+        if case .success(let anchor) = Self.locateUserRequestAnchor(prompt) {
+            source = anchor.userRequestInner
         } else {
-            source = taggedSection(prompt, tag: "user_request") ?? prompt
+            source = prompt
         }
         return GenericClientAdapter.promptSnippet(source, limit: limit)
     }
 
     func preparePrompt(_ text: String) -> String {
+        preparePromptDetailed(text).text
+    }
+
+    func preparePromptDetailed(_ text: String) -> PromptPreparationResult {
         let mode = effectivePromptMode(logWarning: true)
-        guard mode == .compact else { return text }
-        return Self.compactPrompt(text)
+        guard mode == .compact else {
+            return PromptPreparationResult(text: text)
+        }
+        return Self.prepareCompactDetailed(text)
     }
 
     func makeTurnPresenter(turnTag: String, locale: AppLocale) -> TurnPresenter {
@@ -117,60 +123,179 @@ final class T3CodeClientAdapter: ClientAdapter {
 
     // MARK: - T3 Envelope Compaction
 
-    private struct WrapperBlock {
+    private struct TaggedBlock {
         let tag: String
         let inner: String
         let raw: String
         let isCompactionTarget: Bool
     }
 
-    private struct T3Envelope {
-        let leading: [WrapperBlock]
+    private struct EnvelopeAnchor {
+        let leadingBlocks: [TaggedBlock]
         let userRequestRaw: String
         let userRequestInner: String
-        let trailing: [WrapperBlock]
+        let trailing: String
+        let hasCompactionWrapper: Bool
     }
 
-    /// Known T3 blocks whose contents are compacted. At least one of these must be
-    /// present for the envelope to be treated as T3; passthrough blocks alone never trigger compaction.
+    private enum AnchorLocateFailure: Error, Equatable {
+        case leadingNonTagText
+        case unclosedWrapperTag
+        case noUserRequestAnchor
+    }
+
+    /// Known T3 blocks whose contents are compacted. At least one must be present before rewriting.
     private static let compactionWrapperTags = [
         "t3_code_instructions",
         "runtime_info",
         "pull_request_linking",
     ]
 
-    /// Known T3 blocks kept verbatim in place. They never trigger compaction on their own.
     private static let passthroughWrapperTags = [
         "workspace_folders",
     ]
 
     static func compactPrompt(_ text: String) -> String {
-        guard let envelope = parseEnvelope(text) else {
-            return text
-        }
-        var parts: [String] = []
-        for block in envelope.leading {
-            if let compacted = compactWrapperBlock(block) {
-                parts.append(compacted)
-            }
-        }
-        parts.append(envelope.userRequestRaw)
-        for block in envelope.trailing {
-            if let compacted = compactWrapperBlock(block) {
-                parts.append(compacted)
-            }
-        }
-        return parts.joined(separator: "\n\n")
+        prepareCompactDetailed(text).text
     }
 
-    private static func compactWrapperBlock(_ block: WrapperBlock) -> String? {
+    static func prepareCompactDetailed(_ text: String) -> PromptPreparationResult {
+        let markers = containsCompactionTagMarker(text)
+        switch locateUserRequestAnchor(text) {
+        case .failure(let failure):
+            let reason = telemetryReason(for: failure, text: text, markers: markers)
+            return PromptPreparationResult(text: text, compactSkipReason: reason)
+        case .success(let anchor):
+            guard anchor.hasCompactionWrapper else {
+                return PromptPreparationResult(text: text)
+            }
+            let (rewritten, headingUnmatched) = rewriteEnvelope(anchor)
+            if headingUnmatched {
+                return PromptPreparationResult(
+                    text: rewritten,
+                    compactSkipReason: "instructions_heading_unmatched"
+                )
+            }
+            if rewritten.count == text.count, markers, text.count >= 500 {
+                return PromptPreparationResult(text: rewritten, compactSkipReason: "no_reduction")
+            }
+            return PromptPreparationResult(text: rewritten)
+        }
+    }
+
+    private static func telemetryReason(
+        for failure: AnchorLocateFailure,
+        text: String,
+        markers: Bool
+    ) -> String? {
+        guard markers, text.count >= 500 else { return nil }
+        switch failure {
+        case .leadingNonTagText:
+            return "leading_non_tag_text"
+        case .unclosedWrapperTag:
+            return "unclosed_wrapper_tag"
+        case .noUserRequestAnchor:
+            return "no_user_request_anchor"
+        }
+    }
+
+    private static func containsCompactionTagMarker(_ text: String) -> Bool {
+        let folded = text.lowercased()
+        for tag in compactionWrapperTags where folded.contains("<\(tag)") {
+            return true
+        }
+        return false
+    }
+
+    private static func locateUserRequestAnchor(
+        _ text: String
+    ) -> Result<EnvelopeAnchor, AnchorLocateFailure> {
+        var index = text.startIndex
+        var leadingBlocks: [TaggedBlock] = []
+
+        while true {
+            index = skipWhitespace(in: text, from: index)
+            if index >= text.endIndex {
+                return .failure(.noUserRequestAnchor)
+            }
+            guard text[index] == "<" else {
+                return .failure(.leadingNonTagText)
+            }
+            guard let tagName = readTagName(in: text, from: index) else {
+                return .failure(.leadingNonTagText)
+            }
+            if tagName.caseInsensitiveCompare("user_request") == .orderedSame {
+                break
+            }
+            guard let blockEnd = closingTagEnd(in: text, tag: tagName, searchFrom: index) else {
+                return .failure(.unclosedWrapperTag)
+            }
+            let openEnd = openingTagEnd(in: text, tag: tagName, at: index)
+            let innerStart = openEnd ?? text.index(after: index)
+            let innerEnd = closingTagStart(in: text, tag: tagName, before: blockEnd)
+            let inner = innerEnd.map { String(text[innerStart..<$0]) } ?? ""
+            let raw = String(text[index..<blockEnd])
+            let isCompaction = isCompactionTag(tagName)
+            leadingBlocks.append(
+                TaggedBlock(tag: tagName, inner: inner, raw: raw, isCompactionTarget: isCompaction)
+            )
+            index = blockEnd
+        }
+
+        guard let userOpenEnd = openingTagEnd(in: text, tag: "user_request", at: index) else {
+            return .failure(.noUserRequestAnchor)
+        }
+        guard let closeRange = lastUserRequestCloseRange(in: text),
+              closeRange.lowerBound >= userOpenEnd else {
+            return .failure(.noUserRequestAnchor)
+        }
+
+        let userRequestRaw = String(text[index..<closeRange.upperBound])
+        let userRequestInner = String(text[userOpenEnd..<closeRange.lowerBound])
+        let trailing = String(text[closeRange.upperBound...])
+
+        let leadingCompaction = leadingBlocks.contains { $0.isCompactionTarget }
+        let trailingCompaction = regionContainsCompactionWrapper(trailing)
+        let hasCompactionWrapper = leadingCompaction || trailingCompaction
+
+        return .success(
+            EnvelopeAnchor(
+                leadingBlocks: leadingBlocks,
+                userRequestRaw: userRequestRaw,
+                userRequestInner: userRequestInner,
+                trailing: trailing,
+                hasCompactionWrapper: hasCompactionWrapper
+            )
+        )
+    }
+
+    private static func rewriteEnvelope(_ anchor: EnvelopeAnchor) -> (String, Bool) {
+        var parts: [String] = []
+        var headingUnmatched = false
+        for block in anchor.leadingBlocks {
+            if let piece = rewriteTaggedBlock(block, headingUnmatched: &headingUnmatched) {
+                parts.append(piece)
+            }
+        }
+        parts.append(anchor.userRequestRaw)
+        if let trailingPiece = rewriteTrailingRegion(anchor.trailing, headingUnmatched: &headingUnmatched),
+           !trailingPiece.isEmpty {
+            parts.append(trailingPiece)
+        }
+        return (normalizeEnvelopeJoin(parts), headingUnmatched)
+    }
+
+    private static func rewriteTaggedBlock(
+        _ block: TaggedBlock,
+        headingUnmatched: inout Bool
+    ) -> String? {
         guard block.isCompactionTarget else {
             return block.raw
         }
-        switch block.tag {
+        switch block.tag.lowercased() {
         case "t3_code_instructions":
             guard let section = extractInteractionModeSection(from: block.inner) else {
-                // Fail safe: keep the original block when T3 changes the heading text.
+                headingUnmatched = true
                 return block.raw
             }
             return "<t3_code_instructions>\n\(section)\n</t3_code_instructions>"
@@ -184,6 +309,98 @@ final class T3CodeClientAdapter: ClientAdapter {
         default:
             return block.raw
         }
+    }
+
+    private static func rewriteTrailingRegion(
+        _ trailing: String,
+        headingUnmatched: inout Bool
+    ) -> String? {
+        guard !trailing.isEmpty else { return nil }
+        var index = trailing.startIndex
+        var out = ""
+        while index < trailing.endIndex {
+            if trailing[index] == "<",
+               isAtCleanOpeningBoundary(in: trailing, before: index),
+               let tagName = readTagName(in: trailing, from: index),
+               let blockEnd = closingTagEnd(
+                   in: trailing,
+                   tag: tagName,
+                   searchFrom: index,
+                   requireCleanCloseSuffix: true
+               ) {
+                let openEnd = openingTagEnd(in: trailing, tag: tagName, at: index) ?? trailing.index(after: index)
+                let innerEnd = closingTagStart(in: trailing, tag: tagName, before: blockEnd)
+                let inner = innerEnd.map { String(trailing[openEnd..<$0]) } ?? ""
+                let raw = String(trailing[index..<blockEnd])
+                let block = TaggedBlock(
+                    tag: tagName,
+                    inner: inner,
+                    raw: raw,
+                    isCompactionTarget: isCompactionTag(tagName)
+                )
+                if let piece = rewriteTaggedBlock(block, headingUnmatched: &headingUnmatched) {
+                    out.append(piece)
+                }
+                index = blockEnd
+                continue
+            }
+            let start = index
+            if trailing[index] == "<" {
+                index = trailing.index(after: index)
+            } else {
+                while index < trailing.endIndex, trailing[index] != "<" {
+                    index = trailing.index(after: index)
+                }
+            }
+            out.append(contentsOf: trailing[start..<index])
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    private static func regionContainsCompactionWrapper(_ region: String) -> Bool {
+        var index = region.startIndex
+        while index < region.endIndex {
+            index = skipWhitespace(in: region, from: index)
+            if index >= region.endIndex { break }
+            if region[index] != "<" {
+                while index < region.endIndex, region[index] != "<" {
+                    index = region.index(after: index)
+                }
+                continue
+            }
+            guard isAtCleanOpeningBoundary(in: region, before: index),
+                  let tagName = readTagName(in: region, from: index),
+                  isCompactionTag(tagName),
+                  closingTagEnd(
+                    in: region,
+                    tag: tagName,
+                    searchFrom: index,
+                    requireCleanCloseSuffix: true
+                  ) != nil else {
+                index = region.index(after: index)
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func normalizeEnvelopeJoin(_ parts: [String]) -> String {
+        var nonEmpty: [String] = []
+        for part in parts {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            nonEmpty.append(part)
+        }
+        var joined = nonEmpty.joined(separator: "\n\n")
+        while joined.contains("\n\n\n") {
+            joined = joined.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        return joined.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isCompactionTag(_ tag: String) -> Bool {
+        compactionWrapperTags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
     }
 
     /// Keeps only the `## T3 Code interaction mode: ...` section up to the next `## ` heading.
@@ -218,6 +435,13 @@ final class T3CodeClientAdapter: ClientAdapter {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return nil }
+        let folded = normalized.lowercased()
+        let hasHarnessMarker = folded.contains("running in t3 code")
+            || folded.contains("acpregistry")
+            || folded.contains("in case you're asked")
+        if !hasHarnessMarker {
+            return normalized
+        }
         let sentences = splitSentences(normalized)
         let kept = sentences.filter(isUsefulRuntimeInfoSentence)
         guard !kept.isEmpty else { return nil }
@@ -272,174 +496,24 @@ final class T3CodeClientAdapter: ClientAdapter {
         return isMediaEmbedRule || isFileLinkRule
     }
 
-    /// Recognizes a strict top-level T3 envelope:
-    /// optional leading wrapper blocks + `<user_request>...</user_request>` + optional trailing wrapper blocks,
-    /// with at least one compaction wrapper block present and no stray non-whitespace text outside top-level tags.
-    /// Parsing trailing wrapper blocks from the end keeps literal XML tags inside `<user_request>` intact.
-    private static func parseEnvelope(_ text: String) -> T3Envelope? {
-        var remaining = trimWhitespace(text[...])
-        guard !remaining.isEmpty else { return nil }
-
-        var leading: [WrapperBlock] = []
-        while let (block, rest) = peelLeadingWrapperBlock(from: remaining) {
-            leading.append(block)
-            remaining = trimWhitespace(rest)
+    private static func skipWhitespace(in text: String, from index: String.Index) -> String.Index {
+        var cursor = index
+        while cursor < text.endIndex, text[cursor].isWhitespace {
+            cursor = text.index(after: cursor)
         }
-
-        guard let openUserEnd = openingTagEnd(in: remaining, tag: "user_request") else {
-            return nil
-        }
-
-        var trailingReversed: [WrapperBlock] = []
-        while let (block, prefix) = peelTrailingWrapperBlock(from: remaining, minStart: openUserEnd) {
-            trailingReversed.append(block)
-            remaining = trimWhitespace(prefix)
-        }
-
-        let trailing = Array(trailingReversed.reversed())
-        let hasCompactionTarget = (leading + trailing).contains { $0.isCompactionTarget }
-        guard hasCompactionTarget else {
-            return nil
-        }
-
-        guard let closeUserStart = closingTagStart(atEndOf: remaining, tag: "user_request"),
-              closeUserStart >= openUserEnd else {
-            return nil
-        }
-
-        let userRaw = String(remaining)
-        let userInner = String(remaining[openUserEnd..<closeUserStart])
-        return T3Envelope(
-            leading: leading,
-            userRequestRaw: userRaw,
-            userRequestInner: userInner,
-            trailing: trailing
-        )
+        return cursor
     }
 
-    private static func peelLeadingWrapperBlock(from slice: Substring) -> (WrapperBlock, Substring)? {
-        for tag in compactionWrapperTags {
-            if let result = peelLeadingTag(tag, from: slice, isCompactionTarget: true) {
-                return result
-            }
-        }
-        for tag in passthroughWrapperTags {
-            if let result = peelLeadingTag(tag, from: slice, isCompactionTarget: false) {
-                return result
-            }
-        }
-        if let tag = leadingTagName(in: slice), isExternalWrapperTag(tag) {
-            return peelLeadingTag(tag, from: slice, isCompactionTarget: false)
-        }
-        return nil
-    }
-
-    private static func peelLeadingTag(
-        _ tag: String,
-        from slice: Substring,
-        isCompactionTarget: Bool
-    ) -> (WrapperBlock, Substring)? {
-        guard let openEnd = openingTagEnd(in: slice, tag: tag) else { return nil }
-        let closeToken = "</\(tag)>"
-        guard let closeRange = slice.range(
-            of: closeToken,
-            options: [.caseInsensitive],
-            range: openEnd..<slice.endIndex
-        ) else {
-            return nil
-        }
-        let inner = String(slice[openEnd..<closeRange.lowerBound])
-        let raw = String(slice[slice.startIndex..<closeRange.upperBound])
-        let rest = slice[closeRange.upperBound...]
-        return (
-            WrapperBlock(tag: tag, inner: inner, raw: raw, isCompactionTarget: isCompactionTarget),
-            rest
-        )
-    }
-
-    private static func peelTrailingWrapperBlock(
-        from slice: Substring,
-        minStart: Substring.Index
-    ) -> (WrapperBlock, Substring)? {
-        for tag in compactionWrapperTags {
-            if let result = peelTrailingTag(tag, from: slice, minStart: minStart, isCompactionTarget: true) {
-                return result
-            }
-        }
-        for tag in passthroughWrapperTags {
-            if let result = peelTrailingTag(tag, from: slice, minStart: minStart, isCompactionTarget: false) {
-                return result
-            }
-        }
-        if let tag = trailingTagName(atEndOf: slice), isExternalWrapperTag(tag) {
-            return peelTrailingTag(tag, from: slice, minStart: minStart, isCompactionTarget: false)
-        }
-        return nil
-    }
-
-    private static func peelTrailingTag(
-        _ tag: String,
-        from slice: Substring,
-        minStart: Substring.Index,
-        isCompactionTarget: Bool
-    ) -> (WrapperBlock, Substring)? {
-        guard let closeStart = closingTagStart(atEndOf: slice, tag: tag),
-              closeStart >= minStart else { return nil }
-        guard let openRange = lastOpeningTag(in: slice, tag: tag, searchRange: minStart..<closeStart) else {
-            return nil
-        }
-        let prefix = trimWhitespace(slice[..<openRange.lowerBound])
-        // The text before a valid trailing wrapper block must end with `</user_request>`
-        // or another top-level wrapper closing tag.
-        guard endsWithExpectedTopLevelClose(prefix) else {
-            return nil
-        }
-        let inner = String(slice[openRange.upperBound..<closeStart])
-        let closeEnd = slice.index(closeStart, offsetBy: tag.count + 3)
-        let raw = String(slice[openRange.lowerBound..<closeEnd])
-        return (
-            WrapperBlock(tag: tag, inner: inner, raw: raw, isCompactionTarget: isCompactionTarget),
-            prefix
-        )
-    }
-
-    private static func endsWithExpectedTopLevelClose(_ slice: Substring) -> Bool {
-        if closingTagStart(atEndOf: slice, tag: "user_request") != nil { return true }
-        for tag in compactionWrapperTags {
-            if closingTagStart(atEndOf: slice, tag: tag) != nil { return true }
-        }
-        for tag in passthroughWrapperTags {
-            if closingTagStart(atEndOf: slice, tag: tag) != nil { return true }
-        }
-        if let tag = trailingTagName(atEndOf: slice), isExternalWrapperTag(tag) { return true }
-        return false
-    }
-
-    private static func isExternalWrapperTag(_ tag: String) -> Bool {
-        tag.lowercased().hasPrefix("external_")
-    }
-
-    private static func leadingTagName(in slice: Substring) -> String? {
-        guard slice.first == "<" else { return nil }
-        var index = slice.index(after: slice.startIndex)
+    private static func readTagName(in text: String, from index: String.Index) -> String? {
+        guard index < text.endIndex, text[index] == "<" else { return nil }
+        var cursor = text.index(after: index)
         var name = ""
-        while index < slice.endIndex {
-            let ch = slice[index]
+        while cursor < text.endIndex {
+            let ch = text[cursor]
             if ch == ">" || ch.isWhitespace { break }
             name.append(ch)
-            index = slice.index(after: index)
+            cursor = text.index(after: cursor)
         }
-        return isValidTagName(name) ? name : nil
-    }
-
-    private static func trailingTagName(atEndOf slice: Substring) -> String? {
-        guard slice.count >= 4, slice[slice.index(before: slice.endIndex)] == ">" else { return nil }
-        let withoutGt = slice[..<slice.index(before: slice.endIndex)]
-        let closeStart = withoutGt.index(withoutGt.endIndex, offsetBy: -2)
-        guard withoutGt[closeStart] == "<", withoutGt[withoutGt.index(after: closeStart)] == "/" else {
-            return nil
-        }
-        let name = String(withoutGt[withoutGt.index(closeStart, offsetBy: 2)...])
         return isValidTagName(name) ? name : nil
     }
 
@@ -448,84 +522,89 @@ final class T3CodeClientAdapter: ClientAdapter {
         return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
     }
 
-    private static func openingTagEnd(in slice: Substring, tag: String) -> Substring.Index? {
+    private static func openingTagEnd(in text: String, tag: String, at index: String.Index) -> String.Index? {
         let prefix = "<\(tag)"
-        guard slice.count >= prefix.count + 1 else { return nil }
-        let candidateEnd = slice.index(slice.startIndex, offsetBy: prefix.count)
-        guard slice[slice.startIndex..<candidateEnd].caseInsensitiveCompare(prefix) == .orderedSame else {
+        guard text.distance(from: index, to: text.endIndex) >= prefix.count + 1 else { return nil }
+        let candidateEnd = text.index(index, offsetBy: prefix.count)
+        guard text[index..<candidateEnd].caseInsensitiveCompare(prefix) == .orderedSame else {
             return nil
         }
-        let nextChar = slice[candidateEnd]
+        let nextChar = text[candidateEnd]
         guard nextChar == ">" || nextChar.isWhitespace else { return nil }
-        guard let gt = slice[candidateEnd...].firstIndex(of: ">") else { return nil }
-        return slice.index(after: gt)
+        guard let gt = text[candidateEnd...].firstIndex(of: ">") else { return nil }
+        return text.index(after: gt)
     }
 
-    private static func closingTagStart(atEndOf slice: Substring, tag: String) -> Substring.Index? {
+    private static func closingTagStart(
+        in text: String,
+        tag: String,
+        before blockEnd: String.Index
+    ) -> String.Index? {
         let token = "</\(tag)>"
-        guard slice.count >= token.count else { return nil }
-        let start = slice.index(slice.endIndex, offsetBy: -token.count)
-        guard slice[start..<slice.endIndex].caseInsensitiveCompare(token) == .orderedSame else {
+        guard blockEnd >= text.startIndex,
+              text.distance(from: text.startIndex, to: blockEnd) >= token.count else { return nil }
+        let start = text.index(blockEnd, offsetBy: -token.count)
+        guard text[start..<blockEnd].caseInsensitiveCompare(token) == .orderedSame else {
             return nil
         }
         return start
     }
 
-    private static func lastOpeningTag(
-        in slice: Substring,
+    private static func closingTagEnd(
+        in text: String,
         tag: String,
-        searchRange: Range<Substring.Index>
-    ) -> Range<Substring.Index>? {
-        let prefix = "<\(tag)"
-        var cursor = searchRange.upperBound
-        while cursor > searchRange.lowerBound {
-            guard let found = slice.range(
-                of: prefix,
-                options: [.caseInsensitive, .backwards],
-                range: searchRange.lowerBound..<cursor
-            ) else {
-                return nil
+        searchFrom index: String.Index,
+        requireCleanCloseSuffix: Bool = false
+    ) -> String.Index? {
+        let closeToken = "</\(tag)>"
+        guard let openEnd = openingTagEnd(in: text, tag: tag, at: index) else { return nil }
+        var searchStart = openEnd
+        while searchStart < text.endIndex,
+              let closeRange = text.range(
+                  of: closeToken,
+                  options: [.caseInsensitive],
+                  range: searchStart..<text.endIndex
+              ) {
+            let blockEnd = closeRange.upperBound
+            if !requireCleanCloseSuffix || hasCleanTrailingBoundary(text, after: blockEnd) {
+                return blockEnd
             }
-            if found.upperBound < searchRange.upperBound {
-                let nextChar = slice[found.upperBound]
-                if nextChar == ">" || nextChar.isWhitespace,
-                   let gt = slice[found.upperBound..<searchRange.upperBound].firstIndex(of: ">") {
-                    return found.lowerBound..<slice.index(after: gt)
-                }
-            }
-            cursor = found.lowerBound
+            searchStart = closeRange.upperBound
         }
         return nil
     }
 
-    private static func trimWhitespace(_ slice: Substring) -> Substring {
-        var start = slice.startIndex
-        var end = slice.endIndex
-        while start < end && slice[start].isWhitespace {
-            start = slice.index(after: start)
-        }
-        while end > start {
-            let prev = slice.index(before: end)
-            if slice[prev].isWhitespace {
-                end = prev
-            } else {
-                break
-            }
-        }
-        return slice[start..<end]
+    private static func isAtCleanOpeningBoundary(in text: String, before index: String.Index) -> Bool {
+        if index == text.startIndex { return true }
+        let prev = text[text.index(before: index)]
+        return prev.isWhitespace || prev == ">"
     }
 
-    private func taggedSection(_ prompt: String, tag: String) -> String? {
-        let pattern = "<\(tag)\\b[^>]*>\\s*([\\s\\S]*?)\\s*</\(tag)>"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return nil
+    private static func hasCleanTrailingBoundary(_ text: String, after index: String.Index) -> Bool {
+        guard index <= text.endIndex else { return false }
+        if index == text.endIndex { return true }
+        let next = skipWhitespace(in: text, from: index)
+        if next >= text.endIndex { return true }
+        if text[next] == "<" { return true }
+        return text[index..<next].contains(where: \.isNewline)
+    }
+
+    private static func lastUserRequestCloseRange(in text: String) -> Range<String.Index>? {
+        let token = "</user_request>"
+        var searchEnd = text.endIndex
+        while searchEnd > text.startIndex {
+            guard let range = text.range(
+                of: token,
+                options: [.caseInsensitive, .backwards],
+                range: text.startIndex..<searchEnd
+            ) else {
+                return nil
+            }
+            if hasCleanTrailingBoundary(text, after: range.upperBound) {
+                return range
+            }
+            searchEnd = range.lowerBound
         }
-        let range = NSRange(prompt.startIndex..., in: prompt)
-        guard let match = regex.firstMatch(in: prompt, options: [], range: range),
-              match.numberOfRanges > 1,
-              let inner = Range(match.range(at: 1), in: prompt) else {
-            return nil
-        }
-        return String(prompt[inner])
+        return nil
     }
 }

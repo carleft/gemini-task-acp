@@ -17,6 +17,7 @@ final class TurnLogTests {
         try testTurnExecutorEmitsStructuredEvents()
         try testTurnExecutorCompactsT3PromptAndLogsLengths()
         try testDelayedT3AdapterUpgradeCompactsFirstPrompt()
+        testCompactSkippedIsPriority()
     }
 
     private func assertNoDuplicateKeys(_ log: String) {
@@ -738,6 +739,11 @@ final class TurnLogTests {
             }
         }
         return result
+    }
+
+    func testCompactSkippedIsPriority() {
+        let line = #"2026-01-01T00:00:00.000Z +00012ms [acp] turnId=abcd1234 obsSeq=0 compact_skipped reason=leading_non_tag_text rawPromptLen=900 promptLen=900"#
+        XCTAssertTrue(TurnLog.isPriority(line))
     }
 
     private func makeTempDir(_ name: String) throws -> URL {

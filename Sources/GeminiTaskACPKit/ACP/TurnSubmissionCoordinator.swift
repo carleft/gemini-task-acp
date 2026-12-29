@@ -63,7 +63,8 @@ struct TurnSubmissionCoordinator {
             environment: environment,
             home: NSHomeDirectory()
         )
-        let preparedText = selected.preparePrompt(text)
+        let preparation = selected.preparePromptDetailed(text)
+        let preparedText = preparation.text
         let prompt = firstTurn && !scratchFirstTurn ? "[Working Directory: \(stored.cwd)]\n\n\(preparedText)" : preparedText
         let turnId = String(UUID().uuidString.prefix(8)).lowercased()
         let replySource = "db"
@@ -83,6 +84,18 @@ struct TurnSubmissionCoordinator {
             dbCompleteSettle: dbCompleteSettle,
             startedAt: turnStart
         )
+        if let skipReason = preparation.compactSkipReason {
+            turnLog.layer(
+                "acp",
+                turnId: turnId,
+                obsSeq: 0,
+                event: "compact_skipped",
+                fields: "reason=\(skipReason) rawPromptLen=\(text.count) promptLen=\(preparedText.count)"
+            )
+            StderrLog.write(
+                "compact_skipped turnId=\(turnId) reason=\(skipReason) rawPromptLen=\(text.count) promptLen=\(preparedText.count)"
+            )
+        }
         recorder.logPromptIngress(
             turnId: turnId,
             attachments: attachments,
