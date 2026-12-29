@@ -111,17 +111,74 @@ extension LiveGeminiAXDriver {
     func captureChatUUID(
         before: NewChatStoreSnapshot,
         previousLatest: String?,
-        turnStartedAt: Date
+        turnStartedAt: Date,
+        shouldCancel: (() -> Bool)? = nil,
+        confirm: SubmitConfirmReason = .unknown
     ) throws -> (chatUUID: String, hasUserRow: Bool) {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let deadline = startedAt + 8
         var lastSidebarCheck = startedAt
+        var lastSignInCheck = -Double.infinity
         let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
+
+        func throwIfCancelled() throws -> (chatUUID: String, hasUserRow: Bool)? {
+            guard shouldCancel?() == true else { return nil }
+            if let chosen = selectCapturedChatUUID(
+                before: before,
+                minCreatedTimestamp: minCreated,
+                allowPriority2: true,
+                allowPriority2WithoutMessages: true,
+                allowSidebarFallback: false,
+                allowAmbiguousFallback: false,
+                performSidebarAX: false,
+                deadline: CFAbsoluteTimeGetCurrent()
+            ) {
+                return chosen
+            }
+            throw DriverError(
+                message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                kind: .axLockCancelled
+            )
+        }
+
+        func maybeThrowSignedOut(at now: CFAbsoluteTime) throws {
+            let elapsed = now - startedAt
+            guard elapsed >= 2.0, now - lastSignInCheck >= 2.0 else { return }
+            lastSignInCheck = now
+            guard let signInVisible = boundedSignInVisibleForCaptureTimeout(shouldCancel: shouldCancel),
+                  signInVisible else {
+                return
+            }
+            let deltas = computeSubmitTimeoutDBDeltas(before: before, minCreatedTimestamp: minCreated)
+            guard SubmitTimeoutSignInGuard.shouldFailSignedOut(
+                signInVisible: true,
+                dbChatDelta: deltas.0,
+                dbUserDelta: deltas.1
+            ) else {
+                return
+            }
+            let elapsedMs = Int((elapsed * 1000).rounded())
+            recordSubmitTimeoutSnapshot(captureSubmitTimeoutSnapshot(
+                phase: .captureChatUUIDSignIn,
+                confirm: confirm,
+                elapsedMs: elapsedMs,
+                before: before,
+                includeDBDeltas: true,
+                minCreatedTimestamp: minCreated,
+                axErr: 0,
+                shouldCancel: shouldCancel,
+                sidebarCandidateIDs: Set()
+            ))
+            throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
+        }
+
         while CFAbsoluteTimeGetCurrent() < deadline {
+            if let chosen = try throwIfCancelled() { return chosen }
             let gen = eventMonitor.currentGeneration()
             let now = CFAbsoluteTimeGetCurrent()
             let elapsed = now - startedAt
             let remaining = deadline - now
+            try maybeThrowSignedOut(at: now)
             let allowPriority2 = elapsed >= 0.45
             let allowPriority2WithoutMessages = remaining <= 0.6
             let allowSidebarFallback = elapsed >= 0.45 && now - lastSidebarCheck >= 0.25
@@ -143,6 +200,9 @@ extension LiveGeminiAXDriver {
             if remaining <= 0 { break }
             eventMonitor.wait(after: gen, timeout: min(0.05, remaining), coalesce: 0.005)
         }
+        if let chosen = try throwIfCancelled() { return chosen }
+        let finalNow = CFAbsoluteTimeGetCurrent()
+        try maybeThrowSignedOut(at: finalNow)
         if let chosen = selectCapturedChatUUID(
             before: before,
             minCreatedTimestamp: minCreated,
@@ -167,6 +227,18 @@ extension LiveGeminiAXDriver {
                 return (previousLatest, true)
             }
         }
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+        recordSubmitTimeoutSnapshot(captureSubmitTimeoutSnapshot(
+            phase: .captureChatUUIDTimeout,
+            confirm: confirm,
+            elapsedMs: elapsedMs,
+            before: before,
+            includeDBDeltas: true,
+            minCreatedTimestamp: minCreated,
+            axErr: 0,
+            shouldCancel: shouldCancel,
+            sidebarCandidateIDs: Set()
+        ))
         throw DriverError(
             message: "MAYBE_SENT: No new ZCHATUUID was observed after sending. To avoid duplicate sending, send was not clicked again.",
             maybeSent: true,

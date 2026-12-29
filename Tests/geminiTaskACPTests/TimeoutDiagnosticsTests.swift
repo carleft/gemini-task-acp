@@ -57,6 +57,11 @@ final class TimeoutDiagnosticsTests {
         testSendButtonPressCoordinatorRecordsFirstPressTimestampOnly()
         try testLiveSnapshotFailureMapsToDbSnapshotFailedStage()
         try testConvergenceTimeoutLogsFailedStopResult()
+        testSubmitTimeoutSnapshotLogFieldsFormatting()
+        testSubmitTimeoutSignInGuardRequiresZeroDeltas()
+        testTurnLogIsPrioritySubmitTimeoutSnapshot()
+        testLastSubmitTimeoutSnapshotClearedOnSubmitEntry()
+        try testTurnSubmissionCoordinatorFailureLogsSubmitTimeoutSnapshot()
     }
 
     func testRuntimeErrorKindLogTokenOmitsAssociatedValues() {
@@ -2345,6 +2350,162 @@ final class TimeoutDiagnosticsTests {
         } catch {
             XCTFail("expected DriverError with dbSnapshotFailed stage, got \(type(of: error))")
         }
+    }
+
+    func testSubmitTimeoutSnapshotLogFieldsFormatting() {
+        let snapshot = SubmitTimeoutSnapshot(
+            phase: .writeSendMaybeSent,
+            confirm: .unknown,
+            elapsedMs: 42,
+            sheets: nil,
+            auxWindows: 1,
+            popovers: 0,
+            signIn: false,
+            taskMode: true,
+            stopAX: nil,
+            sendEnabled: true,
+            composerState: .empty,
+            composerEnabled: false,
+            sidebarState: .none,
+            dbChatDelta: 2,
+            dbUserDelta: nil,
+            probeMs: 7,
+            truncated: true,
+            axErr: -25200
+        )
+        let line = snapshot.logFields()
+        XCTAssertTrue(line.contains("phase=writeSendMaybeSent"))
+        XCTAssertTrue(line.contains("sheets=-"))
+        XCTAssertTrue(line.contains("signIn=0"))
+        XCTAssertTrue(line.contains("taskMode=1"))
+        XCTAssertTrue(line.contains("dbUserDelta=-"))
+        XCTAssertTrue(line.contains("truncated=1"))
+        XCTAssertFalse(line.contains("stop="))
+    }
+
+    func testSubmitTimeoutSignInGuardRequiresZeroDeltas() {
+        XCTAssertTrue(SubmitTimeoutSignInGuard.shouldFailSignedOut(signInVisible: true, dbChatDelta: 0, dbUserDelta: 0))
+        XCTAssertFalse(SubmitTimeoutSignInGuard.shouldFailSignedOut(signInVisible: true, dbChatDelta: 1, dbUserDelta: 0))
+        XCTAssertFalse(SubmitTimeoutSignInGuard.shouldFailSignedOut(signInVisible: true, dbChatDelta: 0, dbUserDelta: 2))
+        XCTAssertFalse(SubmitTimeoutSignInGuard.shouldFailSignedOut(signInVisible: true, dbChatDelta: nil, dbUserDelta: 0))
+        XCTAssertFalse(SubmitTimeoutSignInGuard.shouldFailSignedOut(signInVisible: false, dbChatDelta: 0, dbUserDelta: 0))
+    }
+
+    func testTurnLogIsPrioritySubmitTimeoutSnapshot() {
+        XCTAssertTrue(TurnLog.isPriority("layer=ax event=submit_timeout_snapshot phase=writeSendMaybeSent"))
+        XCTAssertFalse(TurnLog.isPriority("layer=ax event=other_snapshot"))
+    }
+
+    func testLastSubmitTimeoutSnapshotClearedOnSubmitEntry() {
+        let driver = LiveGeminiAXDriver()
+        driver.lastSubmitTimeoutSnapshotValue = SubmitTimeoutSnapshot(
+            phase: .captureChatUUIDTimeout,
+            confirm: .stopAX,
+            elapsedMs: 1,
+            sheets: nil,
+            auxWindows: nil,
+            popovers: nil,
+            signIn: nil,
+            taskMode: nil,
+            stopAX: nil,
+            sendEnabled: nil,
+            composerState: .unknown,
+            composerEnabled: nil,
+            sidebarState: .skipped,
+            dbChatDelta: nil,
+            dbUserDelta: nil,
+            probeMs: 0,
+            truncated: false,
+            axErr: 0
+        )
+        _ = try? driver.submit(
+            existingChatUUID: "stale-snapshot-chat",
+            mountDir: "",
+            model: "",
+            prompt: "hello",
+            attachments: [],
+            shouldCancel: nil
+        )
+        XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
+    }
+
+    func testTurnSubmissionCoordinatorFailureLogsSubmitTimeoutSnapshot() throws {
+        let snapshot = SubmitTimeoutSnapshot(
+            phase: .writeSendMaybeSent,
+            confirm: .unknown,
+            elapsedMs: 9,
+            sheets: 0,
+            auxWindows: nil,
+            popovers: nil,
+            signIn: nil,
+            taskMode: nil,
+            stopAX: nil,
+            sendEnabled: nil,
+            composerState: .unknown,
+            composerEnabled: nil,
+            sidebarState: .skipped,
+            dbChatDelta: 0,
+            dbUserDelta: 0,
+            probeMs: 3,
+            truncated: false,
+            axErr: 0
+        )
+        final class TimeoutSnapshotFailDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.01
+            let snapshot: SubmitTimeoutSnapshot
+            init(snapshot: SubmitTimeoutSnapshot) { self.snapshot = snapshot }
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { nil }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                throw DriverError(message: "MAYBE_SENT", maybeSent: true, kind: .maybeSent)
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                .success
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func lastSubmitTimeoutSnapshot() -> SubmitTimeoutSnapshot? { snapshot }
+        }
+
+        let dir = try makeTempDir("submit-timeout-snapshot-log")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logFile = dir.appendingPathComponent("turn.log").path
+        let turnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: dir.path)
+        let store = SessionStore(directory: dir, environment: [:])
+        let coordinator = TurnSubmissionCoordinator(
+            driver: TimeoutSnapshotFailDriver(snapshot: snapshot),
+            sessions: store,
+            turnLog: turnLog,
+            recorder: TurnTraceRecorder(turnLog: turnLog)
+        )
+        let now = Date().timeIntervalSince1970
+        let record = SessionRecord(
+            sessionId: "sess-timeout-snapshot",
+            chatUUID: "",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Pro",
+            title: "",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0
+        )
+        XCTAssertEqual(store.upsert(record), .written)
+        coordinator.submit(
+            host: TimeoutDiagnosticsNoopHost(),
+            record: record,
+            text: "hello",
+            control: TurnControl(),
+            adapter: GenericClientAdapter(),
+            attachments: [],
+            unhandledPromptBlocks: [],
+            environment: [:]
+        )
+        let content = try String(contentsOfFile: logFile, encoding: .utf8)
+        XCTAssertTrue(content.contains("submit_timeout_snapshot"), content)
+        XCTAssertTrue(content.contains("phase=writeSendMaybeSent"), content)
     }
 
     func testConvergenceTimeoutLogsFailedStopResult() throws {
