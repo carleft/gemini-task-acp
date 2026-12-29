@@ -606,6 +606,7 @@ These are not localization keys.
 | `rich_image_card_*` | AXButton | Fallback generated-image card identifier. |
 | `your_gemini_presence_spark` | AXButton | Presence; flatter snapshot. |
 | `tab_stop_Allow` / `Cancel` / `Skip` | AXButton | Card decisions (older / card UI). |
+| `chat.failedTurnErrorView` | AXButton / AXStaticText | Failed-turn card chrome (live `1.159.5.1849`). §6.8. |
 
 ### 6.4 Noise kept out of the answer
 
@@ -715,6 +716,32 @@ Key hierarchy & timing details for Method E:
 - **Clipboard safety:** reuse `ImageExportSupport.clipboardLock`, `snapshotPasteboard`, `shouldRestorePasteboard`, and `restorePasteboard`. Restore only when `isComplete`, `NSPasteboard.general.changeCount == lastExpectedChangeCount` (sole writer), and no foreign pasteboard write occurred. Abort before `clearContents()` if `changeCount` changed unexpectedly.
 - **Focus:** `kAXFocusedAttribute` write on the composer is **not** used (omitted); `AXShowMenu` does not require keyboard focus.
 - **Chip scan:** prefer composer's direct container (`hop 2`) before `hop 3` when counting attachment chips.
+
+### 6.8 Failed-turn error card (live `1.159.5.1849`)
+
+When Gemini cannot continue an agent turn, the transcript shows a card on the last content row:
+
+`AXScrollArea` → `AXGroup` → `AXRow` → `AXCell` → `AXGroup` (text + buttons).
+
+| AXIdentifier | Role | Copy (EN / ZH keys) |
+| --- | --- | --- |
+| `chat.failedTurnErrorView` | shared on title, body, and both buttons | `AGENT_SESSION_ERROR_TITLE`; actions `AGENT_SESSION_ERROR_TRY_AGAIN` / `AGENT_SESSION_ERROR_GO_BACK` |
+
+Automation matches **only** `AXButton` nodes with identifier `chat.failedTurnErrorView` and label `Try again` / `重试` (never `Go back` / `返回`). Positional button matching is forbidden.
+
+#### Unverified binary string candidates (`1.159.5`)
+
+| AXIdentifier | Notes |
+| --- | --- |
+| `chat.emptyAgentTurnBannerView` | Candidate only; not wired in driver. |
+| `chat.noResponseBannerView` | Candidate only. |
+| `chat.interruptedTurnRetryButton` | Candidate only. |
+| `chat.notificationPrePromptCard` | Candidate only. |
+| `chatInput.promptEditBanner` | Candidate only. |
+| `chatInput.queuedPromptsTray` | Candidate only. |
+| `agentic_sign_in_error_*` | Prefix family; not verified live. |
+| `agent_work_pane_permission_dialog_*` | Prefix family; not verified live. |
+| `AccessDeniedView.*` | Prefix family; not verified live. |
 
 ---
 

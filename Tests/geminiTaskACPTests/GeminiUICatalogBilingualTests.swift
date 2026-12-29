@@ -11,6 +11,7 @@ final class GeminiUICatalogBilingualTests {
         testLanguageIndependentMenuShortcutsAndThumbButtons()
         testDeleteMenuItem()
         testCommandApprovalPromptPreservesLanguage()
+        testFailedTurnErrorButtons()
     }
 
     private func containsHan(_ text: String) -> Bool {
@@ -181,5 +182,17 @@ final class GeminiUICatalogBilingualTests {
         XCTAssertEqual(zhReq?.title, "要运行 \"echo hi\" 吗？")
         XCTAssertEqual(zhReq?.identity, "execute:echo hi")
         XCTAssertEqual(GeminiUICatalog.commandName(zhPrompt), "echo hi")
+    }
+
+    private func testFailedTurnErrorButtons() {
+        let id = GeminiUICatalog.failedTurnErrorViewID
+        XCTAssertTrue(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: id, role: "AXButton", title: "Try again"))
+        XCTAssertTrue(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: id, role: "AXButton", title: "Try again ⌘↵"))
+        XCTAssertTrue(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: id, role: "AXButton", title: "重试"))
+        XCTAssertFalse(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: id, role: "AXButton", title: "Go back"))
+        XCTAssertFalse(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: id, role: "AXButton", title: "返回"))
+        XCTAssertFalse(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: id, role: "AXStaticText", title: "Try again"))
+        XCTAssertFalse(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: "", role: "AXButton", title: "Try again"))
+        XCTAssertFalse(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: "send_button", role: "AXButton", title: "Try again"))
     }
 }

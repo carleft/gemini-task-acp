@@ -119,12 +119,24 @@ struct TurnSubmissionCoordinator {
             let submitDiag = driver.lastSubmitDiagnostics()
             let confirmToken = submitDiag?.confirm.rawValue ?? "unknown"
             let bindingToken = submitDiag?.binding.rawValue ?? "unknown"
+            let failedTurnRetried = submitDiag?.failedTurnRetried == true
+            var sendFields = "elapsedMs=\(sendMs) ok=1 confirm=\(confirmToken) binding=\(bindingToken)"
+            if failedTurnRetried {
+                sendFields += " failedTurnRetried=1"
+                turnLog.layer(
+                    "ax",
+                    turnId: turnId,
+                    obsSeq: 0,
+                    event: "failed_turn_retry",
+                    fields: "phase=submit_new clicked=1"
+                )
+            }
             turnLog.layer(
                 "acp",
                 turnId: turnId,
                 obsSeq: 0,
                 event: "send_prompt",
-                fields: "elapsedMs=\(sendMs) ok=1 confirm=\(confirmToken) binding=\(bindingToken)"
+                fields: sendFields
             )
             host.recordTurnChatUUID(sessionId: stored.sessionId, chatUUID: chatUUID)
         } catch {
@@ -183,7 +195,9 @@ struct TurnSubmissionCoordinator {
             }
             let maybeSent = isMaybeSent ? 1 : 0
             let errorData: [String: Any]?
-            if isMaybeSent {
+            if case .failedTurnError(let retried) = driverError?.kind {
+                errorData = ["code": "GEMINI_FAILED_TURN", "maybeSent": false, "retried": retried]
+            } else if isMaybeSent {
                 errorData = ["code": "MAYBE_SENT", "maybeSent": true]
             } else if isUnavailableModel {
                 errorData = ["code": "MODEL_UNAVAILABLE"]
@@ -257,6 +271,9 @@ struct TurnSubmissionCoordinator {
             startedAt: turnStart,
             clientAdapter: selected.id
         )
+        if driver.lastSubmitDiagnostics()?.failedTurnRetried == true {
+            trace.recordEngineEvent(event: "failed_turn_retry", obsSeq: 0, reason: "submit_new")
+        }
         recorder.logPromptIngress(
             turnId: turnId,
             attachments: attachments,

@@ -76,6 +76,8 @@ enum GeminiRuntimeDriftHint {
             case .dbReplyUnavailable(let reason),
                  .dbReplyReadFailed(let reason):
                 return !isLocalKeychainOrAvailabilityReason(reason)
+            case .failedTurnError:
+                return false
             case .newChatNotFound,
                  .modelUnavailable,
                  .maybeSent,

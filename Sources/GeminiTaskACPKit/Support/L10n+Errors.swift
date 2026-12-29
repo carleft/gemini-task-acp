@@ -144,6 +144,19 @@ extension L10n {
                     en: "Cancelled while waiting for Gemini Accessibility control.",
                     zh: "在等待 Gemini 辅助功能控制时已取消。"
                 )
+            case .failedTurnError(let retried):
+                if retried {
+                    return pick(
+                        locale,
+                        en: "Gemini.app reported a failed turn even after automatically clicking \"Try again\" once. Please retry.",
+                        zh: "Gemini.app 报告回合失败，自动点击「重试」一次后仍未恢复，请稍后重试。"
+                    )
+                }
+                return pick(
+                    locale,
+                    en: "Gemini.app reported a failed turn and could not be retried automatically. Please check Gemini.app and retry.",
+                    zh: "Gemini.app 报告回合失败且无法自动点击「重试」，请检查 Gemini.app 后重试。"
+                )
             }
         }
 

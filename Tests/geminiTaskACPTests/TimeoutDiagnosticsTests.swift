@@ -62,6 +62,10 @@ final class TimeoutDiagnosticsTests {
         testTurnLogIsPrioritySubmitTimeoutSnapshot()
         testLastSubmitTimeoutSnapshotClearedOnSubmitEntry()
         try testTurnSubmissionCoordinatorFailureLogsSubmitTimeoutSnapshot()
+        testFailedTurnRetryGuardPreconditions()
+        testFailedTurnTerminalErrorMaybeSentClassification()
+        testTurnLogIsPriorityFailedTurnRetry()
+        try testTurnSubmissionCoordinatorLogsFailedTurnRetryOnSuccessAndErrorDataOnFailure()
     }
 
     func testRuntimeErrorKindLogTokenOmitsAssociatedValues() {
@@ -904,6 +908,7 @@ final class TimeoutDiagnosticsTests {
         XCTAssertNil(otherNil.stopAX)
         XCTAssertNil(otherNil.sendEnabled)
         XCTAssertNil(otherNil.composer)
+        XCTAssertNil(otherNil.failedCard)
         XCTAssertTrue(NoUserRowTimeoutDiagnostics.controlsNilUnlessSelectedMatch(otherNil))
         let noneNil = NoUserRowTimeoutDiagnostics.snapshot(
             selected: .none,
@@ -934,6 +939,16 @@ final class TimeoutDiagnosticsTests {
         XCTAssertEqual(match.sendEnabled, true)
         XCTAssertEqual(match.composer, .nonempty)
         XCTAssertTrue(NoUserRowTimeoutDiagnostics.controlsNilUnlessSelectedMatch(match))
+        let matchFailedCard = NoUserRowTimeoutDiagnostics.snapshot(
+            selected: .match,
+            stopAX: false,
+            sendEnabled: true,
+            composer: .empty,
+            recentUser: .none,
+            failedCard: true
+        )
+        XCTAssertEqual(matchFailedCard.failedCard, true)
+        XCTAssertTrue(NoUserRowTimeoutDiagnostics.logFields(snapshot: matchFailedCard).contains("failedCard=1"))
     }
 
     func testNoUserRowTimeoutProbeLogsFields() throws {
@@ -2381,6 +2396,33 @@ final class TimeoutDiagnosticsTests {
         XCTAssertTrue(line.contains("dbUserDelta=-"))
         XCTAssertTrue(line.contains("truncated=1"))
         XCTAssertFalse(line.contains("stop="))
+        let failedPhase = SubmitTimeoutSnapshot(
+            phase: .captureChatUUIDFailedTurn,
+            confirm: .stopAX,
+            elapsedMs: 1,
+            sheets: nil,
+            auxWindows: nil,
+            popovers: nil,
+            signIn: nil,
+            taskMode: nil,
+            stopAX: false,
+            sendEnabled: nil,
+            composerState: .unknown,
+            composerEnabled: nil,
+            sidebarState: .none,
+            dbChatDelta: 0,
+            dbUserDelta: 0,
+            probeMs: 1,
+            truncated: false,
+            axErr: 0,
+            failedCard: true,
+            retryClicked: true
+        )
+        let failedLine = failedPhase.logFields()
+        XCTAssertTrue(failedLine.contains("phase=captureChatUUIDFailedTurn"))
+        XCTAssertTrue(failedLine.contains("failedCard=1"))
+        XCTAssertTrue(failedLine.contains("retryClicked=1"))
+        XCTAssertFalse(failedLine.contains("failedCard=0"))
     }
 
     func testSubmitTimeoutSignInGuardRequiresZeroDeltas() {
@@ -2506,6 +2548,191 @@ final class TimeoutDiagnosticsTests {
         let content = try String(contentsOfFile: logFile, encoding: .utf8)
         XCTAssertTrue(content.contains("submit_timeout_snapshot"), content)
         XCTAssertTrue(content.contains("phase=writeSendMaybeSent"), content)
+    }
+
+    func testFailedTurnRetryGuardPreconditions() {
+        let before = NewChatStoreSnapshot(
+            maxChatRowID: 10,
+            allChatUUIDs: ["c_existing", "c_empty"],
+            maxMessagePK: 5,
+            emptyChatUUIDs: ["c_empty"]
+        )
+        let brandNewID = "c_6f4cb33289ab7af4"
+        func input(
+            retryAttempted: Bool = false,
+            confirm: SubmitConfirmReason = .stopAX,
+            dbUserDelta: Int? = 0,
+            signIn: Bool? = false,
+            stopAX: Bool? = false,
+            failedCard: Bool? = true,
+            tryAgainEnabled: Bool = true,
+            live: SidebarSelectionReadResult = .selected(brandNewID),
+            nonSpacer: Int = 1
+        ) -> FailedTurnRetryGuard.RetryEligibility {
+            let resolvedID: String? = {
+                if case .selected(let raw) = live { return raw }
+                return brandNewID
+            }()
+            let selectionSafe = FailedTurnRetryGuard.selectionSafe(
+                before: before,
+                initialSelection: .selected("c_empty"),
+                liveSelection: live,
+                selectedChatUUID: resolvedID,
+                nonSpacerRowCount: nonSpacer
+            )
+            return FailedTurnRetryGuard.RetryEligibility(
+                retryAttempted: retryAttempted,
+                confirm: confirm,
+                dbUserDelta: dbUserDelta,
+                signInVisible: signIn,
+                stopAX: stopAX,
+                failedCard: failedCard,
+                tryAgainEnabled: tryAgainEnabled,
+                selectionSafe: selectionSafe,
+                cancelledOrLocked: false
+            )
+        }
+        XCTAssertTrue(FailedTurnRetryGuard.shouldAttemptRetry(input()))
+        XCTAssertTrue(FailedTurnRetryGuard.shouldAttemptRetry(input(live: .selected("c_empty"), nonSpacer: 1)))
+        XCTAssertTrue(FailedTurnRetryGuard.shouldAttemptRetry(input(dbUserDelta: 0, live: .noneSelected, nonSpacer: 2)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(retryAttempted: true)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(confirm: .dbUser)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(dbUserDelta: 1)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(dbUserDelta: nil)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(signIn: true)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(stopAX: true)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(stopAX: nil)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(failedCard: false)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(tryAgainEnabled: false)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(live: .selected("c_existing"), nonSpacer: 1)))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldAttemptRetry(input(live: .unreadable, nonSpacer: 3)))
+        XCTAssertFalse(FailedTurnRetryGuard.selectionSafe(
+            before: before,
+            initialSelection: .selected(brandNewID),
+            liveSelection: .selected("c_empty"),
+            selectedChatUUID: "c_empty",
+            nonSpacerRowCount: 1
+        ))
+    }
+
+    func testFailedTurnTerminalErrorMaybeSentClassification() {
+        XCTAssertTrue(FailedTurnRetryGuard.shouldFailDefinitive(
+            dbUserDelta: 0, failedCard: true, stopAX: false, signInVisible: false, selectionSafe: true, retryAttempted: true
+        ))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldFailDefinitive(
+            dbUserDelta: 0, failedCard: false, stopAX: false, signInVisible: false, selectionSafe: true, retryAttempted: true
+        ))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldFailDefinitive(
+            dbUserDelta: 0, failedCard: nil, stopAX: false, signInVisible: false, selectionSafe: true, retryAttempted: false
+        ))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldFailDefinitive(
+            dbUserDelta: 0, failedCard: true, stopAX: true, signInVisible: false, selectionSafe: true, retryAttempted: false
+        ))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldFailDefinitive(
+            dbUserDelta: nil, failedCard: true, stopAX: false, signInVisible: false, selectionSafe: true, retryAttempted: false
+        ))
+        XCTAssertFalse(FailedTurnRetryGuard.shouldFailDefinitive(
+            dbUserDelta: 0, failedCard: true, stopAX: false, signInVisible: false, selectionSafe: false, retryAttempted: false
+        ))
+    }
+
+    func testTurnLogIsPriorityFailedTurnRetry() {
+        XCTAssertTrue(TurnLog.isPriority("layer=ax event=failed_turn_retry phase=submit_new"))
+    }
+
+    func testTurnSubmissionCoordinatorLogsFailedTurnRetryOnSuccessAndErrorDataOnFailure() throws {
+        final class RetrySuccessDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.01
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { nil }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String { "chat-ok" }
+            func lastSubmitDiagnostics() -> SubmitDiagnostics? {
+                SubmitDiagnostics(confirm: .stopAX, binding: .newWithUser, failedTurnRetried: true)
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+        final class FailedTurnDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.01
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { nil }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                throw DriverError(
+                    message: L10n.Errors.renderKind(.failedTurnError(retried: true), locale: .en),
+                    maybeSent: false,
+                    kind: .failedTurnError(retried: true)
+                )
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+
+        let dir = try makeTempDir("failed-turn-coordinator")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logFile = dir.appendingPathComponent("turn.log").path
+        let turnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: dir.path)
+        let store = SessionStore(directory: dir, environment: [:])
+        let now = Date().timeIntervalSince1970
+        let record = SessionRecord(
+            sessionId: "sess-failed-turn",
+            chatUUID: "",
+            cwd: "/tmp",
+            mountDir: nil,
+            model: "Pro",
+            title: "",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0
+        )
+        XCTAssertEqual(store.upsert(record), .written)
+
+        _ = TurnSubmissionCoordinator(
+            driver: RetrySuccessDriver(),
+            sessions: store,
+            turnLog: turnLog,
+            recorder: TurnTraceRecorder(turnLog: turnLog)
+        ).submit(
+            host: TimeoutDiagnosticsNoopHost(),
+            record: record,
+            text: "hello",
+            control: TurnControl(),
+            adapter: GenericClientAdapter(),
+            attachments: [],
+            unhandledPromptBlocks: [],
+            environment: [:]
+        )
+        let content = try String(contentsOfFile: logFile, encoding: .utf8)
+        XCTAssertTrue(content.contains("failedTurnRetried=1"), content)
+        XCTAssertTrue(content.contains("failed_turn_retry"), content)
+
+        let failResult = TurnSubmissionCoordinator(
+            driver: FailedTurnDriver(),
+            sessions: store,
+            turnLog: turnLog,
+            recorder: TurnTraceRecorder(turnLog: turnLog)
+        ).submit(
+            host: TimeoutDiagnosticsNoopHost(),
+            record: record,
+            text: "hello",
+            control: TurnControl(),
+            adapter: GenericClientAdapter(),
+            attachments: [],
+            unhandledPromptBlocks: [],
+            environment: [:]
+        )
+        guard case .finished(let outcome) = failResult, outcome.failure != nil else {
+            XCTFail("expected failure outcome")
+            return
+        }
+        XCTAssertEqual(outcome.errorData?["code"] as? String, "GEMINI_FAILED_TURN")
+        XCTAssertEqual(outcome.errorData?["maybeSent"] as? Bool, false)
+        XCTAssertEqual(outcome.errorData?["retried"] as? Bool, true)
     }
 
     func testConvergenceTimeoutLogsFailedStopResult() throws {

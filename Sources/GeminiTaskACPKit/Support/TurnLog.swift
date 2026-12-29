@@ -418,6 +418,7 @@ final class TurnLog {
         if line.contains("phase_change") { return true }
         if line.contains("compact_skipped") { return true }
         if line.contains("submit_timeout_snapshot") { return true }
+        if line.contains("failed_turn_retry") { return true }
         return false
     }
 

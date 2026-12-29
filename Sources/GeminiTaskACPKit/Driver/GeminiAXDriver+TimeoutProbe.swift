@@ -181,17 +181,44 @@ extension LiveGeminiAXDriver {
             )
         }
         let secondSel = readSelectionState()
+        var failedCard: Bool?
+        if secondSel == .match {
+            var cardBudget = SubmitTimeoutProbeBudget(deadline: CFAbsoluteTimeGetCurrent() + 0.25, nodesRemaining: 120)
+            let cardProbe = probeFailedTurnErrorCardBounded(in: content, budget: &cardBudget)
+            failedCard = cardProbe.cardPresent
+        }
         return NoUserRowTimeoutDiagnostics.snapshot(
             selected: secondSel,
             stopAX: stopAX,
             sendEnabled: sendEnabled,
             composer: composerState,
-            recentUser: recentUser
+            recentUser: recentUser,
+            failedCard: failedCard
         )
     }
 }
 
-private struct SubmitTimeoutProbeBudget {
+struct FailedTurnCardProbeResult {
+    var cardPresent: Bool?
+    var tryAgainButton: AXUIElement?
+    var nonSpacerRowCount: Int
+    var truncated: Bool
+}
+
+struct FailedTurnRetryProbeContext: Equatable {
+    var dbChatDelta: Int?
+    var dbUserDelta: Int?
+    var signInVisible: Bool?
+    var stopAX: Bool?
+    var failedCard: Bool?
+    var tryAgainEnabled: Bool
+    var nonSpacerRowCount: Int
+    var liveSelection: SidebarSelectionReadResult
+    var resolvedSelectedChatUUID: String?
+    var truncated: Bool
+}
+
+struct SubmitTimeoutProbeBudget {
     let deadline: CFAbsoluteTime
     var nodesRemaining: Int
     var truncated = false
@@ -260,7 +287,8 @@ extension LiveGeminiAXDriver {
         minCreatedTimestamp: Double?,
         axErr: Int32,
         shouldCancel: (() -> Bool)?,
-        sidebarCandidateIDs: Set<String>
+        sidebarCandidateIDs: Set<String>,
+        retryClicked: Bool? = nil
     ) -> SubmitTimeoutSnapshot {
         let probeStart = CFAbsoluteTimeGetCurrent()
         let dbDeltas: (Int?, Int?) = includeDBDeltas
@@ -285,7 +313,8 @@ extension LiveGeminiAXDriver {
                 dbUserDelta: dbDeltas.1,
                 probeMs: Int(((CFAbsoluteTimeGetCurrent() - probeStart) * 1000).rounded()),
                 truncated: false,
-                axErr: axErr
+                axErr: axErr,
+                retryClicked: retryClicked
             )
         }
         guard let running = GeminiAX.runningApplication(),
@@ -308,10 +337,11 @@ extension LiveGeminiAXDriver {
                 dbUserDelta: dbDeltas.1,
                 probeMs: Int(((CFAbsoluteTimeGetCurrent() - probeStart) * 1000).rounded()),
                 truncated: false,
-                axErr: axErr
+                axErr: axErr,
+                retryClicked: retryClicked
             )
         }
-        var budget = SubmitTimeoutProbeBudget(deadline: probeStart + 0.4, nodesRemaining: 200)
+        var budget = SubmitTimeoutProbeBudget(deadline: probeStart + 0.5, nodesRemaining: 260)
         let plane = captureSubmitTimeoutControlPlaneLocked(
             application: application,
             window: window,
@@ -336,7 +366,9 @@ extension LiveGeminiAXDriver {
             dbUserDelta: dbDeltas.1,
             probeMs: Int(((CFAbsoluteTimeGetCurrent() - probeStart) * 1000).rounded()),
             truncated: budget.truncated,
-            axErr: axErr
+            axErr: axErr,
+            failedCard: plane.failedCard,
+            retryClicked: retryClicked
         )
     }
 
@@ -365,6 +397,7 @@ extension LiveGeminiAXDriver {
         var composerState: TimeoutComposerState = .unknown
         var composerEnabled: Bool?
         var sidebarState: TimeoutSidebarState = .unreadable
+        var failedCard: Bool?
     }
 
     private func captureSubmitTimeoutControlPlaneLocked(
@@ -388,6 +421,8 @@ extension LiveGeminiAXDriver {
         }
         plane.taskMode = probeTaskModeBounded(content: content, composer: composerElement, budget: &budget)
         plane.sidebarState = probeSidebarStateBounded(window: window, candidateIDs: sidebarCandidateIDs, budget: &budget)
+        let failedTurnProbe = probeFailedTurnErrorCardBounded(in: content, budget: &budget)
+        plane.failedCard = failedTurnProbe.cardPresent
         plane.popovers = probePopoverCount(window: window, budget: &budget)
         plane.signIn = probeSignInVisibleBounded(
             application: application,
@@ -632,6 +667,268 @@ extension LiveGeminiAXDriver {
             buttons: buttons,
             hasComposer: false
         )
+    }
+
+    func probeFailedTurnRetryCandidateLocked(
+        before: NewChatStoreSnapshot,
+        initialSelection: SidebarSelectionReadResult,
+        minCreatedTimestamp: Double,
+        shouldCancel: (() -> Bool)?
+    ) -> (context: FailedTurnRetryProbeContext, button: AXUIElement?)? {
+        if shouldCancel?() == true || isScreenLocked() || isDisplayAsleep() || !AXIsProcessTrusted() {
+            return nil
+        }
+        guard let running = GeminiAX.runningApplication(),
+              let (application, window) = cachedWindow(for: running) else {
+            return nil
+        }
+        let deltas = computeSubmitTimeoutDBDeltas(before: before, minCreatedTimestamp: minCreatedTimestamp)
+        let content = cachedContentContainer(in: window)
+        var budget = SubmitTimeoutProbeBudget(deadline: CFAbsoluteTimeGetCurrent() + 0.35, nodesRemaining: 150)
+        let stopAX = probeStopVisibleBounded(content: content, budget: &budget)
+        let signIn = probeSignInVisibleBounded(
+            application: application,
+            mainWindow: window,
+            knownHasComposer: nil,
+            budget: &budget
+        )
+        let cardProbe = probeFailedTurnErrorCardBounded(in: content, budget: &budget)
+        let tryAgainEnabled = cardProbe.tryAgainButton != nil
+        let sidebar = cachedSidebarContainer(in: window)
+        let live = readSelectedSidebarChatUUID(in: window, sidebar: sidebar, deadline: CFAbsoluteTimeGetCurrent() + 0.35)
+        var resolvedID: String?
+        if case .selected(let raw) = live {
+            resolvedID = raw
+            if let map = try? chatStore.withReader({ try $0.sidebarChatMetas(matching: [raw]) }),
+               let resolved = map[raw]?.chatUUID, !resolved.isEmpty {
+                resolvedID = resolved
+            }
+        }
+        let context = FailedTurnRetryProbeContext(
+            dbChatDelta: deltas.0,
+            dbUserDelta: deltas.1,
+            signInVisible: signIn,
+            stopAX: stopAX,
+            failedCard: cardProbe.cardPresent,
+            tryAgainEnabled: tryAgainEnabled,
+            nonSpacerRowCount: cardProbe.nonSpacerRowCount,
+            liveSelection: live,
+            resolvedSelectedChatUUID: resolvedID,
+            truncated: budget.truncated || cardProbe.truncated
+        )
+        return (context, cardProbe.tryAgainButton)
+    }
+
+    func probeFailedTurnErrorCardBounded(
+        in content: AXUIElement,
+        budget: inout SubmitTimeoutProbeBudget
+    ) -> FailedTurnCardProbeResult {
+        var result = FailedTurnCardProbeResult(cardPresent: false, tryAgainButton: nil, nonSpacerRowCount: 0, truncated: false)
+        guard let scroll = locateTranscriptScrollArea(in: content, budget: &budget) else {
+            if budget.truncated { result.cardPresent = nil }
+            result.truncated = budget.truncated
+            return result
+        }
+        let rows = collectTranscriptRows(in: scroll, budget: &budget)
+        let nonSpacer = rows.filter { !isTranscriptSpacerRow($0, budget: &budget) }
+        result.nonSpacerRowCount = min(3, nonSpacer.count)
+        guard let targetRow = nonSpacer.last else {
+            if budget.truncated { result.cardPresent = nil }
+            result.truncated = budget.truncated
+            return result
+        }
+        inspectFailedTurnRow(targetRow, budget: &budget, into: &result)
+        result.truncated = budget.truncated
+        if result.cardPresent == nil && !budget.truncated { result.cardPresent = false }
+        return result
+    }
+
+    private func locateTranscriptScrollArea(
+        in content: AXUIElement,
+        budget: inout SubmitTimeoutProbeBudget,
+        depth: Int = 0
+    ) -> AXUIElement? {
+        guard depth <= 3, budget.hasTime(), budget.consumeNode() else { return nil }
+        guard let values = axCopyMultiple(
+            content,
+            attributes: submitTimeoutNodeAttrs,
+            timeout: budget.callTimeout()
+        ), values.count == 2 else { return nil }
+        let role = values[0] as? String ?? ""
+        if role == "AXOutline" || role == "AXRow" || role == "AXMenu" || role == "AXMenuBar" {
+            return nil
+        }
+        if role == "AXScrollArea" {
+            if transcriptScrollAreaLooksLikeTranscript(content, budget: &budget) {
+                return content
+            }
+            return nil
+        }
+        let children = values[1] as? [AXUIElement] ?? []
+        for child in children {
+            if let found = locateTranscriptScrollArea(in: child, budget: &budget, depth: depth + 1) {
+                return found
+            }
+            if !budget.hasTime() { break }
+        }
+        return nil
+    }
+
+    private func transcriptScrollAreaLooksLikeTranscript(
+        _ scroll: AXUIElement,
+        budget: inout SubmitTimeoutProbeBudget
+    ) -> Bool {
+        guard budget.hasTime(), budget.consumeNode() else { return false }
+        guard let values = axCopyMultiple(scroll, attributes: submitTimeoutNodeAttrs, timeout: budget.callTimeout()),
+              values.count == 2 else { return false }
+        let children = values[1] as? [AXUIElement] ?? []
+        for child in children {
+            guard budget.consumeNode() else { return false }
+            guard let childVals = axCopyMultiple(child, attributes: submitTimeoutIDScanAttrs, timeout: budget.callTimeout()),
+                  childVals.count == 3 else { continue }
+            let childRole = childVals[0] as? String ?? ""
+            if childRole == "AXTextArea" || childRole == "AXOutline" { return false }
+        }
+        return hasTranscriptRowDescendant(scroll, depth: 0, budget: &budget)
+    }
+
+    private func hasTranscriptRowDescendant(
+        _ element: AXUIElement,
+        depth: Int,
+        budget: inout SubmitTimeoutProbeBudget
+    ) -> Bool {
+        guard depth <= 2, budget.hasTime(), budget.consumeNode() else { return false }
+        guard let values = axCopyMultiple(element, attributes: submitTimeoutIDScanAttrs, timeout: budget.callTimeout()),
+              values.count == 3 else { return false }
+        let role = values[0] as? String ?? ""
+        if role == "AXRow" { return true }
+        if role == "AXColumn" { return false }
+        let children = values[2] as? [AXUIElement] ?? []
+        for child in children {
+            if hasTranscriptRowDescendant(child, depth: depth + 1, budget: &budget) { return true }
+        }
+        return false
+    }
+
+    private func collectTranscriptRows(
+        in scroll: AXUIElement,
+        budget: inout SubmitTimeoutProbeBudget
+    ) -> [AXUIElement] {
+        // Walk children in reverse (bottom-to-top) and cap at the last 6 rows so long
+        // follow-up transcripts stay O(6) instead of starving the node budget from row 0.
+        var tailRowsReversed: [AXUIElement] = []
+        var stack: [(AXUIElement, Int)] = [(scroll, 0)]
+        while let (element, depth) = stack.popLast() {
+            if tailRowsReversed.count >= 6 { break }
+            guard budget.hasTime(), budget.consumeNode() else { budget.truncated = true; break }
+            guard depth <= 4 else { continue }
+            guard let values = axCopyMultiple(element, attributes: submitTimeoutIDScanAttrs, timeout: budget.callTimeout()),
+                  values.count == 3 else { continue }
+            let role = values[0] as? String ?? ""
+            let id = values[1] as? String ?? ""
+            if role == "AXColumn", id == "content" { continue }
+            if role == "AXRow" {
+                tailRowsReversed.append(element)
+                continue
+            }
+            let children = values[2] as? [AXUIElement] ?? []
+            for child in children { stack.append((child, depth + 1)) }
+        }
+        return tailRowsReversed.reversed()
+    }
+
+    private func isTranscriptSpacerRow(_ row: AXUIElement, budget: inout SubmitTimeoutProbeBudget) -> Bool {
+        return transcriptRowLeafCount(row, depth: 0, budget: &budget) == 0
+    }
+
+    private func transcriptRowLeafCount(
+        _ element: AXUIElement,
+        depth: Int,
+        budget: inout SubmitTimeoutProbeBudget
+    ) -> Int {
+        // Any non-empty container deeper than 3 is not a spacer row (fail closed).
+        guard depth <= 3 else { return 1 }
+        guard budget.hasTime(), budget.consumeNode() else {
+            budget.truncated = true
+            return 1
+        }
+        guard let values = axCopyMultiple(
+            element,
+            attributes: failedTurnRowScanAttrs,
+            timeout: budget.callTimeout()
+        ), values.count == 6 else { return 1 }
+        let role = values[0] as? String ?? ""
+        let children = values[5] as? [AXUIElement] ?? []
+        if role == "AXStaticText" || role == "AXButton" || role == "AXHeading" || role == "AXImage" {
+            return 1
+        }
+        if children.isEmpty { return 0 }
+        var count = 0
+        for child in children {
+            count += transcriptRowLeafCount(child, depth: depth + 1, budget: &budget)
+            if count > 0 { return count }
+        }
+        return count
+    }
+
+    private func inspectFailedTurnRow(
+        _ row: AXUIElement,
+        budget: inout SubmitTimeoutProbeBudget,
+        into result: inout FailedTurnCardProbeResult
+    ) {
+        var stack: [(AXUIElement, Int)] = [(row, 0)]
+        while let (element, depth) = stack.popLast() {
+            guard depth <= 5 else { continue }
+            guard budget.hasTime(), budget.consumeNode() else {
+                budget.truncated = true
+                result.truncated = true
+                if result.cardPresent != true {
+                    result.cardPresent = nil
+                }
+                return
+            }
+            guard let values = axCopyMultiple(
+                element,
+                attributes: failedTurnRowScanAttrs,
+                timeout: budget.callTimeout()
+            ), values.count == 6 else { continue }
+            let role = values[0] as? String ?? ""
+            let identifier = values[1] as? String ?? ""
+            let title = values[2] as? String ?? ""
+            let description = values[3] as? String ?? ""
+            let enabled = probeBoolValue(values[4]) ?? false
+            if identifier == GeminiUICatalog.failedTurnErrorViewID {
+                result.cardPresent = true
+            }
+            if GeminiUICatalog.isFailedTurnTryAgainButton(
+                identifier: identifier,
+                role: role,
+                title: title,
+                description: description
+            ), enabled, result.tryAgainButton == nil {
+                result.tryAgainButton = element
+            }
+            if let children = values[5] as? [AXUIElement] {
+                for child in children.reversed() { stack.append((child, depth + 1)) }
+            }
+        }
+    }
+
+    private func probeBoolValue(_ raw: AnyObject?) -> Bool? {
+        if let value = raw as? Bool { return value }
+        if let number = raw as? NSNumber { return number.boolValue }
+        return nil
+    }
+
+    private var failedTurnRowScanAttrs: CFArray {
+        [
+            kAXRoleAttribute,
+            "AXIdentifier",
+            kAXTitleAttribute,
+            kAXDescriptionAttribute,
+            kAXEnabledAttribute,
+            kAXChildrenAttribute,
+        ] as CFArray
     }
 
     private func probeFindIdentifierBounded(

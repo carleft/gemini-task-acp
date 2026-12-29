@@ -200,6 +200,20 @@ enum GeminiUICatalog {
         zhHans: ["停止", "停止回答"]
     )
 
+    static let failedTurnErrorViewID = "chat.failedTurnErrorView"
+
+    static let failedTurnTryAgainLabels = BilingualTerms(
+        name: "failedTurnTryAgainLabels",
+        en: ["try again"],
+        zhHans: ["重试"]
+    )
+
+    static let failedTurnGoBackLabels = BilingualTerms(
+        name: "failedTurnGoBackLabels",
+        en: ["go back"],
+        zhHans: ["返回"]
+    )
+
     static let sidebarExpandTitles = BilingualTerms(
         name: "sidebarExpandTitles",
         en: ["Toggle Sidebar", "Show Sidebar"],
@@ -247,6 +261,8 @@ enum GeminiUICatalog {
         auxiliaryCopyLabels,
         sendButtonLabels,
         stopButtonLabels,
+        failedTurnTryAgainLabels,
+        failedTurnGoBackLabels,
         sidebarExpandTitles,
         sidebarCollapseTitles,
         sidebarToggleTitles,
@@ -681,6 +697,27 @@ enum GeminiUICatalog {
         let cleanTitle = stripButtonShortcut(title).lowercased()
         let cleanDesc = stripButtonShortcut(description).lowercased()
         return stopButtonLabels.all.contains(cleanTitle) || stopButtonLabels.all.contains(cleanDesc)
+    }
+
+    static func isFailedTurnGoBackButton(title: String = "", description: String = "") -> Bool {
+        let cleanTitle = stripButtonShortcut(title).lowercased()
+        let cleanDesc = stripButtonShortcut(description).lowercased()
+        return failedTurnGoBackLabels.all.contains(cleanTitle) || failedTurnGoBackLabels.all.contains(cleanDesc)
+    }
+
+    static func isFailedTurnTryAgainButton(
+        identifier: String,
+        role: String,
+        title: String = "",
+        description: String = ""
+    ) -> Bool {
+        let foldedID = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard foldedID == failedTurnErrorViewID else { return false }
+        guard role == "AXButton" else { return false }
+        if isFailedTurnGoBackButton(title: title, description: description) { return false }
+        let cleanTitle = stripButtonShortcut(title).lowercased()
+        let cleanDesc = stripButtonShortcut(description).lowercased()
+        return failedTurnTryAgainLabels.all.contains(cleanTitle) || failedTurnTryAgainLabels.all.contains(cleanDesc)
     }
 
     static func isSidebarToggleTitle(_ text: String) -> Bool {
