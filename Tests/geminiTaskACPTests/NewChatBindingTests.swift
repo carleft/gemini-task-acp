@@ -27,6 +27,8 @@ final class NewChatBindingTests {
         try testCaptureChatUUIDCancelThrowsWhenNoDBRow()
         testFailedTurnEmptyBindingSuppressedAfterRetry()
         try testCaptureChatUUIDHasUserRowFastReturnSkipsRetry()
+        try testReusedZeroMessageZOpt2ChatRequiresSelectedSidebarAndBinds()
+        try testReusedZeroMessageChatDoesNotOverrideBrandNewOrPopulatedChat()
     }
 
     func testReaderLoadsAllChatUUIDsAndEmptyPlaceholders() throws {
@@ -282,6 +284,249 @@ final class NewChatBindingTests {
         let reader = try ChatStoreReader(path: fixture.path)
         let empty = try reader.emptyChatUUIDs()
         XCTAssertFalse(empty.contains("c_old_empty"))
+        let zeroMessage = try reader.zeroMessageChatUUIDs()
+        XCTAssertTrue(zeroMessage.contains("c_old_empty"))
+    }
+
+    func testReusedZeroMessageZOpt2ChatRequiresSelectedSidebarAndBinds() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        try fixture.insertChat(pk: 300, uuid: "c_aborted_empty", zOpt: 4)
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+
+        XCTAssertFalse(before.emptyChatUUIDs.contains("c_aborted_empty"))
+        XCTAssertTrue(before.zeroMessageChatUUIDs.contains("c_aborted_empty"))
+        XCTAssertFalse(before.zeroMessageChatUUIDs.contains("c_old_rowid3"))
+
+        let turnStartedAt = Date()
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 1,
+            chatUUID: "c_aborted_empty",
+            isUser: true,
+            createdTime: turnStartedAt.timeIntervalSinceReferenceDate
+        )
+        let newUserMessages = try reader.newUserMessageChats(
+            afterMessagePK: before.maxMessagePK,
+            minCreatedTimestamp: minCreated
+        )
+        let newChatRows = try reader.chats(afterRowID: before.maxChatRowID)
+        XCTAssertEqual(newUserMessages.map(\.chatUUID), ["c_aborted_empty"])
+        XCTAssertTrue(newChatRows.isEmpty)
+
+        // Respects the initial Priority-2 grace window and 250ms sidebar throttle.
+        XCTAssertEqual(
+            NewChatBindingSupport.captureAXRequirement(
+                before: before,
+                newUserMessages: newUserMessages,
+                newChatRows: newChatRows,
+                prewarmedPlaceholderUUID: nil,
+                allowPriority2: false,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: false
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            NewChatBindingSupport.captureAXRequirement(
+                before: before,
+                newUserMessages: newUserMessages,
+                newChatRows: newChatRows,
+                prewarmedPlaceholderUUID: nil,
+                allowPriority2: true,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: false
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            NewChatBindingSupport.captureAXRequirement(
+                before: before,
+                newUserMessages: newUserMessages,
+                newChatRows: newChatRows,
+                prewarmedPlaceholderUUID: nil,
+                allowPriority2: true,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: true
+            ),
+            .selectedUUIDOnly
+        )
+
+        // Must not bind before allowPriority2, without live selection, or with mismatched selection.
+        XCTAssertNil(
+            NewChatBindingSupport.selectNewChatUUID(
+                before: before,
+                newUserMessages: newUserMessages,
+                newChatRows: newChatRows,
+                sidebar: [],
+                prewarmedPlaceholderUUID: nil,
+                selectedSidebarUUID: "c_aborted_empty",
+                allowPriority2: false,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: false
+            )
+        )
+        XCTAssertNil(
+            NewChatBindingSupport.selectNewChatUUID(
+                before: before,
+                newUserMessages: newUserMessages,
+                newChatRows: newChatRows,
+                sidebar: [],
+                prewarmedPlaceholderUUID: nil,
+                selectedSidebarUUID: nil,
+                allowPriority2: true,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: false,
+                allowAmbiguousFallback: true
+            )
+        )
+        XCTAssertNil(
+            NewChatBindingSupport.selectNewChatUUID(
+                before: before,
+                newUserMessages: newUserMessages,
+                newChatRows: newChatRows,
+                sidebar: [],
+                prewarmedPlaceholderUUID: nil,
+                selectedSidebarUUID: "c_old_rowid3",
+                allowPriority2: true,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: false,
+                allowAmbiguousFallback: true
+            )
+        )
+
+        // Binds cleanly once live AX sidebar selection explicitly confirms the reused 0-message chat.
+        XCTAssertEqual(
+            NewChatBindingSupport.selectNewChatUUID(
+                before: before,
+                newUserMessages: newUserMessages,
+                newChatRows: newChatRows,
+                sidebar: [],
+                prewarmedPlaceholderUUID: nil,
+                selectedSidebarUUID: "c_aborted_empty",
+                allowPriority2: true,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: false
+            ),
+            "c_aborted_empty"
+        )
+    }
+
+    func testReusedZeroMessageChatDoesNotOverrideBrandNewOrPopulatedChat() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        try fixture.insertChat(pk: 300, uuid: "c_aborted_empty", zOpt: 4)
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+
+        let turnStartedAt = Date()
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
+
+        // A historical backfill older than minCreatedTimestamp is filtered out before selection.
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 1,
+            chatUUID: "c_aborted_empty",
+            isUser: true,
+            createdTime: turnStartedAt.timeIntervalSinceReferenceDate - 3_600
+        )
+        let backfillMessages = try reader.newUserMessageChats(
+            afterMessagePK: before.maxMessagePK,
+            minCreatedTimestamp: minCreated
+        )
+        XCTAssertTrue(backfillMessages.isEmpty)
+        XCTAssertNil(
+            NewChatBindingSupport.selectNewChatUUID(
+                before: before,
+                newUserMessages: backfillMessages,
+                newChatRows: [],
+                sidebar: [],
+                prewarmedPlaceholderUUID: nil,
+                selectedSidebarUUID: "c_aborted_empty",
+                allowPriority2: true,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: false
+            )
+        )
+
+        // A populated historical chat (not in zeroMessageChatUUIDs) must never bind even when selected.
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 2,
+            chatUUID: "c_old_rowid3",
+            isUser: true,
+            createdTime: turnStartedAt.timeIntervalSinceReferenceDate
+        )
+        let populatedOnly = try reader.newUserMessageChats(
+            afterMessagePK: before.maxMessagePK,
+            minCreatedTimestamp: minCreated
+        )
+        XCTAssertEqual(populatedOnly.map(\.chatUUID), ["c_old_rowid3"])
+        XCTAssertNil(
+            NewChatBindingSupport.selectNewChatUUID(
+                before: before,
+                newUserMessages: populatedOnly,
+                newChatRows: [],
+                sidebar: [],
+                prewarmedPlaceholderUUID: nil,
+                selectedSidebarUUID: "c_old_rowid3",
+                allowPriority2: true,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: false
+            )
+        )
+
+        // When a brand-new chat row appears alongside a reused zero-message candidate, Priority 1/2 wins.
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 3,
+            chatUUID: "c_aborted_empty",
+            isUser: true,
+            createdTime: turnStartedAt.timeIntervalSinceReferenceDate
+        )
+        try fixture.insertChat(pk: 301, uuid: "c_brand_new", zOpt: 2)
+        let mixedMessages = try reader.newUserMessageChats(
+            afterMessagePK: before.maxMessagePK,
+            minCreatedTimestamp: minCreated
+        )
+        let newRows = try reader.chats(afterRowID: before.maxChatRowID)
+        XCTAssertEqual(
+            NewChatBindingSupport.selectNewChatUUID(
+                before: before,
+                newUserMessages: mixedMessages,
+                newChatRows: newRows,
+                sidebar: [],
+                prewarmedPlaceholderUUID: nil,
+                selectedSidebarUUID: "c_aborted_empty",
+                allowPriority2: true,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: false
+            ),
+            "c_brand_new"
+        )
+
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 4,
+            chatUUID: "c_brand_new",
+            isUser: true,
+            createdTime: turnStartedAt.timeIntervalSinceReferenceDate
+        )
+        let messagesWithBrandNew = try reader.newUserMessageChats(
+            afterMessagePK: before.maxMessagePK,
+            minCreatedTimestamp: minCreated
+        )
+        XCTAssertEqual(
+            NewChatBindingSupport.selectNewChatUUID(
+                before: before,
+                newUserMessages: messagesWithBrandNew,
+                newChatRows: newRows,
+                sidebar: [],
+                prewarmedPlaceholderUUID: nil,
+                selectedSidebarUUID: "c_aborted_empty",
+                allowPriority2: true,
+                allowPriority2WithoutMessages: false,
+                allowSidebarFallback: false
+            ),
+            "c_brand_new"
+        )
     }
 
     func testStage1ClockIgnoresSlowSendTurnStartedAt() {

@@ -82,9 +82,14 @@ final class ChatStoreReader {
         try bindingQuery.maxMessagePK()
     }
 
-    /// Chat UUIDs that currently have zero rows in `ZCHATMESSAGESTOREDMODEL`.
+    /// Chat UUIDs that currently have zero rows in `ZCHATMESSAGESTOREDMODEL` and `Z_OPT <= 1`.
     func emptyChatUUIDs() throws -> Set<String> {
         try bindingQuery.emptyChatUUIDs()
+    }
+
+    /// Every chat UUID that currently has zero rows in `ZCHATMESSAGESTOREDMODEL`, regardless of `Z_OPT`.
+    func zeroMessageChatUUIDs() throws -> Set<String> {
+        try bindingQuery.zeroMessageChatUUIDs()
     }
 
     func chatRowID(for chatUUID: String) throws -> Int64? {

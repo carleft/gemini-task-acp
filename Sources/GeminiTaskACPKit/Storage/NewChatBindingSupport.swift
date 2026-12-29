@@ -6,12 +6,14 @@ struct NewChatStoreSnapshot: Equatable {
     var allChatUUIDs: Set<String>
     var maxMessagePK: Int64
     var emptyChatUUIDs: Set<String>
+    var zeroMessageChatUUIDs: Set<String> = []
 
     static let empty = NewChatStoreSnapshot(
         maxChatRowID: 0,
         allChatUUIDs: [],
         maxMessagePK: 0,
-        emptyChatUUIDs: []
+        emptyChatUUIDs: [],
+        zeroMessageChatUUIDs: []
     )
 }
 
@@ -135,6 +137,18 @@ enum NewChatBindingSupport {
             }
         }
 
+        // Priority 3: Gemini.app may silently reuse a currently open 0-message chat whose
+        // ZCHATINFOSTOREDMODEL row already had Z_OPT > 1 (e.g. a prior aborted/unpersisted turn).
+        // Require BOTH zero prior message rows AND explicit live AX sidebar selection match so
+        // concurrent sends on other devices to historical synced chats can never be misbound.
+        if allowPriority2,
+           let selectedSidebarUUID,
+           !selectedSidebarUUID.isEmpty,
+           reusedZeroMessageCandidates(newUserMessages, before: before)
+               .contains(where: { $0.chatUUID == selectedSidebarUUID }) {
+            return selectedSidebarUUID
+        }
+
         if allowSidebarFallback {
             let eligible = sidebar.filter { isEligibleSidebarChat($0, before: before) }
             if let selected = eligible.first(where: \.isSelected) {
@@ -165,6 +179,13 @@ enum NewChatBindingSupport {
         messages.filter {
             isEligibleMessageChat($0, before: before, prewarmedPlaceholderUUID: prewarmedPlaceholderUUID)
         }
+    }
+
+    static func reusedZeroMessageCandidates(
+        _ messages: [NewUserMessageCandidate],
+        before: NewChatStoreSnapshot
+    ) -> [NewUserMessageCandidate] {
+        messages.filter { before.zeroMessageChatUUIDs.contains($0.chatUUID) }
     }
 
     static func requiresSelectedSidebarUUID(
@@ -250,6 +271,11 @@ enum NewChatBindingSupport {
             allowSidebarFallback: false
         ) != nil {
             return .none
+        }
+        if allowPriority2,
+           allowSidebarFallback,
+           !reusedZeroMessageCandidates(newUserMessages, before: before).isEmpty {
+            return .selectedUUIDOnly
         }
         if allowSidebarFallback {
             return .fullSidebarScan

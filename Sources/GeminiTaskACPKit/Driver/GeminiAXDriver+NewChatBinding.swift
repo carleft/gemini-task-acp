@@ -37,7 +37,8 @@ extension LiveGeminiAXDriver {
                     latestUserMeta: userMeta,
                     latestUserMetaValid: userMetaValid,
                     maxMessagePK: captured.maxMessagePK,
-                    emptyChatUUIDs: captured.emptyChatUUIDs
+                    emptyChatUUIDs: captured.emptyChatUUIDs,
+                    zeroMessageChatUUIDs: captured.zeroMessageChatUUIDs
                 )
             })
         } catch let error as DriverError {

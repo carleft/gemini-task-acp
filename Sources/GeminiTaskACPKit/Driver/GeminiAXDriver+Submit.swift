@@ -269,6 +269,10 @@ extension LiveGeminiAXDriver {
             cache.clearConversationRefs()
             cache.setSelectedChat(captured.chatUUID, button: nil)
             let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+            if !beforeStore.emptyChatUUIDs.contains(captured.chatUUID),
+               beforeStore.zeroMessageChatUUIDs.contains(captured.chatUUID) {
+                StderrLog.write("reused_zero_message_chat chat=\(captured.chatUUID)")
+            }
             StderrLog.write("captured \(captured.chatUUID) timing total=\(totalMs)ms newTaskMs=\(newTaskMs) modelMs=\(modelMs) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) sendMs=\(sendMs) uuidMs=\(uuidMs) writeConfirmed=\(writeReport.confirmed ? 1 : 0) axErr=\(writeReport.axErr) confirm=\(confirm.rawValue) binding=\(binding.rawValue)")
             recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
             return captured.chatUUID
