@@ -8,10 +8,17 @@ extension LiveGeminiAXDriver {
         mountDir: String,
         model: String,
         prompt: String,
-        attachments: [PromptAttachment] = []
+        attachments: [PromptAttachment] = [],
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> String {
         lastSubmitDiagnosticsValue = nil
         let startedAt = CFAbsoluteTimeGetCurrent()
+        if shouldCancel?() == true {
+            throw DriverError(
+                message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                kind: .axLockCancelled
+            )
+        }
         StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mounted=\(mountDir.isEmpty ? 0 : 1) attachments=\(attachments.count)")
         let context = try requireApp()
         dismissOrphanedDeleteSheetIfPresent(in: context.window)
@@ -35,6 +42,12 @@ extension LiveGeminiAXDriver {
 
         if existingChatUUID.isEmpty {
             let beforeStore = try snapshotStoreBeforeNewChat()
+            if shouldCancel?() == true {
+                throw DriverError(
+                    message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                    kind: .axLockCancelled
+                )
+            }
             let tNewTaskStart = CFAbsoluteTimeGetCurrent()
             try startNewTask(application: context.application, window: context.window)
             let initialSelection = liveSelection()
@@ -72,6 +85,12 @@ extension LiveGeminiAXDriver {
             }
             let sendStartedAt = Date()
             let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: sendStartedAt)
+            if shouldCancel?() == true {
+                throw DriverError(
+                    message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                    kind: .axLockCancelled
+                )
+            }
             StderrLog.write("sending prompt")
             let writeReport: WriteSendReport
             do {
@@ -100,11 +119,17 @@ extension LiveGeminiAXDriver {
                 }
                 throw error
             }
-            let newChatOutcome = FollowupSendConfirmCoordinator.evaluate(
+            let newChatOutcome = try FollowupSendConfirmCoordinator.evaluate(
                 axConfirmed: writeReport.confirmed,
                 waitDBConfirmed: {
                     let deadline = CFAbsoluteTimeGetCurrent() + 1.5
                     while CFAbsoluteTimeGetCurrent() < deadline {
+                        if shouldCancel?() == true {
+                            throw DriverError(
+                                message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                                kind: .axLockCancelled
+                            )
+                        }
                         let gen = self.eventMonitor.currentGeneration()
                         if self.hasNewEligibleUserRow(
                             before: beforeStore.bindingSnapshot,
@@ -124,6 +149,18 @@ extension LiveGeminiAXDriver {
             )
             if newChatOutcome == .maybeSent {
                 let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+                let maybeConfirm = writeReport.confirmReason ?? .unknown
+                recordSubmitTimeoutSnapshot(captureSubmitTimeoutSnapshot(
+                    phase: .writeSendMaybeSent,
+                    confirm: maybeConfirm,
+                    elapsedMs: totalMs,
+                    before: beforeStore.bindingSnapshot,
+                    includeDBDeltas: true,
+                    minCreatedTimestamp: minCreated,
+                    axErr: writeReport.axErr,
+                    shouldCancel: shouldCancel,
+                    sidebarCandidateIDs: Set()
+                ))
                 StderrLog.write("new chat send unconfirmed MAYBE_SENT locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
                 recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
                 throw DriverError(
@@ -136,10 +173,15 @@ extension LiveGeminiAXDriver {
 
             let tUUIDStart = CFAbsoluteTimeGetCurrent()
             StderrLog.write("prompt sent, waiting for chat id")
+            let captureConfirm: SubmitConfirmReason = newChatOutcome == .confirmedByDB
+                ? .dbFallback
+                : (writeReport.confirmReason ?? .unknown)
             let captured = try captureChatUUID(
                 before: beforeStore.bindingSnapshot,
                 previousLatest: beforeStore.latestUUID,
-                turnStartedAt: sendStartedAt
+                turnStartedAt: sendStartedAt,
+                shouldCancel: shouldCancel,
+                confirm: captureConfirm
             )
             let uuidMs = Int(((CFAbsoluteTimeGetCurrent() - tUUIDStart) * 1000).rounded())
             if let reused = beforeStore.latestUUID,
@@ -169,6 +211,12 @@ extension LiveGeminiAXDriver {
             return captured.chatUUID
         }
 
+        if shouldCancel?() == true {
+            throw DriverError(
+                message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                kind: .axLockCancelled
+            )
+        }
         let tFocusStart = CFAbsoluteTimeGetCurrent()
         if !isSelectedChat(existingChatUUID, in: context.window) {
             try focusImpl(existingChatUUID)
@@ -198,6 +246,12 @@ extension LiveGeminiAXDriver {
             }
         }
         let armed = armedBaseline ?? .empty
+        if shouldCancel?() == true {
+            throw DriverError(
+                message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                kind: .axLockCancelled
+            )
+        }
         let writeReport: WriteSendReport
         do {
             writeReport = try writeAndSend(
@@ -222,11 +276,17 @@ extension LiveGeminiAXDriver {
             }
             throw error
         }
-        let followupOutcome = FollowupSendConfirmCoordinator.evaluate(
+        let followupOutcome = try FollowupSendConfirmCoordinator.evaluate(
             axConfirmed: writeReport.confirmed,
             waitDBConfirmed: {
                 let deadline = CFAbsoluteTimeGetCurrent() + 1.5
                 while CFAbsoluteTimeGetCurrent() < deadline {
+                    if shouldCancel?() == true {
+                        throw DriverError(
+                            message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                            kind: .axLockCancelled
+                        )
+                    }
                     let gen = self.eventMonitor.currentGeneration()
                     if self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed) {
                         return true
@@ -239,6 +299,19 @@ extension LiveGeminiAXDriver {
             }
         )
         if followupOutcome == .maybeSent {
+            let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+            let maybeConfirm = writeReport.confirmReason ?? .unknown
+            recordSubmitTimeoutSnapshot(captureSubmitTimeoutSnapshot(
+                phase: .writeSendMaybeSent,
+                confirm: maybeConfirm,
+                elapsedMs: totalMs,
+                before: nil,
+                includeDBDeltas: false,
+                minCreatedTimestamp: nil,
+                axErr: writeReport.axErr,
+                shouldCancel: shouldCancel,
+                sidebarCandidateIDs: locateCandidateIDs(existingChatUUID)
+            ))
             StderrLog.write("followup send unconfirmed MAYBE_SENT chat=\(existingChatUUID) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
             throw DriverError(
                 message: "MAYBE_SENT: Follow-up send could not be confirmed (neither AX nor database confirmed). To avoid duplicate sending, it will not be retried automatically.",

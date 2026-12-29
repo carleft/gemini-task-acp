@@ -213,6 +213,18 @@ struct TurnSubmissionCoordinator {
                 trace: trace,
                 writeTurnLog: false
             )
+            if let timeoutSnapshot = driver.lastSubmitTimeoutSnapshot() {
+                let fields = timeoutSnapshot.logFields()
+                turnLog.layer(
+                    "ax",
+                    turnId: turnId,
+                    obsSeq: 0,
+                    event: "submit_timeout_snapshot",
+                    fields: fields
+                )
+                StderrLog.write("submit_timeout_snapshot turnId=\(turnId) \(fields)")
+                trace.recordEngineEvent(event: "submit_timeout_snapshot", obsSeq: 0, reason: fields)
+            }
             let locale = L10n.resolve(environment: environment)
             let annotator = TurnFailureAnnotator(driver: driver, turnLog: turnLog)
             let outcome = annotator.annotate(

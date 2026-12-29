@@ -417,6 +417,7 @@ final class TurnLog {
         if line.contains("reconcile_pending") { return true }
         if line.contains("phase_change") { return true }
         if line.contains("compact_skipped") { return true }
+        if line.contains("submit_timeout_snapshot") { return true }
         return false
     }
 

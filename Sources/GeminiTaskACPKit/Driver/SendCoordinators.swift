@@ -110,10 +110,10 @@ enum FollowupSendConfirmCoordinator {
 
     static func evaluate(
         axConfirmed: Bool,
-        waitDBConfirmed: () -> Bool
-    ) -> Outcome {
+        waitDBConfirmed: () throws -> Bool
+    ) rethrows -> Outcome {
         if axConfirmed { return .confirmedByAX }
-        return waitDBConfirmed() ? .confirmedByDB : .maybeSent
+        return try waitDBConfirmed() ? .confirmedByDB : .maybeSent
     }
 }
 
@@ -151,6 +151,81 @@ enum TimeoutComposerState: String, Equatable, Sendable {
     case empty
     case nonempty
     case unknown
+}
+
+enum SubmitTimeoutPhase: String, Equatable, Sendable {
+    case writeSendMaybeSent
+    case captureChatUUIDTimeout
+    case captureChatUUIDSignIn
+    case noUserRowTimeout
+}
+
+enum TimeoutSidebarState: String, Equatable, Sendable {
+    case match
+    case mismatch
+    case unreadable
+    case skipped
+    case none
+}
+
+struct SubmitTimeoutSnapshot: Equatable, Sendable {
+    var phase: SubmitTimeoutPhase
+    var confirm: SubmitConfirmReason
+    var elapsedMs: Int
+    var sheets: Int?
+    var auxWindows: Int?
+    var popovers: Int?
+    var signIn: Bool?
+    var taskMode: Bool?
+    var stopAX: Bool?
+    var sendEnabled: Bool?
+    var composerState: TimeoutComposerState
+    var composerEnabled: Bool?
+    var sidebarState: TimeoutSidebarState
+    var dbChatDelta: Int?
+    var dbUserDelta: Int?
+    var probeMs: Int
+    var truncated: Bool
+    var axErr: Int32
+
+    func logFields() -> String {
+        [
+            "phase=\(phase.rawValue)",
+            "confirm=\(confirm.rawValue)",
+            "elapsedMs=\(elapsedMs)",
+            "sheets=\(optionalIntToken(sheets))",
+            "auxWindows=\(optionalIntToken(auxWindows))",
+            "popovers=\(optionalIntToken(popovers))",
+            "signIn=\(optionalBoolToken(signIn))",
+            "taskMode=\(optionalBoolToken(taskMode))",
+            "stopAX=\(optionalBoolToken(stopAX))",
+            "sendEnabled=\(optionalBoolToken(sendEnabled))",
+            "composerState=\(composerState.rawValue)",
+            "composerEnabled=\(optionalBoolToken(composerEnabled))",
+            "sidebarState=\(sidebarState.rawValue)",
+            "dbChatDelta=\(optionalIntToken(dbChatDelta))",
+            "dbUserDelta=\(optionalIntToken(dbUserDelta))",
+            "probeMs=\(probeMs)",
+            "truncated=\(truncated ? 1 : 0)",
+            "axErr=\(axErr)",
+        ].joined(separator: " ")
+    }
+
+    private func optionalIntToken(_ value: Int?) -> String {
+        guard let value else { return "-" }
+        return String(value)
+    }
+
+    private func optionalBoolToken(_ value: Bool?) -> String {
+        guard let value else { return "-" }
+        return value ? "1" : "0"
+    }
+}
+
+enum SubmitTimeoutSignInGuard {
+    static func shouldFailSignedOut(signInVisible: Bool, dbChatDelta: Int?, dbUserDelta: Int?) -> Bool {
+        signInVisible && dbChatDelta == 0 && dbUserDelta == 0
+    }
 }
 
 enum TimeoutRecentUserState: String, Equatable, Sendable {

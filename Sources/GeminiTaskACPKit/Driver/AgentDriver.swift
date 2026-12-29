@@ -93,6 +93,8 @@ protocol AgentDriver: AnyObject {
     func lastImageExportLogFields() -> String
     /// Submit confirmation provenance from the most recent successful `submit`.
     func lastSubmitDiagnostics() -> SubmitDiagnostics?
+    /// Metadata-only control-plane snapshot from the most recent submit failure path.
+    func lastSubmitTimeoutSnapshot() -> SubmitTimeoutSnapshot?
     /// Timeout-only read-only AX + DB snapshot for `no-user-row-timeout` diagnostics.
     func probeNoUserRowTimeoutState(chatUUID: String, shouldCancel: (() -> Bool)?) -> NoUserRowTimeoutSnapshot?
     /// Reports interactive Keychain access phases so the ACP client can tell the user why a turn is waiting.
@@ -239,6 +241,7 @@ extension AgentDriver {
     }
     func lastImageExportLogFields() -> String { "" }
     func lastSubmitDiagnostics() -> SubmitDiagnostics? { nil }
+    func lastSubmitTimeoutSnapshot() -> SubmitTimeoutSnapshot? { nil }
     func probeNoUserRowTimeoutState(chatUUID: String, shouldCancel: (() -> Bool)?) -> NoUserRowTimeoutSnapshot? {
         _ = chatUUID
         _ = shouldCancel

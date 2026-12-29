@@ -23,6 +23,8 @@ final class NewChatBindingTests {
         testSidebarCandidatesKeepFirstSelected()
         testAssistantRowObservedWithoutSnapshotFallsBackToPending()
         testAssistantRowObservedSkipsStage2TimeoutWhenSnapshotPresent()
+        try testCaptureChatUUIDCancelReturnsDBRowWithoutTimeoutProbe()
+        try testCaptureChatUUIDCancelThrowsWhenNoDBRow()
     }
 
     func testReaderLoadsAllChatUUIDsAndEmptyPlaceholders() throws {
@@ -139,6 +141,55 @@ final class NewChatBindingTests {
             allowSidebarFallback: false
         )
         XCTAssertEqual(selected, "c_prewarm_placeholder")
+    }
+
+    func testCaptureChatUUIDCancelReturnsDBRowWithoutTimeoutProbe() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        try fixture.insertChat(pk: 211, uuid: "c_cancel_bound", zOpt: 1)
+        let created = Date().timeIntervalSinceReferenceDate
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 1,
+            chatUUID: "c_cancel_bound",
+            isUser: true,
+            createdTime: created
+        )
+        let store = PersistentChatStore(pathProvider: { fixture.path })
+        let driver = LiveGeminiAXDriver(chatStore: store)
+        let bound = try driver.captureChatUUID(
+            before: before,
+            previousLatest: nil,
+            turnStartedAt: Date(),
+            shouldCancel: { true }
+        )
+        XCTAssertEqual(bound.chatUUID, "c_cancel_bound")
+        XCTAssertTrue(bound.hasUserRow)
+        XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
+    }
+
+    func testCaptureChatUUIDCancelThrowsWhenNoDBRow() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        let store = PersistentChatStore(pathProvider: { fixture.path })
+        let driver = LiveGeminiAXDriver(chatStore: store)
+        var thrown: DriverError?
+        do {
+            _ = try driver.captureChatUUID(
+                before: before,
+                previousLatest: nil,
+                turnStartedAt: Date(),
+                shouldCancel: { true }
+            )
+            XCTFail("expected axLockCancelled")
+        } catch let err as DriverError {
+            thrown = err
+        }
+        XCTAssertEqual(thrown?.kind, .axLockCancelled)
+        XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
     }
 
     func testNonPrewarmNewChatSelectsNewRow() throws {

@@ -38,6 +38,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     var healthTracker = AXHealthTracker()
     var lastImageExportDiagnostics = ""
     var lastSubmitDiagnosticsValue: SubmitDiagnostics?
+    var lastSubmitTimeoutSnapshotValue: SubmitTimeoutSnapshot?
     var pendingDeleteBatchFocusSnapshot: FocusSnapshot?
     var pendingDeleteBatchGeminiPID: pid_t = 0
     var pendingDeleteBatchSidebarWasCollapsed = false
@@ -168,13 +169,18 @@ final class LiveGeminiAXDriver: AgentDriver {
         attachments: [PromptAttachment],
         shouldCancel: (() -> Bool)?
     ) throws -> String {
+        sync {
+            lastSubmitDiagnosticsValue = nil
+            lastSubmitTimeoutSnapshotValue = nil
+        }
         return try withAXLock(op: "submit", timeout: AXProcessLock.submitTimeout, shouldCancel: shouldCancel) {
             try submitImpl(
                 existingChatUUID: existingChatUUID,
                 mountDir: mountDir,
                 model: model,
                 prompt: prompt,
-                attachments: attachments
+                attachments: attachments,
+                shouldCancel: shouldCancel
             )
         }
     }
@@ -287,6 +293,10 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     func lastSubmitDiagnostics() -> SubmitDiagnostics? {
         sync { lastSubmitDiagnosticsValue }
+    }
+
+    func lastSubmitTimeoutSnapshot() -> SubmitTimeoutSnapshot? {
+        sync { lastSubmitTimeoutSnapshotValue }
     }
 
     func stopSelectedConversation(chatUUID: String) -> Bool {
