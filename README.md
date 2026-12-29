@@ -24,13 +24,15 @@ Reuse your existing `Gemini.app` sign-in over ACP v1 stdio—no API key or extra
 
 With T3 Code installed and the official `Gemini.app` signed in, running, and showing Task mode, run in an interactive terminal:
 
+Install or update:
+
 ```sh
-# Install or update
 npm i -g gemini-task-acp@latest
 ```
 
+Run first-time setup (and re-run after updating so T3 loads the new binary):
+
 ```sh
-# First-time setup (and re-run after updating so T3 loads the new binary)
 gemini-task-acp setup
 ```
 

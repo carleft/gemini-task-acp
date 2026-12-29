@@ -24,13 +24,15 @@
 
 确认已安装 T3 Code，且官方 `Gemini.app` 已登录、正在运行并显示 Task 模式后，在交互式终端执行：
 
+安装或更新：
+
 ```sh
-# 安装或更新
 npm i -g gemini-task-acp@latest
 ```
 
+首次配置（升级后也请重新运行一次，让 T3 加载新版本）：
+
 ```sh
-# 首次配置（升级后也请重新运行一次，让 T3 加载新版本）
 gemini-task-acp setup
 ```
 
