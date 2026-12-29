@@ -389,6 +389,7 @@ final class LiveGeminiAXDriver: AgentDriver {
         guard !chatUUID.isEmpty else { return }
         sync {
             baselines.removeValue(forKey: chatUUID)
+            sendPressedAtByChat.removeValue(forKey: chatUUID)
             lastSubmittedBaselineByChat.removeValue(forKey: chatUUID)
             turnReplyStates.removeValue(forKey: chatUUID)
             removePreClickDialogs(for: chatUUID)

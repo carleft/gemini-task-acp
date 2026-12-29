@@ -2367,6 +2367,7 @@ final class AcpServerTests {
                     waitingForInput: true,
                     blocksFinish: true,
                     replyFromDB: true,
+                    origin: .assistant,
                     dbCompletion: .streaming,
                     hasToolConsentBlock: true,
                     goalStatus: .blocked
@@ -2553,6 +2554,7 @@ final class AcpServerTests {
                     waitingForInput: true,
                     blocksFinish: true,
                     replyFromDB: true,
+                    origin: .assistant,
                     dbCompletion: .streaming,
                     hasToolConsentBlock: true,
                     goalStatus: .blocked

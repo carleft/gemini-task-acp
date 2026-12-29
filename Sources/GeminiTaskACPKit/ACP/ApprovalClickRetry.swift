@@ -43,16 +43,25 @@ struct ApprovalClickRetryTracker: Equatable {
     var allowActionField: UInt64? = nil
     var isHostLevelConsent: Bool = false
     var semantics: String = ""
+    /// Full snapshot of the approved request so a reused `dedupKey` (e.g. empty cardID
+    /// falling back to `pk:title`) cannot replay an earlier decision onto a different target.
+    var expectedApproval: ApprovalRequest? = nil
 
     func matches(_ approval: ApprovalRequest) -> Bool {
         dedupKey == approval.dedupKey
     }
 
     func matchesDecisionContext(_ approval: ApprovalRequest) -> Bool {
-        dedupKey == approval.dedupKey
-            && allowActionField == approval.allowActionField
-            && isHostLevelConsent == approval.isHostLevelConsent
-            && semantics == approval.actionSemantics.rawValue
+        guard dedupKey == approval.dedupKey,
+              allowActionField == approval.allowActionField,
+              isHostLevelConsent == approval.isHostLevelConsent,
+              semantics == approval.actionSemantics.rawValue else {
+            return false
+        }
+        guard let expectedApproval else {
+            return false
+        }
+        return expectedApproval == approval
     }
 
     mutating func beginRoundFailure(at now: TimeInterval, policy: ApprovalClickRetryPolicy) {
@@ -72,7 +81,8 @@ struct ApprovalClickRetryTracker: Equatable {
             nextAttemptAt: now + policy.pollBackoff,
             allowActionField: approval.allowActionField,
             isHostLevelConsent: approval.isHostLevelConsent,
-            semantics: approval.actionSemantics.rawValue
+            semantics: approval.actionSemantics.rawValue,
+            expectedApproval: approval
         )
     }
 }
@@ -359,13 +369,10 @@ struct ApprovalClickCoordinator {
         revalidationTimeout: TimeInterval
     ) {
         let deadline = now + max(0, revalidationTimeout)
-        if var active = retry, active.matches(approval), active.allow == allow {
+        if var active = retry, active.matches(approval), active.allow == allow, active.matchesDecisionContext(approval) {
             active.nextAttemptAt = now
             active.requiresFreshObservation = true
             active.revalidationDeadline = deadline
-            active.allowActionField = approval.allowActionField
-            active.isHostLevelConsent = approval.isHostLevelConsent
-            active.semantics = approval.actionSemantics.rawValue
             retry = active
         } else {
             retry = ApprovalClickRetryTracker(
@@ -377,7 +384,8 @@ struct ApprovalClickCoordinator {
                 revalidationDeadline: deadline,
                 allowActionField: approval.allowActionField,
                 isHostLevelConsent: approval.isHostLevelConsent,
-                semantics: approval.actionSemantics.rawValue
+                semantics: approval.actionSemantics.rawValue,
+                expectedApproval: approval
             )
         }
     }
@@ -392,6 +400,11 @@ struct ApprovalClickCoordinator {
         }
         guard let active = retry, active.matches(approval) else {
             return .idle
+        }
+        guard active.matchesDecisionContext(approval) else {
+            return .failTurn(
+                message: "permission request changed before retrying the decision; please handle it manually in Gemini.app"
+            )
         }
         if now < active.nextAttemptAt {
             return .waitUntil(active.nextAttemptAt)

@@ -684,7 +684,7 @@ final class TurnPipelineTests {
             intraRoundDelay: 0
         )
 
-        var driver = ScriptPermissionDriver(approval: approval, approvalPolls: 2)
+        var driver = ScriptPermissionDriver(approval: approval, approvalPolls: 4)
         driver.resolveScript = { call in
             call == 1 ? .failure("card-not-found:s0/c0/o0") : .success
         }
@@ -695,7 +695,7 @@ final class TurnPipelineTests {
         XCTAssertEqual(transport.permissionRequestCount, 1)
         XCTAssertEqual(driver.resolveCallCount, 2)
 
-        driver = ScriptPermissionDriver(approval: approval, approvalPolls: 1)
+        driver = ScriptPermissionDriver(approval: approval, approvalPolls: 2)
         driver.resolveScript = { _ in .failure("ax-press-failed") }
         let transport2 = PermissionAllowTransport()
         outcome = runApprovalClickTurn(driver: driver, transport: transport2, policy: instant)
@@ -704,7 +704,7 @@ final class TurnPipelineTests {
         XCTAssertEqual(transport2.permissionRequestCount, 1)
         XCTAssertEqual(driver.resolveCallCount, 1)
 
-        driver = ScriptPermissionDriver(approval: approval, approvalPolls: 1)
+        driver = ScriptPermissionDriver(approval: approval, approvalPolls: 2)
         driver.resolveScript = { _ in .failure("missing-button") }
         let transport3 = PermissionAllowTransport()
         outcome = runApprovalClickTurn(driver: driver, transport: transport3, policy: oneRound)
@@ -713,7 +713,7 @@ final class TurnPipelineTests {
         XCTAssertEqual(transport3.permissionRequestCount, 1)
         XCTAssertEqual(driver.stopCalls, 0)
 
-        driver = ScriptPermissionDriver(approval: approval, approvalPolls: 2)
+        driver = ScriptPermissionDriver(approval: approval, approvalPolls: 4)
         driver.resolveScript = { _ in .failure("card-not-found:s0/c0/o0") }
         let transport4 = PermissionAllowTransport()
         let control = TurnControl()
@@ -1755,7 +1755,7 @@ final class TurnPipelineTests {
         )
         let driver = HostConsentScriptDriver(
             approval: hostApproval,
-            approvalPolls: 3,
+            approvalPolls: 5,
             afterApprovalReply: "Declined after retry."
         )
         driver.resolveScript = { callNumber in
@@ -2895,6 +2895,7 @@ private final class ScriptPermissionDriver: AgentDriver {
                 approval: approval,
                 blocksFinish: true,
                 replyFromDB: true,
+                origin: .assistant,
                 dbCompletion: .streaming
             )
         }
@@ -2987,6 +2988,7 @@ private final class HostConsentScriptDriver: AgentDriver {
                 approval: approval,
                 blocksFinish: true,
                 replyFromDB: true,
+                origin: .assistant,
                 dbCompletion: .streaming,
                 remyToolCalls: toolCalls,
                 goalStatus: .blocked
