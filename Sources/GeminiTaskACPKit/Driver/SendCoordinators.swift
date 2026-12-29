@@ -138,6 +138,7 @@ enum SubmitBindingKind: String, Equatable, Sendable {
 struct SubmitDiagnostics: Equatable, Sendable {
     var confirm: SubmitConfirmReason
     var binding: SubmitBindingKind
+    var failedTurnRetried: Bool = false
 }
 
 enum TimeoutSelectedChatState: String, Equatable, Sendable {
@@ -155,8 +156,10 @@ enum TimeoutComposerState: String, Equatable, Sendable {
 
 enum SubmitTimeoutPhase: String, Equatable, Sendable {
     case writeSendMaybeSent
+    case writeSendFailedTurn
     case captureChatUUIDTimeout
     case captureChatUUIDSignIn
+    case captureChatUUIDFailedTurn
     case noUserRowTimeout
 }
 
@@ -187,6 +190,8 @@ struct SubmitTimeoutSnapshot: Equatable, Sendable {
     var probeMs: Int
     var truncated: Bool
     var axErr: Int32
+    var failedCard: Bool? = nil
+    var retryClicked: Bool? = nil
 
     func logFields() -> String {
         [
@@ -208,6 +213,8 @@ struct SubmitTimeoutSnapshot: Equatable, Sendable {
             "probeMs=\(probeMs)",
             "truncated=\(truncated ? 1 : 0)",
             "axErr=\(axErr)",
+            "failedCard=\(optionalBoolToken(failedCard))",
+            "retryClicked=\(optionalBoolToken(retryClicked))",
         ].joined(separator: " ")
     }
 
@@ -241,6 +248,7 @@ struct NoUserRowTimeoutSnapshot: Equatable, Sendable {
     var sendEnabled: Bool?
     var composer: TimeoutComposerState?
     var recentUser: TimeoutRecentUserState = .unknown
+    var failedCard: Bool? = nil
 }
 
 enum NoUserRowTimeoutDiagnostics {
@@ -265,6 +273,7 @@ enum NoUserRowTimeoutDiagnostics {
             "sendEnabled=\(boolToken(snapshot.sendEnabled))",
             "composer=\(optionalComposerToken(snapshot.composer))",
             "recentUser=\(snapshot.recentUser.rawValue)",
+            "failedCard=\(boolToken(snapshot.failedCard))",
         ].joined(separator: " ")
     }
 
@@ -273,7 +282,8 @@ enum NoUserRowTimeoutDiagnostics {
         stopAX: Bool?,
         sendEnabled: Bool?,
         composer: TimeoutComposerState?,
-        recentUser: TimeoutRecentUserState
+        recentUser: TimeoutRecentUserState,
+        failedCard: Bool? = nil
     ) -> NoUserRowTimeoutSnapshot {
         guard selected == .match else {
             return NoUserRowTimeoutSnapshot(
@@ -281,7 +291,8 @@ enum NoUserRowTimeoutDiagnostics {
                 stopAX: nil,
                 sendEnabled: nil,
                 composer: nil,
-                recentUser: recentUser
+                recentUser: recentUser,
+                failedCard: nil
             )
         }
         return NoUserRowTimeoutSnapshot(
@@ -289,13 +300,14 @@ enum NoUserRowTimeoutDiagnostics {
             stopAX: stopAX,
             sendEnabled: sendEnabled,
             composer: composer,
-            recentUser: recentUser
+            recentUser: recentUser,
+            failedCard: failedCard
         )
     }
 
     static func controlsNilUnlessSelectedMatch(_ snapshot: NoUserRowTimeoutSnapshot) -> Bool {
         snapshot.selected == .match
-            || (snapshot.stopAX == nil && snapshot.sendEnabled == nil && snapshot.composer == nil)
+            || (snapshot.stopAX == nil && snapshot.sendEnabled == nil && snapshot.composer == nil && snapshot.failedCard == nil)
     }
 
     private static func boolToken(_ value: Bool?) -> String {
@@ -443,4 +455,90 @@ struct WriteSendReport: Equatable {
     var writeAttempts: Int = 1
     var timedOut: Bool = false
     var confirmReason: SubmitConfirmReason? = nil
+}
+
+/// Pure guards for auto-retrying `chat.failedTurnErrorView` once on new-chat submit.
+enum FailedTurnRetryGuard {
+    static let maxRetries = 1
+    static let postRetryDeadlineSeconds: TimeInterval = 6.0
+    static let captureChatUUIDWallCapSeconds: TimeInterval = 14.5
+
+    struct RetryEligibility: Equatable {
+        var retryAttempted: Bool
+        var confirm: SubmitConfirmReason
+        var dbUserDelta: Int?
+        var signInVisible: Bool?
+        var stopAX: Bool?
+        var failedCard: Bool?
+        var tryAgainEnabled: Bool
+        var selectionSafe: Bool
+        var cancelledOrLocked: Bool
+    }
+
+    static func selectionSafe(
+        before: NewChatStoreSnapshot,
+        initialSelection: SidebarSelectionReadResult,
+        liveSelection: SidebarSelectionReadResult,
+        selectedChatUUID: String?,
+        nonSpacerRowCount: Int
+    ) -> Bool {
+        switch liveSelection {
+        case .selected(let rawID):
+            let resolved = selectedChatUUID ?? rawID
+            if !before.allChatUUIDs.contains(rawID) && !before.allChatUUIDs.contains(resolved) {
+                return true
+            }
+            if before.emptyChatUUIDs.contains(resolved),
+               case .selected(let initID) = initialSelection,
+               SidebarLocate.idsMatch(initID, rawID) {
+                return true
+            }
+            if before.allChatUUIDs.contains(resolved) || before.allChatUUIDs.contains(rawID) {
+                return false
+            }
+            return true
+        case .noneSelected, .unreadable:
+            return nonSpacerRowCount <= 2
+        }
+    }
+
+    static func shouldAttemptRetry(_ input: RetryEligibility) -> Bool {
+        guard !input.cancelledOrLocked else { return false }
+        guard !input.retryAttempted else { return false }
+        guard input.confirm != .dbUser, input.confirm != .dbFallback else { return false }
+        guard input.dbUserDelta == 0 else { return false }
+        guard input.signInVisible != true else { return false }
+        guard input.stopAX == false else { return false }
+        guard input.failedCard == true else { return false }
+        guard input.tryAgainEnabled else { return false }
+        return input.selectionSafe
+    }
+
+    static func shouldFailDefinitive(
+        dbUserDelta: Int?,
+        failedCard: Bool?,
+        stopAX: Bool?,
+        signInVisible: Bool?,
+        selectionSafe: Bool,
+        retryAttempted: Bool
+    ) -> Bool {
+        _ = retryAttempted
+        return dbUserDelta == 0
+            && failedCard == true
+            && stopAX == false
+            && signInVisible != true
+            && selectionSafe
+    }
+
+    /// After a failed-turn retry, suppress premature empty-chat binding until the tail window.
+    static func permitsEmptyChatBindingAfterRetry(
+        retryAttempted: Bool,
+        remaining: TimeInterval,
+        failedCardPresent: Bool?
+    ) -> Bool {
+        guard retryAttempted else { return true }
+        guard remaining <= 0.6 else { return false }
+        if failedCardPresent == true { return false }
+        return true
+    }
 }

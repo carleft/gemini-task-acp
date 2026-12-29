@@ -147,27 +147,79 @@ extension LiveGeminiAXDriver {
                     )
                 }
             )
+            var failedTurnRetried = false
             if newChatOutcome == .maybeSent {
-                let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
                 let maybeConfirm = writeReport.confirmReason ?? .unknown
-                recordSubmitTimeoutSnapshot(captureSubmitTimeoutSnapshot(
-                    phase: .writeSendMaybeSent,
-                    confirm: maybeConfirm,
-                    elapsedMs: totalMs,
+                let probe = probeFailedTurnRetryCandidateLocked(
                     before: beforeStore.bindingSnapshot,
-                    includeDBDeltas: true,
+                    initialSelection: initialSelection,
                     minCreatedTimestamp: minCreated,
-                    axErr: writeReport.axErr,
-                    shouldCancel: shouldCancel,
-                    sidebarCandidateIDs: Set()
-                ))
-                StderrLog.write("new chat send unconfirmed MAYBE_SENT locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
-                recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
-                throw DriverError(
-                    message: "MAYBE_SENT: New task send could not be confirmed (neither AX nor database confirmed). To avoid duplicate sending, it will not be retried automatically.",
-                    maybeSent: true,
-                    kind: .maybeSent
+                    shouldCancel: shouldCancel
                 )
+                if let probe,
+                   let clicked = clickFailedTurnRetryIfEligible(
+                       using: probe,
+                       before: beforeStore.bindingSnapshot,
+                       initialSelection: initialSelection,
+                       minCreated: minCreated,
+                       confirm: maybeConfirm,
+                       retryAttempted: false,
+                       shouldCancel: shouldCancel,
+                       phase: .writeSendFailedTurn,
+                       elapsedBase: startedAt
+                   ) {
+                    failedTurnRetried = clicked
+                } else {
+                    let ctx = probe?.context
+                    let selectionSafe = ctx.map {
+                        FailedTurnRetryGuard.selectionSafe(
+                            before: beforeStore.bindingSnapshot,
+                            initialSelection: initialSelection,
+                            liveSelection: $0.liveSelection,
+                            selectedChatUUID: $0.resolvedSelectedChatUUID,
+                            nonSpacerRowCount: $0.nonSpacerRowCount
+                        )
+                    } ?? false
+                    if FailedTurnRetryGuard.shouldFailDefinitive(
+                        dbUserDelta: ctx?.dbUserDelta,
+                        failedCard: ctx?.failedCard,
+                        stopAX: ctx?.stopAX,
+                        signInVisible: ctx?.signInVisible,
+                        selectionSafe: selectionSafe,
+                        retryAttempted: false
+                    ), ctx?.tryAgainEnabled == false {
+                        try throwCaptureFailedTurnFinalOrMaybeSent(
+                            using: probe,
+                            before: beforeStore.bindingSnapshot,
+                            initialSelection: initialSelection,
+                            minCreated: minCreated,
+                            confirm: maybeConfirm,
+                            retryAttempted: false,
+                            shouldCancel: shouldCancel,
+                            startedAt: startedAt,
+                            phase: .writeSendMaybeSent
+                        )
+                    }
+                    let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+                    recordSubmitTimeoutSnapshot(captureSubmitTimeoutSnapshot(
+                        phase: .writeSendMaybeSent,
+                        confirm: maybeConfirm,
+                        elapsedMs: totalMs,
+                        before: beforeStore.bindingSnapshot,
+                        includeDBDeltas: true,
+                        minCreatedTimestamp: minCreated,
+                        axErr: writeReport.axErr,
+                        shouldCancel: shouldCancel,
+                        sidebarCandidateIDs: Set()
+                    ))
+                    StderrLog.write("new chat send unconfirmed MAYBE_SENT locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
+                    recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
+                    throw DriverError(
+                        message: "MAYBE_SENT: New task send could not be confirmed (neither AX nor database confirmed). To avoid duplicate sending, it will not be retried automatically.",
+                        maybeSent: true,
+                        kind: .maybeSent
+                    )
+                }
             }
             let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
 
@@ -181,8 +233,15 @@ extension LiveGeminiAXDriver {
                 previousLatest: beforeStore.latestUUID,
                 turnStartedAt: sendStartedAt,
                 shouldCancel: shouldCancel,
-                confirm: captureConfirm
+                confirm: captureConfirm,
+                initialSelection: initialSelection,
+                allowFailedCardRetry: !failedTurnRetried,
+                alreadyRetried: failedTurnRetried,
+                initialDeadlineSeconds: failedTurnRetried
+                    ? FailedTurnRetryGuard.postRetryDeadlineSeconds
+                    : 8.0
             )
+            failedTurnRetried = captured.failedTurnRetried || failedTurnRetried
             let uuidMs = Int(((CFAbsoluteTimeGetCurrent() - tUUIDStart) * 1000).rounded())
             if let reused = beforeStore.latestUUID,
                !reused.isEmpty,
@@ -201,7 +260,11 @@ extension LiveGeminiAXDriver {
                 ? .dbFallback
                 : (writeReport.confirmReason ?? .unknown)
             let binding: SubmitBindingKind = captured.hasUserRow ? .newWithUser : .newWithoutUser
-            lastSubmitDiagnosticsValue = SubmitDiagnostics(confirm: confirm, binding: binding)
+            lastSubmitDiagnosticsValue = SubmitDiagnostics(
+                confirm: confirm,
+                binding: binding,
+                failedTurnRetried: failedTurnRetried
+            )
             commitBaseline(chatUUID: captured.chatUUID)
             cache.clearConversationRefs()
             cache.setSelectedChat(captured.chatUUID, button: nil)

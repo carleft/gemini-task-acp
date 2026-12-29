@@ -25,6 +25,8 @@ final class NewChatBindingTests {
         testAssistantRowObservedSkipsStage2TimeoutWhenSnapshotPresent()
         try testCaptureChatUUIDCancelReturnsDBRowWithoutTimeoutProbe()
         try testCaptureChatUUIDCancelThrowsWhenNoDBRow()
+        testFailedTurnEmptyBindingSuppressedAfterRetry()
+        try testCaptureChatUUIDHasUserRowFastReturnSkipsRetry()
     }
 
     func testReaderLoadsAllChatUUIDsAndEmptyPlaceholders() throws {
@@ -166,6 +168,56 @@ final class NewChatBindingTests {
         )
         XCTAssertEqual(bound.chatUUID, "c_cancel_bound")
         XCTAssertTrue(bound.hasUserRow)
+        XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
+    }
+
+    func testFailedTurnEmptyBindingSuppressedAfterRetry() {
+        XCTAssertFalse(FailedTurnRetryGuard.permitsEmptyChatBindingAfterRetry(
+            retryAttempted: true,
+            remaining: 2.0,
+            failedCardPresent: true
+        ))
+        XCTAssertFalse(FailedTurnRetryGuard.permitsEmptyChatBindingAfterRetry(
+            retryAttempted: true,
+            remaining: 0.4,
+            failedCardPresent: true
+        ))
+        XCTAssertTrue(FailedTurnRetryGuard.permitsEmptyChatBindingAfterRetry(
+            retryAttempted: true,
+            remaining: 0.4,
+            failedCardPresent: false
+        ))
+        XCTAssertTrue(FailedTurnRetryGuard.permitsEmptyChatBindingAfterRetry(
+            retryAttempted: false,
+            remaining: 0.1,
+            failedCardPresent: true
+        ))
+    }
+
+    func testCaptureChatUUIDHasUserRowFastReturnSkipsRetry() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        try fixture.insertChat(pk: 211, uuid: "c_fast_user", zOpt: 1)
+        let created = Date().timeIntervalSinceReferenceDate
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 1,
+            chatUUID: "c_fast_user",
+            isUser: true,
+            createdTime: created
+        )
+        let store = PersistentChatStore(pathProvider: { fixture.path })
+        let driver = LiveGeminiAXDriver(chatStore: store)
+        let bound = try driver.captureChatUUID(
+            before: before,
+            previousLatest: nil,
+            turnStartedAt: Date(),
+            shouldCancel: { false }
+        )
+        XCTAssertEqual(bound.chatUUID, "c_fast_user")
+        XCTAssertTrue(bound.hasUserRow)
+        XCTAssertFalse(bound.failedTurnRetried)
         XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
     }
 

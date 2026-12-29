@@ -113,15 +113,29 @@ extension LiveGeminiAXDriver {
         previousLatest: String?,
         turnStartedAt: Date,
         shouldCancel: (() -> Bool)? = nil,
-        confirm: SubmitConfirmReason = .unknown
-    ) throws -> (chatUUID: String, hasUserRow: Bool) {
-        let startedAt = CFAbsoluteTimeGetCurrent()
-        let deadline = startedAt + 8
-        var lastSidebarCheck = startedAt
+        confirm: SubmitConfirmReason = .unknown,
+        initialSelection: SidebarSelectionReadResult = .unreadable,
+        allowFailedCardRetry: Bool = true,
+        alreadyRetried: Bool = false,
+        initialDeadlineSeconds: TimeInterval = 8.0
+    ) throws -> (chatUUID: String, hasUserRow: Bool, failedTurnRetried: Bool) {
+        let invocationStarted = CFAbsoluteTimeGetCurrent()
+        var phaseStartedAt = invocationStarted
+        var deadline = phaseStartedAt + initialDeadlineSeconds
+        let wallDeadline = invocationStarted + FailedTurnRetryGuard.captureChatUUIDWallCapSeconds
+        var lastSidebarCheck = phaseStartedAt
         var lastSignInCheck = -Double.infinity
+        var lastFailedCardCheck = -Double.infinity
+        var retryAttempted = alreadyRetried
+        var failedTurnRetried = alreadyRetried
+        var lastFailedCardPresent: Bool?
         let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
 
-        func throwIfCancelled() throws -> (chatUUID: String, hasUserRow: Bool)? {
+        func effectiveDeadline() -> CFAbsoluteTime {
+            min(deadline, wallDeadline)
+        }
+
+        func throwIfCancelled() throws -> (chatUUID: String, hasUserRow: Bool, failedTurnRetried: Bool)? {
             guard shouldCancel?() == true else { return nil }
             if let chosen = selectCapturedChatUUID(
                 before: before,
@@ -133,7 +147,7 @@ extension LiveGeminiAXDriver {
                 performSidebarAX: false,
                 deadline: CFAbsoluteTimeGetCurrent()
             ) {
-                return chosen
+                return (chosen.chatUUID, chosen.hasUserRow, failedTurnRetried)
             }
             throw DriverError(
                 message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
@@ -142,7 +156,7 @@ extension LiveGeminiAXDriver {
         }
 
         func maybeThrowSignedOut(at now: CFAbsoluteTime) throws {
-            let elapsed = now - startedAt
+            let elapsed = now - phaseStartedAt
             guard elapsed >= 2.0, now - lastSignInCheck >= 2.0 else { return }
             lastSignInCheck = now
             guard let signInVisible = boundedSignInVisibleForCaptureTimeout(shouldCancel: shouldCancel),
@@ -172,16 +186,125 @@ extension LiveGeminiAXDriver {
             throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
         }
 
-        while CFAbsoluteTimeGetCurrent() < deadline {
+        func acceptBinding(_ chosen: (chatUUID: String, hasUserRow: Bool), remaining: TimeInterval) -> (chatUUID: String, hasUserRow: Bool, failedTurnRetried: Bool)? {
+            if chosen.hasUserRow {
+                return (chosen.chatUUID, true, failedTurnRetried)
+            }
+            if retryAttempted {
+                guard FailedTurnRetryGuard.permitsEmptyChatBindingAfterRetry(
+                    retryAttempted: true,
+                    remaining: remaining,
+                    failedCardPresent: nil
+                ) else {
+                    return nil
+                }
+                guard let probe = probeFailedTurnRetryCandidateLocked(
+                    before: before,
+                    initialSelection: initialSelection,
+                    minCreatedTimestamp: minCreated,
+                    shouldCancel: shouldCancel
+                ) else {
+                    return nil
+                }
+                lastFailedCardPresent = probe.context.failedCard
+                guard probe.context.failedCard == false else {
+                    return nil
+                }
+                return (chosen.chatUUID, false, failedTurnRetried)
+            }
+            guard allowFailedCardRetry, confirm != .dbUser, confirm != .dbFallback else {
+                return (chosen.chatUUID, false, failedTurnRetried)
+            }
+            if let probe = probeFailedTurnRetryCandidateLocked(
+                before: before,
+                initialSelection: initialSelection,
+                minCreatedTimestamp: minCreated,
+                shouldCancel: shouldCancel
+            ) {
+                lastFailedCardPresent = probe.context.failedCard
+                if let clicked = clickFailedTurnRetryIfEligible(
+                    using: probe,
+                    before: before,
+                    initialSelection: initialSelection,
+                    minCreated: minCreated,
+                    confirm: confirm,
+                    retryAttempted: retryAttempted,
+                    shouldCancel: shouldCancel,
+                    phase: .captureChatUUIDFailedTurn,
+                    elapsedBase: invocationStarted
+                ) {
+                    retryAttempted = true
+                    failedTurnRetried = clicked
+                    lastFailedCardPresent = nil
+                    phaseStartedAt = CFAbsoluteTimeGetCurrent()
+                    deadline = phaseStartedAt + FailedTurnRetryGuard.postRetryDeadlineSeconds
+                    lastFailedCardCheck = -Double.infinity
+                    return nil
+                }
+                if probe.context.failedCard == true {
+                    return nil
+                }
+            }
+            return (chosen.chatUUID, false, failedTurnRetried)
+        }
+
+        while CFAbsoluteTimeGetCurrent() < effectiveDeadline() {
             if let chosen = try throwIfCancelled() { return chosen }
             let gen = eventMonitor.currentGeneration()
             let now = CFAbsoluteTimeGetCurrent()
-            let elapsed = now - startedAt
-            let remaining = deadline - now
+            let elapsed = now - phaseStartedAt
+            let remaining = effectiveDeadline() - now
             try maybeThrowSignedOut(at: now)
-            let allowPriority2 = elapsed >= 0.45
-            let allowPriority2WithoutMessages = remaining <= 0.6
-            let allowSidebarFallback = elapsed >= 0.45 && now - lastSidebarCheck >= 0.25
+            if allowFailedCardRetry,
+               confirm != .dbUser,
+               confirm != .dbFallback,
+               !retryAttempted,
+               elapsed >= 1.0,
+               now - lastFailedCardCheck >= 1.0 {
+                lastFailedCardCheck = now
+                if let probe = probeFailedTurnRetryCandidateLocked(
+                    before: before,
+                    initialSelection: initialSelection,
+                    minCreatedTimestamp: minCreated,
+                    shouldCancel: shouldCancel
+                ) {
+                    lastFailedCardPresent = probe.context.failedCard
+                    if let clicked = clickFailedTurnRetryIfEligible(
+                        using: probe,
+                        before: before,
+                        initialSelection: initialSelection,
+                        minCreated: minCreated,
+                        confirm: confirm,
+                        retryAttempted: retryAttempted,
+                        shouldCancel: shouldCancel,
+                        phase: .captureChatUUIDFailedTurn,
+                        elapsedBase: invocationStarted
+                    ) {
+                        retryAttempted = true
+                        failedTurnRetried = clicked
+                        lastFailedCardPresent = nil
+                        phaseStartedAt = CFAbsoluteTimeGetCurrent()
+                        deadline = phaseStartedAt + FailedTurnRetryGuard.postRetryDeadlineSeconds
+                        lastFailedCardCheck = -Double.infinity
+                        continue
+                    }
+                }
+            }
+            var allowPriority2 = elapsed >= 0.45
+            var allowPriority2WithoutMessages = remaining <= 0.6
+            var allowSidebarFallback = elapsed >= 0.45 && now - lastSidebarCheck >= 0.25
+            if retryAttempted {
+                let permitsEmpty = FailedTurnRetryGuard.permitsEmptyChatBindingAfterRetry(
+                    retryAttempted: true,
+                    remaining: remaining,
+                    failedCardPresent: lastFailedCardPresent
+                )
+                if !permitsEmpty {
+                    allowPriority2 = false
+                    allowPriority2WithoutMessages = false
+                    allowSidebarFallback = false
+                }
+            }
             if allowSidebarFallback {
                 lastSidebarCheck = now
             }
@@ -193,9 +316,11 @@ extension LiveGeminiAXDriver {
                 allowSidebarFallback: allowSidebarFallback,
                 allowAmbiguousFallback: false,
                 performSidebarAX: true,
-                deadline: deadline
+                deadline: effectiveDeadline()
             ) {
-                return chosen
+                if let accepted = acceptBinding(chosen, remaining: remaining) {
+                    return accepted
+                }
             }
             if remaining <= 0 { break }
             eventMonitor.wait(after: gen, timeout: min(0.05, remaining), coalesce: 0.005)
@@ -203,6 +328,8 @@ extension LiveGeminiAXDriver {
         if let chosen = try throwIfCancelled() { return chosen }
         let finalNow = CFAbsoluteTimeGetCurrent()
         try maybeThrowSignedOut(at: finalNow)
+        var cachedFinalProbe: (context: FailedTurnRetryProbeContext, button: AXUIElement?)?
+        var ranFinalProbe = false
         if let chosen = selectCapturedChatUUID(
             before: before,
             minCreatedTimestamp: minCreated,
@@ -211,9 +338,30 @@ extension LiveGeminiAXDriver {
             allowSidebarFallback: true,
             allowAmbiguousFallback: true,
             performSidebarAX: false,
-            deadline: deadline
+            deadline: effectiveDeadline()
         ) {
-            return chosen
+            if chosen.hasUserRow {
+                return (chosen.chatUUID, true, failedTurnRetried)
+            }
+            if lastFailedCardPresent == nil || retryAttempted {
+                cachedFinalProbe = probeFailedTurnRetryCandidateLocked(
+                    before: before,
+                    initialSelection: initialSelection,
+                    minCreatedTimestamp: minCreated,
+                    shouldCancel: shouldCancel
+                )
+                ranFinalProbe = true
+                lastFailedCardPresent = cachedFinalProbe?.context.failedCard
+            }
+            if lastFailedCardPresent != true,
+               FailedTurnRetryGuard.permitsEmptyChatBindingAfterRetry(
+                   retryAttempted: retryAttempted,
+                   remaining: 0,
+                   failedCardPresent: lastFailedCardPresent
+               ),
+               (!retryAttempted || lastFailedCardPresent == false) {
+                return (chosen.chatUUID, false, failedTurnRetried)
+            }
         }
         if let previousLatest,
            before.emptyChatUUIDs.contains(previousLatest) {
@@ -224,12 +372,165 @@ extension LiveGeminiAXDriver {
                 ).contains(where: { $0.chatUUID == previousLatest })
             }) ?? false
             if recentUser {
-                return (previousLatest, true)
+                return (previousLatest, true, failedTurnRetried)
             }
         }
+        if !ranFinalProbe {
+            cachedFinalProbe = probeFailedTurnRetryCandidateLocked(
+                before: before,
+                initialSelection: initialSelection,
+                minCreatedTimestamp: minCreated,
+                shouldCancel: shouldCancel
+            )
+        }
+        try throwCaptureFailedTurnFinalOrMaybeSent(
+            using: cachedFinalProbe,
+            before: before,
+            initialSelection: initialSelection,
+            minCreated: minCreated,
+            confirm: confirm,
+            retryAttempted: retryAttempted,
+            shouldCancel: shouldCancel,
+            startedAt: invocationStarted,
+            phase: .captureChatUUIDTimeout
+        )
+    }
+
+    func clickFailedTurnRetryIfEligible(
+        before: NewChatStoreSnapshot,
+        initialSelection: SidebarSelectionReadResult,
+        minCreated: Double,
+        confirm: SubmitConfirmReason,
+        retryAttempted: Bool,
+        shouldCancel: (() -> Bool)?,
+        phase: SubmitTimeoutPhase,
+        elapsedBase: CFAbsoluteTime
+    ) -> Bool? {
+        if shouldCancel?() == true || isScreenLocked() || isDisplayAsleep() { return nil }
+        guard let probe = probeFailedTurnRetryCandidateLocked(
+            before: before,
+            initialSelection: initialSelection,
+            minCreatedTimestamp: minCreated,
+            shouldCancel: shouldCancel
+        ) else { return nil }
+        return clickFailedTurnRetryIfEligible(
+            using: probe,
+            before: before,
+            initialSelection: initialSelection,
+            minCreated: minCreated,
+            confirm: confirm,
+            retryAttempted: retryAttempted,
+            shouldCancel: shouldCancel,
+            phase: phase,
+            elapsedBase: elapsedBase
+        )
+    }
+
+    func clickFailedTurnRetryIfEligible(
+        using probe: (context: FailedTurnRetryProbeContext, button: AXUIElement?),
+        before: NewChatStoreSnapshot,
+        initialSelection: SidebarSelectionReadResult,
+        minCreated: Double,
+        confirm: SubmitConfirmReason,
+        retryAttempted: Bool,
+        shouldCancel: (() -> Bool)?,
+        phase: SubmitTimeoutPhase,
+        elapsedBase: CFAbsoluteTime
+    ) -> Bool? {
+        if shouldCancel?() == true || isScreenLocked() || isDisplayAsleep() { return nil }
+        let ctx = probe.context
+        let selectionSafe = FailedTurnRetryGuard.selectionSafe(
+            before: before,
+            initialSelection: initialSelection,
+            liveSelection: ctx.liveSelection,
+            selectedChatUUID: ctx.resolvedSelectedChatUUID,
+            nonSpacerRowCount: ctx.nonSpacerRowCount
+        )
+        let eligible = FailedTurnRetryGuard.RetryEligibility(
+            retryAttempted: retryAttempted,
+            confirm: confirm,
+            dbUserDelta: ctx.dbUserDelta,
+            signInVisible: ctx.signInVisible,
+            stopAX: ctx.stopAX,
+            failedCard: ctx.failedCard,
+            tryAgainEnabled: ctx.tryAgainEnabled,
+            selectionSafe: selectionSafe,
+            cancelledOrLocked: false
+        )
+        guard FailedTurnRetryGuard.shouldAttemptRetry(eligible), let button = probe.button else { return nil }
+        var pressErr: Int32 = 0
+        preservingFocus("retryFailedTurn", settleMs: 40) {
+            pressErr = axPress(button, timeout: 0.75).rawValue
+        }
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - elapsedBase) * 1000).rounded())
+        StderrLog.write(
+            "failed_turn_retry phase=\(phase.rawValue) clicked=1 axErr=\(pressErr) elapsedMs=\(elapsedMs) dbUserDelta=\(ctx.dbUserDelta ?? -1) failedCard=1"
+        )
+        return true
+    }
+
+    func throwCaptureFailedTurnFinalOrMaybeSent(
+        before: NewChatStoreSnapshot,
+        initialSelection: SidebarSelectionReadResult,
+        minCreated: Double,
+        confirm: SubmitConfirmReason,
+        retryAttempted: Bool,
+        shouldCancel: (() -> Bool)?,
+        startedAt: CFAbsoluteTime,
+        phase: SubmitTimeoutPhase
+    ) throws -> Never {
+        let probe = probeFailedTurnRetryCandidateLocked(
+            before: before,
+            initialSelection: initialSelection,
+            minCreatedTimestamp: minCreated,
+            shouldCancel: shouldCancel
+        )
+        try throwCaptureFailedTurnFinalOrMaybeSent(
+            using: probe,
+            before: before,
+            initialSelection: initialSelection,
+            minCreated: minCreated,
+            confirm: confirm,
+            retryAttempted: retryAttempted,
+            shouldCancel: shouldCancel,
+            startedAt: startedAt,
+            phase: phase
+        )
+    }
+
+    func throwCaptureFailedTurnFinalOrMaybeSent(
+        using probe: (context: FailedTurnRetryProbeContext, button: AXUIElement?)?,
+        before: NewChatStoreSnapshot,
+        initialSelection: SidebarSelectionReadResult,
+        minCreated: Double,
+        confirm: SubmitConfirmReason,
+        retryAttempted: Bool,
+        shouldCancel: (() -> Bool)?,
+        startedAt: CFAbsoluteTime,
+        phase: SubmitTimeoutPhase
+    ) throws -> Never {
         let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+        let ctx = probe?.context
+        let selectionSafe = ctx.map {
+            FailedTurnRetryGuard.selectionSafe(
+                before: before,
+                initialSelection: initialSelection,
+                liveSelection: $0.liveSelection,
+                selectedChatUUID: $0.resolvedSelectedChatUUID,
+                nonSpacerRowCount: $0.nonSpacerRowCount
+            )
+        } ?? false
+        let definitive = FailedTurnRetryGuard.shouldFailDefinitive(
+            dbUserDelta: ctx?.dbUserDelta,
+            failedCard: ctx?.failedCard,
+            stopAX: ctx?.stopAX,
+            signInVisible: ctx?.signInVisible,
+            selectionSafe: selectionSafe,
+            retryAttempted: retryAttempted
+        )
+        let failedPhase: SubmitTimeoutPhase = phase == .writeSendMaybeSent ? .writeSendFailedTurn : .captureChatUUIDFailedTurn
         recordSubmitTimeoutSnapshot(captureSubmitTimeoutSnapshot(
-            phase: .captureChatUUIDTimeout,
+            phase: definitive ? failedPhase : phase,
             confirm: confirm,
             elapsedMs: elapsedMs,
             before: before,
@@ -237,8 +538,16 @@ extension LiveGeminiAXDriver {
             minCreatedTimestamp: minCreated,
             axErr: 0,
             shouldCancel: shouldCancel,
-            sidebarCandidateIDs: Set()
+            sidebarCandidateIDs: Set(),
+            retryClicked: retryAttempted ? true : false
         ))
+        if definitive {
+            throw DriverError(
+                message: L10n.Errors.renderKind(.failedTurnError(retried: retryAttempted), locale: .en),
+                maybeSent: false,
+                kind: .failedTurnError(retried: retryAttempted)
+            )
+        }
         throw DriverError(
             message: "MAYBE_SENT: No new ZCHATUUID was observed after sending. To avoid duplicate sending, send was not clicked again.",
             maybeSent: true,

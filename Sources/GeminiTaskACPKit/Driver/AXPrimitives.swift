@@ -278,8 +278,8 @@ func axFindAll(
 }
 
 @discardableResult
-func axPress(_ element: AXUIElement) -> AXError {
-    AXUIElementSetMessagingTimeout(element, 1.5)
+func axPress(_ element: AXUIElement, timeout: Float = 1.5) -> AXError {
+    AXUIElementSetMessagingTimeout(element, timeout)
     return AXUIElementPerformAction(element, kAXPressAction as CFString)
 }
 

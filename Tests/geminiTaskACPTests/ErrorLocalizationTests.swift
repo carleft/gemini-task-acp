@@ -27,7 +27,11 @@ final class ErrorLocalizationTests {
             (.dbReplyReadFailed(reason: "decryption failed"), "decryption failed", "DB 回复读取失败: decryption failed"),
             (.dbBaselineInvalid, "DB baseline is invalid", "DB 基线无效"),
             (.imageInputInvalid(detail: "Invalid inline image byte count"), "Invalid inline image byte count", "内联图片字节数无效"),
+            (.failedTurnError(retried: true), "Try again", "重试"),
+            (.failedTurnError(retried: false), "could not be retried", "无法自动点击"),
         ]
+        XCTAssertEqual(RuntimeErrorKind.failedTurnError(retried: true).logToken, "failedTurnError")
+        XCTAssertFalse(GeminiRuntimeDriftHint.isDriftPlausible(kind: .failedTurnError(retried: true), invariantMessage: nil))
         for (kind, enSub, zhSub) in cases {
             let en = L10n.Errors.renderKind(kind, locale: .en)
             let zh = L10n.Errors.renderKind(kind, locale: .zhHans)

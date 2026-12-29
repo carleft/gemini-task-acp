@@ -17,6 +17,7 @@ enum RuntimeErrorKind: Equatable {
     case imageInputInvalid(detail: String)
     case axLockTimeout(seconds: Int)
     case axLockCancelled
+    case failedTurnError(retried: Bool)
 }
 
 extension RuntimeErrorKind {
@@ -39,6 +40,7 @@ extension RuntimeErrorKind {
         case .imageInputInvalid: return "imageInputInvalid"
         case .axLockTimeout: return "axLockTimeout"
         case .axLockCancelled: return "axLockCancelled"
+        case .failedTurnError: return "failedTurnError"
         }
     }
 }
