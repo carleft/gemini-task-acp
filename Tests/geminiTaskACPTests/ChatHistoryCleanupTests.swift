@@ -190,6 +190,16 @@ final class ChatHistoryCleanupTests {
         ))
         let reloaded = SessionStore(directory: dir, environment: [:])
         XCTAssertEqual(Set(reloaded.all().map(\.sessionId)), ["s_unknown_kind", "s_good", "s_new"])
+        // Undecodable row must remain preserved on disk so strict reads stay fail-closed.
+        let rawAfter = (try? String(contentsOf: dir.appendingPathComponent("sessions.json"), encoding: .utf8)) ?? ""
+        XCTAssertTrue(rawAfter.contains("s_bad"), "undecodable entry must be preserved verbatim across writes")
+        var threwStrict = false
+        do {
+            _ = try reloaded.allFreshStrict()
+        } catch {
+            threwStrict = true
+        }
+        XCTAssertTrue(threwStrict, "allFreshStrict must remain fail-closed while undecodable entry is preserved")
     }
 
     // 2c. Two SessionStore instances merge upsert/remove through sessions.lock (flock)
@@ -2307,9 +2317,10 @@ final class ChatHistoryCleanupTests {
             threadId: "thread:delegated-task:delete-missing",
             clientKind: .t3Delegated
         ))
+        let driver = RemovingDeleteDriver(store: store, sessionId: "s_del_miss")
         let transport = RecordingTransport()
         let server = AcpSessionServer(
-            driver: RemovingDeleteDriver(store: store, sessionId: "s_del_miss"),
+            driver: driver,
             sessions: store,
             mock: false,
             transport: transport,
@@ -2455,6 +2466,7 @@ final class ChatHistoryCleanupTests {
         XCTAssertNotNil(closeResp)
         XCTAssertNil(closeResp?["error"])
         XCTAssertNotNil(store.get(sid)?.pendingDeleteAt)
+        XCTAssertEqual(driver.deleteEntered.wait(timeout: .now() + 0.05), .timedOut, "decoupled close must not call deleteConversation inline")
         switch SessionTurnLease.tryAcquire(directory: store.directory, sessionId: sid) {
         case .acquired(let lease):
             lease.release()
@@ -2559,6 +2571,60 @@ final class ChatHistoryCleanupTests {
         XCTAssertNotNil(store.get("s_trans")?.pendingDeleteAt, "transient failure must retain pendingDeleteAt")
         XCTAssertNotNil(store.get("s_dup_del"), "record sharing chatUUID with active sibling must not be deleted")
         XCTAssertNotNil(store.get("s_dup_active"))
+
+        // Transient chatExists error must retain pendingDeleteAt rather than clearing it permanently.
+        let storeErrCode = GCChatsCommand.drainPending(
+            sessions: store,
+            chatExists: { chatUUID in
+                if chatUUID == "chat-trans" {
+                    throw DriverError(message: "cannot open ChatInfo2.store read-only")
+                }
+                return true
+            },
+            deleteChatDetailed: { _, _, _ in
+                XCTFail("must not delete when chatExists throws")
+                return .skipped
+            }
+        )
+        XCTAssertEqual(storeErrCode, 0)
+        XCTAssertNotNil(store.get("s_trans")?.pendingDeleteAt, "chatExists throw must retain pendingDeleteAt")
+
+        // Hidden --drain-pending mode must reject any extra/conflicting flags with exit code 2.
+        XCTAssertEqual(GCChatsCommand.run(["--drain-pending", "--dry-run"]), 2)
+        XCTAssertEqual(GCChatsCommand.run(["--drain-pending", "--bogus"]), 2)
+
+        // When a pending sibling holds an active SessionTurnLease on a shared chatUUID, drainPending must not delete.
+        let sharedDelAt = now - 0.1
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_shared_a", chatUUID: "chat-leased-shared", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 10, updatedAt: now - 10, turnCount: 1,
+            threadId: "thread:delegated-task:shared-a", clientKind: .t3Delegated,
+            closedAt: now - 1, pendingDeleteAt: sharedDelAt
+        ))
+        _ = store.upsert(SessionRecord(
+            sessionId: "s_shared_b", chatUUID: "chat-leased-shared", cwd: "/tmp", mountDir: nil, model: "Neon",
+            title: "", createdAt: now - 10, updatedAt: now - 10, turnCount: 1,
+            threadId: "thread:delegated-task:shared-b", clientKind: .t3Delegated,
+            closedAt: now - 1, pendingDeleteAt: sharedDelAt
+        ))
+        guard case .acquired(let siblingLease) = SessionTurnLease.tryAcquire(directory: store.directory, sessionId: "s_shared_b") else {
+            XCTFail("expected to acquire sibling lease")
+            return
+        }
+        defer { siblingLease.release() }
+        let sharedCode = GCChatsCommand.drainPending(
+            sessions: store,
+            chatExists: { _ in true },
+            deleteChatDetailed: { chatUUID, _, _ in
+                if chatUUID == "chat-leased-shared" {
+                    XCTFail("must not delete shared chat while sibling lease is held")
+                }
+                return .skipped
+            }
+        )
+        XCTAssertEqual(sharedCode, 0)
+        XCTAssertNotNil(store.get("s_shared_a")?.pendingDeleteAt)
+        XCTAssertNotNil(store.get("s_shared_b")?.pendingDeleteAt)
     }
 
     func testDetachedProcessLauncherIsolation() throws {
@@ -2567,7 +2633,7 @@ final class ChatHistoryCleanupTests {
 
         let pid = DetachedProcessLauncher.launchDetached(
             executablePath: "/bin/sh",
-            arguments: ["-c", "sleep 0.4; echo $$; ps -o sid= -p $$ > '\(marker.path)'"]
+            arguments: ["-c", "sleep 0.4; /usr/bin/python3 -c 'import os,sys; open(sys.argv[1], \"w\").write(str(os.getsid(0)))' '\(marker.path)'"]
         )
         guard let childPID = pid else {
             XCTFail("expected valid detached child pid")
@@ -2575,13 +2641,21 @@ final class ChatHistoryCleanupTests {
         }
         let parentSID = getsid(getpid())
         let childSID = getsid(childPID)
+        XCTAssertTrue(childSID > 0, "getsid(childPID) must succeed, got \(childSID)")
         XCTAssertNotEqual(childSID, parentSID, "detached child must run in its own session (POSIX_SPAWN_SETSID)")
 
         let deadline = Date().addingTimeInterval(3.0)
-        while Date() < deadline && !FileManager.default.fileExists(atPath: marker.path) {
+        var recorded = ""
+        while Date() < deadline {
+            if let text = try? String(contentsOf: marker, encoding: .utf8) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if Int32(trimmed) != nil {
+                    recorded = trimmed
+                    break
+                }
+            }
             usleep(25_000)
         }
-        let recorded = (try? String(contentsOf: marker, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        XCTAssertFalse(recorded.isEmpty, "detached child must complete writing marker after launch")
+        XCTAssertEqual(Int32(recorded), childSID, "marker must record the detached child's own session id, got '\(recorded)'")
     }
 }

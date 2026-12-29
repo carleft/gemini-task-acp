@@ -198,6 +198,8 @@ final class SessionStore {
     private var sessions: [String: SessionRecord] = [:]
     private var lastLoadedState: DiskState?
     private var lastParseFailureFingerprint: FileFingerprint?
+    private var lastReloadHadCorruptEntry = false
+    private var preservedCorruptRawObjects: [Any] = []
 
     private var sessionsURL: URL { directory.appendingPathComponent("sessions.json") }
     private var lockURL: URL { directory.appendingPathComponent("sessions.lock") }
@@ -264,6 +266,19 @@ final class SessionStore {
         lock.lock()
         defer { lock.unlock() }
         guard reloadFromDisk() else {
+            throw SessionStoreReadError.unreadable
+        }
+        return sessions.values.sorted { lhs, rhs in
+            if lhs.updatedAt == rhs.updatedAt { return lhs.sessionId < rhs.sessionId }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
+    /// Reloads from disk and returns all rows only when the store read succeeds with zero skipped corrupt rows.
+    func allFreshStrict() throws -> [SessionRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard reloadFromDisk(), !lastReloadHadCorruptEntry else {
             throw SessionStoreReadError.unreadable
         }
         return sessions.values.sorted { lhs, rhs in
@@ -385,8 +400,10 @@ final class SessionStore {
             let err = errno
             if err == ENOENT || err == ENOTDIR {
                 sessions = [:]
+                preservedCorruptRawObjects = []
                 lastLoadedState = .missing
                 lastParseFailureFingerprint = nil
+                lastReloadHadCorruptEntry = false
                 return true
             }
             return false
@@ -426,15 +443,26 @@ final class SessionStore {
             return false
         }
         var loaded: [String: SessionRecord] = [:]
+        var preservedRaw: [Any] = []
+        var hadCorruptEntry = false
         let decoder = JSONDecoder()
         for object in array {
             guard let recordData = try? JSONSerialization.data(withJSONObject: object),
                   let record = try? decoder.decode(SessionRecord.self, from: recordData) else {
+                hadCorruptEntry = true
+                preservedRaw.append(object)
+                continue
+            }
+            if loaded[record.sessionId] != nil {
+                hadCorruptEntry = true
+                preservedRaw.append(object)
                 continue
             }
             loaded[record.sessionId] = record
         }
         sessions = loaded
+        preservedCorruptRawObjects = preservedRaw
+        lastReloadHadCorruptEntry = hadCorruptEntry
         lastParseFailureFingerprint = nil
         lastLoadedState = mutatedInPlace ? nil : .present(fp)
         return true
@@ -477,7 +505,20 @@ final class SessionStore {
     @discardableResult
     private func saveLocked() -> Bool {
         let records = sessions.values.sorted { $0.sessionId < $1.sessionId }
-        guard let data = try? JSONEncoder().encode(records) else { return false }
+        guard let encoded = try? JSONEncoder().encode(records) else { return false }
+        let data: Data
+        if preservedCorruptRawObjects.isEmpty {
+            data = encoded
+        } else {
+            guard var array = (try? JSONSerialization.jsonObject(with: encoded)) as? [Any] else {
+                return false
+            }
+            array.append(contentsOf: preservedCorruptRawObjects)
+            guard let merged = try? JSONSerialization.data(withJSONObject: array) else {
+                return false
+            }
+            data = merged
+        }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {

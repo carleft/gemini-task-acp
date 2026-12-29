@@ -42,6 +42,7 @@ final class AXProcessLock {
 
     private static let inProcessCondition = NSCondition()
     private static var heldPaths: Set<String> = []
+    private static var inProcessActiveTicketNames: Set<String> = []
     private static var nextTicketSeq: UInt64 = 0
 
     final class LockGuard {
@@ -135,7 +136,9 @@ final class AXProcessLock {
 
         var st = stat()
         let statResult = fstat(fd, &st)
-        guard statResult == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        guard statResult == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid() else {
             let err = statResult == 0 ? EINVAL : errno
             close(fd)
             StderrLog.write("ax_lock_invalid_file op=\(op) errno=\(err)")
@@ -143,29 +146,35 @@ final class AXProcessLock {
         }
 
         // Uncontended fast path: avoid ticket file I/O when no queue tickets exist and both
-        // the in-process slot and kernel flock are immediately free.
+        // the in-process slot and kernel flock are immediately free. Re-check queue emptiness
+        // after claiming the in-process slot so a .low caller cannot barge ahead of an in-flight
+        // .high ticket creation (.tmp or .ticket).
         if isQueueEmpty(), Self.tryClaimInProcessSlot(pathKey: pathKey) {
-            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
-                writeDiagnosticPayload(fd: fd, op: op)
-                let waitedMs = max(0, Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded()))
-                if waitedMs > 0 {
-                    StderrLog.write("ax_lock_acquired op=\(op) prio=\(priority.rawValue) waitedMs=\(waitedMs)")
+            if isQueueEmpty() {
+                if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                    writeDiagnosticPayload(fd: fd, op: op)
+                    let waitedMs = max(0, Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded()))
+                    if waitedMs > 0 {
+                        StderrLog.write("ax_lock_acquired op=\(op) prio=\(priority.rawValue) waitedMs=\(waitedMs)")
+                    }
+                    return .acquired(LockGuard(fd: fd, pathKey: pathKey), waitedMs: waitedMs)
                 }
-                return .acquired(LockGuard(fd: fd, pathKey: pathKey), waitedMs: waitedMs)
-            }
-            let err = errno
-            Self.releaseInProcessSlot(pathKey: pathKey)
-            if err != EINTR && err != EWOULDBLOCK && err != EAGAIN {
-                close(fd)
-                StderrLog.write("ax_lock_open_or_flock_failed op=\(op) errno=\(err)")
-                return .failed(errno: err)
+                let err = errno
+                Self.releaseInProcessSlot(pathKey: pathKey)
+                if err != EINTR && err != EWOULDBLOCK && err != EAGAIN {
+                    close(fd)
+                    StderrLog.write("ax_lock_open_or_flock_failed op=\(op) errno=\(err)")
+                    return .failed(errno: err)
+                }
+            } else {
+                Self.releaseInProcessSlot(pathKey: pathKey)
             }
         }
 
         var ticket = createTicket(op: op, priority: priority)
         defer {
             if let remainingTicket = ticket {
-                removeTicket(at: remainingTicket.path)
+                removeTicket(remainingTicket)
             }
         }
 
@@ -178,12 +187,27 @@ final class AXProcessLock {
 
             let isHead: Bool
             if let activeTicket = ticket {
-                let live = listLiveTickets(nowNs: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))
-                isHead = live.isEmpty
-                    || live[0].name == activeTicket.name
-                    || !live.contains(where: { $0.name == activeTicket.name })
+                if let live = listLiveTicketsChecked(nowNs: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) {
+                    if !live.contains(where: { $0.name == activeTicket.name }) {
+                        // Own ticket was reaped (e.g. TTL expiry) or disappeared: re-enqueue at the tail
+                        // so a stalled .low waiter never jumps ahead of queued .high waiters.
+                        removeTicket(activeTicket)
+                        ticket = createTicket(op: op, priority: priority)
+                        isHead = false
+                    } else {
+                        isHead = live.isEmpty || live[0].name == activeTicket.name
+                    }
+                } else {
+                    isHead = (priority == .high)
+                }
             } else {
-                isHead = true
+                // Retry ticket creation if previously unavailable; never let .low silently bypass.
+                if let recreated = createTicket(op: op, priority: priority) {
+                    ticket = recreated
+                    isHead = false
+                } else {
+                    isHead = (priority == .high)
+                }
             }
 
             if isHead, Self.tryClaimInProcessSlot(pathKey: pathKey) {
@@ -191,7 +215,7 @@ final class AXProcessLock {
                     // Drop our ticket immediately once the kernel flock is held so the
                     // next waiter advances cleanly the moment we release (or get killed).
                     if let activeTicket = ticket {
-                        removeTicket(at: activeTicket.path)
+                        removeTicket(activeTicket)
                         ticket = nil
                     }
                     writeDiagnosticPayload(fd: fd, op: op)
@@ -231,10 +255,16 @@ final class AXProcessLock {
         }
     }
 
-    /// Non-blocking check for whether any live high-priority (`.high`) waiter is queued.
-    /// Does not create directories or acquire any lock.
+    /// Non-blocking, side-effect-free check for whether any external live high-priority (`.high`)
+    /// waiter is queued. Does not create directories, reap tickets, or acquire any lock.
     func hasPendingHighPriorityTicket() -> Bool {
-        let live = listLiveTickets(nowNs: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))
+        guard let live = listLiveTicketsChecked(
+            nowNs: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW),
+            reap: false,
+            excludeSelfPID: true
+        ) else {
+            return false
+        }
         return live.contains(where: { $0.priority == .high })
     }
 
@@ -376,21 +406,38 @@ final class AXProcessLock {
     }
 
     private func isQueueEmpty() -> Bool {
-        guard let dir = opendir(queueURL.path) else {
-            return true
+        var lst = stat()
+        if lstat(queueURL.path, &lst) != 0 {
+            return errno == ENOENT
+        }
+        guard let fd = BridgeLogStore.openSecureDirectoryFD(
+            queueURL.path,
+            enforceLeafMode0700: true,
+            createMissing: false,
+            fchmodIfNeeded: false
+        ) else {
+            return false
+        }
+        guard let dir = fdopendir(fd) else {
+            close(fd)
+            return false
         }
         defer { closedir(dir) }
-        while let entry = readdir(dir) {
+        while true {
+            errno = 0
+            guard let entry = readdir(dir) else {
+                return errno == 0
+            }
             let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) {
                     String(cString: $0)
                 }
             }
-            if !name.hasPrefix(".") && name.hasSuffix(".ticket") {
+            if (!name.hasPrefix(".") && name.hasSuffix(".ticket"))
+                || (name.hasPrefix(".") && name.contains(".ticket.") && name.hasSuffix(".tmp")) {
                 return false
             }
         }
-        return true
     }
 
     private func ensureQueueDirectory() -> Bool {
@@ -417,9 +464,10 @@ final class AXProcessLock {
         let seq = Self.allocateTicketSeq()
         let name = String(format: "%d_%019llu_%d_%06llu.ticket", priority.rawValue, nowNs, pid, seq)
         let finalPath = queueURL.appendingPathComponent(name).path
-        let tmpPath = queueURL.appendingPathComponent(".\(name).\(pid).tmp").path
 
-        let fd = open(tmpPath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        // Publish directly to the final ticket name (ordering depends only on the filename)
+        // so there is no .tmp -> rename invisibility window for concurrent waiters.
+        let fd = open(finalPath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
         guard fd >= 0 else {
             StderrLog.write("ax_lock_ticket_create_failed op=\(op) errno=\(errno)")
             return nil
@@ -433,47 +481,106 @@ final class AXProcessLock {
         }
         close(fd)
 
-        if rename(tmpPath, finalPath) != 0 {
-            _ = unlink(tmpPath)
-            StderrLog.write("ax_lock_ticket_rename_failed op=\(op) errno=\(errno)")
-            return nil
-        }
+        Self.inProcessCondition.lock()
+        Self.inProcessActiveTicketNames.insert(name)
+        Self.inProcessCondition.unlock()
         return TicketHandle(name: name, path: finalPath)
     }
 
-    private func removeTicket(at path: String) {
-        _ = unlink(path)
+    private func removeTicket(_ ticket: TicketHandle) {
+        _ = unlink(ticket.path)
+        Self.inProcessCondition.lock()
+        Self.inProcessActiveTicketNames.remove(ticket.name)
+        Self.inProcessCondition.unlock()
     }
 
-    private func listLiveTickets(nowNs: UInt64) -> [TicketEntry] {
-        let dirPath = queueURL.path
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dirPath) else {
-            return []
+    private func listLiveTicketsChecked(
+        nowNs: UInt64,
+        reap: Bool = true,
+        excludeSelfPID: Bool = false
+    ) -> [TicketEntry]? {
+        var lst = stat()
+        if lstat(queueURL.path, &lst) != 0 {
+            return errno == ENOENT ? [] : nil
+        }
+        guard let fd = BridgeLogStore.openSecureDirectoryFD(
+            queueURL.path,
+            enforceLeafMode0700: true,
+            createMissing: false,
+            fchmodIfNeeded: reap
+        ) else {
+            return nil
+        }
+        guard let dir = fdopendir(fd) else {
+            close(fd)
+            return nil
+        }
+        defer { closedir(dir) }
+        var entries: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(dir) else {
+                if errno != 0 { return nil }
+                break
+            }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name != "." && name != ".." {
+                entries.append(name)
+            }
         }
         let myPID = getpid()
+        Self.inProcessCondition.lock()
+        let activeOwnTickets = Self.inProcessActiveTicketNames
+        Self.inProcessCondition.unlock()
         let nowWall = Date().timeIntervalSince1970
         let maxAgeNs = UInt64(Self.maxTicketAgeSeconds * 1_000_000_000)
         var live: [TicketEntry] = []
         for name in entries {
             let path = queueURL.appendingPathComponent(name).path
             if name.hasPrefix(".") && name.contains(".ticket.") && name.hasSuffix(".tmp") {
-                Self.reapOrphanTempTicketIfNeeded(name: name, path: path, myPID: myPID, nowWall: nowWall)
+                if reap {
+                    if Self.reapOrphanTempTicketIfNeeded(name: name, path: path, myPID: myPID, nowWall: nowWall) {
+                        continue
+                    }
+                }
+                if let parsedTmp = Self.parseTempTicket(from: name) {
+                    if parsedTmp.pid == myPID && excludeSelfPID {
+                        continue
+                    }
+                    var st = stat()
+                    guard lstat(path, &st) == 0 else { continue }
+                    let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+                    let isLiveTmp = parsedTmp.pid == myPID
+                        ? (nowWall - mtime < Self.orphanTempAgeSeconds)
+                        : (Self.isValidLiveWaiterPID(parsedTmp.pid, ticketMtime: mtime) && (nowWall - mtime < Self.orphanTempAgeSeconds))
+                    if isLiveTmp {
+                        live.append(TicketEntry(name: parsedTmp.canonicalName, path: path, priority: parsedTmp.priority, pid: parsedTmp.pid))
+                    }
+                }
                 continue
             }
             guard !name.hasPrefix("."), name.hasSuffix(".ticket"),
                   let parsed = Self.parseTicket(from: name) else { continue }
-            if parsed.pid != myPID {
+            if parsed.pid == myPID && excludeSelfPID {
+                continue
+            }
+            let isActiveOwnWaiter = (parsed.pid == myPID && activeOwnTickets.contains(name))
+            if !isActiveOwnWaiter {
                 var st = stat()
                 guard lstat(path, &st) == 0 else { continue }
                 let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
-                if !Self.isValidLiveWaiterPID(parsed.pid, ticketMtime: mtime) {
-                    _ = unlink(path)
+                if parsed.pid != myPID && !Self.isValidLiveWaiterPID(parsed.pid, ticketMtime: mtime) {
+                    if reap { _ = unlink(path) }
                     continue
                 }
                 let monotonicExpired = nowNs >= parsed.monotonicNs && (nowNs - parsed.monotonicNs) >= maxAgeNs
                 let wallExpired = (nowWall - mtime) >= Self.maxTicketAgeSeconds
                 if monotonicExpired || wallExpired {
-                    _ = unlink(path)
+                    if reap { _ = unlink(path) }
                     continue
                 }
             }
@@ -483,20 +590,33 @@ final class AXProcessLock {
         return live
     }
 
-    private static func reapOrphanTempTicketIfNeeded(name: String, path: String, myPID: pid_t, nowWall: TimeInterval) {
+    @discardableResult
+    private static func reapOrphanTempTicketIfNeeded(name: String, path: String, myPID: pid_t, nowWall: TimeInterval) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return true }
+        let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
         let stem = name.dropFirst().dropLast(".tmp".count)
         if let lastDot = stem.lastIndex(of: "."),
            let pidVal = Int32(stem[stem.index(after: lastDot)...]),
-           pidVal > 0, pidVal != myPID, kill(pidVal, 0) != 0 {
+           pidVal > 0, pidVal != myPID,
+           !isValidLiveWaiterPID(pidVal, ticketMtime: mtime) {
             _ = unlink(path)
-            return
+            return true
         }
-        var st = stat()
-        guard lstat(path, &st) == 0 else { return }
-        let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
         if nowWall - mtime >= orphanTempAgeSeconds {
             _ = unlink(path)
+            return true
         }
+        return false
+    }
+
+    private static func parseTempTicket(from name: String) -> (canonicalName: String, priority: AXLockPriority, pid: pid_t)? {
+        guard name.hasPrefix("."), name.hasSuffix(".tmp") else { return nil }
+        let stem = name.dropFirst().dropLast(".tmp".count)
+        guard let lastDot = stem.lastIndex(of: ".") else { return nil }
+        let canonical = String(stem[..<lastDot])
+        guard let parsed = parseTicket(from: canonical) else { return nil }
+        return (canonical, parsed.priority, parsed.pid)
     }
 
     static func parseTicketPID(from name: String) -> pid_t? {

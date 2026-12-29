@@ -243,7 +243,7 @@ final class LiveGeminiAXDriver: AgentDriver {
                         actionSemantics: semantics
                     )
                 }
-                return resolveToolImpl(chatUUID: chatUUID, allow: allow, expected: expected)
+                return resolveToolImpl(chatUUID: chatUUID, allow: allow, expected: expected, shouldCancel: shouldCancel)
             }
         } catch let error as DriverError {
             let reason: String

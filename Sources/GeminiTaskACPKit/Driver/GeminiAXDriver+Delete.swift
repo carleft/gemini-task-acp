@@ -94,36 +94,37 @@ extension LiveGeminiAXDriver {
             pendingDeleteBatchSidebarWasCollapsed = false
             return out
         }
-        if state.collapseSidebar {
-            let restoreTimeout = min(1.5, RuntimeConfig.axLockTimeout())
-            _ = tryWithAXLock(op: "deleteBatchRestoreSidebar", timeout: restoreTimeout, priority: .low) {
-                guard let context = try? requireApp() else { return }
-                let search = ScrollSearch(
-                    item: nil,
-                    scrolled: false,
-                    before: nil,
-                    sidebarWasCollapsed: true
-                )
-                restoreSidebarIfNeeded(application: context.application, search: search)
-            }
+        guard state.collapseSidebar || (state.geminiPID != 0 && state.snapshot != nil) else {
+            return
         }
-        if state.geminiPID != 0,
-           let snapshot = state.snapshot,
-           FocusGuard.shared.frontmostPID() == state.geminiPID {
-            FocusGuard.shared.restoreIfGeminiStoleFocus(
-                geminiPID: state.geminiPID,
-                snapshot: snapshot,
-                label: "deleteBatch.finish"
-            )
-            // Single watchMs pass at batch end rather than after every individual delete.
-            usleep(60_000)
-            if FocusGuard.shared.frontmostPID() == state.geminiPID {
+        let restoreTimeout = min(1.5, RuntimeConfig.axLockTimeout())
+        var sidebarRestored = !state.collapseSidebar
+        let ranUnderLock: Void? = tryWithAXLock(op: "deleteBatchRestore", timeout: restoreTimeout, priority: .low) {
+            if state.collapseSidebar {
+                if let context = try? requireApp() {
+                    let search = ScrollSearch(
+                        item: nil,
+                        scrolled: false,
+                        before: nil,
+                        sidebarWasCollapsed: true
+                    )
+                    restoreSidebarIfNeeded(application: context.application, search: search)
+                    sidebarRestored = true
+                }
+            }
+            if state.geminiPID != 0,
+               let snapshot = state.snapshot,
+               FocusGuard.shared.frontmostPID() == state.geminiPID {
                 FocusGuard.shared.restoreIfGeminiStoleFocus(
                     geminiPID: state.geminiPID,
                     snapshot: snapshot,
-                    label: "deleteBatch.finish.settle"
+                    label: "deleteBatch.finish"
                 )
             }
+        }
+        if !sidebarRestored {
+            sync { pendingDeleteBatchSidebarWasCollapsed = true }
+            StderrLog.write("deleteBatchRestoreSidebar deferred (\(ranUnderLock == nil ? "ax_lock_timeout" : "app_unavailable"))")
         }
     }
 
@@ -163,13 +164,10 @@ extension LiveGeminiAXDriver {
             Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
         }
         func classifyFailure(_ reason: String) -> DeleteConversationOutcome {
-            if reason == "ax_lock_timeout"
-                || reason == "show_menu_in_flight"
-                || reason == "db_verify_timeout"
-                || reason.hasPrefix("deadline_exceeded") {
-                return .transientFailure(reason: reason)
+            if reason == "sidebar_row_not_found" {
+                return .permanentFailure(reason: reason)
             }
-            return .permanentFailure(reason: reason)
+            return .transientFailure(reason: reason)
         }
 
         if shouldProceed?() == false {
@@ -179,10 +177,10 @@ extension LiveGeminiAXDriver {
         var candidateIDs = sync { locateCandidateIDs(chatUUID) }
 
         // Fail fast when the read-only store is unavailable: never run a destructive AX delete
-        // while the DB state is unknown.
+        // while the DB state is unknown. Retain pendingDeleteAt so a later sweep retries.
         guard let initiallyExists = sync({ readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) }) else {
             StderrLog.write("delete_chat chat=\(chatUUID) result=store_unavailable ms=\(elapsedMs())")
-            return .permanentFailure(reason: "store_unavailable")
+            return .transientFailure(reason: "store_unavailable")
         }
         if !initiallyExists {
             releaseSession(chatUUID: chatUUID)
@@ -205,23 +203,8 @@ extension LiveGeminiAXDriver {
         func attemptMode() -> String {
             usedActivation ? "activated" : "background"
         }
-        let focusGeminiPID: pid_t = sync {
-            cache.pid != 0
-                ? cache.pid
-                : (GeminiAX.runningApplication()?.processIdentifier ?? 0)
-        }
-        let focusSnapshot: FocusSnapshot? = sync {
-            if deferRestore, let existing = pendingDeleteBatchFocusSnapshot {
-                return existing
-            }
-            guard focusGeminiPID != 0 else { return nil }
-            let captured = FocusGuard.shared.captureSnapshot(geminiPID: focusGeminiPID)
-            if deferRestore {
-                pendingDeleteBatchFocusSnapshot = captured
-                pendingDeleteBatchGeminiPID = focusGeminiPID
-            }
-            return captured
-        }
+        var focusGeminiPID: pid_t = 0
+        var focusSnapshot: FocusSnapshot? = nil
         var loggedRestoreDiagnostic = false
         func restoreFocusIfGeminiFrontmost(_ label: String) {
             guard let snapshot = focusSnapshot else {
@@ -264,8 +247,26 @@ extension LiveGeminiAXDriver {
             }
             // Self-heal any orphaned "Delete this chat?" sheet left behind by a crashed/killed bridge.
             dismissOrphanedDeleteSheetIfPresent(in: context.window)
-            if let existsUnderLock = readOnlyChatExists(chatUUID, candidateIDs: candidateIDs), !existsUnderLock {
+            switch readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) {
+            case .none:
+                return .failed("store_unavailable")
+            case .some(false):
                 return .alreadyDeleted
+            case .some(true):
+                break
+            }
+            focusGeminiPID = context.app.processIdentifier
+            if deferRestore {
+                if let existing = pendingDeleteBatchFocusSnapshot {
+                    focusSnapshot = existing
+                } else {
+                    let captured = FocusGuard.shared.captureSnapshot(geminiPID: focusGeminiPID)
+                    focusSnapshot = captured
+                    pendingDeleteBatchFocusSnapshot = captured
+                    pendingDeleteBatchGeminiPID = focusGeminiPID
+                }
+            } else {
+                focusSnapshot = FocusGuard.shared.captureSnapshot(geminiPID: focusGeminiPID)
             }
             let search = findConversation(
                 chatUUID,
@@ -290,8 +291,13 @@ extension LiveGeminiAXDriver {
                 restoreSidebarOnce()
             }
             guard let rowButton = search.item else {
-                if let exists = readOnlyChatExists(chatUUID, candidateIDs: candidateIDs), !exists {
+                switch readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) {
+                case .none:
+                    return .failed("store_unavailable")
+                case .some(false):
                     return .alreadyDeleted
+                case .some(true):
+                    break
                 }
                 if remaining() <= 0 {
                     return .failed("deadline_exceeded")
@@ -382,17 +388,11 @@ extension LiveGeminiAXDriver {
             break
         }
 
-        if !deferRestore {
-            restoreFocusIfGeminiFrontmost("deleteConversation.verify")
-        }
-
         // Poll read-only ChatInfo2.store within the shared deadline until the row disappears (lock-free).
+        // Focus restoration already ran inside the AX lock via `preservingFocus`; never mutate focus lock-free.
         sync { ensureWALWatch() }
         let verifyDeadline = CFAbsoluteTimeGetCurrent() + remaining()
         while true {
-            if !deferRestore {
-                restoreFocusIfGeminiFrontmost("deleteConversation.verify")
-            }
             if let exists = sync({ readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) }), !exists {
                 releaseSession(chatUUID: chatUUID)
                 sync { cache.clearConversationRefs() }

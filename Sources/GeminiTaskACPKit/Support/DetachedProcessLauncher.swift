@@ -6,6 +6,9 @@ import MachO
 /// `Darwin.posix_spawn` so they never inherit parent RPC stdio pipes, never hold open stale
 /// locks/DB descriptors, and run in their own session (`POSIX_SPAWN_SETSID`).
 enum DetachedProcessLauncher {
+    private static let reaperLock = NSLock()
+    private static var activeReapers: [UUID: DispatchSourceProcess] = [:]
+
     static func currentExecutablePath() -> String? {
         var size: UInt32 = 0
         _ = _NSGetExecutablePath(nil, &size)
@@ -44,49 +47,72 @@ enum DetachedProcessLauncher {
         extraEnvironment: [String: String] = [:]
     ) -> pid_t? {
         var fileActions: posix_spawn_file_actions_t? = nil
-        guard posix_spawn_file_actions_init(&fileActions) == 0 else {
-            StderrLog.write("detached_launch: posix_spawn_file_actions_init failed errno=\(errno)")
+        let faInitRC = posix_spawn_file_actions_init(&fileActions)
+        guard faInitRC == 0 else {
+            StderrLog.write("detached_launch: posix_spawn_file_actions_init failed rc=\(faInitRC)")
             return nil
         }
         defer { posix_spawn_file_actions_destroy(&fileActions) }
 
-        _ = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
-        _ = posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
-        _ = posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+        for (targetFD, mode) in [(STDIN_FILENO, O_RDONLY), (STDOUT_FILENO, O_WRONLY), (STDERR_FILENO, O_WRONLY)] {
+            let addRC = posix_spawn_file_actions_addopen(&fileActions, targetFD, "/dev/null", mode, 0)
+            guard addRC == 0 else {
+                StderrLog.write("detached_launch: addopen fd=\(targetFD) failed rc=\(addRC)")
+                return nil
+            }
+        }
 
         var attr: posix_spawnattr_t? = nil
-        guard posix_spawnattr_init(&attr) == 0 else {
-            StderrLog.write("detached_launch: posix_spawnattr_init failed errno=\(errno)")
+        let attrInitRC = posix_spawnattr_init(&attr)
+        guard attrInitRC == 0 else {
+            StderrLog.write("detached_launch: posix_spawnattr_init failed rc=\(attrInitRC)")
             return nil
         }
         defer { posix_spawnattr_destroy(&attr) }
 
         let flags = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT)
-        guard posix_spawnattr_setflags(&attr, flags) == 0 else {
-            StderrLog.write("detached_launch: posix_spawnattr_setflags failed errno=\(errno)")
+        let setFlagsRC = posix_spawnattr_setflags(&attr, flags)
+        guard setFlagsRC == 0 else {
+            StderrLog.write("detached_launch: posix_spawnattr_setflags failed rc=\(setFlagsRC)")
             return nil
         }
 
         let argvStrings = [executablePath] + arguments
-        var argv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
-        argv.append(nil)
+        var argv: [UnsafeMutablePointer<CChar>?] = []
+        argv.reserveCapacity(argvStrings.count + 1)
         defer {
             for ptr in argv {
                 if let ptr { free(ptr) }
             }
         }
+        for s in argvStrings {
+            guard let dup = strdup(s) else {
+                StderrLog.write("detached_launch: strdup argv failed")
+                return nil
+            }
+            argv.append(dup)
+        }
+        argv.append(nil)
 
         var mergedEnv = ProcessInfo.processInfo.environment
         for (key, value) in extraEnvironment {
             mergedEnv[key] = value
         }
-        var envp: [UnsafeMutablePointer<CChar>?] = mergedEnv.map { strdup("\($0.key)=\($0.value)") }
-        envp.append(nil)
+        var envp: [UnsafeMutablePointer<CChar>?] = []
+        envp.reserveCapacity(mergedEnv.count + 1)
         defer {
             for ptr in envp {
                 if let ptr { free(ptr) }
             }
         }
+        for (key, value) in mergedEnv {
+            guard let dup = strdup("\(key)=\(value)") else {
+                StderrLog.write("detached_launch: strdup envp failed")
+                return nil
+            }
+            envp.append(dup)
+        }
+        envp.append(nil)
 
         var childPID: pid_t = 0
         let spawnStatus = posix_spawn(&childPID, executablePath, &fileActions, &attr, &argv, &envp)
@@ -95,10 +121,49 @@ enum DetachedProcessLauncher {
             return nil
         }
 
-        // Reap asynchronously if parent outlives the child so long-lived sessions leave no zombies.
-        DispatchQueue.global(qos: .background).async {
+        // Reap through a single serial queue so the event handler and post-resume check share one state.
+        let token = UUID()
+        let reaperQueue = DispatchQueue(label: "gemini-task-acp.detached-reaper.\(childPID)")
+        let source = DispatchSource.makeProcessSource(
+            identifier: childPID,
+            eventMask: .exit,
+            queue: reaperQueue
+        )
+        var completed = false
+        let tryReap: (_ block: Bool) -> Void = { block in
+            guard !completed else { return }
+            let options: Int32 = block ? 0 : WNOHANG
             var status: Int32 = 0
-            while waitpid(childPID, &status, 0) < 0 && errno == EINTR {}
+            while true {
+                let reaped = waitpid(childPID, &status, options)
+                if reaped == childPID || (reaped < 0 && errno == ECHILD) {
+                    completed = true
+                    source.cancel()
+                    return
+                }
+                if reaped < 0 && errno == EINTR {
+                    continue
+                }
+                if reaped < 0 {
+                    StderrLog.write("detached_launch: waitpid failed pid=\(childPID) errno=\(errno)")
+                }
+                return
+            }
+        }
+        source.setEventHandler {
+            tryReap(true)
+        }
+        source.setCancelHandler {
+            reaperLock.lock()
+            activeReapers.removeValue(forKey: token)
+            reaperLock.unlock()
+        }
+        reaperLock.lock()
+        activeReapers[token] = source
+        reaperLock.unlock()
+        source.resume()
+        reaperQueue.async {
+            tryReap(false)
         }
         return childPID
     }

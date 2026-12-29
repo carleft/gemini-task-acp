@@ -1044,7 +1044,7 @@ extension AXProcessLockTests {
         // Use a live child process PID (not our own) as an earlier waiter.
         let waiterProc = Process()
         waiterProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        waiterProc.arguments = ["5"]
+        waiterProc.arguments = ["30"]
         try waiterProc.run()
         defer {
             if waiterProc.isRunning { waiterProc.terminate() }
@@ -1076,6 +1076,20 @@ extension AXProcessLockTests {
         default:
             XCTAssertTrue(false, "Expected high-priority waiter to jump ahead of low-priority ticket, got \(highResult)")
         }
+
+        // Verify hasPendingHighPriorityTicket() ignores self-PID high tickets and does not reap files.
+        let selfHigh = queueDir.appendingPathComponent(
+            String(format: "%d_%019llu_%d_%06llu.ticket", AXLockPriority.high.rawValue, nowNs, getpid(), 99)
+        )
+        try "pid=\(getpid()) op=self_high\n".write(to: selfHigh, atomically: true, encoding: .utf8)
+        let deadTicket = queueDir.appendingPathComponent(
+            String(format: "%d_%019llu_%d_%06llu.ticket", AXLockPriority.high.rawValue, nowNs, 999_999, 98)
+        )
+        try "pid=999999 op=dead\n".write(to: deadTicket, atomically: true, encoding: .utf8)
+        XCTAssertFalse(lock.hasPendingHighPriorityTicket(), "read-only probe must ignore self-PID and dead tickets")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: deadTicket.path), "read-only probe must not unlink dead tickets")
+        try? FileManager.default.removeItem(at: selfHigh)
+        try? FileManager.default.removeItem(at: deadTicket)
 
         // Existing external low ticket must still be intact; our own tickets must be cleaned up.
         let remaining = (try? FileManager.default.contentsOfDirectory(atPath: queueDir.path)) ?? []
@@ -1129,29 +1143,55 @@ extension AXProcessLockTests {
         // Max-age safety ceiling reaps even a live waiter whose ticket is stale.
         let liveWaiter = Process()
         liveWaiter.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        liveWaiter.arguments = ["5"]
+        liveWaiter.arguments = ["30"]
         try liveWaiter.run()
         defer {
             if liveWaiter.isRunning { liveWaiter.terminate() }
             liveWaiter.waitUntilExit()
         }
+        // Verify monotonic TTL ceiling reaps even a live waiter (and a stray non-active own-PID ticket)
+        // with a fresh mtime (falls back to wall-clock aging only if the host booted <180s ago).
+        let ttlNs = UInt64((AXProcessLock.maxTicketAgeSeconds + 10) * 1_000_000_000)
+        let canTestMonotonicTTL = nowNs > ttlNs
+        let expiredMonotonicNs = canTestMonotonicTTL ? nowNs - ttlNs : 0
         let expiredTicket = queueDir.appendingPathComponent(
-            String(format: "%d_%019llu_%d_%06llu.ticket", AXLockPriority.high.rawValue, nowNs, liveWaiter.processIdentifier, 2)
+            String(format: "%d_%019llu_%d_%06llu.ticket", AXLockPriority.high.rawValue, expiredMonotonicNs, liveWaiter.processIdentifier, 2)
         )
         try "pid=\(liveWaiter.processIdentifier) op=expired\n".write(to: expiredTicket, atomically: true, encoding: .utf8)
-        let expiredDate = Date(timeIntervalSinceNow: -(AXProcessLock.maxTicketAgeSeconds + 5))
-        try FileManager.default.setAttributes([.modificationDate: expiredDate], ofItemAtPath: expiredTicket.path)
+        let strayOwnTicket = queueDir.appendingPathComponent(
+            String(format: "%d_%019llu_%d_%06llu.ticket", AXLockPriority.high.rawValue, expiredMonotonicNs, getpid(), 3)
+        )
+        try "pid=\(getpid()) op=stray_own\n".write(to: strayOwnTicket, atomically: true, encoding: .utf8)
+        if !canTestMonotonicTTL {
+            let aged = Date(timeIntervalSinceNow: -(AXProcessLock.maxTicketAgeSeconds + 10))
+            try FileManager.default.setAttributes([.modificationDate: aged], ofItemAtPath: expiredTicket.path)
+            try FileManager.default.setAttributes([.modificationDate: aged], ofItemAtPath: strayOwnTicket.path)
+        }
 
         let acquired = lock.acquire(op: "delete_after_crash", timeout: 0.5, priority: .low)
         switch acquired {
         case .acquired(let token, _):
             token.release()
         default:
-            XCTAssertTrue(false, "Expected stale dead/expired/tmp tickets to be reaped, got \(acquired)")
+            XCTAssertTrue(false, "Expected stale dead/expired/tmp/own tickets to be reaped, got \(acquired)")
         }
 
         let remaining = (try? FileManager.default.contentsOfDirectory(atPath: queueDir.path)) ?? []
         XCTAssertTrue(remaining.isEmpty, "Expected queue dir empty after reap and acquire, got \(remaining)")
+
+        // In-flight high-priority .tmp ticket from a live waiter must block a slow-path .low acquire.
+        let inFlightHighTmp = queueDir.appendingPathComponent(
+            String(format: ".%d_%019llu_%d_%06llu.ticket.%d.tmp", AXLockPriority.high.rawValue, nowNs, liveWaiter.processIdentifier, 4, liveWaiter.processIdentifier)
+        )
+        try "pid=\(liveWaiter.processIdentifier) op=inflight_high\n".write(to: inFlightHighTmp, atomically: true, encoding: .utf8)
+        let blockedLow = lock.acquire(op: "low_vs_inflight_tmp", timeout: 0.15, priority: .low)
+        try? FileManager.default.removeItem(at: inFlightHighTmp)
+        switch blockedLow {
+        case .timedOut:
+            break
+        default:
+            XCTFail("Expected .low waiter to wait behind live .high .tmp ticket, got \(blockedLow)")
+        }
 
         // Verify mid-contention cancel (after ticket creation on disk) leaves no stray ticket behind.
         let holder = try spawnFlockHolder(lockURL: lock.lockURL, holdSeconds: 2.0)
@@ -1200,43 +1240,103 @@ extension AXProcessLockTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: lock.queueURL.path), "Expected fast path to skip queue dir creation")
 
         // In-process priority inversion fix: a .high thread must preempt a waiting .low thread.
-        let holder = try spawnFlockHolder(lockURL: lock.lockURL, holdSeconds: 0.55)
+        let holder = try spawnFlockHolder(lockURL: lock.lockURL, holdSeconds: 10.0)
         defer {
             if holder.isRunning { holder.terminate() }
             holder.waitUntilExit()
         }
         let orderLock = NSLock()
         var order: [String] = []
+        var nonAcquired: [String] = []
         let lowStarted = DispatchSemaphore(value: 0)
+        let highContended = DispatchSemaphore(value: 0)
+        let stopFlag = NSLock()
+        var timedOut = false
+        let shouldCancelWait: () -> Bool = {
+            stopFlag.lock()
+            defer { stopFlag.unlock() }
+            return timedOut
+        }
         let group = DispatchGroup()
 
         group.enter()
         DispatchQueue.global(qos: .utility).async {
             let lowLock = AXProcessLock(directory: dir, onContention: { lowStarted.signal() })
-            if case .acquired(let token, _) = lowLock.acquire(op: "bg_delete", timeout: 2.0, priority: .low) {
+            let result = lowLock.acquire(op: "bg_delete", timeout: 5.0, priority: .low, shouldCancel: shouldCancelWait)
+            switch result {
+            case .acquired(let token, _):
                 orderLock.lock()
                 order.append("low")
                 orderLock.unlock()
                 usleep(40_000)
                 token.release()
+            default:
+                orderLock.lock()
+                nonAcquired.append("low:\(result)")
+                orderLock.unlock()
             }
             group.leave()
         }
 
-        XCTAssertEqual(lowStarted.wait(timeout: .now() + 1.0), .success)
+        XCTAssertEqual(lowStarted.wait(timeout: .now() + 2.0), .success)
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            let highLock = AXProcessLock(directory: dir)
-            if case .acquired(let token, _) = highLock.acquire(op: "fg_submit", timeout: 2.0, priority: .high) {
+            let highLock = AXProcessLock(directory: dir, onContention: { highContended.signal() })
+            let result = highLock.acquire(op: "fg_submit", timeout: 5.0, priority: .high, shouldCancel: shouldCancelWait)
+            switch result {
+            case .acquired(let token, _):
                 orderLock.lock()
                 order.append("high")
                 orderLock.unlock()
                 token.release()
+            default:
+                orderLock.lock()
+                nonAcquired.append("high:\(result)")
+                orderLock.unlock()
             }
             group.leave()
         }
 
-        XCTAssertEqual(group.wait(timeout: .now() + 3.0), .success)
+        XCTAssertEqual(highContended.wait(timeout: .now() + 2.0), .success)
+        // Wait until the .high ticket is actually on disk before releasing the holder.
+        let ticketDeadline = Date().addingTimeInterval(2.0)
+        var sawHighTicket = false
+        while Date() < ticketDeadline {
+            let items = (try? FileManager.default.contentsOfDirectory(atPath: lock.queueURL.path)) ?? []
+            if items.contains(where: { $0.hasPrefix("0_") && $0.hasSuffix(".ticket") }) {
+                sawHighTicket = true
+                break
+            }
+            usleep(10_000)
+        }
+        XCTAssertTrue(sawHighTicket, "Expected .high ticket to appear on disk before releasing holder")
+        if holder.isRunning { holder.terminate() }
+        holder.waitUntilExit()
+
+        if group.wait(timeout: .now() + 5.0) != .success {
+            stopFlag.lock()
+            timedOut = true
+            stopFlag.unlock()
+            _ = group.wait(timeout: .now() + 2.0)
+            XCTFail("Timed out waiting for in-process priority waiters")
+        }
+        XCTAssertTrue(nonAcquired.isEmpty, "Unexpected non-acquired results: \(nonAcquired)")
         XCTAssertEqual(order, ["high", "low"], "Expected in-process .high waiter to preempt waiting .low waiter, got \(order)")
+
+        // Symlinked queue directory must never be bypassed by .low fast-path or listLiveTickets.
+        let symDir = try makeTempDir("ax-lock-ticket-symlink")
+        defer { try? FileManager.default.removeItem(at: symDir) }
+        let realTarget = try makeTempDir("ax-lock-real-target")
+        defer { try? FileManager.default.removeItem(at: realTarget) }
+        let symLock = AXProcessLock(directory: symDir)
+        try FileManager.default.createSymbolicLink(at: symLock.queueURL, withDestinationURL: realTarget)
+        let symLow = symLock.acquire(op: "sym_low", timeout: 0.2, priority: .low)
+        switch symLow {
+        case .timedOut:
+            break
+        default:
+            XCTFail("Expected .low waiter to refuse bypassing symlinked queue dir, got \(symLow)")
+        }
+        XCTAssertFalse(symLock.hasPendingHighPriorityTicket())
     }
 }

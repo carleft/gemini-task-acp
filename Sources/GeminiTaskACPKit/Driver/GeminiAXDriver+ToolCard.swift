@@ -297,6 +297,7 @@ struct ToolCardResolveOps<Button, FocusArtifact> {
     var pressDecisionSheetWithOutcome: (() -> SecondaryDialogOutcome)? = nil
     var restoreFocusArtifacts: (FocusArtifact) -> Void
     var recordHealth: (_ elapsedMs: Int, _ timedOut: Bool) -> Void
+    var shouldCancel: () -> Bool = { false }
     var waitUntil: (_ timeout: TimeInterval, _ intervalUs: useconds_t, _ body: () -> Bool) -> Bool
 }
 
@@ -370,15 +371,22 @@ enum ToolCardResolveRunner {
                 return fail("chat-mismatch")
             }
         }
+        if ops.shouldCancel() {
+            return fail("ax-lock-cancelled")
+        }
 
         var scan = ops.scanCards()
         if !scan.hasCard && didSwitchChat {
             // After switching conversations, give SwiftUI content pane a short window to render the card.
             _ = ops.waitUntil(timings.cardRenderTimeout, timings.cardRenderIntervalUs) {
+                if ops.shouldCancel() { return true }
                 guard let refreshed = ops.refreshAndScanCards() else { return false }
                 scan = refreshed
                 return refreshed.hasCard
             }
+        }
+        if ops.shouldCancel() {
+            return fail("ax-lock-cancelled")
         }
         guard scan.hasCard else {
             return fail(scan.detail)
@@ -397,13 +405,19 @@ enum ToolCardResolveRunner {
         }
         if !ops.isButtonEnabled(button) {
             let becameEnabled = ops.waitUntil(timings.buttonEnableTimeout, timings.buttonEnableIntervalUs) {
-                ops.isButtonEnabled(button)
+                ops.shouldCancel() || ops.isButtonEnabled(button)
+            }
+            if ops.shouldCancel() {
+                return fail("ax-lock-cancelled")
             }
             if !becameEnabled {
                 return fail("button-disabled")
             }
         }
         ops.captureSecondaryDialogSnapshot()
+        if ops.shouldCancel() {
+            return fail("ax-lock-cancelled")
+        }
         let pressErr = ops.pressButton(button)
         guard pressErr == .success else {
             if axIsTimeoutError(pressErr) {
@@ -451,7 +465,12 @@ extension LiveGeminiAXDriver {
         var denyButtonTextEmpty: Bool = false
     }
 
-    func resolveToolImpl(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+    func resolveToolImpl(
+        chatUUID: String?,
+        allow: Bool,
+        expected: ApprovalRequest?,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> ToolCardResolveResult {
         let actionField = expected?.allowActionField
         let semantics = expected?.actionSemantics.rawValue ?? ToolConsentActionSemantics.inTaskTool.rawValue
         func fail(_ reason: String) -> ToolCardResolveResult {
@@ -587,7 +606,8 @@ extension LiveGeminiAXDriver {
                         application: application,
                         allow: allow,
                         expected: expected,
-                        preClickDialogs: preClickDialogs
+                        preClickDialogs: preClickDialogs,
+                        shouldCancel: shouldCancel
                     )
                 },
                 restoreFocusArtifacts: { search in
@@ -596,6 +616,7 @@ extension LiveGeminiAXDriver {
                 recordHealth: { elapsedMs, timedOut in
                     self.recordAXOperationHealth(op: "resolveTool", elapsedMs: elapsedMs, timedOut: timedOut)
                 },
+                shouldCancel: { shouldCancel?() == true },
                 waitUntil: { timeout, intervalUs, body in
                     self.waitUntil(timeout, intervalUs: intervalUs, body)
                 }
@@ -622,7 +643,8 @@ extension LiveGeminiAXDriver {
         application: AXUIElement,
         allow: Bool,
         expected: ApprovalRequest?,
-        preClickDialogs: [AXUIElement]
+        preClickDialogs: [AXUIElement],
+        shouldCancel: (() -> Bool)? = nil
     ) -> SecondaryDialogOutcome {
         let startedAt = Date()
         let initialWindow: TimeInterval
@@ -638,6 +660,9 @@ extension LiveGeminiAXDriver {
         var sawUnexpectedDialog = false
         var sawFailedCancelPress = false
         while Date() < deadline {
+            if shouldCancel?() == true {
+                return sawUnexpectedDialog ? .unexpectedDialogUntouched : .none
+            }
             let currentMain = GeminiAX.mainWindow(in: application)
             let candidates = GeminiAX.secondaryDialogCandidates(in: application, mainWindow: currentMain)
             let newDialogs = candidates.filter { candidate in
@@ -656,6 +681,9 @@ extension LiveGeminiAXDriver {
                     if let button = axFind(dialog.element, maxDepth: 6, where: { element in
                         buttonMatchesAllowDeny(element, allow: allow, expected: expected)
                     }) {
+                        if allow && shouldCancel?() == true {
+                            return .none
+                        }
                         if axPress(button) == .success {
                             return .pressedFolderSheet
                         }

@@ -100,6 +100,10 @@ enum GCChatsCommand {
             return 0
         }
         if arguments.contains("--drain-pending") {
+            guard arguments == ["--drain-pending"] else {
+                StderrLog.write("gc-chats: --drain-pending cannot be combined with other arguments")
+                return 2
+            }
             let environment = ProcessInfo.processInfo.environment
             let sessions = SessionStore()
             let chatStore = PersistentChatStore()
@@ -116,14 +120,12 @@ enum GCChatsCommand {
                     return exists
                 },
                 deleteChatDetailed: { chatUUID, deferRestore, shouldProceed in
-                    let outcome = driver.deleteConversationDetailed(
+                    driver.deleteConversationDetailed(
                         chatUUID: chatUUID,
                         timeout: timeout,
                         deferRestore: deferRestore,
                         shouldProceed: shouldProceed
                     )
-                    driver.releaseSession(chatUUID: chatUUID)
-                    return outcome
                 },
                 finishBatch: { driver.finishDeleteBatch() },
                 hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
@@ -160,6 +162,10 @@ enum GCChatsCommand {
             )
         }
         if wantsApply {
+            if case .failure(let error) = parseArguments(arguments, environment: environment, locale: locale) {
+                StderrLog.write(error.description, prefixed: false)
+                return 2
+            }
             guard let fd = tryAcquireGCLock(directory: sessions.directory, timeout: timeout) else {
                 StderrLog.write("gc-chats: another cleanup process holds gc.lock; try again shortly")
                 return 1
@@ -461,10 +467,18 @@ enum GCChatsCommand {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let lockPath = directory.appendingPathComponent(gcLockFileName).path
         let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, S_IRUSR | S_IWUSR)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else {
+            let err = errno
+            StderrLog.write("gc-chats: open gc.lock failed errno=\(err)")
+            return nil
+        }
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid() else {
+            let err = errno
             close(fd)
+            StderrLog.write("gc-chats: invalid gc.lock file errno=\(err)")
             return nil
         }
         let deadline = CFAbsoluteTimeGetCurrent() + max(0, timeout)
@@ -477,6 +491,9 @@ enum GCChatsCommand {
             if (err == EWOULDBLOCK || err == EAGAIN), CFAbsoluteTimeGetCurrent() < deadline {
                 usleep(25_000)
                 continue
+            }
+            if err != EWOULDBLOCK && err != EAGAIN {
+                StderrLog.write("gc-chats: flock gc.lock failed errno=\(err)")
             }
             close(fd)
             return nil
@@ -507,13 +524,30 @@ enum GCChatsCommand {
             Thread.sleep(forTimeInterval: coalesceDelay)
         }
 
-        var attemptedIDs: Set<String> = []
+        struct PendingKey: Hashable {
+            let sessionId: String
+            let pendingDeleteAt: Double
+        }
+        var attemptedKeys: Set<PendingKey> = []
         var deferredActive = false
+        var busyRetriesRemaining = 3
 
         while true {
-            let candidates = ((try? sessions.allFresh()) ?? sessions.all())
-                .filter { $0.pendingDeleteAt != nil && !attemptedIDs.contains($0.sessionId) }
+            guard let freshList = try? sessions.allFreshStrict() else {
+                StderrLog.write("gc-chats: drain-pending sessions store unreadable; exiting")
+                if deferredActive {
+                    finishBatch()
+                }
+                releaseGCLock(lockFD)
+                return 0
+            }
+            let candidates = freshList
+                .filter { rec in
+                    guard let ts = rec.pendingDeleteAt else { return false }
+                    return !attemptedKeys.contains(PendingKey(sessionId: rec.sessionId, pendingDeleteAt: ts))
+                }
                 .sorted { ($0.pendingDeleteAt ?? 0) < ($1.pendingDeleteAt ?? 0) }
+            var busyKeysThisPass: Set<PendingKey> = []
 
             for (index, candidate) in candidates.enumerated() {
                 if deferredActive && hasPendingHighPriority() {
@@ -522,88 +556,124 @@ enum GCChatsCommand {
                 }
 
                 let sessionId = candidate.sessionId
+                let candidatePendingAt = candidate.pendingDeleteAt ?? 0
+                let pendingKey = PendingKey(sessionId: sessionId, pendingDeleteAt: candidatePendingAt)
                 let chatUUID = candidate.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
 
-                switch SessionTurnLease.tryAcquire(directory: sessions.directory, sessionId: sessionId) {
-                case .busy, .failed:
-                    attemptedIDs.insert(sessionId)
+                // Lock every known session referencing the same normalized chatUUID in sorted order
+                // so a sibling cannot resume/prompt mid-delete and race deletion of a shared chat.
+                let siblingIDs: [String]
+                if chatUUID.isEmpty {
+                    siblingIDs = [sessionId]
+                } else {
+                    let matching = freshList
+                        .filter { ChatIDNormalizer.idsMatch($0.chatUUID, chatUUID) }
+                        .map(\.sessionId)
+                    siblingIDs = Array(Set(matching + [sessionId])).sorted()
+                }
+                var heldLeases: [SessionTurnLease] = []
+                var acquiredAll = true
+                var busyEncountered = false
+                for idToLock in siblingIDs {
+                    switch SessionTurnLease.tryAcquire(directory: sessions.directory, sessionId: idToLock) {
+                    case .acquired(let lease):
+                        heldLeases.append(lease)
+                    case .busy:
+                        acquiredAll = false
+                        busyEncountered = true
+                    case .failed:
+                        acquiredAll = false
+                    }
+                    if !acquiredAll { break }
+                }
+                defer {
+                    for lease in heldLeases.reversed() {
+                        lease.release()
+                    }
+                }
+                guard acquiredAll else {
+                    if busyEncountered {
+                        busyKeysThisPass.insert(pendingKey)
+                    } else {
+                        attemptedKeys.insert(pendingKey)
+                    }
                     continue
-                case .acquired(let lease):
-                    defer { lease.release() }
+                }
 
-                    func isStillEligible() -> Bool {
-                        guard let fresh = try? sessions.getFresh(sessionId),
-                              fresh.pendingDeleteAt != nil else {
-                            return false
-                        }
-                        let freshChat = fresh.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard freshChat == chatUUID else { return false }
-                        if !freshChat.isEmpty {
-                            let allFresh = (try? sessions.allFresh()) ?? []
-                            let hasActiveSibling = allFresh.contains { other in
-                                other.sessionId != sessionId
-                                    && other.pendingDeleteAt == nil
-                                    && ChatIDNormalizer.idsMatch(other.chatUUID, freshChat)
+                let lockedSiblingSet = Set(siblingIDs)
+                func isStillEligible() -> Bool {
+                    guard let allFresh = try? sessions.allFreshStrict(),
+                          let fresh = allFresh.first(where: { $0.sessionId == sessionId }),
+                          fresh.pendingDeleteAt == candidatePendingAt else {
+                        return false
+                    }
+                    let freshChat = fresh.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard freshChat == chatUUID else { return false }
+                    if !freshChat.isEmpty {
+                        for other in allFresh where ChatIDNormalizer.idsMatch(other.chatUUID, freshChat) {
+                            if !lockedSiblingSet.contains(other.sessionId) {
+                                return false
                             }
-                            if hasActiveSibling { return false }
+                            if other.sessionId != sessionId && other.pendingDeleteAt == nil {
+                                return false
+                            }
                         }
-                        return true
                     }
+                    return true
+                }
 
-                    guard isStillEligible() else {
-                        attemptedIDs.insert(sessionId)
-                        continue
-                    }
+                guard isStillEligible() else {
+                    attemptedKeys.insert(pendingKey)
+                    continue
+                }
 
-                    if chatUUID.isEmpty {
-                        if case .failed = sessions.remove(sessionId) {
-                            attemptedIDs.insert(sessionId)
-                        }
-                        continue
+                if chatUUID.isEmpty {
+                    if case .failed = sessions.remove(sessionId) {
+                        attemptedKeys.insert(pendingKey)
                     }
+                    continue
+                }
 
-                    let exists: Bool
-                    do {
-                        exists = try chatExists(chatUUID)
-                    } catch {
-                        StderrLog.write("gc-chats: drain-pending store unreadable; clearing pendingDeleteAt sessionId=\(sessionId)")
-                        _ = sessions.mutate(sessionId) { $0.pendingDeleteAt = nil }
-                        attemptedIDs.insert(sessionId)
-                        continue
-                    }
+                let exists: Bool
+                do {
+                    exists = try chatExists(chatUUID)
+                } catch {
+                    StderrLog.write("gc-chats: drain-pending store unreadable; retaining pendingDeleteAt sessionId=\(sessionId)")
+                    attemptedKeys.insert(pendingKey)
+                    continue
+                }
 
-                    if !exists {
-                        if case .failed = sessions.remove(sessionId) {
-                            attemptedIDs.insert(sessionId)
-                        }
-                        continue
+                if !exists {
+                    if case .failed = sessions.remove(sessionId) {
+                        attemptedKeys.insert(pendingKey)
                     }
+                    continue
+                }
 
-                    let hasMore = index + 1 < candidates.count
-                    let shouldDefer = hasMore && !hasPendingHighPriority()
-                    let outcome = deleteChatDetailed(chatUUID, shouldDefer, isStillEligible)
-                    if shouldDefer {
-                        deferredActive = true
+                let hasMore = index + 1 < candidates.count
+                let shouldDefer = hasMore && !hasPendingHighPriority()
+                let outcome = deleteChatDetailed(chatUUID, shouldDefer, isStillEligible)
+                if shouldDefer {
+                    deferredActive = true
+                }
+                switch outcome {
+                case .deleted, .alreadyDeleted:
+                    if case .failed = sessions.remove(sessionId) {
+                        attemptedKeys.insert(pendingKey)
                     }
-                    switch outcome {
-                    case .deleted, .alreadyDeleted:
-                        if case .failed = sessions.remove(sessionId) {
-                            attemptedIDs.insert(sessionId)
-                        }
-                    case .skipped:
-                        attemptedIDs.insert(sessionId)
-                    case .permanentFailure(let reason):
-                        StderrLog.write(
-                            "gc-chats: drain-pending permanent failure (\(reason)); clearing pendingDeleteAt sessionId=\(sessionId)"
-                        )
-                        _ = sessions.mutate(sessionId) { $0.pendingDeleteAt = nil }
-                        attemptedIDs.insert(sessionId)
-                    case .transientFailure(let reason):
-                        StderrLog.write(
-                            "gc-chats: drain-pending transient failure (\(reason)); retaining pendingDeleteAt sessionId=\(sessionId)"
-                        )
-                        attemptedIDs.insert(sessionId)
-                    }
+                case .skipped:
+                    attemptedKeys.insert(pendingKey)
+                case .permanentFailure(let reason):
+                    StderrLog.write(
+                        "gc-chats: drain-pending permanent failure (\(reason)); clearing pendingDeleteAt sessionId=\(sessionId)"
+                    )
+                    _ = sessions.mutate(sessionId) { $0.pendingDeleteAt = nil }
+                    attemptedKeys.insert(pendingKey)
+                case .transientFailure(let reason):
+                    StderrLog.write(
+                        "gc-chats: drain-pending transient failure (\(reason)); retaining pendingDeleteAt sessionId=\(sessionId)"
+                    )
+                    attemptedKeys.insert(pendingKey)
                 }
             }
 
@@ -615,10 +685,28 @@ enum GCChatsCommand {
             // Unlock first, then perform a lock-free re-check so a close that landed while
             // gc.lock was held is never lost.
             releaseGCLock(lockFD)
-            let hasNewPending = ((try? sessions.allFresh()) ?? [])
-                .contains { $0.pendingDeleteAt != nil && !attemptedIDs.contains($0.sessionId) }
-            guard hasNewPending,
-                  let reacquired = tryAcquireGCLock(directory: sessions.directory, timeout: 0) else {
+            let pendingAfter = (try? sessions.allFreshStrict())?
+                .filter { rec in
+                    guard let ts = rec.pendingDeleteAt else { return false }
+                    return !attemptedKeys.contains(PendingKey(sessionId: rec.sessionId, pendingDeleteAt: ts))
+                } ?? []
+            guard !pendingAfter.isEmpty else {
+                return 0
+            }
+            let remainingKeys = Set(pendingAfter.compactMap { rec -> PendingKey? in
+                guard let ts = rec.pendingDeleteAt else { return nil }
+                return PendingKey(sessionId: rec.sessionId, pendingDeleteAt: ts)
+            })
+            let hasFreshKey = !remainingKeys.subtracting(busyKeysThisPass).isEmpty
+            if !hasFreshKey && !busyKeysThisPass.isEmpty {
+                guard busyRetriesRemaining > 0 else {
+                    if deferredActive { finishBatch() }
+                    return 0
+                }
+                busyRetriesRemaining -= 1
+                usleep(50_000)
+            }
+            guard let reacquired = tryAcquireGCLock(directory: sessions.directory, timeout: 0) else {
                 return 0
             }
             lockFD = reacquired

@@ -242,7 +242,11 @@ struct TurnSubmissionCoordinator {
         if control.isCancelled() {
             let persistedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
             let now = Date().timeIntervalSince1970
-            defer { _ = driver.stopConversation(chatUUID: chatUUID) }
+            defer {
+                if !persistedChatUUID.isEmpty && control.claimStopConversation() {
+                    _ = driver.stopConversation(chatUUID: persistedChatUUID)
+                }
+            }
             if let persistError = Self.persistBindingAfterSend(
                 sessions: sessions,
                 sessionId: stored.sessionId,
