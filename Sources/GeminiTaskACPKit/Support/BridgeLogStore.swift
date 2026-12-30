@@ -352,7 +352,10 @@ enum BridgeLogStore {
         defer { close(readFD) }
 
         var st = stat()
-        guard fstat(readFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return }
+        guard fstat(readFD, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else { return }
         let fileSize = Int(st.st_size)
         guard fileSize > maxBytes else { return }
 

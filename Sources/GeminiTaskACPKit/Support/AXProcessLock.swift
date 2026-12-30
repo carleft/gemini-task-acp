@@ -123,10 +123,11 @@ final class AXProcessLock {
             return .failed(errno: EIO)
         }
         var dirSt = stat()
-        guard fstat(dirFD, &dirSt) == 0,
+        let dirStatRC = fstat(dirFD, &dirSt)
+        guard dirStatRC == 0,
               (dirSt.st_mode & S_IFMT) == S_IFDIR,
               dirSt.st_uid == geteuid() else {
-            let err = errno == 0 ? EINVAL : errno
+            let err: Int32 = dirStatRC == 0 ? EINVAL : (errno == 0 ? EINVAL : errno)
             close(dirFD)
             StderrLog.write("ax_lock_mkdir_failed op=\(op) errno=\(err)")
             return .failed(errno: err)
@@ -313,7 +314,7 @@ final class AXProcessLock {
             createMissing: false
         ) else {
             let err = errno
-            if err == ENOENT || err == ENOTDIR {
+            if err == ENOENT {
                 return AXLockStatus(state: "idle")
             }
             return AXLockStatus(state: "error")

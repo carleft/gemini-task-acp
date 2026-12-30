@@ -190,13 +190,13 @@ function atomicWriteJson(filePath, value, mode = 0o600) {
     try {
       const existing = fs.lstatSync(filePath);
       if (existing.isSymbolicLink() || !existing.isFile()) {
-        throw new Error(`refusing to overwrite non-regular settings target: ${filePath}`);
+        throw new Error(`refusing to overwrite non-regular target file: ${filePath}`);
       }
       if (typeof process.getuid === "function" && existing.uid !== process.getuid()) {
-        throw new Error(`refusing to overwrite foreign-owned settings target: ${filePath}`);
+        throw new Error(`refusing to overwrite foreign-owned target file: ${filePath}`);
       }
       if (existing.nlink > 1) {
-        throw new Error(`refusing to overwrite hardlinked settings target: ${filePath}`);
+        throw new Error(`refusing to overwrite hardlinked target file: ${filePath}`);
       }
     } catch (err) {
       if (!err || err.code !== "ENOENT") {

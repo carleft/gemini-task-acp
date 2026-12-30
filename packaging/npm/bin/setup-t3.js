@@ -248,10 +248,9 @@ function readSettingsFile(settingsPath) {
       throw new Error(`refusing symlink parent directory for settings: ${parent}`);
     }
   } catch (err) {
-    if (!err || err.code !== "ENOENT") {
-      if (!(err && err.code === "ENOENT")) throw err;
-    }
+    if (!err || err.code !== "ENOENT") throw err;
   }
+  const settingsMaxBytes = 16 * 1024 * 1024;
   let raw;
   let fileMode = 0o600;
   try {
@@ -263,14 +262,20 @@ function readSettingsFile(settingsPath) {
       throw new Error(`refusing foreign-owned settings file: ${settingsPath}`);
     }
     fileMode = st.mode & 0o777;
-    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    const flags =
+      fs.constants.O_RDONLY |
+      (fs.constants.O_NOFOLLOW || 0) |
+      (fs.constants.O_NONBLOCK || 0);
     const fd = fs.openSync(settingsPath, flags);
     try {
       const fst = fs.fstatSync(fd);
-      raw = fs.readFileSync(fd, "utf8");
       if (!fst.isFile() || (typeof process.getuid === "function" && fst.uid !== process.getuid())) {
         throw new Error(`refusing non-regular settings file: ${settingsPath}`);
       }
+      if (fst.size > settingsMaxBytes) {
+        throw new Error(`refusing oversized settings file: ${settingsPath}`);
+      }
+      raw = fs.readFileSync(fd, "utf8");
       fileMode = fst.mode & 0o777;
     } finally {
       fs.closeSync(fd);
@@ -410,6 +415,13 @@ function createSecureBackup(settingsPath, rawText) {
         fs.fchmodSync(fd, 0o600);
         fs.writeFileSync(fd, rawText, "utf8");
         fs.fsyncSync(fd);
+      } catch (writeErr) {
+        try {
+          fs.unlinkSync(candidate);
+        } catch (_unlinkErr) {
+          // ignore cleanup errors
+        }
+        throw writeErr;
       } finally {
         fs.closeSync(fd);
       }

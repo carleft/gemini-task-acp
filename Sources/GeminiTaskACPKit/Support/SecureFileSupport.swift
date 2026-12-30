@@ -47,13 +47,14 @@ enum SecureFileSupport {
         let fd = openat(dirFD, name, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, mode)
         guard fd >= 0 else { return (-1, errno) }
         var st = stat()
-        guard fstat(fd, &st) == 0,
+        let statRC = fstat(fd, &st)
+        guard statRC == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
               st.st_uid == geteuid(),
               st.st_nlink == 1 else {
-            let err = errno == 0 ? EINVAL : errno
+            let err: Int32 = statRC == 0 ? EINVAL : (errno == 0 ? EINVAL : errno)
             close(fd)
-            return (-1, err == 0 ? EINVAL : err)
+            return (-1, err)
         }
         if enforceMode0600, fchmod(fd, 0o600) != 0 {
             let err = errno

@@ -19,7 +19,7 @@
 | 批次 | 工作项 | 评审依据 | 状态 |
 | --- | --- | --- | --- |
 | P0.1 | 测试隔离与注册 | L8.8 | 已完成（Pro 补审通过：0 P0 / 0 P1） |
-| P0.2 | 文件归属与隐私 | L8.2、L8.5–7 | 待修复 Pro 补审项（5 P1 / 4 P2） |
+| P0.2 | 文件归属与隐私 | L8.2、L8.5–7 | 已完成（Pro 复审通过：0 P0 / 0 P1 / 0 P2） |
 | P0.3 | 聊天与账号归属 | L8.3 | 待修复 Pro 补审项（3 P0 / 4 P1） |
 | P0.4 | 授权与二次弹窗 | L8.4–5 | 已完成（Pro 复审通过：0 P0 / 0 P1 / 0 P2） |
 | P0.5 | 删除与恢复竞争 | L8.3–5、L8.7 | 待开始 |
@@ -48,6 +48,10 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **P0.2 审查修复 · 2026-12-30**　修复 Pro 补审的 5 P1 / 4 P2 及轻量 P3：归一化 `PromptInputImageStore.baseDirectory` 与 `cleanup`；`AXProcessLock.inspectStatus()` 将 `ENOTDIR`/符号链接报为 `"error"`；修复 `SecureFileSupport`/`AXProcessLock` 在 `fstat` 成功后返回残留 `errno` 的缺陷（统一 `EINVAL`）；`setup-t3.js`/`uninstall-t3.js` 补齐 `O_NONBLOCK` 并在 `readFileSync(fd)` 前校验 `fst.isFile()`/`fst.uid`/大小；`ModelPickerCache.loadRawEntry` 启用 `requireSingleLink: true`；`TurnTrace.begin` 先校验 `lastDir`/`last-trace.jsonl` 再创建归档，失败清理零字节文件并归一化 `TRACE_DIR`；`BridgeLogStore.rotateIfNeededLocked` 校验属主与单链接；修正 3 个空转测试并补齐 `TurnTrace`/媒体/AX/npm `0600` 备份与符号链接回归。经 Pro 复审 PASS（0 P0 / 0 P1 / 0 P2，3 项非阻塞 P3 记于 `P0.2-rereview.md`）。
+- **验证**　三项静态守卫通过；`node --test scripts/test_setup_t3.mjs scripts/test_uninstall_t3.mjs` 78/78 通过；`make test` 38/38 + ACP mock 通过。
+- **交接**　下一步修复 P0.3 的 Pro 补审项（3 P0 / 4 P1 / 3 P2）并复审。
 
 - **P0.4 · 2026-12-30**　根因：单次授权可落入长期允许；卡片匹配允许模糊/重复命令丢行与 `/tmp/A B` 误匹配 `/tmp/A`；二次弹窗缺少目标核对且 `.cannotComplete` 可高频重试、取消检查早于查找；`axErr=-25204` 可重试 12 次且活动高水位初始为 `0`；`A -> nil/B -> A` 闪断可重复询问与点击；`turnLog` 写入原始 `approval.dedupKey`。修复：拆分 `expandedScopeAllowLabels`（含锁前与 `allowLabel == nil` 阻断）；保留反引号与 `warningText`；保持命令前导缩进、收紧 `folderTarget`/词边界与 pre-label 排除；提取 `SecondaryDialogRunner`（单次按键上限、动作前取消复核、空文本返回 `.unexpectedDialogUntouched`）；`.uncertain` 零重试并记录初始活动计数；`AttemptedApprovalRecord` 覆盖 `A -> nil/B -> A`；移除原始 `dedupKey` 日志。同步更新 `docs/gemini-ui-catalog.md`。
 - **维护成本**　授权范围、卡片匹配、二次弹窗与点击台账边界清晰；删除死分支并保留 `pressDecisionSheet` 兼容命名。经 Pro 两轮审查，0 P0 / 0 P1 / 0 P2 遗留（3 项非阻塞 P3 记于 `P0.4-rereview.md`）。

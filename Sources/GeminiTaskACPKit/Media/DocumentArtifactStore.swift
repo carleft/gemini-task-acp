@@ -181,7 +181,7 @@ enum DocumentArtifactStore {
             ), DecodedMediaSupport.sha256Hex16(read.data) == hexStem else {
                 continue
             }
-            ranked.append((entryName, st.st_mtimespec, (st.st_dev, st.st_ino)))
+            ranked.append((entryName, st.st_mtimespec, read.identity))
         }
         guard ranked.count > keep else { return }
         ranked.sort {

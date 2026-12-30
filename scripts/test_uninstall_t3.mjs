@@ -489,6 +489,59 @@ test("file mode backs up, removes providerInstances and projectSettingsOverrides
   assert.deepEqual(updated.projectSettingsOverrides.projB.providerInstances.other, { enabled: true });
 });
 
+test("file mode creates 0600 backup when settings.json is 0644 with another provider secret", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const sp = settingsPathFor(baseDir);
+  const secret = "other-provider-api-key";
+  const original = {
+    providerInstances: {
+      gemini: GEMINI_INSTANCE,
+      other: {
+        driver: "acpRegistry",
+        displayName: "Other",
+        enabled: true,
+        config: { agentId: "other", source: "local", commandPath: "/bin/other" },
+        environment: [{ name: "API_KEY", value: secret, sensitive: true }],
+      },
+    },
+  };
+  writeJson(sp, original);
+  fs.chmodSync(sp, 0o644);
+  const before = fs.readFileSync(sp, "utf8");
+  const port = await getClosedPort();
+  const res = runNode(
+    UNINSTALL_SCRIPT,
+    [],
+    minimalEnv(home, null, { T3CODE_HOME: baseDir, T3_PORT: String(port) }),
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const dir = path.dirname(sp);
+  const backup = fs.readdirSync(dir).find((name) => name.startsWith("settings.json.bak-"));
+  assert.ok(backup);
+  assert.equal(fs.statSync(path.join(dir, backup)).mode & 0o777, 0o600);
+  assert.equal(fs.readFileSync(path.join(dir, backup), "utf8"), before);
+  assert.match(fs.readFileSync(path.join(dir, backup), "utf8"), new RegExp(secret));
+});
+
+test("file mode refuses symlinked settings.json", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const real = path.join(home, "real-settings.json");
+  writeJson(real, { providerInstances: { gemini: GEMINI_INSTANCE } });
+  const sp = settingsPathFor(baseDir);
+  fs.mkdirSync(path.dirname(sp), { recursive: true });
+  fs.symlinkSync(real, sp);
+  const port = await getClosedPort();
+  const res = runNode(
+    UNINSTALL_SCRIPT,
+    [],
+    minimalEnv(home, null, { T3CODE_HOME: baseDir, T3_PORT: String(port) }),
+  );
+  assert.notEqual(res.status, 0);
+  assert.match(`${res.stderr}${res.stdout}`, /refusing non-regular settings file/i);
+});
+
 test(
   "rpc mode sends remove mutation, waits for removal, and revokes uninstall-t3 token",
   { skip: RPC_SKIP, timeout: 30000 },

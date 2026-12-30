@@ -7,8 +7,6 @@ import Foundation
 final class TurnLog {
     let path: String
     let logDir: String
-    private let enforceLogDirMode0700: Bool
-    private let enforcePathDirMode0700: Bool
     private(set) var archivePath = ""
     private var previous = ""
     private var turnStartedAt: Date?
@@ -49,13 +47,11 @@ final class TurnLog {
                 RuntimeConfig.stateDirectory(environment: environment).path
             )
         }
-        enforceLogDirMode0700 = false
         if let overrideLog {
             path = BridgeLogStore.normalizedPath(overrideLog)
         } else {
             path = (logDir as NSString).appendingPathComponent("last-turn.log")
         }
-        enforcePathDirMode0700 = false
     }
 
     static func isManagedArchiveName(_ name: String) -> Bool {
@@ -103,7 +99,7 @@ final class TurnLog {
         let stamp = Self.archiveStamp(turnStartedAt ?? Date())
         let turnsDir = (logDir as NSString).appendingPathComponent("turns")
         if !logDir.isEmpty,
-           BridgeLogStore.ensureSecureDirectory(logDir, enforceLeafMode0700: enforceLogDirMode0700) {
+           BridgeLogStore.ensureSecureDirectory(logDir, enforceLeafMode0700: false) {
             archivePath = (turnsDir as NSString).appendingPathComponent("\(stamp)-\(shortId).log")
         } else {
             archivePath = ""
@@ -250,14 +246,14 @@ final class TurnLog {
 
     private func rewriteLastTurn() {
         let body = lastTurnLines.joined(separator: "\n") + (lastTurnLines.isEmpty ? "" : "\n")
-        writeAtomicSecure(path: path, payload: Data(body.utf8), enforceDirMode0700: enforcePathDirMode0700)
+        writeAtomicSecure(path: path, payload: Data(body.utf8), enforceDirMode0700: false)
     }
 
     private func appendLastTurn(_ stamped: String) {
         let payload = Data((stamped + "\n").utf8)
         let dir = (path as NSString).deletingLastPathComponent
         let name = (path as NSString).lastPathComponent
-        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: enforcePathDirMode0700) else {
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: false) else {
             return
         }
         defer { close(dirFD) }

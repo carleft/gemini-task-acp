@@ -21,7 +21,7 @@ final class PromptInputImageStore {
         if let explicitBaseDirectory {
             return BridgeLogStore.normalizedPath(explicitBaseDirectory)
         }
-        return Self.defaultDirectory
+        return BridgeLogStore.normalizedPath(Self.defaultDirectory)
     }
 
     init(baseDirectory: String? = nil) {
@@ -78,7 +78,7 @@ final class PromptInputImageStore {
     }
 
     func cleanup(_ attachments: [PromptAttachment]) {
-        let normalizedBase = baseDirectory
+        let normalizedBase = BridgeLogStore.normalizedPath(baseDirectory)
         guard let dirFD = try? openSecureBaseDirFD(createMissing: false) else {
             return
         }

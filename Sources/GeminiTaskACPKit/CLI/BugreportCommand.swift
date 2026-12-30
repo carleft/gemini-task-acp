@@ -486,7 +486,8 @@ enum BugreportCommand {
         var st = stat()
         guard fstat(fd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_uid == geteuid() else { return nil }
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else { return nil }
         let fileSize = Int(st.st_size)
         if fileSize <= 0 { return "" }
 
@@ -573,7 +574,8 @@ enum BugreportCommand {
             var st = stat()
             if fstatat(turnsFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
                (st.st_mode & S_IFMT) == S_IFREG,
-               st.st_uid == geteuid() {
+               st.st_uid == geteuid(),
+               st.st_nlink == 1 {
                 names.append(name)
             }
         }

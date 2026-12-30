@@ -238,7 +238,8 @@ final class ModelPickerCache {
         guard let read = SecureFileSupport.readBoundedRegularFile(
             dirFD: dirFD,
             name: Self.fileName,
-            maxBytes: 256 * 1024
+            maxBytes: 256 * 1024,
+            requireSingleLink: true
         ) else {
             return nil
         }

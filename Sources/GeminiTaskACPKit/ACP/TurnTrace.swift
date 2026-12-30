@@ -99,6 +99,49 @@ final class TurnTrace {
         let logDir = resolvedLogDir(env)
         let traceDir = resolvedTraceDir(env, logDir: logDir)
         lastTracePath = resolvedLastTracePath(env, logDir: logDir, traceDir: traceDir)
+        let lastDir = (lastTracePath as NSString).deletingLastPathComponent
+        let lastName = (lastTracePath as NSString).lastPathComponent
+
+        if lastDir != traceDir {
+            guard let lastParentFD = openWritableTraceDirFD(lastDir) else {
+                enabled = false
+                return
+            }
+            let validate = SecureFileSupport.openSingleLinkRegularFile(
+                dirFD: lastParentFD,
+                name: lastName,
+                flags: O_WRONLY | O_CREAT,
+                enforceMode0600: true
+            )
+            if validate.fd >= 0 {
+                close(validate.fd)
+            } else {
+                close(lastParentFD)
+                enabled = false
+                return
+            }
+            close(lastParentFD)
+        } else {
+            guard let traceDirValidateFD = openWritableTraceDirFD(traceDir) else {
+                enabled = false
+                return
+            }
+            let validate = SecureFileSupport.openSingleLinkRegularFile(
+                dirFD: traceDirValidateFD,
+                name: lastName,
+                flags: O_WRONLY | O_CREAT,
+                enforceMode0600: true
+            )
+            if validate.fd >= 0 {
+                close(validate.fd)
+            } else {
+                close(traceDirValidateFD)
+                enabled = false
+                return
+            }
+            close(traceDirValidateFD)
+        }
+
         guard let traceDirFD = openWritableTraceDirFD(traceDir) else {
             enabled = false
             return
@@ -115,14 +158,13 @@ final class TurnTrace {
         )
         guard archiveOpen >= 0 else {
             close(traceDirFD)
+            archivePath = ""
             enabled = false
             return
         }
         _ = fchmod(archiveOpen, 0o600)
         archiveFD = archiveOpen
 
-        let lastDir = (lastTracePath as NSString).deletingLastPathComponent
-        let lastName = (lastTracePath as NSString).lastPathComponent
         let lastDirFD: Int32
         let closeLastDir: Bool
         if lastDir == traceDir {
@@ -130,6 +172,8 @@ final class TurnTrace {
             closeLastDir = false
         } else {
             guard let opened = openWritableTraceDirFD(lastDir) else {
+                _ = unlinkat(traceDirFD, archiveName, 0)
+                archivePath = ""
                 close(traceDirFD)
                 closeFiles()
                 enabled = false
@@ -146,6 +190,8 @@ final class TurnTrace {
         )
         if lastOpen.fd < 0 {
             if closeLastDir { close(lastDirFD) }
+            _ = unlinkat(traceDirFD, archiveName, 0)
+            archivePath = ""
             close(traceDirFD)
             closeFiles()
             enabled = false
@@ -598,7 +644,7 @@ final class TurnTrace {
     }
 
     private func resolvedLogDir(_ env: [String: String]) -> String {
-        if let injectedLogDir { return injectedLogDir }
+        if let injectedLogDir { return BridgeLogStore.normalizedPath(injectedLogDir) }
         if let override = RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_LOG_DIR"]) {
             return BridgeLogStore.normalizedPath(override)
         }
@@ -606,9 +652,9 @@ final class TurnTrace {
     }
 
     private func resolvedTraceDir(_ env: [String: String], logDir: String) -> String {
-        if let injectedTraceDir { return injectedTraceDir }
+        if let injectedTraceDir { return BridgeLogStore.normalizedPath(injectedTraceDir) }
         if let override = RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_TRACE_DIR"]) {
-            return override
+            return BridgeLogStore.normalizedPath(override)
         }
         return (logDir as NSString).appendingPathComponent("traces")
     }

@@ -18,7 +18,13 @@ final class P0FileOwnershipRegressionTests {
         try testGCLockSymlinkAndHardlinkRejected()
         try testModelPickerCacheDirectoryAndScopedInvalidate()
         try testMediaIsolatedHomesAndExternalFiles()
+        try testMediaStoresMixedPrune()
+        try testTurnTraceMixedPrune()
+        try testAXLockSymlinkedParentDirectory()
+        try testModelPickerCacheHardlinkRefused()
         try testPromptInputCleanupNormalizedPath()
+        try testPromptInputCleanupDefaultBaseWithTmpStateDir()
+        try testBugreportSingleFileLogInSharedDir()
     }
 
     private func makeTempDir(_ name: String) throws -> URL {
@@ -62,10 +68,13 @@ final class P0FileOwnershipRegressionTests {
         chmod(turns.path, 0o755)
         try "secret".write(to: turns.appendingPathComponent("000_other.log"), atomically: true, encoding: .utf8)
         try FileManager.default.createDirectory(at: turns.appendingPathComponent("20260101-000000-000-dir.log"), withIntermediateDirectories: true)
-        let victim = turns.appendingPathComponent("victim-managed.log")
+        let victim = turns.appendingPathComponent("20260102-120000-000-victim.log")
         try "victim".write(to: victim, atomically: true, encoding: .utf8)
-        link(victim.path, turns.appendingPathComponent("hardlink-managed.log").path)
-        try FileManager.default.createSymbolicLink(atPath: turns.appendingPathComponent("link-managed.log").path, withDestinationPath: victim.path)
+        link(victim.path, turns.appendingPathComponent("20260102-120000-001-victimhard.log").path)
+        try FileManager.default.createSymbolicLink(
+            atPath: turns.appendingPathComponent("20260102-120000-002-victimlink.log").path,
+            withDestinationPath: victim.path
+        )
         let legacy = "20240101-120000-000-abcd1234.log"
         try "legacy\n".write(to: turns.appendingPathComponent(legacy), atomically: true, encoding: .utf8)
         for i in 0..<35 {
@@ -79,6 +88,7 @@ final class P0FileOwnershipRegressionTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath: turns.appendingPathComponent("000_other.log").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: turns.appendingPathComponent("20260101-000000-000-dir.log").path))
         XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "victim")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: turns.appendingPathComponent(legacy).path))
         XCTAssertEqual(mode(turns.path), 0o755)
     }
 
@@ -115,7 +125,7 @@ final class P0FileOwnershipRegressionTests {
         let axLock = AXProcessLock(directory: root)
         let result = axLock.acquire(op: "test", timeout: 0.1, priority: .high)
         if case .failed(let err) = result {
-            XCTAssertTrue(err == EINVAL || err == ENOENT, "expected EINVAL for hardlinked lock, got \(err)")
+            XCTAssertEqual(err, EINVAL)
         } else {
             XCTFail("expected failure for hardlinked lock")
         }
@@ -209,8 +219,12 @@ final class P0FileOwnershipRegressionTests {
             writeStdout: { _ in }
         )
         XCTAssertEqual(rc, 0)
-        let doctor = try String(contentsOf: outDir.appendingPathComponent("doctor.json"), encoding: .utf8)
-        XCTAssertFalse(doctor.contains("SECRET_TOKEN"))
+        let bundleTurns = outDir.appendingPathComponent("turns")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bundleTurns.appendingPathComponent("other-app.log").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bundleTurns.appendingPathComponent("\(stamp).log").path))
+        let manifest = try String(contentsOf: outDir.appendingPathComponent("manifest.json"), encoding: .utf8)
+        XCTAssertFalse(manifest.contains("other-app.log"))
+        XCTAssertTrue(manifest.contains("turns/\(stamp).log"))
     }
 
     func testBugreportRefusesExistingZip() throws {
@@ -275,14 +289,10 @@ final class P0FileOwnershipRegressionTests {
         let cache = ModelPickerCache(directory: root)
         cache.invalidate()
         XCTAssertTrue(FileManager.default.fileExists(atPath: inner.path))
-        let dirA = try makeTempDir("p02-picker-a")
-        let dirB = try makeTempDir("p02-picker-b")
-        defer {
-            try? FileManager.default.removeItem(at: dirA)
-            try? FileManager.default.removeItem(at: dirB)
-        }
-        let cacheA = ModelPickerCache(directory: dirA)
-        let cacheB = ModelPickerCache(directory: dirB)
+        let shared = try makeTempDir("p02-picker-shared")
+        defer { try? FileManager.default.removeItem(at: shared) }
+        let cacheA = ModelPickerCache(directory: shared)
+        let cacheB = ModelPickerCache(directory: shared)
         XCTAssertTrue(cacheA.save(models: ["m1"], appBundleVersion: "1", accountAlias: "a", source: .popover))
         XCTAssertTrue(cacheB.save(models: ["m2"], appBundleVersion: "1", accountAlias: "b", source: .popover))
         cacheA.invalidate(expectedAppVersion: "1", expectedAccountAlias: "a")
@@ -323,5 +333,177 @@ final class P0FileOwnershipRegressionTests {
         XCTAssertEqual(attachments.count, 1)
         store.cleanup(attachments)
         XCTAssertFalse(FileManager.default.fileExists(atPath: attachments[0].fileURL.path))
+    }
+
+    func testPromptInputCleanupDefaultBaseWithTmpStateDir() throws {
+        let tmpState = "/tmp/gemini-task-acp-p02-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: tmpState, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: tmpState) }
+        setenv("GEMINI_TASK_ACP_STATE_DIR", tmpState, 1)
+        defer { unsetenv("GEMINI_TASK_ACP_STATE_DIR") }
+        let store = PromptInputImageStore()
+        let data = Data([0x89, 0x50, 0x4E, 0x47]) + Data(repeating: 0, count: 8)
+        let attachments = try store.materialize([.inline(data: data, mimeType: "image/png", byteCount: data.count)])
+        XCTAssertEqual(attachments.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: attachments[0].fileURL.path))
+        store.cleanup(attachments)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: attachments[0].fileURL.path))
+    }
+
+    func testBugreportSingleFileLogInSharedDir() throws {
+        let root = try makeTempDir("p02-bugreport-single")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let turns = root.appendingPathComponent("turns")
+        try FileManager.default.createDirectory(at: turns, withIntermediateDirectories: true)
+        try "LEAK".write(to: turns.appendingPathComponent("foreign.log"), atomically: true, encoding: .utf8)
+        let managed = "20260104-120000-000-only.log"
+        try "managed\n".write(to: turns.appendingPathComponent(managed), atomically: true, encoding: .utf8)
+        let logPath = root.appendingPathComponent("shared-last-turn.log").path
+        let outDir = root.appendingPathComponent("bundle2")
+        let env: [String: String] = [
+            "GEMINI_TASK_ACP_STATE_DIR": root.path,
+            "GEMINI_TASK_ACP_LOG": logPath,
+        ]
+        let rc = BugreportCommand.run(
+            ["--dir", "--out", outDir.path, "--turns", "3", "--json"],
+            healthProvider: { EnvironmentReport() },
+            decryptCheckProvider: {
+                DecryptCheckReport(
+                    ok: false, mode: "off", alias: nil, storePath: "", keystoreState: "off",
+                    loadedKeyVersions: [], pk: nil, messageIndex: nil, keyVersion: nil,
+                    cipherBytes: nil, plainBytes: nil, textChars: nil, activityBlockCount: nil,
+                    topLevelVarints: [:], error: nil
+                )
+            },
+            environment: env,
+            homeDirectory: "/Users/tester",
+            locale: .en,
+            writeStdout: { _ in }
+        )
+        XCTAssertEqual(rc, 0)
+        let bundleTurns = outDir.appendingPathComponent("turns")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bundleTurns.appendingPathComponent("foreign.log").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bundleTurns.appendingPathComponent(managed).path))
+    }
+
+    func testAXLockSymlinkedParentDirectory() throws {
+        let realParent = try makeTempDir("p02-ax-real-parent")
+        defer { try? FileManager.default.removeItem(at: realParent) }
+        let linkRoot = try makeTempDir("p02-ax-link-root")
+        defer { try? FileManager.default.removeItem(at: linkRoot) }
+        let linkPath = linkRoot.appendingPathComponent("state-link").path
+        try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: realParent.path)
+        let lockDir = URL(fileURLWithPath: linkPath, isDirectory: true)
+        let axLock = AXProcessLock(directory: lockDir)
+        let acquire = axLock.acquire(op: "test", timeout: 0.1, priority: .high)
+        if case .failed = acquire {
+        } else {
+            XCTFail("expected acquire failure for symlinked state directory parent")
+        }
+        XCTAssertEqual(axLock.inspectStatus().state, "error")
+    }
+
+    func testModelPickerCacheHardlinkRefused() throws {
+        let root = try makeTempDir("p02-picker-hardlink")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = ModelPickerCache(directory: root)
+        XCTAssertTrue(cache.save(models: ["m1"], appBundleVersion: "1", accountAlias: "a", source: .popover))
+        let cacheFile = root.appendingPathComponent("model-picker-cache.json")
+        link(cacheFile.path, root.appendingPathComponent("model-picker-cache.hard").path)
+        XCTAssertNil(cache.load(expectedAppVersion: "1", expectedAccountAlias: "a"))
+    }
+
+    func testTurnTraceMixedPrune() throws {
+        let root = try makeTempDir("p02-trace-mixed-prune")
+        defer { try? FileManager.default.removeItem(at: root) }
+        chmod(root.path, 0o700)
+        let traces = root.appendingPathComponent("traces")
+        try FileManager.default.createDirectory(at: traces, withIntermediateDirectories: true)
+        chmod(traces.path, 0o700)
+        try FileManager.default.createDirectory(
+            at: traces.appendingPathComponent("00000000-aaaaaa-bbb-keep.jsonl"),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: traces.appendingPathComponent("20260105-120000-000-dir.jsonl"),
+            withIntermediateDirectories: true
+        )
+        let victim = traces.appendingPathComponent("20260105-120000-000-victim.jsonl")
+        try "victim".write(to: victim, atomically: true, encoding: .utf8)
+        link(victim.path, traces.appendingPathComponent("20260105-120000-001-victimhard.jsonl").path)
+        try FileManager.default.createSymbolicLink(
+            atPath: traces.appendingPathComponent("20260105-120000-002-victimlink.jsonl").path,
+            withDestinationPath: victim.path
+        )
+        for i in 0..<25 {
+            let name = String(format: "20260106-120000-%03d-fill%02d.jsonl", i, i)
+            try "x\n".write(to: traces.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        let tracer = TurnTrace(logDir: root.path, env: ["GEMINI_TASK_ACP_TRACE_CONTENT": "1"])
+        tracer.begin(sessionId: "s", chatUUID: "c", prompt: "p", turnId: "turn-trace-prune")
+        tracer.recordTurnEnd(stopReason: "end_turn", because: "x", sample: nil)
+        let names = try FileManager.default.contentsOfDirectory(atPath: traces.path)
+        let prunableArchives = names.filter { name in
+            guard TurnTrace.isArchiveName(name) else { return false }
+            var st = stat()
+            let entryPath = traces.appendingPathComponent(name).path
+            guard lstat(entryPath, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_uid == geteuid(),
+                  st.st_nlink == 1 else { return false }
+            return true
+        }
+        XCTAssertTrue(prunableArchives.count <= 20)
+        XCTAssertTrue(names.contains(where: { $0 == "00000000-aaaaaa-bbb-keep.jsonl" }))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: victim.path))
+    }
+
+    func testMediaStoresMixedPrune() throws {
+        let root = try makeTempDir("p02-media-mixed")
+        defer { try? FileManager.default.removeItem(at: root) }
+        chmod(root.path, 0o755)
+        let media = root.appendingPathComponent("media")
+        let artifacts = root.appendingPathComponent("artifacts")
+        try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: artifacts, withIntermediateDirectories: true)
+        chmod(media.path, 0o755)
+        chmod(artifacts.path, 0o755)
+
+        func seedMixed(dir: URL, ext: String, isHTML: Bool) {
+            let wrongName = DecodedMediaSupport.sha256Hex16(Data("expected".utf8)) + ".\(ext)"
+            try? Data("wrong-bytes".utf8).write(to: dir.appendingPathComponent(wrongName))
+            let dirTrap = dir.appendingPathComponent(DecodedMediaSupport.sha256Hex16(Data("trap".utf8)) + ".\(ext)")
+            try? FileManager.default.createDirectory(at: dirTrap, withIntermediateDirectories: true)
+            for i in 0..<55 {
+                let data = Data("blob\(i)".utf8)
+                let name = DecodedMediaSupport.sha256Hex16(data) + ".\(ext)"
+                try? data.write(to: dir.appendingPathComponent(name))
+            }
+            let victimData = Data("victim".utf8)
+            let victimName = DecodedMediaSupport.sha256Hex16(victimData) + ".\(ext)"
+            let victim = dir.appendingPathComponent(victimName)
+            try? victimData.write(to: victim)
+            let bogusHex = DecodedMediaSupport.sha256Hex16(Data("bogus".utf8)) + ".\(ext)"
+            link(victim.path, dir.appendingPathComponent(bogusHex).path)
+            try? FileManager.default.createSymbolicLink(
+                atPath: dir.appendingPathComponent(DecodedMediaSupport.sha256Hex16(Data("link".utf8)) + ".\(ext)").path,
+                withDestinationPath: victim.path
+            )
+        }
+
+        seedMixed(dir: media, ext: "png", isHTML: false)
+        seedMixed(dir: artifacts, ext: "txt", isHTML: false)
+
+        GeneratedImageMediaStore.prune(in: media.path, keep: 50)
+        DocumentArtifactStore.prune(in: artifacts.path, keep: DecodedMediaSupport.maxArtifactFiles)
+
+        let mediaNames = try FileManager.default.contentsOfDirectory(atPath: media.path)
+        let artifactNames = try FileManager.default.contentsOfDirectory(atPath: artifacts.path)
+        let wrongStem = DecodedMediaSupport.sha256Hex16(Data("expected".utf8)) + ".png"
+        XCTAssertTrue(mediaNames.contains(wrongStem))
+        XCTAssertTrue(mediaNames.contains(DecodedMediaSupport.sha256Hex16(Data("trap".utf8)) + ".png"))
+        XCTAssertFalse(mediaNames.contains(DecodedMediaSupport.sha256Hex16(Data("blob0".utf8)) + ".png"))
+        XCTAssertFalse(artifactNames.contains(DecodedMediaSupport.sha256Hex16(Data("blob0".utf8)) + ".txt"))
+        XCTAssertTrue(mediaNames.contains(DecodedMediaSupport.sha256Hex16(Data("blob54".utf8)) + ".png"))
     }
 }
