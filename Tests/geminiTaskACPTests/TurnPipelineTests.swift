@@ -28,6 +28,7 @@ final class TurnPipelineTests {
         testUnresolvedConsentBlockResetsGraceOnProgressAndHandlesCancel()
         testBrowserWaitingForUserDoesNotConvergeAsConsentBlock()
         testF52ElicitationTakesPriorityOverUnresolvedConsentBlock()
+        testControlPlaneTruncatedBlocksReadyToFinish()
         testStickyConsentBlockWithRunningGoalDoesNotConverge()
         testConfirmReadMaterialChangePreventsPrematureConsentFinish()
         testFallbackToolCallFailurePreservesIDTitleAndShowsFailureReason()
@@ -3289,5 +3290,21 @@ private extension TurnPipelineTests {
         }
         now += 1
         XCTAssertEqual(watchdog.observe(row)?.elapsed, 10)
+    }
+
+    func testControlPlaneTruncatedBlocksReadyToFinish() {
+        let engine = TurnEngine()
+        var obs = TurnObservation(
+            markdown: "done",
+            stopVisible: false,
+            byteSize: 10,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .complete
+        )
+        obs.controlPlaneTruncated = true
+        let out = engine.process(TurnEngineInput(observation: obs, obsSeq: 1, now: 1))
+        XCTAssertFalse(out.readyToFinish)
+        XCTAssertFalse(engine.isUnresolvedConsentBlocked(obs))
     }
 }

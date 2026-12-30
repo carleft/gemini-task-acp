@@ -73,10 +73,12 @@ Implemented in `Sources/GeminiTaskACPKit/Storage/AccountResolver.swift`:
    - Environment: `GEMINI_TASK_ACP_USER_ALIAS`.
    - Config file: `GEMINI_TASK_ACP_ACCOUNT_CONFIG`, else `~/Library/Application Support/com.google.GeminiMacOS/account_config`.
    - Parse `account_config` as protobuf and read field 4 as UTF-8. It must be non-empty, have no leading/trailing whitespace, and consist only of printable ASCII `0x21...0x7E`; otherwise the alias is unresolved.
-3. Build `<root>` = `~/Library/Caches/com.google.GeminiMacOS/Gemini`.
+3. Build `<root>` = `~/Library/Caches/com.google.GeminiMacOS/Gemini` (default `HOME` honors `environment["HOME"]` when callers omit `home`).
    - If an alias is known: `<root>/<alias>/ChatInfo2.store`.
-   - Otherwise list `<root>` children sorted lexicographically, keep those that contain `ChatInfo2.store`; prefer `user1` if present, else the first. `aliasSource` becomes `fallback-preferred-user1` or `only-cache-directory`.
-   - If none exist: `<root>/user1/ChatInfo2.store` with `fallback-user1-missing`.
+   - Otherwise list `<root>` children sorted lexicographically, keep those that contain `ChatInfo2.store`:
+     - Exactly one store directory: use it with `only-cache-directory`.
+     - Multiple store directories without a resolved alias: fail closed — `alias == nil`, `path == ""`, `aliasSource = ambiguous-multiple-stores`, `candidateAliases` lists every directory (no `user1` or lexicographic guessing).
+   - If none exist: `<root>/user1/ChatInfo2.store` with `fallback-user1-missing` and `alias == nil`.
 
 `account_config` is 18 bytes in the observed install: field 4 (length-delimited, 5 bytes) and field 6 (length-delimited, 9 bytes).
 
@@ -121,8 +123,9 @@ Implemented in `Sources/GeminiTaskACPKit/Storage/AccountResolver.swift`:
   - Watches `<db>` and `<db>-wal`; if either cannot be opened, watches the parent directory and rearms when the file appears.
   - Rearms on `.delete`/`.rename` or when a missing WAL/DB file reappears.
   - `WALWatcher` uses zero debounce; `WALEventSignal` is an `NSCondition` generation counter with `wait(after:timeout:coalesce:)` (default coalesce 25 ms).
-- **Persistent handle (`PersistentChatStore`):** caches one `ChatStoreReader`, reopens if the resolved path changes (refresh every 15 s), if the inode changes, or after a transient SQLite error (20 ms backoff).
-- **Decode cache (`ChatMessageDecryptor`):** keyed by `Z_PK` and validated against `Z_OPT`; invalidated when the store handle generation changes; LRU cap 128 rows. Decrypted `f5` must equal SQL `ZCHATUUID` and `f1` must equal SQL `ZMESSAGEUUID`, otherwise the row is rejected as a hard failure.
+- **Persistent handle (`PersistentChatStore`):** default `pathRefreshInterval = 0` (re-resolve path every access); caches one `ChatStoreReader` while `(path, st_dev, st_ino)` unchanged. `withReader(expectedPath:)` / `withReaderWithGeneration` fail closed on account ambiguity or mid-operation path change (`StoreError.storeChanged`). Transient `SQLITE_BUSY`/`SQLITE_LOCKED` retries once on the same path (20 ms backoff); non-transient errors never re-run the callback on another DB.
+- **Read snapshots (`ReadOnlySQLite.withReadTransaction` / `ChatStoreReader.withReadSnapshot`):** `BEGIN DEFERRED` pins one WAL snapshot across consecutive `SELECT`s inside a read.
+- **Decode cache (`ChatDecryptRowCache` / `ChatMessageDecryptor`):** keyed by `Z_PK` + `Z_OPT`, FIFO eviction, invalidated when the store handle generation changes; optional generation-checked get/store during a single read generation. Decrypted `f5` must equal SQL `ZCHATUUID` and `f1` must equal SQL `ZMESSAGEUUID`, otherwise the row is rejected.
 
 ### 1.5 Other Core Data / SwiftData stores
 
@@ -705,7 +708,7 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 | ChatInfo `f10` | `ChatInfoProto.decodeTitle` | Chat title |
 | User/assistant `f1`, `f2`, `f3`, `f5`, `f9`, `f10`, `f13`, `f16`, `f28`, `f29`, `f32`, `f41`, `f47` | Core message fields (`DecodedChatMessage`) | UUIDs, sender/role, text, chat UUID, delivery status, timestamp, segment/completeness/abort state, `wasStopped`, model names |
 | Assistant `f19` block `f24` (`action_card_content`) | `DecodedActionCard` / pending check | Folder access (`f166.f1=5`) & command execution (`f166.f1=2`) consent card payload (`f2.f1`, `f154`, `f166`); pending iff paired with `f31.f5.f1 = 2` (`blocked`) + `!remyTaskComplete` + `!wasStopped` |
-| Assistant `f19` block `f13` / `f52` | `DecodedActionCard` (`source: .toolConsentF13`) + presence flags | `f13` decoded behind `GEMINI_TASK_ACP_DECODE_F13_CONSENT` (default `true`) when `f4` `toolConsentActions` has both allow and deny buttons (`hasToolConsentBlock` always set; non-interactive/unknown shapes return `nil` and fall back to 4s grace); `hasElicitationsBlock` (`f52` confirmed live as post-answer follow-up suggestion chips) |
+| Assistant `f19` block `f13` / `f52` | `DecodedActionCard` (`source: .toolConsentF13`) + presence flags | Wire-order precedence: duplicate `f24` card IDs keep the latest occurrence (`deduplicatedActionCards` move-to-end). Non-empty but unparseable `f13`/`f24` clears prior cards on that row (`unparsedConsentAfterLastCard`); unknown `f13` button action fields `>= 12` are rejected (not treated as allow). `f13` decoded behind `GEMINI_TASK_ACP_DECODE_F13_CONSENT` (default `true`); `hasElicitationsBlock` (`f52` confirmed live as post-answer follow-up suggestion chips). Tree instance (`f19` > 64), block (`f19.f1` > 4096), or nested field caps set `controlPlaneTruncated` (`truncC=1` in diagnostics) and block pending cards / false-complete finish. |
 | Assistant `f19.f2` (`Images`) / `f19.f21` (`ImageGenerationBlock`) | `DecodedGeneratedImage` | Generated/referenced images; `f19.f2` skips `ICON`/`TINTED_ICON` (`5`/`6`) and `error_code != 0`, preferring validated `full_size_url` over `url`; `f21.f1` carries `f10` (`im_...`) and `f11.f1` (`image_generation_content/...`) |
 | Assistant `f21` | `thinkingLines` | `f7.f3` step lines emitted as ACP thoughts; `f5` step lines from live planning; `f1`/`f2`/`f4` live status lines parsed internally (not emitted as separate ACP chunks) |
 | Assistant `f31.f1` | `DecodedToolCall` | Structured tool call -> ACP `tool_call` / `tool_call_update` (merged by `tool_call_id` f10; provisional f9 or stable `fallback:` disambiguation on shared f9; T3 emits `kind: "other"` + `rawInput["inferredKind"]`) |

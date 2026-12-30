@@ -65,7 +65,8 @@ extension LiveGeminiAXDriver {
             armedBaseline = TurnBaseline(
                 assistantByteSize: 0,
                 requireNewUserRow: true,
-                turnStartedAt: Date().timeIntervalSince1970
+                turnStartedAt: Date().timeIntervalSince1970,
+                storePath: beforeStore.storePath
             )
 
             let tSendStart = CFAbsoluteTimeGetCurrent()
@@ -104,7 +105,8 @@ extension LiveGeminiAXDriver {
                     dbNewUserRowCheck: {
                         self.hasNewEligibleUserRow(
                             before: beforeStore.bindingSnapshot,
-                            minCreatedTimestamp: minCreated
+                            minCreatedTimestamp: minCreated,
+                            expectedStorePath: beforeStore.storePath
                         )
                     },
                     selectionGuard: selectionGuard(.newTask(initial: initialSelection))
@@ -133,7 +135,8 @@ extension LiveGeminiAXDriver {
                         let gen = self.eventMonitor.currentGeneration()
                         if self.hasNewEligibleUserRow(
                             before: beforeStore.bindingSnapshot,
-                            minCreatedTimestamp: minCreated
+                            minCreatedTimestamp: minCreated,
+                            expectedStorePath: beforeStore.storePath
                         ) {
                             return true
                         }
@@ -143,7 +146,8 @@ extension LiveGeminiAXDriver {
                     }
                     return self.hasNewEligibleUserRow(
                         before: beforeStore.bindingSnapshot,
-                        minCreatedTimestamp: minCreated
+                        minCreatedTimestamp: minCreated,
+                        expectedStorePath: beforeStore.storePath
                     )
                 }
             )
@@ -239,7 +243,8 @@ extension LiveGeminiAXDriver {
                 alreadyRetried: failedTurnRetried,
                 initialDeadlineSeconds: failedTurnRetried
                     ? FailedTurnRetryGuard.postRetryDeadlineSeconds
-                    : 8.0
+                    : 8.0,
+                expectedStorePath: beforeStore.storePath
             )
             failedTurnRetried = captured.failedTurnRetried || failedTurnRetried
             let uuidMs = Int(((CFAbsoluteTimeGetCurrent() - tUUIDStart) * 1000).rounded())

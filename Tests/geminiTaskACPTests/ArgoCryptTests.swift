@@ -41,6 +41,53 @@ final class ArgoCryptTests {
         try testRemyDefaultDisplayCapPreservesCompletion()
         try testRemyPastDisplayCapUpdatesExistingCallsOnly()
         try testTopLevelF19ControlPlaneSurvivesCap()
+        try testControlPlaneTruncatedPastTreeAndBlockCaps()
+    }
+
+    func testControlPlaneTruncatedPastTreeAndBlockCaps() throws {
+        let filler = ChatMessageProto.encodeMessageTreeForTesting()
+        var pastTreeCap = Data()
+        ProtobufWireWriter.appendString(1, "m-tree", to: &pastTreeCap)
+        ProtobufWireWriter.appendString(3, "x", to: &pastTreeCap)
+        ProtobufWireWriter.appendString(5, "c", to: &pastTreeCap)
+        for _ in 0..<65 {
+            ProtobufWireWriter.appendBytes(19, filler, to: &pastTreeCap)
+        }
+        ProtobufWireWriter.appendVarintField(32, ChatMessageCompletenessState.complete.rawValue, to: &pastTreeCap)
+        let treeDecoded = try ChatMessageProto.decode(pastTreeCap)
+        XCTAssertTrue(treeDecoded.controlPlaneTruncated)
+        XCTAssertNil(treeDecoded.pendingActionCard)
+        XCTAssertNotEqual(treeDecoded.completionSignal, .complete)
+
+        var blockTree = Data()
+        for _ in 0..<4097 {
+            var block = Data()
+            ProtobufWireWriter.appendBytes(13, Data(), to: &block)
+            ProtobufWireWriter.appendBytes(1, block, to: &blockTree)
+        }
+        let blockDecoded = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m-block",
+                text: "blocked",
+                chatUUID: "c",
+                completenessState: .complete,
+                messageTree: blockTree
+            )
+        )
+        XCTAssertTrue(blockDecoded.controlPlaneTruncated)
+        XCTAssertNil(blockDecoded.pendingActionCard)
+
+        let nestedDecoded = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m-nested",
+                text: "n",
+                chatUUID: "c",
+                turnPairUserUUID: "u",
+                turnPairAssistantUUID: "a"
+            ),
+            limits: ChatMessageDecodeLimits(maxNestedFields: 1)
+        )
+        XCTAssertTrue(nestedDecoded.controlPlaneTruncated)
     }
 
     func testProtobufWireReaderValues() throws {

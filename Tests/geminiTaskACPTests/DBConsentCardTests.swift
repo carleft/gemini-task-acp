@@ -41,6 +41,40 @@ final class DBConsentCardTests {
         testForbiddenHostPositiveButtonCompoundLabelsAndNegatives()
         testButtonSnapshotChildTextFallbackAndReverseExclusion()
         testResidualPostClickDeclinedCardClassification()
+        try testDeduplicatedActionCardsMoveUpdatedCardToEnd()
+    }
+
+    func testDeduplicatedActionCardsMoveUpdatedCardToEnd() throws {
+        let sameRow = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m1",
+                text: "t",
+                chatUUID: "c",
+                messageTree: ChatMessageProto.encodeActionCardBlockForTesting(
+                    cardID: "dup",
+                    title: "A",
+                    body: "first",
+                    allowLabel: "OK",
+                    denyLabel: "No"
+                )
+                    + ChatMessageProto.encodeActionCardBlockForTesting(
+                        cardID: "other",
+                        title: "B",
+                        body: "mid",
+                        allowLabel: "OK",
+                        denyLabel: "No"
+                    )
+                    + ChatMessageProto.encodeActionCardBlockForTesting(
+                        cardID: "dup",
+                        title: "A2",
+                        body: "updated",
+                        allowLabel: "OK",
+                        denyLabel: "No"
+                    )
+            )
+        )
+        XCTAssertEqual(sameRow.actionCards.map(\.cardID), ["other", "dup"])
+        XCTAssertEqual(sameRow.actionCards.last?.title, "A2")
     }
 
     func testPK468FolderCardIsPendingAndSynthesizesDBApproval() throws {

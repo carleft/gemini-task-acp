@@ -112,6 +112,7 @@ struct TurnObservation: Equatable {
     var documentArtifacts: [DecodedDocumentArtifact] = []
     var webSources: [DecodedWebSource] = []
     var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+    var controlPlaneTruncated: Bool = false
 
     /// True only when this sample comes from a fresh decrypted assistant DB row
     /// rather than a held snapshot, transient error, or hard failure.

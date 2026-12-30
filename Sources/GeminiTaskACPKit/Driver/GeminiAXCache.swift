@@ -96,6 +96,7 @@ struct GeminiStoreSnapshot {
     var latestUserMetaValid: Bool = true
     var maxMessagePK: Int64 = 0
     var emptyChatUUIDs: Set<String> = []
+    var storePath: String? = nil
 
     var bindingSnapshot: NewChatStoreSnapshot {
         NewChatStoreSnapshot(

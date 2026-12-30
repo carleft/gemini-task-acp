@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前批次为 P0.3，P0.1–P0.2 已完成。** 评审基线为 `0099afb`（v0.5.1），整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` `0a46743`）。按用户授权连续完成 P0.1–P0.8 后执行整体复核与 `make restart`。
+**当前批次为 P0.4，P0.1–P0.3 已完成。** 评审基线为 `0099afb`（v0.5.1），整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` `0a46743`）。按用户授权连续完成 P0.1–P0.8 后执行整体复核与 `make restart`。
 
 ## 接手说明
 
@@ -20,7 +20,7 @@
 | --- | --- | --- | --- |
 | P0.1 | 测试隔离与注册 | L8.8 | 已完成（离线通过，`make restart` 待 P0 汇总执行） |
 | P0.2 | 文件归属与隐私 | L8.2、L8.5–7 | 已完成（离线通过，备份 `0600` 单测待 Astra 复核前补核） |
-| P0.3 | 聊天与账号归属 | L8.3 | 待开始 |
+| P0.3 | 聊天与账号归属 | L8.3 | 已完成（离线通过） |
 | P0.4 | 授权与二次弹窗 | L8.4–5 | 待开始 |
 | P0.5 | 删除与恢复竞争 | L8.3–5、L8.7 | 待开始 |
 | P0.6 | 发送、取消与停止 | L8.4–5 | 待开始 |
@@ -48,6 +48,11 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **P0.3 · 2026-12-30**　根因：多库账号不明时按名称猜选；`PersistentChatStore` 缓存路径且重试可跨库；新聊天超时回退选歧义候选；侧栏单查与批查优先级不一致；`ConversationImageIndex` 两次取 reader 跨快照混合；重复 `sessionId` 单查取首条；授权卡原地更新被末项选错、未知 `f13`/`f24` 未清旧卡、控制面截断未上报、`heldOrPending` 致命错误可携带旧授权。修复：`AccountResolver` 多库无别名 fail-closed，协同 P0.2 在别名为空时跳过删盘缓存；`PersistentChatStore` 默认实时解析、`expectedPath` 校验与 `withReadSnapshot` 单快照事务；`TurnBaseline`/`GeminiStoreSnapshot` 固定 `storePath`；`ChatStoreSidebarQuery` 统一 `resolveUniqueMatch`；`NewChatBindingSupport` 去除歧义回退；`SessionStore` 隔离重复 `sessionId`；`deduplicatedActionCards` 移至末尾、非空未解析 `f13`/`f24` 清旧卡、`parseNested` 与树/块上限上报 `controlPlaneTruncated`、`heldOrPending` 在致命错误清空 `approval`。同步更新 `docs/gemini-db-schema.md`。
+- **维护成本**　统一账号、侧栏、新聊天、会话 ID、卡片去重和快照一致性规则。改动 41 个既有文件（+1160/-339 行），覆盖 Core/Storage/Driver/ACP、10 组测试与数据库手册。
+- **验证**　三项静态守卫通过；`make test` 38/38 + ACP mock 通过（~16.6s）。未执行实机与 `make restart`。
+- **交接**　下一步实施 P0.4（授权与二次弹窗）；`armBaseline` 失败中止留待 P0.6，部分结果掩盖失败留待 P0.8。
 
 - **P0.2 · 2026-12-30**　根因：单文件 `GEMINI_TASK_ACP_LOG` 会将 `turns/`、`traces/`、`bridge.log` 重定向至共享目录；既有目录权限被强制收紧为 `0700`；日志/追踪/媒体/缓存清理及 `ax-ui.lock`/`gc.lock` 缺少属主、单链接和命名校验；`bugreport` 可打包外部日志并静默覆盖已有 `.zip`；JS 备份未保证 `0600` 排他创建。修复：新增 `Support/SecureFileSupport.swift` 统一归属与排他发布原语；解耦单文件日志覆盖；保护既有目录权限（缺失仍建 `0700`，拒绝组/其他可写目录）；`DocumentArtifactStore`/`GeneratedImageMediaStore` 动态跟随 `HOME`/`STATE_DIR` 并做内容哈希校验；`ModelPickerCache` 按版本与账号失效且拒绝目录/链接；`bugreport` 过滤受管归档并排他写出 `.zip`；JS `setup-accessibility`/`setup-t3`/`uninstall-t3` 拒绝链接/可写目录并用 `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` 创建备份。
 - **维护成本**　新增 `SecureFileSupport.swift` 供 6 层复用，未新增配置开关或持久化格式。改动 20 个既有文件（+909/-424 行），新增 `SecureFileSupport.swift` 与 `P0FileOwnershipRegressionTests.swift`（15 项回归）。

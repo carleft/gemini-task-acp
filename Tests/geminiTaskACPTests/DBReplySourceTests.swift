@@ -2726,8 +2726,8 @@ final class DBReplySourceTests {
             XCTAssertEqual(hold.origin, .heldAfterAssistant)
             XCTAssertNil(hold.error)
         }
-        XCTAssertEqual(read(.transientError("busy"), 1803).origin, .none)
-        XCTAssertEqual(read(.hardFailure("read"), 1804).origin, .none)
+        XCTAssertEqual(read(.transientError("busy"), 1803).origin, .heldAfterAssistant)
+        XCTAssertEqual(read(.hardFailure("read"), 1804).origin, .heldAfterAssistant)
         snapshot.completionSignal = .complete
         for now in [1805.0, 2405] {
             XCTAssertEqual(read(.decrypted(snapshot), now).origin, .assistant)

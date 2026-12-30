@@ -5,13 +5,14 @@ import Foundation
 /// and repeated `account_config` reads. Reopens automatically if the path or inode changes.
 final class PersistentChatStore {
     private let lock = NSLock()
-    private var resolvedPath = ""
+    private var resolvedLocation = StoreLocation(alias: nil, aliasSource: "", path: "")
     private var resolvedAt: TimeInterval = 0
     private var reader: ChatStoreReader?
+    private var storeDevice: UInt64 = 0
     private var storeInode: UInt64 = 0
     private var openGeneration: UInt64 = 0
     private let pathRefreshInterval: TimeInterval
-    private let pathProvider: () -> String
+    private let locationProvider: () -> StoreLocation
 
     var generation: UInt64 {
         lock.lock()
@@ -20,77 +21,154 @@ final class PersistentChatStore {
     }
 
     init(
-        pathProvider: @escaping () -> String = { AccountResolver.resolveStore().path },
-        pathRefreshInterval: TimeInterval = 15
+        pathProvider: @escaping () -> String,
+        pathRefreshInterval: TimeInterval = 0
     ) {
-        self.pathProvider = pathProvider
+        self.locationProvider = {
+            let path = pathProvider()
+            return StoreLocation(alias: nil, aliasSource: "path-provider", path: path)
+        }
         self.pathRefreshInterval = pathRefreshInterval
+    }
+
+    init(
+        locationProvider: @escaping () -> StoreLocation,
+        pathRefreshInterval: TimeInterval = 0
+    ) {
+        self.locationProvider = locationProvider
+        self.pathRefreshInterval = pathRefreshInterval
+    }
+
+    convenience init() {
+        self.init(locationProvider: { AccountResolver.resolveStore() }, pathRefreshInterval: 0)
     }
 
     func currentPath(forceRefresh: Bool = false) -> String {
         lock.lock()
         defer { lock.unlock() }
-        return resolvePathLocked(forceRefresh: forceRefresh)
+        return resolveLocationLocked(forceRefresh: forceRefresh).path
     }
 
-    func withReader<T>(_ body: (ChatStoreReader) throws -> T) throws -> T? {
+    func withReaderWithGeneration<T>(
+        expectedPath: String? = nil,
+        _ body: (ChatStoreReader) throws -> T
+    ) throws -> (value: T, generation: UInt64, path: String)? {
         lock.lock()
+        var initialPath = ""
         do {
-            guard let active = try openReaderLocked(forceReopen: false) else {
+            let location = resolveLocationLocked(forceRefresh: false)
+            if location.isAmbiguous {
+                reader = nil
+                storeDevice = 0
+                storeInode = 0
+                lock.unlock()
+                throw StoreError.ambiguousStore(
+                    "Multiple Gemini account stores found and active account is unresolved"
+                )
+            }
+            if let expected = expectedPath, !expected.isEmpty, location.path != expected {
+                lock.unlock()
+                throw StoreError.storeChanged("chat store switched during operation")
+            }
+            guard let active = try openReaderLocked(location: location, forceReopen: false) else {
                 lock.unlock()
                 return nil
             }
+            initialPath = active.path
+            let generation = openGeneration
             let value = try body(active)
             lock.unlock()
-            return value
+            return (value, generation, active.path)
         } catch {
             let transient = (error as? StoreError)?.isTransient == true
                 || (error as? SQLiteFailure)?.isTransient == true
-            reader = nil
-            storeInode = 0
-            lock.unlock()
-            if transient {
-                usleep(20_000)
+            if error is StoreError || error is SQLiteFailure {
+                reader = nil
+                storeDevice = 0
+                storeInode = 0
             }
+            if !transient {
+                lock.unlock()
+                throw error
+            }
+            lock.unlock()
+            usleep(20_000)
             lock.lock()
             defer { lock.unlock() }
-            guard let reopened = try openReaderLocked(forceReopen: true) else { return nil }
-            return try body(reopened)
+            let reopenedLocation = resolveLocationLocked(forceRefresh: true)
+            if reopenedLocation.isAmbiguous {
+                reader = nil
+                storeDevice = 0
+                storeInode = 0
+                throw StoreError.ambiguousStore(
+                    "Multiple Gemini account stores found and active account is unresolved"
+                )
+            }
+            if reopenedLocation.path != initialPath
+                || (expectedPath.map { !$0.isEmpty && reopenedLocation.path != $0 } ?? false) {
+                reader = nil
+                storeDevice = 0
+                storeInode = 0
+                throw StoreError.storeChanged("chat store changed during transient retry")
+            }
+            guard let reopened = try openReaderLocked(location: reopenedLocation, forceReopen: true) else {
+                return nil
+            }
+            let value = try body(reopened)
+            return (value, openGeneration, reopened.path)
         }
     }
 
-    private func resolvePathLocked(forceRefresh: Bool) -> String {
+    func withReader<T>(
+        expectedPath: String? = nil,
+        _ body: (ChatStoreReader) throws -> T
+    ) throws -> T? {
+        try withReaderWithGeneration(expectedPath: expectedPath, body)?.value
+    }
+
+    private func resolveLocationLocked(forceRefresh: Bool) -> StoreLocation {
         let now = CFAbsoluteTimeGetCurrent()
-        if !forceRefresh && !resolvedPath.isEmpty && now - resolvedAt < pathRefreshInterval {
-            return resolvedPath
+        if !forceRefresh, !resolvedLocation.path.isEmpty, now - resolvedAt < pathRefreshInterval {
+            return resolvedLocation
         }
-        resolvedPath = pathProvider()
+        let location = locationProvider()
+        if location.isAmbiguous {
+            return location
+        }
+        resolvedLocation = location
         resolvedAt = now
-        return resolvedPath
+        return location
     }
 
-    private func openReaderLocked(forceReopen: Bool) throws -> ChatStoreReader? {
-        let path = resolvePathLocked(forceRefresh: forceReopen)
-        guard FileManager.default.isReadableFile(atPath: path) else {
+    private func openReaderLocked(location: StoreLocation, forceReopen: Bool) throws -> ChatStoreReader? {
+        let path = location.path
+        guard !path.isEmpty, FileManager.default.isReadableFile(atPath: path) else {
             reader = nil
+            storeDevice = 0
             storeInode = 0
             return nil
         }
-        let inode = currentInode(path)
-        if !forceReopen, let existing = reader, existing.path == path, inode != 0, inode == storeInode {
+        let identity = fileIdentity(path)
+        if !forceReopen,
+           let existing = reader,
+           existing.path == path,
+           identity.device != 0,
+           identity.device == storeDevice,
+           identity.inode == storeInode {
             return existing
         }
         let opened = try ChatStoreReader(path: path)
         reader = opened
-        storeInode = inode
+        storeDevice = identity.device
+        storeInode = identity.inode
         openGeneration &+= 1
         return opened
     }
 
-    private func currentInode(_ path: String) -> UInt64 {
+    private func fileIdentity(_ path: String) -> (device: UInt64, inode: UInt64) {
         var info = stat()
-        guard stat(path, &info) == 0 else { return 0 }
-        return UInt64(info.st_ino)
+        guard stat(path, &info) == 0 else { return (0, 0) }
+        return (UInt64(info.st_dev), UInt64(info.st_ino))
     }
 }
 

@@ -13,6 +13,38 @@ final class SidebarLocateTests {
         try testSessionStoreTitleDeterminism()
         try testChatExistsTreatsPlaceholderRowsAsPresent()
         testRequireVisibleRowRejectsCollapsedOrHiddenSelectedCache()
+        try testSidebarBatchParityAndAliasCollisionFailClosed()
+    }
+
+    func testSidebarBatchParityAndAliasCollisionFailClosed() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("parity.store")
+        try createRankStore(at: url.path, rows: [
+            RankRow(pk: 1, opt: 7, updated: 10, chatUUID: "c_collision", robin: "c_primary"),
+            RankRow(pk: 2, opt: 6, updated: 20, chatUUID: "c_primary", robin: "c_robin_only"),
+        ])
+        let reader = try ChatStoreReader(path: url.path)
+        let single = try reader.sidebarRank(matching: "c_primary")
+        XCTAssertEqual(single?.chatUUID, "c_primary")
+        let batch = try reader.sidebarChatMetas(matching: ["c_primary"])
+        XCTAssertEqual(batch["c_primary"]?.chatUUID, "c_primary")
+        let dual = try reader.sidebarChatMetas(matching: ["c_collision", "c_primary"])
+        XCTAssertEqual(dual["c_primary"]?.chatUUID, "c_primary")
+        XCTAssertEqual(dual["c_collision"]?.chatUUID, "c_collision")
+        XCTAssertNotEqual(dual["c_collision"]?.chatUUID, dual["c_primary"]?.chatUUID)
+
+        let ambDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: ambDir) }
+        let ambURL = ambDir.appendingPathComponent("ambiguous.store")
+        try createRankStore(at: ambURL.path, rows: [
+            RankRow(pk: 10, opt: 4, updated: 1, chatUUID: "c_a", robin: "c_shared"),
+            RankRow(pk: 11, opt: 5, updated: 2, chatUUID: "c_b", robin: "c_shared"),
+        ])
+        let ambReader = try ChatStoreReader(path: ambURL.path)
+        XCTAssertNil(try ambReader.sidebarRank(matching: "c_shared"))
+        let ambBatch = try ambReader.sidebarChatMetas(matching: ["c_shared"])
+        XCTAssertNil(ambBatch["c_shared"])
     }
 
     func testSidebarRankOrderingAndPlaceholders() throws {
@@ -377,6 +409,10 @@ final class SidebarLocateTests {
           ZCHATUUID VARCHAR,
           ZROBINCONVERSATIONID VARCHAR,
           ZENCRYPTEDPROTOBYTES BLOB
+        );
+        CREATE TABLE ZCHATMESSAGESTOREDMODEL (
+          Z_PK INTEGER PRIMARY KEY,
+          ZCHATUUID VARCHAR
         );
         """)
         for row in rows {

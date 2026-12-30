@@ -55,7 +55,8 @@ extension LiveGeminiAXDriver {
             afterUserIndex: baseline.dbUserIndex,
             excludingUserPK: baseline.dbUserPK,
             requireNewUserRow: baseline.requireNewUserRow,
-            turnStartedAt: baseline.turnStartedAt
+            turnStartedAt: baseline.turnStartedAt,
+            expectedStorePath: baseline.storePath
         )
         let readUserRowConfirmed: Bool
         if case .noNewRow(let confirmed) = result {
@@ -94,12 +95,14 @@ extension LiveGeminiAXDriver {
         var dbUserPK: Int64?
         var dbValid = true
         var submittedBaseline = StopTurnBaseline(userPK: 0, assistantPK: 0, valid: false)
+        var pinnedStorePath: String?
         switch latestTurnDBMetas(chatUUID) {
         case .success(let pair):
             dbIndex = pair.assistant?.messageIndex
             dbPK = pair.assistant?.pk
             dbUserIndex = pair.user?.messageIndex
             dbUserPK = pair.user?.pk
+            pinnedStorePath = pair.storePath
             submittedBaseline = StopTurnBaseline(
                 userPK: pair.user?.pk ?? 0,
                 assistantPK: pair.assistant?.pk ?? 0
@@ -123,31 +126,34 @@ extension LiveGeminiAXDriver {
             dbUserPK: dbUserPK,
             requireNewUserRow: true,
             turnStartedAt: Date().timeIntervalSince1970,
-            dbBaselineValid: dbValid
+            dbBaselineValid: dbValid,
+            storePath: pinnedStorePath ?? prior?.storePath
         )
         armedBaseline = baseline
         StderrLog.write("baseline bytes=\(baseline.assistantByteSize) dbIndex=\(baseline.dbAssistantIndex.map(String.init) ?? "-") dbPK=\(baseline.dbAssistantPK.map(String.init) ?? "-") userIndex=\(baseline.dbUserIndex.map(String.init) ?? "-") userPK=\(baseline.dbUserPK.map(String.init) ?? "-")")
         return submittedBaseline
     }
 
-    func latestTurnDBMetas(_ chatUUID: String) -> Result<(assistant: AssistantMessageMeta?, user: MessageMeta?), Error> {
-        guard !chatUUID.isEmpty else { return .success((nil, nil)) }
+    func latestTurnDBMetas(
+        _ chatUUID: String
+    ) -> Result<(assistant: AssistantMessageMeta?, user: MessageMeta?, storePath: String?), Error> {
+        guard !chatUUID.isEmpty else { return .success((nil, nil, nil)) }
         do {
-            guard let pair = try chatStore.withReader({ reader -> (AssistantMessageMeta?, MessageMeta?) in
+            guard let fetched = try chatStore.withReaderWithGeneration({ reader in
                 let assistant = try reader.latestAssistantMeta(chatUUID: chatUUID)
                 let user = try reader.latestUserMeta(chatUUID: chatUUID)
-                return (assistant, user)
+                return (assistant, user, reader.path)
             }) else {
                 return .failure(StoreError.open("chat store unavailable"))
             }
-            return .success(pair)
+            return .success((fetched.value.0, fetched.value.1, fetched.path))
         } catch {
             return .failure(error)
         }
     }
 
     func latestAssistantDBMeta(_ chatUUID: String) -> Result<AssistantMessageMeta?, Error> {
-        latestTurnDBMetas(chatUUID).map(\.assistant)
+        latestTurnDBMetas(chatUUID).map { $0.assistant }
     }
 
     func applyReusedExistingChatBaseline(chatUUID: String, preSend: StoreSnapshot) {
@@ -164,6 +170,7 @@ extension LiveGeminiAXDriver {
         baseline.requireNewUserRow = true
         baseline.turnStartedAt = baseline.turnStartedAt ?? Date().timeIntervalSince1970
         baseline.dbBaselineValid = true
+        baseline.storePath = preSend.storePath ?? baseline.storePath
         armedBaseline = baseline
     }
 

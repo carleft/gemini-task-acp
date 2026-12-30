@@ -241,6 +241,10 @@ struct DecodedChatMessage: Equatable {
     var toolCallsDisplayTruncated: Bool = false
     /// True when top-level field walking hit `maxTopLevelFields`; control-plane fields still scanned.
     var topLevelFieldsTruncated: Bool = false
+    /// Consent / completion control metadata was truncated past tree/block/nested limits.
+    var controlPlaneTruncated: Bool = false
+    /// A newer unparseable `f13`/`f24` block cleared prior action cards in wire order.
+    var unparsedConsentAfterLastCard: Bool = false
 
     var modelName: String {
         ModelNameNormalizer.normalize(
@@ -275,6 +279,7 @@ struct DecodedChatMessage: Equatable {
     }
 
     var pendingActionCard: DecodedActionCard? {
+        guard !controlPlaneTruncated else { return nil }
         guard !actionCards.isEmpty else { return nil }
         let blocked = latestGoalStatus == .blocked || activeToolConsentBlock
         guard blocked, !remyTaskComplete, !wasStopped else { return nil }
@@ -308,6 +313,9 @@ struct DecodedChatMessage: Equatable {
     }
 
     var completionSignal: DBCompletionSignal {
+        if controlPlaneTruncated && !wasStopped && abortReason != .userStopped {
+            return .streaming
+        }
         if wasStopped || abortReason == .userStopped {
             return .stopped
         }
@@ -356,6 +364,9 @@ struct ChatMessageDecodeLimits: Equatable {
     var maxTopLevelFields: Int = 65_536
     var maxDecodedRemyInstances: Int = 8_192
     var maxToolCalls: Int = DecodedMediaSupport.maxToolCallsPerRow
+    var maxDecodedTreeInstances: Int = 64
+    var maxBlocksPerTree: Int = 4_096
+    var maxNestedFields: Int = ChatMessageProtoWire.maxNestedFields
     var decodeF13Consent: Bool = RuntimeConfig.decodeF13Consent()
 
     static var `default`: ChatMessageDecodeLimits { ChatMessageDecodeLimits() }

@@ -37,7 +37,8 @@ extension LiveGeminiAXDriver {
                     latestUserMeta: userMeta,
                     latestUserMetaValid: userMetaValid,
                     maxMessagePK: captured.maxMessagePK,
-                    emptyChatUUIDs: captured.emptyChatUUIDs
+                    emptyChatUUIDs: captured.emptyChatUUIDs,
+                    storePath: reader.path
                 )
             })
         } catch let error as DriverError {
@@ -68,7 +69,8 @@ extension LiveGeminiAXDriver {
         } else {
             minCreated = nil
         }
-        let found: Bool = (try? chatStore.withReader { reader in
+        let expectedPath = baseline.storePath
+        let found: Bool = (try? chatStore.withReader(expectedPath: expectedPath) { reader in
             let rows = try reader.newUserMessageChats(
                 afterMessagePK: afterPK,
                 minCreatedTimestamp: minCreated
@@ -80,9 +82,10 @@ extension LiveGeminiAXDriver {
 
     func hasNewEligibleUserRow(
         before: NewChatStoreSnapshot,
-        minCreatedTimestamp: Double
+        minCreatedTimestamp: Double,
+        expectedStorePath: String? = nil
     ) -> Bool {
-        let found: Bool = (try? chatStore.withReader { reader in
+        let found: Bool = (try? chatStore.withReader(expectedPath: expectedStorePath) { reader in
             let rows = try reader.newUserMessageChats(
                 afterMessagePK: before.maxMessagePK,
                 minCreatedTimestamp: minCreatedTimestamp
@@ -117,7 +120,8 @@ extension LiveGeminiAXDriver {
         initialSelection: SidebarSelectionReadResult = .unreadable,
         allowFailedCardRetry: Bool = true,
         alreadyRetried: Bool = false,
-        initialDeadlineSeconds: TimeInterval = 8.0
+        initialDeadlineSeconds: TimeInterval = 8.0,
+        expectedStorePath: String? = nil
     ) throws -> (chatUUID: String, hasUserRow: Bool, failedTurnRetried: Bool) {
         let invocationStarted = CFAbsoluteTimeGetCurrent()
         var phaseStartedAt = invocationStarted
@@ -143,9 +147,9 @@ extension LiveGeminiAXDriver {
                 allowPriority2: true,
                 allowPriority2WithoutMessages: true,
                 allowSidebarFallback: false,
-                allowAmbiguousFallback: false,
                 performSidebarAX: false,
-                deadline: CFAbsoluteTimeGetCurrent()
+                deadline: CFAbsoluteTimeGetCurrent(),
+                expectedStorePath: expectedStorePath
             ) {
                 return (chosen.chatUUID, chosen.hasUserRow, failedTurnRetried)
             }
@@ -314,9 +318,9 @@ extension LiveGeminiAXDriver {
                 allowPriority2: allowPriority2,
                 allowPriority2WithoutMessages: allowPriority2WithoutMessages,
                 allowSidebarFallback: allowSidebarFallback,
-                allowAmbiguousFallback: false,
                 performSidebarAX: true,
-                deadline: effectiveDeadline()
+                deadline: effectiveDeadline(),
+                expectedStorePath: expectedStorePath
             ) {
                 if let accepted = acceptBinding(chosen, remaining: remaining) {
                     return accepted
@@ -336,9 +340,9 @@ extension LiveGeminiAXDriver {
             allowPriority2: true,
             allowPriority2WithoutMessages: true,
             allowSidebarFallback: true,
-            allowAmbiguousFallback: true,
-            performSidebarAX: false,
-            deadline: effectiveDeadline()
+            performSidebarAX: true,
+            deadline: min(effectiveDeadline(), CFAbsoluteTimeGetCurrent() + 0.35),
+            expectedStorePath: expectedStorePath
         ) {
             if chosen.hasUserRow {
                 return (chosen.chatUUID, true, failedTurnRetried)
@@ -365,13 +369,18 @@ extension LiveGeminiAXDriver {
         }
         if let previousLatest,
            before.emptyChatUUIDs.contains(previousLatest) {
-            let recentUser: Bool = (try? chatStore.withReader { reader in
+            let eligible: [NewUserMessageCandidate] = (try? chatStore.withReader(expectedPath: expectedStorePath) { reader in
                 try reader.newUserMessageChats(
                     afterMessagePK: before.maxMessagePK,
                     minCreatedTimestamp: minCreated
-                ).contains(where: { $0.chatUUID == previousLatest })
-            }) ?? false
-            if recentUser {
+                )
+            }) ?? []
+            let filtered = NewChatBindingSupport.eligibleNewUserMessages(
+                eligible,
+                before: before,
+                prewarmedPlaceholderUUID: nil
+            )
+            if Set(filtered.map(\.chatUUID)) == [previousLatest] {
                 return (previousLatest, true, failedTurnRetried)
             }
         }
@@ -561,14 +570,14 @@ extension LiveGeminiAXDriver {
         allowPriority2: Bool,
         allowPriority2WithoutMessages: Bool,
         allowSidebarFallback: Bool,
-        allowAmbiguousFallback: Bool,
         performSidebarAX: Bool,
-        deadline: CFAbsoluteTime
+        deadline: CFAbsoluteTime,
+        expectedStorePath: String? = nil
     ) -> (chatUUID: String, hasUserRow: Bool)? {
         let loaded: (
             messages: [NewUserMessageCandidate],
             rows: [NewChatRowCandidate]
-        )? = try? chatStore.withReader { reader in
+        )? = try? chatStore.withReader(expectedPath: expectedStorePath) { reader in
             (
                 try reader.newUserMessageChats(
                     afterMessagePK: before.maxMessagePK,
@@ -611,8 +620,7 @@ extension LiveGeminiAXDriver {
                 selectedSidebarUUID: selectedSidebarUUID,
                 allowPriority2: allowPriority2,
                 allowPriority2WithoutMessages: allowPriority2WithoutMessages,
-                allowSidebarFallback: false,
-                allowAmbiguousFallback: allowAmbiguousFallback
+                allowSidebarFallback: false
             ) else { return nil }
             return bindingResult(chosen)
         }
@@ -642,7 +650,7 @@ extension LiveGeminiAXDriver {
                 deadline: deadline
             )
             if let rawSelected = selectedSidebarUUID, !bindingCandidateUUIDs.contains(rawSelected),
-               let map = try? chatStore.withReader({ try $0.sidebarChatMetas(matching: [rawSelected]) }),
+               let map = try? chatStore.withReader(expectedPath: expectedStorePath, { try $0.sidebarChatMetas(matching: [rawSelected]) }),
                let resolved = map[rawSelected]?.chatUUID, !resolved.isEmpty {
                 selectedSidebarUUID = resolved
             }
@@ -654,7 +662,7 @@ extension LiveGeminiAXDriver {
             let identifiers = snapshot.conversationIDs
             let metas: [String: ChatStoreReader.SidebarChatMeta]
             do {
-                guard let loaded = try chatStore.withReader({ try $0.sidebarChatMetas(matching: identifiers) })
+                guard let loaded = try chatStore.withReader(expectedPath: expectedStorePath, { try $0.sidebarChatMetas(matching: identifiers) })
                 else { return nil }
                 metas = loaded
             } catch {
@@ -686,8 +694,7 @@ extension LiveGeminiAXDriver {
                 selectedSidebarUUID: built.selectedChatUUID,
                 allowPriority2: allowPriority2,
                 allowPriority2WithoutMessages: allowPriority2WithoutMessages,
-                allowSidebarFallback: true,
-                allowAmbiguousFallback: allowAmbiguousFallback
+                allowSidebarFallback: true
             ) else { return nil }
             return bindingResult(chosen)
         }

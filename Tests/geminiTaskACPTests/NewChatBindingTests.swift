@@ -27,6 +27,63 @@ final class NewChatBindingTests {
         try testCaptureChatUUIDCancelThrowsWhenNoDBRow()
         testFailedTurnEmptyBindingSuppressedAfterRetry()
         try testCaptureChatUUIDHasUserRowFastReturnSkipsRetry()
+        try testSelectNewChatUUIDFailClosedWhenAmbiguous()
+    }
+
+    func testSelectNewChatUUIDFailClosedWhenAmbiguous() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: Date())
+        let created = Date().timeIntervalSinceReferenceDate
+        try fixture.insertChat(pk: 220, uuid: "c_amb_a", zOpt: 2)
+        try fixture.insertChat(pk: 221, uuid: "c_amb_b", zOpt: 2)
+        try fixture.insertMessage(pk: before.maxMessagePK + 1, chatUUID: "c_amb_a", isUser: true, createdTime: created)
+        try fixture.insertMessage(pk: before.maxMessagePK + 2, chatUUID: "c_amb_b", isUser: true, createdTime: created)
+        let messages = try reader.newUserMessageChats(
+            afterMessagePK: before.maxMessagePK,
+            minCreatedTimestamp: minCreated
+        )
+        let rows = try reader.chats(afterRowID: before.maxChatRowID)
+        XCTAssertNil(NewChatBindingSupport.selectNewChatUUID(
+            before: before,
+            newUserMessages: messages,
+            newChatRows: rows,
+            sidebar: [],
+            prewarmedPlaceholderUUID: nil,
+            selectedSidebarUUID: nil,
+            allowPriority2: true,
+            allowPriority2WithoutMessages: true,
+            allowSidebarFallback: true
+        ))
+        let sidebarRows = [
+            SidebarChatCandidate(
+                chatUUID: "c_amb_a",
+                isSelected: false,
+                chatRowID: 220,
+                messageCount: 1,
+                hasRecentUserMessage: true
+            ),
+            SidebarChatCandidate(
+                chatUUID: "c_amb_b",
+                isSelected: false,
+                chatRowID: 221,
+                messageCount: 1,
+                hasRecentUserMessage: true
+            ),
+        ]
+        XCTAssertNil(NewChatBindingSupport.selectNewChatUUID(
+            before: before,
+            newUserMessages: messages,
+            newChatRows: rows,
+            sidebar: sidebarRows,
+            prewarmedPlaceholderUUID: nil,
+            selectedSidebarUUID: nil,
+            allowPriority2: false,
+            allowPriority2WithoutMessages: false,
+            allowSidebarFallback: true
+        ))
     }
 
     func testReaderLoadsAllChatUUIDsAndEmptyPlaceholders() throws {
@@ -540,7 +597,6 @@ final class NewChatBindingTests {
             allowPriority2: false,
             allowPriority2WithoutMessages: false,
             allowSidebarFallback: false,
-            allowAmbiguousFallback: false
         )
         XCTAssertNil(withoutSelection)
         let withSelection = NewChatBindingSupport.selectNewChatUUID(
@@ -553,7 +609,6 @@ final class NewChatBindingTests {
             allowPriority2: false,
             allowPriority2WithoutMessages: false,
             allowSidebarFallback: false,
-            allowAmbiguousFallback: false
         )
         XCTAssertEqual(withSelection, "c_new_b")
     }

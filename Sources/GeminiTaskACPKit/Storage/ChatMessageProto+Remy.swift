@@ -10,15 +10,23 @@ extension ChatMessageProto {
         var goalStatus: RemyGoalStatus?
         var browserActuationState: UInt64?
         var taskComplete = false
+        var controlPlaneTruncated = false
     }
 
     static func decodeRemyProcessingState(
         _ data: Data,
         depth: Int,
-        decodeDisplay: Bool
+        decodeDisplay: Bool,
+        maxNestedFields: Int = ChatMessageProtoWire.maxNestedFields
     ) -> ParsedRemyState? {
         var result = ParsedRemyState()
-        let ok = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        var nestedTruncated = false
+        let ok = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: maxNestedFields,
+            truncated: &nestedTruncated
+        ) { field, value in
             switch field {
             case 1:
                 // Always decode f1 so an existing `callID` update is not dropped past
@@ -126,6 +134,7 @@ extension ChatMessageProto {
                 break
             }
         }
+        result.controlPlaneTruncated = nestedTruncated
         return ok ? result : nil
     }
 

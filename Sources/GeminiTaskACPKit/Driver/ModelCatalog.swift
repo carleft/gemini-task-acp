@@ -92,8 +92,11 @@ enum ModelCatalog {
         guard let rawDict = NSDictionary(contentsOfFile: file) as? [String: Any] else {
             return []
         }
-        let resolvedAlias = RuntimeConfig.cleaned(alias)
-            ?? AccountResolver.resolveStore(home: home, environment: environment).alias
+        let location = AccountResolver.resolveStore(home: home, environment: environment)
+        if location.isAmbiguous {
+            return []
+        }
+        let resolvedAlias = RuntimeConfig.cleaned(alias) ?? location.alias
         return badgeModelNames(fromPlistDictionary: rawDict, alias: resolvedAlias)
     }
 

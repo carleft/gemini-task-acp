@@ -45,57 +45,86 @@ final class ChatMessageDecryptor {
         afterUserIndex: Int? = nil,
         excludingUserPK: Int64? = nil,
         requireNewUserRow: Bool = false,
-        turnStartedAt: TimeInterval? = nil
+        turnStartedAt: TimeInterval? = nil,
+        expectedStorePath: String? = nil
     ) -> DBReplyReadResult {
         do {
-            guard let batch = try chatStore.withReader({ reader -> (
-                userMetas: [MessageMeta],
-                userRows: [Int64: EncryptedAssistantRow],
-                assistantMetas: [AssistantMessageMeta],
-                assistantRows: [Int64: EncryptedAssistantRow]
-            ) in
-                let userMetas: [MessageMeta]
-                var userRows: [Int64: EncryptedAssistantRow] = [:]
-                if requireNewUserRow {
-                    userMetas = try reader.userRowsMeta(
-                        chatUUID: chatUUID,
-                        afterIndex: afterUserIndex,
-                        excludingPK: excludingUserPK
-                    )
-                    if userMetas.isEmpty {
-                        return ([], [:], [], [:])
-                    }
-                    userRows.reserveCapacity(userMetas.count)
-                    for meta in userMetas {
-                        if let encrypted = try reader.encryptedRow(pk: meta.pk) {
+            struct ReadBatch {
+                var userMetas: [MessageMeta]
+                var userRows: [Int64: EncryptedAssistantRow]
+                var assistantMetas: [AssistantMessageMeta]
+                var assistantRows: [Int64: EncryptedAssistantRow]
+            }
+            guard let fetched = try chatStore.withReaderWithGeneration(expectedPath: expectedStorePath, { reader in
+                try reader.withReadSnapshot {
+                    let userMetas: [MessageMeta]
+                    var userRows: [Int64: EncryptedAssistantRow] = [:]
+                    if requireNewUserRow {
+                        userMetas = try reader.userRowsMeta(
+                            chatUUID: chatUUID,
+                            afterIndex: afterUserIndex,
+                            excludingPK: excludingUserPK
+                        )
+                        if userMetas.isEmpty {
+                            return ReadBatch(userMetas: [], userRows: [:], assistantMetas: [], assistantRows: [:])
+                        }
+                        userRows.reserveCapacity(userMetas.count)
+                        for meta in userMetas {
+                            guard let encrypted = try reader.encryptedRow(pk: meta.pk) else {
+                                throw StoreError.query("snapshot mismatch", code: 0)
+                            }
+                            guard encrypted.opt == meta.opt,
+                                  encrypted.chatUUID.isEmpty || encrypted.chatUUID == chatUUID else {
+                                throw StoreError.query("snapshot mismatch", code: 0)
+                            }
                             userRows[meta.pk] = encrypted
                         }
+                    } else {
+                        userMetas = []
                     }
-                } else {
-                    userMetas = []
-                }
 
-                let metas = try reader.assistantRowsMeta(
-                    chatUUID: chatUUID,
-                    afterIndex: afterIndex,
-                    excludingPK: excludingPK
-                )
-                if metas.isEmpty {
-                    return (userMetas, userRows, [], [:])
-                }
-                var rows: [Int64: EncryptedAssistantRow] = [:]
-                rows.reserveCapacity(metas.count)
-                for meta in metas {
-                    if let encrypted = try reader.encryptedAssistantRow(pk: meta.pk) {
+                    let metas = try reader.assistantRowsMeta(
+                        chatUUID: chatUUID,
+                        afterIndex: afterIndex,
+                        excludingPK: excludingPK
+                    )
+                    if metas.isEmpty {
+                        return ReadBatch(userMetas: userMetas, userRows: userRows, assistantMetas: [], assistantRows: [:])
+                    }
+                    var rows: [Int64: EncryptedAssistantRow] = [:]
+                    rows.reserveCapacity(metas.count)
+                    for meta in metas {
+                        guard let encrypted = try reader.encryptedAssistantRow(pk: meta.pk) else {
+                            throw StoreError.query("snapshot mismatch", code: 0)
+                        }
+                        guard encrypted.opt == meta.opt,
+                              encrypted.chatUUID.isEmpty || encrypted.chatUUID == chatUUID else {
+                            throw StoreError.query("snapshot mismatch", code: 0)
+                        }
                         rows[meta.pk] = encrypted
                     }
+                    return ReadBatch(
+                        userMetas: userMetas,
+                        userRows: userRows,
+                        assistantMetas: metas,
+                        assistantRows: rows
+                    )
                 }
-                return (userMetas, userRows, metas, rows)
             }) else {
                 return .hardFailure("chat store unavailable")
             }
-            invalidateCacheIfStoreChanged()
-            let (userMetas, userRows, allAssistantMetas, encryptedRows) = batch
+            let generation = fetched.generation
+            if chatStore.generation != generation {
+                return .transientError("chat store generation changed during read")
+            }
+            rowCache.invalidateIfStoreChanged(generation: generation)
+            let batch = fetched.value
+            let (userMetas, userRows, allAssistantMetas, encryptedRows) = (
+                batch.userMetas,
+                batch.userRows,
+                batch.assistantMetas,
+                batch.assistantRows
+            )
 
             var matchedUserMeta: MessageMeta?
             var matchedUserUUID: String?
@@ -105,11 +134,11 @@ final class ChatMessageDecryptor {
                 }
                 for meta in userMetas.reversed() {
                     let decoded: CachedDecodedRow
-                    if let cached = rowCache.row(pk: meta.pk, opt: meta.opt) {
+                    if let cached = rowCache.row(pk: meta.pk, opt: meta.opt, expectedGeneration: generation) {
                         decoded = cached
                     } else if let encrypted = userRows[meta.pk] {
                         decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
-                        rowCache.store(decoded)
+                        rowCache.store(decoded, generation: generation)
                     } else {
                         return .transientError("user row not yet readable")
                     }
@@ -143,14 +172,14 @@ final class ChatMessageDecryptor {
             decodedRows.reserveCapacity(metas.count)
             for meta in metas {
                 let decoded: CachedDecodedRow
-                if let cached = rowCache.row(pk: meta.pk, opt: meta.opt) {
+                if let cached = rowCache.row(pk: meta.pk, opt: meta.opt, expectedGeneration: generation) {
                     decoded = cached
                 } else {
                     guard let encrypted = encryptedRows[meta.pk] else {
                         return .transientError("assistant row not yet readable")
                     }
                     decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
-                    rowCache.store(decoded)
+                    rowCache.store(decoded, generation: generation)
                 }
                 if let expectedUserUUID = matchedUserUUID,
                    !expectedUserUUID.isEmpty,
@@ -369,14 +398,20 @@ final class ChatMessageDecryptor {
 
     /// Locates one generated image in conversation order using the `(pk, opt)` decode cache.
     /// Fails closed (`nil`) when any assistant row in the chat cannot be decrypted.
-    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+    func computeImageAddress(
+        chatUUID: String,
+        messagePK: Int64,
+        imageSlotKey: String,
+        expectedStorePath: String? = nil
+    ) -> DBImageAddress? {
         imageIndex.computeImageAddress(
             chatUUID: chatUUID,
             messagePK: messagePK,
             imageSlotKey: imageSlotKey,
-            onBeforeDecode: { self.invalidateCacheIfStoreChanged() },
-            decodeRow: { meta, uuid, encrypted in
-                self.decodedAssistantRow(meta: meta, chatUUID: uuid, encrypted: encrypted)
+            expectedStorePath: expectedStorePath,
+            onBeforeDecode: { generation in self.rowCache.invalidateIfStoreChanged(generation: generation) },
+            decodeRow: { meta, uuid, encrypted, generation in
+                self.decodedAssistantRow(meta: meta, chatUUID: uuid, encrypted: encrypted, generation: generation)
             }
         )
     }
@@ -384,13 +419,18 @@ final class ChatMessageDecryptor {
     /// Counts generated images on assistant rows in `chatUUID`.
     /// When `upToInclusivePK` is set, only rows with `Z_PK <= upToInclusivePK` are counted.
     /// Fails closed when any required assistant row cannot be decrypted.
-    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+    func conversationImageCount(
+        chatUUID: String,
+        upToInclusivePK: Int64?,
+        expectedStorePath: String? = nil
+    ) -> Int? {
         imageIndex.conversationImageCount(
             chatUUID: chatUUID,
             upToInclusivePK: upToInclusivePK,
-            onBeforeDecode: { self.invalidateCacheIfStoreChanged() },
-            decodeRow: { meta, uuid, encrypted in
-                self.decodedAssistantRow(meta: meta, chatUUID: uuid, encrypted: encrypted)
+            expectedStorePath: expectedStorePath,
+            onBeforeDecode: { generation in self.rowCache.invalidateIfStoreChanged(generation: generation) },
+            decodeRow: { meta, uuid, encrypted, generation in
+                self.decodedAssistantRow(meta: meta, chatUUID: uuid, encrypted: encrypted, generation: generation)
             }
         )
     }
@@ -472,21 +512,24 @@ final class ChatMessageDecryptor {
             turnPairUserUUID: decoded.turnPairUserUUID,
             remyDisplayTruncated: decoded.remyDisplayTruncated,
             toolCallsDisplayTruncated: decoded.toolCallsDisplayTruncated,
-            topLevelFieldsTruncated: decoded.topLevelFieldsTruncated
+            topLevelFieldsTruncated: decoded.topLevelFieldsTruncated,
+            controlPlaneTruncated: decoded.controlPlaneTruncated,
+            unparsedConsentAfterLastCard: decoded.unparsedConsentAfterLastCard
         )
     }
 
     private func decodedAssistantRow(
         meta: MessageMeta,
         chatUUID: String,
-        encrypted: EncryptedAssistantRow
+        encrypted: EncryptedAssistantRow,
+        generation: UInt64
     ) -> CachedDecodedRow? {
-        if let cached = rowCache.row(pk: meta.pk, opt: meta.opt) {
+        if let cached = rowCache.row(pk: meta.pk, opt: meta.opt, expectedGeneration: generation) {
             return cached
         }
         do {
             let decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
-            rowCache.store(decoded)
+            rowCache.store(decoded, generation: generation)
             return decoded
         } catch {
             return nil

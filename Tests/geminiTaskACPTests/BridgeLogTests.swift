@@ -16,6 +16,7 @@ final class BridgeLogTests {
         try testSessionStoreRejectsSymlinkLockAndPreservesCorruptWithoutSpam()
         try testSessionStoreConcurrentReadWriteConsistency()
         try testSessionStoreWriteResultsAndRollbackOnSaveFailure()
+        try testSessionStoreDuplicateSessionIdIsolation()
         try testAcpSessionNewFailsWhenSessionsUnreadable()
         try testAcpSetTitleFailsWhenSessionLockUnavailable()
         try testPostSubmitPersistenceFailureSurfacesMaybeSent()
@@ -510,6 +511,59 @@ final class BridgeLogTests {
             return
         }
         XCTAssertEqual(store.get("sess_roll")?.title, "T1")
+    }
+
+    func testSessionStoreDuplicateSessionIdIsolation() throws {
+        let root = try makeTempDir("sessionstore-dup")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionsPath = root.appendingPathComponent("sessions.json")
+        let json = """
+        [
+          {"sessionId":"sess_ok","chatUUID":"c_ok","cwd":"/tmp","model":"Neon","title":"OK","createdAt":1,"updatedAt":1,"turnCount":1},
+          {"sessionId":"sess_dup","chatUUID":"c_A","cwd":"/tmp","model":"Neon","title":"A","createdAt":1,"updatedAt":1,"turnCount":1},
+          {"sessionId":"sess_dup","chatUUID":"c_B","cwd":"/tmp","model":"Neon","title":"B","createdAt":2,"updatedAt":2,"turnCount":1}
+        ]
+        """
+        try json.write(to: sessionsPath, atomically: true, encoding: .utf8)
+        let store = SessionStore(directory: root, environment: [:])
+        XCTAssertNil(store.get("sess_dup"))
+        XCTAssertEqual(store.get("sess_ok")?.chatUUID, "c_ok")
+        do {
+            _ = try store.getFresh("sess_dup")
+            XCTFail("expected conflicted read")
+        } catch SessionStoreReadError.conflicted {
+        } catch {
+            XCTFail("expected conflicted, got \(error)")
+        }
+        let now = Date().timeIntervalSince1970
+        XCTAssertEqual(
+            store.upsert(SessionRecord(
+                sessionId: "sess_dup",
+                chatUUID: "c_new",
+                cwd: "/tmp",
+                model: "Neon",
+                title: "N",
+                createdAt: now,
+                updatedAt: now,
+                turnCount: 1
+            )),
+            .failed(.conflicted)
+        )
+        XCTAssertEqual(store.mutate("sess_dup") { $0.title = "X" }, .failed(.conflicted))
+        XCTAssertEqual(store.remove("sess_dup"), .failed(.conflicted))
+        do {
+            _ = try store.allFreshStrict()
+            XCTFail("expected unreadable strict load")
+        } catch SessionStoreReadError.unreadable {
+        } catch {
+            XCTFail("expected unreadable, got \(error)")
+        }
+        XCTAssertEqual(store.mutate("sess_ok") { $0.title = "Still OK" }, .written)
+        XCTAssertEqual(store.get("sess_ok")?.title, "Still OK")
+        let disk = try String(contentsOf: sessionsPath, encoding: .utf8)
+        XCTAssertTrue(disk.contains("sess_dup"))
+        XCTAssertTrue(disk.contains("c_A"))
+        XCTAssertTrue(disk.contains("c_B"))
     }
 
     func testAcpSessionNewFailsWhenSessionsUnreadable() throws {

@@ -87,8 +87,11 @@ enum DBReplySnapshotCombiner {
             goalStatus: goalStatus,
             activeConsent: activeConsent
         )
+        let controlPlaneTruncated = rows.contains(where: \.controlPlaneTruncated)
         let completionSignal: DBCompletionSignal
-        if latest.wasStopped || latest.completionSignal == .stopped {
+        if controlPlaneTruncated && !latest.wasStopped {
+            completionSignal = .streaming
+        } else if latest.wasStopped || latest.completionSignal == .stopped {
             completionSignal = .stopped
         } else if latest.remyTaskComplete
             && !latest.browserWaitingForUser
@@ -157,7 +160,8 @@ enum DBReplySnapshotCombiner {
             turnPairUserUUID: latest.turnPairUserUUID,
             remyDisplayTruncated: rows.contains(where: \.remyDisplayTruncated),
             toolCallsDisplayTruncated: rows.contains(where: \.toolCallsDisplayTruncated),
-            topLevelFieldsTruncated: rows.contains(where: \.topLevelFieldsTruncated)
+            topLevelFieldsTruncated: rows.contains(where: \.topLevelFieldsTruncated),
+            controlPlaneTruncated: controlPlaneTruncated
         )
     }
 
@@ -179,6 +183,7 @@ enum DBReplySnapshotCombiner {
                 || row.remyTaskComplete
                 || row.wasStopped
                 || row.hasElicitationsBlock
+                || row.unparsedConsentAfterLastCard
                 || (row.hasToolConsentBlock && !cardRowHasF13)
                 || (!row.hasToolConsentBlock
                     && row.completenessLabel == "complete"

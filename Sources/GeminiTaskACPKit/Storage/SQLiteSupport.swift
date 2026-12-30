@@ -136,6 +136,19 @@ final class ReadOnlySQLite {
         }
         return Data(bytes: ptr, count: length)
     }
+
+    /// Pins a single WAL read snapshot across multiple `SELECT` statements.
+    func withReadTransaction<T>(_ body: () throws -> T) throws -> T {
+        try exec("BEGIN DEFERRED;")
+        do {
+            let value = try body()
+            try? exec("ROLLBACK;")
+            return value
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
 }
 
 /// Unified read-only file-system watcher for SQLite stores (`<db>`, `<db>-wal`, parent directory).

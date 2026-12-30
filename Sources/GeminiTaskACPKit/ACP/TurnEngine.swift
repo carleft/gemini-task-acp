@@ -599,7 +599,8 @@ final class TurnEngine {
     }
 
     func isUnresolvedConsentBlocked(_ sample: TurnObservation) -> Bool {
-        !sample.blocksFinish && Self.hasCardlessConsent(sample)
+        guard !sample.controlPlaneTruncated else { return false }
+        return !sample.blocksFinish && Self.hasCardlessConsent(sample)
     }
 
     // A hold retains the consent wait bit, but cannot itself authorize completion.
@@ -831,6 +832,7 @@ final class TurnEngine {
         now: TimeInterval,
         consentReady: Bool
     ) -> Bool {
+        if sample.controlPlaneTruncated || sample.blocksFinish { return false }
         if needsReconcile(update) { return false }
         if isF52Elicitation(sample, requireSuggestions: true) {
             return true

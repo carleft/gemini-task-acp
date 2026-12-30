@@ -197,4 +197,12 @@ final class ChatStoreReader {
     func recentEncryptedAssistantRows(chatUUID: String? = nil, limit: Int) throws -> [EncryptedAssistantRow] {
         try messageQuery.recentEncryptedAssistantRows(chatUUID: chatUUID, limit: limit)
     }
+
+    func withReadSnapshot<T>(_ body: () throws -> T) throws -> T {
+        do {
+            return try sqlite.withReadTransaction(body)
+        } catch let failure as SQLiteFailure {
+            throw StoreError.query(failure.message, code: failure.code)
+        }
+    }
 }

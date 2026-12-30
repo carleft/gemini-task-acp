@@ -58,6 +58,14 @@ final class ChatDecryptRowCache {
         return entry.row
     }
 
+    func row(pk: Int64, opt: Int, expectedGeneration: UInt64) -> CachedDecodedRow? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard cachedStoreGeneration == expectedGeneration else { return nil }
+        guard let entry = cache[pk], entry.opt == opt else { return nil }
+        return entry.row
+    }
+
     /// Keep the first non-empty alt / inline bytes / dimensions for a slot across row re-flushes.
     func preserveFirstSeenImageMetadata(
         pk: Int64,
@@ -91,6 +99,20 @@ final class ChatDecryptRowCache {
     func store(_ row: CachedDecodedRow) {
         lock.lock()
         defer { lock.unlock() }
+        if cache[row.pk] == nil {
+            cacheOrder.append(row.pk)
+        }
+        cache[row.pk] = CachedDecryptEntry(opt: row.opt, row: row)
+        while cacheOrder.count > maxCachedRows {
+            let oldest = cacheOrder.removeFirst()
+            cache.removeValue(forKey: oldest)
+        }
+    }
+
+    func store(_ row: CachedDecodedRow, generation: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == cachedStoreGeneration else { return }
         if cache[row.pk] == nil {
             cacheOrder.append(row.pk)
         }

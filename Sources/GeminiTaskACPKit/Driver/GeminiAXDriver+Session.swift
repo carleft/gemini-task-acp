@@ -231,6 +231,12 @@ extension LiveGeminiAXDriver {
         report.alias = location.alias
         report.aliasSource = location.aliasSource
         report.storePath = location.path
+        if location.isAmbiguous {
+            report.storeReadable = false
+            report.storeError =
+                "Multiple Gemini account stores found (\(location.candidateAliases.joined(separator: ", "))) and active account is unresolved; set GEMINI_TASK_ACP_USER_ALIAS or GEMINI_TASK_ACP_CHAT_STORE"
+            report.notes.append(report.storeError ?? "")
+        }
         report.replySourceMode = "db"
         report.connectedFolders = FolderAuthResolver.connectedFolders()
         if !report.accessibilityTrusted {
@@ -254,7 +260,9 @@ extension LiveGeminiAXDriver {
                 report.geminiSignedIn = false
                 report.notes.append("Gemini is not signed in. Sign in to Gemini.app before dispatching tasks.")
             }
-            report.storeReadable = readableStore(location.path, into: &report)
+            if !location.isAmbiguous {
+                report.storeReadable = readableStore(location.path, into: &report)
+            }
             return report
         }
         report.geminiRunning = true
@@ -295,7 +303,9 @@ extension LiveGeminiAXDriver {
         } else {
             report.notes.append("Gemini is running, but no readable standard main window is available.")
         }
-        report.storeReadable = readableStore(location.path, into: &report)
+        if !location.isAmbiguous {
+            report.storeReadable = readableStore(location.path, into: &report)
+        }
         if report.connectedFolders.isEmpty {
             report.notes.append("No parent directories are authorized for the current account. The first turn will still include the Working Directory, and Gemini will prompt for folder access as needed.")
         }

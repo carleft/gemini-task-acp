@@ -147,6 +147,7 @@ struct SessionRecord: Codable, Equatable {
 
 enum SessionStoreReadError: Error {
     case unreadable
+    case conflicted
 }
 
 enum SessionStoreWriteResult: Equatable {
@@ -160,6 +161,7 @@ enum SessionStoreWriteFailure: Equatable {
     case lockUnavailable
     case unreadable
     case saveFailed
+    case conflicted
 }
 
 /// Thread-safe `sessionId` map.
@@ -200,6 +202,7 @@ final class SessionStore {
     private var lastParseFailureFingerprint: FileFingerprint?
     private var lastReloadHadCorruptEntry = false
     private var preservedCorruptRawObjects: [Any] = []
+    private var conflictedSessionIDs: Set<String> = []
 
     private var sessionsURL: URL { directory.appendingPathComponent("sessions.json") }
     private var lockURL: URL { directory.appendingPathComponent("sessions.lock") }
@@ -213,6 +216,7 @@ final class SessionStore {
         lock.lock()
         defer { lock.unlock() }
         reloadIfChangedOnDiskLocked()
+        if conflictedSessionIDs.contains(sessionId) { return nil }
         return sessions[sessionId]
     }
 
@@ -222,6 +226,9 @@ final class SessionStore {
         defer { lock.unlock() }
         guard reloadFromDisk() else {
             throw SessionStoreReadError.unreadable
+        }
+        if conflictedSessionIDs.contains(sessionId) {
+            throw SessionStoreReadError.conflicted
         }
         return sessions[sessionId]
     }
@@ -298,6 +305,9 @@ final class SessionStore {
         guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return .failed(.unreadable) }
+        if conflictedSessionIDs.contains(record.sessionId) {
+            return .failed(.conflicted)
+        }
         var incoming = record
         incoming.requestedModel = RuntimeConfig.cleaned(incoming.requestedModel)
         incoming.threadId = RuntimeConfig.cleaned(incoming.threadId)
@@ -329,6 +339,9 @@ final class SessionStore {
         guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return .failed(.unreadable) }
+        if conflictedSessionIDs.contains(sessionId) {
+            return .failed(.conflicted)
+        }
         guard let existing = sessions[sessionId] else { return .notFound }
         var record = existing
         body(&record)
@@ -348,6 +361,9 @@ final class SessionStore {
         guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return .failed(.unreadable) }
+        if conflictedSessionIDs.contains(sessionId) {
+            return .failed(.conflicted)
+        }
         guard sessions[sessionId] != nil else { return .notFound }
         let snapshot = sessions
         sessions.removeValue(forKey: sessionId)
@@ -401,6 +417,7 @@ final class SessionStore {
             if err == ENOENT || err == ENOTDIR {
                 sessions = [:]
                 preservedCorruptRawObjects = []
+                conflictedSessionIDs = []
                 lastLoadedState = .missing
                 lastParseFailureFingerprint = nil
                 lastReloadHadCorruptEntry = false
@@ -446,14 +463,29 @@ final class SessionStore {
         var preservedRaw: [Any] = []
         var hadCorruptEntry = false
         let decoder = JSONDecoder()
+        var idCounts: [String: Int] = [:]
         for object in array {
+            if let rawID = object["sessionId"] as? String {
+                idCounts[rawID, default: 0] += 1
+            }
+            if let recordData = try? JSONSerialization.data(withJSONObject: object),
+               let record = try? decoder.decode(SessionRecord.self, from: recordData) {
+                let rawID = object["sessionId"] as? String
+                if rawID != record.sessionId {
+                    idCounts[record.sessionId, default: 0] += 1
+                }
+            }
+        }
+        let conflicted = Set(idCounts.filter { $0.value > 1 }.map(\.key))
+        for object in array {
+            let rawID = object["sessionId"] as? String
             guard let recordData = try? JSONSerialization.data(withJSONObject: object),
                   let record = try? decoder.decode(SessionRecord.self, from: recordData) else {
                 hadCorruptEntry = true
                 preservedRaw.append(object)
                 continue
             }
-            if loaded[record.sessionId] != nil {
+            if conflicted.contains(record.sessionId) || (rawID.map { conflicted.contains($0) } ?? false) {
                 hadCorruptEntry = true
                 preservedRaw.append(object)
                 continue
@@ -461,6 +493,7 @@ final class SessionStore {
             loaded[record.sessionId] = record
         }
         sessions = loaded
+        conflictedSessionIDs = conflicted
         preservedCorruptRawObjects = preservedRaw
         lastReloadHadCorruptEntry = hadCorruptEntry
         lastParseFailureFingerprint = nil

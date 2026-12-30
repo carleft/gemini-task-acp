@@ -275,9 +275,10 @@ extension LiveGeminiAXDriver {
         clearPickerMemoryFields()
         let appVersion = Self.geminiAppBundleVersion()
         let accountAlias = currentPickerAccountAlias()
+        guard !accountAlias.isEmpty else { return }
         pickerCache.invalidate(
             expectedAppVersion: appVersion.isEmpty ? nil : appVersion,
-            expectedAccountAlias: accountAlias.isEmpty ? nil : accountAlias
+            expectedAccountAlias: accountAlias
         )
     }
 

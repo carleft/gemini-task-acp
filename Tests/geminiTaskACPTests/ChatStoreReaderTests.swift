@@ -228,7 +228,8 @@ final class ChatStoreReaderTests {
                 byteSize: 111,
                 messageUUID: "e1",
                 hasTaskArtifacts: true,
-                encryptedBytes: Data([0x01, 0x02, 0x03])
+                encryptedBytes: Data([0x01, 0x02, 0x03]),
+                chatUUID: "c_one"
             )
         )
         XCTAssertEqual(
@@ -240,7 +241,8 @@ final class ChatStoreReaderTests {
                 byteSize: 555,
                 messageUUID: "e5",
                 hasTaskArtifacts: true,
-                encryptedBytes: Data([0x0A, 0x0B, 0x0C, 0x0D])
+                encryptedBytes: Data([0x0A, 0x0B, 0x0C, 0x0D]),
+                chatUUID: "c_two"
             )
         )
         XCTAssertNil(try reader.encryptedAssistantRow(pk: 2), "NULL blob must be nil")
@@ -376,6 +378,46 @@ final class ChatStoreReaderTests {
         try testEncryptedAssistantRow()
         testStoreErrorIsTransient()
         try testPersistentChatStoreReopensAfterInodeChange()
+        try testPersistentChatStoreExpectedPathMismatchFailsClosed()
+        try testPersistentChatStoreDefaultRefreshesPathEachAccess()
+    }
+
+    func testPersistentChatStoreExpectedPathMismatchFailsClosed() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pathA = dir.appendingPathComponent("a.store").path
+        let pathB = dir.appendingPathComponent("b.store").path
+        try createStore(at: pathA, chats: ["c_a"], messages: [])
+        try createStore(at: pathB, chats: ["c_b"], messages: [])
+        var current = pathA
+        let store = PersistentChatStore(pathProvider: { current }, pathRefreshInterval: 0)
+        _ = try store.withReader { _ in }
+        current = pathB
+        do {
+            _ = try store.withReader(expectedPath: pathA) { _ in }
+            XCTFail("expected storeChanged")
+        } catch StoreError.storeChanged {
+        } catch {
+            XCTFail("expected storeChanged, got \(error)")
+        }
+    }
+
+    func testPersistentChatStoreDefaultRefreshesPathEachAccess() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pathA = dir.appendingPathComponent("ChatInfo2.store").path
+        let pathB = dir.appendingPathComponent("other.store").path
+        try createStore(at: pathA, chats: ["c_a"], messages: [
+            TestMessage(pk: 1, chatUUID: "c_a", messageIndex: 0, messageUUID: "m1"),
+        ])
+        try createStore(at: pathB, chats: ["c_b"], messages: [
+            TestMessage(pk: 1, chatUUID: "c_b", messageIndex: 0, messageUUID: "m2"),
+        ])
+        var current = pathA
+        let store = PersistentChatStore(pathProvider: { current })
+        XCTAssertEqual(try store.withReader { try $0.latestChatUUID() }, "c_a")
+        current = pathB
+        XCTAssertEqual(try store.withReader { try $0.latestChatUUID() }, "c_b")
     }
 
     private func makeTempDirectory() throws -> URL {

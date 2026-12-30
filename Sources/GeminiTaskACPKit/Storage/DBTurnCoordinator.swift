@@ -19,6 +19,8 @@ struct TurnBaseline: Equatable {
     var turnStartedAt: TimeInterval? = nil
     /// When false, DB follow-up must not query with a nil / unknown cursor.
     var dbBaselineValid: Bool = true
+    /// `ChatInfo2.store` path pinned when this baseline was armed (mid-turn DB switch detection).
+    var storePath: String? = nil
 
     static let empty = TurnBaseline(
         assistantByteSize: 0
@@ -109,20 +111,36 @@ enum DBTurnCoordinator {
                 surfacedError = nil
             }
             var resolvedApproval = approval
-            if resolvedApproval == nil, let card = snapshot.pendingActionCard {
+            if !snapshot.controlPlaneTruncated,
+               resolvedApproval == nil,
+               let card = snapshot.pendingActionCard {
                 resolvedApproval = ApprovalRequest.fromDBActionCard(
                     card,
                     pk: snapshot.pk,
                     toolCalls: snapshot.remyToolCalls
                 )
             }
+            var blocksFinish = resolvedApproval != nil
+            var resolvedStopVisible = stopVisible
+            var observationError = surfacedError
+            if snapshot.controlPlaneTruncated {
+                blocksFinish = true
+                resolvedStopVisible = true
+                resolvedApproval = nil
+                if !snapshot.wasStopped, snapshot.completenessLabel == "complete" {
+                    observationError =
+                        "DB reply control metadata truncated; cannot verify approval or completion state"
+                }
+            }
             return dbObservation(
                 snapshot: snapshot,
                 origin: .assistant,
                 approval: resolvedApproval,
-                blocksFinish: resolvedApproval != nil,
-                error: surfacedError,
-                diagnostic: snapshot.diagnosticSummary
+                stopVisible: resolvedStopVisible,
+                blocksFinish: blocksFinish,
+                error: observationError,
+                diagnostic: snapshot.diagnosticSummary,
+                controlPlaneTruncated: snapshot.controlPlaneTruncated
             )
 
         case .noNewRow(let readUserConfirmed):
@@ -251,7 +269,8 @@ enum DBTurnCoordinator {
         stopVisible: Bool? = nil,
         blocksFinish: Bool,
         error: String?,
-        diagnostic: String
+        diagnostic: String,
+        controlPlaneTruncated: Bool = false
     ) -> TurnObservation {
         let streaming = stopVisible ?? (snapshot.completionSignal == .streaming)
         return TurnObservation(
@@ -291,7 +310,8 @@ enum DBTurnCoordinator {
             followUpSuggestions: snapshot.followUpSuggestions,
             documentArtifacts: snapshot.documentArtifacts,
             webSources: snapshot.webSources,
-            unhandledMessageTreeFields: snapshot.unhandledMessageTreeFields
+            unhandledMessageTreeFields: snapshot.unhandledMessageTreeFields,
+            controlPlaneTruncated: controlPlaneTruncated
         )
     }
 
@@ -346,13 +366,16 @@ enum DBTurnCoordinator {
         diagnostic: String
     ) -> TurnObservation {
         if let snapshot {
+            let heldApproval = error == nil ? holdPreservingApproval(approval, snapshot: snapshot) : nil
             return dbObservation(
                 snapshot: snapshot,
-                approval: holdPreservingApproval(approval, snapshot: snapshot),
+                origin: .heldAfterAssistant,
+                approval: heldApproval,
                 stopVisible: true,
                 blocksFinish: true,
                 error: error,
-                diagnostic: diagnostic
+                diagnostic: diagnostic,
+                controlPlaneTruncated: snapshot.controlPlaneTruncated
             )
         }
         var pending = pendingObservation(

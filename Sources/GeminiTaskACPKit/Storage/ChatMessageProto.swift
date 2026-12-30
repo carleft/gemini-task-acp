@@ -15,7 +15,22 @@ enum ChatMessageProtoWire {
         maxFields: Int = maxNestedFields,
         _ visitor: (_ fieldNumber: UInt64, _ value: ProtobufWireValue) -> Void
     ) -> Bool {
-        guard depth <= maxNestedDepth else { return false }
+        var truncated = false
+        return parseNested(slice, depth: depth, maxFields: maxFields, truncated: &truncated, visitor)
+    }
+
+    @discardableResult
+    static func parseNested(
+        _ slice: Data,
+        depth: Int,
+        maxFields: Int = maxNestedFields,
+        truncated: inout Bool,
+        _ visitor: (_ fieldNumber: UInt64, _ value: ProtobufWireValue) -> Void
+    ) -> Bool {
+        guard depth <= maxNestedDepth else {
+            truncated = true
+            return false
+        }
         var seen = 0
         do {
             try ProtobufWireReader.parse(slice) { fieldNumber, value in
@@ -27,6 +42,7 @@ enum ChatMessageProtoWire {
             }
             return true
         } catch NestingLimit.reached {
+            truncated = true
             return true
         } catch {
             return false
@@ -101,7 +117,6 @@ enum ChatMessageProto {
     /// `33` thinking-summary mirror.
     public static let knownIgnoredMessageTreeFields: Set<UInt64> = [1, 3, 4, 5, 6, 10, 31, 33]
 
-    private static let maxDecodedTreeInstances = 64
     private static let maxDecodedThinkingInstances = 256
     /// Top-level fields that affect turn completion, delivery, or wait/block state.
     private static let controlPlaneTopLevelFields: Set<UInt64> = [9, 16, 19, 29, 31, 32, 41]
@@ -157,6 +172,8 @@ enum ChatMessageProto {
         var generationBlockOrdinal = 0
         var remyDisplayTruncated = false
         var topLevelFieldsTruncated = false
+        var controlPlaneTruncated = false
+        var unparsedConsentAfterLastCard = false
 
         do {
             try ProtobufWireReader.parse(data) { fieldNumber, value in
@@ -190,9 +207,18 @@ enum ChatMessageProto {
                     }
                 case 9:
                     if case .bytes(let range) = value,
-                       let statusData = ChatMessageProtoWire.nestedSlice(data, base: base, range: range),
-                       let decodedStatus = decodeDeliveryStatus(statusData, depth: 1) {
-                        deliveryStatus = decodedStatus
+                       let statusData = ChatMessageProtoWire.nestedSlice(data, base: base, range: range) {
+                        var deliveryTruncated = false
+                        if let decodedStatus = decodeDeliveryStatus(
+                            statusData,
+                            depth: 1,
+                            truncated: &deliveryTruncated
+                        ) {
+                            deliveryStatus = decodedStatus
+                        }
+                        if deliveryTruncated {
+                            controlPlaneTruncated = true
+                        }
                     }
                 case 10:
                     if case .varint(let raw) = value {
@@ -224,8 +250,9 @@ enum ChatMessageProto {
                     }
                 case 19:
                     thoughtField19Count += 1
-                    if decodedTreeInstances < maxDecodedTreeInstances,
-                       case .bytes(let range) = value,
+                    if decodedTreeInstances >= limits.maxDecodedTreeInstances {
+                        controlPlaneTruncated = true
+                    } else if case .bytes(let range) = value,
                        let treeData = ChatMessageProtoWire.nestedSlice(data, base: base, range: range) {
                         decodedTreeInstances += 1
                         if let flags = decodeMessageTree(
@@ -233,8 +260,18 @@ enum ChatMessageProto {
                             depth: 1,
                             imagesBlockOrdinal: &imagesBlockOrdinal,
                             generationBlockOrdinal: &generationBlockOrdinal,
-                            decodeF13Consent: limits.decodeF13Consent
+                            decodeF13Consent: limits.decodeF13Consent,
+                            limits: limits
                         ) {
+                            if flags.controlPlaneTruncated {
+                                controlPlaneTruncated = true
+                            }
+                            if flags.clearedPriorActionCards {
+                                actionCards = []
+                            }
+                            if flags.unparsedConsentAfterLastCard {
+                                unparsedConsentAfterLastCard = true
+                            }
                             if flags.hasToolConsentBlock {
                                 hasToolConsentBlock = true
                             }
@@ -254,6 +291,8 @@ enum ChatMessageProto {
                                 unhandledMessageTreeFields,
                                 flags.unhandledMessageTreeFields
                             )
+                        } else {
+                            controlPlaneTruncated = true
                         }
                     }
                 case 21:
@@ -279,7 +318,13 @@ enum ChatMessageProto {
                 case 26:
                     if case .bytes(let range) = value,
                        let pairData = ChatMessageProtoWire.nestedSlice(data, base: base, range: range) {
-                        _ = ChatMessageProtoWire.parseNested(pairData, depth: 1) { field, nestedValue in
+                        var pairTruncated = false
+                        _ = ChatMessageProtoWire.parseNested(
+                            pairData,
+                            depth: 1,
+                            maxFields: limits.maxNestedFields,
+                            truncated: &pairTruncated
+                        ) { field, nestedValue in
                             guard case .bytes(let nestedRange) = nestedValue,
                                   let str = ChatMessageProtoWire.bestEffortUTF8(pairData, base: pairData.startIndex, range: nestedRange) else {
                                 return
@@ -291,6 +336,9 @@ enum ChatMessageProto {
                             } else if field == 2 {
                                 turnPairAssistantUUID = trimmed
                             }
+                        }
+                        if pairTruncated {
+                            controlPlaneTruncated = true
                         }
                     }
                 case 28:
@@ -317,8 +365,12 @@ enum ChatMessageProto {
                     if let parsed = decodeRemyProcessingState(
                         blockData,
                         depth: 1,
-                        decodeDisplay: decodeDisplay
+                        decodeDisplay: decodeDisplay,
+                        maxNestedFields: limits.maxNestedFields
                     ) {
+                        if parsed.controlPlaneTruncated {
+                            controlPlaneTruncated = true
+                        }
                         if decodeDisplay {
                             appendRemyStatusLines(parsed.lines, into: &remyStatusLines)
                         }
@@ -407,7 +459,9 @@ enum ChatMessageProto {
             turnPairAssistantUUID: turnPairAssistantUUID,
             remyDisplayTruncated: remyDisplayTruncated,
             toolCallsDisplayTruncated: toolCallAccumulator.truncated,
-            topLevelFieldsTruncated: topLevelFieldsTruncated
+            topLevelFieldsTruncated: topLevelFieldsTruncated,
+            controlPlaneTruncated: controlPlaneTruncated,
+            unparsedConsentAfterLastCard: unparsedConsentAfterLastCard
         )
         return decoded
     }
@@ -421,22 +475,31 @@ enum ChatMessageProto {
                 output.append(card)
                 continue
             }
-            if let index = indexByID[id] {
-                output[index] = card
-            } else {
-                indexByID[id] = output.count
-                output.append(card)
+            if indexByID[id] != nil {
+                output.removeAll {
+                    $0.cardID.trimmingCharacters(in: .whitespacesAndNewlines) == id
+                }
+                indexByID = [:]
+                for (idx, existing) in output.enumerated() {
+                    let existingID = existing.cardID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !existingID.isEmpty {
+                        indexByID[existingID] = idx
+                    }
+                }
             }
+            indexByID[id] = output.count
+            output.append(card)
         }
         return output
     }
 
     private static func decodeDeliveryStatus(
         _ data: Data,
-        depth: Int
+        depth: Int,
+        truncated: inout Bool
     ) -> ChatMessageDeliveryStatus? {
         var status: ChatMessageDeliveryStatus = .unspecified
-        let ok = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        let ok = ChatMessageProtoWire.parseNested(data, depth: depth, truncated: &truncated) { field, value in
             guard case .bytes(let range) = value,
                   let payload = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
             switch field {

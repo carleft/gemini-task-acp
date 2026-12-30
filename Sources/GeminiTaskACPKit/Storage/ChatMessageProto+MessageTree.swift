@@ -1,7 +1,6 @@
 import Foundation
 
 extension ChatMessageProto {
-    private static let maxBlocksPerTree = 4096
     private static let maxImages = DecodedMediaSupport.maxImagesPerMessage
     /// Robin / Hydrofoil `Images.Image.image_type` icon values.
     private static let iconImageTypes: Set<UInt64> = [5, 6]
@@ -14,6 +13,9 @@ extension ChatMessageProto {
         var followUpSuggestions: DecodedFollowUpSuggestions? = nil
         var documentArtifacts: [DecodedDocumentArtifact] = []
         var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+        var controlPlaneTruncated = false
+        var clearedPriorActionCards = false
+        var unparsedConsentAfterLastCard = false
     }
 
     static func decodeMessageTree(
@@ -21,14 +23,20 @@ extension ChatMessageProto {
         depth: Int,
         imagesBlockOrdinal: inout Int,
         generationBlockOrdinal: inout Int,
-        decodeF13Consent: Bool = RuntimeConfig.decodeF13Consent()
+        decodeF13Consent: Bool = RuntimeConfig.decodeF13Consent(),
+        limits: ChatMessageDecodeLimits = .default
     ) -> MessageTreeFlags? {
         var flags = MessageTreeFlags()
         var blockCount = 0
         let ok = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
             guard field == 1, case .bytes(let range) = value else { return }
-            guard blockCount < maxBlocksPerTree,
-                  let block = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+            guard blockCount < limits.maxBlocksPerTree,
+                  let block = ChatMessageProtoWire.nestedSlice(data, range: range) else {
+                if blockCount >= limits.maxBlocksPerTree {
+                    flags.controlPlaneTruncated = true
+                }
+                return
+            }
             blockCount += 1
             var blockFlags = MessageTreeFlags()
             let parsed = ChatMessageProtoWire.parseNested(block, depth: depth + 1) { blockField, blockValue in
@@ -55,11 +63,22 @@ extension ChatMessageProto {
                 if blockField == 24 {
                     if let card = decodeActionCardBlock(nested, depth: depth + 2) {
                         blockFlags.actionCards.append(card)
+                        blockFlags.unparsedConsentAfterLastCard = false
+                    } else if !nested.isEmpty {
+                        blockFlags.actionCards = []
+                        blockFlags.clearedPriorActionCards = true
+                        blockFlags.unparsedConsentAfterLastCard = true
                     }
                 } else if blockField == 13 {
+                    blockFlags.hasToolConsentBlock = true
                     if decodeF13Consent,
                        let card = decodeToolConsentBlock(nested, depth: depth + 2) {
                         blockFlags.actionCards.append(card)
+                        blockFlags.unparsedConsentAfterLastCard = false
+                    } else if decodeF13Consent && !nested.isEmpty {
+                        blockFlags.actionCards = []
+                        blockFlags.clearedPriorActionCards = true
+                        blockFlags.unparsedConsentAfterLastCard = true
                     }
                 } else if blockField == 2 {
                     let decoded = decodeImagesBlock(
@@ -98,6 +117,9 @@ extension ChatMessageProto {
                 }
             }
             if parsed {
+                if blockFlags.clearedPriorActionCards {
+                    flags.actionCards = []
+                }
                 flags.hasToolConsentBlock = flags.hasToolConsentBlock || blockFlags.hasToolConsentBlock
                 flags.hasElicitationsBlock = flags.hasElicitationsBlock || blockFlags.hasElicitationsBlock
                 flags.images = DecodedMediaSupport.mergeImages(flags.images, blockFlags.images)
@@ -113,6 +135,15 @@ extension ChatMessageProto {
                     flags.unhandledMessageTreeFields,
                     blockFlags.unhandledMessageTreeFields
                 )
+                if blockFlags.clearedPriorActionCards {
+                    flags.clearedPriorActionCards = true
+                }
+                if blockFlags.unparsedConsentAfterLastCard {
+                    flags.unparsedConsentAfterLastCard = true
+                }
+                if blockFlags.controlPlaneTruncated {
+                    flags.controlPlaneTruncated = true
+                }
             }
         }
         return ok ? flags : nil
@@ -176,6 +207,7 @@ extension ChatMessageProto {
             let isPrimary = btn.buttonType == 1 || btn.buttonType == 3
             guard isPrimary else { return false }
             guard let action = btn.actionField else { return true }
+            if action >= 12 { return false }
             return !nonConsentActions.contains(action)
         }
 
@@ -331,6 +363,8 @@ extension ChatMessageProto {
                     label = string
                 }
             case 4...11:
+                actionField = field
+            case 12...:
                 actionField = field
             default:
                 break

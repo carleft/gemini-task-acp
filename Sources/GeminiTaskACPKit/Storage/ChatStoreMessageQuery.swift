@@ -304,7 +304,8 @@ struct ChatStoreMessageQuery {
     func encryptedAssistantRow(pk: Int64) throws -> EncryptedAssistantRow? {
         let sql = """
         SELECT Z_PK, IFNULL(Z_OPT, 0), IFNULL(ZMESSAGEINDEX, 0), IFNULL(ZBYTESIZE, 0),
-               IFNULL(ZMESSAGEUUID, ''), IFNULL(ZHASTASKARTIFACTS, 0), ZENCRYPTEDPROTOBYTES
+               IFNULL(ZMESSAGEUUID, ''), IFNULL(ZHASTASKARTIFACTS, 0), ZENCRYPTEDPROTOBYTES,
+               IFNULL(ZCHATUUID, '')
         FROM ZCHATMESSAGESTOREDMODEL
         WHERE Z_PK = ?1 AND ZISUSERTURN = 0
         LIMIT 1
@@ -325,7 +326,8 @@ struct ChatStoreMessageQuery {
             byteSize: sqlite.columnInt(statement, 3),
             messageUUID: sqlite.columnText(statement, 4),
             hasTaskArtifacts: sqlite.columnInt(statement, 5) != 0,
-            encryptedBytes: blob
+            encryptedBytes: blob,
+            chatUUID: sqlite.columnText(statement, 7)
         )
     }
 

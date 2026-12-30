@@ -46,7 +46,11 @@ enum FolderAuthResolver {
     ) -> [String] {
         let file = path ?? plistPath(home: home, environment: environment)
         let customPlist = RuntimeConfig.first(["GEMINI_TASK_ACP_PLIST"], environment: environment) != nil
-        let resolvedAlias = alias ?? AccountResolver.resolveStore(home: home, environment: environment).alias
+        let location = AccountResolver.resolveStore(home: home, environment: environment)
+        if location.isAmbiguous {
+            return []
+        }
+        let resolvedAlias = alias ?? location.alias
         if let stamp = fileStamp(file) {
             let key = CacheKey(
                 file: file,
