@@ -209,22 +209,44 @@ final class ChatMessageDecryptor {
     }
 
     /// Latest assistant row for diagnostics. Does not join earlier turns.
-    func readLatestAssistantSnapshot(chatUUID: String?) -> DBReplyReadResult {
+    func readLatestAssistantSnapshot(
+        chatUUID: String?,
+        expectedStorePath: String? = nil
+    ) -> DBReplyReadResult {
+        let cleanChat = RuntimeConfig.cleaned(chatUUID) ?? ""
         do {
-            guard let wrapped = try chatStore.withReader({ reader in
-                try reader.latestEncryptedAssistantRow(chatUUID: chatUUID)
+            guard let fetched = try chatStore.withReaderWithGeneration(expectedPath: expectedStorePath, { reader in
+                try reader.withReadSnapshot {
+                    guard let encrypted = try reader.latestEncryptedAssistantRow(
+                        chatUUID: cleanChat.isEmpty ? nil : cleanChat
+                    ) else {
+                        return nil as EncryptedAssistantRow?
+                    }
+                    if !cleanChat.isEmpty,
+                       !encrypted.chatUUID.isEmpty,
+                       encrypted.chatUUID != cleanChat {
+                        throw StoreError.query("snapshot mismatch", code: 0)
+                    }
+                    return encrypted
+                }
             }) else {
                 return .hardFailure("chat store unavailable")
             }
-            guard let encrypted = wrapped else {
+            let generation = fetched.generation
+            if chatStore.generation != generation {
+                return .transientError("chat store generation changed during read")
+            }
+            rowCache.invalidateIfStoreChanged(generation: generation)
+            guard let encrypted = fetched.value else {
                 return .noNewRow()
             }
-            invalidateCacheIfStoreChanged()
-            if let cached = rowCache.row(pk: encrypted.pk, opt: encrypted.opt) {
-                return .decrypted(Self.combine([cached]))
+            let decoded: CachedDecodedRow
+            if let cached = rowCache.row(pk: encrypted.pk, opt: encrypted.opt, expectedGeneration: generation) {
+                decoded = cached
+            } else {
+                decoded = try decryptAndDecode(encrypted, chatUUID: cleanChat)
+                rowCache.store(decoded, generation: generation)
             }
-            let decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID ?? "")
-            rowCache.store(decoded)
             return .decrypted(Self.combine([decoded]))
         } catch {
             return classify(error)
@@ -351,37 +373,47 @@ final class ChatMessageDecryptor {
         }
         let cleanChat = RuntimeConfig.cleaned(chatUUID)
         let rows: [EncryptedAssistantRow]
+        let generation: UInt64
         do {
-            guard let fetched = try chatStore.withReader({ reader -> [EncryptedAssistantRow] in
-                if !allowFallback, let cleanChat {
-                    guard let latestMeta = try reader.latestAssistantMeta(chatUUID: cleanChat),
-                          let row = try reader.encryptedAssistantRow(pk: latestMeta.pk) else {
-                        return []
+            guard let fetched = try chatStore.withReaderWithGeneration({ reader in
+                try reader.withReadSnapshot {
+                    if !allowFallback, let cleanChat {
+                        guard let latestMeta = try reader.latestAssistantMeta(chatUUID: cleanChat),
+                              let row = try reader.encryptedAssistantRow(pk: latestMeta.pk) else {
+                            return [] as [EncryptedAssistantRow]
+                        }
+                        guard row.pk == latestMeta.pk, row.opt == latestMeta.opt else {
+                            throw StoreError.query("snapshot mismatch", code: 0)
+                        }
+                        return [row]
                     }
-                    return [row]
+                    return try reader.recentEncryptedAssistantRows(
+                        chatUUID: cleanChat,
+                        limit: allowFallback ? 20 : 1
+                    )
                 }
-                return try reader.recentEncryptedAssistantRows(
-                    chatUUID: cleanChat,
-                    limit: allowFallback ? 20 : 1
-                )
             }) else {
                 return nil
             }
-            rows = fetched
+            generation = fetched.generation
+            if chatStore.generation != generation {
+                return nil
+            }
+            rows = fetched.value
         } catch {
             return nil
         }
-        invalidateCacheIfStoreChanged()
+        rowCache.invalidateIfStoreChanged(generation: generation)
         for row in rows {
             let decoded: CachedDecodedRow
-            if let cached = rowCache.row(pk: row.pk, opt: row.opt) {
+            if let cached = rowCache.row(pk: row.pk, opt: row.opt, expectedGeneration: generation) {
                 decoded = cached
             } else {
                 let targetChat = cleanChat ?? row.chatUUID
                 guard let fresh = try? decryptAndDecode(row, chatUUID: targetChat, allowReload: false) else {
                     continue
                 }
-                rowCache.store(fresh)
+                rowCache.store(fresh, generation: generation)
                 decoded = fresh
             }
             let normalized = ModelNameNormalizer.normalizeRaw(decoded.modelName)
@@ -550,6 +582,9 @@ final class ChatMessageDecryptor {
             return .hardFailure("decrypted message UUID mismatch")
         }
         if let store = error as? StoreError {
+            if case .query(let message, _) = store, message == "snapshot mismatch" {
+                return .transientError(store.description)
+            }
             return store.isTransient ? .transientError(store.description) : .hardFailure(store.description)
         }
         if let sqlite = error as? SQLiteFailure {

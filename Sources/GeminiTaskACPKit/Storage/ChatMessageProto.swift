@@ -280,6 +280,9 @@ enum ChatMessageProto {
                             }
                             generatedImages = DecodedMediaSupport.mergeImages(generatedImages, flags.images)
                             actionCards.append(contentsOf: flags.actionCards)
+                            if !flags.actionCards.isEmpty {
+                                unparsedConsentAfterLastCard = false
+                            }
                             if let suggestions = flags.followUpSuggestions, !suggestions.isEmpty {
                                 followUpSuggestions = suggestions
                             }
@@ -384,6 +387,8 @@ enum ChatMessageProto {
                             browserWaitingForUser: &browserWaitingForUser,
                             remyTaskComplete: &remyTaskComplete
                         )
+                    } else if !blockData.isEmpty {
+                        controlPlaneTruncated = true
                     }
                 case 32:
                     if case .varint(let raw) = value {

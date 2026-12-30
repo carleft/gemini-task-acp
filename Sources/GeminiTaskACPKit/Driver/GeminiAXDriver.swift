@@ -421,11 +421,24 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
-        sync { decryptor.computeImageAddress(chatUUID: chatUUID, messagePK: messagePK, imageSlotKey: imageSlotKey) }
+        sync {
+            decryptor.computeImageAddress(
+                chatUUID: chatUUID,
+                messagePK: messagePK,
+                imageSlotKey: imageSlotKey,
+                expectedStorePath: baselines[chatUUID]?.storePath
+            )
+        }
     }
 
     func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
-        sync { decryptor.conversationImageCount(chatUUID: chatUUID, upToInclusivePK: upToInclusivePK) }
+        sync {
+            decryptor.conversationImageCount(
+                chatUUID: chatUUID,
+                upToInclusivePK: upToInclusivePK,
+                expectedStorePath: baselines[chatUUID]?.storePath
+            )
+        }
     }
 
     func turnBaselineAssistantPK(chatUUID: String) -> Int64? {

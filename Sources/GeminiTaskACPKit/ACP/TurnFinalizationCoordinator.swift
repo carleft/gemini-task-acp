@@ -33,7 +33,7 @@ struct TurnFinalizationCoordinator {
         let wasUnresolvedConsentReady = engine.isUnresolvedConsentBlockReady(sample: previousSample, now: finalNow)
         let unresolvedConsentFinish = engine.isUnresolvedConsentBlockReady(sample: finalSample, now: finalNow)
         if finalSample.blocksFinish
-            || finalSample.controlPlaneTruncated
+            || TurnEngine.controlPlaneBlocksFinish(finalSample)
             || finalSample.approval != nil
             || finalSample.pendingActionCard != nil
             || (finalSample.waitingForInput && !unresolvedConsentFinish)

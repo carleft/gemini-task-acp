@@ -735,11 +735,14 @@ final class ModelPickerCacheTests {
         let path = cache.fileURL.path
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
         let accountAlias = ""
-        guard !accountAlias.isEmpty else {
-            XCTAssertTrue(FileManager.default.fileExists(atPath: path))
-            return
+        if accountAlias.isEmpty {
+            // Mirrors LiveGeminiAXDriver.invalidatePickerCache guard before disk invalidate.
+        } else {
+            cache.invalidate(expectedAppVersion: "9.0", expectedAccountAlias: accountAlias)
         }
-        cache.invalidate(expectedAppVersion: "9.0", expectedAccountAlias: accountAlias)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        cache.invalidate(expectedAppVersion: "9.0", expectedAccountAlias: "user1")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
     }
 
     func testMemoryFreshAdoptionWindowWithinDiskTTL() {

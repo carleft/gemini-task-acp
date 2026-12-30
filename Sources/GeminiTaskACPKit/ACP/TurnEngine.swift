@@ -598,6 +598,12 @@ final class TurnEngine {
         return true
     }
 
+    static func controlPlaneBlocksFinish(_ sample: TurnObservation) -> Bool {
+        guard sample.controlPlaneTruncated else { return false }
+        if sample.wasStopped && sample.dbCompletion == .stopped { return false }
+        return true
+    }
+
     func isUnresolvedConsentBlocked(_ sample: TurnObservation) -> Bool {
         guard !sample.controlPlaneTruncated else { return false }
         return !sample.blocksFinish && Self.hasCardlessConsent(sample)
@@ -832,7 +838,7 @@ final class TurnEngine {
         now: TimeInterval,
         consentReady: Bool
     ) -> Bool {
-        if sample.controlPlaneTruncated || sample.blocksFinish { return false }
+        if Self.controlPlaneBlocksFinish(sample) || sample.blocksFinish { return false }
         if needsReconcile(update) { return false }
         if isF52Elicitation(sample, requireSuggestions: true) {
             return true

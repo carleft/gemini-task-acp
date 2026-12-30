@@ -124,10 +124,13 @@ enum DBTurnCoordinator {
             var resolvedStopVisible = stopVisible
             var observationError = surfacedError
             if snapshot.controlPlaneTruncated {
-                blocksFinish = true
-                resolvedStopVisible = true
-                resolvedApproval = nil
-                if !snapshot.wasStopped, snapshot.completenessLabel == "complete" {
+                let userStopped = snapshot.wasStopped || snapshot.completionSignal == .stopped
+                if !userStopped {
+                    blocksFinish = true
+                    resolvedStopVisible = true
+                    resolvedApproval = nil
+                }
+                if snapshot.completenessLabel == "complete" || snapshot.remyTaskComplete {
                     observationError =
                         "DB reply control metadata truncated; cannot verify approval or completion state"
                 }
@@ -154,7 +157,8 @@ enum DBTurnCoordinator {
                         stopVisible: true,
                         blocksFinish: true,
                         error: nil,
-                        diagnostic: held.diagnosticSummary
+                        diagnostic: held.diagnosticSummary,
+                        controlPlaneTruncated: held.controlPlaneTruncated
                     )
                 }
                 return pendingObservation(

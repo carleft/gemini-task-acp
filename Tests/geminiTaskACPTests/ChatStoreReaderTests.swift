@@ -380,6 +380,57 @@ final class ChatStoreReaderTests {
         try testPersistentChatStoreReopensAfterInodeChange()
         try testPersistentChatStoreExpectedPathMismatchFailsClosed()
         try testPersistentChatStoreDefaultRefreshesPathEachAccess()
+        try testPersistentChatStoreAmbiguousStoreSingleUnlock()
+        try testPersistentChatStoreExpectedPathMismatchPreservesCachedReader()
+    }
+
+    func testPersistentChatStoreAmbiguousStoreSingleUnlock() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("ambiguous.store").path
+        try createStore(at: path, chats: ["c_a"], messages: [
+            TestMessage(pk: 1, chatUUID: "c_a", messageIndex: 0, messageUUID: "m1"),
+        ])
+        let ambiguous = PersistentChatStore(locationProvider: {
+            StoreLocation(alias: nil, aliasSource: StoreLocation.ambiguousSource, path: path)
+        }, pathRefreshInterval: 0)
+        do {
+            _ = try ambiguous.withReader { _ in }
+            XCTFail("expected ambiguousStore")
+        } catch StoreError.ambiguousStore {
+        } catch {
+            XCTFail("expected ambiguousStore, got \(error)")
+        }
+        let resolved = PersistentChatStore(locationProvider: {
+            StoreLocation(alias: "user1", aliasSource: "test", path: path)
+        }, pathRefreshInterval: 0)
+        XCTAssertEqual(try resolved.withReader { try $0.latestChatUUID() }, "c_a")
+    }
+
+    func testPersistentChatStoreExpectedPathMismatchPreservesCachedReader() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pathA = dir.appendingPathComponent("a.store").path
+        let pathB = dir.appendingPathComponent("b.store").path
+        try createStore(at: pathA, chats: ["c_a"], messages: [
+            TestMessage(pk: 1, chatUUID: "c_a", messageIndex: 0, messageUUID: "m_a"),
+        ])
+        try createStore(at: pathB, chats: ["c_b"], messages: [
+            TestMessage(pk: 1, chatUUID: "c_b", messageIndex: 0, messageUUID: "m_b"),
+        ])
+        var current = pathA
+        let store = PersistentChatStore(locationProvider: {
+            StoreLocation(alias: "user1", aliasSource: "test", path: current)
+        }, pathRefreshInterval: 0)
+        _ = try store.withReader { _ in }
+        current = pathB
+        do {
+            _ = try store.withReader(expectedPath: pathA) { _ in }
+            XCTFail("expected storeChanged")
+        } catch StoreError.storeChanged {
+        }
+        current = pathA
+        XCTAssertEqual(try store.withReader(expectedPath: pathA) { try $0.latestChatUUID() }, "c_a")
     }
 
     func testPersistentChatStoreExpectedPathMismatchFailsClosed() throws {

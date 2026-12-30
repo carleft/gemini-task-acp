@@ -151,6 +151,7 @@ struct ConversationImageIndex {
                 )
                 offset += row.generatedImages.count
             }
+            guard chatStore.generation == generation else { return nil }
             return ConversationImageLayout(turns: turns, totalImages: offset)
         } catch {
             return nil

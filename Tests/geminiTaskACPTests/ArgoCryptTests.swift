@@ -42,6 +42,41 @@ final class ArgoCryptTests {
         try testRemyPastDisplayCapUpdatesExistingCallsOnly()
         try testTopLevelF19ControlPlaneSurvivesCap()
         try testControlPlaneTruncatedPastTreeAndBlockCaps()
+        try testControlPlaneTruncatedNestedFieldsInsideF19AndF31()
+    }
+
+    func testControlPlaneTruncatedNestedFieldsInsideF19AndF31() throws {
+        var noisyBlock = Data()
+        for field in UInt64(100)...UInt64(110) {
+            ProtobufWireWriter.appendVarintField(field, 1, to: &noisyBlock)
+        }
+        var tree = Data()
+        ProtobufWireWriter.appendBytes(1, noisyBlock, to: &tree)
+        let f19Decoded = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m-f19-nested",
+                text: "t",
+                chatUUID: "c",
+                messageTree: tree
+            ),
+            limits: ChatMessageDecodeLimits(maxNestedFields: 4)
+        )
+        XCTAssertTrue(f19Decoded.controlPlaneTruncated)
+
+        var noisyRemy = Data()
+        for field in UInt64(10)...UInt64(20) {
+            ProtobufWireWriter.appendVarintField(field, 1, to: &noisyRemy)
+        }
+        let f31Decoded = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m-f31-nested",
+                text: "t",
+                chatUUID: "c",
+                remyProcessingStates: [noisyRemy]
+            ),
+            limits: ChatMessageDecodeLimits(maxNestedFields: 4)
+        )
+        XCTAssertTrue(f31Decoded.controlPlaneTruncated)
     }
 
     func testControlPlaneTruncatedPastTreeAndBlockCaps() throws {

@@ -89,7 +89,7 @@ enum DBReplySnapshotCombiner {
         )
         let controlPlaneTruncated = rows.contains(where: \.controlPlaneTruncated)
         let completionSignal: DBCompletionSignal
-        if controlPlaneTruncated && !latest.wasStopped {
+        if controlPlaneTruncated && !latest.wasStopped && latest.completionSignal != .stopped {
             completionSignal = .streaming
         } else if latest.wasStopped || latest.completionSignal == .stopped {
             completionSignal = .stopped

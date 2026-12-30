@@ -14,6 +14,22 @@ final class SidebarLocateTests {
         try testChatExistsTreatsPlaceholderRowsAsPresent()
         testRequireVisibleRowRejectsCollapsedOrHiddenSelectedCache()
         try testSidebarBatchParityAndAliasCollisionFailClosed()
+        try testResolveUniqueMatchStopsAtAmbiguousTier()
+    }
+
+    func testResolveUniqueMatchStopsAtAmbiguousTier() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("tier-fallthrough.store")
+        try createRankStore(at: url.path, rows: [
+            RankRow(pk: 10, opt: 4, updated: 1, chatUUID: "c_a", robin: "c_shared"),
+            RankRow(pk: 11, opt: 5, updated: 2, chatUUID: "c_b", robin: "c_shared"),
+            RankRow(pk: 12, opt: 3, updated: 3, chatUUID: "c_c", robin: "shared"),
+        ])
+        let reader = try ChatStoreReader(path: url.path)
+        XCTAssertNil(try reader.sidebarRank(matching: "c_shared"))
+        let batch = try reader.sidebarChatMetas(matching: ["c_shared"])
+        XCTAssertNil(batch["c_shared"])
     }
 
     func testSidebarBatchParityAndAliasCollisionFailClosed() throws {

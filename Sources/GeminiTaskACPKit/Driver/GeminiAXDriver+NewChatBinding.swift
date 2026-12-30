@@ -341,7 +341,7 @@ extension LiveGeminiAXDriver {
             allowPriority2WithoutMessages: true,
             allowSidebarFallback: true,
             performSidebarAX: true,
-            deadline: min(effectiveDeadline(), CFAbsoluteTimeGetCurrent() + 0.35),
+            deadline: CFAbsoluteTimeGetCurrent() + 0.35,
             expectedStorePath: expectedStorePath
         ) {
             if chosen.hasUserRow {

@@ -54,27 +54,26 @@ final class PersistentChatStore {
         _ body: (ChatStoreReader) throws -> T
     ) throws -> (value: T, generation: UInt64, path: String)? {
         lock.lock()
-        var initialPath = ""
+        let location = resolveLocationLocked(forceRefresh: false)
+        if location.isAmbiguous {
+            reader = nil
+            storeDevice = 0
+            storeInode = 0
+            lock.unlock()
+            throw StoreError.ambiguousStore(
+                "Multiple Gemini account stores found and active account is unresolved"
+            )
+        }
+        if let expected = expectedPath, !expected.isEmpty, location.path != expected {
+            lock.unlock()
+            throw StoreError.storeChanged("chat store switched during operation")
+        }
+        let initialPath = location.path
         do {
-            let location = resolveLocationLocked(forceRefresh: false)
-            if location.isAmbiguous {
-                reader = nil
-                storeDevice = 0
-                storeInode = 0
-                lock.unlock()
-                throw StoreError.ambiguousStore(
-                    "Multiple Gemini account stores found and active account is unresolved"
-                )
-            }
-            if let expected = expectedPath, !expected.isEmpty, location.path != expected {
-                lock.unlock()
-                throw StoreError.storeChanged("chat store switched during operation")
-            }
             guard let active = try openReaderLocked(location: location, forceReopen: false) else {
                 lock.unlock()
                 return nil
             }
-            initialPath = active.path
             let generation = openGeneration
             let value = try body(active)
             lock.unlock()
@@ -82,7 +81,11 @@ final class PersistentChatStore {
         } catch {
             let transient = (error as? StoreError)?.isTransient == true
                 || (error as? SQLiteFailure)?.isTransient == true
-            if error is StoreError || error is SQLiteFailure {
+            let isStoreChanged = (error as? StoreError).map {
+                if case .storeChanged = $0 { return true }
+                return false
+            } ?? false
+            if (error is StoreError || error is SQLiteFailure) && !isStoreChanged {
                 reader = nil
                 storeDevice = 0
                 storeInode = 0

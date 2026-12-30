@@ -317,22 +317,19 @@ struct ChatStoreSidebarQuery {
         }
 
         let tier0 = rows.filter { meta($0).chatUUID == primary }
-        if let match = pick(from: tier0) { return match }
-
         let tier1 = rows.filter {
             let m = meta($0)
             return m.chatUUID != primary && needleSet.contains(m.chatUUID)
         }
-        if let match = pick(from: tier1) { return match }
-
         let tier2 = rows.filter { meta($0).robinConversationID == primary }
-        if let match = pick(from: tier2) { return match }
-
         let tier3 = rows.filter {
             let m = meta($0)
             return m.robinConversationID != primary && needleSet.contains(m.robinConversationID)
         }
-        return pick(from: tier3)
+        for tier in [tier0, tier1, tier2, tier3] where !tier.isEmpty {
+            return pick(from: tier)
+        }
+        return nil
     }
 
     private func orderedLookupNeedles(_ needle: String) -> [String] {

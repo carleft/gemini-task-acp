@@ -47,6 +47,145 @@ final class DBConsentCardTests {
         testP04ToolCardResolveRunnerExpandedScopeAndPathTargets()
         try testP04FromDBActionCardPreservesWarningText()
         testP04RequestPermissionEmitsWarningRawInput()
+        try testF08UnparsedF13ThenValidF24ResetsConsentFlag()
+        try testF08DecodeF13DisabledClearsPriorF24OnSameRow()
+        testF07NoNewRowHeldPreservesControlPlaneTruncated()
+        testF07StoppedTruncatedDoesNotBlockFinish()
+        testF07CompleteTruncatedSurfacesObservationError()
+    }
+
+    func testF08UnparsedF13ThenValidF24ResetsConsentFlag() throws {
+        var badConsentBlock = Data()
+        ProtobufWireWriter.appendBytes(13, Data([0xFF, 0xFF, 0xFF]), to: &badConsentBlock)
+        var badTree = Data()
+        ProtobufWireWriter.appendBytes(1, badConsentBlock, to: &badTree)
+        let validTree = ChatMessageProto.encodeActionCardBlockForTesting(
+            cardID: "old",
+            title: "Old",
+            body: "",
+            allowLabel: "Allow",
+            denyLabel: "Deny"
+        )
+        let tree = badTree + validTree
+        let decoded = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m_f08",
+                text: "ok",
+                chatUUID: "c_f08",
+                messageTree: tree,
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .blocked),
+                ]
+            )
+        )
+        XCTAssertFalse(decoded.unparsedConsentAfterLastCard)
+        XCTAssertEqual(decoded.actionCards.count, 1)
+    }
+
+    func testF08DecodeF13DisabledClearsPriorF24OnSameRow() throws {
+        let oldTree = ChatMessageProto.encodeActionCardBlockForTesting(
+            cardID: "old",
+            title: "Old",
+            body: "",
+            allowLabel: "Allow",
+            denyLabel: "Deny"
+        )
+        var f13Block = Data()
+        ProtobufWireWriter.appendBytes(13, Data([0xFF, 0xFF, 0xFF]), to: &f13Block)
+        var f13Tree = Data()
+        ProtobufWireWriter.appendBytes(1, f13Block, to: &f13Tree)
+        let tree = oldTree + f13Tree
+        let decoded = try ChatMessageProto.decode(
+            ChatMessageProto.encodeForTesting(
+                messageUUID: "m_f08b",
+                text: "ok",
+                chatUUID: "c_f08b",
+                messageTree: tree
+            ),
+            limits: ChatMessageDecodeLimits(decodeF13Consent: false)
+        )
+        XCTAssertNil(decoded.pendingActionCard)
+        XCTAssertTrue(decoded.actionCards.isEmpty)
+    }
+
+    private func minimalSnapshot(
+        pk: Int64,
+        controlPlaneTruncated: Bool = false,
+        completenessLabel: String = "unspecified",
+        wasStopped: Bool = false,
+        completionSignal: DBCompletionSignal = .unknown,
+        remyTaskComplete: Bool = false
+    ) -> DBReplySnapshot {
+        DBReplySnapshot(
+            markdown: "",
+            pk: pk,
+            opt: 1,
+            messageIndex: 1,
+            byteSize: 1,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 0,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 1,
+            plainBytes: 1,
+            completionSignal: completionSignal,
+            completenessLabel: completenessLabel,
+            wasStopped: wasStopped,
+            remyTaskComplete: remyTaskComplete,
+            controlPlaneTruncated: controlPlaneTruncated
+        )
+    }
+
+    func testF07NoNewRowHeldPreservesControlPlaneTruncated() {
+        var state = TurnReplyState()
+        state.emittedFromDB = true
+        state.lastDBSnapshot = minimalSnapshot(pk: 9, controlPlaneTruncated: true, completenessLabel: "complete")
+        let obs = DBTurnCoordinator.observation(
+            state: &state,
+            result: .noNewRow(),
+            approval: nil,
+            log: { _ in }
+        )
+        XCTAssertTrue(obs.controlPlaneTruncated)
+    }
+
+    func testF07StoppedTruncatedDoesNotBlockFinish() {
+        let snap = minimalSnapshot(
+            pk: 10,
+            controlPlaneTruncated: true,
+            wasStopped: true,
+            completionSignal: .stopped
+        )
+        var state = TurnReplyState()
+        let obs = DBTurnCoordinator.observation(
+            state: &state,
+            result: .decrypted(snap),
+            approval: nil,
+            log: { _ in }
+        )
+        XCTAssertFalse(obs.blocksFinish)
+        XCTAssertTrue(obs.controlPlaneTruncated)
+    }
+
+    func testF07CompleteTruncatedSurfacesObservationError() {
+        let snap = minimalSnapshot(
+            pk: 11,
+            controlPlaneTruncated: true,
+            completenessLabel: "complete",
+            remyTaskComplete: true
+        )
+        var state = TurnReplyState()
+        let obs = DBTurnCoordinator.observation(
+            state: &state,
+            result: .decrypted(snap),
+            approval: nil,
+            log: { _ in }
+        )
+        XCTAssertNotNil(obs.error)
+        XCTAssertTrue(obs.blocksFinish)
     }
 
     func testP04ExpandedScopeAmbiguousCardMatchingAndApprovalFidelity() {

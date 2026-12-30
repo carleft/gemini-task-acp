@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前批次：收尾 P0.2 / P0.3 的 Pro 审查修复（P0.1、P0.4 已审查通过），完成后暂停。** 评审基线为 `0099afb`（v0.5.1），整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` `0a46743`）。按用户指令，P0.1–P0.4 全部修复、Pro 复审通过并验证后暂停（P0.5–P0.8 方案已备齐于 `/tmp/t3-orch/p0-remediation/`，待恢复）。
+**当前状态：P0.1–P0.4 已全部完成并通过 Pro 审查（0 P0 / 0 P1），已按用户要求暂停。** 评审基线为 `0099afb`（v0.5.1），整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` `0a46743`）。P0.5–P0.8 设计方案已备齐于 `/tmp/t3-orch/p0-remediation/P0.{5,6,7,8}-plan.md`，待确认恢复后继续推进并在 P0 完成后交由 `codex/gpt-6.3-astra` 整体 review。
 
 ## 接手说明
 
@@ -20,7 +20,7 @@
 | --- | --- | --- | --- |
 | P0.1 | 测试隔离与注册 | L8.8 | 已完成（Pro 补审通过：0 P0 / 0 P1） |
 | P0.2 | 文件归属与隐私 | L8.2、L8.5–7 | 已完成（Pro 复审通过：0 P0 / 0 P1 / 0 P2） |
-| P0.3 | 聊天与账号归属 | L8.3 | 待修复 Pro 补审项（3 P0 / 4 P1） |
+| P0.3 | 聊天与账号归属 | L8.3 | 已完成（Pro 复审通过：0 P0 / 0 P1 / 2 P2） |
 | P0.4 | 授权与二次弹窗 | L8.4–5 | 已完成（Pro 复审通过：0 P0 / 0 P1 / 0 P2） |
 | P0.5 | 删除与恢复竞争 | L8.3–5、L8.7 | 待开始 |
 | P0.6 | 发送、取消与停止 | L8.4–5 | 待开始 |
@@ -48,6 +48,10 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **P0.3 审查修复 · 2026-12-30**　修复 Pro 补审的 F1–F10（含轻量 F11）：`PersistentChatStore.withReaderWithGeneration` 修复 `NSLock` 双解与无锁清 `reader`，`initialPath` 在打开前赋值避免瞬时 `SQLITE_BUSY` 误报 `storeChanged`；`ChatStoreSidebarQuery.resolveUniqueMatch` 改为首个非空层级即返回、拒绝歧义回落；`f19`/`f19.f1`/`f13`/`f24` 透传 `maxNestedFields` 与 `truncated` 并在截断时丢弃残缺卡片；`FolderAuthResolver`/`ModelCatalog` 优先显式 `alias` 且 `alias == nil` 不再合并多账号书签；新聊天超时检查改为新鲜 `+0.35s` deadline；`readLatestAssistantSnapshot`/`latestModelName` 改用单快照与代次缓存，图片索引透传 `expectedStorePath` 并在解码后复核代次；`.noNewRow` 保留 `controlPlaneTruncated`、已停止+截断放行收敛、完成+截断显式报错；`unparsedConsentAfterLastCard` 遇后续有效卡重置，`decodeF13Consent=false` 仍清旧 `f24`；补齐回归单测。经 Pro 复审 PASS（0 P0 / 0 P1 / 2 P2 / 1 P3，记于 `P0.3-rereview.md`，待后续批次或 Astra 终审顺带收口）。
+- **验证**　三项静态守卫通过；`make test` 38/38 + ACP mock 通过。
+- **交接**　按用户要求暂停于 P0.4 之后；恢复后按 `P0.5-plan.md` → `P0.8-plan.md` 实施，全部 P0 完成后由 `codex/gpt-6.3-astra` 整体 review。
 
 - **P0.2 审查修复 · 2026-12-30**　修复 Pro 补审的 5 P1 / 4 P2 及轻量 P3：归一化 `PromptInputImageStore.baseDirectory` 与 `cleanup`；`AXProcessLock.inspectStatus()` 将 `ENOTDIR`/符号链接报为 `"error"`；修复 `SecureFileSupport`/`AXProcessLock` 在 `fstat` 成功后返回残留 `errno` 的缺陷（统一 `EINVAL`）；`setup-t3.js`/`uninstall-t3.js` 补齐 `O_NONBLOCK` 并在 `readFileSync(fd)` 前校验 `fst.isFile()`/`fst.uid`/大小；`ModelPickerCache.loadRawEntry` 启用 `requireSingleLink: true`；`TurnTrace.begin` 先校验 `lastDir`/`last-trace.jsonl` 再创建归档，失败清理零字节文件并归一化 `TRACE_DIR`；`BridgeLogStore.rotateIfNeededLocked` 校验属主与单链接；修正 3 个空转测试并补齐 `TurnTrace`/媒体/AX/npm `0600` 备份与符号链接回归。经 Pro 复审 PASS（0 P0 / 0 P1 / 0 P2，3 项非阻塞 P3 记于 `P0.2-rereview.md`）。
 - **验证**　三项静态守卫通过；`node --test scripts/test_setup_t3.mjs scripts/test_uninstall_t3.mjs` 78/78 通过；`make test` 38/38 + ACP mock 通过。
