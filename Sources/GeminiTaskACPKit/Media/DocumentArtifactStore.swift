@@ -3,21 +3,29 @@ import Foundation
 
 /// Writes canvas / document artifacts to a local directory for T3 `file://` rendering.
 enum DocumentArtifactStore {
-    static let defaultDirectory: String = {
-        (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-task-acp/artifacts")
-    }()
+    static var defaultDirectory: String {
+        defaultDirectory(environment: ProcessInfo.processInfo.environment)
+    }
+
+    static func defaultDirectory(environment: [String: String]) -> String {
+        (RuntimeConfig.stateDirectory(environment: environment).path as NSString)
+            .appendingPathComponent("artifacts")
+    }
 
     /// Test override. When set, presenter writes here instead of the default artifacts directory.
     static var directoryOverride: String?
 
-    static func resolvedDirectory(_ override: String? = nil) -> String {
+    static func resolvedDirectory(
+        _ override: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
         if let override, !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return override
         }
         if let directoryOverride, !directoryOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return directoryOverride
         }
-        return defaultDirectory
+        return defaultDirectory(environment: environment)
     }
 
     static let allowedExtensions: Set<String> = [
@@ -57,96 +65,136 @@ enum DocumentArtifactStore {
         content: String,
         isHTML: Bool,
         fileExtension explicitExtension: String? = nil,
-        directory: String? = nil
+        directory: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
         let data = Data(content.utf8)
         guard !data.isEmpty, data.count <= DecodedMediaSupport.maxArtifactBytes else { return nil }
-        let dir = resolvedDirectory(directory)
-        var dirStat = stat()
-        if lstat(dir, &dirStat) == 0 {
-            if (dirStat.st_mode & S_IFMT) != S_IFDIR {
-                return nil
-            }
-        } else {
-            let fm = FileManager.default
-            do {
-                try fm.createDirectory(
-                    atPath: dir,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
-            } catch {
-                return nil
-            }
+        let dir = resolvedDirectory(directory, environment: environment)
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: false) else {
+            return nil
         }
-        _ = chmod(dir, 0o700)
+        defer { close(dirFD) }
+        var dirSt = stat()
+        guard fstat(dirFD, &dirSt) == 0,
+              (dirSt.st_mode & S_IFMT) == S_IFDIR,
+              dirSt.st_uid == geteuid() else {
+            return nil
+        }
 
         let ext = fileExtension(content: content, isHTML: isHTML, hint: explicitExtension)
         let name = DecodedMediaSupport.sha256Hex16(data) + "." + ext
-        let path = (dir as NSString).appendingPathComponent(name)
-        if isRegularFile(path) {
-            _ = chmod(path, 0o600)
-            prune(in: dir)
-            return path
-        }
-        let temp = path + ".tmp-" + UUID().uuidString
-        let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
-        let fd = open(temp, flags, 0o600)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        let wrote = data.withUnsafeBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            var offset = 0
-            while offset < data.count {
-                let n = write(fd, base.advanced(by: offset), data.count - offset)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return false
-                }
-                if n == 0 { return false }
-                offset += n
+        let path = BridgeLogStore.normalizedPath((dir as NSString).appendingPathComponent(name))
+
+        var existing = stat()
+        if fstatat(dirFD, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+            if let match = SecureFileSupport.readBoundedRegularFile(
+                dirFD: dirFD,
+                name: name,
+                maxBytes: DecodedMediaSupport.maxArtifactBytes,
+                requireSingleLink: true
+            ), match.data == data {
+                prune(in: dir, keep: DecodedMediaSupport.maxArtifactFiles)
+                return path
             }
-            return true
-        }
-        guard wrote else {
-            unlink(temp)
             return nil
         }
-        guard fsync(fd) == 0 else {
-            unlink(temp)
+
+        let tempName = ".\(name).tmp.\(getpid()).\(UUID().uuidString)"
+        let fd = openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        var closed = false
+        defer {
+            if !closed { close(fd) }
+        }
+        guard fchmod(fd, 0o600) == 0,
+              BridgeLogStore.writeAll(fd: fd, data: data),
+              fsync(fd) == 0 else {
+            _ = unlinkat(dirFD, tempName, 0)
             return nil
         }
-        guard rename(temp, path) == 0 else {
-            unlink(temp)
+        close(fd)
+        closed = true
+        guard SecureFileSupport.publishExclusive(dirFD: dirFD, tempName: tempName, targetName: name) else {
+            _ = unlinkat(dirFD, tempName, 0)
+            if let match = SecureFileSupport.readBoundedRegularFile(
+                dirFD: dirFD,
+                name: name,
+                maxBytes: DecodedMediaSupport.maxArtifactBytes,
+                requireSingleLink: true
+            ), match.data == data {
+                prune(in: dir, keep: DecodedMediaSupport.maxArtifactFiles)
+                return path
+            }
             return nil
         }
-        _ = chmod(path, 0o600)
-        prune(in: dir)
+        prune(in: dir, keep: DecodedMediaSupport.maxArtifactFiles)
         return path
     }
 
     static func prune(in directory: String, keep: Int = DecodedMediaSupport.maxArtifactFiles) {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: directory) else { return }
-        let pattern = managedFilenameRegex
-        let files = names.filter { name in
-            guard !name.hasPrefix("."), !name.contains(".tmp-") else { return false }
-            guard let pattern else { return false }
-            let range = NSRange(name.startIndex..<name.endIndex, in: name)
-            return pattern.firstMatch(in: name, range: range) != nil
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(
+            directory,
+            enforceLeafMode0700: false,
+            createMissing: false
+        ) else {
+            return
         }
-        guard files.count > keep else { return }
-        let ranked = files.compactMap { name -> (String, Date)? in
-            let path = (directory as NSString).appendingPathComponent(name)
-            guard isRegularFile(path) else { return nil }
-            let attrs = try? fm.attributesOfItem(atPath: path)
-            let date = (attrs?[.modificationDate] as? Date) ?? .distantPast
-            return (path, date)
-        }.sorted { $0.1 < $1.1 }
+        let scanFD = fcntl(dirFD, F_DUPFD_CLOEXEC, 0)
+        guard scanFD >= 0 else {
+            close(dirFD)
+            return
+        }
+        guard let dir = fdopendir(scanFD) else {
+            close(scanFD)
+            close(dirFD)
+            return
+        }
+        defer {
+            closedir(dir)
+            close(dirFD)
+        }
+        let pattern = managedFilenameRegex
+        var ranked: [(name: String, mtime: timespec, identity: (dev: dev_t, ino: ino_t))] = []
+        while let entry = readdir(dir) {
+            let entryName = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cstr in
+                    String(cString: cstr)
+                }
+            }
+            guard !entryName.hasPrefix("."), !entryName.contains(".tmp.") else { continue }
+            guard let pattern else { continue }
+            let range = NSRange(entryName.startIndex..<entryName.endIndex, in: entryName)
+            guard pattern.firstMatch(in: entryName, range: range) != nil else { continue }
+            let hexStem = (entryName as NSString).deletingPathExtension
+            guard hexStem.count == 16 else { continue }
+            var st = stat()
+            guard fstatat(dirFD, entryName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_uid == geteuid(),
+                  st.st_nlink == 1 else { continue }
+            guard let read = SecureFileSupport.readBoundedRegularFile(
+                dirFD: dirFD,
+                name: entryName,
+                maxBytes: DecodedMediaSupport.maxArtifactBytes,
+                requireSingleLink: true
+            ), DecodedMediaSupport.sha256Hex16(read.data) == hexStem else {
+                continue
+            }
+            ranked.append((entryName, st.st_mtimespec, (st.st_dev, st.st_ino)))
+        }
+        guard ranked.count > keep else { return }
+        ranked.sort {
+            if $0.mtime.tv_sec != $1.mtime.tv_sec { return $0.mtime.tv_sec < $1.mtime.tv_sec }
+            return $0.mtime.tv_nsec < $1.mtime.tv_nsec
+        }
         let extra = ranked.count - keep
-        guard extra > 0 else { return }
         for item in ranked.prefix(extra) {
-            try? fm.removeItem(atPath: item.0)
+            _ = SecureFileSupport.unlinkSingleLinkRegularFile(
+                dirFD: dirFD,
+                name: item.name,
+                expectedIdentity: item.identity
+            )
         }
     }
 
@@ -200,12 +248,5 @@ enum DocumentArtifactStore {
             return "md"
         }
         return "txt"
-    }
-
-    private static func isRegularFile(_ path: String) -> Bool {
-        var st = stat()
-        guard lstat(path, &st) == 0 else { return false }
-        let mode = st.st_mode & S_IFMT
-        return mode == S_IFREG
     }
 }

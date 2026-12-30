@@ -411,8 +411,8 @@ final class SetupConfigAndDoctorTests {
             XCTAssertTrue(plistOverride.hasPrefix(sandboxRoot))
         }
 
-        XCTAssertTrue(DocumentArtifactStore.defaultDirectory.hasPrefix(home))
-        XCTAssertTrue(GeneratedImageMediaStore.defaultDirectory.hasPrefix(home))
+        XCTAssertTrue(DocumentArtifactStore.defaultDirectory.hasPrefix(stateDir))
+        XCTAssertTrue(GeneratedImageMediaStore.defaultDirectory.hasPrefix(stateDir))
         XCTAssertNil(env["GEMINI_TASK_ACP_LOG"])
         XCTAssertNil(env["GEMINI_TASK_ACP_LOG_DIR"])
         XCTAssertNil(env["GEMINI_TASK_ACP_TRACE_DIR"])

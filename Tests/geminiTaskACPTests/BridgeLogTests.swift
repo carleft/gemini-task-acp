@@ -60,7 +60,7 @@ final class BridgeLogTests {
                 "GEMINI_TASK_ACP_LOG": "/tmp/other/last-turn.log",
                 "GEMINI_TASK_ACP_STATE_DIR": "/tmp/state",
             ]),
-            "/private/tmp/other/bridge.log"
+            "/private/tmp/state/bridge.log"
         )
         XCTAssertEqual(
             BridgeLogStore.resolvedPath(environment: [

@@ -144,7 +144,13 @@ enum RuntimeConfig {
         if let override = first(["GEMINI_TASK_ACP_STATE_DIR"], environment: environment) {
             return URL(fileURLWithPath: override.value, isDirectory: true)
         }
-        return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let home: String
+        if let envHome = cleaned(environment["HOME"]), envHome.hasPrefix("/") {
+            home = envHome
+        } else {
+            home = NSHomeDirectory()
+        }
+        return URL(fileURLWithPath: home, isDirectory: true)
             .appendingPathComponent(".config/gemini-task-acp", isDirectory: true)
     }
 

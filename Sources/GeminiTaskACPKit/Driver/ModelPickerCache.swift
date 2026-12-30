@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum ModelPickerSource: String, Codable, Equatable {
@@ -42,12 +43,18 @@ final class ModelPickerCache {
         guard !expectedAppVersion.isEmpty, !expectedAccountAlias.isEmpty else {
             return nil
         }
-        guard let data = try? Data(contentsOf: fileURL) else {
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(
+            directory.path,
+            enforceLeafMode0700: false,
+            createMissing: false
+        ) else {
             return nil
         }
-        guard let entry = try? JSONDecoder().decode(ModelPickerCacheEntry.self, from: data) else {
+        defer { close(dirFD) }
+        guard let raw = loadRawEntry(dirFD: dirFD) else {
             return nil
         }
+        let entry = raw
         guard entry.schemaVersion == Self.currentSchemaVersion else {
             return nil
         }
@@ -152,29 +159,90 @@ final class ModelPickerCache {
         guard let data = try? encoder.encode(entry) else {
             return false
         }
-        let fm = FileManager.default
-        do {
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        } catch {
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(directory.path, enforceLeafMode0700: false) else {
             return false
         }
-        let tmpURL = directory.appendingPathComponent(".\(Self.fileName).tmp.\(UUID().uuidString)")
-        do {
-            try data.write(to: tmpURL, options: [])
-            try fm.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: tmpURL.path)
-            if rename(tmpURL.path, fileURL.path) != 0 {
-                try? fm.removeItem(at: tmpURL)
+        defer { close(dirFD) }
+        var fileStat = stat()
+        if fstatat(dirFD, Self.fileName, &fileStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (fileStat.st_mode & S_IFMT) == S_IFREG,
+                  fileStat.st_uid == geteuid(),
+                  fileStat.st_nlink == 1 else {
                 return false
             }
-            return true
-        } catch {
-            try? fm.removeItem(at: tmpURL)
+        }
+        let tempName = ".\(Self.fileName).tmp.\(getpid()).\(UUID().uuidString)"
+        let fd = openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+        var closed = false
+        defer {
+            if !closed { close(fd) }
+        }
+        guard fchmod(fd, 0o600) == 0,
+              BridgeLogStore.writeAll(fd: fd, data: data),
+              fsync(fd) == 0 else {
+            _ = unlinkat(dirFD, tempName, 0)
             return false
         }
+        close(fd)
+        closed = true
+        guard renameat(dirFD, tempName, dirFD, Self.fileName) == 0 else {
+            _ = unlinkat(dirFD, tempName, 0)
+            return false
+        }
+        return true
     }
 
-    func invalidate() {
-        try? FileManager.default.removeItem(at: fileURL)
+    func invalidate(
+        expectedAppVersion: String? = nil,
+        expectedAccountAlias: String? = nil
+    ) {
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(
+            directory.path,
+            enforceLeafMode0700: false,
+            createMissing: false
+        ) else {
+            return
+        }
+        defer { close(dirFD) }
+        var st = stat()
+        guard fstatat(dirFD, Self.fileName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else {
+            return
+        }
+        let identity = (st.st_dev, st.st_ino)
+        if expectedAccountAlias != nil || expectedAppVersion != nil {
+            guard let entry = loadRawEntry(dirFD: dirFD),
+                  entry.schemaVersion == Self.currentSchemaVersion else {
+                return
+            }
+            if let expectedAccountAlias,
+               entry.accountAlias != expectedAccountAlias {
+                return
+            }
+            if let expectedAppVersion,
+               entry.appBundleVersion != expectedAppVersion {
+                return
+            }
+        }
+        _ = SecureFileSupport.unlinkSingleLinkRegularFile(
+            dirFD: dirFD,
+            name: Self.fileName,
+            expectedIdentity: identity
+        )
+    }
+
+    private func loadRawEntry(dirFD: Int32) -> ModelPickerCacheEntry? {
+        guard let read = SecureFileSupport.readBoundedRegularFile(
+            dirFD: dirFD,
+            name: Self.fileName,
+            maxBytes: 256 * 1024
+        ) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(ModelPickerCacheEntry.self, from: read.data)
     }
 
     static func cleanModels(_ raw: [String]) -> [String] {

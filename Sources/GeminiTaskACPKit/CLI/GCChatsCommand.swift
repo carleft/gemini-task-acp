@@ -818,26 +818,41 @@ enum GCChatsCommand {
     }
 
     static func tryAcquireGCLock(directory: URL, timeout: TimeInterval = 0) -> Int32? {
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let lockPath = directory.appendingPathComponent(gcLockFileName).path
-        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, S_IRUSR | S_IWUSR)
-        guard fd >= 0 else {
-            let err = errno
-            StderrLog.write("gc-chats: open gc.lock failed errno=\(err)")
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(directory.path, enforceLeafMode0700: false) else {
+            StderrLog.write("gc-chats: open state directory failed errno=\(errno)")
             return nil
         }
-        var st = stat()
-        guard fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_uid == geteuid() else {
-            let err = errno
-            close(fd)
-            StderrLog.write("gc-chats: invalid gc.lock file errno=\(err)")
+        var dirSt = stat()
+        guard fstat(dirFD, &dirSt) == 0,
+              (dirSt.st_mode & S_IFMT) == S_IFDIR,
+              dirSt.st_uid == geteuid() else {
+            close(dirFD)
+            StderrLog.write("gc-chats: invalid state directory errno=\(errno)")
             return nil
         }
+        let openResult = SecureFileSupport.openSingleLinkRegularFile(
+            dirFD: dirFD,
+            name: gcLockFileName,
+            flags: O_CREAT | O_RDWR,
+            enforceMode0600: true
+        )
+        guard openResult.fd >= 0 else {
+            close(dirFD)
+            StderrLog.write("gc-chats: open gc.lock failed errno=\(openResult.errno)")
+            return nil
+        }
+        let fd = openResult.fd
         let deadline = CFAbsoluteTimeGetCurrent() + max(0, timeout)
         while true {
             if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                guard SessionTurnLease.matchingIdentity(fd: fd, dirfd: dirFD, name: gcLockFileName) != nil else {
+                    _ = flock(fd, LOCK_UN)
+                    close(fd)
+                    close(dirFD)
+                    StderrLog.write("gc-chats: gc.lock inode identity mismatch")
+                    return nil
+                }
+                close(dirFD)
                 return fd
             }
             let err = errno
@@ -850,6 +865,7 @@ enum GCChatsCommand {
                 StderrLog.write("gc-chats: flock gc.lock failed errno=\(err)")
             }
             close(fd)
+            close(dirFD)
             return nil
         }
     }

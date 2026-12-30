@@ -3915,3 +3915,22 @@ test(
     assert.doesNotMatch(output, /final result is unconfirmed/);
   },
 );
+
+test("ensureStateDirectory preserves 0755 and rejects 0777", () => {
+  const dir755 = fs.mkdtempSync(path.join(os.tmpdir(), "p02-state-755-"));
+  const dir777 = fs.mkdtempSync(path.join(os.tmpdir(), "p02-state-777-"));
+  fs.chmodSync(dir755, 0o755);
+  fs.chmodSync(dir777, 0o777);
+  try {
+    accessibilityModule.ensureStateDirectory(dir755);
+    assert.equal(fs.statSync(dir755).mode & 0o777, 0o755);
+    assert.throws(
+      () => accessibilityModule.ensureStateDirectory(dir777),
+      /refusing group\/world-writable/,
+    );
+    assert.equal(fs.statSync(dir777).mode & 0o777, 0o777);
+  } finally {
+    fs.rmSync(dir755, { recursive: true, force: true });
+    fs.rmSync(dir777, { recursive: true, force: true });
+  }
+});

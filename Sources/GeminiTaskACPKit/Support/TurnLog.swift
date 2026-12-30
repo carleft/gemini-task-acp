@@ -37,31 +37,29 @@ final class TurnLog {
         let overrideDir = RuntimeConfig.cleaned(directory) ?? RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_LOG_DIR"])
         if let overrideDir {
             logDir = BridgeLogStore.normalizedPath(overrideDir)
-            enforceLogDirMode0700 = true
-        } else if let overrideLog {
-            let normalizedLog = BridgeLogStore.normalizedPath(overrideLog)
-            logDir = (normalizedLog as NSString).deletingLastPathComponent
-            enforceLogDirMode0700 = false
         } else if let explicitState = RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_STATE_DIR"]) {
             logDir = BridgeLogStore.normalizedPath(explicitState)
-            enforceLogDirMode0700 = true
         } else if let fallbackState = RuntimeConfig.cleaned(fallbackStateDirectory) {
             logDir = BridgeLogStore.normalizedPath(fallbackState)
-            enforceLogDirMode0700 = true
+        } else if overrideLog != nil,
+                  RuntimeConfig.cleaned(environment["HOME"]) == nil {
+            logDir = ""
         } else {
             logDir = BridgeLogStore.normalizedPath(
                 RuntimeConfig.stateDirectory(environment: environment).path
             )
-            enforceLogDirMode0700 = true
         }
+        enforceLogDirMode0700 = false
         if let overrideLog {
             path = BridgeLogStore.normalizedPath(overrideLog)
-            let pathParent = (path as NSString).deletingLastPathComponent
-            enforcePathDirMode0700 = (pathParent == logDir && enforceLogDirMode0700)
         } else {
             path = (logDir as NSString).appendingPathComponent("last-turn.log")
-            enforcePathDirMode0700 = enforceLogDirMode0700
         }
+        enforcePathDirMode0700 = false
+    }
+
+    static func isManagedArchiveName(_ name: String) -> Bool {
+        SecureFileSupport.isTimestampedArchiveName(name, suffix: ".log")
     }
 
     /// Starts a turn by replacing `last-turn.log` and opening a new archive file.
@@ -104,7 +102,8 @@ final class TurnLog {
         currentTurnId = shortId
         let stamp = Self.archiveStamp(turnStartedAt ?? Date())
         let turnsDir = (logDir as NSString).appendingPathComponent("turns")
-        if BridgeLogStore.ensureSecureDirectory(logDir, enforceLeafMode0700: enforceLogDirMode0700) {
+        if !logDir.isEmpty,
+           BridgeLogStore.ensureSecureDirectory(logDir, enforceLeafMode0700: enforceLogDirMode0700) {
             archivePath = (turnsDir as NSString).appendingPathComponent("\(stamp)-\(shortId).log")
         } else {
             archivePath = ""
@@ -299,7 +298,7 @@ final class TurnLog {
     private func writeFile(path: String, payload: Data, truncate: Bool) {
         let dir = (path as NSString).deletingLastPathComponent
         let name = (path as NSString).lastPathComponent
-        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: true) else {
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: false) else {
             return
         }
         defer { close(dirFD) }
@@ -332,9 +331,10 @@ final class TurnLog {
 
     private func writeAtomicSecure(dirFD: Int32, name: String, payload: Data) {
         var existing = stat()
-        if fstatat(dirFD, name, &existing, AT_SYMLINK_NOFOLLOW) == 0,
-           (existing.st_mode & S_IFMT) != S_IFREG {
-            return
+        if fstatat(dirFD, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+            if (existing.st_mode & S_IFMT) != S_IFREG || existing.st_uid != geteuid() {
+                return
+            }
         }
         let tempName = "\(name).tmp.\(getpid()).\(UUID().uuidString)"
         let fd = openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -362,7 +362,10 @@ final class TurnLog {
         guard fd >= 0 else { return false }
         defer { close(fd) }
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else { return false }
         _ = fchmod(fd, 0o600)
         guard BridgeLogStore.writeAll(fd: fd, data: payload) else { return false }
         _ = fsync(fd)
@@ -423,7 +426,8 @@ final class TurnLog {
     }
 
     private func pruneArchives() {
-        guard let parentFD = BridgeLogStore.openSecureDirectoryFD(
+        guard !logDir.isEmpty,
+              let parentFD = BridgeLogStore.openSecureDirectoryFD(
             logDir,
             enforceLeafMode0700: false,
             createMissing: false
@@ -456,17 +460,19 @@ final class TurnLog {
                     String(cString: cstr)
                 }
             }
-            guard name.hasSuffix(".log") else { continue }
+            guard Self.isManagedArchiveName(name) else { continue }
             var st = stat()
             if fstatat(turnsFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
-               (st.st_mode & S_IFMT) == S_IFREG {
+               (st.st_mode & S_IFMT) == S_IFREG,
+               st.st_uid == geteuid(),
+               st.st_nlink == 1 {
                 logs.append(name)
             }
         }
         logs.sort()
         guard logs.count > archiveKeep else { return }
         for name in logs.prefix(logs.count - archiveKeep) {
-            _ = unlinkat(turnsFD, name, 0)
+            _ = SecureFileSupport.unlinkSingleLinkRegularFile(dirFD: turnsFD, name: name)
         }
     }
 

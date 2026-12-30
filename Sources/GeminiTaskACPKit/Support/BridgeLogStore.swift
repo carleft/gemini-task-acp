@@ -35,26 +35,18 @@ enum BridgeLogStore {
         }
         if let logDir = RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_LOG_DIR"]) {
             let base = normalizedPath(logDir)
-            return ((base as NSString).appendingPathComponent(fileName), true)
-        }
-        if let overrideLog = RuntimeConfig.cleaned(environment["GEMINI_TASK_ACP_LOG"]) {
-            let normalized = normalizedPath(overrideLog)
-            let parent = (normalized as NSString).deletingLastPathComponent
-            if !parent.isEmpty {
-                return ((parent as NSString).appendingPathComponent(fileName), false)
-            }
+            return ((base as NSString).appendingPathComponent(fileName), false)
         }
         let stateDir = normalizedPath(RuntimeConfig.stateDirectory(environment: environment).path)
-        return ((stateDir as NSString).appendingPathComponent(fileName), true)
+        return ((stateDir as NSString).appendingPathComponent(fileName), false)
     }
 
     /// Resolves the target `bridge.log` path, or `nil` when explicitly disabled.
     /// Precedence:
     /// 1. `GEMINI_TASK_ACP_BRIDGE_LOG` (`0`/`false`/`no`/`off`/`none` disables persistence)
     /// 2. `<GEMINI_TASK_ACP_LOG_DIR>/bridge.log`
-    /// 3. `<dirname(GEMINI_TASK_ACP_LOG)>/bridge.log`
-    /// 4. `<GEMINI_TASK_ACP_STATE_DIR>/bridge.log`
-    /// 5. `~/.config/gemini-task-acp/bridge.log`
+    /// 3. `<GEMINI_TASK_ACP_STATE_DIR>/bridge.log`
+    /// 4. `~/.config/gemini-task-acp/bridge.log`
     static func resolvedPath(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
@@ -289,7 +281,10 @@ enum BridgeLogStore {
         let fd = openat(dirFD, lockName, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard fd >= 0 else { return nil }
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else {
             close(fd)
             return nil
         }
@@ -324,7 +319,10 @@ enum BridgeLogStore {
         defer { close(fd) }
 
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else {
             return nil
         }
         _ = fchmod(fd, 0o600)

@@ -127,14 +127,21 @@ function ensureStateDirectory(stateDir) {
     if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
       throw new Error(`state directory is not owned by the current user: ${stateDir}`);
     }
-    if ((st.mode & 0o077) !== 0) {
-      fs.chmodSync(stateDir, 0o700);
+    if ((st.mode & 0o022) !== 0) {
+      throw new Error(`refusing group/world-writable state directory: ${stateDir}`);
     }
     return;
   }
   fs.mkdirSync(path.dirname(stateDir), { recursive: true });
-  fs.mkdirSync(stateDir, { mode: 0o700 });
-  fs.chmodSync(stateDir, 0o700);
+  try {
+    fs.mkdirSync(stateDir, { mode: 0o700 });
+    fs.chmodSync(stateDir, 0o700);
+  } catch (err) {
+    if (!err || err.code !== "EEXIST") {
+      throw err;
+    }
+    ensureStateDirectory(stateDir);
+  }
 }
 
 function secureReadJson(filePath, { maxBytes = MAX_JSON_BYTES } = {}) {
@@ -180,6 +187,22 @@ function atomicWriteJson(filePath, value, mode = 0o600) {
   );
   let fd;
   try {
+    try {
+      const existing = fs.lstatSync(filePath);
+      if (existing.isSymbolicLink() || !existing.isFile()) {
+        throw new Error(`refusing to overwrite non-regular settings target: ${filePath}`);
+      }
+      if (typeof process.getuid === "function" && existing.uid !== process.getuid()) {
+        throw new Error(`refusing to overwrite foreign-owned settings target: ${filePath}`);
+      }
+      if (existing.nlink > 1) {
+        throw new Error(`refusing to overwrite hardlinked settings target: ${filePath}`);
+      }
+    } catch (err) {
+      if (!err || err.code !== "ENOENT") {
+        throw err;
+      }
+    }
     const flags =
       fs.constants.O_WRONLY |
       fs.constants.O_CREAT |

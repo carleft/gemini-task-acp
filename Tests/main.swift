@@ -91,6 +91,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("BridgeLog", { try BridgeLogTests().runAll() }),
     ("BugreportAndDrift", { try BugreportAndDriftTests().runAll() }),
     ("SetupConfigAndDoctor", { try SetupConfigAndDoctorTests().runAll() }),
+    ("P0FileOwnership", { try P0FileOwnershipRegressionTests().runAll() }),
 ]
 
 private func writeStderr(_ text: String) {

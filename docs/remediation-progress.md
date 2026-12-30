@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前批次为 P0.2，P0.1 已完成。** 评审基线为 `0099afb`（v0.5.1），整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` `0a46743`）。按用户授权连续完成 P0.1–P0.8 后执行整体复核与 `make restart`。
+**当前批次为 P0.3，P0.1–P0.2 已完成。** 评审基线为 `0099afb`（v0.5.1），整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` `0a46743`）。按用户授权连续完成 P0.1–P0.8 后执行整体复核与 `make restart`。
 
 ## 接手说明
 
@@ -19,7 +19,7 @@
 | 批次 | 工作项 | 评审依据 | 状态 |
 | --- | --- | --- | --- |
 | P0.1 | 测试隔离与注册 | L8.8 | 已完成（离线通过，`make restart` 待 P0 汇总执行） |
-| P0.2 | 文件归属与隐私 | L8.2、L8.5–7 | 待开始 |
+| P0.2 | 文件归属与隐私 | L8.2、L8.5–7 | 已完成（离线通过，备份 `0600` 单测待 Astra 复核前补核） |
 | P0.3 | 聊天与账号归属 | L8.3 | 待开始 |
 | P0.4 | 授权与二次弹窗 | L8.4–5 | 待开始 |
 | P0.5 | 删除与恢复竞争 | L8.3–5、L8.7 | 待开始 |
@@ -48,6 +48,11 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **P0.2 · 2026-12-30**　根因：单文件 `GEMINI_TASK_ACP_LOG` 会将 `turns/`、`traces/`、`bridge.log` 重定向至共享目录；既有目录权限被强制收紧为 `0700`；日志/追踪/媒体/缓存清理及 `ax-ui.lock`/`gc.lock` 缺少属主、单链接和命名校验；`bugreport` 可打包外部日志并静默覆盖已有 `.zip`；JS 备份未保证 `0600` 排他创建。修复：新增 `Support/SecureFileSupport.swift` 统一归属与排他发布原语；解耦单文件日志覆盖；保护既有目录权限（缺失仍建 `0700`，拒绝组/其他可写目录）；`DocumentArtifactStore`/`GeneratedImageMediaStore` 动态跟随 `HOME`/`STATE_DIR` 并做内容哈希校验；`ModelPickerCache` 按版本与账号失效且拒绝目录/链接；`bugreport` 过滤受管归档并排他写出 `.zip`；JS `setup-accessibility`/`setup-t3`/`uninstall-t3` 拒绝链接/可写目录并用 `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` 创建备份。
+- **维护成本**　新增 `SecureFileSupport.swift` 供 6 层复用，未新增配置开关或持久化格式。改动 20 个既有文件（+909/-424 行），新增 `SecureFileSupport.swift` 与 `P0FileOwnershipRegressionTests.swift`（15 项回归）。
+- **验证**　三项静态守卫通过（DAG 134 文件、设计 135 文件、测试 38 组 42 文件 0 违规）；11 组定向单测通过；`node --test scripts/test_setup_t3.mjs scripts/test_uninstall_t3.mjs` 74/74 通过；`make test` 38/38 + ACP mock 通过（16.64s）。未执行实机与 `make restart`。
+- **交接**　P0.3 将同步收紧 `invalidatePickerCache` 在 `accountAlias` 为空时不再删盘；`setup-t3.js`/`uninstall-t3.js` 的 `0600` 备份与符号链接用例及 `fst.isFile()` 校验顺序记入 P0 汇总复核前检查项。下一步实施 P0.3（聊天与账号归属）。
 
 - **P0.1 · 2026-12-30**　根因：`TimeoutDiagnosticsTests` L2441 直连 `LiveGeminiAXDriver().submit(...)`；`Tests/main.swift`、`scripts/ci.sh`、`scripts/test_acp_mock.py` 沙盒隔离不全且缺少 `atexit` 清理；5 个测试漏注册、1 个重复注册。修复：在 `GeminiAXDriver.submit` 新增无状态 `performSubmit:` 注入点并改写快照清理单测为零外部调用断言；补齐沙盒环境变量与 `atexit` 清理（保持 `T3CODE_HOME` 与 `LOG`/`LOG_DIR`/`TRACE_DIR` 未设置以兼容覆盖测试）；补齐 5 个漏跑用例、去除重复调用，并新增 `scripts/check_test_guards.py` 接入 `Makefile` `check-guards`。
 - **维护成本**　消除手工漏跑与重复注册盲区，未新增生产持久化状态或额外配置开关。改动 9 个既有文件（+274/-40 行）并新增 `scripts/check_test_guards.py`。

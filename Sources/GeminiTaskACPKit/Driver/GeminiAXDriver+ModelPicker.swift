@@ -273,7 +273,12 @@ extension LiveGeminiAXDriver {
             }
         }
         clearPickerMemoryFields()
-        pickerCache.invalidate()
+        let appVersion = Self.geminiAppBundleVersion()
+        let accountAlias = currentPickerAccountAlias()
+        pickerCache.invalidate(
+            expectedAppVersion: appVersion.isEmpty ? nil : appVersion,
+            expectedAccountAlias: accountAlias.isEmpty ? nil : accountAlias
+        )
     }
 
     private func clearPickerMemoryFields() {

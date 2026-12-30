@@ -99,14 +99,63 @@ final class TurnTrace {
         let logDir = resolvedLogDir(env)
         let traceDir = resolvedTraceDir(env, logDir: logDir)
         lastTracePath = resolvedLastTracePath(env, logDir: logDir, traceDir: traceDir)
-        ensureDirectory(logDir)
-        ensureDirectory(traceDir)
+        guard let traceDirFD = openWritableTraceDirFD(traceDir) else {
+            enabled = false
+            return
+        }
         let shortId = Self.shortTurnId(turnId)
         let stamp = Self.archiveStamp(started)
-        archivePath = (traceDir as NSString).appendingPathComponent("\(stamp)-\(shortId).jsonl")
-        archiveFD = openTruncated(archivePath)
-        lastTraceFD = openTruncated(lastTracePath)
+        let archiveName = "\(stamp)-\(shortId).jsonl"
+        archivePath = (traceDir as NSString).appendingPathComponent(archiveName)
+        let archiveOpen = openat(
+            traceDirFD,
+            archiveName,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o600
+        )
+        guard archiveOpen >= 0 else {
+            close(traceDirFD)
+            enabled = false
+            return
+        }
+        _ = fchmod(archiveOpen, 0o600)
+        archiveFD = archiveOpen
+
+        let lastDir = (lastTracePath as NSString).deletingLastPathComponent
+        let lastName = (lastTracePath as NSString).lastPathComponent
+        let lastDirFD: Int32
+        let closeLastDir: Bool
+        if lastDir == traceDir {
+            lastDirFD = traceDirFD
+            closeLastDir = false
+        } else {
+            guard let opened = openWritableTraceDirFD(lastDir) else {
+                close(traceDirFD)
+                closeFiles()
+                enabled = false
+                return
+            }
+            lastDirFD = opened
+            closeLastDir = true
+        }
+        let lastOpen = SecureFileSupport.openSingleLinkRegularFile(
+            dirFD: lastDirFD,
+            name: lastName,
+            flags: O_WRONLY | O_CREAT,
+            enforceMode0600: true
+        )
+        if lastOpen.fd < 0 {
+            if closeLastDir { close(lastDirFD) }
+            close(traceDirFD)
+            closeFiles()
+            enabled = false
+            return
+        }
+        _ = ftruncate(lastOpen.fd, 0)
+        lastTraceFD = lastOpen.fd
+        if closeLastDir { close(lastDirFD) }
         pruneArchives(in: traceDir)
+        close(traceDirFD)
         var payload: [String: Any] = commonFields(type: "turn_begin")
         payload["sessionId"] = sessionId
         payload["chatUUID"] = chatUUID
@@ -468,12 +517,17 @@ final class TurnTrace {
                 return nil
             }
         }
-        let toggle = (logDir as NSString).appendingPathComponent("trace-content.enabled")
-        var statBuf = stat()
-        if lstat(toggle, &statBuf) == 0, (statBuf.st_mode & S_IFMT) == S_IFREG {
-            return "file"
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(logDir, enforceLeafMode0700: false, createMissing: false) else {
+            return nil
         }
-        return nil
+        defer { close(dirFD) }
+        var statBuf = stat()
+        guard fstatat(dirFD, "trace-content.enabled", &statBuf, AT_SYMLINK_NOFOLLOW) == 0,
+              (statBuf.st_mode & S_IFMT) == S_IFREG,
+              statBuf.st_uid == geteuid() else {
+            return nil
+        }
+        return "file"
     }
 
     static func appendClientChunk(
@@ -546,15 +600,9 @@ final class TurnTrace {
     private func resolvedLogDir(_ env: [String: String]) -> String {
         if let injectedLogDir { return injectedLogDir }
         if let override = RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_LOG_DIR"]) {
-            return override
+            return BridgeLogStore.normalizedPath(override)
         }
-        if let overrideLog = RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_LOG"]) {
-            let parent = (BridgeLogStore.normalizedPath(overrideLog) as NSString).deletingLastPathComponent
-            if !parent.isEmpty {
-                return parent
-            }
-        }
-        return RuntimeConfig.stateDirectory(environment: env).path
+        return BridgeLogStore.normalizedPath(RuntimeConfig.stateDirectory(environment: env).path)
     }
 
     private func resolvedTraceDir(_ env: [String: String], logDir: String) -> String {
@@ -600,10 +648,18 @@ final class TurnTrace {
         }
     }
 
-    private func openTruncated(_ path: String) -> Int32 {
-        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { return -1 }
-        _ = fchmod(fd, 0o600)
+    private func openWritableTraceDirFD(_ path: String) -> Int32? {
+        guard let fd = BridgeLogStore.openSecureDirectoryFD(path, enforceLeafMode0700: false) else {
+            return nil
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == geteuid(),
+              (st.st_mode & 0o022) == 0 else {
+            close(fd)
+            return nil
+        }
         return fd
     }
 
@@ -621,31 +677,53 @@ final class TurnTrace {
         _ = fsync(fd)
     }
 
-    private func ensureDirectory(_ path: String) {
-        try? FileManager.default.createDirectory(
-            atPath: path,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        _ = chmod(path, 0o700)
-    }
-
     private func pruneArchives(in traceDir: String) {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: traceDir) else { return }
-        let archives = names.filter { Self.isArchiveName($0) }.sorted()
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(
+            traceDir,
+            enforceLeafMode0700: false,
+            createMissing: false
+        ) else {
+            return
+        }
+        let scanFD = fcntl(dirFD, F_DUPFD_CLOEXEC, 0)
+        guard scanFD >= 0 else {
+            close(dirFD)
+            return
+        }
+        guard let dir = fdopendir(scanFD) else {
+            close(scanFD)
+            close(dirFD)
+            return
+        }
+        defer {
+            closedir(dir)
+            close(dirFD)
+        }
+        var archives: [String] = []
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cstr in
+                    String(cString: cstr)
+                }
+            }
+            guard Self.isArchiveName(name) else { continue }
+            var st = stat()
+            if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+               (st.st_mode & S_IFMT) == S_IFREG,
+               st.st_uid == geteuid(),
+               st.st_nlink == 1 {
+                archives.append(name)
+            }
+        }
+        archives.sort()
         guard archives.count > 20 else { return }
         for name in archives.prefix(archives.count - 20) {
-            try? fm.removeItem(atPath: (traceDir as NSString).appendingPathComponent(name))
+            _ = SecureFileSupport.unlinkSingleLinkRegularFile(dirFD: dirFD, name: name)
         }
     }
 
     static func isArchiveName(_ name: String) -> Bool {
-        guard name.hasSuffix(".jsonl"), name != "last-trace.jsonl" else { return false }
-        let stem = String(name.dropLast(6))
-        let parts = stem.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count >= 4 else { return false }
-        return parts[0].count == 8 && parts[1].count == 6 && parts[2].count == 3
+        SecureFileSupport.isTimestampedArchiveName(name, suffix: ".jsonl")
     }
 
     static func isAnswerBodySource(_ source: String?) -> Bool {
