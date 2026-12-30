@@ -265,6 +265,19 @@ final class LiveGeminiAXDriver: AgentDriver {
                 actionSemantics: semantics
             )
         }
+        if allow, let expected,
+           GeminiUICatalog.isExpandedScopeAllow(
+            id: expected.allowButtonID ?? "",
+            title: expected.allowLabel ?? "",
+            description: expected.allowLabel ?? ""
+           ) {
+            return ToolCardResolveResult(
+                ok: false,
+                reason: "expanded-scope-allow-blocked",
+                allowActionField: actionField,
+                actionSemantics: semantics
+            )
+        }
         let baseTimeout = RuntimeConfig.axLockTimeout()
         let effectiveTimeout = lockTimeout.map { min(baseTimeout, max(0, $0)) } ?? baseTimeout
         do {
@@ -463,6 +476,12 @@ final class LiveGeminiAXDriver: AgentDriver {
             axLockDepth += 1
             defer { axLockDepth -= 1 }
             invalidateCrossProcessUICache()
+            if shouldCancel?() == true {
+                throw DriverError(
+                    message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                    kind: .axLockCancelled
+                )
+            }
             return try body()
         }
     }
@@ -492,6 +511,7 @@ final class LiveGeminiAXDriver: AgentDriver {
             axLockDepth += 1
             defer { axLockDepth -= 1 }
             invalidateCrossProcessUICache()
+            if shouldCancel?() == true { return nil }
             return body()
         }
     }

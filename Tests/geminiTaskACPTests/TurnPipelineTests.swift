@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 
 final class TurnPipelineTests {
@@ -57,6 +58,444 @@ final class TurnPipelineTests {
         testRetryClickHostLevelDenyBlindIDBlockedDoesNotRetry()
         testBareBlockedGoalWithoutToolConsentDoesNotTriggerUnresolvedConsentBlock()
         testBlockedGoalWithToolConsentBlockStillTriggersUnresolvedConsentBlock()
+        testP04ApprovalNilFlickerRetainsSinglePromptAndClick()
+        testP04UncertainCannotCompleteClickSingleResolveWithProductionPolicy()
+        testP04DirectCardFlickerABAAndLedgerMatrix()
+    }
+
+    func testP04ApprovalNilFlickerRetainsSinglePromptAndClick() {
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Run?",
+            target: "echo hi",
+            identity: "db-action-card:flicker",
+            stableIdentity: "db-action-card:flicker",
+            allowLabel: "Allow once",
+            denyLabel: "Cancel"
+        )
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 3)
+        driver.resolveScript = { _ in .success }
+        let transport = RecordingPermissionTransport()
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("p04-flicker-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let flow = TurnPermissionFlow(
+            driver: driver,
+            transport: transport,
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log)
+        )
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let sample = TurnObservation(
+            thoughtText: "",
+            markdown: "partial",
+            stopVisible: true,
+            byteSize: 7,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            origin: .assistant,
+            dbCompletion: .streaming,
+            latestRowPK: 10
+        )
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        let control = TurnControl()
+        let first = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s",
+            chatUUID: "c",
+            turnId: "t",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: control,
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        if case .finish = first { return XCTFail("expected continue after first click") }
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+        XCTAssertNotNil(approvalClick.convergence)
+        approvalClick.noteCardHidden()
+        permissions.cardHidden()
+        let second = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s",
+            chatUUID: "c",
+            turnId: "t",
+            obsSeq: 2,
+            turnDeadline: nil,
+            trace: trace,
+            control: control,
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        if case .finish = second { return XCTFail("flicker should resume convergence") }
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+        XCTAssertNotNil(approvalClick.convergence)
+    }
+
+    func testP04UncertainCannotCompleteClickSingleResolveWithProductionPolicy() {
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Run?",
+            target: "ls",
+            identity: "db-action-card:uncertain",
+            stableIdentity: "db-action-card:uncertain",
+            allowLabel: "Allow once",
+            denyLabel: "Cancel"
+        )
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 3)
+        driver.resolveScript = { _ in
+            ToolCardResolveResult(
+                ok: false,
+                reason: "ax-press-failed:axErr=\(AXError.cannotComplete.rawValue)",
+                pressAttempted: true
+            )
+        }
+        let transport = RecordingPermissionTransport()
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("p04-uncertain-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let flow = TurnPermissionFlow(
+            driver: driver,
+            transport: transport,
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log)
+        )
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let sample = TurnObservation(
+            thoughtText: "",
+            markdown: "partial",
+            stopVisible: true,
+            byteSize: 7,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            origin: .assistant,
+            dbCompletion: .streaming,
+            latestRowPK: 12
+        )
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .production)
+        _ = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s",
+            chatUUID: "c",
+            turnId: "t",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+        XCTAssertEqual(approvalClick.convergence?.isUncertainClick, true)
+    }
+
+    func testP04DirectCardFlickerABAAndLedgerMatrix() {
+        let toolCall = DecodedToolCall(toolCallId: "tc-p04", name: "run", summary: "run")
+        func sample(
+            for approval: ApprovalRequest?,
+            markdown: String = "partial",
+            origin: TurnObservationOrigin = .assistant,
+            rowPK: Int64 = 10
+        ) -> TurnObservation {
+            TurnObservation(
+                thoughtText: "",
+                markdown: markdown,
+                stopVisible: true,
+                byteSize: markdown.count,
+                approval: approval,
+                blocksFinish: approval != nil,
+                replyFromDB: true,
+                origin: origin,
+                dbCompletion: .streaming,
+                activityBlockCount: 2,
+                latestRowPK: rowPK,
+                remyToolCalls: [toolCall]
+            )
+        }
+        func makeFlow(driver: AgentDriver, transport: RecordingPermissionTransport) -> (
+            TurnPermissionFlow,
+            TurnTrace,
+            TurnLog
+        ) {
+            let logDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("p04-ledger-\(UUID().uuidString)").path
+            let log = TurnLog(environment: [:], directory: logDir)
+            let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+            let flow = TurnPermissionFlow(
+                driver: driver,
+                transport: transport,
+                turnLog: log,
+                recorder: TurnTraceRecorder(turnLog: log)
+            )
+            return (flow, trace, log)
+        }
+        let commonHandlers = (
+            finishClientCancel: { TurnExecutor.TurnOutcome.stop("cancelled") },
+            finishPermissionCancel: { TurnExecutor.TurnOutcome.stop("cancelled") },
+            failPermissionClick: { TurnExecutor.TurnOutcome.failure($0) }
+        )
+
+        let approvalA = ApprovalRequest(
+            kind: "tool", title: "A", target: "echo a", identity: "db-action-card:a", stableIdentity: "db-action-card:a",
+            allowLabel: "Allow once", denyLabel: "Cancel"
+        )
+        let approvalB = ApprovalRequest(
+            kind: "tool", title: "B", target: "echo b", identity: "db-action-card:b", stableIdentity: "db-action-card:b",
+            allowLabel: "Allow once", denyLabel: "Cancel"
+        )
+        let driverABA = ScriptPermissionDriver(approval: approvalA, approvalPolls: 5)
+        let transportABA = RecordingPermissionTransport()
+        let (flowABA, traceABA, _) = makeFlow(driver: driverABA, transport: transportABA)
+        var permissionsABA = PermissionGate()
+        var clickABA = ApprovalClickCoordinator(policy: .instant)
+        let control = TurnControl()
+        driverABA.observationApproval = approvalA
+        _ = flowABA.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceABA, control: control, permissions: &permissionsABA, approvalClick: &clickABA,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        driverABA.observationApproval = approvalB
+        _ = flowABA.handleApprovalPoll(
+            approval: approvalB, sample: sample(for: approvalB), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceABA, control: control, permissions: &permissionsABA, approvalClick: &clickABA,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        driverABA.observationApproval = approvalA
+        _ = flowABA.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 3,
+            turnDeadline: nil, trace: traceABA, control: control, permissions: &permissionsABA, approvalClick: &clickABA,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        XCTAssertEqual(transportABA.permissionRequestCount, 2)
+        XCTAssertEqual(driverABA.resolveCallCount, 2)
+        XCTAssertEqual(clickABA.convergence?.dedupKey, approvalA.dedupKey)
+
+        let approvalA1 = ApprovalRequest(
+            kind: "tool", title: "A", target: "echo a", identity: "db-action-card:a1", stableIdentity: "db-action-card:a1",
+            allowLabel: "Allow once", denyLabel: "Cancel"
+        )
+        let approvalA2 = ApprovalRequest(
+            kind: "tool", title: "A2", target: "echo z", identity: "db-action-card:a2", stableIdentity: "db-action-card:a2",
+            allowLabel: "Allow once", denyLabel: "Cancel"
+        )
+        let driverNil = ScriptPermissionDriver(approval: approvalA1, approvalPolls: 5)
+        let transportNil = RecordingPermissionTransport()
+        let (flowNil, traceNil, _) = makeFlow(driver: driverNil, transport: transportNil)
+        var permissionsNil = PermissionGate()
+        var clickNil = ApprovalClickCoordinator(policy: .instant)
+        driverNil.observationApproval = approvalA1
+        _ = flowNil.handleApprovalPoll(
+            approval: approvalA1, sample: sample(for: approvalA1), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceNil, control: control, permissions: &permissionsNil, approvalClick: &clickNil,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        clickNil.noteCardHidden()
+        permissionsNil.cardHidden()
+        driverNil.observationApproval = approvalA2
+        _ = flowNil.handleApprovalPoll(
+            approval: approvalA2, sample: sample(for: approvalA2), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceNil, control: control, permissions: &permissionsNil, approvalClick: &clickNil,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        XCTAssertEqual(transportNil.permissionRequestCount, 2)
+
+        var warned = ApprovalRequest(
+            kind: "tool", title: "W", target: "cmd", identity: "db-action-card:w", stableIdentity: "db-action-card:w",
+            allowLabel: "Allow once", denyLabel: "Cancel", warningText: "first"
+        )
+        let driverWarn = ScriptPermissionDriver(approval: warned, approvalPolls: 5)
+        let transportWarn = RecordingPermissionTransport()
+        let (flowWarn, traceWarn, _) = makeFlow(driver: driverWarn, transport: transportWarn)
+        var permissionsWarn = PermissionGate()
+        var clickWarn = ApprovalClickCoordinator(policy: .instant)
+        driverWarn.observationApproval = warned
+        _ = flowWarn.handleApprovalPoll(
+            approval: warned, sample: sample(for: warned), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceWarn, control: control, permissions: &permissionsWarn, approvalClick: &clickWarn,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        warned.warningText = "second"
+        clickWarn.noteCardHidden()
+        permissionsWarn.cardHidden()
+        driverWarn.observationApproval = warned
+        _ = flowWarn.handleApprovalPoll(
+            approval: warned, sample: sample(for: warned), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceWarn, control: control, permissions: &permissionsWarn, approvalClick: &clickWarn,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        XCTAssertEqual(transportWarn.permissionRequestCount, 2)
+
+        let host = ApprovalRequest(
+            kind: "tool", title: "Host", target: "Tool", identity: "db-action-card:host", stableIdentity: "db-action-card:host",
+            allowLabel: "Continue", denyLabel: "Not now", allowActionField: 8, actionSemantics: .connectExternalApp
+        )
+        let driverHost = ScriptPermissionDriver(approval: host, approvalPolls: 5)
+        let transportHost = RecordingPermissionTransport()
+        let (flowHost, traceHost, _) = makeFlow(driver: driverHost, transport: transportHost)
+        var permissionsHost = PermissionGate()
+        var clickHost = ApprovalClickCoordinator(policy: .instant)
+        driverHost.observationApproval = host
+        _ = flowHost.handleApprovalPoll(
+            approval: host, sample: sample(for: host), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceHost, control: control, permissions: &permissionsHost, approvalClick: &clickHost,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        clickHost.noteCardHidden()
+        permissionsHost.cardHidden()
+        driverHost.observationApproval = host
+        _ = flowHost.handleApprovalPoll(
+            approval: host, sample: sample(for: host), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceHost, control: control, permissions: &permissionsHost, approvalClick: &clickHost,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        XCTAssertEqual(transportHost.permissionRequestCount, 0)
+        XCTAssertEqual(driverHost.resolveCallCount, 1)
+
+        let driverHeld = ScriptPermissionDriver(approval: approvalA, approvalPolls: 5)
+        let transportHeld = RecordingPermissionTransport()
+        let (flowHeld, traceHeld, _) = makeFlow(driver: driverHeld, transport: transportHeld)
+        var permissionsHeld = PermissionGate()
+        var clickHeld = ApprovalClickCoordinator(policy: .instant)
+        driverHeld.observationApproval = approvalA
+        _ = flowHeld.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceHeld, control: control, permissions: &permissionsHeld, approvalClick: &clickHeld,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        driverHeld.observationApproval = approvalA
+        _ = flowHeld.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA, origin: .heldAfterAssistant), sessionId: "s", chatUUID: "c",
+            turnId: "t", obsSeq: 2, turnDeadline: nil, trace: traceHeld, control: control, permissions: &permissionsHeld,
+            approvalClick: &clickHeld, finishClientCancel: commonHandlers.finishClientCancel,
+            finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        driverHeld.observationApproval = approvalA
+        _ = flowHeld.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 3,
+            turnDeadline: nil, trace: traceHeld, control: control, permissions: &permissionsHeld, approvalClick: &clickHeld,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        XCTAssertEqual(transportHeld.permissionRequestCount, 1)
+        XCTAssertEqual(driverHeld.resolveCallCount, 1)
+
+        let driverUncertain = ScriptPermissionDriver(approval: approvalA, approvalPolls: 5)
+        driverUncertain.resolveScript = { _ in
+            ToolCardResolveResult(ok: false, reason: "ax-press-failed:axErr=\(AXError.cannotComplete.rawValue)", pressAttempted: true)
+        }
+        let transportUncertain = RecordingPermissionTransport()
+        let (flowUncertain, traceUncertain, _) = makeFlow(driver: driverUncertain, transport: transportUncertain)
+        var permissionsUncertain = PermissionGate()
+        var clickUncertain = ApprovalClickCoordinator(policy: .instant)
+        var uncertainFailure: String?
+        driverUncertain.observationApproval = approvalA
+        _ = flowUncertain.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceUncertain, control: control, permissions: &permissionsUncertain,
+            approvalClick: &clickUncertain, convergenceTimeout: 0.02, allowConvergenceTimeout: 0.02,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: { msg in uncertainFailure = msg; return .failure(msg) }
+        )
+        Thread.sleep(forTimeInterval: 0.03)
+        driverUncertain.observationApproval = approvalA
+        let timeoutStep = flowUncertain.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceUncertain, control: control, permissions: &permissionsUncertain,
+            approvalClick: &clickUncertain, convergenceTimeout: 0.02, allowConvergenceTimeout: 0.02,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: { msg in uncertainFailure = msg; return .failure(msg) }
+        )
+        if case .finish = timeoutStep {
+            XCTAssertTrue(uncertainFailure?.contains("uncertain outcome") == true, uncertainFailure ?? "")
+        } else {
+            XCTFail("expected uncertain convergence timeout failure")
+        }
+
+        let recoveryDriver = RecoveringObservationDriver(initial: approvalA)
+        let transportRecovery = RecordingPermissionTransport()
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("p04-rec-\(UUID().uuidString)").path
+        let log = TurnLog(environment: [:], directory: logDir)
+        let traceRecovery = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let flowRecovery = TurnPermissionFlow(
+            driver: recoveryDriver,
+            transport: transportRecovery,
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log),
+            probePostClickReadOnly: { _, _ in
+                PostClickAXProbe(cardState: .gone, stopVisibleAX: false, secondaryDialogOutcome: .none)
+            }
+        )
+        var permissionsRecovery = PermissionGate()
+        var clickRecovery = ApprovalClickCoordinator(policy: .instant)
+        _ = flowRecovery.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceRecovery, control: control, permissions: &permissionsRecovery,
+            approvalClick: &clickRecovery, convergenceTimeout: 0.02, allowConvergenceTimeout: 0.02,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick,
+            finishConvergenceTimeout: { _ in .stop("end_turn") }
+        )
+        recoveryDriver.clearApprovalAfterReads = 1
+        Thread.sleep(forTimeInterval: 0.03)
+        let deferred = flowRecovery.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceRecovery, control: control, permissions: &permissionsRecovery,
+            approvalClick: &clickRecovery, convergenceTimeout: 0.02, allowConvergenceTimeout: 0.02,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick,
+            finishConvergenceTimeout: { _ in .stop("end_turn") }
+        )
+        if case .continueLoop = deferred {
+            XCTAssertTrue(clickRecovery.convergence?.rereadRecoveryDeferred == true)
+        } else {
+            XCTFail("expected deferred convergence recovery continueLoop")
+        }
+        Thread.sleep(forTimeInterval: 0.03)
+        let recovered = flowRecovery.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 3,
+            turnDeadline: nil, trace: traceRecovery, control: control, permissions: &permissionsRecovery,
+            approvalClick: &clickRecovery, convergenceTimeout: 0.02, allowConvergenceTimeout: 0.02,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick,
+            finishConvergenceTimeout: { _ in .stop("end_turn") }
+        )
+        if case .finish(let outcome) = recovered {
+            XCTAssertEqual(outcome.stopReason, "end_turn")
+        } else {
+            XCTFail("expected convergence recovery end_turn")
+        }
     }
 
     func testNormalStreamingPhases() {
@@ -2856,6 +3295,49 @@ final class TurnPipelineTests {
     }
 }
 
+private final class RecoveringObservationDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    let approval: ApprovalRequest
+    var clearApprovalAfterReads = 0
+    private var reads = 0
+
+    init(initial: ApprovalRequest) {
+        approval = initial
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        existingChatUUID.isEmpty ? "c_recovery" : existingChatUUID
+    }
+
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        reads += 1
+        let pendingApproval = (clearApprovalAfterReads > 0 && reads >= clearApprovalAfterReads) ? nil : approval
+        return TurnObservation(
+            thoughtText: "",
+            markdown: "partial",
+            stopVisible: true,
+            byteSize: 7,
+            approval: pendingApproval,
+            blocksFinish: pendingApproval != nil,
+            replyFromDB: true,
+            origin: .assistant,
+            dbCompletion: .streaming
+        )
+    }
+
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        _ = chatUUID
+        _ = allow
+        _ = expected
+        return .success
+    }
+
+    func stopConversation(chatUUID: String) -> Bool { true }
+}
+
 private final class ScriptPermissionDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.01
     private let lock = NSLock()
@@ -2865,6 +3347,8 @@ private final class ScriptPermissionDriver: AgentDriver {
     var resolveCallCount = 0
     var stopCalls = 0
     var resolveScript: (Int) -> ToolCardResolveResult = { _ in .success }
+    /// When set, `observation` and DB re-read paths use this instead of `approval`.
+    var observationApproval: ApprovalRequest?
 
     init(approval: ApprovalRequest, approvalPolls: Int) {
         self.approval = approval
@@ -2889,13 +3373,14 @@ private final class ScriptPermissionDriver: AgentDriver {
         polls += 1
         let poll = polls
         lock.unlock()
+        let activeApproval = observationApproval ?? approval
         if poll <= approvalPolls {
             return TurnObservation(
                 thoughtText: "",
                 markdown: "partial",
                 stopVisible: true,
                 byteSize: 7,
-                approval: approval,
+                approval: activeApproval,
                 blocksFinish: true,
                 replyFromDB: true,
                 origin: .assistant,

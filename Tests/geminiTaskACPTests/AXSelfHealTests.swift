@@ -1259,7 +1259,11 @@ final class AXSelfHealTests {
         pressTimeoutOps.recordHealth = { _, timedOut in recordedTimedOut.append(timedOut) }
         XCTAssertEqual(
             ToolCardResolveRunner.run(chatUUID: "c_target", allow: true, timings: Self.fastToolCardTimings, ops: pressTimeoutOps),
-            .failure("ax-press-failed:axErr=\(AXError.cannotComplete.rawValue)")
+            ToolCardResolveResult(
+                ok: false,
+                reason: "ax-press-failed:axErr=\(AXError.cannotComplete.rawValue)",
+                pressAttempted: true
+            )
         )
         XCTAssertEqual(decisionSheets, 0)
         XCTAssertEqual(recordedTimedOut, [true])
@@ -1269,7 +1273,11 @@ final class AXSelfHealTests {
         pressTimeoutOps.pressButton = { _ in .actionUnsupported }
         XCTAssertEqual(
             ToolCardResolveRunner.run(chatUUID: "c_target", allow: true, timings: Self.fastToolCardTimings, ops: pressTimeoutOps),
-            .failure("ax-press-failed:axErr=\(AXError.actionUnsupported.rawValue)")
+            ToolCardResolveResult(
+                ok: false,
+                reason: "ax-press-failed:axErr=\(AXError.actionUnsupported.rawValue)",
+                pressAttempted: true
+            )
         )
         XCTAssertEqual(decisionSheets, 0)
         XCTAssertEqual(recordedTimedOut, [true, false])
@@ -2245,6 +2253,210 @@ final class AXSelfHealTests {
         XCTAssertEqual(secondaryChecks, 2)
     }
 
+    private func p04FakeClock(
+        start: TimeInterval = 0
+    ) -> (now: () -> Date, sleep: (useconds_t) -> Void) {
+        var fakeNow = Date(timeIntervalSince1970: start)
+        return (
+            { fakeNow },
+            { us in fakeNow = fakeNow.addingTimeInterval(Double(us) / 1_000_000.0) }
+        )
+    }
+
+    func testP04SecondaryDialogRunnerFolderTargetAndSinglePressCap() {
+        struct Dialog: Equatable { var id: Int; var isSheet: Bool; var text: String }
+        let folderA = ApprovalRequest(kind: "folder", title: "Allow", target: "/tmp/A", identity: "fA")
+        let clock = p04FakeClock()
+        var presses = 0
+        let matched = SecondaryDialogRunner.run(
+            allow: true,
+            expected: folderA,
+            now: clock.now,
+            sleep: clock.sleep,
+            listNewDialogs: {
+                [Dialog(id: 1, isSheet: true, text: "Allow access to /tmp/A?")]
+            },
+            isSameDialog: { $0.id == $1.id },
+            sheetText: { $0.text },
+            isFolderSheet: { $0.isSheet },
+            findFolderButton: { _ in "allow" },
+            findUnexpectedCancel: { _ in nil },
+            pressButton: { _ in presses += 1; return .success },
+            shouldCancel: { false }
+        )
+        XCTAssertEqual(matched, .pressedFolderSheet)
+        XCTAssertEqual(presses, 1)
+        presses = 0
+        let mismatchedClock = p04FakeClock()
+        let mismatched = SecondaryDialogRunner.run(
+            allow: true,
+            expected: folderA,
+            now: mismatchedClock.now,
+            sleep: mismatchedClock.sleep,
+            listNewDialogs: {
+                [Dialog(id: 2, isSheet: true, text: "Allow access to /tmp/B?")]
+            },
+            isSameDialog: { $0.id == $1.id },
+            sheetText: { $0.text },
+            isFolderSheet: { $0.isSheet },
+            findFolderButton: { _ in "allow" },
+            findUnexpectedCancel: { _ in nil },
+            pressButton: { _ in presses += 1; return .success },
+            shouldCancel: { false }
+        )
+        XCTAssertEqual(mismatched, .unexpectedDialogUntouched)
+        XCTAssertEqual(presses, 0)
+        var cancelPresses = 0
+        let denyClock = p04FakeClock()
+        let denyCannotComplete = SecondaryDialogRunner.run(
+            allow: false,
+            expected: folderA,
+            now: denyClock.now,
+            sleep: denyClock.sleep,
+            listNewDialogs: {
+                [Dialog(id: 3, isSheet: true, text: "Allow access to /tmp/A?")]
+            },
+            isSameDialog: { $0.id == $1.id },
+            sheetText: { $0.text },
+            isFolderSheet: { $0.isSheet },
+            findFolderButton: { _ in "deny" },
+            findUnexpectedCancel: { _ in nil },
+            pressButton: { _ in cancelPresses += 1; return .cannotComplete },
+            shouldCancel: { false }
+        )
+        XCTAssertEqual(denyCannotComplete, .unexpectedDialogUntouched)
+        XCTAssertEqual(cancelPresses, 1)
+    }
+
+    func testP04SecondaryDialogRunnerCancelBeforePressAcrossPaths() {
+        struct Dialog: Equatable { var id: Int; var isSheet: Bool; var text: String }
+        let folderA = ApprovalRequest(kind: "folder", title: "Allow", target: "/tmp/A", identity: "fA")
+        var cancelChecks = 0
+        var folderAllowPresses = 0
+        var cancelled = false
+        let folderAllowClock = p04FakeClock()
+        let folderAllow = SecondaryDialogRunner.run(
+            allow: true,
+            expected: folderA,
+            now: folderAllowClock.now,
+            sleep: folderAllowClock.sleep,
+            listNewDialogs: {
+                [Dialog(id: 1, isSheet: true, text: "Allow access to /tmp/A?")]
+            },
+            isSameDialog: { $0.id == $1.id },
+            sheetText: { $0.text },
+            isFolderSheet: { $0.isSheet },
+            findFolderButton: { _ in
+                cancelChecks += 1
+                cancelled = true
+                return "allow"
+            },
+            findUnexpectedCancel: { _ in nil },
+            pressButton: { _ in folderAllowPresses += 1; return .success },
+            shouldCancel: { cancelled }
+        )
+        XCTAssertEqual(folderAllow, .unexpectedDialogUntouched)
+        XCTAssertEqual(folderAllowPresses, 0)
+        XCTAssertGreaterThan(cancelChecks, 0)
+
+        var folderDenyPresses = 0
+        cancelled = false
+        let folderDenyClock = p04FakeClock()
+        let folderDeny = SecondaryDialogRunner.run(
+            allow: false,
+            expected: folderA,
+            now: folderDenyClock.now,
+            sleep: folderDenyClock.sleep,
+            listNewDialogs: {
+                [Dialog(id: 2, isSheet: true, text: "Allow access to /tmp/A?")]
+            },
+            isSameDialog: { $0.id == $1.id },
+            sheetText: { $0.text },
+            isFolderSheet: { $0.isSheet },
+            findFolderButton: { _ in
+                cancelled = true
+                return "deny"
+            },
+            findUnexpectedCancel: { _ in nil },
+            pressButton: { _ in folderDenyPresses += 1; return .success },
+            shouldCancel: { cancelled }
+        )
+        XCTAssertEqual(folderDeny, .unexpectedDialogUntouched)
+        XCTAssertEqual(folderDenyPresses, 0)
+
+        var unexpectedPresses = 0
+        cancelled = false
+        let unexpectedClock = p04FakeClock()
+        let unexpected = SecondaryDialogRunner.run(
+            allow: true,
+            expected: folderA,
+            now: unexpectedClock.now,
+            sleep: unexpectedClock.sleep,
+            listNewDialogs: {
+                [Dialog(id: 3, isSheet: false, text: "Extra dialog")]
+            },
+            isSameDialog: { $0.id == $1.id },
+            sheetText: { $0.text },
+            isFolderSheet: { _ in false },
+            findFolderButton: { _ in nil },
+            findUnexpectedCancel: { _ in
+                cancelled = true
+                return (button: "cancel", viaIdentifier: true)
+            },
+            pressButton: { _ in unexpectedPresses += 1; return .success },
+            shouldCancel: { cancelled }
+        )
+        XCTAssertEqual(unexpected, .unexpectedDialogUntouched)
+        XCTAssertEqual(unexpectedPresses, 0)
+
+        var unexpectedCannotCompletePresses = 0
+        let unexpectedFailClock = p04FakeClock()
+        let unexpectedFail = SecondaryDialogRunner.run(
+            allow: true,
+            expected: folderA,
+            now: unexpectedFailClock.now,
+            sleep: unexpectedFailClock.sleep,
+            listNewDialogs: {
+                [Dialog(id: 4, isSheet: false, text: "Extra dialog")]
+            },
+            isSameDialog: { $0.id == $1.id },
+            sheetText: { $0.text },
+            isFolderSheet: { _ in false },
+            findFolderButton: { _ in nil },
+            findUnexpectedCancel: { _ in (button: "cancel", viaIdentifier: false) },
+            pressButton: { _ in unexpectedCannotCompletePresses += 1; return .cannotComplete },
+            shouldCancel: { false }
+        )
+        XCTAssertEqual(unexpectedFail, .unexpectedDialogUntouched)
+        XCTAssertEqual(unexpectedCannotCompletePresses, 1)
+    }
+
+    func testP04ToolCardResolveRunnerVerifyBeforePressAbortsWithoutPress() {
+        var pressed = 0
+        var ops = ToolCardResolveOps<String, String>(
+            isChatMatched: { _ in true },
+            invalidateSidebarCache: {},
+            focusTarget: { _ in (true, nil) },
+            refreshAndCheckChatMatched: { _ in true },
+            refreshWindowAfterMatch: {},
+            isAgentViewActive: { false },
+            scanCards: {
+                ToolCardScanOutcome(hasCard: true, allowButton: "ok", denyButton: "no", detail: "ok")
+            },
+            refreshAndScanCards: { nil },
+            isButtonEnabled: { _ in true },
+            pressButton: { _ in pressed += 1; return .success },
+            pressDecisionSheet: {},
+            verifyBeforePress: { _ in "chat-mismatch-before-press" },
+            restoreFocusArtifacts: { _ in },
+            recordHealth: { _, _ in },
+            waitUntil: { _, _, body in body() }
+        )
+        let result = ToolCardResolveRunner.run(chatUUID: "c", allow: true, timings: Self.fastToolCardTimings, ops: ops)
+        XCTAssertEqual(result.reason, "chat-mismatch-before-press")
+        XCTAssertEqual(pressed, 0)
+    }
+
     func runAll() throws {
         testToolResolveCoordinatorMatchesImmediatelyWithoutFocus()
         testToolResolveCoordinatorSelfHealsOnMismatch()
@@ -2273,6 +2485,9 @@ final class AXSelfHealTests {
         testToolCardResolveRunnerFocusFailureAndWaitUntilMatchedTimeout()
         testToolCardResolveRunnerCardMissingButtonDisabledAndPressErrors()
         testToolCardResolveRunnerAlreadyMatchedFastPath()
+        testP04SecondaryDialogRunnerFolderTargetAndSinglePressCap()
+        testP04SecondaryDialogRunnerCancelBeforePressAcrossPaths()
+        testP04ToolCardResolveRunnerVerifyBeforePressAbortsWithoutPress()
         testFocusGuardRestoresKeyboardFocusAndGeminiVisibility()
         try testAcpServerSurfacesMaybeSentInJsonRpcErrorData()
         testDriverErrorMaybeSentDefaultAndExplicit()

@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前批次为 P0.4，P0.1–P0.3 已完成。** 评审基线为 `0099afb`（v0.5.1），整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` `0a46743`）。按用户授权连续完成 P0.1–P0.8 后执行整体复核与 `make restart`。
+**当前批次：收尾 P0.2 / P0.3 的 Pro 审查修复（P0.1、P0.4 已审查通过），完成后暂停。** 评审基线为 `0099afb`（v0.5.1），整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` `0a46743`）。按用户指令，P0.1–P0.4 全部修复、Pro 复审通过并验证后暂停（P0.5–P0.8 方案已备齐于 `/tmp/t3-orch/p0-remediation/`，待恢复）。
 
 ## 接手说明
 
@@ -18,10 +18,10 @@
 
 | 批次 | 工作项 | 评审依据 | 状态 |
 | --- | --- | --- | --- |
-| P0.1 | 测试隔离与注册 | L8.8 | 已完成（离线通过，`make restart` 待 P0 汇总执行） |
-| P0.2 | 文件归属与隐私 | L8.2、L8.5–7 | 已完成（离线通过，备份 `0600` 单测待 Astra 复核前补核） |
-| P0.3 | 聊天与账号归属 | L8.3 | 已完成（离线通过） |
-| P0.4 | 授权与二次弹窗 | L8.4–5 | 待开始 |
+| P0.1 | 测试隔离与注册 | L8.8 | 已完成（Pro 补审通过：0 P0 / 0 P1） |
+| P0.2 | 文件归属与隐私 | L8.2、L8.5–7 | 待修复 Pro 补审项（5 P1 / 4 P2） |
+| P0.3 | 聊天与账号归属 | L8.3 | 待修复 Pro 补审项（3 P0 / 4 P1） |
+| P0.4 | 授权与二次弹窗 | L8.4–5 | 已完成（Pro 复审通过：0 P0 / 0 P1 / 0 P2） |
 | P0.5 | 删除与恢复竞争 | L8.3–5、L8.7 | 待开始 |
 | P0.6 | 发送、取消与停止 | L8.4–5 | 待开始 |
 | P0.7 | 附件与剪贴板 | L8.4–6 | 待开始 |
@@ -48,6 +48,11 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **P0.4 · 2026-12-30**　根因：单次授权可落入长期允许；卡片匹配允许模糊/重复命令丢行与 `/tmp/A B` 误匹配 `/tmp/A`；二次弹窗缺少目标核对且 `.cannotComplete` 可高频重试、取消检查早于查找；`axErr=-25204` 可重试 12 次且活动高水位初始为 `0`；`A -> nil/B -> A` 闪断可重复询问与点击；`turnLog` 写入原始 `approval.dedupKey`。修复：拆分 `expandedScopeAllowLabels`（含锁前与 `allowLabel == nil` 阻断）；保留反引号与 `warningText`；保持命令前导缩进、收紧 `folderTarget`/词边界与 pre-label 排除；提取 `SecondaryDialogRunner`（单次按键上限、动作前取消复核、空文本返回 `.unexpectedDialogUntouched`）；`.uncertain` 零重试并记录初始活动计数；`AttemptedApprovalRecord` 覆盖 `A -> nil/B -> A`；移除原始 `dedupKey` 日志。同步更新 `docs/gemini-ui-catalog.md`。
+- **维护成本**　授权范围、卡片匹配、二次弹窗与点击台账边界清晰；删除死分支并保留 `pressDecisionSheet` 兼容命名。经 Pro 两轮审查，0 P0 / 0 P1 / 0 P2 遗留（3 项非阻塞 P3 记于 `P0.4-rereview.md`）。
+- **验证**　三项静态守卫通过；`make test` 38/38 + ACP mock 通过（16.54s，含 `TimeoutDiagnostics` 与 `AXSelfHeal` ~0.26s）。未执行实机与 `make restart`（待本轮收尾统一执行）。
+- **交接**　下一步依次修复 P0.2 与 P0.3 的 Pro 补审项并复审。
 
 - **P0.3 · 2026-12-30**　根因：多库账号不明时按名称猜选；`PersistentChatStore` 缓存路径且重试可跨库；新聊天超时回退选歧义候选；侧栏单查与批查优先级不一致；`ConversationImageIndex` 两次取 reader 跨快照混合；重复 `sessionId` 单查取首条；授权卡原地更新被末项选错、未知 `f13`/`f24` 未清旧卡、控制面截断未上报、`heldOrPending` 致命错误可携带旧授权。修复：`AccountResolver` 多库无别名 fail-closed，协同 P0.2 在别名为空时跳过删盘缓存；`PersistentChatStore` 默认实时解析、`expectedPath` 校验与 `withReadSnapshot` 单快照事务；`TurnBaseline`/`GeminiStoreSnapshot` 固定 `storePath`；`ChatStoreSidebarQuery` 统一 `resolveUniqueMatch`；`NewChatBindingSupport` 去除歧义回退；`SessionStore` 隔离重复 `sessionId`；`deduplicatedActionCards` 移至末尾、非空未解析 `f13`/`f24` 清旧卡、`parseNested` 与树/块上限上报 `controlPlaneTruncated`、`heldOrPending` 在致命错误清空 `approval`。同步更新 `docs/gemini-db-schema.md`。
 - **维护成本**　统一账号、侧栏、新聊天、会话 ID、卡片去重和快照一致性规则。改动 41 个既有文件（+1160/-339 行），覆盖 Core/Storage/Driver/ACP、10 组测试与数据库手册。

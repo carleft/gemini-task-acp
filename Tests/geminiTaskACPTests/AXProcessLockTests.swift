@@ -22,6 +22,7 @@ final class AXProcessLockTests {
         try testSessionStoreGetFreshAndCoordinatorFreshRead()
         try testCancelDuringFirstSendStopsDespitePersistenceFailure()
         try testResolveToolCardCancelsDuringAXLockContention()
+        try testP04WithAXLockCancelsWhileWaitingOnDriverQueueSync()
         try testResolveToolCardRespectsLockTimeoutCap()
         try testTurnPermissionFlowPassesCancelAndDeadlineToResolveToolCard()
         try testTicketQueuePriorityAndFCFSOrdering()
@@ -837,6 +838,64 @@ extension AXProcessLockTests {
             guard method == "session/request_permission" else { return nil }
             return ["result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]]]
         }
+    }
+
+    private func testP04WithAXLockCancelsWhileWaitingOnDriverQueueSync() throws {
+        let dir = try makeTempDir("ax-lock-queue-sync-cancel")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let lock = AXProcessLock(directory: dir)
+        let driver = LiveGeminiAXDriver(axProcessLock: lock)
+        let holderStarted = DispatchSemaphore(value: 0)
+        let releaseHolder = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do {
+                try driver.withAXLock(op: "holder", timeout: 2.0) {
+                    holderStarted.signal()
+                    _ = releaseHolder.wait(timeout: .now() + 2.0)
+                    usleep(20_000)
+                }
+            } catch {
+                XCTFail("holder withAXLock failed: \(error)")
+            }
+        }
+        XCTAssertEqual(holderStarted.wait(timeout: .now() + 2.0), .success)
+
+        let cancelLock = NSLock()
+        var cancelled = false
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            cancelLock.lock()
+            cancelled = true
+            cancelLock.unlock()
+            releaseHolder.signal()
+        }
+
+        var bodyRan = false
+        do {
+            try driver.withAXLock(op: "waiter", timeout: 2.0, shouldCancel: {
+                cancelLock.lock()
+                defer { cancelLock.unlock() }
+                return cancelled
+            }) {
+                bodyRan = true
+            }
+            XCTFail("expected ax-lock-cancelled throw")
+        } catch let error as DriverError {
+            XCTAssertEqual(error.kind, .axLockCancelled)
+        }
+        XCTAssertFalse(bodyRan)
+
+        var tryBodyRan = false
+        let tryResult = driver.tryWithAXLock(op: "try_waiter", timeout: 2.0, shouldCancel: {
+            cancelLock.lock()
+            defer { cancelLock.unlock() }
+            return cancelled
+        }) {
+            tryBodyRan = true
+            return 1
+        }
+        XCTAssertNil(tryResult)
+        XCTAssertFalse(tryBodyRan)
     }
 
     private func testResolveToolCardCancelsDuringAXLockContention() throws {

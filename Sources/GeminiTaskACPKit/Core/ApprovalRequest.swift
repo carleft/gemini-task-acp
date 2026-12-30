@@ -17,6 +17,8 @@ struct ApprovalRequest: Equatable {
     var denyButtonID: String? = nil
     /// Card body / command detail shown with the prompt. Empty for AX-parsed cards.
     var body: String = ""
+    /// Optional Gemini warning prose on the card (DB `f13` warning field).
+    var warningText: String? = nil
     /// DB `f13.f4.f1[].actionField` for the allow button when sourced from `toolConsentF13`.
     /// Keep paired with `actionSemantics` when constructing manually (`fromDBActionCard` syncs both).
     var allowActionField: UInt64? = nil
@@ -57,12 +59,28 @@ struct ApprovalRequest: Equatable {
         }
     }
 
+    /// Unwraps symmetric enclosing code-span backticks only (never independent prefix/suffix stripping).
+    static func unwrapEnclosingCodeSpan(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return text }
+        let leading = text.prefix(while: { $0 == "`" }).count
+        let trailing = text.reversed().prefix(while: { $0 == "`" }).count
+        guard leading > 0, leading == trailing, text.count > leading * 2 else { return text }
+        let inner = String(text.dropFirst(leading).dropLast(trailing))
+        let fence = String(repeating: "`", count: leading)
+        if inner.contains(fence) { return text }
+        return inner.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Synthesize an approval prompt entirely from a decrypted DB action or tool-consent card.
     static func fromDBActionCard(
         _ card: DecodedActionCard,
         pk: Int64,
         toolCalls: [DecodedToolCall]
     ) -> ApprovalRequest {
+        let trimmedWarning = card.warningText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let warningText = (trimmedWarning?.isEmpty == false) ? trimmedWarning : nil
+
         if card.source == .toolConsentF13 {
             let trimmedTarget = card.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let cardKey = card.cardID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,6 +98,7 @@ struct ApprovalRequest: Equatable {
                 allowButtonID: card.allowButtonIndex.map { "ToolConsentActionButton_\($0)" },
                 denyButtonID: card.denyButtonIndex.map { "ToolConsentActionButton_\($0)" },
                 body: card.body,
+                warningText: warningText,
                 allowActionField: card.allowActionField,
                 actionSemantics: card.actionSemantics
             )
@@ -107,7 +126,7 @@ struct ApprovalRequest: Equatable {
         }
 
         let trimmedPath = card.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let trimmedDetail = Self.stripSurroundingBackticks(
+        let trimmedDetail = unwrapEnclosingCodeSpan(
             card.detailText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         )
         let target: String
@@ -150,14 +169,8 @@ struct ApprovalRequest: Equatable {
             stableIdentity: stable,
             allowLabel: card.allowLabel.isEmpty ? nil : card.allowLabel,
             denyLabel: card.denyLabel.isEmpty ? nil : card.denyLabel,
-            body: body
+            body: body,
+            warningText: warningText
         )
-    }
-
-    private static func stripSurroundingBackticks(_ raw: String) -> String {
-        var text = raw
-        while text.hasPrefix("`") { text.removeFirst() }
-        while text.hasSuffix("`") { text.removeLast() }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

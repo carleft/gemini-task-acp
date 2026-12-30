@@ -105,6 +105,14 @@ enum ToolCardMatching {
         allow: Bool,
         expected: ApprovalRequest?
     ) -> Int {
+        if GeminiUICatalog.isExpandedScopeAllow(
+            id: button.identifier,
+            title: button.title,
+            description: button.description,
+            help: button.help
+        ) {
+            return 0
+        }
         let trimmedIdentifier = button.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         let strippedTitle = GeminiUICatalog.stripButtonShortcut(button.title)
         let strippedDescription = GeminiUICatalog.stripButtonShortcut(button.description)
@@ -208,13 +216,57 @@ enum ToolCardMatching {
         guard !normText.isEmpty, normText.count <= maxConsentCardTextLength else { return false }
         let expectedTitle = GeminiUICatalog.stripUnicodeBidiFormatting(expected.title).trimmingCharacters(in: .whitespacesAndNewlines)
         let expectedTarget = GeminiUICatalog.stripUnicodeBidiFormatting(expected.target).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !expectedTitle.isEmpty, normText.contains(expectedTitle) {
-            return true
+        let expectedHasConcreteTarget = !isPlaceholderTarget(expectedTarget, kind: expected.kind)
+        if expectedHasConcreteTarget {
+            if expectedTarget.hasPrefix("/") {
+                if let folder = GeminiUICatalog.folderTarget(normText), folder != "folders" {
+                    return targetsAreCompatible(
+                        requestTarget: folder,
+                        requestKind: "folder",
+                        expectedTarget: expectedTarget,
+                        expectedKind: expected.kind == "folder" ? "folder" : expected.kind
+                    )
+                }
+                return GeminiUICatalog.absolutePaths(normText).contains { path in
+                    targetsAreCompatible(
+                        requestTarget: path,
+                        requestKind: "folder",
+                        expectedTarget: expectedTarget,
+                        expectedKind: expected.kind == "folder" ? "folder" : expected.kind
+                    )
+                }
+            }
+            return containsWholeTargetToken(normText, target: expectedTarget)
         }
-        if !expectedTarget.isEmpty, normText.contains(expectedTarget) {
-            return true
+        return !expectedTitle.isEmpty && normText.contains(expectedTitle)
+    }
+
+    static func containsWholeTargetToken(_ haystack: String, target: String) -> Bool {
+        guard !target.isEmpty else { return false }
+        var searchRange = haystack.startIndex..<haystack.endIndex
+        while let found = haystack.range(of: target, range: searchRange) {
+            let beforeOK: Bool
+            if found.lowerBound > haystack.startIndex {
+                let ch = haystack[haystack.index(before: found.lowerBound)]
+                beforeOK = !isTargetTokenChar(ch)
+            } else {
+                beforeOK = true
+            }
+            let afterOK: Bool
+            if found.upperBound < haystack.endIndex {
+                let ch = haystack[found.upperBound]
+                afterOK = !isTargetTokenChar(ch)
+            } else {
+                afterOK = true
+            }
+            if beforeOK && afterOK { return true }
+            searchRange = haystack.index(after: found.lowerBound)..<haystack.endIndex
         }
         return false
+    }
+
+    private static func isTargetTokenChar(_ ch: Character) -> Bool {
+        ch.isLetter || ch.isNumber || ch == "_" || ch == "/" || ch == "-" || ch == "." || ch == ":"
     }
 
     /// When DB already identified a structured `f13` tool consent card (`kind == "tool"`),
@@ -228,18 +280,91 @@ enum ToolCardMatching {
         if let expected, expected.kind == "tool", toolConsentCardMatches(text: text, expected: expected) {
             return expected
         }
+        if let expected {
+            var excludedTargetLines = Set<String>()
+            for line in expected.target.split(separator: "\n", omittingEmptySubsequences: false) {
+                let trimmed = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { excludedTargetLines.insert(trimmed) }
+            }
+            var allowed = Set<String>()
+            for raw in [expected.body, expected.warningText ?? ""] {
+                for line in raw.split(separator: "\n", omittingEmptySubsequences: false) {
+                    let trimmed = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty, !excludedTargetLines.contains(trimmed) { allowed.insert(trimmed) }
+                }
+            }
+            if let parsed = GeminiUICatalog.parse(text, allowedPreLabelLines: allowed) {
+                return parsed
+            }
+        }
         return fallbackParse(text)
+    }
+
+    enum CardSelection<Card> {
+        case unique(Card)
+        case none
+        case ambiguous(count: Int)
+    }
+
+    static func selectUniqueCard<Card>(
+        from found: [Card],
+        isSameAnchor: (Card, Card) -> Bool,
+        request: (Card) -> ApprovalRequest,
+        expected: ApprovalRequest?
+    ) -> CardSelection<Card> {
+        var deduped: [Card] = []
+        for card in found {
+            if deduped.contains(where: { isSameAnchor($0, card) }) { continue }
+            deduped.append(card)
+        }
+        if let expected {
+            let matches = deduped.filter { requestMatchesExpected(request($0), expected: expected) }
+            if matches.count == 1 { return .unique(matches[0]) }
+            if matches.count > 1 { return .ambiguous(count: matches.count) }
+            return .none
+        }
+        if deduped.count == 1 { return .unique(deduped[0]) }
+        if deduped.count > 1 { return .ambiguous(count: deduped.count) }
+        return .none
+    }
+
+    static func collectApprovalText(nodeAttributes: [String], childTexts: [String]) -> String {
+        var own: [String] = []
+        var seenOwn = Set<String>()
+        for raw in nodeAttributes {
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, seenOwn.insert(text).inserted else { continue }
+            own.append(text)
+        }
+        let childSet = Set(childTexts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        let childJoined = childTexts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        own.removeAll { line in
+            childSet.contains(line) || (!childJoined.isEmpty && line == childJoined)
+        }
+        var lines = own
+        lines.append(contentsOf: childTexts)
+        return lines.joined(separator: "\n")
+    }
+
+    static func folderSecondarySheetMatches(sheetText: String, expected: ApprovalRequest) -> Bool {
+        let normalized = GeminiUICatalog.stripUnicodeBidiFormatting(sheetText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return false }
+        if !isPlaceholderTarget(expected.target, kind: expected.kind) {
+            let parsed = ToolConfirmation.parseApproval(normalized)?.target
+            let sheetTarget = parsed ?? GeminiUICatalog.folderTarget(normalized)
+            guard let sheetTarget, !isPlaceholderTarget(sheetTarget, kind: "folder") else { return false }
+            return targetsAreCompatible(
+                requestTarget: sheetTarget,
+                requestKind: "folder",
+                expectedTarget: expected.target,
+                expectedKind: "folder"
+            )
+        }
+        return GeminiUICatalog.isFolderPrompt(normalized)
     }
 
     private static func normalizeCardText(_ text: String) -> String {
         GeminiUICatalog.stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func stripSurroundingBackticks(_ text: String) -> String {
-        var out = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        while out.hasPrefix("`") { out.removeFirst() }
-        while out.hasSuffix("`") { out.removeLast() }
-        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func normalizePathForComparison(_ path: String) -> String {
@@ -272,8 +397,8 @@ enum ToolCardMatching {
         expectedTarget rawExpectedTarget: String,
         expectedKind: String
     ) -> Bool {
-        let requestTarget = stripSurroundingBackticks(rawRequestTarget)
-        let expectedTarget = stripSurroundingBackticks(rawExpectedTarget)
+        let requestTarget = ApprovalRequest.unwrapEnclosingCodeSpan(rawRequestTarget)
+        let expectedTarget = ApprovalRequest.unwrapEnclosingCodeSpan(rawExpectedTarget)
         if requestTarget == expectedTarget { return true }
         if isFolderKind(expectedKind) || isFolderKind(requestKind) {
             let normReq = normalizePathForComparison(requestTarget)
@@ -397,6 +522,7 @@ struct ToolCardScanOutcome<Button> {
     var allowMatchPriority: Int? = nil
     var denyMatchPriority: Int? = nil
     var denyButtonTextEmpty: Bool = false
+    var hasExpandedScopeAllowOnly: Bool = false
 }
 
 struct ToolCardResolveOps<Button, FocusArtifact> {
@@ -413,6 +539,7 @@ struct ToolCardResolveOps<Button, FocusArtifact> {
     var pressDecisionSheet: () -> Void
     var captureSecondaryDialogSnapshot: () -> Void = {}
     var pressDecisionSheetWithOutcome: (() -> SecondaryDialogOutcome)? = nil
+    var verifyBeforePress: ((Button) -> String?)? = nil
     var restoreFocusArtifacts: (FocusArtifact) -> Void
     var recordHealth: (_ elapsedMs: Int, _ timedOut: Bool) -> Void
     var shouldCancel: () -> Bool = { false }
@@ -423,6 +550,7 @@ enum ToolCardResolveRunner {
     static func run<Button, FocusArtifact>(
         chatUUID: String?,
         allow: Bool,
+        expected: ApprovalRequest? = nil,
         allowActionField: UInt64? = nil,
         actionSemantics: String = ToolConsentActionSemantics.inTaskTool.rawValue,
         timings: ToolCardResolveTimings = .default,
@@ -440,6 +568,14 @@ enum ToolCardResolveRunner {
         }
         if allow, ToolConsentActionSemantics(rawValue: actionSemantics)?.isHostLevelConsent == true {
             return fail("host-level-allow-blocked")
+        }
+        if allow, let expected,
+           GeminiUICatalog.isExpandedScopeAllow(
+            id: expected.allowButtonID ?? "",
+            title: expected.allowLabel ?? "",
+            description: expected.allowLabel ?? ""
+           ) {
+            return fail("expanded-scope-allow-blocked")
         }
         let startedAt = CFAbsoluteTimeGetCurrent()
         var deferredArtifact: FocusArtifact?
@@ -509,8 +645,13 @@ enum ToolCardResolveRunner {
         guard scan.hasCard else {
             return fail(scan.detail)
         }
+        if allow, scan.allowButton == nil, scan.hasExpandedScopeAllowOnly {
+            return fail("expanded-scope-allow-blocked")
+        }
         let button = allow ? scan.allowButton : scan.denyButton
-        guard let button else { return fail("missing-button") }
+        guard let button else {
+            return fail("missing-button")
+        }
         let clickedButtonID = allow ? scan.allowButtonID : scan.denyButtonID
         let clickedMatchPriority = allow ? scan.allowMatchPriority : scan.denyMatchPriority
         let isHostLevel = ToolConsentActionSemantics(rawValue: actionSemantics)?.isHostLevelConsent == true
@@ -536,15 +677,25 @@ enum ToolCardResolveRunner {
         if ops.shouldCancel() {
             return fail("ax-lock-cancelled")
         }
+        if let abortReason = ops.verifyBeforePress?(button) {
+            return fail(abortReason, clickedButtonID: clickedButtonID, clickedMatchPriority: clickedMatchPriority)
+        }
+        if ops.shouldCancel() {
+            return fail("ax-lock-cancelled")
+        }
         let pressErr = ops.pressButton(button)
         guard pressErr == .success else {
             if axIsTimeoutError(pressErr) {
                 timedOut = true
             }
-            return fail(
-                "ax-press-failed:axErr=\(pressErr.rawValue)",
+            return ToolCardResolveResult(
+                ok: false,
+                reason: "ax-press-failed:axErr=\(pressErr.rawValue)",
+                allowActionField: allowActionField,
+                actionSemantics: actionSemantics,
                 clickedButtonID: clickedButtonID,
-                clickedMatchPriority: clickedMatchPriority
+                clickedMatchPriority: clickedMatchPriority,
+                pressAttempted: true
             )
         }
         let secondaryOutcome: SecondaryDialogOutcome
@@ -581,6 +732,7 @@ extension LiveGeminiAXDriver {
         var allowMatchPriority: Int? = nil
         var denyMatchPriority: Int? = nil
         var denyButtonTextEmpty: Bool = false
+        var hasExpandedScopeAllowOnly: Bool = false
     }
 
     func resolveToolImpl(
@@ -602,6 +754,14 @@ extension LiveGeminiAXDriver {
         if allow, expected?.isHostLevelConsent == true {
             return fail("host-level-allow-blocked")
         }
+        if allow, let expected,
+           GeminiUICatalog.isExpandedScopeAllow(
+            id: expected.allowButtonID ?? "",
+            title: expected.allowLabel ?? "",
+            description: expected.allowLabel ?? ""
+           ) {
+            return fail("expanded-scope-allow-blocked")
+        }
         let context: AppContext
         do {
             context = try requireApp()
@@ -615,7 +775,20 @@ extension LiveGeminiAXDriver {
         }
         return preservingFocus("resolveToolImpl", settleMs: 40) {
             let application = context.application
-            var window = context.window
+            if let chatUUID, !chatUUID.isEmpty, let expected {
+                let obs = self.observationImpl(chatUUID: chatUUID)
+                if !obs.isFreshAssistantObservation || obs.approval == nil {
+                    return fail("card-not-found:db-stale-under-lock")
+                }
+                if obs.approval != expected {
+                    let reason = obs.approval?.dedupKey == expected.dedupKey
+                        ? "permission-context-changed"
+                        : "card-not-found:db-replaced-under-lock"
+                    return fail(reason)
+                }
+            }
+            var window = GeminiAX.mainWindow(in: application) ?? context.window
+            updateCachedWindow(window)
 
             func scanCards(in targetWindow: AXUIElement) -> ToolCardScanOutcome<AXUIElement> {
                 let sidebar = cachedSidebarContainer(in: targetWindow)
@@ -641,19 +814,41 @@ extension LiveGeminiAXDriver {
                     }
                 }
                 let found = sheetFound + contentFound + overlayFound
-                let detail = "card-not-found:s\(sheetFound.count)/c\(contentFound.count)/o\(overlayFound.count)"
-                let selected = selectToolCard(from: found, expected: expected)
-                return ToolCardScanOutcome(
-                    hasCard: selected != nil,
-                    allowButton: selected?.allow,
-                    denyButton: selected?.deny,
-                    detail: detail,
-                    allowButtonID: selected?.allowButtonID,
-                    denyButtonID: selected?.denyButtonID,
-                    allowMatchPriority: selected?.allowMatchPriority,
-                    denyMatchPriority: selected?.denyMatchPriority,
-                    denyButtonTextEmpty: selected?.denyButtonTextEmpty ?? false
-                )
+                let baseDetail = "card-not-found:s\(sheetFound.count)/c\(contentFound.count)/o\(overlayFound.count)"
+                switch ToolCardMatching.selectUniqueCard(
+                    from: found,
+                    isSameAnchor: { axSame($0.anchor, $1.anchor) },
+                    request: { $0.request },
+                    expected: expected
+                ) {
+                case .unique(let selected):
+                    return ToolCardScanOutcome(
+                        hasCard: true,
+                        allowButton: selected.allow,
+                        denyButton: selected.deny,
+                        detail: baseDetail,
+                        allowButtonID: selected.allowButtonID,
+                        denyButtonID: selected.denyButtonID,
+                        allowMatchPriority: selected.allowMatchPriority,
+                        denyMatchPriority: selected.denyMatchPriority,
+                        denyButtonTextEmpty: selected.denyButtonTextEmpty,
+                        hasExpandedScopeAllowOnly: selected.hasExpandedScopeAllowOnly
+                    )
+                case .ambiguous(let count):
+                    return ToolCardScanOutcome(
+                        hasCard: false,
+                        allowButton: nil,
+                        denyButton: nil,
+                        detail: "ambiguous-card-match:n=\(count)"
+                    )
+                case .none:
+                    return ToolCardScanOutcome(
+                        hasCard: false,
+                        allowButton: nil,
+                        denyButton: nil,
+                        detail: baseDetail
+                    )
+                }
             }
 
             var preClickDialogs: [AXUIElement] = []
@@ -728,6 +923,34 @@ extension LiveGeminiAXDriver {
                         shouldCancel: shouldCancel
                     )
                 },
+                verifyBeforePress: { button in
+                    guard let currentWin = GeminiAX.mainWindow(in: application), axSame(currentWin, window) else {
+                        return "chat-mismatch-before-press"
+                    }
+                    if let chatUUID, !chatUUID.isEmpty,
+                       !self.activeChatMatchesForExport(chatUUID, in: currentWin) {
+                        return "chat-mismatch-before-press"
+                    }
+                    let snap = self.buttonSnapshot(button)
+                    guard axIsLiveElement(button, requireVisibleFrame: true),
+                          axString(button, kAXRoleAttribute) == "AXButton",
+                          axHasAncestor(button, matching: currentWin, maxHops: axDefaultAncestorMaxHops),
+                          ToolCardMatching.matchPriority(button: snap, allow: allow, expected: expected) > 0 else {
+                        return "button-changed-before-press"
+                    }
+                    if let chatUUID, !chatUUID.isEmpty, let expected {
+                        let obs = self.observationImpl(chatUUID: chatUUID)
+                        if !obs.isFreshAssistantObservation || obs.approval == nil {
+                            return "card-not-found:db-stale-before-press"
+                        }
+                        if obs.approval != expected {
+                            return obs.approval?.dedupKey == expected.dedupKey
+                                ? "permission-context-changed"
+                                : "card-not-found:db-replaced-before-press"
+                        }
+                    }
+                    return nil
+                },
                 restoreFocusArtifacts: { search in
                     self.restoreFocusArtifacts(application: application, search: search)
                 },
@@ -742,6 +965,7 @@ extension LiveGeminiAXDriver {
             return ToolCardResolveRunner.run(
                 chatUUID: chatUUID,
                 allow: allow,
+                expected: expected,
                 allowActionField: expected?.allowActionField,
                 actionSemantics: expected?.actionSemantics.rawValue ?? ToolConsentActionSemantics.inTaskTool.rawValue,
                 timings: .default,
@@ -764,73 +988,39 @@ extension LiveGeminiAXDriver {
         preClickDialogs: [AXUIElement],
         shouldCancel: (() -> Bool)? = nil
     ) -> SecondaryDialogOutcome {
-        let startedAt = Date()
-        let initialWindow: TimeInterval
-        if !allow {
-            initialWindow = 0.4
-        } else if expected?.kind == "command" || expected?.kind == "execute" {
-            initialWindow = 0.4
-        } else {
-            initialWindow = 1.0
-        }
-        var deadline = startedAt.addingTimeInterval(initialWindow)
-        let dialogRenderDeadline = startedAt.addingTimeInterval(1.0)
-        var sawUnexpectedDialog = false
-        var sawFailedCancelPress = false
-        while Date() < deadline {
-            if shouldCancel?() == true {
-                return sawUnexpectedDialog ? .unexpectedDialogUntouched : .none
-            }
-            let currentMain = GeminiAX.mainWindow(in: application)
-            let candidates = GeminiAX.secondaryDialogCandidates(in: application, mainWindow: currentMain)
-            let newDialogs = candidates.filter { candidate in
-                !preClickDialogs.contains(where: { axSame($0, candidate.element) })
-            }
-            if newDialogs.isEmpty {
-                usleep(50_000)
-                continue
-            }
-            // Once any new dialog appears, allow up to the full 1.0s window for its buttons to render.
-            if deadline < dialogRenderDeadline {
-                deadline = dialogRenderDeadline
-            }
-            for dialog in newDialogs {
-                if expected?.kind == "folder", dialog.isSheet {
-                    if let button = axFind(dialog.element, maxDepth: 6, where: { element in
-                        buttonMatchesAllowDeny(element, allow: allow, expected: expected)
-                    }) {
-                        if allow && shouldCancel?() == true {
-                            return .none
-                        }
-                        if axPress(button) == .success {
-                            return .pressedFolderSheet
-                        }
-                    }
-                    continue
+        SecondaryDialogRunner.run(
+            allow: allow,
+            expected: expected,
+            listNewDialogs: {
+                let currentMain = GeminiAX.mainWindow(in: application)
+                let candidates = GeminiAX.secondaryDialogCandidates(in: application, mainWindow: currentMain)
+                return candidates.filter { candidate in
+                    !preClickDialogs.contains(where: { axSame($0, candidate.element) })
                 }
-                // Defensive fallback for unexpected secondary dialogs (e.g. BundledMcpConsentWindow NSPanel):
-                // NEVER click Connect or any positive button; only press an explicit unique Cancel button.
-                sawUnexpectedDialog = true
+            },
+            isSameDialog: { lhs, rhs in axSame(lhs.element, rhs.element) },
+            sheetText: { dialog in
+                approvalText(dialog.element, depth: 0)
+            },
+            isFolderSheet: { $0.isSheet },
+            findFolderButton: { dialog in
+                axFind(dialog.element, maxDepth: 6, where: { element in
+                    buttonMatchesAllowDeny(element, allow: allow, expected: expected)
+                })
+            },
+            findUnexpectedCancel: { dialog in
                 var buttons: [AXUIElement] = []
                 axFindAll(dialog.element, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
-                if buttons.isEmpty {
-                    continue
-                }
+                guard !buttons.isEmpty else { return nil }
                 let snapshots = buttons.map(buttonSnapshot)
-                if let match = ToolCardMatching.selectUnexpectedDialogCancelButton(buttons: snapshots) {
-                    let err = axPress(buttons[match.index])
-                    if err == .success {
-                        return .defensiveCancelledUnexpectedDialog(viaIdentifier: match.viaIdentifier)
-                    }
-                    sawFailedCancelPress = true
+                guard let match = ToolCardMatching.selectUnexpectedDialogCancelButton(buttons: snapshots) else {
+                    return nil
                 }
-            }
-            usleep(50_000)
-        }
-        if sawFailedCancelPress {
-            return .unexpectedDialogUntouched
-        }
-        return sawUnexpectedDialog ? .unexpectedDialogCancelNotFound : .none
+                return (buttons[match.index], match.viaIdentifier)
+            },
+            pressButton: { axPress($0) },
+            shouldCancel: { shouldCancel?() == true }
+        )
     }
 
     /// Window-level overlays outside the content pane, excluding the sidebar outline.
@@ -890,7 +1080,18 @@ extension LiveGeminiAXDriver {
         // For host-level consent cards, allow inline deny even if the allow button label localized differently,
         // provided the deny button matched with high confidence (priority >= 3).
         let allowHostDenyOnly = expected?.isHostLevelConsent == true && denyIndex != nil && (denyPriority ?? 0) >= 3
-        guard allowHostDenyOnly || (allowIndex != nil && denyIndex != nil) else {
+        let hasExpandedScopeAllowOnly = (allowIndex == nil)
+            && snapshots.contains {
+                GeminiUICatalog.isExpandedScopeAllow(
+                    id: $0.identifier,
+                    title: $0.title,
+                    description: $0.description,
+                    help: $0.help
+                )
+            }
+        guard allowHostDenyOnly
+            || (hasExpandedScopeAllowOnly && denyIndex != nil)
+            || (allowIndex != nil && denyIndex != nil) else {
             return nil
         }
         let allow = allowIndex.map { buttons[$0] }
@@ -914,7 +1115,8 @@ extension LiveGeminiAXDriver {
             denyButtonID: denySnapshot.flatMap { $0.identifier.isEmpty ? nil : $0.identifier },
             allowMatchPriority: allowSnapshot.map { ToolCardMatching.matchPriority(button: $0, allow: true, expected: expected) },
             denyMatchPriority: denyPriority,
-            denyButtonTextEmpty: denySnapshot.map { !$0.hasTitleOrDescription } ?? false
+            denyButtonTextEmpty: denySnapshot.map { !$0.hasTitleOrDescription } ?? false,
+            hasExpandedScopeAllowOnly: hasExpandedScopeAllowOnly
         )
     }
 
@@ -953,9 +1155,12 @@ extension LiveGeminiAXDriver {
         allowDefensiveCancel: Bool = true
     ) -> PostClickAXProbe? {
         guard let application = GeminiAX.runningApplication(),
-              let (axApp, window) = cachedWindow(for: application) else {
+              let cached = cachedWindow(for: application) else {
             return nil
         }
+        let axApp = cached.application
+        guard let window = GeminiAX.mainWindow(in: axApp) else { return nil }
+        updateCachedWindow(window)
         guard chatUUID.isEmpty || activeChatMatchesForExport(chatUUID, in: window) else {
             return nil
         }
@@ -1153,17 +1358,16 @@ extension LiveGeminiAXDriver {
     }
 
     private func selectToolCard(from found: [ToolCard], expected: ApprovalRequest?) -> ToolCard? {
-        guard !found.isEmpty else { return nil }
-        let candidates: [ToolCard]
-        if let expected {
-            let matches = found.filter { requestMatchesExpected($0.request, expected: expected) }
-            if matches.isEmpty { return nil }
-            candidates = matches
-        } else {
-            candidates = found
-        }
-        return candidates.max { lhs, rhs in
-            (axPositionY(lhs.anchor) ?? 0) < (axPositionY(rhs.anchor) ?? 0)
+        switch ToolCardMatching.selectUniqueCard(
+            from: found,
+            isSameAnchor: { axSame($0.anchor, $1.anchor) },
+            request: { $0.request },
+            expected: expected
+        ) {
+        case .unique(let card):
+            return card
+        case .none, .ambiguous:
+            return nil
         }
     }
 
@@ -1205,24 +1409,19 @@ extension LiveGeminiAXDriver {
         if depth > 6 { return "" }
         let role = axString(element, kAXRoleAttribute)
         if role == "AXButton" || role == "AXLink" || role == "AXMenu" || role == "AXOutline" { return "" }
-        var lines: [String] = []
-        for raw in [
+        let nodeAttributes = [
             axString(element, kAXTitleAttribute),
             axString(element, kAXDescriptionAttribute),
             axString(element, kAXValueAttribute),
             axString(element, "AXHelp"),
-        ] {
-            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty && !lines.contains(text) { lines.append(text) }
-        }
+        ]
+        var childTexts: [String] = []
         for child in axChildren(element) {
             let nested = approvalText(child, depth: depth + 1)
-            if nested.isEmpty { continue }
-            for line in nested.split(separator: "\n", omittingEmptySubsequences: false) {
-                let text = String(line)
-                if !text.isEmpty && !lines.contains(text) { lines.append(text) }
+            if !nested.isEmpty {
+                childTexts.append(nested)
             }
         }
-        return lines.joined(separator: "\n")
+        return ToolCardMatching.collectApprovalText(nodeAttributes: nodeAttributes, childTexts: childTexts)
     }
 }

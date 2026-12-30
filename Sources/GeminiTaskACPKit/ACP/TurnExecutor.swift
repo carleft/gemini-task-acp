@@ -627,8 +627,7 @@ final class TurnExecutor {
                     continue
                 }
             }
-            approvalClick.clearRetry()
-            approvalClick.clearConvergence()
+            approvalClick.noteCardHidden()
             permissions.cardHidden()
             let interrupt: TurnInterrupt? = sample.waitingForInput ? .waitingForUser : nil
             let output = engine.process(TurnEngineInput(

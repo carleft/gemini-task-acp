@@ -487,6 +487,10 @@ Chinese response-action copy changed in this build: `复制回复` → `复制�
 
 > **Detection vs actuation (DB-first):** Consent detection and structured card payload come **100% from `ChatInfo2.store`** (`f19.f1.f24` `action_card_content` + `f31.f5.f1 = 2` `goal = blocked` + `!remyTaskComplete` + `!wasStopped`). AX is used **only as a pure-background click actuator** after the user decides — matching localized and shortcut-suffixed button labels (e.g. `Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`) in addition to the base labels and `tab_stop_*` identifiers below.
 
+**ACP single-scope enforcement:** `Allow for this chat` / `Always allow` / `在此对话中允许` / `始终允许` are classified as `expandedScopeAllowLabels`. They are never clicked for ACP `allow-once`, and Deny / defensive Cancel never match them. Cards that expose only expanded-scope allow plus Cancel fail closed with `expanded-scope-allow-blocked` (zero presses) while Deny still works.
+
+**Run Command parsing:** English `Run Command` cards require an exact section line `Command` (case-sensitive); Chinese `运行命令` cards require exact `命令`. Unknown pre-label command lines are kept in the parsed target (fail closed). Secondary folder sheets are matched to the DB folder target before Allow/Deny is pressed (at most one press per dialog).
+
 | Key | English | 简体中文 | Kind | Allow | Deny |
 | --- | --- | --- | --- | --- | --- |
 | `InlineConfirmationAllowAccessToFolderTitleFormat` | Allow access to %@? | 要授予对“%@”的访问权限吗？ | folder / `read` | Allow / 允许 | Cancel / 取消 |
@@ -794,7 +798,7 @@ Focus-safe order: read first, act only when the identifier is missing, restore a
 7. **Model.** Read `tab_stop_model_selector` description; cycle with `Next Model` / `Previous Model` if needed.
 8. **Write prompt.** Set composer value; send with `send_button` or Return. Do not send during a documentation probe.
 9. **Wait.** `stop_button` present ⇒ still generating. Exact waiting/needs-input strings ⇒ hold the turn. Disclaimer and backup banners are noise.
-10. **Read answer.** Assistant `AXTableRow` / `AXGroup` description, skipping noise in §6.4.
+10. **Read answer.** Use read-only `ChatInfo2.store` (decrypted assistant rows) as the sole source of answer text and completion; do not scrape reply body text from the AX tree.
 11. **Cards.** Detection & payload come 100% from DB (`f19.f1.f24` + `f31.f5.f1 = 2`); after user decision, AX acts purely as a background click actuator matching `tab_stop_*` or localized/shortcut-suffixed labels (`Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`).
 12. **Locale labels.** Use only after identifiers fail. Prefer English and 简体中文 pairs from this catalog.
 13. **Menus.** Prefer menu actions for New Chat, model cycle, sidebar, and search when chrome identifiers are missing.

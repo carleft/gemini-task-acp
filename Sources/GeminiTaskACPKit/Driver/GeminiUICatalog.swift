@@ -18,11 +18,31 @@ enum GeminiUICatalog {
     static let allowLabels = BilingualTerms(
         name: "allowLabels",
         en: [
-            "Allow", "Allow once", "Allow for this chat", "Always allow",
+            "Allow", "Allow once",
             "Continue", "Approve", "Submit", "Upload", "Download", "Confirm",
         ],
         zhHans: [
-            "允许", "允许一次", "在此对话中允许", "始终允许", "继续", "确认", "提交", "上传", "下载",
+            "允许", "允许一次", "继续", "确认", "提交", "上传", "下载",
+        ]
+    )
+
+    static let expandedScopeAllowLabels = BilingualTerms(
+        name: "expandedScopeAllowLabels",
+        en: ["Allow for this chat", "Always allow"],
+        zhHans: ["在此对话中允许", "始终允许"]
+    )
+
+    static let commandCardProsePrefixes = BilingualTerms(
+        name: "commandCardProsePrefixes",
+        en: [
+            "allow the following command",
+            "allow gemini to run",
+            "this command may",
+        ],
+        zhHans: [
+            "允许运行以下命令",
+            "此命令可能会",
+            "允许 gemini 运行",
         ]
     )
 
@@ -234,6 +254,8 @@ enum GeminiUICatalog {
 
     static let allBilingualTerms: [BilingualTerms] = [
         allowLabels,
+        expandedScopeAllowLabels,
+        commandCardProsePrefixes,
         denyLabels,
         forbiddenHostPositiveLabels,
         forbiddenHostPositivePrefixes,
@@ -281,20 +303,35 @@ enum GeminiUICatalog {
         return String(String.UnicodeScalarView(filtered))
     }
 
-    static func parse(_ text: String) -> ApprovalRequest? {
+    static func parse(_ text: String, allowedPreLabelLines: Set<String> = []) -> ApprovalRequest? {
         let trimmed = stripUnicodeBidiFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
         let rawLines = trimmed.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         if let rawHeader = rawLines.first {
             let header = rawHeader.trimmingCharacters(in: .whitespaces)
-            if matches(header, prefixes: ["run command", "运行命令"]) {
-                let bodyLines = rawLines.dropFirst()
-                let commandLines: ArraySlice<String>
-                if let labelIndex = bodyLines.firstIndex(where: {
-                    let lower = $0.trimmingCharacters(in: .whitespaces).lowercased()
-                    return lower == "command" || lower == "命令"
-                }) {
-                    commandLines = bodyLines[(labelIndex + 1)...]
+            let isEnglishRunCommand = matches(header, prefixes: ["run command"])
+            let isChineseRunCommand = matches(header, prefixes: ["运行命令"])
+            if isEnglishRunCommand || isChineseRunCommand {
+                let bodyLines = Array(rawLines.dropFirst())
+                let sectionLabel = isEnglishRunCommand ? "Command" : "命令"
+                let labelIndex = bodyLines.firstIndex(where: {
+                    $0.trimmingCharacters(in: .whitespaces) == sectionLabel
+                })
+                let commandLines: [String]
+                if let labelIndex {
+                    let preLabel = bodyLines[..<labelIndex]
+                    let mayDropPreLabel = labelIndex == 0
+                        || preLabel.allSatisfy { line in
+                            let trimmed = line.trimmingCharacters(in: .whitespaces)
+                            return trimmed.isEmpty
+                                || allowedPreLabelLines.contains(trimmed)
+                                || isRecognizedCommandCardProse(trimmed)
+                        }
+                    if mayDropPreLabel {
+                        commandLines = Array(bodyLines[(labelIndex + 1)...])
+                    } else {
+                        commandLines = bodyLines
+                    }
                 } else {
                     commandLines = bodyLines
                 }
@@ -363,7 +400,37 @@ enum GeminiUICatalog {
         return nil
     }
 
+    static func isExpandedScopeAllow(id: String, title: String, description: String, help: String = "") -> Bool {
+        let foldedID = stripUnicodeBidiFormatting(id).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let expandedIDs: Set<String> = [
+            "tab_stop_alwaysallow", "tab_stop_always_allow",
+            "tab_stop_allowforthischat", "tab_stop_allow_for_this_chat",
+            "tab_stop_始终允许", "tab_stop_在此对话中允许",
+        ]
+        if expandedIDs.contains(foldedID) { return true }
+        for raw in [title, description, help] {
+            let cleaned = stripButtonShortcut(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            let lower = cleaned.lowercased()
+            for label in expandedScopeAllowLabels.all {
+                if exact(cleaned, label) { return true }
+                if lower.hasPrefix(label.lowercased() + ",") || lower.hasPrefix(label.lowercased() + "，") {
+                    return true
+                }
+                if lower.hasPrefix(label.lowercased() + " ") { return true }
+            }
+        }
+        return false
+    }
+
+    private static func isRecognizedCommandCardProse(_ line: String) -> Bool {
+        let folded = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !folded.isEmpty else { return false }
+        return commandCardProsePrefixes.all.contains { folded.hasPrefix($0.lowercased()) }
+    }
+
     static func isAllow(id: String, title: String, description: String) -> Bool {
+        if isExpandedScopeAllow(id: id, title: title, description: description) { return false }
         let id = stripUnicodeBidiFormatting(id)
         let title = stripUnicodeBidiFormatting(title)
         let description = stripUnicodeBidiFormatting(description)
@@ -396,6 +463,9 @@ enum GeminiUICatalog {
     /// Shared guardrail matching positive/host-level action labels that must never be
     /// clicked when denying or defensively dismissing an unexpected secondary dialog.
     static func isForbiddenHostPositiveButton(title: String, description: String, help: String = "") -> Bool {
+        if isExpandedScopeAllow(id: "", title: title, description: description, help: help) {
+            return true
+        }
         let forbiddenLabels = Set(forbiddenHostPositiveLabels.all)
         let englishPrefixes = forbiddenHostPositivePrefixes.en
         let chinesePrefixes = forbiddenHostPositivePrefixes.zhHans
@@ -424,6 +494,9 @@ enum GeminiUICatalog {
     /// Positional IDs like `action-button-2` are intentionally excluded because they lack cancel semantics in unknown dialogs.
     static func dialogCancelMatchPriority(id: String, title: String, description: String, help: String = "") -> Int {
         if isAllow(id: id, title: title, description: description) {
+            return 0
+        }
+        if isExpandedScopeAllow(id: id, title: title, description: description, help: help) {
             return 0
         }
         if isForbiddenHostPositiveButton(title: title, description: description, help: help) {

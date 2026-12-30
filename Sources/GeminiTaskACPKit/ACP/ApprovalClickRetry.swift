@@ -126,6 +126,8 @@ struct PostClickConvergence: Equatable {
     /// Allows at most one deferred timeout when a final DB reread sees the card
     /// cleared or replaced, preventing unbounded loops on a one-read flicker.
     var rereadRecoveryDeferred: Bool = false
+    var isUncertainClick: Bool = false
+    var uncertainClickReason: String? = nil
 
     init(
         dedupKey: String,
@@ -148,7 +150,9 @@ struct PostClickConvergence: Equatable {
         resolvedSettleMode: String? = nil,
         lastActivityBlockCount: Int = 0,
         lastRemyStatusLineCount: Int = 0,
-        lastToolCallCount: Int = 0
+        lastToolCallCount: Int = 0,
+        isUncertainClick: Bool = false,
+        uncertainClickReason: String? = nil
     ) {
         self.dedupKey = dedupKey
         self.clickedAt = clickedAt
@@ -171,6 +175,8 @@ struct PostClickConvergence: Equatable {
         self.lastActivityBlockCount = lastActivityBlockCount
         self.lastRemyStatusLineCount = lastRemyStatusLineCount
         self.lastToolCallCount = lastToolCallCount
+        self.isUncertainClick = isUncertainClick
+        self.uncertainClickReason = uncertainClickReason
     }
 
     mutating func updateActivityHighWater(sample: TurnObservation) {
@@ -180,7 +186,7 @@ struct PostClickConvergence: Equatable {
     }
 
     mutating func recordMaterialActivityProgress(sample: TurnObservation, at now: TimeInterval) -> Bool {
-        if isHostLevelDeny { return false }
+        if isHostLevelDeny && !isUncertainClick { return false }
         if let outcome = lastSecondaryOutcome {
             switch outcome {
             case .pressedFolderSheet, .none:
@@ -287,6 +293,7 @@ struct PostClickConvergence: Equatable {
         convergenceTimeout: TimeInterval,
         allowConvergenceTimeout: TimeInterval
     ) -> TimeInterval {
+        if isUncertainClick { return convergenceTimeout }
         if isHostLevelDeny { return convergenceTimeout }
         guard let lastSecondaryOutcome else {
             return allowConvergenceTimeout
@@ -302,12 +309,20 @@ struct PostClickConvergence: Equatable {
     }
 }
 
+struct AttemptedApprovalRecord: Equatable {
+    var approval: ApprovalRequest
+    var rowPK: Int64?
+    var pressAttempted: Bool
+    var convergence: PostClickConvergence?
+}
+
 /// Pure decision logic for permission-click retries and post-click convergence across poll cycles.
 struct ApprovalClickCoordinator {
     var retry: ApprovalClickRetryTracker?
     var convergence: PostClickConvergence?
     var lastFailureReason: String?
     var screenLockWaitedSeconds: TimeInterval = 0
+    var attemptedApprovals: [String: AttemptedApprovalRecord] = [:]
     let policy: ApprovalClickRetryPolicy
 
     init(
@@ -330,6 +345,57 @@ struct ApprovalClickCoordinator {
 
     mutating func clearConvergence() {
         convergence = nil
+    }
+
+    mutating func noteCardHidden() {
+        if let active = convergence {
+            attemptedApprovals[active.dedupKey]?.convergence = active
+        }
+        retry = nil
+        lastFailureReason = nil
+        screenLockWaitedSeconds = 0
+        convergence = nil
+    }
+
+    mutating func recordAttemptedApproval(
+        _ approval: ApprovalRequest,
+        rowPK: Int64?,
+        pressAttempted: Bool,
+        convergence: PostClickConvergence?
+    ) {
+        attemptedApprovals[approval.dedupKey] = AttemptedApprovalRecord(
+            approval: approval,
+            rowPK: rowPK,
+            pressAttempted: pressAttempted,
+            convergence: convergence
+        )
+    }
+
+    mutating func resumeAttemptedConvergenceIfFlicker(
+        approval: ApprovalRequest,
+        rowPK: Int64?,
+        now: TimeInterval,
+        sample: TurnObservation,
+        locale: AppLocale
+    ) -> Bool {
+        _ = now
+        _ = sample
+        _ = locale
+        guard convergence?.matches(approval) != true else { return false }
+        if let active = convergence {
+            if var prior = attemptedApprovals[active.dedupKey] {
+                prior.convergence = active
+                attemptedApprovals[active.dedupKey] = prior
+            }
+        }
+        guard let record = attemptedApprovals[approval.dedupKey] else { return false }
+        guard record.pressAttempted, record.approval == approval else { return false }
+        if let storedPK = record.rowPK, let rowPK, storedPK != rowPK { return false }
+        guard let restored = record.convergence else { return false }
+        convergence = restored
+        retry = nil
+        lastFailureReason = nil
+        return true
     }
 
     mutating func beginConvergence(_ state: PostClickConvergence) {

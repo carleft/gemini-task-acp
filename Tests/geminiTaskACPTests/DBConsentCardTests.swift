@@ -42,6 +42,207 @@ final class DBConsentCardTests {
         testButtonSnapshotChildTextFallbackAndReverseExclusion()
         testResidualPostClickDeclinedCardClassification()
         try testDeduplicatedActionCardsMoveUpdatedCardToEnd()
+        testP04ExpandedScopeAmbiguousCardMatchingAndApprovalFidelity()
+        testP04CollectApprovalTextPreservesRepeatedLines()
+        testP04ToolCardResolveRunnerExpandedScopeAndPathTargets()
+        try testP04FromDBActionCardPreservesWarningText()
+        testP04RequestPermissionEmitsWarningRawInput()
+    }
+
+    func testP04ExpandedScopeAmbiguousCardMatchingAndApprovalFidelity() {
+        let always = ToolCardMatching.ButtonSnapshot(identifier: "", title: "Always allow", description: "")
+        XCTAssertEqual(ToolCardMatching.matchPriority(button: always, allow: true, expected: nil), 0)
+        XCTAssertEqual(
+            ToolCardMatching.matchPriority(
+                button: always,
+                allow: true,
+                expected: ApprovalRequest(kind: "tool", title: "T", target: "A", identity: "id", allowLabel: "Always allow")
+            ),
+            0
+        )
+        let cancel = ToolCardMatching.ButtonSnapshot(identifier: "", title: "Cancel", description: "")
+        XCTAssertGreaterThan(ToolCardMatching.matchPriority(button: cancel, allow: false, expected: nil), 0)
+        let expected = ApprovalRequest(kind: "tool", title: "Run tool?", target: "tool_A", identity: "c1", stableIdentity: "c1")
+        XCTAssertFalse(ToolCardMatching.toolConsentCardMatches(text: "Run tool?\ntool_AB", expected: expected))
+        XCTAssertFalse(ToolCardMatching.toolConsentCardMatches(text: "Folder\n/tmp/AB", expected: ApprovalRequest(
+            kind: "folder", title: "Folder", target: "/tmp/A", identity: "f1", stableIdentity: "f1"
+        )))
+        struct Card { var request: ApprovalRequest; var id: Int }
+        let a = Card(request: expected, id: 1)
+        let b = Card(request: expected, id: 2)
+        if case .ambiguous(let n) = ToolCardMatching.selectUniqueCard(
+            from: [a, b],
+            isSameAnchor: { $0.id == $1.id },
+            request: { $0.request },
+            expected: expected
+        ) {
+            XCTAssertEqual(n, 2)
+        } else {
+            XCTFail("expected ambiguous multi-card match")
+        }
+        XCTAssertEqual(ApprovalRequest.unwrapEnclosingCodeSpan("`echo alpha`"), "echo alpha")
+        XCTAssertEqual(ApprovalRequest.unwrapEnclosingCodeSpan("echo `date`"), "echo `date`")
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(
+            ApprovalRequest(kind: "execute", title: "Run", target: "echo foo`", identity: "x"),
+            expected: ApprovalRequest(kind: "execute", title: "Run", target: "echo foo", identity: "y")
+        ))
+        let withWarning = ApprovalRequest(
+            kind: "tool",
+            title: "T",
+            target: "cmd",
+            identity: "w1",
+            stableIdentity: "w1",
+            warningText: "careful"
+        )
+        var copy = withWarning
+        copy.warningText = "changed"
+        XCTAssertNotEqual(withWarning, copy)
+    }
+
+    func testP04CollectApprovalTextPreservesRepeatedLines() {
+        let multiline = ToolCardMatching.collectApprovalText(
+            nodeAttributes: ["echo hi", "echo hi"],
+            childTexts: ["echo hi\necho hi"]
+        )
+        XCTAssertEqual(multiline, "echo hi\necho hi\necho hi")
+        let dedupedOwn = ToolCardMatching.collectApprovalText(
+            nodeAttributes: ["title", "title", "body"],
+            childTexts: []
+        )
+        XCTAssertEqual(dedupedOwn, "title\nbody")
+    }
+
+    func testP04ToolCardResolveRunnerExpandedScopeAndPathTargets() {
+        let fastTimings = ToolCardResolveTimings(
+            matchTimeout: 0.05,
+            matchIntervalUs: 10_000,
+            cardRenderTimeout: 0.05,
+            cardRenderIntervalUs: 10_000,
+            buttonEnableTimeout: 0.05,
+            buttonEnableIntervalUs: 10_000
+        )
+        func waitUntil(_ timeout: TimeInterval, intervalUs: useconds_t, body: () -> Bool) -> Bool {
+            let deadline = CFAbsoluteTimeGetCurrent() + timeout
+            while CFAbsoluteTimeGetCurrent() < deadline {
+                if body() { return true }
+                usleep(intervalUs)
+            }
+            return body()
+        }
+        var presses = 0
+        let ops = ToolCardResolveOps<String, String>(
+            isChatMatched: { _ in true },
+            invalidateSidebarCache: {},
+            focusTarget: { _ in (true, nil) },
+            refreshAndCheckChatMatched: { _ in true },
+            refreshWindowAfterMatch: {},
+            isAgentViewActive: { false },
+            scanCards: {
+                ToolCardScanOutcome(
+                    hasCard: true,
+                    allowButton: "always",
+                    denyButton: "deny",
+                    detail: "ok",
+                    hasExpandedScopeAllowOnly: true
+                )
+            },
+            refreshAndScanCards: { nil },
+            isButtonEnabled: { _ in true },
+            pressButton: { _ in presses += 1; return .success },
+            pressDecisionSheet: {},
+            restoreFocusArtifacts: { _ in },
+            recordHealth: { _, _ in },
+            waitUntil: waitUntil
+        )
+        let expandedExpected = ApprovalRequest(
+            kind: "tool",
+            title: "Connect?",
+            target: "Tool",
+            identity: "expanded",
+            stableIdentity: "expanded",
+            allowLabel: "Always allow",
+            denyLabel: "Cancel"
+        )
+        let blockedAllow = ToolCardResolveRunner.run(
+            chatUUID: "c",
+            allow: true,
+            expected: expandedExpected,
+            timings: fastTimings,
+            ops: ops
+        )
+        XCTAssertFalse(blockedAllow.ok)
+        XCTAssertEqual(blockedAllow.reason, "expanded-scope-allow-blocked")
+        XCTAssertEqual(presses, 0)
+        presses = 0
+        let allowedDeny = ToolCardResolveRunner.run(
+            chatUUID: "c",
+            allow: false,
+            expected: expandedExpected,
+            timings: fastTimings,
+            ops: ops
+        )
+        XCTAssertTrue(allowedDeny.ok)
+        XCTAssertEqual(presses, 1)
+
+        let buttons = [
+            ToolCardMatching.ButtonSnapshot(identifier: "", title: "Allow once", description: ""),
+            ToolCardMatching.ButtonSnapshot(identifier: "", title: "Always allow", description: ""),
+            ToolCardMatching.ButtonSnapshot(identifier: "", title: "Cancel", description: ""),
+        ]
+        let (allowIndex, denyIndex) = ToolCardMatching.selectBestButtons(buttons: buttons, expected: nil)
+        XCTAssertEqual(allowIndex, 0)
+        XCTAssertEqual(buttons[allowIndex!].title, "Allow once")
+        XCTAssertNotNil(denyIndex)
+
+        XCTAssertFalse(ToolCardMatching.toolConsentCardMatches(
+            text: "Folder\n/tmp/A B",
+            expected: ApprovalRequest(kind: "folder", title: "Folder", target: "/tmp/A", identity: "ab", stableIdentity: "ab")
+        ))
+        XCTAssertFalse(ToolCardMatching.toolConsentCardMatches(
+            text: "Run tool-A-prod",
+            expected: ApprovalRequest(kind: "tool", title: "Run", target: "tool-A", identity: "suffix", stableIdentity: "suffix")
+        ))
+    }
+
+    func testP04FromDBActionCardPreservesWarningText() throws {
+        let decoded = try decodePK62(goal: .blocked, taskComplete: false)
+        guard let card = decoded.pendingActionCard else {
+            return XCTFail("expected pending action card")
+        }
+        let approval = ApprovalRequest.fromDBActionCard(card, pk: 62, toolCalls: decoded.remyToolCalls)
+        XCTAssertEqual(approval.warningText, "此命令可能会修改文件")
+    }
+
+    func testP04RequestPermissionEmitsWarningRawInput() {
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Run",
+            target: "echo",
+            identity: "warn-test",
+            stableIdentity: "warn-test",
+            warningText: "careful"
+        )
+        let transport = P04CapturingPermissionTransport()
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("p04-warn-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let flow = TurnPermissionFlow(
+            driver: P04NoopPermissionDriver(),
+            transport: transport,
+            turnLog: TurnLog(environment: [:], directory: logDir),
+            recorder: TurnTraceRecorder(turnLog: TurnLog(environment: [:], directory: logDir))
+        )
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        _ = flow.requestPermission(
+            sessionId: "s",
+            approval: approval,
+            turnId: "t",
+            obsSeq: 1,
+            trace: trace,
+            control: TurnControl()
+        )
+        let toolCall = transport.lastPermissionParams?["toolCall"] as? [String: Any]
+        let rawInput = toolCall?["rawInput"] as? [String: String]
+        XCTAssertEqual(rawInput?["warning"], "careful")
     }
 
     func testDeduplicatedActionCardsMoveUpdatedCardToEnd() throws {
@@ -2008,4 +2209,34 @@ final class DBConsentCardTests {
         XCTAssertNil(matched.allowIndex)
         XCTAssertNil(matched.denyIndex)
     }
+}
+
+private final class P04NoopPermissionDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { nil }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        existingChatUUID.isEmpty ? "c" : existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        .success
+    }
+    func stopConversation(chatUUID: String) -> Bool { true }
+}
+
+private final class P04CapturingPermissionTransport: AcpTransport {
+  var lastPermissionParams: [String: Any]?
+  func readMessage() -> [String: Any]? { nil }
+  func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+  func respond(id: Any, result: Any) {}
+  func respondError(id: Any, code: Int, message: String) {}
+  func notify(method: String, params: [String: Any]) {}
+  func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
+    guard method == "session/request_permission" else { return nil }
+    lastPermissionParams = params
+    return ["result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]]]
+  }
 }
