@@ -169,19 +169,47 @@ final class LiveGeminiAXDriver: AgentDriver {
         attachments: [PromptAttachment],
         shouldCancel: (() -> Bool)?
     ) throws -> String {
+        try submit(
+            existingChatUUID: existingChatUUID,
+            mountDir: mountDir,
+            model: model,
+            prompt: prompt,
+            attachments: attachments,
+            shouldCancel: shouldCancel,
+            performSubmit: {
+                try self.submitImpl(
+                    existingChatUUID: existingChatUUID,
+                    mountDir: mountDir,
+                    model: model,
+                    prompt: prompt,
+                    attachments: attachments,
+                    shouldCancel: shouldCancel
+                )
+            }
+        )
+    }
+
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment],
+        shouldCancel: (() -> Bool)?,
+        performSubmit: () throws -> String
+    ) throws -> String {
         sync {
             lastSubmitDiagnosticsValue = nil
             lastSubmitTimeoutSnapshotValue = nil
         }
         return try withAXLock(op: "submit", timeout: AXProcessLock.submitTimeout, shouldCancel: shouldCancel) {
-            try submitImpl(
-                existingChatUUID: existingChatUUID,
-                mountDir: mountDir,
-                model: model,
-                prompt: prompt,
-                attachments: attachments,
-                shouldCancel: shouldCancel
-            )
+            if shouldCancel?() == true {
+                throw DriverError(
+                    message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                    kind: .axLockCancelled
+                )
+            }
+            return try performSubmit()
         }
     }
 

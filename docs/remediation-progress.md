@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前批次为 P0.1，尚未开始。** 评审基线为 `0099afb`（v0.5.1）。L1–L9 评审已完成，产品、测试和发布流程尚未因本次评审而改动。
+**当前批次为 P0.2，P0.1 已完成。** 评审基线为 `0099afb`（v0.5.1），整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` `0a46743`）。按用户授权连续完成 P0.1–P0.8 后执行整体复核与 `make restart`。
 
 ## 接手说明
 
@@ -18,7 +18,7 @@
 
 | 批次 | 工作项 | 评审依据 | 状态 |
 | --- | --- | --- | --- |
-| P0.1 | 测试隔离与注册 | L8.8 | 待开始 |
+| P0.1 | 测试隔离与注册 | L8.8 | 已完成（离线通过，`make restart` 待 P0 汇总执行） |
 | P0.2 | 文件归属与隐私 | L8.2、L8.5–7 | 待开始 |
 | P0.3 | 聊天与账号归属 | L8.3 | 待开始 |
 | P0.4 | 授权与二次弹窗 | L8.4–5 | 待开始 |
@@ -40,14 +40,19 @@
 
 先读 [L8.8 测试可信度](review-roadmap.md#测试可信度)。隔离真实驱动入口前，避免运行可能触及真实 Gemini 的全量测试。先用合成数据和可观测的替身验证隔离。
 
-- [ ] 检查 [TimeoutDiagnosticsTests.swift](../Tests/geminiTaskACPTests/TimeoutDiagnosticsTests.swift#L2441) 的真实提交入口。保留“清除旧诊断快照”的断言，并证明默认测试对真实 Gemini、用户数据和钥匙串的外部调用为零。
-- [ ] 检查 [测试入口](../Tests/main.swift) 和 [CI 环境](../scripts/ci.sh)。隔离用户目录、临时目录、账号、数据库、偏好、日志及追踪路径，禁用自动唤醒，核对退出清理。
-- [ ] 核对实际注册路径。补齐 [TurnPipelineTests](../Tests/geminiTaskACPTests/TurnPipelineTests.swift#L825) 的两项授权阻塞用例和 [ToolCallImageTests](../Tests/geminiTaskACPTests/ToolCallImageTests.swift#L2790) 的三项后台复制用例。确认 `testToolCallStableIDUpgradeAcrossPolls` 仅执行一次。
-- [ ] 隔离后运行 `make test`，记录新增用例的执行证据和全量结果。若改动涉及产品源码或影响二进制的构建配置，按项目契约再执行 `make restart` 并核实探针结果。
+- [x] 检查 [TimeoutDiagnosticsTests.swift](../Tests/geminiTaskACPTests/TimeoutDiagnosticsTests.swift#L2441) 的真实提交入口。保留“清除旧诊断快照”的断言，并证明默认测试对真实 Gemini、用户数据和钥匙串的外部调用为零。
+- [x] 检查 [测试入口](../Tests/main.swift) 和 [CI 环境](../scripts/ci.sh)。隔离用户目录、临时目录、账号、数据库、偏好、日志及追踪路径，禁用自动唤醒，核对退出清理。
+- [x] 核对实际注册路径。补齐 [TurnPipelineTests](../Tests/geminiTaskACPTests/TurnPipelineTests.swift#L825) 的两项授权阻塞用例和 [ToolCallImageTests](../Tests/geminiTaskACPTests/ToolCallImageTests.swift#L2790) 的三项后台复制用例。确认 `testToolCallStableIDUpgradeAcrossPolls` 仅执行一次。
+- [x] 隔离后运行 `make test`，记录新增用例的执行证据和全量结果。改动涉及 `GeminiAXDriver.swift`，`make restart` 统一安排在 P0 全部完成后执行并核实探针结果。
 
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **P0.1 · 2026-12-30**　根因：`TimeoutDiagnosticsTests` L2441 直连 `LiveGeminiAXDriver().submit(...)`；`Tests/main.swift`、`scripts/ci.sh`、`scripts/test_acp_mock.py` 沙盒隔离不全且缺少 `atexit` 清理；5 个测试漏注册、1 个重复注册。修复：在 `GeminiAXDriver.submit` 新增无状态 `performSubmit:` 注入点并改写快照清理单测为零外部调用断言；补齐沙盒环境变量与 `atexit` 清理（保持 `T3CODE_HOME` 与 `LOG`/`LOG_DIR`/`TRACE_DIR` 未设置以兼容覆盖测试）；补齐 5 个漏跑用例、去除重复调用，并新增 `scripts/check_test_guards.py` 接入 `Makefile` `check-guards`。
+- **维护成本**　消除手工漏跑与重复注册盲区，未新增生产持久化状态或额外配置开关。改动 9 个既有文件（+274/-40 行）并新增 `scripts/check_test_guards.py`。
+- **验证**　`check_architecture_dag.py`、`check_design_guards.py`、`check_test_guards.py`（37 组 0 违规）全部通过；`make test-suite SUITE=TimeoutDiagnostics,SetupConfigAndDoctor,TurnPipeline,ToolCallImage`（4/37）通过；`TMPDIR` 探针验证 `--list`/正常/错误退出后零残留；脏环境变量下 `test_acp_mock.py` 通过；`make test` 全量 37/37 组单测 + ACP mock 通过（16.57s）。未执行实机与 `make restart`（待 P0 全部完成后统一执行）。
+- **交接**　下一步实施 P0.2（文件归属与隐私）。
 
 - **批次与日期**　根因、反例、解决方案和影响文件。
 - **维护成本**　消除的重复、必要的新复杂度、文件及行数增减。

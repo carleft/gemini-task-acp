@@ -3,6 +3,7 @@ import Foundation
 
 final class SetupConfigAndDoctorTests {
     func runAll() throws {
+        try testUnitTestSandboxIsolationDefaults()
         try testUserConfigHermeticAndPermissions()
         try testUserConfigValidationAndCorruptHandling()
         try testUserConfigPrecedenceWiring()
@@ -380,5 +381,40 @@ final class SetupConfigAndDoctorTests {
 
     private func testCLIHelpCommandExtraArgument() {
         XCTAssertEqual(GeminiTaskACPCLI.run(arguments: ["help", "doctor"]), 2)
+    }
+
+    private func testUnitTestSandboxIsolationDefaults() throws {
+        let env = ProcessInfo.processInfo.environment
+        let stateDir = env["GEMINI_TASK_ACP_STATE_DIR"] ?? ""
+        XCTAssertFalse(stateDir.isEmpty)
+        XCTAssertTrue(stateDir.contains("gemini-task-acp-unit"), "expected unit test sandbox state dir, got \(stateDir)")
+        for key in env.keys where key.hasPrefix("T3CODE_") {
+            XCTFail("unexpected \(key) in unit test environment")
+        }
+
+        let stateURL = URL(fileURLWithPath: stateDir, isDirectory: true).standardizedFileURL
+        let sandboxRoot = stateURL.deletingLastPathComponent().path
+        let home = NSHomeDirectory()
+        XCTAssertEqual(URL(fileURLWithPath: home, isDirectory: true).standardizedFileURL.path,
+                       stateURL.deletingLastPathComponent().appendingPathComponent("home", isDirectory: true).standardizedFileURL.path)
+        XCTAssertTrue(RuntimeConfig.stateDirectory().path.hasPrefix(sandboxRoot))
+        XCTAssertFalse(RuntimeConfig.autoWakeDisplay())
+        XCTAssertFalse(RuntimeConfig.keychainInteractionAllowed())
+        XCTAssertNil(TurnTrace.activationTrigger(logDir: stateDir, env: env))
+
+        let accountPath = AccountResolver.accountConfigPath(home: home, environment: env)
+        let chatPath = AccountResolver.resolveStore(environment: env).path
+        XCTAssertTrue(accountPath.hasPrefix(sandboxRoot))
+        XCTAssertTrue(chatPath.hasPrefix(sandboxRoot))
+
+        if let plistOverride = RuntimeConfig.first(["GEMINI_TASK_ACP_PLIST"], environment: env)?.value {
+            XCTAssertTrue(plistOverride.hasPrefix(sandboxRoot))
+        }
+
+        XCTAssertTrue(DocumentArtifactStore.defaultDirectory.hasPrefix(home))
+        XCTAssertTrue(GeneratedImageMediaStore.defaultDirectory.hasPrefix(home))
+        XCTAssertNil(env["GEMINI_TASK_ACP_LOG"])
+        XCTAssertNil(env["GEMINI_TASK_ACP_LOG_DIR"])
+        XCTAssertNil(env["GEMINI_TASK_ACP_TRACE_DIR"])
     }
 }

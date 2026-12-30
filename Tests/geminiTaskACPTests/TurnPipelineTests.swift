@@ -54,6 +54,8 @@ final class TurnPipelineTests {
         testMaybeBeginConvergencePreservesInitialSecondaryDialogOutcome()
         testPostClickProbeSecondaryDialogChangeLogsOnce()
         testRetryClickHostLevelDenyBlindIDBlockedDoesNotRetry()
+        testBareBlockedGoalWithoutToolConsentDoesNotTriggerUnresolvedConsentBlock()
+        testBlockedGoalWithToolConsentBlockStillTriggersUnresolvedConsentBlock()
     }
 
     func testNormalStreamingPhases() {

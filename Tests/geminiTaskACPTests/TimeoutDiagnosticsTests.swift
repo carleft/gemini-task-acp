@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 final class TimeoutDiagnosticsTests {
@@ -60,7 +61,7 @@ final class TimeoutDiagnosticsTests {
         testSubmitTimeoutSnapshotLogFieldsFormatting()
         testSubmitTimeoutSignInGuardRequiresZeroDeltas()
         testTurnLogIsPrioritySubmitTimeoutSnapshot()
-        testLastSubmitTimeoutSnapshotClearedOnSubmitEntry()
+        try testLastSubmitTimeoutSnapshotClearedOnSubmitEntry()
         try testTurnSubmissionCoordinatorFailureLogsSubmitTimeoutSnapshot()
         testFailedTurnRetryGuardPreconditions()
         testFailedTurnTerminalErrorMaybeSentClassification()
@@ -2438,9 +2439,59 @@ final class TimeoutDiagnosticsTests {
         XCTAssertFalse(TurnLog.isPriority("layer=ax event=other_snapshot"))
     }
 
-    func testLastSubmitTimeoutSnapshotClearedOnSubmitEntry() {
-        let driver = LiveGeminiAXDriver()
-        driver.lastSubmitTimeoutSnapshotValue = SubmitTimeoutSnapshot(
+    func testLastSubmitTimeoutSnapshotClearedOnSubmitEntry() throws {
+        let dir = try makeTempDir("submit-snapshot-clear")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        final class ZeroCallKeystore: KeyProviding {
+            var keyCalls = 0
+            var statusCalls = 0
+            var probeCalls = 0
+            var loadNonInteractiveCalls = 0
+
+            func key(keyID: UInt32, version: UInt32, allowReload: Bool) throws -> SymmetricKey {
+                _ = (keyID, version, allowReload)
+                keyCalls += 1
+                throw KeystoreError.disabled
+            }
+
+            func status() -> KeystoreStatus {
+                statusCalls += 1
+                return KeystoreStatus(state: "unloaded", loadedVersions: [], failureReason: nil)
+            }
+
+            func probeLoad(allowInteraction: Bool) -> Result<[UInt32], KeystoreError> {
+                _ = allowInteraction
+                probeCalls += 1
+                return .failure(.disabled)
+            }
+
+            func loadNonInteractiveIfNeeded() -> Result<[UInt32], KeystoreError> {
+                loadNonInteractiveCalls += 1
+                return .failure(.disabled)
+            }
+
+            func setInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?) {}
+        }
+
+        var dbPathCalls = 0
+        var performCalls = 0
+        let keystore = ZeroCallKeystore()
+        let store = PersistentChatStore(pathProvider: {
+            dbPathCalls += 1
+            return dir.appendingPathComponent("missing.store").path
+        })
+        let lock = AXProcessLock(directory: dir)
+        let pickerCache = ModelPickerCache(directory: dir)
+        let driver = LiveGeminiAXDriver(
+            keystore: keystore,
+            chatStore: store,
+            sessions: SessionStore(directory: dir, environment: [:]),
+            axProcessLock: lock,
+            pickerCache: pickerCache
+        )
+
+        let staleSnapshot = SubmitTimeoutSnapshot(
             phase: .captureChatUUIDTimeout,
             confirm: .stopAX,
             elapsedMs: 1,
@@ -2460,15 +2511,72 @@ final class TimeoutDiagnosticsTests {
             truncated: false,
             axErr: 0
         )
-        _ = try? driver.submit(
-            existingChatUUID: "stale-snapshot-chat",
-            mountDir: "",
-            model: "",
-            prompt: "hello",
-            attachments: [],
-            shouldCancel: nil
-        )
+
+        func seedStaleSubmitState() {
+            driver.lastSubmitTimeoutSnapshotValue = staleSnapshot
+            driver.lastSubmitDiagnosticsValue = SubmitDiagnostics(confirm: .stopAX, binding: .existing)
+        }
+
+        seedStaleSubmitState()
+        var cancelThrown: DriverError?
+        do {
+            _ = try driver.submit(
+                existingChatUUID: "stale-snapshot-chat",
+                mountDir: "",
+                model: "",
+                prompt: "hello",
+                attachments: [],
+                shouldCancel: { true },
+                performSubmit: {
+                    performCalls += 1
+                    return "unexpected"
+                }
+            )
+            XCTFail("expected axLockCancelled")
+        } catch let err as DriverError {
+            cancelThrown = err
+        }
+        XCTAssertEqual(cancelThrown?.kind, .axLockCancelled)
         XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
+        XCTAssertNil(driver.lastSubmitDiagnostics())
+        XCTAssertEqual(performCalls, 0)
+        XCTAssertEqual(dbPathCalls, 0)
+        XCTAssertEqual(keystore.keyCalls, 0)
+        XCTAssertEqual(keystore.statusCalls, 0)
+        XCTAssertEqual(keystore.probeCalls, 0)
+        XCTAssertEqual(keystore.loadNonInteractiveCalls, 0)
+
+        seedStaleSubmitState()
+        performCalls = 0
+        var stubThrown: DriverError?
+        do {
+            _ = try driver.submit(
+                existingChatUUID: "stale-snapshot-chat",
+                mountDir: "",
+                model: "",
+                prompt: "hello",
+                attachments: [],
+                shouldCancel: nil,
+                performSubmit: {
+                    performCalls += 1
+                    XCTAssertNil(driver.lastSubmitTimeoutSnapshotValue)
+                    XCTAssertNil(driver.lastSubmitDiagnosticsValue)
+                    throw DriverError(message: "stubbed", kind: .appNotRunning)
+                }
+            )
+            XCTFail("expected stubbed driver error")
+        } catch let err as DriverError {
+            stubThrown = err
+        }
+        XCTAssertEqual(stubThrown?.message, "stubbed")
+        XCTAssertEqual(performCalls, 1)
+        XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
+        XCTAssertNil(driver.lastSubmitDiagnostics())
+        XCTAssertEqual(dbPathCalls, 0)
+        XCTAssertEqual(keystore.keyCalls, 0)
+        XCTAssertEqual(keystore.statusCalls, 0)
+        XCTAssertEqual(keystore.probeCalls, 0)
+        XCTAssertEqual(keystore.loadNonInteractiveCalls, 0)
     }
 
     func testTurnSubmissionCoordinatorFailureLogsSubmitTimeoutSnapshot() throws {
