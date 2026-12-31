@@ -197,6 +197,36 @@ func axString(_ element: AXUIElement, _ name: String) -> String {
     axAttr(element, name) as? String ?? ""
 }
 
+enum AXStringRead: Equatable {
+    case ok(String)
+    case missing
+    case fault
+}
+
+func axStringRead(_ element: AXUIElement, _ name: String) -> AXStringRead {
+    let result = axAttrStatus(element, name)
+    switch result.error {
+    case .success:
+        guard let value = result.value as? String else { return .fault }
+        return .ok(value)
+    case .noValue, .attributeUnsupported:
+        return .missing
+    default:
+        return .fault
+    }
+}
+
+func axStringReadValue(_ read: AXStringRead) -> String? {
+    switch read {
+    case .ok(let value):
+        return value
+    case .missing:
+        return ""
+    case .fault:
+        return nil
+    }
+}
+
 func axBool(_ element: AXUIElement, _ name: String) -> Bool? {
     if let value = axAttr(element, name) as? Bool { return value }
     if let number = axAttr(element, name) as? NSNumber { return number.boolValue }

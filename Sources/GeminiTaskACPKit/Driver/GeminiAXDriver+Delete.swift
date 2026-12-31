@@ -57,50 +57,23 @@ enum DeleteMenuAttemptCoordinator {
 }
 
 extension LiveGeminiAXDriver {
-    /// Deletes a conversation in Gemini.app via sidebar `AXShowMenu` -> `Delete` -> `AXSheet` confirm,
-    /// then polls read-only `ChatInfo2.store` until the `ZCHATUUID` row disappears.
-    /// Never throws; returns `false` on failure or timeout.
-    func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-        deleteConversationDetailed(
-            chatUUID: chatUUID,
-            timeout: timeout,
-            deferRestore: false,
-            shouldProceed: nil
-        ).isSuccess
-    }
-
-    func deleteConversationDetailed(
-        chatUUID: String,
-        timeout: TimeInterval,
-        deferRestore: Bool = false,
-        shouldProceed: (() -> Bool)? = nil
-    ) -> DeleteConversationOutcome {
-        let trimmed = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .alreadyDeleted }
-        let budget = max(0, timeout)
-        return deleteConversationImpl(
-            chatUUID: trimmed,
-            timeout: budget,
-            deferRestore: deferRestore,
-            shouldProceed: shouldProceed
-        )
-    }
+    func chatBinding(_ id: String) throws -> ChatBinding { try chatStore.binding(id) }
 
     func finishDeleteBatch() {
-        let state = sync { () -> (snapshot: FocusSnapshot?, geminiPID: pid_t, collapseSidebar: Bool) in
-            let out = (pendingDeleteBatchFocusSnapshot, pendingDeleteBatchGeminiPID, pendingDeleteBatchSidebarWasCollapsed)
+        let state = sync { () -> (snapshot: FocusSnapshot?, geminiPID: pid_t, window: AXUIElement?) in
+            let out = (pendingDeleteBatchFocusSnapshot, pendingDeleteBatchGeminiPID, pendingDeleteBatchWindow)
             pendingDeleteBatchFocusSnapshot = nil
             pendingDeleteBatchGeminiPID = 0
-            pendingDeleteBatchSidebarWasCollapsed = false
+            pendingDeleteBatchWindow = nil
             return out
         }
-        guard state.collapseSidebar || (state.geminiPID != 0 && state.snapshot != nil) else {
+        guard state.window != nil || (state.geminiPID != 0 && state.snapshot != nil) else {
             return
         }
         let restoreTimeout = min(1.5, RuntimeConfig.axLockTimeout())
-        var sidebarRestored = !state.collapseSidebar
+        var sidebarRestored = state.window == nil
         let ranUnderLock: Void? = tryWithAXLock(op: "deleteBatchRestore", timeout: restoreTimeout, priority: .low) {
-            if state.collapseSidebar {
+            if let original = state.window {
                 if let context = try? requireApp() {
                     let search = ScrollSearch(
                         item: nil,
@@ -108,7 +81,7 @@ extension LiveGeminiAXDriver {
                         before: nil,
                         sidebarWasCollapsed: true
                     )
-                    restoreSidebarIfNeeded(application: context.application, search: search)
+                    restoreDeleteWindow(original, context: context, search: search, collapse: true)
                     sidebarRestored = true
                 }
             }
@@ -123,37 +96,55 @@ extension LiveGeminiAXDriver {
             }
         }
         if !sidebarRestored {
-            sync { pendingDeleteBatchSidebarWasCollapsed = true }
+            sync { if pendingDeleteBatchWindow == nil { pendingDeleteBatchWindow = state.window } }
             StderrLog.write("deleteBatchRestoreSidebar deferred (\(ranUnderLock == nil ? "ax_lock_timeout" : "app_unavailable"))")
         }
     }
 
-    /// O(1) fast check on the main window's `AXSheets` attribute to dismiss any orphaned
-    /// `"Delete this chat?"` sheet left behind by a previously crashed/killed bridge process.
-    @discardableResult
-    func dismissOrphanedDeleteSheetIfPresent(in window: AXUIElement?) -> Bool {
-        guard let window,
-              let sheets = axAttr(window, "AXSheets") as? [AXUIElement],
-              !sheets.isEmpty else {
-            return false
-        }
-        var dismissed = false
-        for sheet in sheets {
-            if let frame = axFrame(sheet), frame.width <= 1 || frame.height <= 1 { continue }
-            if deleteConfirmSheetTitleMatches(sheet) {
-                StderrLog.write("delete_chat: dismissing orphaned confirmation sheet")
-                cancelDeleteConfirmSheet(sheet)
-                dismissed = true
-            }
-        }
-        return dismissed
+    private func restoreDeleteWindow(_ original: AXUIElement, context: AppContext, search: ScrollSearch, collapse: Bool) {
+        DeleteControlFlow<DeleteNode>.restore(original: DeleteNode(original), current: {
+            GeminiAX.mainWindow(in: context.application).map(DeleteNode.init)
+        }, scroll: {
+            if search.scrolled, let before = search.before { _ = setSidebarScroll(original, before) }
+        }, collapse: {
+            guard collapse, search.sidebarWasCollapsed, !isSidebarCollapsed(original),
+                  let toggle = sidebarToggleButton(in: original),
+                  axSame(original, GeminiAX.mainWindow(in: context.application)) else { return }
+            _ = axPress(toggle)
+            cache.sidebarContainer = nil
+        })
     }
 
-    private func deleteConversationImpl(
+    func clearOrphanedDeleteSheet(_ context: AppContext) -> Bool {
+        let window = context.window
+        return DeleteControlFlow<DeleteNode>.clearOrphan(read: {
+            self.deleteConfirmationSheets(in: window, application: context.application)
+        }, owned: { sheet in
+            axString(sheet.element, kAXRoleAttribute) == "AXSheet" &&
+                self.deleteConfirmSheetTitleMatches(sheet.element) &&
+                self.deleteWindowConsistent(sheet.element, window) && axSame(axParent(sheet.element), window)
+        }, cancel: { _ = axCancel($0.element) }, wait: { check in
+            self.waitUntil(0.5, intervalUs: 25_000, check)
+        })
+    }
+
+    private func deleteConfirmationSheets(in window: AXUIElement, application: AXUIElement) -> [DeleteNode]? {
+        guard axSame(window, GeminiAX.mainWindow(in: application)) else { return nil }
+        guard var sheets = deleteChildren(window, "AXSheets") else { return nil }
+        guard axSame(window, GeminiAX.mainWindow(in: application)) else { return nil }
+        guard let children = deleteChildren(window, kAXChildrenAttribute) else { return nil }
+        for child in children {
+            guard case let .ok(role) = axStringRead(child.element, kAXRoleAttribute), !role.isEmpty else { return nil }
+            if role == "AXSheet", !sheets.contains(child) { sheets.append(child) }
+        }
+        return sheets
+    }
+
+    func deleteConversationDetailed(
         chatUUID: String,
         timeout: TimeInterval,
         deferRestore: Bool,
-        shouldProceed: (() -> Bool)?
+        gate: DeleteGate
     ) -> DeleteConversationOutcome {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let deadline = startedAt + timeout
@@ -170,30 +161,22 @@ extension LiveGeminiAXDriver {
             return .transientFailure(reason: reason)
         }
 
-        if shouldProceed?() == false {
+        if !gate.check() {
             return .skipped
         }
 
-        var candidateIDs = sync { locateCandidateIDs(chatUUID) }
-
-        // Fail fast when the read-only store is unavailable: never run a destructive AX delete
-        // while the DB state is unknown. Retain pendingDeleteAt so a later sweep retries.
-        guard let initiallyExists = sync({ readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) }) else {
-            StderrLog.write("delete_chat chat=\(chatUUID) result=store_unavailable ms=\(elapsedMs())")
-            return .transientFailure(reason: "store_unavailable")
+        let target = gate.target
+        var attempted = false
+        func valid() -> Bool {
+            gate.validate(chatUUID, lookup: chatStore.binding) && remaining() > 0
         }
-        if !initiallyExists {
-            releaseSession(chatUUID: chatUUID)
-            StderrLog.write("delete_chat chat=\(chatUUID) result=already_deleted ms=\(elapsedMs())")
-            return .alreadyDeleted
-        }
+        guard valid() else { return .transientFailure(reason: "store_unavailable") }
         guard remaining() > 0 else {
             StderrLog.write("delete_chat chat=\(chatUUID) result=failed reason=deadline_exceeded ms=\(elapsedMs())")
             return .transientFailure(reason: "deadline_exceeded")
         }
 
         enum AXDeleteStageResult {
-            case alreadyDeleted
             case skipped
             case confirmClicked
             case failed(String)
@@ -203,31 +186,6 @@ extension LiveGeminiAXDriver {
         func attemptMode() -> String {
             usedActivation ? "activated" : "background"
         }
-        var focusGeminiPID: pid_t = 0
-        var focusSnapshot: FocusSnapshot? = nil
-        var loggedRestoreDiagnostic = false
-        func restoreFocusIfGeminiFrontmost(_ label: String) {
-            guard let snapshot = focusSnapshot else {
-                if !loggedRestoreDiagnostic {
-                    loggedRestoreDiagnostic = true
-                    StderrLog.write(
-                        "focus_guard: delete_restore snapshot=nil geminiPID=\(focusGeminiPID) front=\(FocusGuard.shared.frontmostPID() ?? -1)"
-                    )
-                }
-                return
-            }
-            let front = FocusGuard.shared.frontmostPID()
-            guard front == focusGeminiPID else { return }
-            StderrLog.write(
-                "focus_guard: delete_restore trigger label=\(label) prevPID=\(snapshot.previousPID) geminiPID=\(focusGeminiPID)"
-            )
-            FocusGuard.shared.restoreIfGeminiStoleFocus(
-                geminiPID: focusGeminiPID,
-                snapshot: snapshot,
-                label: label
-            )
-        }
-
         let axResult: AXDeleteStageResult = tryWithAXLock(
             op: "deleteConversation",
             timeout: min(remaining(), RuntimeConfig.axLockTimeout()),
@@ -239,83 +197,80 @@ extension LiveGeminiAXDriver {
                 watchMs: deferRestore ? 0 : 800
             ) {
             // Re-verify eligibility strictly under ax-ui.lock (prevents deleting a resumed chat).
-            if shouldProceed?() == false {
+            if !gate.check() {
                 return .skipped
             }
             guard let context = try? requireApp() else {
                 return .failed("app_unavailable")
             }
             // Self-heal any orphaned "Delete this chat?" sheet left behind by a crashed/killed bridge.
-            dismissOrphanedDeleteSheetIfPresent(in: context.window)
-            switch readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) {
-            case .none:
-                return .failed("store_unavailable")
-            case .some(false):
-                return .alreadyDeleted
-            case .some(true):
-                break
+            guard clearOrphanedDeleteSheet(context) else { return .failed("unsafe_baseline") }
+            guard valid(), axSame(context.window, GeminiAX.mainWindow(in: context.application)) else {
+                return .failed("store_or_window_changed")
             }
-            focusGeminiPID = context.app.processIdentifier
-            if deferRestore {
-                if let existing = pendingDeleteBatchFocusSnapshot {
-                    focusSnapshot = existing
-                } else {
-                    let captured = FocusGuard.shared.captureSnapshot(geminiPID: focusGeminiPID)
-                    focusSnapshot = captured
-                    pendingDeleteBatchFocusSnapshot = captured
-                    pendingDeleteBatchGeminiPID = focusGeminiPID
-                }
-            } else {
-                focusSnapshot = FocusGuard.shared.captureSnapshot(geminiPID: focusGeminiPID)
+            if deferRestore, pendingDeleteBatchFocusSnapshot == nil {
+                let pid = context.app.processIdentifier
+                pendingDeleteBatchFocusSnapshot = FocusGuard.shared.captureSnapshot(geminiPID: pid)
+                pendingDeleteBatchGeminiPID = pid
             }
             let search = findConversation(
                 chatUUID,
                 application: context.application,
                 deadline: deadline,
-                requireVisibleRow: true
+                requireVisibleRow: true,
+                anchorWindow: context.window
             )
-            candidateIDs.formUnion(search.candidateIDs)
             if deferRestore, search.sidebarWasCollapsed {
-                pendingDeleteBatchSidebarWasCollapsed = true
+                pendingDeleteBatchWindow = context.window
             }
             var sidebarRestored = false
             let restoreSidebarOnce = {
                 guard !sidebarRestored else { return }
                 sidebarRestored = true
-                self.restoreScroll(application: context.application, search: search)
-                if !deferRestore {
-                    self.restoreSidebarIfNeeded(application: context.application, search: search)
-                }
+                self.restoreDeleteWindow(context.window, context: context, search: search, collapse: !deferRestore)
             }
             defer {
                 restoreSidebarOnce()
             }
             guard let rowButton = search.item else {
-                switch readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) {
-                case .none:
-                    return .failed("store_unavailable")
-                case .some(false):
-                    return .alreadyDeleted
-                case .some(true):
-                    break
+                guard valid(), axSame(context.window, GeminiAX.mainWindow(in: context.application)) else {
+                    return .failed("store_or_window_changed")
                 }
                 if remaining() <= 0 {
                     return .failed("deadline_exceeded")
                 }
+                if search.hitTier == "expand_unconfirmed" { return .failed("expand_unconfirmed") }
                 return .failed("sidebar_row_not_found")
             }
             if remaining() <= 0 {
                 return .failed("deadline_exceeded")
             }
 
+            let identifier: String
+            switch axStringRead(rowButton, "AXIdentifier") {
+            case .ok(let value):
+                identifier = value
+            case .missing, .fault:
+                return .failed("sidebar_row_unreadable")
+            }
+            func begin() -> Bool {
+                guard !attempted, gate.begin() else { return false }
+                attempted = true
+                return true
+            }
+            func rollback() -> Bool {
+                guard attempted else { return false }
+                attempted = false
+                return gate.rollback()
+            }
             var backgroundShowMenu: ShowMenuHandle?
             let menuOutcome = DeleteMenuAttemptCoordinator.run(
                 remaining: remaining,
                 backgroundAttempt: {
                     StderrLog.write("delete_chat_attempt chat=\(chatUUID) mode=background")
                     return self.performDeleteMenuAttempt(
-                        rowButton: rowButton,
-                        application: context.application,
+                        rowButton: rowButton, context: context, identifier: identifier,
+                        target: target, valid: valid, begin: begin, rollback: rollback,
                         menuPollCap: DeleteMenuAttemptCoordinator.backgroundMenuPollTimeout,
                         remaining: remaining,
                         onShowMenuStarted: { backgroundShowMenu = $0 }
@@ -331,18 +286,12 @@ extension LiveGeminiAXDriver {
                             }
                             return .failed("show_menu_in_flight")
                         }
-                        let window = GeminiAX.mainWindow(in: context.application)
-                        self.dismissPendingDeleteUI(
-                            in: window,
-                            menu: nil,
-                            application: context.application,
-                            rowButton: rowButton,
-                            baselineMenus: [],
-                            showMenuTriggered: true
-                        )
                         if remaining() < 0.5 {
                             return .failed("deadline_exceeded_before_menu")
                         }
+                    }
+                    guard valid(), self.deleteSnapshot(context, rowButton, identifier, target, remaining) == .empty else {
+                        return .failed("unsafe_activation")
                     }
                     return self.withTemporaryActivation("deleteConversation.showMenu", settleMs: 60) {
                         defer { restoreSidebarOnce() }
@@ -356,8 +305,8 @@ extension LiveGeminiAXDriver {
                             return .failed("deadline_exceeded_before_menu")
                         }
                         return self.performDeleteMenuAttempt(
-                            rowButton: rowButton,
-                            application: context.application,
+                            rowButton: rowButton, context: context, identifier: identifier,
+                            target: target, valid: valid, begin: begin, rollback: rollback,
                             menuPollCap: DeleteMenuAttemptCoordinator.activationMenuPollTimeout,
                             remaining: remaining
                         )
@@ -374,16 +323,12 @@ extension LiveGeminiAXDriver {
         } ?? .failed("ax_lock_timeout")
 
         switch axResult {
-        case .alreadyDeleted:
-            releaseSession(chatUUID: chatUUID)
-            StderrLog.write("delete_chat chat=\(chatUUID) result=already_deleted ms=\(elapsedMs()) mode=\(attemptMode())")
-            return .alreadyDeleted
         case .skipped:
             StderrLog.write("delete_chat chat=\(chatUUID) result=skipped_resumed ms=\(elapsedMs())")
             return .skipped
         case .failed(let reason):
             StderrLog.write("delete_chat chat=\(chatUUID) result=failed reason=\(reason) ms=\(elapsedMs()) mode=\(attemptMode())")
-            return classifyFailure(reason)
+            if !attempted { return classifyFailure(reason) }
         case .confirmClicked:
             break
         }
@@ -393,7 +338,7 @@ extension LiveGeminiAXDriver {
         sync { ensureWALWatch() }
         let verifyDeadline = CFAbsoluteTimeGetCurrent() + remaining()
         while true {
-            if let exists = sync({ readOnlyChatExists(chatUUID, candidateIDs: candidateIDs) }), !exists {
+            if chatStore.disappeared(target) {
                 releaseSession(chatUUID: chatUUID)
                 sync { cache.clearConversationRefs() }
                 StderrLog.write("delete_chat chat=\(chatUUID) result=ok ms=\(elapsedMs()) mode=\(attemptMode())")
@@ -405,7 +350,7 @@ extension LiveGeminiAXDriver {
             eventMonitor.wait(after: gen, timeout: min(0.15, left), coalesce: 0.02)
         }
         StderrLog.write("delete_chat chat=\(chatUUID) result=db_verify_timeout ms=\(elapsedMs()) mode=\(attemptMode())")
-        return .transientFailure(reason: "db_verify_timeout")
+        return .resultUnknown
     }
 
     final class ShowMenuHandle {
@@ -466,255 +411,90 @@ extension LiveGeminiAXDriver {
     }
 
     private func performDeleteMenuAttempt(
-        rowButton: AXUIElement,
-        application: AXUIElement,
-        menuPollCap: TimeInterval,
-        remaining: () -> TimeInterval,
+        rowButton: AXUIElement, context: AppContext, identifier: String, target: ChatBinding,
+        valid: @escaping () -> Bool, begin: () -> Bool, rollback: () -> Bool, menuPollCap: TimeInterval, remaining: @escaping () -> TimeInterval,
         onShowMenuStarted: ((ShowMenuHandle) -> Void)? = nil
     ) -> DeleteMenuAttemptCoordinator.AttemptOutcome {
-        let showMenuHandle = ShowMenuHandle(maxTimeout: 2.0)
-
-        var pendingWindow: AXUIElement? = GeminiAX.mainWindow(in: application)
-        // Exclude delete-bearing menus from baseline so a late-arriving context menu stays eligible.
-        let baselineMenus = collectDeleteMenus(
-            application: application,
-            window: pendingWindow,
-            rowButton: rowButton
-        ).filter { findDeleteMenuItem(in: $0) == nil }
-        var pendingMenu: AXUIElement?
-        var confirmed = false
-        var showMenuTriggered = false
-        defer {
-            if !confirmed {
-                let window = pendingWindow ?? GeminiAX.mainWindow(in: application)
-                dismissPendingDeleteUI(
-                    in: window,
-                    menu: pendingMenu,
-                    application: application,
-                    rowButton: rowButton,
-                    baselineMenus: baselineMenus,
-                    showMenuTriggered: showMenuTriggered
-                )
+        let handle = ShowMenuHandle()
+        let result = DeleteControlFlow<DeleteNode>.run(snapshot: {
+            self.deleteSnapshot(context, rowButton, identifier, target, remaining, registry: valid)
+        }, cancellationSnapshot: {
+            self.deleteSnapshot(context, rowButton, identifier, target, remaining)
+        }, show: {
+            onShowMenuStarted?(handle)
+            DispatchQueue.global(qos: .userInitiated).async {
+                AXUIElementSetMessagingTimeout(rowButton, 2)
+                handle.finish(with: AXUIElementPerformAction(rowButton, kAXShowMenuAction as CFString))
             }
+        }, wait: { cap, check in
+            _ = self.waitUntil(min(cap, remaining()), intervalUs: 25_000, check)
+        }, valid: valid, begin: begin, rollback: rollback, press: { axPress($0.element) == .success },
+        cancel: { _ = axCancel($0.element) }, menuTimeout: menuPollCap)
+        if case .menuNotFound = result {
+            handle.wait(timeout: min(0.5, remaining()))
+            return .menuNotFound(handle.axError.rawValue)
         }
-        let rowFrame = axFrame(rowButton)
-
-        showMenuTriggered = true
-        onShowMenuStarted?(showMenuHandle)
-        DispatchQueue.global(qos: .userInitiated).async {
-            AXUIElementSetMessagingTimeout(rowButton, 2.0)
-            let err = AXUIElementPerformAction(rowButton, kAXShowMenuAction as CFString)
-            showMenuHandle.finish(with: err)
-        }
-
-        var foundMenu: AXUIElement?
-        var foundDeleteItem: AXUIElement?
-        let menuWait = min(menuPollCap, remaining())
-        var menuAppeared = false
-        if menuWait > 0 {
-            menuAppeared = waitUntil(menuWait, intervalUs: 25_000) {
-                let menus = self.collectDeleteMenus(
-                    application: application,
-                    window: pendingWindow,
-                    rowButton: rowButton,
-                    excluding: baselineMenus,
-                    near: rowFrame
-                )
-                for menu in menus {
-                    if let match = self.findDeleteMenuItem(in: menu) {
-                        foundMenu = menu
-                        foundDeleteItem = match
-                        pendingMenu = menu
-                        return true
-                    }
-                    if foundMenu == nil {
-                        foundMenu = menu
-                        pendingMenu = menu
-                    }
-                }
-                return false
-            }
-        }
-
-        guard menuAppeared, let deleteItem = foundDeleteItem else {
-            pendingMenu = foundMenu ?? pendingMenu
-            showMenuHandle.wait(timeout: min(0.5, remaining()))
-            return .menuNotFound(showMenuHandle.axError.rawValue)
-        }
-
-        if remaining() <= 0 {
-            return .failed("deadline_exceeded_before_delete_item")
-        }
-        let pressDeleteError = axPress(deleteItem)
-        showMenuHandle.wait(timeout: min(1.0, remaining()))
-
-        var confirmButton: AXUIElement?
-        let sheetWait = min(2.5, remaining())
-        var sheetAppeared = false
-        if sheetWait > 0 {
-            sheetAppeared = waitUntil(sheetWait, intervalUs: 30_000) {
-                let window = GeminiAX.mainWindow(in: application)
-                if let window {
-                    pendingWindow = window
-                }
-                confirmButton = self.findDeleteConfirmButton(in: window, application: application)
-                return confirmButton != nil
-            }
-        }
-
-        guard sheetAppeared, let confirm = confirmButton else {
-            if remaining() <= 0 {
-                return .failed("deadline_exceeded_before_confirm_sheet")
-            }
-            return .failed("confirm_sheet_not_found(menuPress=\(pressDeleteError.rawValue))")
-        }
-
-        if remaining() <= 0 {
-            return .failed("deadline_exceeded_before_confirm")
-        }
-        let confirmError = axPress(confirm)
-        if confirmError != .success {
-            return .failed("confirm_press_failed(ax=\(confirmError.rawValue))")
-        }
-        confirmed = true
-        return .confirmClicked
+        return result
     }
 
-    private func readOnlyChatExists(_ chatUUID: String, candidateIDs: Set<String> = []) -> Bool? {
-        var ids = candidateIDs
-        ids.insert(chatUUID)
-        ids.formUnion(SidebarLocate.seedCandidateIDs(chatUUID))
-        do {
-            return try chatStore.withReader { try $0.chatExists(matching: ids) }
-        } catch {
-            return nil
-        }
+    private struct DeleteNode: Equatable {
+        let element: AXUIElement
+        init(_ element: AXUIElement) { self.element = element }
+        static func == (lhs: Self, rhs: Self) -> Bool { axSame(lhs.element, rhs.element) }
     }
 
-    private func deleteQuickString(_ element: AXUIElement, _ name: String) -> String {
-        AXUIElementSetMessagingTimeout(element, 0.3)
-        var value: AnyObject?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return "" }
-        return value as? String ?? ""
+    private func deleteChildren(_ node: AXUIElement, _ key: String) -> [DeleteNode]? {
+        let result = axAttrStatus(node, key)
+        if result.error == .attributeUnsupported || result.error == .noValue { return [] }
+        return (result.value as? [AXUIElement])?.map(DeleteNode.init)
     }
 
-    private func collectDeleteContextMenus(
-        _ element: AXUIElement,
-        depth: Int,
-        maxDepth: Int = 10,
-        remainingNodes: inout Int,
-        into menus: inout [AXUIElement]
-    ) {
-        if depth > maxDepth || remainingNodes <= 0 { return }
-        remainingNodes -= 1
-        let role = deleteQuickString(element, kAXRoleAttribute)
-        if role == "AXMenu" {
-            if let frame = axFrame(element), frame.width > 1, frame.height > 1 {
-                menus.append(element)
+    private func deleteWindowConsistent(_ node: AXUIElement, _ window: AXUIElement) -> Bool {
+        let attr = axAttrStatus(node, kAXWindowAttribute)
+        if let value = attr.value { return CFGetTypeID(value) == AXUIElementGetTypeID() && CFEqual(value, window) }
+        return attr.error == .attributeUnsupported || attr.error == .noValue
+    }
+
+    private func deleteSnapshot(_ context: AppContext, _ row: AXUIElement, _ identifier: String,
+                                _ target: ChatBinding, _ remaining: @escaping () -> TimeInterval,
+                                registry: @escaping () -> Bool = { true }) -> DeleteControlFlow<DeleteNode>? {
+        let window = context.window
+        guard let uuid = target.uuid else { return nil }
+        let tree = DeleteTree(window: DeleteNode(window), role: {
+            guard remaining() > 0 else { return "" }
+            return axString($0.element, kAXRoleAttribute)
+        }, parent: { axParent($0.element).map(DeleteNode.init) },
+        windowConsistent: { self.deleteWindowConsistent($0.element, window) },
+        identifier: { axString($0.element, "AXIdentifier") },
+        title: { axString($0.element, kAXTitleAttribute) },
+        description: { axString($0.element, kAXDescriptionAttribute) },
+        identifierRead: { axStringRead($0.element, "AXIdentifier") },
+        titleRead: { axStringRead($0.element, kAXTitleAttribute) },
+        descriptionRead: { axStringRead($0.element, kAXDescriptionAttribute) },
+        children: { self.deleteChildren($0.element, kAXChildrenAttribute) },
+        sheets: {
+            guard let subrole = axStringReadValue(axStringRead($0.element, kAXSubroleAttribute)),
+                  !["AXDialog", "AXSystemDialog"].contains(subrole) else { return nil }
+            return self.deleteChildren($0.element, "AXSheets")
+        }, enabled: { axBool($0.element, kAXEnabledAttribute) == true && axIsLiveElement($0.element, requireVisibleFrame: true) },
+        titleMatches: { self.deleteConfirmSheetTitleMatches($0.element) })
+        func rowPreflight() -> Bool {
+            guard !context.app.isTerminated, remaining() > 0, axIsLiveElement(row, requireVisibleFrame: true),
+                  let frame = axFrame(row), let bounds = axFrame(window), bounds.intersects(frame) else { return false }
+            if let scroll = sidebarScrollArea(window) {
+                guard let viewport = axFrame(scroll), viewport.intersects(frame) else { return false }
             }
-            return
+            guard case let .ok(current) = axStringRead(row, "AXIdentifier"), current == identifier else { return false }
+            return axSame(window, GeminiAX.mainWindow(in: context.application))
         }
-        if role == "AXMenuBar" { return }
-        for child in axChildren(element) {
-            if remainingNodes <= 0 { break }
-            collectDeleteContextMenus(
-                child,
-                depth: depth + 1,
-                maxDepth: maxDepth,
-                remainingNodes: &remainingNodes,
-                into: &menus
-            )
+        func rowPinned() -> Bool {
+            guard !context.app.isTerminated, remaining() > 0, axIsLiveElement(row, requireVisibleFrame: true),
+                  let frame = axFrame(row), let bounds = axFrame(window), bounds.intersects(frame) else { return false }
+            guard case let .ok(current) = axStringRead(row, "AXIdentifier"), current == identifier else { return false }
+            return axSame(window, GeminiAX.mainWindow(in: context.application)) && remaining() > 0
         }
-    }
-
-    /// Collects visible context menus under the row button, its parent, window, and application,
-    /// keeping only menus that appeared after `baseline` and sorting by closeness to `rowFrame`.
-    private func collectDeleteMenus(
-        application: AXUIElement,
-        window: AXUIElement?,
-        rowButton: AXUIElement? = nil,
-        excluding baseline: [AXUIElement] = [],
-        near rowFrame: CGRect? = nil
-    ) -> [AXUIElement] {
-        var all: [AXUIElement] = []
-        if let rowButton {
-            var rowBudget = 80
-            collectDeleteContextMenus(rowButton, depth: 0, maxDepth: 6, remainingNodes: &rowBudget, into: &all)
-            if let parent = axParent(rowButton) {
-                var parentBudget = 80
-                collectDeleteContextMenus(parent, depth: 0, maxDepth: 6, remainingNodes: &parentBudget, into: &all)
-            }
-        }
-        if let window {
-            var windowBudget = 300
-            collectDeleteContextMenus(window, depth: 0, maxDepth: 10, remainingNodes: &windowBudget, into: &all)
-        }
-        var appBudget = 300
-        collectDeleteContextMenus(application, depth: 0, maxDepth: 10, remainingNodes: &appBudget, into: &all)
-        var unique: [AXUIElement] = []
-        for menu in all where !unique.contains(where: { axSame($0, menu) }) {
-            unique.append(menu)
-        }
-        let candidates = unique.filter { menu in
-            !baseline.contains(where: { axSame($0, menu) })
-        }
-        guard let rowFrame else { return candidates }
-        return candidates.sorted { lhs, rhs in
-            let lhsY = axFrame(lhs)?.midY ?? .greatestFiniteMagnitude
-            let rhsY = axFrame(rhs)?.midY ?? .greatestFiniteMagnitude
-            return abs(lhsY - rowFrame.midY) < abs(rhsY - rowFrame.midY)
-        }
-    }
-
-    private func collectDeleteMenuItems(_ element: AXUIElement, depth: Int, into items: inout [AXUIElement]) {
-        if depth > 6 { return }
-        if deleteQuickString(element, kAXRoleAttribute) == "AXMenuItem" {
-            items.append(element)
-        }
-        for child in axChildren(element) {
-            collectDeleteMenuItems(child, depth: depth + 1, into: &items)
-        }
-    }
-
-    private func findDeleteMenuItem(in menu: AXUIElement) -> AXUIElement? {
-        var items: [AXUIElement] = []
-        collectDeleteMenuItems(menu, depth: 0, into: &items)
-        return items.first { item in
-            GeminiUICatalog.isDeleteMenuItem(
-                identifier: deleteQuickString(item, "AXIdentifier"),
-                title: deleteQuickString(item, kAXTitleAttribute),
-                description: deleteQuickString(item, kAXDescriptionAttribute)
-            )
-        }
-    }
-
-    private func collectDeleteSheets(
-        in root: AXUIElement,
-        includeDialogs: Bool = false,
-        into sheets: inout [AXUIElement]
-    ) {
-        if includeDialogs {
-            let role = axString(root, kAXRoleAttribute)
-            let subrole = axString(root, kAXSubroleAttribute)
-            if (role == "AXSheet" || role == "AXDialog" || subrole == "AXDialog" || subrole == "AXSystemDialog")
-                && !sheets.contains(where: { axSame($0, root) }) {
-                sheets.append(root)
-            }
-        }
-        if let rawSheets = axAttr(root, "AXSheets") as? [AXUIElement] {
-            for sheet in rawSheets where !sheets.contains(where: { axSame($0, sheet) }) {
-                sheets.append(sheet)
-            }
-        }
-        var found: [AXUIElement] = []
-        axFindAll(root, maxDepth: 6, where: { element in
-            let role = axString(element, kAXRoleAttribute)
-            if role == "AXSheet" { return true }
-            return includeDialogs && role == "AXDialog"
-        }, into: &found)
-        for sheet in found where !sheets.contains(where: { axSame($0, sheet) }) {
-            sheets.append(sheet)
-        }
+        return tree.snapshot(root: DeleteNode(context.application), row: DeleteNode(row), uuid: uuid, aliases: target.aliases,
+            preflight: rowPreflight, registry: registry, pin: rowPinned)
     }
 
     func deleteConfirmSheetTitleMatches(_ sheet: AXUIElement) -> Bool {
@@ -730,221 +510,6 @@ extension LiveGeminiAXDriver {
                 axString(textEl, kAXDescriptionAttribute),
             ]
             return candidates.contains(where: GeminiUICatalog.isDeleteConfirmSheetTitle)
-        }
-    }
-
-    private func findDeleteConfirmSheet(in window: AXUIElement?, application: AXUIElement? = nil) -> AXUIElement? {
-        if let window {
-            var sheets: [AXUIElement] = []
-            collectDeleteSheets(in: window, includeDialogs: false, into: &sheets)
-            for sheet in sheets {
-                if let frame = axFrame(sheet), frame.width <= 1 || frame.height <= 1 { continue }
-                if deleteConfirmSheetTitleMatches(sheet) {
-                    return sheet
-                }
-            }
-        }
-        if let application {
-            let appWindows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
-            var fallbackCandidates: [AXUIElement] = []
-            for appWindow in appWindows {
-                collectDeleteSheets(in: appWindow, includeDialogs: true, into: &fallbackCandidates)
-            }
-            for candidate in fallbackCandidates {
-                if let frame = axFrame(candidate), frame.width <= 1 || frame.height <= 1 { continue }
-                if deleteConfirmSheetTitleMatches(candidate) {
-                    return candidate
-                }
-            }
-        }
-        return nil
-    }
-
-    private func findDeleteConfirmButton(in window: AXUIElement?, application: AXUIElement? = nil) -> AXUIElement? {
-        guard let sheet = findDeleteConfirmSheet(in: window, application: application) else { return nil }
-        var buttons: [AXUIElement] = []
-        axFindAll(sheet, maxDepth: 8, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
-        return buttons.first(where: { button in
-            GeminiUICatalog.isDeleteConfirmButton(
-                identifier: axString(button, "AXIdentifier"),
-                title: axString(button, kAXTitleAttribute),
-                description: axString(button, kAXDescriptionAttribute)
-            )
-        })
-    }
-
-    private func applicationRoot(from element: AXUIElement) -> AXUIElement? {
-        var current = element
-        for _ in 0..<6 {
-            guard let parent = axParent(current) else { return nil }
-            if axString(parent, kAXRoleAttribute) == "AXApplication" {
-                return parent
-            }
-            current = parent
-        }
-        return nil
-    }
-
-    private func collectVisibleDeleteMenus(
-        window: AXUIElement?,
-        application: AXUIElement?,
-        rowButton: AXUIElement? = nil
-    ) -> [AXUIElement] {
-        var all: [AXUIElement] = []
-        if let rowButton {
-            var rowBudget = 80
-            collectDeleteContextMenus(rowButton, depth: 0, maxDepth: 6, remainingNodes: &rowBudget, into: &all)
-            if let parent = axParent(rowButton) {
-                var parentBudget = 80
-                collectDeleteContextMenus(parent, depth: 0, maxDepth: 6, remainingNodes: &parentBudget, into: &all)
-            }
-        }
-        if let window {
-            var windowBudget = 300
-            collectDeleteContextMenus(window, depth: 0, maxDepth: 10, remainingNodes: &windowBudget, into: &all)
-        }
-        if let application {
-            var appBudget = 300
-            collectDeleteContextMenus(application, depth: 0, maxDepth: 10, remainingNodes: &appBudget, into: &all)
-        }
-        var unique: [AXUIElement] = []
-        for menu in all where !unique.contains(where: { axSame($0, menu) }) {
-            unique.append(menu)
-        }
-        return unique
-    }
-
-    private func collectDeleteConfirmSheets(
-        window: AXUIElement?,
-        application: AXUIElement?
-    ) -> [AXUIElement] {
-        var roots: [AXUIElement] = []
-        if let window {
-            roots.append(window)
-        }
-        if let application {
-            let appWindows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
-            for appWindow in appWindows where !roots.contains(where: { axSame($0, appWindow) }) {
-                roots.append(appWindow)
-            }
-            if !roots.contains(where: { axSame($0, application) }) {
-                roots.append(application)
-            }
-        }
-        var sheets: [AXUIElement] = []
-        for root in roots {
-            collectDeleteSheets(in: root, includeDialogs: true, into: &sheets)
-        }
-        return sheets.filter { sheet in
-            if let frame = axFrame(sheet), frame.width <= 1 || frame.height <= 1 { return false }
-            return deleteConfirmSheetTitleMatches(sheet)
-        }
-    }
-
-    private func cancelDeleteConfirmSheet(_ sheet: AXUIElement) {
-        var buttons: [AXUIElement] = []
-        axFindAll(sheet, maxDepth: 8, where: { element in
-            axString(element, kAXRoleAttribute) == "AXButton"
-        }, into: &buttons)
-        if let cancel = buttons.first(where: { button in
-            GeminiUICatalog.isDeleteCancelButton(
-                identifier: axString(button, "AXIdentifier"),
-                title: axString(button, kAXTitleAttribute),
-                description: axString(button, kAXDescriptionAttribute)
-            )
-        }), axPress(cancel) == .success {
-            return
-        }
-        _ = axCancel(sheet)
-    }
-
-    /// Best-effort cleanup after a failed or timed-out delete attempt: cancel any pending,
-    /// newly appeared, or delete-bearing context menu, cancel any residual delete confirmation
-    /// sheet (Cancel button first, then `axCancel`), then re-check the AX tree and warn on
-    /// stderr only if modal UI is still present.
-    func dismissPendingDeleteUI(
-        in window: AXUIElement?,
-        menu: AXUIElement?,
-        application: AXUIElement? = nil,
-        rowButton: AXUIElement? = nil,
-        baselineMenus: [AXUIElement] = [],
-        showMenuTriggered: Bool = false
-    ) {
-        let app = application ?? window.flatMap { applicationRoot(from: $0) }
-
-        func remainingModalUI() -> (menus: [AXUIElement], sheets: [AXUIElement]) {
-            let menus = collectVisibleDeleteMenus(window: window, application: app, rowButton: rowButton).filter { candidate in
-                !baselineMenus.contains(where: { axSame($0, candidate) })
-                    || findDeleteMenuItem(in: candidate) != nil
-            }
-            let sheets = collectDeleteConfirmSheets(window: window, application: app)
-            return (menus, sheets)
-        }
-
-        func cancelVisibleModalUI() -> (menus: [AXUIElement], sheets: [AXUIElement]) {
-            var menuCandidates: [AXUIElement] = []
-            if let menu {
-                menuCandidates.append(menu)
-            }
-            menuCandidates.append(contentsOf: collectVisibleDeleteMenus(window: window, application: app, rowButton: rowButton))
-            var uniqueMenus: [AXUIElement] = []
-            for candidate in menuCandidates where !uniqueMenus.contains(where: { axSame($0, candidate) }) {
-                uniqueMenus.append(candidate)
-            }
-            let menusToCancel = uniqueMenus.filter { candidate in
-                let isFresh = !baselineMenus.contains(where: { axSame($0, candidate) })
-                return isFresh || findDeleteMenuItem(in: candidate) != nil
-            }
-            for candidate in menusToCancel {
-                _ = axCancel(candidate)
-            }
-
-            for sheet in collectDeleteConfirmSheets(window: window, application: app) {
-                cancelDeleteConfirmSheet(sheet)
-            }
-            return remainingModalUI()
-        }
-
-        // AXShowMenu can return (e.g. -25204) while the menu still lands in the AX tree tens of
-        // milliseconds later. When it was triggered, keep a short grace window that rescans and
-        // cancels any late-arriving menu or delete confirmation sheet before giving up.
-        let graceWindow: TimeInterval = showMenuTriggered ? 0.35 : 0
-        let graceDeadline = CFAbsoluteTimeGetCurrent() + graceWindow
-        var leftover = cancelVisibleModalUI()
-        var cleanupRounds = 0
-        while true {
-            if !leftover.menus.isEmpty || !leftover.sheets.isEmpty {
-                _ = waitUntil(0.4, intervalUs: 30_000) {
-                    leftover = remainingModalUI()
-                    return leftover.menus.isEmpty && leftover.sheets.isEmpty
-                }
-                if !leftover.menus.isEmpty || !leftover.sheets.isEmpty {
-                    cleanupRounds += 1
-                    if showMenuTriggered, cleanupRounds < 2, CFAbsoluteTimeGetCurrent() < graceDeadline {
-                        leftover = cancelVisibleModalUI()
-                        continue
-                    }
-                    break
-                }
-            }
-
-            let left = graceDeadline - CFAbsoluteTimeGetCurrent()
-            if !showMenuTriggered || left <= 0 {
-                break
-            }
-            _ = waitUntil(min(0.05, left), intervalUs: 50_000) {
-                leftover = remainingModalUI()
-                return !leftover.menus.isEmpty || !leftover.sheets.isEmpty
-            }
-            if leftover.menus.isEmpty && leftover.sheets.isEmpty {
-                continue
-            }
-            leftover = cancelVisibleModalUI()
-        }
-        if !leftover.menus.isEmpty || !leftover.sheets.isEmpty {
-            StderrLog.write(
-                "delete_chat: residual modal UI after cleanup sheets=\(leftover.sheets.count) menus=\(leftover.menus.count)"
-            )
         }
     }
 }

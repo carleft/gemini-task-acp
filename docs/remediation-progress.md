@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前状态：P0.1–P0.4 已全部完成并通过 Pro 审查（0 P0 / 0 P1），已按用户要求暂停。** 评审基线为 `0099afb`（v0.5.1），整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` `0a46743`）。P0.5–P0.8 设计方案已备齐于 `/tmp/t3-orch/p0-remediation/P0.{5,6,7,8}-plan.md`，待确认恢复后继续推进并在 P0 完成后交由 `codex/gpt-6.3-astra` 整体 review。
+**当前批次为 P0.6 发送、取消与停止。** P0.1–P0.5 已通过逐批审查。整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` 的 `0a46743`）。完成 P0.6–P0.8 和 P0 整体审查后暂停。下方历史交接仅反映当时状态。
 
 ## 接手说明
 
@@ -22,8 +22,8 @@
 | P0.2 | 文件归属与隐私 | L8.2、L8.5–7 | 已完成（Pro 复审通过：0 P0 / 0 P1 / 0 P2） |
 | P0.3 | 聊天与账号归属 | L8.3 | 已完成（Pro 复审通过：0 P0 / 0 P1 / 2 P2） |
 | P0.4 | 授权与二次弹窗 | L8.4–5 | 已完成（Pro 复审通过：0 P0 / 0 P1 / 0 P2） |
-| P0.5 | 删除与恢复竞争 | L8.3–5、L8.7 | 待开始 |
-| P0.6 | 发送、取消与停止 | L8.4–5 | 待开始 |
+| P0.5 | 删除与恢复竞争 | L8.3–5、L8.7 | 已完成（Pro 定向终验通过） |
+| P0.6 | 发送、取消与停止 | L8.4–5 | 实施中 |
 | P0.7 | 附件与剪贴板 | L8.4–6 | 待开始 |
 | P0.8 | 失败与部分结果 | L8.2–5 | 待开始 |
 | P1.1 | 恢复与交付 | L5、L8.3–5 | 待开始 |
@@ -49,33 +49,36 @@
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
 
+- **P0.5 删除与恢复竞争 · 2026-12-31**　固定窗口与本地 UUID，按关联组租约和数据库快照校验删除资格。显式年龄覆盖已关闭及待删记录。第一击前持久化尝试，明确未点击才条件回滚，结果不明时保留证据并禁止重复删除。恢复须核验原绑定。删除定位跳过无法证明窗口归属的全局搜索与菜单。
+- **验证**　恢复第二轮实施中丢失的回归测试和清理保护后，三项守卫、39/39 单元套件和 ACP mock 通过。Pro 最后 21 个离线用例通过，正常路径两击各一次，确认前新增活跃关联时确认零次。未验证真实宿主的窗口层级、焦点和落库延迟。未决记录可能需人工核实，旧二进制不识别尝试标记，避免混跑。重启留到 P0 收尾。
+
 - **P0.3 审查修复 · 2026-12-30**　修复 Pro 补审的 F1–F10（含轻量 F11）：`PersistentChatStore.withReaderWithGeneration` 修复 `NSLock` 双解与无锁清 `reader`，`initialPath` 在打开前赋值避免瞬时 `SQLITE_BUSY` 误报 `storeChanged`；`ChatStoreSidebarQuery.resolveUniqueMatch` 改为首个非空层级即返回、拒绝歧义回落；`f19`/`f19.f1`/`f13`/`f24` 透传 `maxNestedFields` 与 `truncated` 并在截断时丢弃残缺卡片；`FolderAuthResolver`/`ModelCatalog` 优先显式 `alias` 且 `alias == nil` 不再合并多账号书签；新聊天超时检查改为新鲜 `+0.35s` deadline；`readLatestAssistantSnapshot`/`latestModelName` 改用单快照与代次缓存，图片索引透传 `expectedStorePath` 并在解码后复核代次；`.noNewRow` 保留 `controlPlaneTruncated`、已停止+截断放行收敛、完成+截断显式报错；`unparsedConsentAfterLastCard` 遇后续有效卡重置，`decodeF13Consent=false` 仍清旧 `f24`；补齐回归单测。经 Pro 复审 PASS（0 P0 / 0 P1 / 2 P2 / 1 P3，记于 `P0.3-rereview.md`，待后续批次或 Astra 终审顺带收口）。
 - **验证**　三项静态守卫通过；`make test` 38/38 + ACP mock 通过。
-- **交接**　按用户要求暂停于 P0.4 之后；恢复后按 `P0.5-plan.md` → `P0.8-plan.md` 实施，全部 P0 完成后由 `codex/gpt-6.3-astra` 整体 review。
+- **历史交接**　按用户要求暂停于 P0.4 之后；恢复后按 `P0.5-plan.md` → `P0.8-plan.md` 实施，全部 P0 完成后由 `codex/gpt-6.3-astra` 整体 review。
 
 - **P0.2 审查修复 · 2026-12-30**　修复 Pro 补审的 5 P1 / 4 P2 及轻量 P3：归一化 `PromptInputImageStore.baseDirectory` 与 `cleanup`；`AXProcessLock.inspectStatus()` 将 `ENOTDIR`/符号链接报为 `"error"`；修复 `SecureFileSupport`/`AXProcessLock` 在 `fstat` 成功后返回残留 `errno` 的缺陷（统一 `EINVAL`）；`setup-t3.js`/`uninstall-t3.js` 补齐 `O_NONBLOCK` 并在 `readFileSync(fd)` 前校验 `fst.isFile()`/`fst.uid`/大小；`ModelPickerCache.loadRawEntry` 启用 `requireSingleLink: true`；`TurnTrace.begin` 先校验 `lastDir`/`last-trace.jsonl` 再创建归档，失败清理零字节文件并归一化 `TRACE_DIR`；`BridgeLogStore.rotateIfNeededLocked` 校验属主与单链接；修正 3 个空转测试并补齐 `TurnTrace`/媒体/AX/npm `0600` 备份与符号链接回归。经 Pro 复审 PASS（0 P0 / 0 P1 / 0 P2，3 项非阻塞 P3 记于 `P0.2-rereview.md`）。
 - **验证**　三项静态守卫通过；`node --test scripts/test_setup_t3.mjs scripts/test_uninstall_t3.mjs` 78/78 通过；`make test` 38/38 + ACP mock 通过。
-- **交接**　下一步修复 P0.3 的 Pro 补审项（3 P0 / 4 P1 / 3 P2）并复审。
+- **历史交接**　下一步修复 P0.3 的 Pro 补审项（3 P0 / 4 P1 / 3 P2）并复审。
 
 - **P0.4 · 2026-12-30**　根因：单次授权可落入长期允许；卡片匹配允许模糊/重复命令丢行与 `/tmp/A B` 误匹配 `/tmp/A`；二次弹窗缺少目标核对且 `.cannotComplete` 可高频重试、取消检查早于查找；`axErr=-25204` 可重试 12 次且活动高水位初始为 `0`；`A -> nil/B -> A` 闪断可重复询问与点击；`turnLog` 写入原始 `approval.dedupKey`。修复：拆分 `expandedScopeAllowLabels`（含锁前与 `allowLabel == nil` 阻断）；保留反引号与 `warningText`；保持命令前导缩进、收紧 `folderTarget`/词边界与 pre-label 排除；提取 `SecondaryDialogRunner`（单次按键上限、动作前取消复核、空文本返回 `.unexpectedDialogUntouched`）；`.uncertain` 零重试并记录初始活动计数；`AttemptedApprovalRecord` 覆盖 `A -> nil/B -> A`；移除原始 `dedupKey` 日志。同步更新 `docs/gemini-ui-catalog.md`。
 - **维护成本**　授权范围、卡片匹配、二次弹窗与点击台账边界清晰；删除死分支并保留 `pressDecisionSheet` 兼容命名。经 Pro 两轮审查，0 P0 / 0 P1 / 0 P2 遗留（3 项非阻塞 P3 记于 `P0.4-rereview.md`）。
 - **验证**　三项静态守卫通过；`make test` 38/38 + ACP mock 通过（16.54s，含 `TimeoutDiagnostics` 与 `AXSelfHeal` ~0.26s）。未执行实机与 `make restart`（待本轮收尾统一执行）。
-- **交接**　下一步依次修复 P0.2 与 P0.3 的 Pro 补审项并复审。
+- **历史交接**　下一步依次修复 P0.2 与 P0.3 的 Pro 补审项并复审。
 
 - **P0.3 · 2026-12-30**　根因：多库账号不明时按名称猜选；`PersistentChatStore` 缓存路径且重试可跨库；新聊天超时回退选歧义候选；侧栏单查与批查优先级不一致；`ConversationImageIndex` 两次取 reader 跨快照混合；重复 `sessionId` 单查取首条；授权卡原地更新被末项选错、未知 `f13`/`f24` 未清旧卡、控制面截断未上报、`heldOrPending` 致命错误可携带旧授权。修复：`AccountResolver` 多库无别名 fail-closed，协同 P0.2 在别名为空时跳过删盘缓存；`PersistentChatStore` 默认实时解析、`expectedPath` 校验与 `withReadSnapshot` 单快照事务；`TurnBaseline`/`GeminiStoreSnapshot` 固定 `storePath`；`ChatStoreSidebarQuery` 统一 `resolveUniqueMatch`；`NewChatBindingSupport` 去除歧义回退；`SessionStore` 隔离重复 `sessionId`；`deduplicatedActionCards` 移至末尾、非空未解析 `f13`/`f24` 清旧卡、`parseNested` 与树/块上限上报 `controlPlaneTruncated`、`heldOrPending` 在致命错误清空 `approval`。同步更新 `docs/gemini-db-schema.md`。
 - **维护成本**　统一账号、侧栏、新聊天、会话 ID、卡片去重和快照一致性规则。改动 41 个既有文件（+1160/-339 行），覆盖 Core/Storage/Driver/ACP、10 组测试与数据库手册。
 - **验证**　三项静态守卫通过；`make test` 38/38 + ACP mock 通过（~16.6s）。未执行实机与 `make restart`。
-- **交接**　下一步实施 P0.4（授权与二次弹窗）；`armBaseline` 失败中止留待 P0.6，部分结果掩盖失败留待 P0.8。
+- **历史交接**　下一步实施 P0.4（授权与二次弹窗）；`armBaseline` 失败中止留待 P0.6，部分结果掩盖失败留待 P0.8。
 
 - **P0.2 · 2026-12-30**　根因：单文件 `GEMINI_TASK_ACP_LOG` 会将 `turns/`、`traces/`、`bridge.log` 重定向至共享目录；既有目录权限被强制收紧为 `0700`；日志/追踪/媒体/缓存清理及 `ax-ui.lock`/`gc.lock` 缺少属主、单链接和命名校验；`bugreport` 可打包外部日志并静默覆盖已有 `.zip`；JS 备份未保证 `0600` 排他创建。修复：新增 `Support/SecureFileSupport.swift` 统一归属与排他发布原语；解耦单文件日志覆盖；保护既有目录权限（缺失仍建 `0700`，拒绝组/其他可写目录）；`DocumentArtifactStore`/`GeneratedImageMediaStore` 动态跟随 `HOME`/`STATE_DIR` 并做内容哈希校验；`ModelPickerCache` 按版本与账号失效且拒绝目录/链接；`bugreport` 过滤受管归档并排他写出 `.zip`；JS `setup-accessibility`/`setup-t3`/`uninstall-t3` 拒绝链接/可写目录并用 `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` 创建备份。
 - **维护成本**　新增 `SecureFileSupport.swift` 供 6 层复用，未新增配置开关或持久化格式。改动 20 个既有文件（+909/-424 行），新增 `SecureFileSupport.swift` 与 `P0FileOwnershipRegressionTests.swift`（15 项回归）。
 - **验证**　三项静态守卫通过（DAG 134 文件、设计 135 文件、测试 38 组 42 文件 0 违规）；11 组定向单测通过；`node --test scripts/test_setup_t3.mjs scripts/test_uninstall_t3.mjs` 74/74 通过；`make test` 38/38 + ACP mock 通过（16.64s）。未执行实机与 `make restart`。
-- **交接**　P0.3 将同步收紧 `invalidatePickerCache` 在 `accountAlias` 为空时不再删盘；`setup-t3.js`/`uninstall-t3.js` 的 `0600` 备份与符号链接用例及 `fst.isFile()` 校验顺序记入 P0 汇总复核前检查项。下一步实施 P0.3（聊天与账号归属）。
+- **历史交接**　P0.3 将同步收紧 `invalidatePickerCache` 在 `accountAlias` 为空时不再删盘；`setup-t3.js`/`uninstall-t3.js` 的 `0600` 备份与符号链接用例及 `fst.isFile()` 校验顺序记入 P0 汇总复核前检查项。下一步实施 P0.3（聊天与账号归属）。
 
 - **P0.1 · 2026-12-30**　根因：`TimeoutDiagnosticsTests` L2441 直连 `LiveGeminiAXDriver().submit(...)`；`Tests/main.swift`、`scripts/ci.sh`、`scripts/test_acp_mock.py` 沙盒隔离不全且缺少 `atexit` 清理；5 个测试漏注册、1 个重复注册。修复：在 `GeminiAXDriver.submit` 新增无状态 `performSubmit:` 注入点并改写快照清理单测为零外部调用断言；补齐沙盒环境变量与 `atexit` 清理（保持 `T3CODE_HOME` 与 `LOG`/`LOG_DIR`/`TRACE_DIR` 未设置以兼容覆盖测试）；补齐 5 个漏跑用例、去除重复调用，并新增 `scripts/check_test_guards.py` 接入 `Makefile` `check-guards`。
 - **维护成本**　消除手工漏跑与重复注册盲区，未新增生产持久化状态或额外配置开关。改动 9 个既有文件（+274/-40 行）并新增 `scripts/check_test_guards.py`。
 - **验证**　`check_architecture_dag.py`、`check_design_guards.py`、`check_test_guards.py`（37 组 0 违规）全部通过；`make test-suite SUITE=TimeoutDiagnostics,SetupConfigAndDoctor,TurnPipeline,ToolCallImage`（4/37）通过；`TMPDIR` 探针验证 `--list`/正常/错误退出后零残留；脏环境变量下 `test_acp_mock.py` 通过；`make test` 全量 37/37 组单测 + ACP mock 通过（16.57s）。未执行实机与 `make restart`（待 P0 全部完成后统一执行）。
-- **交接**　下一步实施 P0.2（文件归属与隐私）。
+- **历史交接**　下一步实施 P0.2（文件归属与隐私）。
 
 - **批次与日期**　根因、反例、解决方案和影响文件。
 - **维护成本**　消除的重复、必要的新复杂度、文件及行数增减。

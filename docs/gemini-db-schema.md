@@ -304,6 +304,8 @@ No views and no triggers exist.
 | `Z_TRANSACTIONSTRING_UNIQUE_NAME` | `ATRANSACTIONSTRING` | UNIQUE (`ZNAME` COLLATE BINARY ASC) |
 
 ### 2.7 ID model: ZCHATUUID vs ZROBINCONVERSATIONID
+Deletion and closed-session recovery use a stricter rule than sidebar ranking. Within a read snapshot, query both columns for each bare and `c_` form, including placeholders, then repeat for the matched row’s Robin ID. Require a single physical row with matching local UUID throughout. Robin-only matches and collisions are unverifiable. To prove disappearance, check the entire saved alias set against both columns within one read transaction, even after the original UUID vanishes. Combining separate empty snapshots can miss a row whose identifier changed. Driver polling, GC finalization and restart recovery share this check. Compare the store instance, path, open generation and file identity during each operation. Recovery also requires the original persisted device and inode.
+
 
 | Relationship | Rows | Share | Notes |
 | --- | --- | --- | --- |

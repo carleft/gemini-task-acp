@@ -870,7 +870,8 @@ enum GeminiUICatalog {
         let cleanDesc = stripUnicodeBidiFormatting(description).trimmingCharacters(in: .whitespacesAndNewlines)
         let foldedTitle = cleanTitle.lowercased()
         let foldedDesc = cleanDesc.lowercased()
-        return deleteMenuLabels.all.contains(foldedTitle) || deleteMenuLabels.all.contains(foldedDesc)
+        let labels = [foldedTitle, foldedDesc].filter { !$0.isEmpty }
+        return !labels.isEmpty && labels.allSatisfy(deleteMenuLabels.all.contains)
     }
 
     static func isDeleteConfirmSheetTitle(_ text: String) -> Bool {
@@ -884,25 +885,16 @@ enum GeminiUICatalog {
 
     static func isDeleteCancelButton(identifier: String, title: String, description: String) -> Bool {
         let id = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if id == "action-button-2" || id == "tab_stop_cancel" || id == "tab_stop_取消" {
-            return true
-        }
-        let cleanTitle = stripButtonShortcut(title).lowercased()
-        let cleanDesc = stripButtonShortcut(description).lowercased()
-        return deleteCancelLabels.all.contains(cleanTitle) || deleteCancelLabels.all.contains(cleanDesc)
+        guard ["", "action-button-2", "tab_stop_cancel", "tab_stop_取消"].contains(id) else { return false }
+        let labels = [title, description].map { stripButtonShortcut($0).lowercased() }.filter { !$0.isEmpty }
+        return !labels.isEmpty && labels.allSatisfy(deleteCancelLabels.all.contains)
     }
 
     static func isDeleteConfirmButton(identifier: String, title: String, description: String) -> Bool {
-        if isDeleteCancelButton(identifier: identifier, title: title, description: description) {
-            return false
-        }
         let id = stripUnicodeBidiFormatting(identifier).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if id == "action-button-1" {
-            return true
-        }
-        let cleanTitle = stripButtonShortcut(title).lowercased()
-        let cleanDesc = stripButtonShortcut(description).lowercased()
-        return deleteConfirmLabels.all.contains(cleanTitle) || deleteConfirmLabels.all.contains(cleanDesc)
+        guard id.isEmpty || id == "action-button-1" else { return false }
+        let labels = [title, description].map { stripButtonShortcut($0).lowercased() }.filter { !$0.isEmpty }
+        return !labels.isEmpty && labels.allSatisfy(deleteConfirmLabels.all.contains)
     }
 
     static func isAttachmentPreviewLabel(_ text: String) -> Bool {

@@ -77,6 +77,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("ImageInputAndPromptGuard", { try ImageInputAndPromptGuardTests().runAll() }),
     ("ReduceAXOperations", { try ReduceAXOperationsTests().runAll() }),
     ("ChatHistoryCleanup", { try ChatHistoryCleanupTests().runAll() }),
+    ("DeleteControlFlow", { try DeleteControlFlowTests().runAll() }),
     ("AXSelfHeal", { try AXSelfHealTests().runAll() }),
     ("L10n", { try L10nTests().runAll() }),
     ("CliLocalization", { try CliLocalizationTests().runAll() }),

@@ -49,6 +49,40 @@ final class PersistentChatStore {
         return resolveLocationLocked(forceRefresh: forceRefresh).path
     }
 
+    private func checkedDatabase(_ reader: ChatStoreReader) throws -> ChatDatabase {
+        let file = fileIdentity(reader.path)
+        let current = locationProvider()
+        guard !current.isAmbiguous, file.device != 0, file.inode != 0,
+              file.device == storeDevice, file.inode == storeInode,
+              current.path == reader.path else { throw BindingError.unavailable }
+        return ChatDatabase(store: self, path: reader.path, generation: openGeneration,
+                            device: file.device, inode: file.inode)
+    }
+
+    func binding(_ id: String) throws -> ChatBinding {
+        guard let result = try withReaderWithGeneration({ reader in
+            let row = try reader.verifiedBinding(id)
+            return ChatBinding(database: try checkedDatabase(reader), uuid: row.0, aliases: row.1)
+        }) else { throw BindingError.unavailable }
+        return result.value
+    }
+
+    func disappeared(_ target: ChatBinding) -> Bool {
+        (try? confirmedAbsent(target.aliases, database: target.database)) == true
+    }
+
+    func confirmedAbsent(_ aliases: Set<String>, database: ChatDatabase) throws -> Bool {
+        guard database.store === self, !aliases.isEmpty,
+              let result = try withReaderWithGeneration(expectedPath: database.path, { reader in
+            let empty = try reader.withReadSnapshot {
+                try aliases.allSatisfy { try reader.chats(matching: $0).isEmpty }
+            }
+            guard try checkedDatabase(reader) == database else { throw BindingError.unavailable }
+            return empty
+        }) else { throw BindingError.unavailable }
+        return result.value
+    }
+
     func withReaderWithGeneration<T>(
         expectedPath: String? = nil,
         _ body: (ChatStoreReader) throws -> T

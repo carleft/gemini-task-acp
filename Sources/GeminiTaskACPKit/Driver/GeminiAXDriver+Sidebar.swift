@@ -216,7 +216,8 @@ extension LiveGeminiAXDriver {
         _ chatUUID: String,
         application: AXUIElement,
         deadline: CFAbsoluteTime? = nil,
-        requireVisibleRow: Bool = false
+        requireVisibleRow: Bool = false,
+        anchorWindow: AXUIElement? = nil
     ) -> ScrollSearch {
         let startedAt = CFAbsoluteTimeGetCurrent()
         let locate = resolveLocateContext(chatUUID)
@@ -247,9 +248,14 @@ extension LiveGeminiAXDriver {
                 // Store open/read failed: keep the existing AX locate path.
             }
         }
-        guard var window = GeminiAX.mainWindow(in: application) else {
+        guard let pinned = anchorWindow ?? GeminiAX.mainWindow(in: application) else {
             return result
         }
+        guard anchorWindow == nil || axSame(pinned, GeminiAX.mainWindow(in: application)) else {
+            result.hitTier = "window_changed"
+            return result
+        }
+        var window = pinned
         if deadlineExpired(deadline) {
             result.hitTier = "deadline_exceeded"
             return result
@@ -283,7 +289,16 @@ extension LiveGeminiAXDriver {
             return result
         }
         if result.sidebarWasCollapsed {
-            _ = expandSidebar(application: application, window: window, deadline: deadline)
+            if let anchorWindow {
+                guard let toggle = sidebarToggleButton(in: anchorWindow),
+                      !deadlineExpired(deadline), axSame(anchorWindow, GeminiAX.mainWindow(in: application)) else {
+                    result.hitTier = "expand_unconfirmed"
+                    return result
+                }
+                _ = axPress(toggle) // Even cannotComplete may have expanded the sidebar.
+            } else {
+                _ = expandSidebar(application: application, window: window, deadline: deadline)
+            }
             cache.sidebarContainer = nil
             let expandWait = cappedWait(1.5, deadline: deadline)
             if expandWait > 0 {
@@ -292,9 +307,16 @@ extension LiveGeminiAXDriver {
                     return !self.isSidebarCollapsed(current)
                 }
             }
-            if let current = GeminiAX.mainWindow(in: application) {
+            if anchorWindow == nil, let current = GeminiAX.mainWindow(in: application) {
                 window = current
                 updateCachedWindow(current)
+            } else if let anchorWindow, !axSame(anchorWindow, GeminiAX.mainWindow(in: application)) {
+                result.hitTier = "window_changed"
+                return result
+            }
+            if anchorWindow != nil, isSidebarCollapsed(window) {
+                result.hitTier = "expand_unconfirmed"
+                return result
             }
             var expandedVisibleChecked = false
             var expandedVisible: AXUIElement?
@@ -334,7 +356,8 @@ extension LiveGeminiAXDriver {
                 candidateIDs: locate.candidateIDs,
                 targets: probes,
                 origin: before,
-                deadline: deadline
+                deadline: deadline,
+                anchorWindow: anchorWindow
             ) {
                 result.item = hit.item
                 result.scrolled = hit.scrolled
@@ -343,7 +366,8 @@ extension LiveGeminiAXDriver {
             }
             result.scrolled = true
         }
-        if !deadlineExpired(deadline),
+        // Application-wide search cannot prove ownership by the pinned deletion window.
+        if anchorWindow == nil, !deadlineExpired(deadline),
            let title = searchKeyword(chatUUID: chatUUID, candidateIDs: locate.candidateIDs), !title.isEmpty {
             if let jumped = jumpViaSearchSheet(
                 application: application,
@@ -365,7 +389,8 @@ extension LiveGeminiAXDriver {
                 candidateIDs: locate.candidateIDs,
                 targets: sweep,
                 origin: before,
-                deadline: deadline
+                deadline: deadline,
+                anchorWindow: anchorWindow
             ) {
                 result.item = hit.item
                 result.scrolled = hit.scrolled
@@ -376,6 +401,14 @@ extension LiveGeminiAXDriver {
         }
         result.hitTier = deadlineExpired(deadline) ? "deadline_exceeded" : "miss"
         return result
+    }
+
+    private func locateScrollWindow(in application: AXUIElement, anchorWindow: AXUIElement?) -> AXUIElement? {
+        if let anchorWindow {
+            guard axSame(anchorWindow, GeminiAX.mainWindow(in: application)) else { return nil }
+            return anchorWindow
+        }
+        return GeminiAX.mainWindow(in: application)
     }
     func restoreScroll(application: AXUIElement, search: ScrollSearch) {
         guard search.scrolled, let before = search.before, let window = GeminiAX.mainWindow(in: application) else { return }
@@ -664,20 +697,22 @@ extension LiveGeminiAXDriver {
         candidateIDs: Set<String>,
         targets: [Double],
         origin: Double?,
-        deadline: CFAbsoluteTime? = nil
+        deadline: CFAbsoluteTime? = nil,
+        anchorWindow: AXUIElement? = nil
     ) -> (item: AXUIElement, scrolled: Bool)? {
         var scrolled = false
         for target in targets {
             if deadlineExpired(deadline) { break }
             if let origin, abs(origin - target) <= SidebarLocate.probeDedupeEpsilon,
-               let window = GeminiAX.mainWindow(in: application),
+               let window = locateScrollWindow(in: application, anchorWindow: anchorWindow),
                let found = sidebarButton(window, candidateIDs: candidateIDs) {
                 return (found, scrolled)
             }
-            guard let current = GeminiAX.mainWindow(in: application), setSidebarScroll(current, target) else { break }
+            guard let current = locateScrollWindow(in: application, anchorWindow: anchorWindow),
+                  setSidebarScroll(current, target) else { break }
             scrolled = true
             sleepCapped(0.08, deadline: deadline)
-            guard let after = GeminiAX.mainWindow(in: application) else { break }
+            guard let after = locateScrollWindow(in: application, anchorWindow: anchorWindow) else { break }
             if let found = sidebarButton(after, candidateIDs: candidateIDs) {
                 return (found, true)
             }

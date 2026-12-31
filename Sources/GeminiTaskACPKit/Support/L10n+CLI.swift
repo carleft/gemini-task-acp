@@ -402,8 +402,8 @@ extension L10n {
 
             Clean up expired empty-shell records and orphan Gemini conversations in sessions.json.
             Runs in dry-run mode (preview only) by default and targets only empty shells and
-            explicitly marked delegated conversations. Closed records with closedAt are exempt
-            from --older-than.
+            explicitly marked delegated conversations. Closed chats bypass the default age only.
+            Explicit --older-than uses the later of updatedAt and closedAt for every record.
 
             Options:
               --apply                  Execute cleanup
@@ -411,7 +411,7 @@ extension L10n {
               --all                    Clean all expired or closed pending-deletion records
                                        (including main and untagged legacy records)
               --older-than <seconds>   Minimum record age (default: GEMINI_TASK_ACP_GC_MIN_AGE or 3600;
-                                       closed pending-deletion records are exempt)
+                                       explicit values also cover closed chats)
               --json                   Output JSON
               -h, --help               Show this help message
 
@@ -422,14 +422,14 @@ extension L10n {
 
             清理 sessions.json 中过期的空壳记录和孤儿 Gemini 对话。
             默认以 dry-run 模式（仅预览）运行，且仅处理空壳和显式标记的子任务对话。
-            带 closedAt 的已关闭记录不受 --older-than 限制。
+            已关闭对话仅豁免默认年龄。显式 --older-than 对所有记录按 updatedAt 与 closedAt 较晚者计算。
 
             选项:
               --apply                  执行清理
               --delegated-only         仅清理空壳和子任务对话（默认）
               --all                    清理所有过期或已关闭的待删记录（包括主会话及未标记旧记录）
               --older-than <seconds>   最小记录年龄（默认: GEMINI_TASK_ACP_GC_MIN_AGE 或 3600；
-                                       已关闭待删记录不受限制）
+                                       显式值同样适用于已关闭对话）
               --json                   输出 JSON
               -h, --help               显示此帮助信息
 

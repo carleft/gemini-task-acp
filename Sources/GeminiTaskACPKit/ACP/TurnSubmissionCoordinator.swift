@@ -47,7 +47,7 @@ struct TurnSubmissionCoordinator {
     ) -> TurnSubmissionResult {
         var stored: SessionRecord
         do {
-            guard let fresh = try sessions.getFresh(record.sessionId) else {
+            guard let fresh = try sessions.getFresh(record.sessionId), !fresh.deletionBlocked else {
                 let locale = L10n.resolve(environment: environment)
                 return .finished(.failure(L10n.acpUnknownSession(locale: locale)))
             }
@@ -107,6 +107,10 @@ struct TurnSubmissionCoordinator {
         let consumedRequestedModel = RuntimeConfig.cleaned(stored.requestedModel)
         let requestedModel = consumedRequestedModel ?? ""
         do {
+            guard let current = try sessions.getFresh(stored.sessionId), !current.deletionBlocked,
+                  current.chatUUID == stored.chatUUID else {
+                return .finished(.failure(L10n.acpTurnFailed(locale: L10n.resolve(environment: environment))))
+            }
             chatUUID = try driver.submit(
                 existingChatUUID: stored.chatUUID,
                 mountDir: scratchFirstTurn ? "" : (firstTurn ? (stored.mountDir ?? "") : ""),
@@ -178,7 +182,7 @@ struct TurnSubmissionCoordinator {
             let isUnavailableModel = driverError?.unavailableModel == true
             if isUnavailableModel, let consumed = consumedRequestedModel {
                 let now = Date().timeIntervalSince1970
-                let resetResult = sessions.mutate(stored.sessionId) { record in
+                let resetResult = sessions.mutate(stored.sessionId, requireActive: true) { record in
                     if RuntimeConfig.cleaned(record.requestedModel) == consumed {
                         record.requestedModel = nil
                         record.updatedAt = now
@@ -357,7 +361,7 @@ struct TurnSubmissionCoordinator {
     ) -> TurnSubmissionResult? {
         let trimmedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
         var conflict = false
-        let writeResult = sessions.mutate(sessionId) { record in
+        let writeResult = sessions.mutate(sessionId, requireActive: true) { record in
             let bound = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
             if !bound.isEmpty, !trimmedChatUUID.isEmpty, !ChatIDNormalizer.idsMatch(bound, trimmedChatUUID) {
                 conflict = true
@@ -375,7 +379,6 @@ struct TurnSubmissionCoordinator {
             }
             record.updatedAt = now
             record.closedAt = nil
-            record.pendingDeleteAt = nil
             if let fallbackTitle,
                record.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 record.title = fallbackTitle

@@ -82,6 +82,23 @@ final class GenericClientAdapter: ClientAdapter {
 }
 
 enum ClientAdapterRegistry {
+    enum Role { case delegated, primary, generic }
+    private static let delegatedPrefix = "thread:delegated-task:"
+
+    static func hasDelegatedPrefix(_ id: String?) -> Bool {
+        RuntimeConfig.cleaned(id)?.hasPrefix(delegatedPrefix) == true
+    }
+
+    static func delegatedThread(_ id: String?) -> Bool {
+        guard let id = RuntimeConfig.cleaned(id), hasDelegatedPrefix(id) else { return false }
+        return RuntimeConfig.cleaned(String(id.dropFirst(delegatedPrefix.count))) != nil
+    }
+
+    static func role(threadId: String?, adapterId: String) -> Role {
+        guard adapterId == T3CodeClientAdapter().id else { return .generic }
+        return delegatedThread(threadId) ? .delegated : .primary
+    }
+
     static let overrideKey = "GEMINI_TASK_ACP_CLIENT_ADAPTER"
     static let threadEnvironmentKey = "T3CODE_THREAD_ID"
     static let homeEnvironmentKey = ScratchDirectoryMatcher.t3HomeEnvironmentKey

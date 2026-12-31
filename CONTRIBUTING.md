@@ -165,7 +165,7 @@ Public configuration keys and the 2 public env vars live in [`docs/configuration
 | `GEMINI_TASK_ACP_USER_ALIAS` | Auto-detected | Override Gemini account alias resolution. |
 | `GEMINI_TASK_ACP_ACCOUNT_CONFIG` | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | Override account config path (active alias is protobuf field 4). |
 | `GEMINI_TASK_ACP_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | Override plist containing associated-folder bookmarks. |
-| `GEMINI_TASK_ACP_GC_MIN_AGE` | `3600` | Default minimum age in seconds for `gc-chats` and `doctor` cleanup stats (closed `closedAt` records are exempt). |
+| `GEMINI_TASK_ACP_GC_MIN_AGE` | `3600` | Default minimum age in seconds for `gc-chats` and `doctor` cleanup stats (closed chats bypass this default). Explicit `--older-than` covers all records using the later of update and closure. |
 | `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT` | `30` | Seconds to wait for the cross-process AX queue lock `<stateDir>/ax-ui.lock`. Finite positive values only. |
 | `GEMINI_TASK_ACP_STALL_TIMEOUT` | 600 | Seconds of silence after the first assistant row. Active streaming tasks get three times this interval. Accepts positive finite seconds, including fractions, with a finite triple. Permission and user waits are excluded. |
 | `GEMINI_TASK_ACP_TURN_TIMEOUT` | unlimited | Whole-turn timeout in seconds. Unset, non-numeric, or `<= 0` means no cap. |

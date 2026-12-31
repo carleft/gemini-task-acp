@@ -4,6 +4,13 @@ import SQLite3
 
 final class ChatHistoryCleanupTests {
     func runAll() throws {
+        try testExplicitAgeAndStrictState()
+        try testDeletionOwnershipAndRestart()
+        testOwnedDeleteControls()
+        testDeleteAXTree()
+        try testResumeAndDeleteLeaseOrdering()
+        try testPendingGroupChangedOrWriteFailed()
+        try testDelegationCannotOverridePinnedClient()
         testAcpCodecAdvertisesSessionCloseCapability()
         try testSessionRecordBackwardCompatibleDecodingAndSerialization()
         try testSessionStoreToleratesUnknownClientKindAndBadRecords()
@@ -16,7 +23,7 @@ final class ChatHistoryCleanupTests {
         try testSessionCloseIdempotentUnknownAndFastPath()
         try testSessionCloseBudgetExhaustedSkipsDeleteAndKeepsRecord()
         try testSessionCloseBudgetExhaustedMissingRowDoesNotClaimMarkedPending()
-        try testSessionCloseDeleteStubMissingRowDoesNotClaimMarkedPending()
+        try testIdleClosePersistsPendingAndTriggersSweep()
         try testIdleSessionCloseLeaseFailureDoesNotLeakPendingCloseIDs()
         try testGCChatsFullScenarios()
         try testGCChatsHelpAndReadOnlyDBFailure()
@@ -26,7 +33,7 @@ final class ChatHistoryCleanupTests {
         testDeleteMenuAttemptCoordinatorBackgroundFirstAndFallback()
         testShowMenuHandleSynchronizationAndSettling()
         try testServeDrainsPendingCloseSessionOnEOF()
-        try testRunningTurnCloseBlocksPeerLeaseUntilDeleteCompletes()
+        try testRunningTurnCloseReleasesLeaseBeforeSweep()
         try testSessionRecordClosedAtRoundTripAndReactivationClearsClosedAt()
         try testGCChatsAndDoctorTreatClosedAtAsImmediatelyReclaimable()
         try testSessionCloseDefaultOffDuringActiveTurnMarksClosedAtWithoutDelete()
@@ -78,7 +85,7 @@ final class ChatHistoryCleanupTests {
 
         XCTAssertEqual(
             SessionClientKind.classify(threadId: "thread:delegated-task:abc", adapterId: GenericClientAdapter().id),
-            .t3Delegated
+            .generic
         )
         XCTAssertEqual(
             SessionClientKind.classify(threadId: "thread:main-1", adapterId: T3CodeClientAdapter().id),
@@ -403,7 +410,6 @@ final class ChatHistoryCleanupTests {
             XCTAssertNotNil(closeShell)
             XCTAssertNil(closeShell?["error"])
             XCTAssertNil(store.get("s_shell"))
-            XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
             XCTAssertEqual(sweepCalls, 0)
 
             server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/close", "params": ["sessionId": "s_del"]])
@@ -411,7 +417,6 @@ final class ChatHistoryCleanupTests {
             XCTAssertNotNil(closeDel)
             XCTAssertNil(closeDel?["error"])
             // Decoupled close marks pendingDeleteAt + closedAt, hides from session/list, and fires sweeper trigger without calling AX delete synchronously.
-            XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
             XCTAssertNotNil(store.get("s_del")?.closedAt)
             XCTAssertNotNil(store.get("s_del")?.pendingDeleteAt)
             XCTAssertEqual(sweepCalls, 1)
@@ -429,7 +434,6 @@ final class ChatHistoryCleanupTests {
             XCTAssertNotNil(store.get("s_main"))
             XCTAssertNil(store.get("s_main")?.closedAt)
             XCTAssertNil(store.get("s_main")?.pendingDeleteAt)
-            XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
             XCTAssertEqual(sweepCalls, 1)
 
             // Main session remains resumable
@@ -463,7 +467,6 @@ final class ChatHistoryCleanupTests {
             server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/close", "params": ["sessionId": "s_del"]])
             XCTAssertNotNil(transport.response(id: 2))
             XCTAssertNil(transport.response(id: 2)?["error"])
-            XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
             let closedDel = store.get("s_del")
             XCTAssertNotNil(closedDel)
             XCTAssertNotNil(closedDel?.closedAt)
@@ -474,7 +477,6 @@ final class ChatHistoryCleanupTests {
             server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/close", "params": ["sessionId": "s_main"]])
             XCTAssertNotNil(transport.response(id: 3))
             XCTAssertNil(transport.response(id: 3)?["error"])
-            XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
             let keptMain = store.get("s_main")
             XCTAssertNotNil(keptMain)
             XCTAssertNil(keptMain?.closedAt)
@@ -502,7 +504,6 @@ final class ChatHistoryCleanupTests {
             let closeAll = transport.waitForResponse(id: 1, timeout: 2)
             XCTAssertNotNil(closeAll)
             XCTAssertNil(closeAll?["error"])
-            XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
             XCTAssertNotNil(store.get("s_main")?.closedAt)
             XCTAssertNotNil(store.get("s_main")?.pendingDeleteAt)
             XCTAssertEqual(sweepCalls, 1)
@@ -511,7 +512,6 @@ final class ChatHistoryCleanupTests {
         // 4d. Delete-on-close persistence mark succeeds even if delete fails later in sweeper (never returns JSON-RPC error)
         do {
             let driver = MockAgentDriver()
-            driver.setMockDeleteResult(false)
             let store = makeStore("fail", records: [
                 SessionRecord(sessionId: "s_del", chatUUID: "chat-fail", cwd: "/tmp", mountDir: nil, model: "Neon", title: "", createdAt: 1, updatedAt: 1, turnCount: 1, threadId: "thread:delegated-task:fail", clientKind: .t3Delegated),
             ])
@@ -530,8 +530,11 @@ final class ChatHistoryCleanupTests {
             XCTAssertNotNil(closeFail)
             XCTAssertNil(closeFail?["error"])
             XCTAssertNotNil(closeFail?["result"])
-            XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
-            let failedRecord = store.get("s_del")
+            var attempts = 0
+            XCTAssertEqual(GCChatsCommand.drainPending(sessions: store, lookup: { .synthetic($0) },
+                deleteChatDetailed: { _, _, _ in attempts += 1; return .transientFailure(reason: "busy") }), 1)
+            XCTAssertEqual(attempts, 1)
+            let failedRecord = SessionStore(directory: store.directory, environment: [:]).get("s_del")
             XCTAssertNotNil(failedRecord)
             XCTAssertNotNil(failedRecord?.closedAt)
             XCTAssertNotNil(failedRecord?.pendingDeleteAt)
@@ -583,12 +586,6 @@ final class ChatHistoryCleanupTests {
                 lock.unlock()
                 return true
             }
-            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-                lock.lock()
-                events.append("delete:\(chatUUID)")
-                lock.unlock()
-                return true
-            }
             func releaseSession(chatUUID: String) {
                 lock.lock()
                 events.append("release:\(chatUUID)")
@@ -599,6 +596,7 @@ final class ChatHistoryCleanupTests {
         let driver = BlockingDeleteDriver()
         let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
         let transport = RecordingTransport()
+        let sweep = DispatchSemaphore(value: 0)
         let server = AcpSessionServer(
             driver: driver,
             sessions: store,
@@ -607,7 +605,8 @@ final class ChatHistoryCleanupTests {
             environment: [
                 "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("active.log").path,
                 "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated",
-            ]
+            ],
+            deleteSweepTrigger: { sweep.signal() }
         )
         server.handle([
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -624,9 +623,9 @@ final class ChatHistoryCleanupTests {
         ])
         XCTAssertEqual(driver.sawObservation.wait(timeout: .now() + 3), .success)
 
-        // Close while turn is running -> must cancel, wait for turn exit, then delete & remove
+        // Close while a turn is running must wait for cancellation before scheduling cleanup.
         server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sid]])
-        XCTAssertFalse(driver.recordedEvents().contains("delete:chat-active-del"))
+        XCTAssertEqual(sweep.wait(timeout: .now()), .timedOut)
         driver.releaseObservation.signal()
 
         let promptResp = transport.waitForResponse(id: 3, timeout: 3)
@@ -643,7 +642,7 @@ final class ChatHistoryCleanupTests {
         if let s = stopIdx, let r = releaseIdx {
             XCTAssertTrue(s < r, "expected stop < release, got \(events)")
         }
-        XCTAssertFalse(events.contains("delete:chat-active-del"), "active turn close must decouple AX delete")
+        XCTAssertEqual(sweep.wait(timeout: .now() + 2), .success)
         XCTAssertNotNil(store.get(sid)?.closedAt)
         XCTAssertNotNil(store.get(sid)?.pendingDeleteAt)
     }
@@ -681,7 +680,6 @@ final class ChatHistoryCleanupTests {
         )
         server.handle(["jsonrpc": "2.0", "method": "session/close", "params": ["sessionId": "s_notif"]])
         XCTAssertEqual(sweepFired.wait(timeout: .now() + 2), .success)
-        XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
         XCTAssertNotNil(store.get("s_notif")?.closedAt)
         XCTAssertNotNil(store.get("s_notif")?.pendingDeleteAt)
     }
@@ -726,14 +724,12 @@ final class ChatHistoryCleanupTests {
             XCTAssertNotNil(first)
             XCTAssertNil(first?["error"])
             XCTAssertNotNil(store.get("s_del")?.pendingDeleteAt)
-            XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
             XCTAssertEqual(sweepCalls, 1)
 
             server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/close", "params": ["sessionId": "s_del"]])
             let second = transport.waitForResponse(id: 2, timeout: 2)
             XCTAssertNotNil(second)
             XCTAssertNil(second?["error"])
-            XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
 
             server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/close", "params": ["sessionId": "s_unknown"]])
             let unknown = transport.waitForResponse(id: 3, timeout: 2)
@@ -749,13 +745,7 @@ final class ChatHistoryCleanupTests {
                 let releaseObservation = DispatchSemaphore(value: 0)
                 private let lock = NSLock()
                 private var observed = false
-                private var deleted: [String] = []
 
-                func deletedChats() -> [String] {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    return deleted
-                }
                 func health() -> EnvironmentReport { EnvironmentReport() }
                 func currentModelName() -> String? { "Neon" }
                 func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
@@ -774,12 +764,6 @@ final class ChatHistoryCleanupTests {
                 }
                 func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
                 func stopConversation(chatUUID: String) -> Bool { true }
-                func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-                    lock.lock()
-                    deleted.append(chatUUID)
-                    lock.unlock()
-                    return true
-                }
             }
 
             let driver = BlockingTurnDriver()
@@ -854,7 +838,7 @@ final class ChatHistoryCleanupTests {
             XCTAssertTrue(delElapsed < 0.8, "delegated fast path took \(delElapsed)s")
             XCTAssertNotNil(store.get("s_del_fast")?.closedAt)
             XCTAssertEqual(store.get("s_del_fast")?.updatedAt, 1)
-            XCTAssertEqual(driver.deletedChats(), [])
+            XCTAssertNil(store.get("s_del_fast")?.pendingDeleteAt)
 
             driver.releaseObservation.signal()
             _ = transport.waitForResponse(id: 3, timeout: 3)
@@ -875,14 +859,8 @@ final class ChatHistoryCleanupTests {
             let releaseObservation = DispatchSemaphore(value: 0)
             private let lock = NSLock()
             private var observed = false
-            private var deleted: [String] = []
             private var released: [String] = []
 
-            func deletedChats() -> [String] {
-                lock.lock()
-                defer { lock.unlock() }
-                return deleted
-            }
             func releasedChats() -> [String] {
                 lock.lock()
                 defer { lock.unlock() }
@@ -906,12 +884,6 @@ final class ChatHistoryCleanupTests {
             }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
-            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-                lock.lock()
-                deleted.append(chatUUID)
-                lock.unlock()
-                return true
-            }
             func releaseSession(chatUUID: String) {
                 lock.lock()
                 released.append(chatUUID)
@@ -957,7 +929,7 @@ final class ChatHistoryCleanupTests {
         let closeResp = transport.waitForResponse(id: 4, timeout: 3)
         XCTAssertNotNil(closeResp)
         XCTAssertNil(closeResp?["error"])
-        XCTAssertEqual(driver.deletedChats(), [], "budget exhaustion must skip AX delete")
+        XCTAssertNotNil(try store.getFresh(sid)?.pendingDeleteAt)
         XCTAssertEqual(driver.releasedChats(), ["chat-slow"])
         let kept = store.get(sid)
         XCTAssertNotNil(kept, "record must be kept for gc-chats")
@@ -1302,6 +1274,13 @@ final class ChatHistoryCleanupTests {
         XCTAssertFalse(GeminiUICatalog.isDeleteConfirmSheetTitle("Rename this chat"))
         XCTAssertFalse(GeminiUICatalog.isDeleteConfirmSheetTitle("Stop task?"))
 
+        for copy in ["Delete", "删除", ""] {
+            XCTAssertFalse(GeminiUICatalog.isDeleteCancelButton(identifier: "action-button-2", title: copy, description: ""))
+        }
+        for copy in ["Archive", "取消", ""] {
+            XCTAssertFalse(GeminiUICatalog.isDeleteConfirmButton(identifier: "action-button-1", title: copy, description: ""))
+        }
+        XCTAssertFalse(GeminiUICatalog.isDeleteConfirmButton(identifier: "action-button-1", title: "Delete", description: "Cancel"))
         // Confirm vs Cancel button matching: action-button-2 / Cancel / 取消 MUST NEVER match confirm!
         XCTAssertTrue(GeminiUICatalog.isDeleteConfirmButton(identifier: "action-button-1", title: "", description: "Delete"))
         XCTAssertTrue(GeminiUICatalog.isDeleteConfirmButton(identifier: "action-button-1", title: "删除", description: ""))
@@ -1404,13 +1383,7 @@ final class ChatHistoryCleanupTests {
         final class DelayedDeleteDriver: AgentDriver {
             let pollInterval: TimeInterval = 0.02
             private let lock = NSLock()
-            private var deleted: [String] = []
 
-            func deletedChats() -> [String] {
-                lock.lock()
-                defer { lock.unlock() }
-                return deleted
-            }
             func health() -> EnvironmentReport { EnvironmentReport() }
             func currentModelName() -> String? { "Neon" }
             func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String { "chat-eof" }
@@ -1419,13 +1392,6 @@ final class ChatHistoryCleanupTests {
             }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
-            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-                usleep(150_000)
-                lock.lock()
-                deleted.append(chatUUID)
-                lock.unlock()
-                return true
-            }
         }
 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("eof-drain-\(UUID().uuidString)")
@@ -1465,8 +1431,7 @@ final class ChatHistoryCleanupTests {
         let code = server.serve()
         XCTAssertEqual(code, 0)
         XCTAssertEqual(sweepFired.wait(timeout: .now() + 2), .success, "serve() must mark pendingDeleteAt and trigger detached sweeper before returning on EOF")
-        XCTAssertEqual(driver.deletedChats(), [])
-        XCTAssertNotNil(store.get("s_eof")?.pendingDeleteAt)
+        XCTAssertNotNil(try store.getFresh("s_eof")?.pendingDeleteAt)
         XCTAssertNotNil(transport.response(id: 1))
     }
 
@@ -1529,7 +1494,7 @@ final class ChatHistoryCleanupTests {
         XCTAssertNil(store.get("sess_closed_rt")?.closedAt)
     }
 
-    // 10. gc-chats and inspectReclaimable treat closedAt records as immediately reclaimable (bypassing --older-than / minAge)
+    // 10. gc-chats and inspectReclaimable treat closedAt records as immediately reclaimable when the age flag is omitted
     func testGCChatsAndDoctorTreatClosedAtAsImmediatelyReclaimable() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("gc-closed-at-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -1617,7 +1582,7 @@ final class ChatHistoryCleanupTests {
         // gc-chats dry-run: s_del_closed enters liveChat; s_del_active & s_shell_recent skipped as recent; s_main_closed skipped as non-delegated
         var dryStdout = Data()
         let dryCode = GCChatsCommand.run(
-            ["--json", "--older-than", "3600"],
+            ["--json"],
             sessions: store,
             environment: [:],
             now: now,
@@ -1634,7 +1599,7 @@ final class ChatHistoryCleanupTests {
         // gc-chats --apply: deletes chat-del-closed and removes s_del_closed; keeps the other 3
         var deletedChats: [String] = []
         let applyCode = GCChatsCommand.run(
-            ["--apply", "--older-than", "3600"],
+            ["--apply"],
             sessions: store,
             environment: [:],
             now: now,
@@ -1663,14 +1628,8 @@ final class ChatHistoryCleanupTests {
             let releaseObservation = DispatchSemaphore(value: 0)
             private let lock = NSLock()
             private var observed = false
-            private var deleted: [String] = []
             private var released: [String] = []
 
-            func deletedChats() -> [String] {
-                lock.lock()
-                defer { lock.unlock() }
-                return deleted
-            }
             func releasedChats() -> [String] {
                 lock.lock()
                 defer { lock.unlock() }
@@ -1694,12 +1653,6 @@ final class ChatHistoryCleanupTests {
             }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
-            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-                lock.lock()
-                deleted.append(chatUUID)
-                lock.unlock()
-                return true
-            }
             func releaseSession(chatUUID: String) {
                 lock.lock()
                 released.append(chatUUID)
@@ -1744,7 +1697,7 @@ final class ChatHistoryCleanupTests {
         XCTAssertNotNil(closeResp)
         XCTAssertNil(closeResp?["error"])
 
-        XCTAssertEqual(driver.deletedChats(), [])
+        XCTAssertNil(try store.getFresh(sid)?.pendingDeleteAt)
         XCTAssertEqual(driver.releasedChats(), ["chat-active-off"])
         let kept = SessionStore(directory: stateDir, environment: [:]).get(sid)
         XCTAssertEqual(kept?.chatUUID, "chat-active-off")
@@ -1763,14 +1716,8 @@ final class ChatHistoryCleanupTests {
             let enteredSubmit = DispatchSemaphore(value: 0)
             let releaseSubmit = DispatchSemaphore(value: 0)
             private let lock = NSLock()
-            private var deleted: [String] = []
             private var released: [String] = []
 
-            func deletedChats() -> [String] {
-                lock.lock()
-                defer { lock.unlock() }
-                return deleted
-            }
             func releasedChats() -> [String] {
                 lock.lock()
                 defer { lock.unlock() }
@@ -1788,12 +1735,6 @@ final class ChatHistoryCleanupTests {
             }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
-            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-                lock.lock()
-                deleted.append(chatUUID)
-                lock.unlock()
-                return true
-            }
             func releaseSession(chatUUID: String) {
                 lock.lock()
                 released.append(chatUUID)
@@ -1840,7 +1781,7 @@ final class ChatHistoryCleanupTests {
         XCTAssertNotNil(closeResp)
         XCTAssertNil(closeResp?["error"])
 
-        XCTAssertEqual(driver.deletedChats(), [])
+        XCTAssertNil(try store.getFresh(sid)?.pendingDeleteAt)
         XCTAssertEqual(driver.releasedChats(), ["chat-first-submit-cancel"])
         let reloaded = SessionStore(directory: stateDir, environment: [:]).get(sid)
         XCTAssertEqual(reloaded?.chatUUID, "chat-first-submit-cancel")
@@ -1885,13 +1826,13 @@ final class ChatHistoryCleanupTests {
         XCTAssertNil(transport.response(id: 1)?["error"])
         let firstClosedAt = store.get("s_del_repeat")?.closedAt
         XCTAssertNotNil(firstClosedAt)
-        XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
+        XCTAssertNil(try store.getFresh("s_del_repeat")?.pendingDeleteAt)
 
         usleep(30_000)
         server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/close", "params": ["sessionId": "s_del_repeat"]])
         XCTAssertNotNil(transport.response(id: 2))
         XCTAssertNil(transport.response(id: 2)?["error"])
-        XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
+        XCTAssertNil(try store.getFresh("s_del_repeat")?.pendingDeleteAt)
         XCTAssertEqual(store.get("s_del_repeat")?.closedAt, firstClosedAt)
         XCTAssertEqual(SessionStore(directory: stateDir, environment: [:]).get("s_del_repeat")?.closedAt, firstClosedAt)
 
@@ -1956,7 +1897,7 @@ final class ChatHistoryCleanupTests {
         var deletedChats: [String] = []
         var stdout = Data()
         let code = GCChatsCommand.run(
-            ["--apply", "--all", "--older-than", "3600", "--json"],
+            ["--apply", "--all", "--json"],
             sessions: store,
             environment: [:],
             now: now,
@@ -1986,14 +1927,8 @@ final class ChatHistoryCleanupTests {
             let enteredSubmit = DispatchSemaphore(value: 0)
             let releaseSubmit = DispatchSemaphore(value: 0)
             private let lock = NSLock()
-            private var deleted: [String] = []
             private var released: [String] = []
 
-            func recordedDeletedChatUUIDs() -> [String] {
-                lock.lock()
-                defer { lock.unlock() }
-                return deleted
-            }
             func releasedChats() -> [String] {
                 lock.lock()
                 defer { lock.unlock() }
@@ -2011,12 +1946,6 @@ final class ChatHistoryCleanupTests {
             }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
-            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-                lock.lock()
-                deleted.append(chatUUID)
-                lock.unlock()
-                return true
-            }
             func releaseSession(chatUUID: String) {
                 lock.lock()
                 released.append(chatUUID)
@@ -2070,7 +1999,7 @@ final class ChatHistoryCleanupTests {
         let closeResp = transport.waitForResponse(id: 4, timeout: 3)
         XCTAssertNotNil(closeResp)
         XCTAssertNil(closeResp?["error"])
-        XCTAssertEqual(driver.recordedDeletedChatUUIDs(), [])
+        XCTAssertNil(try store.getFresh(sid)?.pendingDeleteAt)
         XCTAssertEqual(driver.releasedChats(), ["chat-first-cancel-then-close"])
 
         let reloaded = SessionStore(directory: stateDir, environment: [:]).get(sid)
@@ -2082,7 +2011,7 @@ final class ChatHistoryCleanupTests {
         // Follow-up gc-chats --apply must reclaim the closed delegated chat.
         var gcDeleted: [String] = []
         let gcCode = GCChatsCommand.run(
-            ["--apply", "--older-than", "3600"],
+            ["--apply"],
             sessions: SessionStore(directory: stateDir, environment: [:]),
             environment: [:],
             now: Date().timeIntervalSince1970,
@@ -2135,7 +2064,6 @@ final class ChatHistoryCleanupTests {
             }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
-            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool { true }
             func releaseSession(chatUUID: String) {}
         }
 
@@ -2230,7 +2158,6 @@ final class ChatHistoryCleanupTests {
             }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
-            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool { true }
             func releaseSession(chatUUID: String) {}
         }
 
@@ -2277,33 +2204,10 @@ final class ChatHistoryCleanupTests {
         XCTAssertFalse(log.contains("marked pending deletion and retained record"))
     }
 
-    func testSessionCloseDeleteStubMissingRowDoesNotClaimMarkedPending() throws {
+    func testIdleClosePersistsPendingAndTriggersSweep() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("close-delete-missing-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-
-        final class RemovingDeleteDriver: AgentDriver {
-            let pollInterval: TimeInterval = 0.02
-            let store: SessionStore
-            let sessionId: String
-            init(store: SessionStore, sessionId: String) {
-                self.store = store
-                self.sessionId = sessionId
-            }
-            func health() -> EnvironmentReport { EnvironmentReport() }
-            func currentModelName() -> String? { "Neon" }
-            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String { "chat-delete-missing" }
-            func observation(chatUUID: String) -> TurnObservation {
-                TurnObservation(markdown: "ok", stopVisible: true, byteSize: 2, replyFromDB: true, dbCompletion: .complete)
-            }
-            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
-            func stopConversation(chatUUID: String) -> Bool { true }
-            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-                _ = store.remove(sessionId)
-                return false
-            }
-            func releaseSession(chatUUID: String) {}
-        }
 
         let logPath = root.appendingPathComponent("delete-missing.log")
         let stateDir = root.appendingPathComponent("state")
@@ -2321,8 +2225,9 @@ final class ChatHistoryCleanupTests {
             threadId: "thread:delegated-task:delete-missing",
             clientKind: .t3Delegated
         ))
-        let driver = RemovingDeleteDriver(store: store, sessionId: "s_del_miss")
+        let driver = MockAgentDriver()
         let transport = RecordingTransport()
+        let sweep = DispatchSemaphore(value: 0)
         let server = AcpSessionServer(
             driver: driver,
             sessions: store,
@@ -2331,7 +2236,8 @@ final class ChatHistoryCleanupTests {
             environment: [
                 "GEMINI_TASK_ACP_LOG": logPath.path,
                 "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated",
-            ]
+            ],
+            deleteSweepTrigger: { sweep.signal() }
         )
         server.handle([
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -2343,8 +2249,8 @@ final class ChatHistoryCleanupTests {
         XCTAssertNil(closeResp?["error"])
         let log = (try? String(contentsOf: logPath, encoding: .utf8)) ?? ""
         XCTAssertFalse(log.contains("marked pending deletion and retained record"))
-        // Decoupled close marks pendingDeleteAt without calling deleteConversation synchronously.
-        XCTAssertNotNil(store.get("s_del_miss")?.pendingDeleteAt)
+        XCTAssertEqual(sweep.wait(timeout: .now() + 2), .success)
+        XCTAssertNotNil(SessionStore(directory: stateDir, environment: [:]).get("s_del_miss")?.pendingDeleteAt)
     }
 
     func testIdleSessionCloseLeaseFailureDoesNotLeakPendingCloseIDs() throws {
@@ -2394,7 +2300,7 @@ final class ChatHistoryCleanupTests {
         XCTAssertEqual(pendingCloseResponseIDKeys(on: server), [])
     }
 
-    func testRunningTurnCloseBlocksPeerLeaseUntilDeleteCompletes() throws {
+    func testRunningTurnCloseReleasesLeaseBeforeSweep() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("running-delete-lease-\(UUID().uuidString)")
         let cwd = root.appendingPathComponent("workspace")
         try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
@@ -2404,8 +2310,6 @@ final class ChatHistoryCleanupTests {
             let pollInterval: TimeInterval = 0.02
             let sawObservation = DispatchSemaphore(value: 0)
             let releaseObservation = DispatchSemaphore(value: 0)
-            let deleteEntered = DispatchSemaphore(value: 0)
-            let releaseDelete = DispatchSemaphore(value: 0)
             private let lock = NSLock()
             private var observed = false
 
@@ -2427,11 +2331,6 @@ final class ChatHistoryCleanupTests {
             }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
             func stopConversation(chatUUID: String) -> Bool { true }
-            func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-                deleteEntered.signal()
-                _ = releaseDelete.wait(timeout: .now() + 5)
-                return true
-            }
             func releaseSession(chatUUID: String) {}
         }
 
@@ -2439,6 +2338,7 @@ final class ChatHistoryCleanupTests {
         let driver = SlowDeleteDriver()
         let store = SessionStore(directory: stateDir, environment: [:])
         let transport = RecordingTransport()
+        let sweep = DispatchSemaphore(value: 0)
         let server = AcpSessionServer(
             driver: driver,
             sessions: store,
@@ -2447,7 +2347,8 @@ final class ChatHistoryCleanupTests {
             environment: [
                 "GEMINI_TASK_ACP_DELETE_ON_CLOSE": "delegated",
                 "GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT": "5",
-            ]
+            ],
+            deleteSweepTrigger: { sweep.signal() }
         )
         server.handle([
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -2470,7 +2371,7 @@ final class ChatHistoryCleanupTests {
         XCTAssertNotNil(closeResp)
         XCTAssertNil(closeResp?["error"])
         XCTAssertNotNil(store.get(sid)?.pendingDeleteAt)
-        XCTAssertEqual(driver.deleteEntered.wait(timeout: .now() + 0.05), .timedOut, "decoupled close must not call deleteConversation inline")
+        XCTAssertEqual(sweep.wait(timeout: .now() + 2), .success)
         switch SessionTurnLease.tryAcquire(directory: store.directory, sessionId: sid) {
         case .acquired(let lease):
             lease.release()
@@ -2540,7 +2441,7 @@ final class ChatHistoryCleanupTests {
         var highPriority = false
         let code = GCChatsCommand.drainPending(
             sessions: store,
-            chatExists: { _ in true },
+            lookup: { .synthetic($0) },
             deleteChatDetailed: { chatUUID, deferRestore, shouldProceed in
                 if chatUUID == "chat-p2" {
                     // Simulate session/resume happening right before acquiring ax-ui.lock.
@@ -2548,10 +2449,10 @@ final class ChatHistoryCleanupTests {
                         $0.closedAt = nil
                         $0.pendingDeleteAt = nil
                     }
-                    XCTAssertFalse(shouldProceed(), "resumed session must fail shouldProceed under lock")
+                    XCTAssertFalse(shouldProceed.check(), "resumed session must fail shouldProceed under lock")
                     return .skipped
                 }
-                XCTAssertTrue(shouldProceed())
+                XCTAssertTrue(shouldProceed.check())
                 calls.append((chatUUID, deferRestore))
                 if chatUUID == "chat-perm" { return .permanentFailure(reason: "sidebar_row_not_found") }
                 if chatUUID == "chat-trans" { return .transientFailure(reason: "ax_lock_timeout") }
@@ -2562,7 +2463,7 @@ final class ChatHistoryCleanupTests {
             finishBatch: { finishCalls += 1 },
             hasPendingHighPriority: { highPriority }
         )
-        XCTAssertEqual(code, 0)
+        XCTAssertEqual(code, 1)
         XCTAssertEqual(calls.map(\.chat), ["chat-p1", "chat-perm", "chat-trans"])
         XCTAssertTrue(calls[0].deferRestore, "first item with more queued and no high-priority waiter should defer restore")
         XCTAssertTrue(finishCalls >= 1, "must restore batch state when yielding to high-priority waiter")
@@ -2579,18 +2480,18 @@ final class ChatHistoryCleanupTests {
         // Transient chatExists error must retain pendingDeleteAt rather than clearing it permanently.
         let storeErrCode = GCChatsCommand.drainPending(
             sessions: store,
-            chatExists: { chatUUID in
+            lookup: { chatUUID in
                 if chatUUID == "chat-trans" {
                     throw DriverError(message: "cannot open ChatInfo2.store read-only")
                 }
-                return true
+                return .synthetic(chatUUID)
             },
             deleteChatDetailed: { _, _, _ in
                 XCTFail("must not delete when chatExists throws")
                 return .skipped
             }
         )
-        XCTAssertEqual(storeErrCode, 0)
+        XCTAssertEqual(storeErrCode, 1)
         XCTAssertNotNil(store.get("s_trans")?.pendingDeleteAt, "chatExists throw must retain pendingDeleteAt")
 
         // Hidden --drain-pending mode must reject any extra/conflicting flags with exit code 2.
@@ -2618,7 +2519,7 @@ final class ChatHistoryCleanupTests {
         defer { siblingLease.release() }
         let sharedCode = GCChatsCommand.drainPending(
             sessions: store,
-            chatExists: { _ in true },
+            lookup: { .synthetic($0) },
             deleteChatDetailed: { chatUUID, _, _ in
                 if chatUUID == "chat-leased-shared" {
                     XCTFail("must not delete shared chat while sibling lease is held")
@@ -2715,7 +2616,7 @@ final class ChatHistoryCleanupTests {
 
         var deletedChats: [String] = []
         let summary = GCChatsCommand.execute(
-            options: GCChatsOptions(apply: true, all: false, olderThan: 3600),
+            options: GCChatsOptions(apply: true, all: false, olderThan: 0),
             sessions: store,
             now: now,
             chatExists: { chatUUID in
@@ -2754,14 +2655,14 @@ final class ChatHistoryCleanupTests {
             options: GCChatsOptions(apply: true, all: false, olderThan: 3600),
             sessions: store,
             now: now,
-            chatExists: { _ in true },
+            lookup: { .synthetic($0) },
             deleteChatDetailed: { chatUUID, _, shouldProceed in
                 XCTAssertEqual(chatUUID, "chat-late-resume")
                 _ = store.mutate("s_late_resume") {
                     $0.closedAt = nil
                     $0.updatedAt = now
                 }
-                XCTAssertFalse(shouldProceed(), "shouldProceed must turn false when resumed before AX lock")
+                XCTAssertFalse(shouldProceed.check(), "shouldProceed must turn false when resumed before AX lock")
                 return .skipped
             },
             attemptedPendingKeys: &ignored
@@ -2793,7 +2694,7 @@ final class ChatHistoryCleanupTests {
             sessionId: "s_fail_pending", chatUUID: "chat-fail-pending", cwd: "/tmp", mountDir: nil, model: "Neon",
             title: "", createdAt: now - 7200, updatedAt: now - 7200, turnCount: 1,
             threadId: "thread:delegated-task:fail", clientKind: .t3Delegated,
-            closedAt: now - 1, pendingDeleteAt: now - 1
+            closedAt: now - 7200, pendingDeleteAt: now - 1
         ))
 
         var concurrentSweeperDeleteCalls = 0
@@ -2804,9 +2705,9 @@ final class ChatHistoryCleanupTests {
             sessions: store,
             now: now,
             lockTimeout: 2,
-            chatExists: { _ in true },
+            lookup: { .synthetic($0) },
             deleteChatDetailed: { chatUUID, _, shouldProceed in
-                guard shouldProceed() else { return .skipped }
+                guard shouldProceed.check() else { return .skipped }
                 deletedCalls.append(chatUUID)
                 if chatUUID == "chat-old" {
                     // Simulate a close + detached sweeper arriving while manual GC holds gc.lock.
@@ -2816,7 +2717,7 @@ final class ChatHistoryCleanupTests {
                     }
                     concurrentSweeperResult = GCChatsCommand.drainPending(
                         sessions: store,
-                        chatExists: { _ in true },
+                        lookup: { .synthetic($0) },
                         deleteChatDetailed: { _, _, _ in
                             concurrentSweeperDeleteCalls += 1
                             return .deleted
@@ -2882,9 +2783,9 @@ final class ChatHistoryCleanupTests {
             environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "off"],
             now: now,
             lockTimeout: 2,
-            chatExists: { _ in true },
+            lookup: { .synthetic($0) },
             deleteChatDetailed: { chatUUID, _, shouldProceed in
-                guard shouldProceed() else { return .skipped }
+                guard shouldProceed.check() else { return .skipped }
                 deletedTargets.append(chatUUID)
                 if chatUUID == "chat-old-del" {
                     _ = store.mutate("s_new_del") {
@@ -2919,9 +2820,9 @@ final class ChatHistoryCleanupTests {
             environment: ["GEMINI_TASK_ACP_DELETE_ON_CLOSE": "off"],
             now: now,
             lockTimeout: 2,
-            chatExists: { _ in true },
+            lookup: { .synthetic($0) },
             deleteChatDetailed: { chatUUID, _, shouldProceed in
-                guard shouldProceed() else { return .skipped }
+                guard shouldProceed.check() else { return .skipped }
                 noOpDeleted.append(chatUUID)
                 return .deleted
             },
@@ -2964,9 +2865,9 @@ final class ChatHistoryCleanupTests {
             sessions: manualStore,
             now: now,
             lockTimeout: 2,
-            chatExists: { _ in true },
+            lookup: { .synthetic($0) },
             deleteChatDetailed: { chatUUID, _, shouldProceed in
-                guard shouldProceed() else { return .skipped }
+                guard shouldProceed.check() else { return .skipped }
                 manualDeleted.append(chatUUID)
                 if chatUUID == "chat-old-del" {
                     // Spawn delayed sweeper while manual GC holds gc.lock.
@@ -2974,9 +2875,9 @@ final class ChatHistoryCleanupTests {
                         sweeperStarted.signal()
                         sweeperRC = GCChatsCommand.drainPending(
                             sessions: sweeperStore,
-                            chatExists: { _ in true },
+                            lookup: { .synthetic($0) },
                             deleteChatDetailed: { id, _, check in
-                                guard check() else { return .skipped }
+                                guard check.check() else { return .skipped }
                                 sweeperDeleted.append(id)
                                 return .deleted
                             },
@@ -3008,10 +2909,448 @@ final class ChatHistoryCleanupTests {
         defer { GCChatsCommand.releaseGCLock(heldFD) }
         let timedOutRC = GCChatsCommand.drainPending(
             sessions: sweeperStore,
-            chatExists: { _ in true },
+            lookup: { .synthetic($0) },
             deleteChatDetailed: { _, _, _ in .skipped },
             lockTimeout: 0.1
         )
         XCTAssertEqual(timedOutRC, 1, "drainPending with lockTimeout>0 must report timeout rather than silently succeeding")
+    }
+}
+
+extension ChatHistoryCleanupTests {
+    private func pending(_ id: String = "A") -> SessionRecord {
+        SessionRecord(sessionId: id, chatUUID: id, cwd: "/tmp", model: "Neon", title: "",
+                      createdAt: 1, updatedAt: 2, turnCount: 1, clientKind: .t3Delegated,
+                      closedAt: 100, pendingDeleteAt: 101)
+    }
+
+    func testExplicitAgeAndStrictState() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SessionStore(directory: dir, environment: [:])
+        XCTAssertEqual(try store.allFreshStrict(), [])
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("sessions.json")
+        try Data("[]".utf8).write(to: file)
+        XCTAssertEqual(try store.allFreshStrict(), [])
+        try FileManager.default.removeItem(at: file)
+        XCTAssertNil(try? store.allFreshStrict())
+        try Data("[]".utf8).write(to: file)
+        let invalid = SessionStore(directory: file, environment: [:])
+        XCTAssertNil(try? invalid.allFreshStrict())
+        XCTAssertEqual(GCChatsCommand.inspectReclaimable(sessions: invalid).status, "WARN")
+        XCTAssertEqual(GCChatsCommand.drainPending(sessions: invalid, lookup: { .synthetic($0) },
+            deleteChatDetailed: { _, _, _ in .deleted }), 1)
+        var row = pending()
+        for kind: SessionClientKind? in [.t3Main, .generic, nil, .t3Delegated] {
+            row.clientKind = kind
+            row.threadId = "thread:delegated-task:x"
+            XCTAssertEqual(row.isDelegated, kind == .t3Delegated)
+            row.threadId = "thread:delegated-task:"
+            XCTAssertFalse(row.isDelegated)
+        }
+        _ = store.upsert(pending())
+        for args in [["--older-than", "3600"], ["--older-than=3600"]] {
+            for apply in [true, false] {
+                let options = try GCChatsCommand.parseArguments(args + (apply ? ["--apply", "--all"] : [])).get()
+                for now in [99.0, 3699, 3700] {
+                    var clicks = 0
+                    let result = GCChatsCommand.execute(options: options, sessions: store, now: now,
+                        chatExists: { _ in true }, deleteChat: { _ in clicks += 1; return false })
+                    XCTAssertEqual(clicks, apply && now == 3700 ? 1 : 0)
+                    XCTAssertEqual(result.liveChatCount, now == 3700 ? 1 : 0)
+                    XCTAssertEqual(result.skippedRecentCount, now < 3700 ? 1 : 0)
+                    if apply && now == 3700 { break }
+                }
+            }
+        }
+        for id in ["", "A"] {
+            var recent = pending()
+            recent.chatUUID = id
+            recent.updatedAt = 4000
+            _ = store.upsert(recent)
+            for age in ["3600", "0"] {
+                let options = try GCChatsCommand.parseArguments(["--apply", "--all", "--older-than", age]).get()
+                let result = GCChatsCommand.execute(options: options, sessions: store, now: 3900,
+                    chatExists: { _ in false }, deleteChat: { _ in XCTFail("future"); return false })
+                XCTAssertEqual(result.skippedRecentCount, 1)
+                XCTAssertNotNil(try store.getFresh("A"))
+            }
+        }
+        XCTAssertNil(try? GCChatsCommand.parseArguments(["--older-than=1e100"]).get())
+        XCTAssertEqual(RuntimeConfig.gcMinAge(environment: [RuntimeConfig.gcMinAgeKey: "1e100"]), 3600)
+        let data = try JSONEncoder().encode(pending())
+        let json = String(decoding: data, as: UTF8.self)
+        var damaged = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        damaged["clientKind"] = ["bad"]
+        let malformed = String(decoding: try JSONSerialization.data(withJSONObject: [damaged]), as: UTF8.self)
+        for bad in [malformed, "{", "[\(json),{}]", "[\(json),\(json)]"] {
+            try Data(bad.utf8).write(to: dir.appendingPathComponent("sessions.json"))
+            XCTAssertFalse(GCChatsCommand.inspectReclaimable(sessions: store).registryReadable)
+            XCTAssertEqual(GCChatsCommand.drainPending(sessions: store, lookup: { .synthetic($0) },
+                deleteChatDetailed: { _, _, _ in XCTFail("invalid pending"); return .deleted }), 1)
+            XCTAssertEqual(GCChatsCommand.execute(options: GCChatsOptions(olderThan: 0), sessions: store,
+                now: 500, chatExists: { _ in true }, deleteChat: { _ in false }).failedCount, 1)
+            var output = Data()
+            defer { XCTAssertEqual(try? Data(contentsOf: file), Data(bad.utf8)) }
+            let rc = GCChatsCommand.runManualApplyWithLock(arguments: ["--apply", "--json"],
+                sessions: store, lockTimeout: 0, lookup: { .synthetic($0) },
+                deleteChatDetailed: { _, _, _ in XCTFail("bad state"); return .deleted },
+                writeStdout: { output.append($0) })
+            XCTAssertEqual(rc, 1)
+            XCTAssertEqual((try JSONSerialization.jsonObject(with: output) as? [String: Any])?["ok"] as? Bool, false)
+        }
+    }
+
+    func testDeletionOwnershipAndRestart() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("db").path
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        func sql(_ s: String) { XCTAssertEqual(sqlite3_exec(db, s, nil, nil, nil), SQLITE_OK) }
+        sql("CREATE TABLE ZCHATINFOSTOREDMODEL(Z_PK INTEGER PRIMARY KEY, ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, Z_OPT INTEGER)")
+        sql("INSERT INTO ZCHATINFOSTOREDMODEL VALUES (1,'A','B',2),(2,'c_B','B',1)")
+        func openStore() -> SessionStore { SessionStore(directory: dir, environment: [:]) }
+        let chats = PersistentChatStore(pathProvider: { path })
+        XCTAssertNil(try? chats.binding("A"))
+        XCTAssertNil(try? chats.binding("B"))
+        sql("DELETE FROM ZCHATINFOSTOREDMODEL WHERE Z_PK=2")
+        let target = try chats.binding("A")
+        XCTAssertEqual(target.uuid, "A")
+        XCTAssertNil(try? chats.binding("B"))
+        let sessions = openStore()
+        _ = sessions.upsert(pending())
+        let ambiguous = GCChatsCommand.inspectReclaimable(sessions: sessions, lookup: { _ in throw BindingError.ambiguous })
+        XCTAssertTrue(ambiguous.dbReadable)
+        XCTAssertEqual(ambiguous.status, "WARN")
+        XCTAssertTrue(ambiguous.text(locale: .zhHans).contains("未确认"))
+        var active = pending("B")
+        active.pendingDeleteAt = nil
+        active.closedAt = nil
+        _ = sessions.upsert(active)
+        XCTAssertEqual(GCChatsCommand.drainPending(sessions: sessions, lookup: chats.binding,
+            deleteChatDetailed: { _, _, _ in XCTFail("active Robin sibling"); return .deleted }), 0)
+        XCTAssertEqual(try sessions.allFreshStrict().count, 2)
+        _ = sessions.remove("B")
+        var presses = 0
+        func drain() -> Int32 {
+            GCChatsCommand.drainPending(sessions: openStore(), lookup: chats.binding,
+                deleteChatDetailed: { _, _, gate in
+                    guard gate.begin() else { return .skipped }
+                    XCTAssertTrue(gate.check())
+                    presses += 1
+                    return .resultUnknown
+                })
+        }
+        XCTAssertEqual(drain(), 1)
+        XCTAssertNotNil(openStore().get("A")?.deleteAttempt)
+        XCTAssertEqual(drain(), 1)
+        XCTAssertEqual(GCChatsCommand.runManualApplyWithLock(arguments: ["--apply", "--all"],
+            sessions: openStore(), lockTimeout: 0, lookup: chats.binding,
+            deleteChatDetailed: { _, _, _ in XCTFail("retry"); return .deleted }, writeStdout: { _ in }), 1)
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: MockAgentDriver(), sessions: openStore(), mock: false,
+                                      transport: transport, environment: [:])
+        server.handle(["id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        for (i, method) in ["resume", "set_title", "set_model", "set_config_option", "prompt"].enumerated() {
+            server.handle(["id": i+2, "method": "session/" + method, "params": [
+                "sessionId": "A", "title": "x", "modelId": "Neon", "configId": "model", "value": "Neon", "prompt": [["type":"text","text":"hi"]]
+            ]])
+            XCTAssertNotNil(transport.response(id: i+2)?["error"])
+        }
+        XCTAssertEqual(openStore().get("A")?.chatUUID, "A")
+        let report = GCChatsCommand.inspectReclaimable(sessions: openStore(), lookup: chats.binding)
+        XCTAssertTrue(report.dbReadable)
+        XCTAssertEqual(report.status, "WARN")
+        XCTAssertFalse(report.text(locale: .en).contains("DB unreadable"))
+        XCTAssertEqual(GCChatsCommand.drainPending(sessions: openStore(), lookup: { key in
+            let other = ChatIDNormalizer.idsMatch(key, "A") ? "B" : "A"
+            sql("UPDATE ZCHATINFOSTOREDMODEL SET ZCHATUUID='\(other)', ZROBINCONVERSATIONID='\(other)'")
+            return try chats.binding(key)
+        }, deleteChatDetailed: { _, _, _ in XCTFail("mixed snapshots"); return .deleted }), 1)
+        XCTAssertNotNil(openStore().get("A")?.deleteAttempt)
+        sqlite3_close(db)
+        db = nil
+        try FileManager.default.moveItem(atPath: path, toPath: path + ".original")
+        var other: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &other), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(other, "CREATE TABLE ZCHATINFOSTOREDMODEL(ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT)", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(other)
+        XCTAssertFalse(chats.disappeared(target))
+        XCTAssertEqual(drain(), 1)
+        XCTAssertNotNil(openStore().get("A")?.deleteAttempt)
+        try FileManager.default.removeItem(atPath: path)
+        try FileManager.default.moveItem(atPath: path + ".original", toPath: path)
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        sql("DELETE FROM ZCHATINFOSTOREDMODEL")
+        XCTAssertEqual(drain(), 0)
+        XCTAssertNil(openStore().get("A"))
+        XCTAssertEqual(presses, 1)
+        sql("INSERT INTO ZCHATINFOSTOREDMODEL VALUES (1,'A','B',2)")
+        _ = openStore().upsert(pending())
+        for risk in ["preflight", "success", "rollbackFailure"] {
+            if risk == "rollbackFailure" {
+                sql("INSERT INTO ZCHATINFOSTOREDMODEL VALUES (1,'A','B',2)")
+                _ = openStore().upsert(pending())
+            }
+            var clicks = [Int]()
+            let rc = GCChatsCommand.drainPending(sessions: openStore(), lookup: chats.binding,
+                deleteChatDetailed: { _, _, gate in
+                    var ui: DeleteControlFlow<Int>? = .empty
+                    let result = DeleteControlFlow<Int>.run(snapshot: { ui }, show: { ui = .menu(1,2) },
+                        wait: { _, check in _ = check() }, valid: gate.check, begin: {
+                            guard gate.begin() else { return false }
+                            if risk != "success" { ui = nil }
+                            if risk == "rollbackFailure" {
+                                var linked = self.pending("linked")
+                                linked.chatUUID = "c_A"
+                                _ = openStore().upsert(linked)
+                            }
+                            return true
+                        }, rollback: gate.rollback, press: { node in
+                            clicks.append(node)
+                            if node == 2 { ui = .sheet(3,4) } else { sql("DELETE FROM ZCHATINFOSTOREDMODEL") }
+                            return true
+                        }, cancel: { _ in }, menuTimeout: 1)
+                    return result == .confirmClicked && chats.disappeared(gate.target) ? .deleted : .resultUnknown
+                })
+            XCTAssertEqual(clicks, risk == "success" ? [2,4] : [])
+            XCTAssertEqual(rc, risk == "success" ? 0 : 1)
+            if risk == "preflight" { XCTAssertEqual(openStore().get("A"), pending()) }
+            if risk == "rollbackFailure" {
+                XCTAssertNotNil(openStore().get("A")?.deleteAttempt)
+                XCTAssertNotNil(openStore().get("linked"))
+            }
+            if risk == "success" { XCTAssertNil(openStore().get("A")) }
+        }
+    }
+
+    func testDeleteAXTree() {
+        for risk in ["nestedMenu", "nestedSheet", "wrongRow", "foreignAttribute", "renamed", "switched", "ok", "zh"] {
+            var presses = [Int](), restored = [Int](), cancelled = [Int]()
+            var shown = false
+            var main = 20
+            let roles = [0:"AXApplication", 9:"AXRow", 20:"AXWindow", 30:"AXWindow", 10:"AXButton",
+                         1:"AXMenu", 2:"AXMenuItem", 3:"AXSheet", 4:"AXButton", 6:"AXGroup"]
+            let parents = [10:9, 9:20, 1:risk == "nestedMenu" ? 30 : 6, 6:10, 2:1,
+                           3:risk == "nestedSheet" ? 30 : 20, 4:3, 30:risk == "nestedMenu" ? 10 : 20]
+            let id = "sidebar.conversation." + (risk == "wrongRow" ? "B" : risk == "zh" ? "c_A" : "A")
+            let label = risk == "zh" ? "删除" : "Delete"
+            let tree = DeleteTree<Int>(window: 20, role: { roles[$0] ?? "" }, parent: { parents[$0] },
+                windowConsistent: { risk != "foreignAttribute" || $0 != 6 },
+                identifier: { [10:id, 4:"action-button-1", 2:"performAction"][$0] ?? "" },
+                title: { risk == "renamed" && $0 == 4 ? "Archive" : label }, description: { _ in "" },
+                children: { [0:[20], 20:[10], 10:shown && presses.isEmpty ? [6] : [], 6:[1], 1:[2], 3:[4]][$0] ?? [] },
+                sheets: { $0 == 20 && !presses.isEmpty ? [3] : [] }, enabled: { _ in true },
+                titleMatches: { _ in GeminiUICatalog.isDeleteConfirmSheetTitle(risk == "zh" ? "要删除此任务吗？" : "Delete this chat?") })
+            _ = DeleteControlFlow<Int>.run(snapshot: {
+                tree.snapshot(root: 0, row: 10, uuid: "A", aliases: ["A","B","c_A"], preflight: { main == 20 }, pin: { main == 20 })
+            }, show: { shown = true }, wait: { _, check in _ = check() }, valid: { true }, begin: { true },
+            press: { presses.append($0); if risk == "switched" { main = 30 }; return true },
+            cancel: { cancelled.append($0) }, menuTimeout: 1)
+            DeleteControlFlow<Int>.restore(original: 20, current: { main }, scroll: { restored.append(main) },
+                collapse: { restored.append(main) })
+            XCTAssertEqual(restored, risk == "switched" ? [] : [20,20])
+            XCTAssertEqual(cancelled, [])
+            XCTAssertEqual(presses, ["ok","zh"].contains(risk) ? [2,4] :
+                (["nestedSheet","renamed","switched"].contains(risk) ? [2] : []), risk)
+        }
+        for risk in ["gone","stuck","changed","duplicate","foreign"] {
+            var calls = [Int]()
+            let result = DeleteControlFlow<Int>.clearOrphan(read: {
+                if risk == "foreign" { return nil }
+                if risk == "duplicate" { return [3,4] }
+                if !calls.isEmpty && risk == "gone" { return [] }
+                return [3]
+            }, owned: { _ in risk != "changed" }, cancel: { calls.append($0) },
+            wait: { check in check() })
+            XCTAssertEqual(result, risk == "gone")
+            XCTAssertEqual(calls, ["gone","stuck"].contains(risk) ? [3] : [])
+        }
+    }
+
+    func testOwnedDeleteControls() {
+        for risk in ["staleMenu", "staleConfirm", "lateMenu", "lateConfirm", "missingMenuItem", "missingButton", "old", "otherWindow", "foreign", "multiple", "truncated", "changed", "db", "write",
+                     "staleButton", "noSheet", "confirmError", "otherSheet", "ok"] {
+            var presses: [Int] = [], cancels: [Int] = []
+            var shown = false
+            var validations = 0
+            var polls = 0
+            let result = DeleteControlFlow<Int>.run(snapshot: {
+                if risk == "staleMenu" && validations >= 3 { return nil }
+                if risk == "staleConfirm" && validations >= 4 { return .sheet(3, 7) }
+                if risk == "truncated" || (!presses.isEmpty && risk == "changed") { return nil }
+                let sheet = !presses.isEmpty && risk != "noSheet"
+                let old = risk == "old" || risk == "otherWindow"
+                if shown { polls += 1 }
+                let menu = old || (shown && polls > 1 && !sheet)
+                let parents = [1: risk == "foreign" || risk == "otherWindow" ? 99 : 10, 2: 1,
+                               3: risk == "otherSheet" ? 99 : 20, 4: 3, 10: 20, 5: 1]
+                return .resolve(row: 10, window: 20, rows: [10],
+                    menus: menu ? (risk == "multiple" ? [1, 6] : [1]) : [], sheets: sheet ? [3] : [],
+                    actions: menu && !(risk == "missingMenuItem" && polls == 2) ? [risk == "staleButton" && polls > 2 ? 5 : 2] : [],
+                    confirms: sheet && !(risk == "missingButton" && polls == 5) ? [4] : [], belongs: { parents[$0] == $1 },
+                    enabled: { !($0 == 2 && risk == "lateMenu" && polls == 2 || $0 == 4 && risk == "lateConfirm" && polls == 5) },
+                    titleMatches: { _ in true })
+            }, show: { shown = true }, wait: { _, check in for _ in 0..<4 { if check() { break } } },
+            valid: { validations += 1; return risk != "db" || presses.isEmpty }, begin: { risk != "write" },
+            press: { presses.append($0); return $0 == 4 && risk != "confirmError" },
+            cancel: { cancels.append($0) }, menuTimeout: 1)
+            XCTAssertEqual(presses, ["ok", "confirmError", "lateMenu", "lateConfirm", "missingMenuItem", "missingButton"].contains(risk) ? [2,4] :
+                (["changed","db","noSheet","otherSheet","staleConfirm"].contains(risk) ? [2] : []), risk)
+            XCTAssertEqual(result == .confirmClicked, ["ok","lateMenu","lateConfirm","missingMenuItem","missingButton"].contains(risk))
+            if ["old", "otherWindow", "foreign", "multiple", "otherSheet"].contains(risk) {
+                XCTAssertEqual(cancels, [])
+            }
+        }
+    }
+
+    func testResumeAndDeleteLeaseOrdering() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sessions = SessionStore(directory: dir, environment: [:])
+        let peer = SessionStore(directory: dir, environment: [:])
+        let driver = MockAgentDriver()
+        let transport = RecordingTransport()
+        let server = AcpSessionServer(driver: driver, sessions: sessions, mock: false, transport: transport, environment: [:])
+        server.handle(["id": 1, "method": "initialize", "params": ["protocolVersion": 1]])
+        func resume(_ id: Int) {
+            server.handle(["id": id, "method": "session/resume", "params": ["sessionId": "A"]])
+        }
+        _ = sessions.upsert(pending())
+        for n in 2...4 {
+            var probes = 0
+            driver.bindingProbe = { id in
+                probes += 1
+                if n == 2 { throw BindingError.unavailable }
+                if n == 3 { return .synthetic(id, exists: false) }
+                if probes == 2 { _ = peer.mutate("A") { $0.pendingDeleteAt = 200 } }
+                return .synthetic(id)
+            }
+            resume(n)
+            XCTAssertNotNil(transport.response(id: n)?["error"])
+            XCTAssertNotNil(try peer.getFresh("A")?.pendingDeleteAt)
+        }
+        driver.bindingProbe = { id in
+            XCTAssertEqual(GCChatsCommand.drainPending(sessions: peer, lookup: { .synthetic($0) },
+                deleteChatDetailed: { _, _, _ in XCTFail("resume owns lease"); return .deleted }), 0)
+            return .synthetic(id)
+        }
+        resume(5)
+        XCTAssertNil(transport.response(id: 5)?["error"])
+        XCTAssertNil(try peer.getFresh("A")?.pendingDeleteAt)
+        driver.bindingProbe = nil
+        _ = peer.upsert(pending())
+        XCTAssertEqual(GCChatsCommand.drainPending(sessions: peer, lookup: { .synthetic($0) },
+            deleteChatDetailed: { _, _, gate in
+                resume(6)
+                XCTAssertNotNil(transport.response(id: 6)?["error"])
+                XCTAssertTrue(gate.begin())
+                resume(7)
+                XCTAssertNotNil(transport.response(id: 7)?["error"])
+                return .resultUnknown
+            }), 1)
+        resume(8)
+        XCTAssertNotNil(transport.response(id: 8)?["error"])
+        XCTAssertTrue(driver.recordedSubmittedModels().isEmpty)
+        XCTAssertTrue(transport.recordedUpdates().isEmpty)
+        guard case .acquired(let lease) = SessionTurnLease.tryAcquire(directory: dir, sessionId: "A") else {
+            return XCTFail("lease leaked")
+        }
+        lease.release()
+    }
+
+    func testPendingGroupChangedOrWriteFailed() throws {
+        for risk in ["added", "duringLookup", "removed", "changed", "save", "post", "stale", "corrupt"] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let sessions = SessionStore(directory: dir, environment: [:])
+            let peer = SessionStore(directory: dir, environment: [:])
+            _ = sessions.upsert(pending())
+            var second = pending("second")
+            second.chatUUID = "c_A"
+            if risk == "removed" { _ = sessions.upsert(second) }
+            var calls = 0, lookups = 0
+            let lock = dir.appendingPathComponent("sessions.lock")
+            let rc = GCChatsCommand.runManualApplyWithLock(arguments: ["--apply", "--older-than=0"],
+                sessions: sessions, now: 500, lockTimeout: 0, lookup: { id in
+                    lookups += 1
+                    return .synthetic(id, exists: risk != "stale" || lookups > 1)
+                }, deleteChatDetailed: { _, _, gate in
+                    if risk == "duringLookup" {
+                        XCTAssertFalse(gate.validate("A") { id in
+                            _ = peer.upsert(second)
+                            return .synthetic(id)
+                        })
+                        return .skipped
+                    }
+                    if risk == "added" { _ = peer.upsert(second) }
+                    if risk == "removed" { _ = peer.remove("second") }
+                    if risk == "changed" { _ = peer.mutate("A") { $0.pendingDeleteAt = 123 } }
+                    if risk == "corrupt" {
+                        try? Data("{".utf8).write(to: dir.appendingPathComponent("sessions.json"))
+                    }
+                    func blockSave() {
+                        try? FileManager.default.removeItem(at: lock)
+                        try? FileManager.default.createDirectory(at: lock, withIntermediateDirectories: true)
+                    }
+                    if risk == "save" { blockSave() }
+                    guard gate.check(), gate.begin() else { return .skipped }
+                    calls += 1
+                    if risk == "post" { blockSave() }
+                    return .deleted
+                }, writeStdout: { _ in })
+            XCTAssertEqual(calls, risk == "post" ? 1 : 0, risk)
+            if ["post", "save", "corrupt", "stale"].contains(risk) { XCTAssertEqual(rc, 1) }
+            if risk != "corrupt" {
+                let kept = try peer.getFresh("A")
+                XCTAssertEqual(kept?.chatUUID, "A")
+                XCTAssertEqual(kept?.deleteAttempt != nil, risk == "post")
+            }
+        }
+    }
+
+    func testDelegationCannotOverridePinnedClient() throws {
+        let thread = "thread:delegated-task:x"
+        for (name, policy) in [("Zed","all"), ("Zed","off"), ("Zed","delegated"), ("T3 Code","delegated")] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let sessions = SessionStore(directory: dir, environment: [:])
+            var env = ["T3CODE_THREAD_ID": thread, "GEMINI_TASK_ACP_DELETE_ON_CLOSE": policy]
+            var sweeps = 0
+            if name == "T3 Code" { env["GEMINI_TASK_ACP_CLIENT_ADAPTER"] = "generic" }
+            let transport = RecordingTransport()
+            let server = AcpSessionServer(driver: MockAgentDriver(), sessions: sessions, mock: false,
+                                          transport: transport, environment: env, deleteSweepTrigger: { sweeps += 1 })
+            server.handle(["id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": name]]])
+            server.handle(["id": 2, "method": "session/new", "params": ["cwd": "/tmp", "threadId": thread]])
+            let sid = (transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String ?? ""
+            XCTAssertEqual(sessions.get(sid)?.clientKind, .generic)
+            _ = sessions.mutate(sid) { $0.chatUUID = "A" }
+            server.handle(["id": 3, "method": "session/resume", "params": ["sessionId": sid, "threadId": thread]])
+            XCTAssertEqual(sessions.get(sid)?.isDelegated, false)
+            server.handle(["id": 4, "method": "session/close", "params": ["sessionId": sid]])
+            XCTAssertEqual(sweeps, policy == "all" ? 1 : 0)
+            var closed = try sessions.getFresh(sid)
+            XCTAssertEqual(closed?.pendingDeleteAll, policy == "all" ? true : nil)
+            closed?.pendingDeleteAt = nil
+            XCTAssertNil(closed?.pendingDeleteAll)
+            var old = pending("old")
+            old.clientKind = .generic
+            old.threadId = thread
+            _ = sessions.upsert(old)
+            var calls = 0
+            XCTAssertEqual(GCChatsCommand.drainPending(sessions: sessions, lookup: { .synthetic($0) },
+                deleteChatDetailed: { id, _, _ in XCTAssertEqual(id, "A"); calls += 1; return .deleted }), 0)
+            XCTAssertEqual(calls, policy == "all" ? 1 : 0)
+            let disk = SessionStore(directory: dir, environment: [:])
+            XCTAssertNotNil(disk.get("old")?.pendingDeleteAt)
+            XCTAssertEqual(disk.get(sid) == nil, policy == "all")
+            XCTAssertEqual(GCChatsCommand.inspectReclaimable(sessions: sessions, minAge: 0,
+                chatExists: { _ in true }).reclaimableTotal, 0)
+        }
     }
 }

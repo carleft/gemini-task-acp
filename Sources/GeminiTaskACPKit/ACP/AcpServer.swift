@@ -262,7 +262,7 @@ final class AcpSessionServer {
                 records = records.filter { $0.cwd == filterCwd }
             }
             let sessions = records
-                .filter { $0.pendingDeleteAt == nil }
+                .filter { !$0.deletionBlocked }
                 .map { record -> [String: Any] in
                 [
                     "sessionId": record.sessionId,
@@ -514,43 +514,27 @@ final class AcpSessionServer {
                 return
             }
         }
+        let original = record
+        let bound = RuntimeConfig.cleaned(record.chatUUID)
+        var binding: ChatBinding?
+        func rejectResume(_ reason: String) {
+            respondOutOfTurnError(method: "session/resume", id: id, code: -32002,
+                reason: reason, sessionId: sessionId, message: reason)
+        }
+        if record.deleteAttempt != nil { return rejectResume("delete_result_unknown") }
+        if let bound, record.closedAt != nil || record.pendingDeleteAt != nil {
+            guard let target = try? driver.chatBinding(bound) else { return rejectResume("chat_unverifiable") }
+            guard target.uuid != nil else { return rejectResume("chat_missing") }
+            binding = target
+        }
+        let aliases = binding?.aliases ?? ChatIDNormalizer.seedCandidateIDs(record.chatUUID)
+        func soleBinding() -> Bool {
+            guard let rows = try? sessions.allFreshStrict() else { return false }
+            return SessionRecord.group(rows, id: sessionId, aliases: aliases) == [original]
+        }
+        if binding != nil && !soleBinding() { return rejectResume("chat_binding_conflict") }
         maybeUpgradeAdapter(params: params, prompt: "")
         record = applyIdentityBackfill(record, params: params)
-        // Clear pendingDeleteAt / closedAt BEFORE probing AX so a detached sweeper cannot race resume.
-        if record.pendingDeleteAt != nil || record.closedAt != nil {
-            let preClear = sessions.mutate(sessionId) { row in
-                row.updatedAt = Date().timeIntervalSince1970
-                row.closedAt = nil
-                row.pendingDeleteAt = nil
-            }
-            switch preClear {
-            case .written, .unchanged:
-                break
-            case .notFound:
-                respondOutOfTurnError(
-                    method: "session/resume",
-                    id: id,
-                    code: -32002,
-                    reason: "unknown_session",
-                    sessionId: sessionId,
-                    message: L10n.acpUnknownSession(locale: locale)
-                )
-                return
-            case .failed:
-                respondOutOfTurnError(
-                    method: "session/resume",
-                    id: id,
-                    code: -32603,
-                    reason: "session_persistence_failed",
-                    sessionId: sessionId,
-                    message: L10n.acpTurnFailed(locale: locale)
-                )
-                return
-            }
-        }
-        record.updatedAt = Date().timeIntervalSince1970
-        record.closedAt = nil
-        record.pendingDeleteAt = nil
         record.requestedModel = nil
         let inputs = loadModelCatalogInputs()
         let resolved = resolveResumedObservedModel(
@@ -560,46 +544,27 @@ final class AcpSessionServer {
         )
         let state = modelCatalogState(selected: resolved, inputs: inputs)
         let sanitizedModel = (state.models["currentModelId"] as? String) ?? resolved
-        let identity = record
-        let writeResult = sessions.mutate(sessionId) { row in
-            if row.threadId == nil, let threadId = identity.threadId {
-                row.threadId = threadId
-            }
-            if row.clientKind == nil
-                || (row.clientKind == .generic && identity.clientKind != .generic)
-                || (identity.clientKind == .t3Delegated && row.clientKind != .t3Delegated)
-            {
-                row.clientKind = identity.clientKind
-            }
-            row.model = sanitizedModel
-            row.requestedModel = nil
-            row.updatedAt = Date().timeIntervalSince1970
-            row.closedAt = nil
-            row.pendingDeleteAt = nil
+        if let binding, let bound, (try? driver.chatBinding(bound)) != binding {
+            return rejectResume("chat_binding_changed")
         }
-        switch writeResult {
-        case .written, .unchanged:
-            break
-        case .notFound:
-            respondOutOfTurnError(
-                method: "session/resume",
-                id: id,
-                code: -32002,
-                reason: "unknown_session",
-                sessionId: sessionId,
-                message: L10n.acpUnknownSession(locale: locale)
-            )
-            return
-        case .failed:
-            respondOutOfTurnError(
-                method: "session/resume",
-                id: id,
-                code: -32603,
-                reason: "session_persistence_failed",
-                sessionId: sessionId,
-                message: L10n.acpTurnFailed(locale: locale)
-            )
-            return
+        record.model = sanitizedModel
+        record.updatedAt = Date().timeIntervalSince1970
+        record.closedAt = nil
+        record.pendingDeleteAt = nil
+        if binding != nil {
+            guard sessions.replaceGroup([original], aliases: aliases, with: [record]) else {
+                return rejectResume("session_persistence_failed")
+            }
+        } else {
+            var matched = false
+            let result = sessions.mutate(sessionId) { row in
+                guard row == original else { return }
+                matched = true
+                row = record
+            }
+            guard matched, result == .written || result == .unchanged else {
+                return rejectResume("session_persistence_failed")
+            }
         }
         guard let refreshed = sessions.get(sessionId) else {
             respondOutOfTurnError(
@@ -637,7 +602,7 @@ final class AcpSessionServer {
             )
             return
         }
-        guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
+        guard let sessionId = params["sessionId"] as? String, (try? sessions.getFresh(sessionId))?.deletionBlocked == false else {
             respondOutOfTurnError(
                 method: "session/set_config_option",
                 id: id,
@@ -660,7 +625,7 @@ final class AcpSessionServer {
             return
         }
         let now = Date().timeIntervalSince1970
-        switch sessions.mutate(sessionId, { record in
+        switch sessions.mutate(sessionId, requireActive: true, { record in
             record.model = canonicalModel
             record.requestedModel = canonicalModel
             record.updatedAt = now
@@ -702,7 +667,7 @@ final class AcpSessionServer {
             )
             return
         }
-        guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
+        guard let sessionId = params["sessionId"] as? String, (try? sessions.getFresh(sessionId))?.deletionBlocked == false else {
             respondOutOfTurnError(
                 method: "session/set_model",
                 id: id,
@@ -725,7 +690,7 @@ final class AcpSessionServer {
             return
         }
         let now = Date().timeIntervalSince1970
-        switch sessions.mutate(sessionId, { record in
+        switch sessions.mutate(sessionId, requireActive: true, { record in
             record.model = canonicalModel
             record.requestedModel = canonicalModel
             record.updatedAt = now
@@ -951,6 +916,11 @@ final class AcpSessionServer {
                     reason: "unknown_session",
                     message: L10n.acpUnknownSession(locale: locale)
                 )
+                return
+            }
+            guard !fresh.deletionBlocked else {
+                respondOutOfTurnError(method: "session/prompt", id: id, code: -32002,
+                    reason: "deletion_pending", sessionId: sessionId, message: "deletion_pending")
                 return
             }
             switch recoverUnresolvedLocalChatBinding(sessionId: sessionId) {
@@ -1287,7 +1257,7 @@ final class AcpSessionServer {
     }
 
     private func setSessionTitle(id: Any, params: [String: Any]) {
-        guard let sessionId = params["sessionId"] as? String, sessions.get(sessionId) != nil else {
+        guard let sessionId = params["sessionId"] as? String, (try? sessions.getFresh(sessionId))?.deletionBlocked == false else {
             respondOutOfTurnError(
                 method: "session/set_title",
                 id: id,
@@ -1321,7 +1291,7 @@ final class AcpSessionServer {
             return
         }
         let previousTitle = sessions.get(sessionId)?.title
-        switch sessions.mutate(sessionId, { record in
+        switch sessions.mutate(sessionId, requireActive: true, { record in
             record.title = trimmed
             record.updatedAt = Date().timeIntervalSince1970
         }) {
@@ -1399,17 +1369,11 @@ final class AcpSessionServer {
         let detectedThreadId = RuntimeConfig.cleaned(
             ClientAdapterRegistry.threadID(environment: runtimeEnvironment, params: params)
         )
-        if updated.threadId == nil, let detectedThreadId {
-            updated.threadId = detectedThreadId
-        }
-        let adapterId = currentAdapter().id
-        let classified = SessionClientKind.classify(threadId: updated.threadId, adapterId: adapterId)
-        if updated.clientKind == nil
-            || (updated.clientKind == .generic && classified != .generic)
-            || (classified == .t3Delegated && updated.clientKind != .t3Delegated)
-        {
-            updated.clientKind = classified
-        }
+        guard record.threadId == nil, record.chatUUID.isEmpty, record.turnCount == 0,
+              record.clientKind == nil || record.clientKind == .generic,
+              let detectedThreadId else { return record }
+        updated.threadId = detectedThreadId
+        updated.clientKind = SessionClientKind.classify(threadId: detectedThreadId, adapterId: currentAdapter().id)
         return updated
     }
 
@@ -1429,16 +1393,9 @@ final class AcpSessionServer {
         guard updated.threadId != current.threadId || updated.clientKind != current.clientKind else {
             return .ready(current)
         }
-        switch sessions.mutate(sessionId, { record in
-            if record.threadId == nil {
-                record.threadId = updated.threadId
-            }
-            if record.clientKind == nil
-                || (record.clientKind == .generic && updated.clientKind != .generic)
-                || (updated.clientKind == .t3Delegated && record.clientKind != .t3Delegated)
-            {
-                record.clientKind = updated.clientKind
-            }
+        switch sessions.mutate(sessionId, requireActive: true, { record in
+            guard record == current else { return }
+            record = updated
         }) {
         case .written, .unchanged:
             do {
@@ -1730,7 +1687,7 @@ final class AcpSessionServer {
         } else {
             if target.shouldDelete {
                 if target.record != nil {
-                    if case .persistenceFailed = markPendingDelete(sessionId: sessionId, chatUUID: chatUUID) {
+                    if case .persistenceFailed = markPendingDelete(sessionId: sessionId, chatUUID: chatUUID, policy: target.policy) {
                         finishCloseResponses(sessionId: sessionId, cleanupOutcome: .persistenceFailed)
                         return .persistenceFailed
                     }
@@ -1862,6 +1819,7 @@ final class AcpSessionServer {
         var newlyMarked = false
         var isDelegated = false
         switch sessions.mutate(sessionId, { record in
+            guard !record.deletionBlocked, record.isDelegated else { return }
             if record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                !cleanedChatUUID.isEmpty
             {
@@ -1903,10 +1861,11 @@ final class AcpSessionServer {
         return .success
     }
 
-    private func markPendingDelete(sessionId: String, chatUUID: String?) -> CloseCleanupOutcome {
+    private func markPendingDelete(sessionId: String, chatUUID: String?, policy: DeleteOnClosePolicy) -> CloseCleanupOutcome {
         let now = Date().timeIntervalSince1970
         let trimmed = chatUUID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let result = sessions.mutate(sessionId) { record in
+            guard !record.deletionBlocked, policy.shouldDelete(record: record) else { return }
             if record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !trimmed.isEmpty {
                 record.chatUUID = trimmed
             }
@@ -1914,6 +1873,7 @@ final class AcpSessionServer {
                 record.closedAt = now
             }
             record.pendingDeleteAt = now
+            record.pendingDeleteAll = policy == .all ? true : nil
         }
         switch result {
         case .written, .unchanged:
@@ -1958,7 +1918,7 @@ final class AcpSessionServer {
             // outside the host's RPC timeout.
             if shouldDelete {
                 if record != nil {
-                    let mark = markPendingDelete(sessionId: sessionId, chatUUID: chatUUID)
+                    let mark = markPendingDelete(sessionId: sessionId, chatUUID: chatUUID, policy: policy)
                     if mark == .persistenceFailed {
                         StderrLog.write(
                             "session/close: markPendingDelete persistence failed sessionId=\(sessionId) chatUUID=\(chatUUID)"

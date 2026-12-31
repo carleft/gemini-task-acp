@@ -103,7 +103,10 @@ extension LiveGeminiAXDriver {
         let application = cache.application ?? GeminiAX.applicationElement(pid: pid)
         cache.application = application
         if let existing = cache.window, axIsLiveElement(existing, requireVisibleFrame: true) {
-            return (application, existing)
+            if let main = GeminiAX.mainWindow(in: application), axSame(existing, main) {
+                return (application, existing)
+            }
+            cache.clearWindowRefs()
         }
         cache.clearWindowRefs()
         guard let fresh = GeminiAX.mainWindow(in: application) else { return nil }

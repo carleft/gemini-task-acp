@@ -250,7 +250,7 @@ enum RuntimeConfig {
         guard let raw = cleaned(environment[gcMinAgeKey]),
               let seconds = TimeInterval(raw),
               seconds.isFinite,
-              seconds >= 0 else {
+              seconds >= 0, Int(exactly: seconds.rounded()) != nil else {
             return defaultGCMinAge
         }
         return seconds

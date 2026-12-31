@@ -41,7 +41,7 @@ final class LiveGeminiAXDriver: AgentDriver {
     var lastSubmitTimeoutSnapshotValue: SubmitTimeoutSnapshot?
     var pendingDeleteBatchFocusSnapshot: FocusSnapshot?
     var pendingDeleteBatchGeminiPID: pid_t = 0
-    var pendingDeleteBatchSidebarWasCollapsed = false
+    var pendingDeleteBatchWindow: AXUIElement?
     private let preClickDialogsLock = NSLock()
     private var preClickDialogsByChat: [String: [AXUIElement]] = [:]
 
