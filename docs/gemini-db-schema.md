@@ -73,10 +73,12 @@ Implemented in `Sources/GeminiTaskACPKit/Storage/AccountResolver.swift`:
    - Environment: `GEMINI_TASK_ACP_USER_ALIAS`.
    - Config file: `GEMINI_TASK_ACP_ACCOUNT_CONFIG`, else `~/Library/Application Support/com.google.GeminiMacOS/account_config`.
    - Parse `account_config` as protobuf and read field 4 as UTF-8. It must be non-empty, have no leading/trailing whitespace, and consist only of printable ASCII `0x21...0x7E`; otherwise the alias is unresolved.
-3. Build `<root>` = `~/Library/Caches/com.google.GeminiMacOS/Gemini`.
+3. Build `<root>` = `~/Library/Caches/com.google.GeminiMacOS/Gemini` (default `HOME` honors `environment["HOME"]` when callers omit `home`).
    - If an alias is known: `<root>/<alias>/ChatInfo2.store`.
-   - Otherwise list `<root>` children sorted lexicographically, keep those that contain `ChatInfo2.store`; prefer `user1` if present, else the first. `aliasSource` becomes `fallback-preferred-user1` or `only-cache-directory`.
-   - If none exist: `<root>/user1/ChatInfo2.store` with `fallback-user1-missing`.
+   - Otherwise list `<root>` children sorted lexicographically, keep those that contain `ChatInfo2.store`:
+     - Exactly one store directory: use it with `only-cache-directory`.
+     - Multiple store directories without a resolved alias: fail closed — `alias == nil`, `path == ""`, `aliasSource = ambiguous-multiple-stores`, `candidateAliases` lists every directory (no `user1` or lexicographic guessing).
+   - If none exist: `<root>/user1/ChatInfo2.store` with `fallback-user1-missing` and `alias == nil`.
 
 `account_config` is 18 bytes in the observed install: field 4 (length-delimited, 5 bytes) and field 6 (length-delimited, 9 bytes).
 
@@ -121,8 +123,9 @@ Implemented in `Sources/GeminiTaskACPKit/Storage/AccountResolver.swift`:
   - Watches `<db>` and `<db>-wal`; if either cannot be opened, watches the parent directory and rearms when the file appears.
   - Rearms on `.delete`/`.rename` or when a missing WAL/DB file reappears.
   - `WALWatcher` uses zero debounce; `WALEventSignal` is an `NSCondition` generation counter with `wait(after:timeout:coalesce:)` (default coalesce 25 ms).
-- **Persistent handle (`PersistentChatStore`):** caches one `ChatStoreReader`, reopens if the resolved path changes (refresh every 15 s), if the inode changes, or after a transient SQLite error (20 ms backoff).
-- **Decode cache (`ChatMessageDecryptor`):** keyed by `Z_PK` and validated against `Z_OPT`; invalidated when the store handle generation changes; LRU cap 128 rows. Decrypted `f5` must equal SQL `ZCHATUUID` and `f1` must equal SQL `ZMESSAGEUUID`, otherwise the row is rejected as a hard failure.
+- **Persistent handle (`PersistentChatStore`):** default `pathRefreshInterval = 0` (re-resolve path every access); caches one `ChatStoreReader` while `(path, st_dev, st_ino)` unchanged. `withReader(expectedPath:)` / `withReaderWithGeneration` fail closed on account ambiguity or mid-operation path change (`StoreError.storeChanged`). Transient `SQLITE_BUSY`/`SQLITE_LOCKED` retries once on the same path (20 ms backoff); non-transient errors never re-run the callback on another DB.
+- **Read snapshots (`ReadOnlySQLite.withReadTransaction` / `ChatStoreReader.withReadSnapshot`):** `BEGIN DEFERRED` pins one WAL snapshot across consecutive `SELECT`s inside a read.
+- **Decode cache (`ChatDecryptRowCache` / `ChatMessageDecryptor`):** keyed by `Z_PK` + `Z_OPT`, FIFO eviction, invalidated when the store handle generation changes; optional generation-checked get/store during a single read generation. Decrypted `f5` must equal SQL `ZCHATUUID` and `f1` must equal SQL `ZMESSAGEUUID`, otherwise the row is rejected.
 
 ### 1.5 Other Core Data / SwiftData stores
 
@@ -301,6 +304,8 @@ No views and no triggers exist.
 | `Z_TRANSACTIONSTRING_UNIQUE_NAME` | `ATRANSACTIONSTRING` | UNIQUE (`ZNAME` COLLATE BINARY ASC) |
 
 ### 2.7 ID model: ZCHATUUID vs ZROBINCONVERSATIONID
+Deletion and closed-session recovery use a stricter rule than sidebar ranking. Within a read snapshot, query both columns for each bare and `c_` form, including placeholders, then repeat for the matched row’s Robin ID. Require a single physical row with matching local UUID throughout. Robin-only matches and collisions are unverifiable. To prove disappearance, check the entire saved alias set against both columns within one read transaction, even after the original UUID vanishes. Combining separate empty snapshots can miss a row whose identifier changed. Driver polling, GC finalization and restart recovery share this check. Compare the store instance, path, open generation and file identity during each operation. Recovery also requires the original persisted device and inode.
+
 
 | Relationship | Rows | Share | Notes |
 | --- | --- | --- | --- |
@@ -449,13 +454,15 @@ Fields absent: `f6`–`f8`, `f11`, `f12`, `f14`–`f24`, `f27`–`f38`, `f40+`.
 | `f29` | 0 | 57 | `0` normally, `1` on stopped/aborted backfill (`pk=473`) | `wasStopped` flag |
 | `f31` | 2 | 632 (0–13/msg) | RemyProcessingState (§3.7), 30–679 bytes each; 810 blocks / 59 rows in the 71-assistant snapshot | Tool calls, goal status, progress, task-complete |
 | `f32` | 0 | 57 | always 2 | Completeness state (`2 = complete`) |
-| `f41` | 0 | 52 | `0` normally, `3` observed on stopped error backfill (`pk=473`) | Abort reason (`0 = unspecified`; absent in 5 rows) |
+| `f41` | 0 | 52 | `0` normally, `3` observed on stopped error backfill (`pk=473`) | Abort reason (`0 = unspecified`, `1 = user_stopped`, `2..5 = known failure abort`, `>= 6 = unknown`; absent in 5 rows). Unknown values are classified as `resultEvidence = .unknown` rather than folded into known failure aborts |
 | `f38` | 2 | 1 (96-assistant scan, `pk=508`) | Repeated Canvas artifact payload (`18,243 B`): `f1` metadata (`f1` artifact ID/filename, `f2=1`, `f13` language/extension hint), `f3.f1.f5` raw source (`f1` payload, `f2` lang), `f4`/`f15` fenced Markdown copies, `f6` title, `f7` Canvas URL, `f8` flags | Full Canvas / SVG / code artifact paired with `f19.f1.f62` stub |
 | `f46` | 2 | 51 | `{f1: 41, f2: 41, f3: 41}` | Constant metadata triple |
 | `f47` | 2 | 57 | text/token, 4–10 chars | Model display name (e.g. the UI label shown in the composer) |
 
 **Historical server backfill & turn-binding rule (live verified `pk=469`/`pk=470`/`pk=472`/`pk=473` in `c_<example_chat_id>`):**
 When switching back into a chat whose previous turn was cancelled, Gemini's history refresh can insert an older server-side assistant row (e.g. `pk=469`, `"Gemini can't respond right now. Try again later.\n"`, `f13.f1` from 57 minutes earlier, `f26.f1 = r_<example_msg_id>`) **after** `armBaseline` and **before** the new user prompt row (`pk=470`, `ZISUSERTURN=1`) is persisted; later syncs can even re-insert it (`pk=473`, `idx=11 < 12`). Readers must bind assistant rows to the current turn with three DB-only guards: (1) wait for a new `ZISUSERTURN=1` row after `(baselineUserIndex, baselineUserPK)` and require assistant `(ZMESSAGEINDEX, Z_PK) > (user.ZMESSAGEINDEX, user.Z_PK)`; (2) when both `user.ZMESSAGEUUID` and assistant `f26.f1` are non-empty, require `f26.f1 == user.ZMESSAGEUUID`; (3) reject candidate user or assistant rows whose proto `f13.f1` timestamp is older than `turnStartedAt - 60s`.
+
+**Send and Stop verification.** The bridge checks raw user PKs even when the encrypted payload is NULL or empty. A later update to such a row cannot establish a new Send. Follow-ups recheck both cursors before pressing Send. For new tasks the bridge retains the initial chat set and refreshes the message PK immediately before the press. Without a pinned target, all eligible chats share the same uniqueness check. A provisional user row in another eligible chat prevents binding even if only one row has ciphertext. A cancellation after the press uses the same check. Stop and isolation clearance apply the same timestamp and user pairing rules as reply delivery. They decode only the verified user row, including its exact PK and OPT, so rejecting a stale timestamp cannot fall back to an earlier user. The bridge checks the pinned database identity before accepting decrypted output, including when a file is replaced at the same path. The provisional-row and file replacement scenarios use synthetic fixtures.
 
 Fields absent from all 57 rows in the 71-assistant snapshot: `f4`, `f6`–`f8`, `f11`, `f12`, `f14`–`f18`, `f20`, `f23`, `f24`, `f30`, `f33`–`f37`, `f39`–`f40`, `f42`–`f45`, `f48+`. Top-level **`f38` (Canvas payload)** was not in that 57-row set but appears in the 96-assistant scan (`pk=508`; see §3.5 / Canvas table). In particular, **`f16` (segment type) was never present** on assistant rows in this snapshot; streaming state was carried by `f32` and `f31`.
 
@@ -682,6 +689,14 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 
 **`f28`** = model attribution name (15–21 chars); **`f47`** = model display name (4–10 chars); **`f46`** = `{f1: 41, f2: 41, f3: 41}` constant.
 
+**`resultEvidence` & `missingGeneratedImage` adjudication (content-independent):**
+`ChatMessageProto` → `CachedDecodedRow` → `DBReplySnapshotCombiner` (`DBTurnResultEvaluator`) → `DBReplySnapshot` → `DBTurnCoordinator` → `TurnObservation` carries a body-free `TurnResultEvidence` enum (`.none`, `.retrying`, `.failed`, `.unknown`) and `missingGeneratedImage: Bool` (set **only** when `f19.f1.f21` `GeneratedImage.f4` `has_error == true`; `f5` `is_pending == true` does **not** set it).
+- `f32 = 2` (complete) / `f16 = 2` (final) only prove content shape and `f9.f2` (delivered) only proves message delivery; neither can override an unresolved `f9.f3` non-retryable failure, `f41 = 2..5`, or latest `f31.f5.f1 = 3` (`failed`). Result adjudication is identical for empty text, short text, and image-only rows.
+- `f41 = 2..5` is not short-circuited by `f29 = 1` (`wasStopped`) or by a retryable `f9.f3`; pure user stop (`f41 = 1` and/or `f29 = 1` with no failure/unknown/contradiction) stays `.none` / `completionSignal = .stopped`.
+- Absent `f9` / `f41` remain `.none` (compatible with normal omitted fields). Present-but-unknown `f9` oneof branches, unknown `f41 >= 6`, wrong wire types, nested `f9`/`f31` decode failures or truncations, conflicting repeated `f9`/`f41`, and mutually exclusive terminal states without ordering/recovery proof (e.g., `user_stopped` + failure, explicit task success + failure on the same row or across mismatched turns) report `.unknown`.
+- Same-PK higher-`Z_OPT` updates replace the prior version and can clear failure or `missingGeneratedImage`. Across distinct rows in the same turn, only a strictly ordered same-turn successor with explicit task success (`remyTaskComplete` or `goalStatus == .done`, clean/untruncated/unblocked) clears a hard failure; retryable `f9.f3` can also clear on a clean same-turn `f9.f2` delivered successor. Appended text, empty trailing rows, cache holds, and other-turn successes never clear failure.
+- Raw `f9.f3.f1` error text never leaves the decoder layer (`CachedDecodedRow`, `DBReplySnapshot`, `diagnosticSummary`, `TurnObservation.error`, `probe-db`, and logs contain only redacted codes/flags).
+
 ### 3.9 Turn state machine quick reference
 
 | Phase | SQLite signals | Proto signals (assistant) | Proto signals (user) |
@@ -690,9 +705,11 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 | Thinking | Assistant row inserted (`Z_OPT = 1`, small `ZBYTESIZE`) | `f21` present (`f7.f3` steps), `f32 = 1` (partial) while streaming, `f31` progress blocks | — |
 | Tool consent / waiting user | Assistant row keeps growing; `Z_OPT` increments | `f19.f1.f24` (`action_card_content`) or `f19.f1.f13` (`ROBINToolConsentBlock`, seen live in Git-blocked traces) present **AND** (`f31.f5.f1 = 2` (`blocked`) or `activeToolConsentBlock`, where `ToolConsentBlockState.isActive` requires `hasToolConsentBlock && !remyTaskComplete && !wasStopped && goalStatus != .running && goalStatus != .done`) **AND** `!remyTaskComplete` **AND** `!wasStopped` (note: `f154.f10=1` persists on completed rows like `pk=62`; `f52` is post-answer follow-up chips, not consent) | — |
 | Streaming | Repeated `0x90` updates on assistant row; `ZBYTESIZE`/`ZENCRYPTEDPROTOBYTES` grow; `Z_OPT` increments | `f32 = 1` (partial), `f21` updates, `f31` blocks accumulate; `f3` text grows | — |
-| Complete | Final `0x90` update; `Z_OPT` stops | `f32 = 2` (complete), `f31.f14 = 1` (taskComplete), `f31.f5.f1 = 1` (done), `f9` delivered | — |
-| Stopped | `Z_OPT` stops | `f29 = 1` (wasStopped) and/or `f41 = 1` (userStopped) | — |
-| Failed | `Z_OPT` stops | `f9.f3` failed `{message, retryable, isAuthError}`; `f41 = 2..5` | — |
+| Complete | Final `0x90` update; `Z_OPT` stops | `f32 = 2` (complete), `f31.f14 = 1` (taskComplete), `f31.f5.f1 = 1` (done), `f9` delivered, `resultEvidence = .none` | — |
+| Stopped | `Z_OPT` stops | `f29 = 1` (wasStopped) and/or `f41 = 1` (userStopped) with no failure/unknown/contradiction (`resultEvidence = .none`) | — |
+| Retrying | Waiting for update | `f9.f3` `{retryable: true}` without `f41 = 2..5` or contradiction (`resultEvidence = .retrying`, `completionSignal = .streaming`, approval suppressed) | — |
+| Failed | `Z_OPT` stops | `f9.f3` `{retryable: false}`, `f41 = 2..5` (even with `f29 = 1` or retryable `f9`), or latest `f31.f5.f1 = 3` (`failed`) without recovery (`resultEvidence = .failed`, `completionSignal = .unknown`, independent of text/image presence) | — |
+| Unknown | `Z_OPT` stops or truncated | Unknown `f41 >= 6`, unknown `f9` branch, corrupted/truncated `f9`/`f41`/`f31` control fields, or unresolved mutually exclusive terminal states (`resultEvidence = .unknown`, `completionSignal = .unknown`, approval suppressed) | — |
 
 Observed snapshot: all 57 assistant rows had `f32 = 2`, `f29 = 0`, `f9` delivered; 52 had `f41 = 0` and 5 omitted it; 8 rows had `f31.f5.f1 = 4` (running) or `2` (blocked) with `f31.f14` absent, showing that `f31` status lags the final completeness flag.
 
@@ -705,7 +722,7 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 | ChatInfo `f10` | `ChatInfoProto.decodeTitle` | Chat title |
 | User/assistant `f1`, `f2`, `f3`, `f5`, `f9`, `f10`, `f13`, `f16`, `f28`, `f29`, `f32`, `f41`, `f47` | Core message fields (`DecodedChatMessage`) | UUIDs, sender/role, text, chat UUID, delivery status, timestamp, segment/completeness/abort state, `wasStopped`, model names |
 | Assistant `f19` block `f24` (`action_card_content`) | `DecodedActionCard` / pending check | Folder access (`f166.f1=5`) & command execution (`f166.f1=2`) consent card payload (`f2.f1`, `f154`, `f166`); pending iff paired with `f31.f5.f1 = 2` (`blocked`) + `!remyTaskComplete` + `!wasStopped` |
-| Assistant `f19` block `f13` / `f52` | `DecodedActionCard` (`source: .toolConsentF13`) + presence flags | `f13` decoded behind `GEMINI_TASK_ACP_DECODE_F13_CONSENT` (default `true`) when `f4` `toolConsentActions` has both allow and deny buttons (`hasToolConsentBlock` always set; non-interactive/unknown shapes return `nil` and fall back to 4s grace); `hasElicitationsBlock` (`f52` confirmed live as post-answer follow-up suggestion chips) |
+| Assistant `f19` block `f13` / `f52` | `DecodedActionCard` (`source: .toolConsentF13`) + presence flags | Wire-order precedence: duplicate `f24` card IDs keep the latest occurrence (`deduplicatedActionCards` move-to-end). Non-empty but unparseable `f13`/`f24` clears prior cards on that row (`unparsedConsentAfterLastCard`); unknown `f13` button action fields `>= 12` are rejected (not treated as allow). `f13` decoded behind `GEMINI_TASK_ACP_DECODE_F13_CONSENT` (default `true`); `hasElicitationsBlock` (`f52` confirmed live as post-answer follow-up suggestion chips). Tree instance (`f19` > 64), block (`f19.f1` > 4096), or nested field caps set `controlPlaneTruncated` (`truncC=1` in diagnostics) and block pending cards / false-complete finish. |
 | Assistant `f19.f2` (`Images`) / `f19.f21` (`ImageGenerationBlock`) | `DecodedGeneratedImage` | Generated/referenced images; `f19.f2` skips `ICON`/`TINTED_ICON` (`5`/`6`) and `error_code != 0`, preferring validated `full_size_url` over `url`; `f21.f1` carries `f10` (`im_...`) and `f11.f1` (`image_generation_content/...`) |
 | Assistant `f21` | `thinkingLines` | `f7.f3` step lines emitted as ACP thoughts; `f5` step lines from live planning; `f1`/`f2`/`f4` live status lines parsed internally (not emitted as separate ACP chunks) |
 | Assistant `f31.f1` | `DecodedToolCall` | Structured tool call -> ACP `tool_call` / `tool_call_update` (merged by `tool_call_id` f10; provisional f9 or stable `fallback:` disambiguation on shared f9; T3 emits `kind: "other"` + `rawInput["inferredKind"]`) |

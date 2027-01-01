@@ -72,21 +72,32 @@ struct EncryptedAssistantRow: Equatable {
 enum StoreError: Error, Equatable, CustomStringConvertible {
     case open(String, code: Int32 = 0)
     case query(String, code: Int32 = 0)
+    case storeChanged(String)
+    case ambiguousStore(String)
 
     var sqliteCode: Int32 {
         switch self {
         case .open(_, let code), .query(_, let code):
             return code
+        case .storeChanged, .ambiguousStore:
+            return 0
         }
     }
 
     var isTransient: Bool {
-        ReadOnlySQLite.isTransient(sqliteCode)
+        switch self {
+        case .storeChanged, .ambiguousStore:
+            return false
+        case .open, .query:
+            return ReadOnlySQLite.isTransient(sqliteCode)
+        }
     }
 
     var description: String {
         switch self {
         case .open(let message, _), .query(let message, _):
+            return message
+        case .storeChanged(let message), .ambiguousStore(let message):
             return message
         }
     }

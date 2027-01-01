@@ -48,24 +48,56 @@ extension LiveGeminiAXDriver {
             }
             return err
         }
-        let result = decryptor.readLatestReply(
+        let storePin = TurnStoreReadPin(
+            generation: baseline.storeGeneration,
+            device: baseline.storeDevice,
+            inode: baseline.storeInode
+        )
+        let pinActive = baseline.storeGeneration != nil
+            || baseline.storeDevice != 0
+            || baseline.storeInode != 0
+        let read = decryptor.readLatestReplyWithClaim(
             chatUUID: chatUUID,
             afterIndex: baseline.dbAssistantIndex,
             excludingPK: baseline.dbAssistantPK,
             afterUserIndex: baseline.dbUserIndex,
             excludingUserPK: baseline.dbUserPK,
             requireNewUserRow: baseline.requireNewUserRow,
-            turnStartedAt: baseline.turnStartedAt
+            turnStartedAt: baseline.turnStartedAt,
+            strictBackfillWithoutTurnClock: baseline.turnStartedAt == nil,
+            expectedStorePath: baseline.storePath,
+            expectedStorePin: pinActive ? storePin : nil,
+            requiredUser: state.claimedUserMeta,
+            enforceUniqueNewUser: baseline.requireNewUserRow
         )
+        let result = read.result
+        if let claimed = read.claimedUser {
+            if state.claimedUserMeta == nil {
+                state.claimedUserMeta = claimed
+                if !claimed.messageUUID.isEmpty {
+                    state.claimedUserUUID = claimed.messageUUID
+                }
+            } else if state.claimedUserMeta?.pk == claimed.pk,
+                      state.claimedUserUUID == nil,
+                      !claimed.messageUUID.isEmpty {
+                state.claimedUserMeta = claimed
+                state.claimedUserUUID = claimed.messageUUID
+            }
+        }
         let readUserRowConfirmed: Bool
         if case .noNewRow(let confirmed) = result {
             readUserRowConfirmed = confirmed
         } else {
             readUserRowConfirmed = false
         }
-        let userRowConfirmed = state.userRowConfirmed
-            || readUserRowConfirmed
-            || confirmedUserRow(chatUUID: chatUUID, baseline: baseline)
+        let userRowConfirmed: Bool
+        if case .hardFailure(let message) = result, message == ChatMessageDecryptor.ambiguousUserRowError {
+            userRowConfirmed = false
+        } else {
+            userRowConfirmed = state.userRowConfirmed
+                || readUserRowConfirmed
+                || confirmedUserRow(chatUUID: chatUUID, baseline: baseline)
+        }
         let turnStartedAtAbsolute = baseline.turnStartedAt.map {
             $0 - Date.timeIntervalBetween1970AndReferenceDate
         }
@@ -94,26 +126,31 @@ extension LiveGeminiAXDriver {
         var dbUserPK: Int64?
         var dbValid = true
         var submittedBaseline = StopTurnBaseline(userPK: 0, assistantPK: 0, valid: false)
+        var pinnedStorePath: String?
+        var pinnedGeneration: UInt64?
+        var pinnedDevice: UInt64 = 0
+        var pinnedInode: UInt64 = 0
         switch latestTurnDBMetas(chatUUID) {
         case .success(let pair):
             dbIndex = pair.assistant?.messageIndex
             dbPK = pair.assistant?.pk
             dbUserIndex = pair.user?.messageIndex
             dbUserPK = pair.user?.pk
+            pinnedStorePath = pair.storePath
+            pinnedGeneration = pair.generation
+            pinnedDevice = pair.storeDevice
+            pinnedInode = pair.storeInode
             submittedBaseline = StopTurnBaseline(
                 userPK: pair.user?.pk ?? 0,
-                assistantPK: pair.assistant?.pk ?? 0
+                assistantPK: pair.assistant?.pk ?? 0,
+                generation: pair.generation,
+                storePath: pair.storePath,
+                storeDevice: pair.storeDevice,
+                storeInode: pair.storeInode,
+                turnStartedAt: Date().timeIntervalSince1970
             )
         case .failure:
-            if let prior, prior.dbBaselineValid {
-                dbIndex = prior.dbAssistantIndex
-                dbPK = prior.dbAssistantPK
-                dbUserIndex = prior.dbUserIndex
-                dbUserPK = prior.dbUserPK
-                dbValid = true
-            } else {
-                dbValid = false
-            }
+            dbValid = false
         }
         let baseline = TurnBaseline(
             assistantByteSize: meta.byteSize,
@@ -123,24 +160,47 @@ extension LiveGeminiAXDriver {
             dbUserPK: dbUserPK,
             requireNewUserRow: true,
             turnStartedAt: Date().timeIntervalSince1970,
-            dbBaselineValid: dbValid
+            dbBaselineValid: dbValid,
+            storePath: pinnedStorePath ?? prior?.storePath,
+            storeGeneration: pinnedGeneration,
+            storeDevice: pinnedDevice,
+            storeInode: pinnedInode
         )
         armedBaseline = baseline
         StderrLog.write("baseline bytes=\(baseline.assistantByteSize) dbIndex=\(baseline.dbAssistantIndex.map(String.init) ?? "-") dbPK=\(baseline.dbAssistantPK.map(String.init) ?? "-") userIndex=\(baseline.dbUserIndex.map(String.init) ?? "-") userPK=\(baseline.dbUserPK.map(String.init) ?? "-")")
         return submittedBaseline
     }
 
-    func latestTurnDBMetas(_ chatUUID: String) -> Result<(assistant: AssistantMessageMeta?, user: MessageMeta?), Error> {
-        guard !chatUUID.isEmpty else { return .success((nil, nil)) }
+    struct TurnDBMetaSnapshot: Equatable {
+        var assistant: AssistantMessageMeta?
+        var user: MessageMeta?
+        var storePath: String?
+        var generation: UInt64
+        var storeDevice: UInt64
+        var storeInode: UInt64
+    }
+
+    func latestTurnDBMetas(
+        _ chatUUID: String
+    ) -> Result<TurnDBMetaSnapshot, Error> {
+        guard !chatUUID.isEmpty else {
+            return .success(TurnDBMetaSnapshot(assistant: nil, user: nil, storePath: nil, generation: 0, storeDevice: 0, storeInode: 0))
+        }
         do {
-            guard let pair = try chatStore.withReader({ reader -> (AssistantMessageMeta?, MessageMeta?) in
-                let assistant = try reader.latestAssistantMeta(chatUUID: chatUUID)
-                let user = try reader.latestUserMeta(chatUUID: chatUUID)
-                return (assistant, user)
+            guard let fetched = try chatStore.withReaderWithGeneration({ reader in
+                let metas = try reader.latestTurnDBMetasVerified(chatUUID: chatUUID)
+                return (metas.assistant, metas.user, reader.path)
             }) else {
                 return .failure(StoreError.open("chat store unavailable"))
             }
-            return .success(pair)
+            return .success(TurnDBMetaSnapshot(
+                assistant: fetched.value.0,
+                user: fetched.value.1,
+                storePath: fetched.path,
+                generation: fetched.generation,
+                storeDevice: fetched.device,
+                storeInode: fetched.inode
+            ))
         } catch {
             return .failure(error)
         }
@@ -164,12 +224,29 @@ extension LiveGeminiAXDriver {
         baseline.requireNewUserRow = true
         baseline.turnStartedAt = baseline.turnStartedAt ?? Date().timeIntervalSince1970
         baseline.dbBaselineValid = true
+        baseline.storePath = preSend.storePath ?? baseline.storePath
         armedBaseline = baseline
     }
 
-    func commitBaseline(chatUUID: String) {
+    func pinnedStopBaseline(from armed: TurnBaseline) -> StopTurnBaseline {
+        StopTurnBaseline(
+            userPK: armed.dbUserPK ?? 0,
+            assistantPK: armed.dbAssistantPK ?? 0,
+            valid: armed.dbBaselineValid,
+            generation: armed.storeGeneration,
+            storePath: armed.storePath,
+            storeDevice: armed.storeDevice,
+            storeInode: armed.storeInode,
+            turnStartedAt: armed.turnStartedAt
+        )
+    }
+
+    func commitBaseline(chatUUID: String, stopBaseline: StopTurnBaseline? = nil) {
         decryptor.release(chatUUID: chatUUID)
         baselines[chatUUID] = armedBaseline ?? .empty
+        if let stopBaseline, stopBaseline.valid {
+            lastSubmittedBaselineByChat[chatUUID] = stopBaseline
+        }
         if let pressedAt = armedSendPressedAt {
             sendPressedAtByChat[chatUUID] = pressedAt
         } else {

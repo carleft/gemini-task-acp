@@ -328,7 +328,7 @@ final class ReduceAXOperationsTests {
         let decryptor = ChatMessageDecryptor(chatStore: chatStore, keystore: StaticTestKeystore(key: key))
 
         // Case 1: Completed assistant row -> skip AX stop.
-        try insertStopTestUser(path: storePath, pk: 1, chatUUID: "c_done", index: 0)
+        try insertStopTestUser(path: storePath, pk: 1, chatUUID: "c_done", index: 0, key: key)
         try insertStopTestAssistant(
             path: storePath,
             pk: 2,
@@ -353,7 +353,7 @@ final class ReduceAXOperationsTests {
         XCTAssertEqual(axCalled, 0)
 
         // Case 2: Stopped assistant row (`wasStopped = true`) -> skip AX stop.
-        try insertStopTestUser(path: storePath, pk: 3, chatUUID: "c_stopped", index: 0)
+        try insertStopTestUser(path: storePath, pk: 3, chatUUID: "c_stopped", index: 0, key: key)
         try insertStopTestAssistant(
             path: storePath,
             pk: 4,
@@ -366,7 +366,7 @@ final class ReduceAXOperationsTests {
         XCTAssertTrue(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_stopped", chatStore: chatStore, decryptor: decryptor))
 
         // Case 3: Streaming assistant row -> conservative fallback to AX.
-        try insertStopTestUser(path: storePath, pk: 5, chatUUID: "c_streaming", index: 0)
+        try insertStopTestUser(path: storePath, pk: 5, chatUUID: "c_streaming", index: 0, key: key)
         try insertStopTestAssistant(
             path: storePath,
             pk: 6,
@@ -390,7 +390,7 @@ final class ReduceAXOperationsTests {
         XCTAssertEqual(axCalled, 1)
 
         // Case 4: Pending approval / action card / tool consent block -> conservative fallback to AX.
-        try insertStopTestUser(path: storePath, pk: 7, chatUUID: "c_consent", index: 0)
+        try insertStopTestUser(path: storePath, pk: 7, chatUUID: "c_consent", index: 0, key: key)
         try insertStopTestAssistant(
             path: storePath,
             pk: 8,
@@ -413,7 +413,7 @@ final class ReduceAXOperationsTests {
         XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_consent", chatStore: chatStore, decryptor: decryptor))
 
         // Case 5: waitingForUser == true (browser actuation waiting state) -> conservative fallback to AX.
-        try insertStopTestUser(path: storePath, pk: 10, chatUUID: "c_waiting", index: 0)
+        try insertStopTestUser(path: storePath, pk: 10, chatUUID: "c_waiting", index: 0, key: key)
         try insertStopTestAssistant(
             path: storePath,
             pk: 11,
@@ -428,7 +428,7 @@ final class ReduceAXOperationsTests {
         XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_waiting", chatStore: chatStore, decryptor: decryptor))
 
         // Case 6: Latest message is a user turn (newer than last completed assistant) -> conservative fallback to AX.
-        try insertStopTestUser(path: storePath, pk: 9, chatUUID: "c_done", index: 2)
+        try insertStopTestUser(path: storePath, pk: 9, chatUUID: "c_done", index: 2, key: key)
         XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: "c_done", chatStore: chatStore, decryptor: decryptor))
 
         // Case 7: Missing chat / empty chatUUID / unavailable DB -> conservative fallback to AX.
@@ -458,7 +458,7 @@ final class ReduceAXOperationsTests {
         ]
         for (offset, chat) in followUpChats.enumerated() {
             let base = Int64(100 + offset * 10)
-            try insertStopTestUser(path: storePath, pk: base, chatUUID: chat, index: 0)
+            try insertStopTestUser(path: storePath, pk: base, chatUUID: chat, index: 0, key: key)
             try insertStopTestAssistant(
                 path: storePath,
                 pk: base + 1,
@@ -497,7 +497,7 @@ final class ReduceAXOperationsTests {
         XCTAssertEqual(axCalls, 1, "stale previous turn must fall back to AX stop")
 
         // Case B1: new user row flushed, but no new assistant row yet.
-        try insertStopTestUser(path: storePath, pk: 112, chatUUID: "c_followup_user_only", index: 2)
+        try insertStopTestUser(path: storePath, pk: 112, chatUUID: "c_followup_user_only", index: 2, key: key)
         let userOnlyBaseline = StopTurnBaseline(userPK: 110, assistantPK: 111)
         XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(
             chatUUID: "c_followup_user_only",
@@ -507,7 +507,7 @@ final class ReduceAXOperationsTests {
         ))
 
         // Case B2: new user row flushed and new assistant still streaming.
-        try insertStopTestUser(path: storePath, pk: 122, chatUUID: "c_followup_streaming", index: 2)
+        try insertStopTestUser(path: storePath, pk: 122, chatUUID: "c_followup_streaming", index: 2, key: key)
         try insertStopTestAssistant(
             path: storePath,
             pk: 123,
@@ -525,7 +525,7 @@ final class ReduceAXOperationsTests {
         ))
 
         // Case C: new user row and terminal assistant beyond baseline -> skip AX stop.
-        try insertStopTestUser(path: storePath, pk: 132, chatUUID: "c_followup_terminal", index: 2)
+        try insertStopTestUser(path: storePath, pk: 132, chatUUID: "c_followup_terminal", index: 2, key: key)
         try insertStopTestAssistant(
             path: storePath,
             pk: 133,
@@ -550,7 +550,7 @@ final class ReduceAXOperationsTests {
             decryptor: decryptor,
             baseline: newBaseline
         ))
-        try insertStopTestUser(path: storePath, pk: 140, chatUUID: "c_followup_new", index: 0)
+        try insertStopTestUser(path: storePath, pk: 140, chatUUID: "c_followup_new", index: 0, key: key)
         XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(
             chatUUID: "c_followup_new",
             chatStore: chatStore,
@@ -876,7 +876,13 @@ private func createStopTestStore(at path: String) throws {
     }
 }
 
-private func insertStopTestUser(path: String, pk: Int64, chatUUID: String, index: Int) throws {
+private func insertStopTestUser(path: String, pk: Int64, chatUUID: String, index: Int, key: SymmetricKey) throws {
+    let proto = ChatMessageProto.encodeForTesting(messageUUID: "u\(pk)", sender: 1, text: "test", chatUUID: chatUUID)
+    var nonce = Data(repeating: 0, count: 12)
+    nonce[0] = UInt8(truncatingIfNeeded: pk)
+    nonce[1] = 1
+    let blob = try ArgoCrypt.encryptForTesting(plaintext: proto, key: key, nonce: nonce)
+    let hex = "X'" + blob.map { String(format: "%02X", $0) }.joined() + "'"
     var db: OpaquePointer?
     guard sqlite3_open(path, &db) == SQLITE_OK, let db else {
         if let db { sqlite3_close(db) }
@@ -886,7 +892,7 @@ private func insertStopTestUser(path: String, pk: Int64, chatUUID: String, index
     let sql = """
     INSERT INTO ZCHATMESSAGESTOREDMODEL
       (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
-    VALUES (\(pk), 1, '\(chatUUID)', 1, \(index), 1, 'u\(pk)', 0, X'01');
+    VALUES (\(pk), 1, '\(chatUUID)', 1, \(index), \(blob.count), 'u\(pk)', 0, \(hex));
     """
     guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
         throw NSError(domain: "ReduceAXOperationsTests", code: 4)

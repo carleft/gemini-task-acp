@@ -39,7 +39,11 @@ struct TurnStallWatchdog {
         // Approval includes the synchronous reverse request, click retries and convergence.
         // Discard the clock, so the first eligible read after a wait starts a fresh window.
         let userWait = sample.waitingForInput && !TurnEngine.hasCardlessConsent(sample)
-        if waiting || sample.approval != nil || userWait || sample.browserWaitingForUser {
+        let browserWait = sample.browserWaitingForUser
+        let retrying = sample.resultEvidence == .retrying
+        let pauseProgress = waiting || sample.approval != nil
+            || (!retrying && (userWait || browserWait))
+        if pauseProgress {
             didReset = true
             progressAt = nil
             return nil

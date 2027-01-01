@@ -18,6 +18,17 @@ final class TurnTerminalOutcomeTests {
         testCompletedReflowFastPathEndTurn()
         testDeferredToolCompletionUntilCommit()
         testWireToolStatusNeverCancelled()
+        testFromFinishBecauseWhitelistAndUnknown()
+        testFinishFailureFirstFrameContent()
+        testFinishFailureEmptyFrameFlushesTailWithoutReplay()
+        testFinishFailureNoRichMediaAndIdempotent()
+        testSettlingPhaseDefersUntilCommitAndAllowsInterrupts()
+        try testEmitPresentedStopsAndSkipsCountersOnPartialWrite()
+        try testTurnExecutorResultEvidenceAndTransportClosed()
+        try testP08ReviewRegressions()
+        testStallWatchdogRetryingIgnoresBrowserWait()
+        try testTurnExecutorRetryingExhaustedWithBrowserWait()
+        try testTurnExecutorNoUserRowThenRetryingExhaustedStopsOnce()
     }
 
     func testMappingTable() {
@@ -25,15 +36,164 @@ final class TurnTerminalOutcomeTests {
         XCTAssertEqual(stopped.phase, .stopped)
         XCTAssertEqual(stopped.openToolStatus, "cancelled")
         XCTAssertEqual(stopped.acpStopReason, "cancelled")
+        XCTAssertFalse(stopped.isError)
 
         let complete = TurnTerminalOutcome.fromFinishBecause("db-complete")
         XCTAssertEqual(complete.phase, .complete)
         XCTAssertEqual(complete.openToolStatus, "completed")
         XCTAssertEqual(complete.acpStopReason, "end_turn")
+        XCTAssertFalse(complete.isError)
 
         let consent = TurnTerminalOutcome.fromFinishBecause(TurnEngine.unresolvedConsentBlockReason)
         XCTAssertEqual(consent.openToolStatus, "failed")
         XCTAssertEqual(consent.acpStopReason, "end_turn")
+        XCTAssertFalse(consent.isError)
+    }
+
+    func testFromFinishBecauseWhitelistAndUnknown() {
+        for because in ["db-complete", "db-settled", "empty-settled", "waitingForUser"] {
+            let outcome = TurnTerminalOutcome.fromFinishBecause(because)
+            XCTAssertEqual(outcome.kind, .success, because)
+            XCTAssertEqual(outcome.acpStopReason, "end_turn", because)
+            XCTAssertNil(outcome.errorCode, because)
+        }
+        let stoppedEmpty = TurnTerminalOutcome.fromFinishBecause("db-stopped-empty")
+        XCTAssertEqual(stoppedEmpty.kind, .cancelled)
+        XCTAssertEqual(stoppedEmpty.acpStopReason, "cancelled")
+        for because in [
+            TurnTerminalOutcome.unresolvedConsentBlockReason,
+            "requires-user-consent",
+            "app-connection-required",
+            "post-click-reply-settled",
+        ] {
+            let outcome = TurnTerminalOutcome.fromFinishBecause(because)
+            XCTAssertEqual(outcome.openToolStatus, "failed", because)
+            XCTAssertEqual(outcome.acpStopReason, "end_turn", because)
+            XCTAssertEqual(outcome.phase, .complete, because)
+            XCTAssertEqual(outcome.kind, .controlledFailure, because)
+        }
+        let mystery = TurnTerminalOutcome.fromFinishBecause("not-a-real-because")
+        XCTAssertEqual(mystery.errorCode, TurnTerminalOutcome.outcomeUnknownCode)
+        XCTAssertEqual(mystery.kind, .unknown)
+        XCTAssertTrue(mystery.isError)
+        XCTAssertEqual(mystery.acpStopReason, "failure")
+        let explicit = TurnTerminalOutcome.failure(reason: "db-error")
+        XCTAssertEqual(explicit.errorCode, TurnTerminalOutcome.outcomeFailedCode)
+        XCTAssertEqual(explicit.kind, .explicitFailure)
+    }
+
+    func testFinishFailureFirstFrameContent() {
+        let engine = TurnEngine(thoughtPrefix: "term-fail-first", dbSettle: 0, dbCompleteSettle: 0)
+        let openCall = DecodedToolCall(toolCallId: "tc-fail", name: "run", summary: "Run")
+        var sample = terminalObs(markdown: "partial", completion: .streaming)
+        sample.generatedImages = [DecodedGeneratedImage(dedupKey: "img-fail", blockSource: "gen")]
+        sample.remyToolCalls = [openCall]
+        let failed = engine.finishFailure(
+            TurnEngineInput(observation: sample, obsSeq: 1, now: 1),
+            reason: "db-error"
+        )
+        XCTAssertEqual(failed.terminal?.errorCode, TurnTerminalOutcome.outcomeFailedCode)
+        XCTAssertTrue(failed.update.emitted.contains("partial"))
+        XCTAssertTrue(failed.events.contains { if case .imageGenerated = $0 { return true }; return false })
+        XCTAssertTrue(failed.events.contains {
+            if case .toolCall(let call, true, "failed", _, _) = $0 { return call.toolCallId == "tc-fail" }
+            return false
+        })
+        XCTAssertFalse(failed.events.contains { if case .followUpSuggestions = $0 { return true }; return false })
+        XCTAssertFalse(failed.events.contains { if case .documentArtifacts = $0 { return true }; return false })
+        XCTAssertFalse(failed.events.contains { if case .webSources = $0 { return true }; return false })
+        XCTAssertEqual(failed.events.filter { if case .turnEnded = $0 { return true }; return false }.count, 1)
+        XCTAssertTrue(engine.turnHasEnded)
+    }
+
+    func testFinishFailureEmptyFrameFlushesTailWithoutReplay() {
+        let engine = TurnEngine(thoughtPrefix: "term-fail-tail", dbSettle: 0, dbCompleteSettle: 0)
+        var streaming = terminalObs(markdown: "Alpha\n\nBeta", completion: .streaming)
+        streaming.stopVisible = true
+        let mid = engine.process(TurnEngineInput(observation: streaming, obsSeq: 1, now: 1))
+        XCTAssertEqual(mid.update.emitted, "Alpha\n")
+        let emittedBeforeFail = mid.update.emitted
+        var emptyFail = terminalObs(markdown: "", completion: .streaming)
+        emptyFail.stopVisible = false
+        let failed = engine.finishFailure(
+            TurnEngineInput(observation: emptyFail, obsSeq: 2, now: 2),
+            reason: "db-error"
+        )
+        XCTAssertEqual(failed.update.emitted, "Alpha\n\nBeta")
+        let deltas = failed.events.compactMap { event -> String? in
+            if case .answerDelta(let text, _, _) = event { return text }
+            return nil
+        }
+        XCTAssertEqual(deltas.joined(), "\nBeta")
+        XCTAssertEqual(emittedBeforeFail + deltas.joined(), "Alpha\n\nBeta")
+    }
+
+    func testFinishFailureNoRichMediaAndIdempotent() {
+        let engine = TurnEngine(thoughtPrefix: "term-fail-idem", dbSettle: 0, dbCompleteSettle: 0)
+        var sample = terminalObs(markdown: "Done", completion: .complete)
+        sample.followUpSuggestions = DecodedFollowUpSuggestions(
+            header: "Next",
+            items: [DecodedSuggestionItem(label: "A", prompt: "a", description: "")],
+            dedupKey: "fu"
+        )
+        sample.documentArtifacts = [DecodedDocumentArtifact(title: "Doc", dedupKey: "doc-1")]
+        let first = engine.finishFailure(
+            TurnEngineInput(observation: sample, obsSeq: 1, now: 1),
+            reason: "db-error"
+        )
+        XCTAssertFalse(first.events.contains { if case .followUpSuggestions = $0 { return true }; return false })
+        let second = engine.finishFailure(
+            TurnEngineInput(observation: sample, obsSeq: 2, now: 2),
+            reason: "db-error"
+        )
+        XCTAssertTrue(second.events.isEmpty)
+        let afterProcess = engine.process(TurnEngineInput(observation: sample, obsSeq: 3, now: 3))
+        XCTAssertTrue(afterProcess.events.isEmpty)
+        let afterFinish = engine.finish(TurnEngineInput(observation: sample, obsSeq: 4, now: 4, commitFinal: true))
+        XCTAssertTrue(afterFinish.events.isEmpty)
+    }
+
+    func testSettlingPhaseDefersUntilCommitAndAllowsInterrupts() {
+        let engine = TurnEngine(thoughtPrefix: "term-settling", dbSettle: 0, dbCompleteSettle: 0)
+        var settled = terminalObs(markdown: "Alpha", completion: .complete)
+        settled.stopVisible = false
+        _ = engine.process(TurnEngineInput(observation: settled, obsSeq: 1, now: 1))
+        let ready = engine.process(TurnEngineInput(observation: settled, obsSeq: 2, now: 2))
+        XCTAssertTrue(ready.readyToFinish)
+        XCTAssertEqual(engine.phase, .settling)
+        XCTAssertFalse(engine.turnHasEnded)
+
+        var approval = settled
+        approval.approval = ApprovalRequest(
+            kind: "tool",
+            title: "Allow git?",
+            target: "git status",
+            identity: "card-1",
+            allowLabel: "Allow",
+            denyLabel: "Deny"
+        )
+        _ = engine.process(TurnEngineInput(observation: approval, obsSeq: 2, now: 2, interrupt: .approval))
+        XCTAssertEqual(engine.phase, .waitingPermission)
+        XCTAssertFalse(engine.turnHasEnded)
+
+        var f52 = settled
+        f52.waitingForInput = true
+        f52.hasElicitationsBlock = true
+        f52.followUpSuggestions = DecodedFollowUpSuggestions(
+            header: "Pick",
+            items: [DecodedSuggestionItem(label: "A", prompt: "a", description: "")],
+            dedupKey: "f52"
+        )
+        let ask = engine.process(TurnEngineInput(observation: f52, obsSeq: 3, now: 3, interrupt: .waitingForUser))
+        XCTAssertEqual(engine.phase, .waitingUser)
+        XCTAssertFalse(ask.events.contains { if case .turnEnded = $0 { return true }; return false })
+
+        let failed = engine.finishFailure(
+            TurnEngineInput(observation: settled, obsSeq: 4, now: 4),
+            reason: "db-error"
+        )
+        XCTAssertEqual(failed.phase, .failed)
+        XCTAssertTrue(engine.turnHasEnded)
     }
 
     func testDbStoppedEmptyFinish() {
@@ -202,7 +362,7 @@ final class TurnTerminalOutcomeTests {
         _ = engine.process(TurnEngineInput(observation: settled, obsSeq: 1, now: 1))
         let ready = engine.process(TurnEngineInput(observation: settled, obsSeq: 2, now: 2))
         XCTAssertTrue(ready.readyToFinish)
-        XCTAssertEqual(engine.phase, .complete)
+        XCTAssertEqual(engine.phase, .settling)
         XCTAssertFalse(engine.turnHasEnded)
 
         let controlBeforeCommit = TurnControl()
@@ -286,7 +446,7 @@ final class TurnTerminalOutcomeTests {
         candidateSample.remyToolCalls = [gitCall]
         _ = engineCandidate.process(TurnEngineInput(observation: candidateSample, obsSeq: 1, now: 1))
         XCTAssertTrue(engineCandidate.process(TurnEngineInput(observation: candidateSample, obsSeq: 2, now: 2)).readyToFinish)
-        XCTAssertEqual(engineCandidate.phase, .complete)
+        XCTAssertEqual(engineCandidate.phase, .settling)
         XCTAssertFalse(engineCandidate.turnHasEnded)
         let candidateStopped = engineCandidate.markStopped(reason: "client")
         XCTAssertEqual(candidateStopped.phase, .stopped)
@@ -802,6 +962,499 @@ final class TurnTerminalOutcomeTests {
             })
         }
         XCTAssertEqual(TurnTerminalOutcome.fromFinishBecause(because).acpStopReason, acpStopReason)
+    }
+
+    func testEmitPresentedStopsAndSkipsCountersOnPartialWrite() throws {
+        final class PartialAfterOneTransport: AcpTransport {
+            private(set) var closed = false
+            private(set) var notifyCalls = 0
+            var failAtCall: Int
+            init(failAtCall: Int) { self.failAtCall = failAtCall }
+            var outputClosed: Bool { closed }
+            func readMessage() -> [String: Any]? { nil }
+            func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { closed ? .notWritten : .complete }
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult { closed ? .notWritten : .complete }
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { closed ? .notWritten : .complete }
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult {
+                notifyCalls += 1
+                if notifyCalls >= failAtCall {
+                    closed = true
+                    return .partial
+                }
+                return .complete
+            }
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? { nil }
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? {
+                return nil
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("p08-emit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let transport = PartialAfterOneTransport(failAtCall: 2)
+        let log = TurnLog(environment: [:], directory: dir.path)
+        let trace = TurnTrace(logDir: dir.path, traceDir: dir.path, env: ["GEMINI_TASK_ACP_TRACE_CONTENT": "1"])
+        trace.begin(sessionId: "s", chatUUID: "c", prompt: "p", turnId: "t-partial", clientAdapter: "generic")
+        var counters = TurnDispatchCounters()
+        let emitter = TurnEventEmitter(transport: transport, turnLog: log)
+        let presented = PresenterOutput(
+            events: [
+                .answer(text: "first", messageId: "m1", reflowed: false, cumulativeLen: 5),
+                .answer(text: "second", messageId: "m1", reflowed: true, cumulativeLen: 11),
+                .answer(text: "third", messageId: "m1", reflowed: false, cumulativeLen: 16),
+            ],
+            decisions: []
+        )
+        emitter.emitPresented(
+            presented, presenterClientID: "generic", sessionId: "s",
+            turnId: "t-partial", obsSeq: 1, trace: trace, counters: &counters
+        )
+        XCTAssertEqual(transport.notifyCalls, 2)
+        XCTAssertEqual(counters.answerChunks, 1)
+        XCTAssertEqual(counters.reflows, 0)
+        XCTAssertEqual(trace.answerChunks, 1)
+        XCTAssertEqual(trace.reflows, 0)
+    }
+
+    func testTurnExecutorResultEvidenceAndTransportClosed() throws {
+        final class EvidenceDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.01
+            let fastPollInterval: TimeInterval = 0.01
+            var evidence: TurnResultEvidence
+            var markdown: String
+            var stopCalled = 0
+            init(evidence: TurnResultEvidence, markdown: String) {
+                self.evidence = evidence
+                self.markdown = markdown
+            }
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String { "chat-p08" }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(
+                    markdown: markdown,
+                    stopVisible: false,
+                    byteSize: max(1, markdown.utf8.count),
+                    error: evidence == .none ? nil : "synthetic",
+                    replyFromDB: true,
+                    origin: .assistant,
+                    dbDiagnostic: "res=\(evidence)",
+                    dbCompletion: .unknown,
+                    remyToolCalls: [DecodedToolCall(toolCallId: "tc-1", name: "shell", summary: "", explanation: "run", action: "", toolCallType: 0)],
+                    resultEvidence: evidence
+                )
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .failure("not-implemented") }
+            func stopConversation(chatUUID: String) -> Bool { stopCalled += 1; return true }
+            func stopSelectedConversation(chatUUID: String) -> Bool { stopCalled += 1; return false }
+            func lastStopEvidence() -> StopTurnEvidence? {
+                stopCalled > 0 ? StopTurnEvidence(outcome: .axPressedUnconfirmed, stopConfirmed: false, axPressed: true) : nil
+            }
+        }
+
+        for (evidence, expectedCode) in [
+            (TurnResultEvidence.failed, TurnTerminalOutcome.outcomeFailedCode),
+            (TurnResultEvidence.unknown, TurnTerminalOutcome.outcomeUnknownCode),
+        ] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("p08-exec-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let driver = EvidenceDriver(evidence: evidence, markdown: "partial body")
+            let transport = RecordingTransport()
+            let sessions = SessionStore(directory: dir, environment: [:])
+            let server = AcpSessionServer(
+                driver: driver, sessions: sessions, mock: false, transport: transport,
+                environment: ["GEMINI_TASK_ACP_STATE_DIR": dir.path, "GEMINI_TASK_ACP_LOG_DIR": dir.path]
+            )
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "zed"]]])
+            server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": dir.path, "mcpServers": []]])
+            let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": ["sessionId": sid, "prompt": [["type": "text", "text": "go"]]]])
+            let resp = transport.waitForResponse(id: 3, timeout: 4.0)
+            let errObj = resp?["error"] as? [String: Any]
+            XCTAssertEqual(errObj?["code"] as? Int, -32603)
+            let data = errObj?["data"] as? [String: Any]
+            XCTAssertEqual(data?["code"] as? String, expectedCode)
+            XCTAssertEqual(data?["partial"] as? Bool, true)
+            if evidence == .unknown {
+                XCTAssertEqual(driver.stopCalled, 1)
+                XCTAssertEqual(data?["stopConfirmed"] as? Bool, false)
+                XCTAssertEqual(sessions.get(sid)?.unsettledTurn?.kind, .stopUnconfirmed)
+            } else {
+                XCTAssertEqual(driver.stopCalled, 0)
+                XCTAssertNil(sessions.get(sid)?.unsettledTurn)
+            }
+            XCTAssertTrue(transport.recordedMessageText().contains("partial body"))
+            let failedTool = transport.recordedUpdates().contains { item in
+                let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]
+                return update?["toolCallId"] as? String == "tc-1" && update?["status"] as? String == "failed"
+            }
+            XCTAssertTrue(failedTool, "open tool must close as failed on \(evidence)")
+        }
+    }
+
+    func testP08ReviewRegressions() throws {
+        // 1. P0-3: First-frame write failure must leave counters.hasPartialOutput == false.
+        final class FailFirstTransport: AcpTransport {
+            private(set) var closed = false
+            var outputClosed: Bool { closed }
+            func readMessage() -> [String: Any]? { nil }
+            func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { .notWritten }
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult { .notWritten }
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { .notWritten }
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult {
+                closed = true
+                return .partial
+            }
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? { nil }
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? {
+                control?.markOutputClosed()
+                closed = true
+                return nil
+            }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("p08-r2-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = TurnLog(environment: [:], directory: dir.path)
+        let trace = TurnTrace(logDir: dir.path, traceDir: dir.path, env: [:])
+        let failFirst = FailFirstTransport()
+        var counters = TurnDispatchCounters()
+        let emitter = TurnEventEmitter(transport: failFirst, turnLog: log)
+        emitter.emitPresented(
+            PresenterOutput(events: [
+                .answer(text: "boom", messageId: "m1", reflowed: false, cumulativeLen: 4),
+                .image(markdownText: nil, imageDataBase64: "AA==", mimeType: "image/png", renderMode: "acp_image_block", imageKey: "k1", byteSize: 1, messageId: "m1", obsSeq: 1),
+            ], decisions: []),
+            presenterClientID: "generic", sessionId: "s", turnId: "t", obsSeq: 1, trace: trace, counters: &counters
+        )
+        XCTAssertFalse(counters.hasPartialOutput)
+        XCTAssertEqual(counters.answerChunks, 0)
+        XCTAssertEqual(counters.imageChunks, 0)
+
+        // 2. P0-1: clickToolCard pre-click DB reread seeing .failed invokes finishResultEvidence with refreshed frame and zero clicks.
+        final class RereadFailDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.01
+            let fastPollInterval: TimeInterval = 0.01
+            var clicks = 0
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String { "c" }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(
+                    markdown: "refreshed-tail",
+                    stopVisible: false,
+                    byteSize: 14,
+                    error: "failed",
+                    replyFromDB: true,
+                    origin: .assistant,
+                    dbDiagnostic: "res=failed",
+                    dbCompletion: .unknown,
+                    resultEvidence: .failed
+                )
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                clicks += 1
+                return .failure("should-not-click")
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+        let rereadDriver = RereadFailDriver()
+        let flow = TurnPermissionFlow(driver: rereadDriver, transport: PermissionAllowTransport(), turnLog: log, recorder: TurnTraceRecorder(turnLog: log))
+        let approval = ApprovalRequest(kind: "tool", title: "Run?", target: "ls", identity: "a1", allowLabel: "Allow", denyLabel: "Deny")
+        var perms = PermissionGate()
+        var clickCoord = ApprovalClickCoordinator(policy: ApprovalClickRetryPolicy(maxPollRounds: 2, pollBackoff: 0.01, intraRoundAttempts: 2, intraRoundDelay: 0.01))
+        var seenRefreshed: TurnObservation?
+        var clickFailCalled = false
+        let sample = TurnObservation(markdown: "old", stopVisible: true, byteSize: 3, approval: approval, replyFromDB: true, origin: .assistant)
+        let step = flow.handleApprovalPoll(
+            approval: approval, sample: sample, sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: trace, control: TurnControl(), permissions: &perms, approvalClick: &clickCoord,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { _ in clickFailCalled = true; return .failure("click-fail") },
+            finishResultEvidence: { obs in seenRefreshed = obs; return .failure("ev", data: ["code": "GEMINI_TURN_FAILED"]) }
+        )
+        XCTAssertEqual(rereadDriver.clicks, 0)
+        XCTAssertFalse(clickFailCalled)
+        XCTAssertEqual(seenRefreshed?.markdown, "refreshed-tail")
+        if case .finish(let outcome) = step {
+            XCTAssertEqual(outcome.errorData?["code"] as? String, "GEMINI_TURN_FAILED")
+        } else {
+            XCTFail("expected .finish from result evidence")
+        }
+
+        // 3. P0-2: Output close during requestPermission routes to finishDeliveryClosed, never cancelled.
+        let closedFlow = TurnPermissionFlow(driver: rereadDriver, transport: FailFirstTransport(), turnLog: log, recorder: TurnTraceRecorder(turnLog: log))
+        var perms2 = PermissionGate()
+        var clickCoord2 = ApprovalClickCoordinator(policy: ApprovalClickRetryPolicy(maxPollRounds: 1, pollBackoff: 0, intraRoundAttempts: 1, intraRoundDelay: 0))
+        var closedCalled = false
+        var cancelCalled = false
+        let closedStep = closedFlow.handleApprovalPoll(
+            approval: approval, sample: sample, sessionId: "s", chatUUID: "c", turnId: "t2", obsSeq: 1,
+            turnDeadline: nil, trace: trace, control: TurnControl(), permissions: &perms2, approvalClick: &clickCoord2,
+            finishClientCancel: { cancelCalled = true; return .stop("cancelled") },
+            finishPermissionCancel: { cancelCalled = true; return .stop("cancelled") },
+            failPermissionClick: { _ in .failure("click-fail") },
+            finishDeliveryClosed: { closedCalled = true; return .failure("closed", data: ["reason": "transport-closed"]) }
+        )
+        XCTAssertTrue(closedCalled)
+        XCTAssertFalse(cancelCalled)
+        if case .finish(let outcome) = closedStep {
+            XCTAssertEqual(outcome.errorData?["reason"] as? String, "transport-closed")
+        } else {
+            XCTFail("expected .finish from delivery closed")
+        }
+
+        // 4. P0-2 / P2-1: TurnFinalizationCoordinator routes to finishDeliveryClosed when dispatch closes output.
+        let finCoord = TurnFinalizationCoordinator(turnLog: log, recorder: TurnTraceRecorder(turnLog: log))
+        let finEngine = TurnEngine(dbSettle: 0, dbCompleteSettle: 0)
+        let finSample = terminalObs(markdown: "Done", completion: .complete)
+        let finControl = TurnControl()
+        var finClosed = false
+        var finCancel = false
+        var finEnded = false
+        let finStep = finCoord.confirmAndFinalize(
+            previousSample: finSample, finalSample: finSample, finalNow: 1,
+            engine: finEngine, trace: trace, turnId: "t-fin", obsSeq: 1, control: finControl, recovering: false,
+            dispatch: { _ in finControl.markOutputClosed() },
+            finishClientCancel: { finCancel = true; return .stop("cancelled") },
+            finishDeliveryClosed: { finClosed = true; return .failure("closed", data: ["reason": "transport-closed"]) },
+            finishEnded: { _ in finEnded = true; return .stop("end_turn") }
+        )
+        XCTAssertTrue(finClosed)
+        XCTAssertFalse(finCancel)
+        XCTAssertFalse(finEnded)
+        if case .finish(let outcome) = finStep {
+            XCTAssertEqual(outcome.errorData?["reason"] as? String, "transport-closed")
+        } else {
+            XCTFail("expected .finish from finalization delivery closed")
+        }
+
+        // 5. P1-1 (rereview): TurnSubmissionCoordinator after submit succeeds with outputClosed returns delivery failure, never cancelled.
+        final class CloseOnSubmitDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.01
+            let fastPollInterval: TimeInterval = 0.01
+            let control: TurnControl
+            init(control: TurnControl) { self.control = control }
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                control.markOutputClosed()
+                return "chat-post-submit"
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .failure("na") }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+        final class NoopSubmitHost: TurnExecutionHost {
+            func currentAdapter() -> ClientAdapter { GenericClientAdapter() }
+            func beginTurnLifecycle(sessionId: String) {}
+            func recordTurnChatUUID(sessionId: String, chatUUID: String) {}
+            func completeTurnLifecycle(sessionId: String) -> (shouldRelease: Bool, trackedChatUUID: String) { (false, "") }
+        }
+        let subControl = TurnControl()
+        let subStore = SessionStore(directory: dir.appendingPathComponent("sub"), environment: [:])
+        let subRecord = SessionRecord(sessionId: "s-sub", chatUUID: "", cwd: dir.path, model: "Neon", title: "", createdAt: 1, updatedAt: 1, turnCount: 0)
+        _ = subStore.upsert(subRecord)
+        let subCoord = TurnSubmissionCoordinator(driver: CloseOnSubmitDriver(control: subControl), sessions: subStore, turnLog: log, recorder: TurnTraceRecorder(turnLog: log))
+        let subRes = subCoord.submit(host: NoopSubmitHost(), record: subRecord, text: "hi", control: subControl, adapter: nil, attachments: [], unhandledPromptBlocks: [], environment: [:])
+        if case .finished(let outcome) = subRes {
+            XCTAssertNil(outcome.stopReason)
+            XCTAssertEqual(outcome.errorData?["reason"] as? String, "transport-closed")
+            XCTAssertEqual(outcome.errorData?["code"] as? String, TurnTerminalOutcome.outcomeFailedCode)
+        } else {
+            XCTFail("expected .finished delivery failure after post-submit outputClosed")
+        }
+
+        // 6. P1-2 (rereview): Screen-lock wait woken by outputClosed routes to finishDeliveryClosed, never cancelled.
+        final class ScreenLockCloseDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.01
+            let fastPollInterval: TimeInterval = 0.01
+            let approval: ApprovalRequest
+            init(approval: ApprovalRequest) { self.approval = approval }
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String { "c" }
+            func observation(chatUUID: String) -> TurnObservation {
+                TurnObservation(markdown: "old", stopVisible: true, byteSize: 3, approval: approval, replyFromDB: true, origin: .assistant)
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                .failure("screen-locked")
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+        }
+        let lockControl = TurnControl()
+        var lockClosed = false
+        var lockCancel = false
+        let lockFlow = TurnPermissionFlow(
+            driver: ScreenLockCloseDriver(approval: approval),
+            transport: PermissionAllowTransport(),
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log),
+            screenLockedCheck: { true },
+            screenLockWaitCap: 5,
+            screenLockPollInterval: 0.05
+        )
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            lockControl.markOutputClosed()
+        }
+        var lockPerms = PermissionGate()
+        var lockClickCoord = ApprovalClickCoordinator(policy: ApprovalClickRetryPolicy(maxPollRounds: 2, pollBackoff: 0.01, intraRoundAttempts: 1, intraRoundDelay: 0.01))
+        let lockStep = lockFlow.handleApprovalPoll(
+            approval: approval, sample: sample, sessionId: "s", chatUUID: "c", turnId: "t-lock", obsSeq: 1,
+            turnDeadline: nil, trace: trace, control: lockControl, permissions: &lockPerms, approvalClick: &lockClickCoord,
+            finishClientCancel: { lockCancel = true; return .stop("cancelled") },
+            finishPermissionCancel: { lockCancel = true; return .stop("cancelled") },
+            failPermissionClick: { _ in .failure("click-fail") },
+            finishDeliveryClosed: { lockClosed = true; return .failure("closed", data: ["reason": "transport-closed"]) }
+        )
+        XCTAssertTrue(lockClosed)
+        XCTAssertFalse(lockCancel)
+        if case .finish(let outcome) = lockStep {
+            XCTAssertEqual(outcome.errorData?["reason"] as? String, "transport-closed")
+        } else {
+            XCTFail("expected .finish from screen-lock delivery closed")
+        }
+    }
+
+    func testStallWatchdogRetryingIgnoresBrowserWait() {
+        var now = 0.0
+        var watchdog = TurnStallWatchdog(timeout: 5, clock: { now })
+        var row = TurnObservation(markdown: "", stopVisible: true, byteSize: 0, origin: .assistant)
+        row.resultEvidence = .retrying
+        row.browserWaitingForUser = true
+        row.waitingForInput = true
+        XCTAssertNil(watchdog.observe(row))
+        now = 6
+        XCTAssertNotNil(watchdog.observe(row))
+    }
+
+    func testTurnExecutorNoUserRowThenRetryingExhaustedStopsOnce() throws {
+        final class NoUserThenRetryDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.001
+            let fastPollInterval: TimeInterval = 0.001
+            private var polls = 0
+            var stopSelectedCalls = 0
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "c-retry-nouser" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                polls += 1
+                if polls == 1 {
+                    return TurnObservation(
+                        markdown: "",
+                        stopVisible: false,
+                        byteSize: 0,
+                        replyFromDB: true,
+                        dbDiagnostic: "no-user-row"
+                    )
+                }
+                return TurnObservation(
+                    markdown: "",
+                    stopVisible: false,
+                    byteSize: 0,
+                    replyFromDB: true,
+                    origin: .assistant,
+                    dbDiagnostic: "res=retrying",
+                    resultEvidence: .retrying
+                )
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                .failure("skip")
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func stopSelectedConversation(chatUUID: String) -> Bool { stopSelectedCalls += 1; return true }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-nouser-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let driver = NoUserThenRetryDriver()
+        let transport = RecordingTransport()
+        let sessions = SessionStore(directory: dir, environment: [:])
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: sessions,
+            mock: false,
+            transport: transport,
+            environment: [
+                "GEMINI_TASK_ACP_STATE_DIR": dir.path,
+                "GEMINI_TASK_ACP_LOG_DIR": dir.path,
+                "GEMINI_TASK_ACP_RESULT_RETRY_TIMEOUT": "0.05",
+            ]
+        )
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "zed"]]])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": dir.path, "mcpServers": []]])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": ["sessionId": sid, "prompt": [["type": "text", "text": "go"]]]])
+        let resp = transport.waitForResponse(id: 3, timeout: 4.0)
+        let data = (resp?["error"] as? [String: Any])?["data"] as? [String: Any]
+        XCTAssertEqual(data?["reason"] as? String, "db-retry-exhausted")
+        XCTAssertEqual(driver.stopSelectedCalls, 1)
+    }
+
+    func testTurnExecutorRetryingExhaustedWithBrowserWait() throws {
+        final class RetryingDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.001
+            let fastPollInterval: TimeInterval = 0.001
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                var sample = TurnObservation(
+                    markdown: "",
+                    stopVisible: false,
+                    byteSize: 0,
+                    replyFromDB: true,
+                    origin: .assistant,
+                    dbDiagnostic: "res=retrying",
+                    resultEvidence: .retrying
+                )
+                sample.browserWaitingForUser = true
+                sample.waitingForInput = true
+                return sample
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                .failure("skip")
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func stopSelectedConversation(chatUUID: String) -> Bool { true }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-exhaust-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let transport = RecordingTransport()
+        let sessions = SessionStore(directory: dir, environment: [:])
+        let env: [String: String] = [
+            "GEMINI_TASK_ACP_STATE_DIR": dir.path,
+            "GEMINI_TASK_ACP_LOG_DIR": dir.path,
+            "GEMINI_TASK_ACP_RESULT_RETRY_TIMEOUT": "0.05",
+        ]
+        let server = AcpSessionServer(
+            driver: RetryingDriver(),
+            sessions: sessions,
+            mock: false,
+            transport: transport,
+            environment: env
+        )
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "zed"]]])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": dir.path, "mcpServers": []]])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        let started = Date()
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": ["sessionId": sid, "prompt": [["type": "text", "text": "go"]]]])
+        let resp = transport.waitForResponse(id: 3, timeout: 4.0)
+        XCTAssertTrue(Date().timeIntervalSince(started) < 2.0)
+        let data = (resp?["error"] as? [String: Any])?["data"] as? [String: Any]
+        XCTAssertEqual(data?["reason"] as? String, "db-retry-exhausted")
     }
 
     private func terminalObs(markdown: String, completion: DBCompletionSignal) -> TurnObservation {

@@ -217,6 +217,8 @@ final class CliLocalizationTests {
         XCTAssertTrue(zhText.contains("范围: delegated-only"))
         XCTAssertTrue(zhText.contains("提示: 确认无误后附加 --apply 执行清理。"))
 
+        XCTAssertTrue(GCChatsCommand.helpText(locale: .en).contains("later of updatedAt and closedAt"))
+        XCTAssertTrue(GCChatsCommand.helpText(locale: .zhHans).contains("较晚者"))
         switch GCChatsCommand.parseArguments(["--older-than", "-1"], locale: .en) {
         case .failure(let error):
             XCTAssertTrue(error.description.contains("non-negative"))

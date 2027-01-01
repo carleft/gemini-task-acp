@@ -87,8 +87,18 @@ enum DBReplySnapshotCombiner {
             goalStatus: goalStatus,
             activeConsent: activeConsent
         )
+        let controlPlaneTruncated = rows.contains(where: \.controlPlaneTruncated)
+        let missingGeneratedImage = rows.contains(where: \.missingGeneratedImage)
+        let evaluation = DBTurnResultEvaluator.evaluate(rows)
+        let rawCompletionSignal = latest.rawCompletionSignal
         let completionSignal: DBCompletionSignal
-        if latest.wasStopped || latest.completionSignal == .stopped {
+        if evaluation.evidence == .failed || evaluation.evidence == .unknown {
+            completionSignal = .unknown
+        } else if evaluation.evidence == .retrying {
+            completionSignal = .streaming
+        } else if controlPlaneTruncated && !latest.wasStopped && latest.completionSignal != .stopped {
+            completionSignal = .streaming
+        } else if evaluation.hasUserStopped || latest.wasStopped || latest.completionSignal == .stopped {
             completionSignal = .stopped
         } else if latest.remyTaskComplete
             && !latest.browserWaitingForUser
@@ -107,6 +117,7 @@ enum DBReplySnapshotCombiner {
         }
         let combinedTopLevelFields = topLevelFieldSet.sorted()
         let combinedUnknownTopLevelFields = ChatMessageProto.unknownTopLevelFields(from: combinedTopLevelFields)
+        let inheritedCards = Self.inheritedActionCardsWithSourceRowPK(rows: rows, latest: latest)
         return DBReplySnapshot(
             markdown: markdown,
             pk: latest.pk,
@@ -124,15 +135,16 @@ enum DBReplySnapshotCombiner {
             plainBytes: latest.plainBytes,
             thoughtText: thoughtText,
             completionSignal: completionSignal,
+            rawCompletionSignal: rawCompletionSignal,
             completenessLabel: latest.completenessLabel,
             segmentLabel: latest.segmentLabel,
             wasStopped: latest.wasStopped,
             abortReasonLabel: latest.abortReasonLabel,
             deliveryStatusLabel: latest.deliveryStatusLabel,
             deliveryStatusCode: latest.deliveryStatusCode,
-            hasDeliveryFailure: rows.contains(where: \.hasDeliveryFailure),
-            deliveryFailureRetryable: rows.last(where: \.hasDeliveryFailure)?.deliveryFailureRetryable ?? false,
-            hasNonUserAbort: rows.contains(where: \.hasNonUserAbort),
+            hasDeliveryFailure: evaluation.hasDeliveryFailure,
+            deliveryFailureRetryable: evaluation.deliveryFailureRetryable,
+            hasNonUserAbort: evaluation.hasNonUserAbort,
             waitingForUser: combinedWaiting,
             hasToolConsentBlock: effectiveConsentFlag,
             hasElicitationsBlock: rows.contains(where: \.hasElicitationsBlock),
@@ -146,7 +158,8 @@ enum DBReplySnapshotCombiner {
             remyTaskComplete: latest.remyTaskComplete,
             chatUUID: latest.chatUUID,
             messageUUID: latest.messageUUID,
-            actionCards: Self.inheritedActionCards(rows: rows, latest: latest),
+            actionCards: inheritedCards.cards,
+            actionCardSourceRowPK: inheritedCards.sourceRowPK,
             followUpSuggestions: followUpSuggestions ?? latest.followUpSuggestions,
             documentArtifacts: documentArtifacts,
             webSources: webSources,
@@ -157,19 +170,22 @@ enum DBReplySnapshotCombiner {
             turnPairUserUUID: latest.turnPairUserUUID,
             remyDisplayTruncated: rows.contains(where: \.remyDisplayTruncated),
             toolCallsDisplayTruncated: rows.contains(where: \.toolCallsDisplayTruncated),
-            topLevelFieldsTruncated: rows.contains(where: \.topLevelFieldsTruncated)
+            topLevelFieldsTruncated: rows.contains(where: \.topLevelFieldsTruncated),
+            controlPlaneTruncated: controlPlaneTruncated,
+            resultEvidence: evaluation.evidence,
+            missingGeneratedImage: missingGeneratedImage
         )
     }
 
-    private static func inheritedActionCards(
+    private static func inheritedActionCardsWithSourceRowPK(
         rows: [CachedDecodedRow],
         latest: CachedDecodedRow
-    ) -> [DecodedActionCard] {
+    ) -> (cards: [DecodedActionCard], sourceRowPK: Int64?) {
         guard let cardRowIdx = rows.lastIndex(where: { !$0.actionCards.isEmpty }) else {
-            return latest.actionCards
+            return (latest.actionCards, latest.actionCards.isEmpty ? nil : latest.pk)
         }
         if cardRowIdx == rows.count - 1 {
-            return rows[cardRowIdx].actionCards
+            return (rows[cardRowIdx].actionCards, rows[cardRowIdx].pk)
         }
         let cardRowHasF13 = rows[cardRowIdx].actionCards.contains { $0.source == .toolConsentF13 }
         let trailing = rows[(cardRowIdx + 1)...]
@@ -179,12 +195,16 @@ enum DBReplySnapshotCombiner {
                 || row.remyTaskComplete
                 || row.wasStopped
                 || row.hasElicitationsBlock
+                || row.unparsedConsentAfterLastCard
                 || (row.hasToolConsentBlock && !cardRowHasF13)
                 || (!row.hasToolConsentBlock
                     && row.completenessLabel == "complete"
                     && row.goalStatus != .blocked)
         }
-        return progressedPastCard ? latest.actionCards : rows[cardRowIdx].actionCards
+        if progressedPastCard {
+            return (latest.actionCards, latest.actionCards.isEmpty ? nil : latest.pk)
+        }
+        return (rows[cardRowIdx].actionCards, rows[cardRowIdx].pk)
     }
 
     static func deliveryStatusCode(_ status: ChatMessageDeliveryStatus) -> Int? {

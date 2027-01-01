@@ -3,8 +3,28 @@ import Foundation
 final class TurnControl {
     private let lock = NSLock()
     private var cancelled = false
+    private var outputClosed = false
     private var stopClaimed = false
+    private var recordedStopEvidence: StopTurnEvidence?
     private var cancelHandlers: [UUID: () -> Void] = [:]
+
+    func markOutputClosed() {
+        lock.lock()
+        outputClosed = true
+        cancelled = true
+        let handlers = Array(cancelHandlers.values)
+        cancelHandlers.removeAll()
+        lock.unlock()
+        for handler in handlers {
+            handler()
+        }
+    }
+
+    func isOutputClosed() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return outputClosed
+    }
 
     /// Claims the single AX `stopConversation` call for this turn so concurrent `cancel(_:)`
     /// and turn-loop exit paths never acquire `ax-ui.lock` twice for the same cancellation.
@@ -14,6 +34,18 @@ final class TurnControl {
         if stopClaimed { return false }
         stopClaimed = true
         return true
+    }
+
+    func recordStopEvidence(_ evidence: StopTurnEvidence) {
+        lock.lock()
+        recordedStopEvidence = evidence
+        lock.unlock()
+    }
+
+    func lastStopEvidence() -> StopTurnEvidence? {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedStopEvidence
     }
 
     @discardableResult
@@ -60,6 +92,18 @@ protocol TurnExecutionHost: AnyObject {
     func beginTurnLifecycle(sessionId: String)
     func recordTurnChatUUID(sessionId: String, chatUUID: String)
     func completeTurnLifecycle(sessionId: String) -> (shouldRelease: Bool, trackedChatUUID: String)
+    func unsettledTurnFallbackMarkers() -> [String: UnsettledTurnMarker]
+    func verifyTurnIsolationAdmission(record: SessionRecord) -> TurnIsolationAdmission
+    func refreshUnsettledTurnClearance(sessionId: String, record: SessionRecord)
+}
+
+extension TurnExecutionHost {
+    func unsettledTurnFallbackMarkers() -> [String: UnsettledTurnMarker] { [:] }
+    func verifyTurnIsolationAdmission(record: SessionRecord) -> TurnIsolationAdmission { .allowed }
+    func refreshUnsettledTurnClearance(sessionId: String, record: SessionRecord) {
+        _ = sessionId
+        _ = record
+    }
 }
 
 final class TurnExecutor {
@@ -147,6 +191,31 @@ final class TurnExecutor {
         case cancelled
     }
 
+    private static func hasTerminalReply(_ sample: TurnObservation) -> Bool {
+        sample.replyFromDB && sample.origin == .assistant && !sample.blocksFinish
+            && sample.approval == nil && !sample.waitingForInput && !sample.hasToolConsentBlock
+            && (sample.dbCompletion == .complete || sample.dbCompletion == .stopped)
+    }
+
+    /// A missing or unverified approval target does not justify another UI action.
+    private func recordUnsettledPermissionStopIfNeeded(sample: TurnObservation, control: TurnControl) {
+        if !Self.hasTerminalReply(sample) && control.lastStopEvidence() == nil {
+            control.recordStopEvidence(.notAttempted)
+        }
+    }
+
+    private static func permissionFailureIsolationData(
+        sample: TurnObservation,
+        evidence: StopTurnEvidence?
+    ) -> [String: Any]? {
+        guard !hasTerminalReply(sample) else { return nil }
+        if let evidence, evidence.stopConfirmed { return nil }
+        if let merged = TurnIsolationCoordinator.attachStopUnconfirmedData(to: nil, evidence: evidence) {
+            return merged
+        }
+        return ["code": "STOP_UNCONFIRMED", "stopConfirmed": false]
+    }
+
     func runTurn(
         host: TurnExecutionHost,
         record: SessionRecord,
@@ -169,9 +238,38 @@ final class TurnExecutor {
             }
         }
         defer { cleanupTemporaryAttachments(attachments) }
-        if control.isCancelled() { return .stop("cancelled") }
         let environment = runtimeEnvironment
         let locale = L10n.resolve(environment: environment)
+        if transport.outputClosed || control.isOutputClosed() {
+            return .failure(
+                L10n.acpTurnDeliveryFailed(locale: locale),
+                data: [
+                    "code": TurnTerminalOutcome.outcomeFailedCode,
+                    "reason": "transport-closed",
+                    "partial": false,
+                ]
+            )
+        }
+        if control.isCancelled() { return .stop("cancelled") }
+        host.refreshUnsettledTurnClearance(sessionId: record.sessionId, record: record)
+        switch host.verifyTurnIsolationAdmission(record: record) {
+        case .allowed:
+            break
+        case .blockedUnsettled:
+            return .failure(L10n.acpTurnFailed(locale: locale), data: ["code": "UNSETTLED_TURN", "stopConfirmed": false])
+        case .groupLeaseBusy:
+            return .failure(L10n.acpTurnAlreadyInProgress(locale: locale))
+        }
+        if transport.outputClosed || control.isOutputClosed() {
+            return .failure(
+                L10n.acpTurnDeliveryFailed(locale: locale),
+                data: [
+                    "code": TurnTerminalOutcome.outcomeFailedCode,
+                    "reason": "transport-closed",
+                    "partial": false,
+                ]
+            )
+        }
         let submitted: SubmittedTurn
         switch submissionCoordinator.submit(
             host: host,
@@ -191,7 +289,6 @@ final class TurnExecutor {
         var stored = submitted.stored
         let selected = submitted.selected
         let chatUUID = submitted.chatUUID
-        let firstTurn = submitted.firstTurn
         let turnId = submitted.turnId
         let trace = submitted.trace
         var obsSeq = 0
@@ -208,7 +305,7 @@ final class TurnExecutor {
             locale: locale
         )
         let presenter = selected.makeTurnPresenter(turnTag: turnTag, locale: locale)
-        let imageExport = imageExportCoordinator.makeInitialState(chatUUID: chatUUID, firstTurn: firstTurn)
+        let imageExport = imageExportCoordinator.makeInitialState(chatUUID: chatUUID)
         var permissions = PermissionGate()
         let clickRetryPolicy = approvalClickRetryPolicy ?? ApprovalClickRetryPolicy.from(environment: environment)
         let convergenceTimeout = RuntimeConfig.permissionConvergenceTimeout(environment: environment)
@@ -219,9 +316,13 @@ final class TurnExecutor {
         let errorGrace = RuntimeConfig.errorGrace(environment: environment)
         var errorGraceTracker = TurnErrorGraceTracker(graceInterval: errorGrace)
         let deadline = turnTimeout.map { Date().addingTimeInterval($0) }
+        imageExport.deadline = deadline
         var lastSample = TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
         let stallTimeout = RuntimeConfig.stallTimeout(environment: environment)
+        let maxResultRetryDuration = RuntimeConfig.resultRetryTimeout(environment: environment)
         var watchdog = TurnStallWatchdog(timeout: stallTimeout)
+        var retryingSince: Date?
+        var retryExhausted = false
         // Successful primary reads reset Storage's transient timer even when every
         // confirmation is busy. Keep a separate grace across unchanged primaries.
         var confirmationErrors = TurnErrorGraceTracker(
@@ -253,8 +354,14 @@ final class TurnExecutor {
             preProbeWaitMs: Int? = nil
         ) -> TurnOutcome {
             if shouldStop {
-                _ = driver.stopSelectedConversation(chatUUID: chatUUID)
+                _ = TurnStopCoordinator.stopIfNeeded(
+                    driver: driver,
+                    chatUUID: chatUUID,
+                    control: control,
+                    selectedOnly: true
+                )
             }
+            if !shouldStop && control.lastStopEvidence() == nil { control.recordStopEvidence(.notAttempted) }
             if sample.dbDiagnostic == "no-user-row-timeout" {
                 let timeoutSec = DBTurnCoordinator.resolvedNoUserRowTimeout(environment: environment)
                 let waitAnchor = noUserRowWaitStartedAt ?? turnLoopStartedAt
@@ -297,7 +404,106 @@ final class TurnExecutor {
             return outcome
         }
 
+        func isFreshResultEvidence(_ sample: TurnObservation) -> Bool {
+            sample.origin == .assistant
+                && sample.dbDiagnostic != "transient-error"
+                && sample.dbDiagnostic != "transient-timeout"
+                && sample.dbDiagnostic != "hard-failure"
+                && (sample.resultEvidence == .failed || sample.resultEvidence == .unknown)
+        }
+
+        func hasPartialOutput() -> Bool {
+            counters.hasPartialOutput
+        }
+
+        func finishDeliveryClosedTurn(_ sample: TurnObservation) -> TurnOutcome {
+            let stopped = TurnStopCoordinator.stopIfNeeded(
+                driver: driver,
+                chatUUID: chatUUID,
+                control: control,
+                selectedOnly: false
+            )
+            _ = stopped
+            let reason = "transport-closed"
+            let partial = hasPartialOutput()
+            var data: [String: Any] = [
+                "code": TurnTerminalOutcome.outcomeFailedCode,
+                "reason": reason,
+                "partial": partial,
+            ]
+            data = TurnIsolationCoordinator.attachStopUnconfirmedData(
+                to: data,
+                evidence: control.lastStopEvidence()
+            ) ?? data
+            trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: reason)
+            recorder.logEnd(
+                trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: reason,
+                sample: sample, engine: engine, polls: polls, counters: counters
+            )
+            return .failure(L10n.acpTurnDeliveryFailed(locale: locale), data: data)
+        }
+
+        func finishResultEvidenceTurn(_ sample: TurnObservation) -> TurnOutcome {
+            let isUnknown = sample.resultEvidence == .unknown
+            let reason = isUnknown ? "db-result-unknown" : "db-result-failed"
+            let terminal = isUnknown
+                ? TurnTerminalOutcome.unknown(reason: reason)
+                : TurnTerminalOutcome.failure(reason: reason)
+            dispatch(
+                output: engine.finishFailure(
+                    TurnEngineInput(
+                        observation: sample,
+                        obsSeq: obsSeq,
+                        now: Date().timeIntervalSince1970,
+                        commitFinal: true
+                    ),
+                    reason: reason,
+                    terminal: terminal
+                ),
+                presenter: presenter,
+                sessionId: stored.sessionId,
+                turnId: turnId,
+                obsSeq: obsSeq,
+                sample: sample,
+                trace: trace,
+                chatUUID: chatUUID,
+                imageExport: imageExport,
+                control: control,
+                counters: &counters
+            )
+            if isUnknown {
+                _ = TurnStopCoordinator.stopIfNeeded(
+                    driver: driver,
+                    chatUUID: chatUUID,
+                    control: control,
+                    selectedOnly: true
+                )
+                if control.lastStopEvidence() == nil {
+                    control.recordStopEvidence(.notAttempted)
+                }
+            }
+            var data: [String: Any] = [
+                "code": terminal.errorCode ?? TurnTerminalOutcome.outcomeFailedCode,
+                "reason": reason,
+                "partial": hasPartialOutput(),
+            ]
+            if isUnknown, control.lastStopEvidence()?.stopConfirmed != true {
+                data["stopConfirmed"] = false
+            }
+            let message = isUnknown
+                ? L10n.acpTurnOutcomeUnknown(locale: locale)
+                : L10n.acpTurnFailed(locale: locale)
+            recorder.logEnd(
+                trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: reason,
+                sample: sample, engine: engine, polls: polls, counters: counters
+            )
+            return .failure(message, data: data)
+        }
+
         while deadline.map({ Date() < $0 }) ?? true {
+            if transport.outputClosed {
+                return finishDeliveryClosedTurn(lastSample)
+            }
             if control.isCancelled() { break }
             let observeStarted = Date()
             let sample = driver.observation(chatUUID: chatUUID)
@@ -337,10 +543,48 @@ final class TurnExecutor {
                 first: polls == 1,
                 lastFingerprint: &lastDbFingerprint
             )
+            if isFreshResultEvidence(sample) {
+                return finishResultEvidenceTurn(sample)
+            }
+            if sample.origin == .assistant,
+               sample.dbDiagnostic != "transient-error",
+               sample.dbDiagnostic != "transient-timeout",
+               sample.dbDiagnostic != "hard-failure" {
+                inPendingUserRowPhase = false
+                noUserRowWaitStartedAt = nil
+            }
+            if sample.origin == .assistant,
+               sample.dbDiagnostic != "transient-error",
+               sample.dbDiagnostic != "transient-timeout",
+               sample.dbDiagnostic != "hard-failure",
+               sample.resultEvidence == .retrying {
+                if retryingSince == nil {
+                    retryingSince = Date()
+                } else if Date().timeIntervalSince(retryingSince!) >= maxResultRetryDuration {
+                    retryExhausted = true
+                    break
+                }
+                approvalClick.noteCardHidden()
+                permissions.cardHidden()
+                _ = observeProgress(sample, now: now)
+                if stall != nil { break }
+                driver.waitForNextPoll(timeout: pollTimeout(for: sample))
+                continue
+            } else if sample.origin == .assistant,
+                      sample.origin != .heldAfterAssistant,
+                      sample.dbDiagnostic != "transient-error",
+                      sample.dbDiagnostic != "transient-timeout",
+                      sample.dbDiagnostic != "hard-failure",
+                      sample.resultEvidence != .retrying {
+                retryingSince = nil
+            }
             if sample.error != nil {
                 let errorEval = errorGraceTracker.evaluate(diagnostic: sample.dbDiagnostic)
                 if errorEval.shouldFail {
                     if sample.dbDiagnostic == "no-user-row-timeout" {
+                        if transport.outputClosed || control.isOutputClosed() {
+                            return finishDeliveryClosedTurn(sample)
+                        }
                         if control.isCancelled() {
                             return finishClientCancelTurn(
                                 chatUUID: chatUUID,
@@ -362,6 +606,9 @@ final class TurnExecutor {
                             chatUUID: chatUUID,
                             shouldCancel: { control.isCancelled() }
                         )
+                        if transport.outputClosed || control.isOutputClosed() {
+                            return finishDeliveryClosedTurn(sample)
+                        }
                         if control.isCancelled() {
                             return finishClientCancelTurn(
                                 chatUUID: chatUUID,
@@ -467,9 +714,12 @@ final class TurnExecutor {
                         )
                     },
                     finishPermissionCancel: {
-                        if control.claimStopConversation() {
-                            _ = driver.stopConversation(chatUUID: chatUUID)
-                        }
+                        _ = TurnStopCoordinator.stopIfNeeded(
+                            driver: driver,
+                            chatUUID: chatUUID,
+                            control: control,
+                            selectedOnly: false
+                        )
                         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=permission")
                         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "permission")
                         dispatch(
@@ -511,6 +761,12 @@ final class TurnExecutor {
                             locale: locale
                         )
                     },
+                    finishResultEvidence: { refreshed in
+                        finishResultEvidenceTurn(refreshed)
+                    },
+                    finishDeliveryClosed: {
+                        finishDeliveryClosedTurn(sample)
+                    },
                     finishConvergenceTimeout: { convergence in
                         let postClickCardToken = convergence.lastPostClickCardState?.rawValue ?? "-"
                         let postClickStopToken = convergence.lastPostClickStopAX.map { $0 ? "1" : "0" } ?? "-"
@@ -526,12 +782,21 @@ final class TurnExecutor {
                         )
                         if convergence.hasObservedNewReply {
                             let stopRequested = sample.stopVisible && !convergence.fastSettled
-                            let stopResultToken: String
-                            if stopRequested {
-                                stopResultToken = driver.stopSelectedConversation(chatUUID: chatUUID) ? "1" : "0"
-                            } else {
-                                stopResultToken = "-"
+                            if !stopRequested && !Self.hasTerminalReply(sample) {
+                                control.recordStopEvidence(.notAttempted)
                             }
+                            if stopRequested {
+                                _ = TurnStopCoordinator.stopIfNeeded(
+                                    driver: driver,
+                                    chatUUID: chatUUID,
+                                    control: control,
+                                    selectedOnly: true
+                                )
+                            }
+                            let stopResultToken = TurnStopCoordinator.stopResultLogToken(
+                                control: control,
+                                requested: stopRequested
+                            )
                             turnLog.layer(
                                 "engine",
                                 turnId: turnId,
@@ -568,16 +833,27 @@ final class TurnExecutor {
                                 turnId: turnId,
                                 obsSeq: obsSeq,
                                 polls: polls,
-                                counters: counters
+                                counters: counters,
+                                control: control,
+                                chatUUID: chatUUID
                             )
                         }
                         let stopRequested = !convergence.fastSettled
-                        let stopResultToken: String
-                        if stopRequested {
-                            stopResultToken = driver.stopSelectedConversation(chatUUID: chatUUID) ? "1" : "0"
-                        } else {
-                            stopResultToken = "-"
+                        if !stopRequested && !Self.hasTerminalReply(sample) {
+                            control.recordStopEvidence(.notAttempted)
                         }
+                        if stopRequested {
+                            _ = TurnStopCoordinator.stopIfNeeded(
+                                driver: driver,
+                                chatUUID: chatUUID,
+                                control: control,
+                                selectedOnly: true
+                            )
+                        }
+                        let stopResultToken = TurnStopCoordinator.stopResultLogToken(
+                            control: control,
+                            requested: stopRequested
+                        )
                         turnLog.layer(
                             "engine",
                             turnId: turnId,
@@ -613,7 +889,9 @@ final class TurnExecutor {
                             turnId: turnId,
                             obsSeq: obsSeq,
                             polls: polls,
-                            counters: counters
+                            counters: counters,
+                            control: control,
+                            chatUUID: chatUUID
                         )
                     }
                 )
@@ -627,8 +905,7 @@ final class TurnExecutor {
                     continue
                 }
             }
-            approvalClick.clearRetry()
-            approvalClick.clearConvergence()
+            approvalClick.noteCardHidden()
             permissions.cardHidden()
             let interrupt: TurnInterrupt? = sample.waitingForInput ? .waitingForUser : nil
             let output = engine.process(TurnEngineInput(
@@ -650,6 +927,11 @@ final class TurnExecutor {
                 control: control,
                 counters: &counters
             )
+            if sample.origin == .heldAfterAssistant || sample.blocksFinish || recovering {
+                if stall != nil { break }
+                driver.waitForNextPoll(timeout: pollTimeout(for: sample))
+                continue
+            }
             if sample.waitingForInput
                 && !sample.browserWaitingForUser
                 && engine.phase == .waitingUser
@@ -674,19 +956,18 @@ final class TurnExecutor {
                     control: control,
                     counters: &counters
                 )
-                if blockedOutput.needsReconcile {
+                if transport.outputClosed || control.isOutputClosed() {
+                    return finishDeliveryClosedTurn(sample)
+                }
+                if blockedOutput.needsReconcile || !engine.turnHasEnded {
                     driver.waitForNextPoll(timeout: pollTimeout(for: sample))
                     continue
                 }
                 return ended(
                     &stored, because: "waitingForUser", sample: sample, engine: engine, trace: trace,
-                    turnId: turnId, obsSeq: obsSeq, polls: polls, counters: counters
+                    turnId: turnId, obsSeq: obsSeq, polls: polls, counters: counters,
+                    control: control, chatUUID: chatUUID
                 )
-            }
-            if sample.blocksFinish || recovering {
-                if stall != nil { break }
-                driver.waitForNextPoll(timeout: pollTimeout(for: sample))
-                continue
             }
             if output.readyToFinish {
                 let finalSample = driver.observation(chatUUID: chatUUID)
@@ -704,6 +985,28 @@ final class TurnExecutor {
                     first: false,
                     lastFingerprint: &lastDbFingerprint
                 )
+                if transport.outputClosed {
+                    return finishDeliveryClosedTurn(finalSample)
+                }
+                if isFreshResultEvidence(finalSample) {
+                    return finishResultEvidenceTurn(finalSample)
+                }
+                if finalSample.origin == .assistant,
+                   finalSample.dbDiagnostic != "transient-error",
+                   finalSample.dbDiagnostic != "transient-timeout",
+                   finalSample.dbDiagnostic != "hard-failure",
+                   finalSample.resultEvidence == .retrying {
+                    if retryingSince == nil {
+                        retryingSince = Date()
+                    } else if Date().timeIntervalSince(retryingSince!) >= maxResultRetryDuration {
+                        retryExhausted = true
+                        break
+                    }
+                    _ = observeProgress(finalSample, now: Date().timeIntervalSince1970)
+                    if stall != nil { break }
+                    driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
+                    continue
+                }
                 if finalSample.error != nil || finalSample.dbDiagnostic == "transient-error" {
                     let errorEval = confirmationErrors.evaluate(diagnostic: finalSample.dbDiagnostic)
                     if errorEval.shouldFail {
@@ -760,10 +1063,19 @@ final class TurnExecutor {
                             polls: polls
                         )
                     },
+                    finishDeliveryClosed: {
+                        finishDeliveryClosedTurn(finalSample)
+                    },
                     finishEnded: { because in
-                        ended(
+                        if because == TurnEngine.unresolvedConsentBlockReason {
+                            recordUnsettledPermissionStopIfNeeded(sample: finalSample,
+                                control: control
+                            )
+                        }
+                        return ended(
                             &stored, because: because, sample: finalSample, engine: engine, trace: trace,
-                            turnId: turnId, obsSeq: obsSeq, polls: polls, counters: counters
+                            turnId: turnId, obsSeq: obsSeq, polls: polls, counters: counters,
+                            control: control, chatUUID: chatUUID
                         )
                     }
                 )
@@ -774,6 +1086,9 @@ final class TurnExecutor {
         }
         // Cancellation and the explicit whole-turn deadline take priority even
         // when they arrive during the same read that exhausted the idle window.
+        if transport.outputClosed || control.isOutputClosed() {
+            return finishDeliveryClosedTurn(lastSample)
+        }
         if control.isCancelled() {
             return finishClientCancelTurn(
                 chatUUID: chatUUID,
@@ -792,12 +1107,18 @@ final class TurnExecutor {
         }
         if let deadline, Date() >= deadline { stall = nil }
         let skipStopForNoUserRow = stall == nil && inPendingUserRowPhase
+        if skipStopForNoUserRow { control.recordStopEvidence(.notAttempted) }
         let stopped = skipStopForNoUserRow
             ? false
-            : (!chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && control.claimStopConversation()
-                ? driver.stopSelectedConversation(chatUUID: chatUUID)
-                : false)
-        let reason = stall == nil ? "timeout" : "post_assistant_stall"
+            : TurnStopCoordinator.stopIfNeeded(
+                driver: driver,
+                chatUUID: chatUUID,
+                control: control,
+                selectedOnly: true
+            )
+        let reason = retryExhausted
+            ? "db-retry-exhausted"
+            : (stall == nil ? "timeout" : "post_assistant_stall")
         var fields = "because=\(reason)"
         if let stall {
             fields += " window=\(Self.timeoutLabel(stall.window)) elapsed=\(Self.timeoutLabel(stall.elapsed))"
@@ -819,10 +1140,22 @@ final class TurnExecutor {
         trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: reason)
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: reason)
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: fields)
+        var timeoutData: [String: Any]? = (stall != nil || retryExhausted) ? ["reason": reason] : nil
+        timeoutData = TurnIsolationCoordinator.attachStopUnconfirmedData(
+            to: timeoutData,
+            evidence: control.lastStopEvidence()
+        )
+        let failureMessage: String
+        if retryExhausted {
+            failureMessage = L10n.acpTurnFailed(locale: locale)
+        } else if let stall {
+            failureMessage = L10n.acpPostAssistantStall(seconds: Self.timeoutLabel(stall.window), locale: locale)
+        } else {
+            failureMessage = L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale)
+        }
         let outcome = failureAnnotator.annotate(
-            message: stall.map { L10n.acpPostAssistantStall(seconds: Self.timeoutLabel($0.window), locale: locale) }
-                ?? L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale),
-            errorData: stall == nil ? nil : ["reason": reason],
+            message: failureMessage,
+            errorData: timeoutData,
             plausible: true,
             reason: reason,
             turnId: turnId,
@@ -849,7 +1182,9 @@ final class TurnExecutor {
         turnId: String,
         obsSeq: Int,
         polls: Int,
-        counters: TurnDispatchCounters
+        counters: TurnDispatchCounters,
+        control: TurnControl? = nil,
+        chatUUID: String? = nil
     ) -> TurnOutcome {
         let now = Date().timeIntervalSince1970
         stored.updatedAt = now
@@ -869,7 +1204,48 @@ final class TurnExecutor {
                 "turn end persistence skipped missing sessionId=\(stored.sessionId); not recreating from stale snapshot"
             )
         }
+        if counters.missingImage || sample.missingGeneratedImage {
+            recorder.logEnd(
+                trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "image-unavailable",
+                sample: sample, engine: engine, polls: polls, counters: counters
+            )
+            return .failure(L10n.acpImageUnavailable(locale: L10n.resolve(environment: runtimeEnvironment)),
+                            data: ["code": "IMAGE_UNAVAILABLE"])
+        }
         let terminal = TurnTerminalOutcome.fromFinishBecause(because)
+        if terminal.isError {
+            let locale = L10n.resolve(environment: runtimeEnvironment)
+            let hasPartial = counters.hasPartialOutput
+            if terminal.kind == .unknown, let control {
+                if let chatUUID, !chatUUID.isEmpty {
+                    _ = TurnStopCoordinator.stopIfNeeded(
+                        driver: driver,
+                        chatUUID: chatUUID,
+                        control: control,
+                        selectedOnly: true
+                    )
+                }
+                if control.lastStopEvidence() == nil {
+                    control.recordStopEvidence(.notAttempted)
+                }
+            }
+            var errorData: [String: Any] = [
+                "code": terminal.errorCode ?? TurnTerminalOutcome.outcomeUnknownCode,
+                "reason": because,
+                "partial": hasPartial,
+            ]
+            if terminal.kind == .unknown, control?.lastStopEvidence()?.stopConfirmed != true {
+                errorData["stopConfirmed"] = false
+            }
+            recorder.logEnd(
+                trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: because,
+                sample: sample, engine: engine, polls: polls, counters: counters
+            )
+            return .failure(
+                terminal.kind == .unknown ? L10n.acpTurnOutcomeUnknown(locale: locale) : L10n.acpTurnFailed(locale: locale),
+                data: errorData
+            )
+        }
         recorder.logEnd(
             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: terminal.acpStopReason, because: because,
             sample: sample, engine: engine, polls: polls, counters: counters
@@ -949,9 +1325,12 @@ final class TurnExecutor {
         counters: inout TurnDispatchCounters,
         polls: Int
     ) -> TurnOutcome {
-        if control.claimStopConversation() {
-            _ = driver.stopConversation(chatUUID: chatUUID)
-        }
+        _ = TurnStopCoordinator.stopIfNeeded(
+            driver: driver,
+            chatUUID: chatUUID,
+            control: control,
+            selectedOnly: false
+        )
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=client")
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "client")
         dispatch(
@@ -967,6 +1346,23 @@ final class TurnExecutor {
             control: control,
             counters: &counters
         )
+        if let evidence = control.lastStopEvidence(), evidence.axPressed, !evidence.stopConfirmed {
+            let locale = L10n.resolve(environment: runtimeEnvironment)
+            let cancelData = TurnIsolationCoordinator.attachStopUnconfirmedData(to: nil, evidence: evidence)
+            recorder.logEnd(
+                trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "stop_unconfirmed",
+                sample: sample, engine: engine, polls: polls, counters: counters
+            )
+            return failureAnnotator.annotate(
+                message: L10n.acpTurnFailed(locale: locale),
+                errorData: cancelData,
+                plausible: false,
+                reason: "stop_unconfirmed",
+                turnId: turnId,
+                obsSeq: obsSeq,
+                locale: locale
+            )
+        }
         recorder.logEnd(
             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "client",
             sample: sample, engine: engine, polls: polls, counters: counters
@@ -991,6 +1387,7 @@ final class TurnExecutor {
         polls: Int,
         locale: AppLocale
     ) -> TurnOutcome {
+        recordUnsettledPermissionStopIfNeeded(sample: sample, control: control)
         dispatch(
             output: engine.markFailed(reason: "permission-click"),
             presenter: presenter,
@@ -1008,8 +1405,13 @@ final class TurnExecutor {
         let plausible = GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: message)
             && GeminiRuntimeDriftHint.isDriftPlausiblePermissionClickReason(resolveReason)
         let renderedMessage = L10n.Errors.renderMessage(message, locale: locale)
+        let isolationData = Self.permissionFailureIsolationData(
+            sample: sample,
+            evidence: control.lastStopEvidence()
+        )
         let outcome = failureAnnotator.annotate(
             message: renderedMessage,
+            errorData: isolationData,
             plausible: plausible,
             reason: "permission_click",
             turnId: turnId,
@@ -1037,19 +1439,23 @@ final class TurnExecutor {
         counters: inout TurnDispatchCounters
     ) {
         var output = output
+        let failurePhase = output.phase == .stopped || output.phase == .failed
+            || sample.dbCompletion == .stopped || sample.wasStopped || sample.error != nil
+        let pastDeadline = imageExport.deadline.map { Date() >= $0 } ?? false
+        let allowNewAXImageExport = !control.isCancelled() && !failurePhase && !pastDeadline
         output.events = imageExportCoordinator.materializeGeneratedImages(
             events: output.events,
             chatUUID: chatUUID,
             turnId: turnId,
             obsSeq: obsSeq,
             sample: sample,
-            finishing: output.canFinish
-                || output.phase == .complete
-                || output.phase == .stopped
-                || output.phase == .failed,
+            finishing: output.canFinish || output.terminal != nil,
+            allowNewAXImageExport: allowNewAXImageExport,
+            exportDeadline: imageExport.deadline,
             imageExport: imageExport,
             control: control
         )
+        counters.missingImage = imageExport.missingImage
         turnLog.performBatch {
             self.recorder.recordEngineEvents(
                 output.events,

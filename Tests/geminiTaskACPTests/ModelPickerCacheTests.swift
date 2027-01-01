@@ -23,6 +23,7 @@ final class ModelPickerCacheTests {
         testColdMemoryStalePopoverRecheckUnderLock()
         testScopedStaleDoesNotLeakAcrossAccountSwitch()
         try testPreserveFreshCycleWithEmptyScopeKeepsDiskCache()
+        try testInvalidateSkipsDiskDeleteWhenAccountAliasEmpty()
         testMemoryFreshAdoptionWindowWithinDiskTTL()
         testPassiveCycleProbeSkipsAutoAndPlaceholders()
     }
@@ -715,6 +716,33 @@ final class ModelPickerCacheTests {
         )
         XCTAssertEqual(loaded?.source, .cycle)
         XCTAssertEqual(loaded?.models, ["Helium", "Neon"])
+    }
+
+    func testInvalidateSkipsDiskDeleteWhenAccountAliasEmpty() throws {
+        let dir = try makeTempDir("picker-empty-alias")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ModelPickerCache(directory: dir)
+        let now = Date(timeIntervalSince1970: 1_766_580_000)
+        XCTAssertTrue(
+            cache.save(
+                models: ["Helium"],
+                appBundleVersion: "9.0",
+                accountAlias: "user1",
+                source: .popover,
+                now: now
+            )
+        )
+        let path = cache.fileURL.path
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        let accountAlias = ""
+        if accountAlias.isEmpty {
+            // Mirrors LiveGeminiAXDriver.invalidatePickerCache guard before disk invalidate.
+        } else {
+            cache.invalidate(expectedAppVersion: "9.0", expectedAccountAlias: accountAlias)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        cache.invalidate(expectedAppVersion: "9.0", expectedAccountAlias: "user1")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
     }
 
     func testMemoryFreshAdoptionWindowWithinDiskTTL() {

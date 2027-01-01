@@ -3,6 +3,9 @@ import SQLite3
 
 final class NewChatBindingTests {
     func runAll() throws {
+        try testProvisionalSiblingPreventsNewChatBinding()
+        try testProvisionalUserRowsCannotProveSend()
+        try testCancelledSendUsesOnlyPostPressRows()
         try testReaderLoadsAllChatUUIDsAndEmptyPlaceholders()
         try testPrewarmPlaceholderRejectsOldSidebarBackfillAndConcurrentRows()
         try testNonPrewarmNewChatSelectsNewRow()
@@ -25,8 +28,171 @@ final class NewChatBindingTests {
         testAssistantRowObservedSkipsStage2TimeoutWhenSnapshotPresent()
         try testCaptureChatUUIDCancelReturnsDBRowWithoutTimeoutProbe()
         try testCaptureChatUUIDCancelThrowsWhenNoDBRow()
+        try testCaptureChatUUIDCancelRejectsForeignChatWhenTargetPinned()
         testFailedTurnEmptyBindingSuppressedAfterRetry()
         try testCaptureChatUUIDHasUserRowFastReturnSkipsRetry()
+        try testSelectNewChatUUIDFailClosedWhenAmbiguous()
+        try testUnpinnedHighZOptReusedChatConflictsWithBrandNewFreshRow()
+        try testUnpinnedHighZOptReusedChatConflictsWithBrandNewProvisionalRow()
+        try testHistoricalBackfillOnHighZOptZeroRowDoesNotBlockBrandNewBind()
+        try testPinnedHighZOptEmptyChatBindsDespiteConcurrentBrandNew()
+        try testPriority1PlaceholderStillBindsUnpinned()
+    }
+
+    func testProvisionalSiblingPreventsNewChatBinding() throws {
+        for payload in ["NULL", "X''"] {
+            let fixture = try makeFixture(includePrewarmPlaceholder: false)
+            defer { fixture.cleanup() }
+            let driver = LiveGeminiAXDriver(chatStore: PersistentChatStore(pathProvider: { fixture.path }),
+                sessions: SessionStore(directory: fixture.directory, environment: [:]))
+            let initial = try driver.snapshotStoreBeforeNewChat()
+            let before = initial.bindingSnapshot
+            let when = Date().timeIntervalSinceReferenceDate
+            try fixture.insertChat(pk: 211, uuid: "c_pending", zOpt: 1)
+            try fixture.insertChat(pk: 212, uuid: "c_other", zOpt: 1)
+            _ = driver.armBaseline(chatUUID: "c_pending")
+            _ = try driver.prepareNewChatPress(before: before, target: nil, minCreated: when - 1)
+            driver.submitSendPressAttempted = true
+            try fixture.insertMessage(pk: before.maxMessagePK + 1, chatUUID: "c_pending", isUser: true, createdTime: when)
+            try fixture.exec("UPDATE ZCHATMESSAGESTOREDMODEL SET ZENCRYPTEDPROTOBYTES=\(payload) WHERE ZCHATUUID='c_pending'")
+            try fixture.insertMessage(pk: before.maxMessagePK + 2, chatUUID: "c_other", isUser: true, createdTime: when)
+            XCTAssertFalse(driver.hasNewEligibleUserRow(before: before, minCreatedTimestamp: when - 1))
+            XCTAssertNil(driver.recoverCancelledSend(existingChatUUID: ""))
+            XCTAssertTrue(driver.baselines.isEmpty)
+            XCTAssertTrue(driver.hasNewEligibleUserRow(before: before, minCreatedTimestamp: when - 1, verifiedTargetUUID: "c_other"))
+            do {
+                _ = try driver.captureChatUUID(before: before, turnStartedAt: Date(), shouldCancel: { true })
+                XCTFail("ambiguous chats")
+            } catch let error as DriverError { XCTAssertEqual(error.kind, .axLockCancelled) }
+        }
+    }
+
+    func testProvisionalUserRowsCannotProveSend() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let store = PersistentChatStore(pathProvider: { fixture.path })
+        let driver = LiveGeminiAXDriver(chatStore: store)
+        let target = "c_rowid50"
+        let reader = try ChatStoreReader(path: fixture.path)
+        let pk = (try reader.maxMessagePK() ?? 0) + 1
+        let when = Date().timeIntervalSinceReferenceDate
+        _ = driver.armBaseline(chatUUID: target)
+        guard let prior = driver.armedBaseline, prior.dbBaselineValid else { XCTFail("baseline"); return }
+        try driver.verifyFollowupPress(chatUUID: target, baseline: prior)
+        try fixture.insertMessage(pk: pk, chatUUID: target, isUser: true, createdTime: when)
+        for payload in ["NULL", "X''"] {
+            try fixture.exec("UPDATE ZCHATMESSAGESTOREDMODEL SET ZENCRYPTEDPROTOBYTES=\(payload) WHERE Z_PK=\(pk)")
+            XCTAssertFalse(driver.armBaseline(chatUUID: target).valid)
+            do {
+                try driver.verifyFollowupPress(chatUUID: target, baseline: prior)
+                XCTFail("pre-existing provisional user must prevent the press")
+            } catch is BindingError {}
+        }
+        try fixture.exec("UPDATE ZCHATMESSAGESTOREDMODEL SET ZENCRYPTEDPROTOBYTES=X'01' WHERE Z_PK=\(pk)")
+        guard let failed = driver.armedBaseline else { XCTFail("missing failed baseline"); return }
+        XCTAssertFalse(driver.confirmedUserRow(chatUUID: target, baseline: failed))
+        XCTAssertTrue(driver.confirmedUserRow(chatUUID: target, baseline: prior))
+        try fixture.insertMessage(pk: pk + 1, chatUUID: target, isUser: true, createdTime: when)
+        try fixture.exec("UPDATE ZCHATMESSAGESTOREDMODEL SET ZENCRYPTEDPROTOBYTES=NULL WHERE Z_PK=\(pk + 1)")
+        XCTAssertFalse(driver.confirmedUserRow(chatUUID: target, baseline: prior))
+    }
+
+    func testCancelledSendUsesOnlyPostPressRows() throws {
+        for mode in ["foreignOnly", "new", "followup", "pinned"] {
+            let fixture = try makeFixture()
+            defer { fixture.cleanup() }
+            let store = PersistentChatStore(pathProvider: { fixture.path })
+            let sessions = SessionStore(directory: fixture.directory, environment: [:])
+            let driver = LiveGeminiAXDriver(chatStore: store, sessions: sessions)
+            let existing = mode == "followup" ? "c_rowid50" : ""
+            let expected = existing.isEmpty ? "c_prewarm_placeholder" : existing
+            let now = Date().timeIntervalSinceReferenceDate
+            var cancelled = false
+            do {
+                let result = try driver.submit(existingChatUUID: existing, mountDir: "", model: "", prompt: "x",
+                    attachments: [], shouldCancel: { cancelled }, performSubmit: {
+                        let initial = try driver.snapshotStoreBeforeNewChat()
+                        let pk = initial.maxMessagePK + 1
+                        try fixture.insertChat(pk: 211, uuid: "c_foreign", zOpt: 1)
+                        try fixture.insertMessage(pk: pk, chatUUID: "c_foreign", isUser: true, createdTime: now)
+                        _ = driver.armBaseline(chatUUID: expected)
+                        if existing.isEmpty {
+                            let floor = try driver.prepareNewChatPress(before: initial.bindingSnapshot,
+                                target: mode == "pinned" ? expected : nil, minCreated: now - 1)
+                            XCTAssertEqual(floor, pk)
+                        }
+                        driver.submitSendPressAttempted = true
+                        if mode != "foreignOnly" {
+                            try fixture.insertMessage(pk: pk + 1, chatUUID: expected, isUser: true, createdTime: now + 1)
+                        }
+                        cancelled = true
+                        throw DriverError(message: "cancel during confirmation", maybeSent: true, kind: .maybeSent)
+                    })
+                XCTAssertFalse(mode == "foreignOnly")
+                XCTAssertEqual(result, expected)
+                XCTAssertTrue(driver.baselines[expected]?.dbBaselineValid == true)
+            } catch let error as DriverError {
+                XCTAssertEqual(mode, "foreignOnly")
+                XCTAssertTrue(error.maybeSent)
+                XCTAssertTrue(driver.baselines.isEmpty)
+            }
+        }
+    }
+
+    func testSelectNewChatUUIDFailClosedWhenAmbiguous() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: Date())
+        let created = Date().timeIntervalSinceReferenceDate
+        try fixture.insertChat(pk: 220, uuid: "c_amb_a", zOpt: 2)
+        try fixture.insertChat(pk: 221, uuid: "c_amb_b", zOpt: 2)
+        try fixture.insertMessage(pk: before.maxMessagePK + 1, chatUUID: "c_amb_a", isUser: true, createdTime: created)
+        try fixture.insertMessage(pk: before.maxMessagePK + 2, chatUUID: "c_amb_b", isUser: true, createdTime: created)
+        let messages = try reader.newUserMessageChats(
+            afterMessagePK: before.maxMessagePK,
+            minCreatedTimestamp: minCreated
+        )
+        let rows = try reader.chats(afterRowID: before.maxChatRowID)
+        XCTAssertNil(NewChatBindingSupport.selectNewChatUUID(
+            before: before,
+            newUserMessages: messages,
+            newChatRows: rows,
+            sidebar: [],
+            prewarmedPlaceholderUUID: nil,
+            selectedSidebarUUID: nil,
+            allowPriority2: true,
+            allowPriority2WithoutMessages: true,
+            allowSidebarFallback: true
+        ))
+        let sidebarRows = [
+            SidebarChatCandidate(
+                chatUUID: "c_amb_a",
+                isSelected: false,
+                chatRowID: 220,
+                messageCount: 1,
+                hasRecentUserMessage: true
+            ),
+            SidebarChatCandidate(
+                chatUUID: "c_amb_b",
+                isSelected: false,
+                chatRowID: 221,
+                messageCount: 1,
+                hasRecentUserMessage: true
+            ),
+        ]
+        XCTAssertNil(NewChatBindingSupport.selectNewChatUUID(
+            before: before,
+            newUserMessages: messages,
+            newChatRows: rows,
+            sidebar: sidebarRows,
+            prewarmedPlaceholderUUID: nil,
+            selectedSidebarUUID: nil,
+            allowPriority2: false,
+            allowPriority2WithoutMessages: false,
+            allowSidebarFallback: true
+        ))
     }
 
     func testReaderLoadsAllChatUUIDsAndEmptyPlaceholders() throws {
@@ -162,7 +328,6 @@ final class NewChatBindingTests {
         let driver = LiveGeminiAXDriver(chatStore: store)
         let bound = try driver.captureChatUUID(
             before: before,
-            previousLatest: nil,
             turnStartedAt: Date(),
             shouldCancel: { true }
         )
@@ -211,7 +376,6 @@ final class NewChatBindingTests {
         let driver = LiveGeminiAXDriver(chatStore: store)
         let bound = try driver.captureChatUUID(
             before: before,
-            previousLatest: nil,
             turnStartedAt: Date(),
             shouldCancel: { false }
         )
@@ -221,18 +385,48 @@ final class NewChatBindingTests {
         XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
     }
 
+    func testCaptureChatUUIDCancelRejectsForeignChatWhenTargetPinned() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        try fixture.insertChat(pk: 211, uuid: "c_foreign", zOpt: 1)
+        let created = Date().timeIntervalSinceReferenceDate
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 1,
+            chatUUID: "c_foreign",
+            isUser: true,
+            createdTime: created
+        )
+        let store = PersistentChatStore(pathProvider: { fixture.path })
+        let driver = LiveGeminiAXDriver(chatStore: store)
+        do {
+            _ = try driver.captureChatUUID(
+                before: before,
+                turnStartedAt: Date(),
+                shouldCancel: { true },
+                verifiedTargetUUID: "c_pinned_b"
+            )
+            XCTFail("expected axLockCancelled")
+        } catch let err as DriverError {
+            XCTAssertEqual(err.kind, .axLockCancelled)
+        }
+        XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
+    }
+
     func testCaptureChatUUIDCancelThrowsWhenNoDBRow() throws {
         let fixture = try makeFixture(includePrewarmPlaceholder: false)
         defer { fixture.cleanup() }
         let reader = try ChatStoreReader(path: fixture.path)
         let before = try reader.newChatStoreSnapshot()
+        // A newly created chat without a user row cannot establish ownership.
+        try fixture.insertChat(pk: 211, uuid: "c_empty_only", zOpt: 1)
         let store = PersistentChatStore(pathProvider: { fixture.path })
         let driver = LiveGeminiAXDriver(chatStore: store)
         var thrown: DriverError?
         do {
             _ = try driver.captureChatUUID(
                 before: before,
-                previousLatest: nil,
                 turnStartedAt: Date(),
                 shouldCancel: { true }
             )
@@ -282,6 +476,137 @@ final class NewChatBindingTests {
         let reader = try ChatStoreReader(path: fixture.path)
         let empty = try reader.emptyChatUUIDs()
         XCTAssertFalse(empty.contains("c_old_empty"))
+        XCTAssertTrue(try reader.zeroMessageChatUUIDs().contains("c_old_empty"))
+    }
+
+    func testUnpinnedHighZOptReusedChatConflictsWithBrandNewFreshRow() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        try fixture.insertChat(pk: 300, uuid: "c_reused_high", zOpt: 4)
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        let turnStartedAt = Date()
+        let created = turnStartedAt.timeIntervalSinceReferenceDate
+        try fixture.insertChat(pk: 301, uuid: "c_brand_new_b", zOpt: 2)
+        try fixture.insertMessage(pk: before.maxMessagePK + 1, chatUUID: "c_reused_high", isUser: true, createdTime: created)
+        try fixture.insertMessage(pk: before.maxMessagePK + 2, chatUUID: "c_brand_new_b", isUser: true, createdTime: created)
+        let driver = LiveGeminiAXDriver(chatStore: PersistentChatStore(pathProvider: { fixture.path }))
+        do {
+            _ = try driver.captureChatUUID(
+                before: before, turnStartedAt: turnStartedAt, shouldCancel: { false }, initialDeadlineSeconds: 0.001
+            )
+            XCTFail("expected maybeSent")
+        } catch let error as DriverError {
+            XCTAssertTrue(error.maybeSent)
+        }
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
+        XCTAssertFalse(driver.hasNewEligibleUserRow(before: before, minCreatedTimestamp: minCreated))
+    }
+
+    func testUnpinnedHighZOptReusedChatConflictsWithBrandNewProvisionalRow() throws {
+        for createdTime in [0.0, Date().timeIntervalSinceReferenceDate] {
+            let fixture = try makeFixture(includePrewarmPlaceholder: false)
+            defer { fixture.cleanup() }
+            try fixture.insertChat(pk: 300, uuid: "c_reused_high", zOpt: 4)
+            let reader = try ChatStoreReader(path: fixture.path)
+            let before = try reader.newChatStoreSnapshot()
+            let turnStartedAt = Date()
+            try fixture.insertChat(pk: 301, uuid: "c_brand_new_b", zOpt: 2)
+            try fixture.insertMessage(
+                pk: before.maxMessagePK + 1, chatUUID: "c_reused_high", isUser: true, createdTime: createdTime
+            )
+            try fixture.exec(
+                "UPDATE ZCHATMESSAGESTOREDMODEL SET ZENCRYPTEDPROTOBYTES=NULL WHERE ZCHATUUID='c_reused_high'"
+            )
+            try fixture.insertMessage(
+                pk: before.maxMessagePK + 2,
+                chatUUID: "c_brand_new_b",
+                isUser: true,
+                createdTime: turnStartedAt.timeIntervalSinceReferenceDate
+            )
+            let driver = LiveGeminiAXDriver(chatStore: PersistentChatStore(pathProvider: { fixture.path }))
+            do {
+                _ = try driver.captureChatUUID(
+                    before: before, turnStartedAt: turnStartedAt, shouldCancel: { false }, initialDeadlineSeconds: 0.001
+                )
+                XCTFail("expected maybeSent")
+            } catch let error as DriverError {
+                XCTAssertTrue(error.maybeSent)
+            }
+        }
+    }
+
+    func testHistoricalBackfillOnHighZOptZeroRowDoesNotBlockBrandNewBind() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        try fixture.insertChat(pk: 300, uuid: "c_reused_high", zOpt: 4)
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        let turnStartedAt = Date()
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
+        let backfill = turnStartedAt.timeIntervalSinceReferenceDate - 7_200
+        try fixture.insertChat(pk: 301, uuid: "c_brand_new_b", zOpt: 2)
+        try fixture.insertMessage(pk: before.maxMessagePK + 1, chatUUID: "c_reused_high", isUser: true, createdTime: backfill)
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 2,
+            chatUUID: "c_brand_new_b",
+            isUser: true,
+            createdTime: turnStartedAt.timeIntervalSinceReferenceDate
+        )
+        let driver = LiveGeminiAXDriver(chatStore: PersistentChatStore(pathProvider: { fixture.path }))
+        let bound = try driver.captureChatUUID(
+            before: before, turnStartedAt: turnStartedAt, shouldCancel: { true }
+        )
+        XCTAssertEqual(bound.chatUUID, "c_brand_new_b")
+        XCTAssertTrue(
+            driver.hasNewEligibleUserRow(before: before, minCreatedTimestamp: minCreated, verifiedTargetUUID: "c_brand_new_b")
+        )
+    }
+
+    func testPinnedHighZOptEmptyChatBindsDespiteConcurrentBrandNew() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        try fixture.insertChat(pk: 300, uuid: "c_pinned_high", zOpt: 4)
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        let turnStartedAt = Date()
+        let created = turnStartedAt.timeIntervalSinceReferenceDate
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
+        let store = PersistentChatStore(pathProvider: { fixture.path })
+        let driver = LiveGeminiAXDriver(chatStore: store)
+        _ = driver.armBaseline(chatUUID: "c_pinned_high")
+        _ = try driver.prepareNewChatPress(before: before, target: "c_pinned_high", minCreated: minCreated)
+        try fixture.insertChat(pk: 301, uuid: "c_brand_b", zOpt: 2)
+        try fixture.insertMessage(pk: before.maxMessagePK + 1, chatUUID: "c_pinned_high", isUser: true, createdTime: created)
+        try fixture.insertMessage(pk: before.maxMessagePK + 2, chatUUID: "c_brand_b", isUser: true, createdTime: created)
+        let bound = try driver.captureChatUUID(
+            before: before,
+            turnStartedAt: turnStartedAt,
+            shouldCancel: { true },
+            verifiedTargetUUID: "c_pinned_high"
+        )
+        XCTAssertEqual(bound.chatUUID, "c_pinned_high")
+    }
+
+    func testPriority1PlaceholderStillBindsUnpinned() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: true)
+        defer { fixture.cleanup() }
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        XCTAssertTrue(before.emptyChatUUIDs.contains("c_prewarm_placeholder"))
+        XCTAssertTrue(before.zeroMessageChatUUIDs.contains("c_prewarm_placeholder"))
+        let turnStartedAt = Date()
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 1,
+            chatUUID: "c_prewarm_placeholder",
+            isUser: true,
+            createdTime: turnStartedAt.timeIntervalSinceReferenceDate
+        )
+        let driver = LiveGeminiAXDriver(chatStore: PersistentChatStore(pathProvider: { fixture.path }))
+        let bound = try driver.captureChatUUID(
+            before: before, turnStartedAt: turnStartedAt, shouldCancel: { true }
+        )
+        XCTAssertEqual(bound.chatUUID, "c_prewarm_placeholder")
     }
 
     func testStage1ClockIgnoresSlowSendTurnStartedAt() {
@@ -540,7 +865,6 @@ final class NewChatBindingTests {
             allowPriority2: false,
             allowPriority2WithoutMessages: false,
             allowSidebarFallback: false,
-            allowAmbiguousFallback: false
         )
         XCTAssertNil(withoutSelection)
         let withSelection = NewChatBindingSupport.selectNewChatUUID(
@@ -553,7 +877,6 @@ final class NewChatBindingTests {
             allowPriority2: false,
             allowPriority2WithoutMessages: false,
             allowSidebarFallback: false,
-            allowAmbiguousFallback: false
         )
         XCTAssertEqual(withSelection, "c_new_b")
     }
@@ -894,7 +1217,7 @@ final class NewChatBindingTests {
             """)
         }
 
-        private func exec(_ sql: String) throws {
+        func exec(_ sql: String) throws {
             var db: OpaquePointer?
             let openCode = sqlite3_open(path, &db)
             guard openCode == SQLITE_OK, let db else {

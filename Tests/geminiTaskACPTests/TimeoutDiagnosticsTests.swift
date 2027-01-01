@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 final class TimeoutDiagnosticsTests {
@@ -60,7 +61,7 @@ final class TimeoutDiagnosticsTests {
         testSubmitTimeoutSnapshotLogFieldsFormatting()
         testSubmitTimeoutSignInGuardRequiresZeroDeltas()
         testTurnLogIsPrioritySubmitTimeoutSnapshot()
-        testLastSubmitTimeoutSnapshotClearedOnSubmitEntry()
+        try testLastSubmitTimeoutSnapshotClearedOnSubmitEntry()
         try testTurnSubmissionCoordinatorFailureLogsSubmitTimeoutSnapshot()
         testFailedTurnRetryGuardPreconditions()
         testFailedTurnTerminalErrorMaybeSentClassification()
@@ -1887,7 +1888,8 @@ final class TimeoutDiagnosticsTests {
             target: "A",
             identity: "folder:A"
         )
-        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(observedBareMatch, expected: expectedA))
+        // P0-2: bare basename without parent path must not auto-match an absolute folder target.
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedBareMatch, expected: expectedA))
 
         let observedTrailingSlash = ToolConfirmation.parseApproval("Allow access to /tmp/A/")!
         XCTAssertTrue(ToolCardMatching.requestMatchesExpected(observedTrailingSlash, expected: expectedA))
@@ -1899,7 +1901,15 @@ final class TimeoutDiagnosticsTests {
             identity: "folder:folders"
         )
         XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedPlaceholder, expected: expectedA))
-        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(observedPlaceholder, expected: observedPlaceholder))
+        // P0-2: placeholder folder/command targets must never match via kind/title/prompt fallbacks.
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedPlaceholder, expected: observedPlaceholder))
+        XCTAssertFalse(ToolCardMatching.folderSecondarySheetMatches(sheetText: "Allow access to /tmp/A?", expected: observedPlaceholder))
+        let literalCommandPlaceholder = ApprovalRequest(kind: "command", title: "Run Command", target: "command", identity: "cmd:placeholder")
+        let emptyCommandTarget = ApprovalRequest(kind: "command", title: "Run Command", target: "", identity: "cmd:empty")
+        let concretePwd = ApprovalRequest(kind: "command", title: "Run Command", target: "pwd", identity: "cmd:pwd")
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(concretePwd, expected: literalCommandPlaceholder))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(concretePwd, expected: emptyCommandTarget))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(literalCommandPlaceholder, expected: literalCommandPlaceholder))
 
         // Same dedupKey and same title with different concrete targets must fail closed.
         let cardBSameKey = makeFolderCard("/tmp/B")
@@ -1928,6 +1938,36 @@ final class TimeoutDiagnosticsTests {
             identity: "execute:/tmp/A"
         )
         XCTAssertFalse(ToolCardMatching.requestMatchesExpected(executeWithFolderPath, expected: expectedA))
+
+        XCTAssertFalse(ToolCardMatching.folderSecondarySheetMatches(
+            sheetText: "Run /tmp/A?",
+            expected: expectedA
+        ))
+        XCTAssertFalse(ToolCardMatching.folderSecondarySheetMatches(
+            sheetText: "/tmp/A",
+            expected: expectedA
+        ))
+        let bareLeafExpected = ApprovalRequest(
+            kind: "folder",
+            title: "Allow access to A",
+            target: "/tmp/A",
+            identity: "folder:/tmp/A"
+        )
+        XCTAssertFalse(ToolCardMatching.folderSecondarySheetMatches(
+            sheetText: "Allow access to A?",
+            expected: bareLeafExpected
+        ))
+        let bareFolderA = ApprovalRequest(
+            kind: "folder",
+            title: "Allow access to A",
+            target: "A",
+            identity: "folder:A"
+        )
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(bareFolderA, expected: bareFolderA))
+        XCTAssertFalse(ToolCardMatching.folderSecondarySheetMatches(
+            sheetText: "Allow access to A?",
+            expected: bareFolderA
+        ))
     }
 
     func testFolderAndMultilineCommandParsingAndMatching() {
@@ -1991,7 +2031,8 @@ final class TimeoutDiagnosticsTests {
 
         let parsedContainsFolder = ToolConfirmation.parseApproval("Allow access to TestFolder?")!
         XCTAssertEqual(parsedContainsFolder.target, "TestFolder")
-        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(parsedContainsFolder, expected: makeFolderCard("/tmp/TestFolder")))
+        // P0-2: bare folder name without parent directory must not match absolute path.
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(parsedContainsFolder, expected: makeFolderCard("/tmp/TestFolder")))
 
         let expectedCmd = ApprovalRequest.fromDBActionCard(
             DecodedActionCard(title: "Run Command", detailLabel: "Command", detailText: "echo alpha", actionKindCode: 2),
@@ -2335,18 +2376,19 @@ final class TimeoutDiagnosticsTests {
     func testSendButtonPressCoordinatorRecordsFirstPressTimestampOnly() {
         var beforeCount = 0
         var pressCount = 0
-        let outcome = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
+        let outcome = SendButtonPressCoordinator.pressOnce(
             initial: "b1",
             refresh: { "b2" },
             validate: {},
             onBeforeFirstPress: { beforeCount += 1 },
-            press: { _ in
+            press: { button in
                 pressCount += 1
-                return pressCount == 1 ? -25200 : 0
+                XCTAssertEqual(button, "b2")
+                return 0
             }
         )
-        XCTAssertEqual(outcome, .pressedAfterRefresh)
-        XCTAssertEqual(pressCount, 2)
+        XCTAssertEqual(outcome, .pressedOnce)
+        XCTAssertEqual(pressCount, 1)
         XCTAssertEqual(beforeCount, 1)
     }
 
@@ -2438,9 +2480,59 @@ final class TimeoutDiagnosticsTests {
         XCTAssertFalse(TurnLog.isPriority("layer=ax event=other_snapshot"))
     }
 
-    func testLastSubmitTimeoutSnapshotClearedOnSubmitEntry() {
-        let driver = LiveGeminiAXDriver()
-        driver.lastSubmitTimeoutSnapshotValue = SubmitTimeoutSnapshot(
+    func testLastSubmitTimeoutSnapshotClearedOnSubmitEntry() throws {
+        let dir = try makeTempDir("submit-snapshot-clear")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        final class ZeroCallKeystore: KeyProviding {
+            var keyCalls = 0
+            var statusCalls = 0
+            var probeCalls = 0
+            var loadNonInteractiveCalls = 0
+
+            func key(keyID: UInt32, version: UInt32, allowReload: Bool) throws -> SymmetricKey {
+                _ = (keyID, version, allowReload)
+                keyCalls += 1
+                throw KeystoreError.disabled
+            }
+
+            func status() -> KeystoreStatus {
+                statusCalls += 1
+                return KeystoreStatus(state: "unloaded", loadedVersions: [], failureReason: nil)
+            }
+
+            func probeLoad(allowInteraction: Bool) -> Result<[UInt32], KeystoreError> {
+                _ = allowInteraction
+                probeCalls += 1
+                return .failure(.disabled)
+            }
+
+            func loadNonInteractiveIfNeeded() -> Result<[UInt32], KeystoreError> {
+                loadNonInteractiveCalls += 1
+                return .failure(.disabled)
+            }
+
+            func setInteractionHandler(_ handler: ((KeychainInteractionPhase) -> Void)?) {}
+        }
+
+        var dbPathCalls = 0
+        var performCalls = 0
+        let keystore = ZeroCallKeystore()
+        let store = PersistentChatStore(pathProvider: {
+            dbPathCalls += 1
+            return dir.appendingPathComponent("missing.store").path
+        })
+        let lock = AXProcessLock(directory: dir)
+        let pickerCache = ModelPickerCache(directory: dir)
+        let driver = LiveGeminiAXDriver(
+            keystore: keystore,
+            chatStore: store,
+            sessions: SessionStore(directory: dir, environment: [:]),
+            axProcessLock: lock,
+            pickerCache: pickerCache
+        )
+
+        let staleSnapshot = SubmitTimeoutSnapshot(
             phase: .captureChatUUIDTimeout,
             confirm: .stopAX,
             elapsedMs: 1,
@@ -2460,15 +2552,85 @@ final class TimeoutDiagnosticsTests {
             truncated: false,
             axErr: 0
         )
-        _ = try? driver.submit(
-            existingChatUUID: "stale-snapshot-chat",
-            mountDir: "",
-            model: "",
-            prompt: "hello",
-            attachments: [],
-            shouldCancel: nil
-        )
+
+        func seedStaleSubmitState() {
+            driver.lastSubmitTimeoutSnapshotValue = staleSnapshot
+            driver.lastSubmitDiagnosticsValue = SubmitDiagnostics(confirm: .stopAX, binding: .existing)
+        }
+
+        seedStaleSubmitState()
+        var cancelThrown: DriverError?
+        do {
+            _ = try driver.submit(
+                existingChatUUID: "stale-snapshot-chat",
+                mountDir: "",
+                model: "",
+                prompt: "hello",
+                attachments: [],
+                shouldCancel: { true },
+                performSubmit: {
+                    performCalls += 1
+                    return "unexpected"
+                }
+            )
+            XCTFail("expected axLockCancelled")
+        } catch let err as DriverError {
+            cancelThrown = err
+        }
+        XCTAssertEqual(cancelThrown?.kind, .axLockCancelled)
         XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
+        XCTAssertNil(driver.lastSubmitDiagnostics())
+        XCTAssertEqual(performCalls, 0)
+        XCTAssertEqual(dbPathCalls, 0)
+        XCTAssertEqual(keystore.keyCalls, 0)
+        XCTAssertEqual(keystore.statusCalls, 0)
+        XCTAssertEqual(keystore.probeCalls, 0)
+        XCTAssertEqual(keystore.loadNonInteractiveCalls, 0)
+
+        seedStaleSubmitState()
+        performCalls = 0
+        // Confirmation and UUID capture can throw cancellation after the physical press.
+        do {
+            _ = try driver.submit(existingChatUUID: "", mountDir: "", model: "", prompt: "hello",
+                attachments: [], shouldCancel: nil, performSubmit: {
+                    driver.submitSendPressAttempted = true
+                    throw DriverError(message: "cancel during capture", kind: .axLockCancelled)
+                })
+            XCTFail("expected MAYBE_SENT")
+        } catch let err as DriverError {
+            XCTAssertTrue(err.maybeSent)
+            XCTAssertEqual(err.kind, .maybeSent)
+        }
+        XCTAssertFalse(driver.sync { driver.submitSendPressAttempted })
+        var stubThrown: DriverError?
+        do {
+            _ = try driver.submit(
+                existingChatUUID: "stale-snapshot-chat",
+                mountDir: "",
+                model: "",
+                prompt: "hello",
+                attachments: [],
+                shouldCancel: nil,
+                performSubmit: {
+                    performCalls += 1
+                    XCTAssertNil(driver.lastSubmitTimeoutSnapshotValue)
+                    XCTAssertNil(driver.lastSubmitDiagnosticsValue)
+                    throw DriverError(message: "stubbed", kind: .appNotRunning)
+                }
+            )
+            XCTFail("expected stubbed driver error")
+        } catch let err as DriverError {
+            stubThrown = err
+        }
+        XCTAssertEqual(stubThrown?.message, "stubbed")
+        XCTAssertEqual(performCalls, 1)
+        XCTAssertNil(driver.lastSubmitTimeoutSnapshot())
+        XCTAssertNil(driver.lastSubmitDiagnostics())
+        XCTAssertEqual(dbPathCalls, 0)
+        XCTAssertEqual(keystore.keyCalls, 0)
+        XCTAssertEqual(keystore.statusCalls, 0)
+        XCTAssertEqual(keystore.probeCalls, 0)
+        XCTAssertEqual(keystore.loadNonInteractiveCalls, 0)
     }
 
     func testTurnSubmissionCoordinatorFailureLogsSubmitTimeoutSnapshot() throws {
@@ -2495,10 +2657,15 @@ final class TimeoutDiagnosticsTests {
         final class TimeoutSnapshotFailDriver: AgentDriver {
             let pollInterval: TimeInterval = 0.01
             let snapshot: SubmitTimeoutSnapshot
+            var cancelOnSubmit: TurnControl?
             init(snapshot: SubmitTimeoutSnapshot) { self.snapshot = snapshot }
             func health() -> EnvironmentReport { EnvironmentReport() }
             func currentModelName() -> String? { nil }
             func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                if let control = cancelOnSubmit {
+                    control.cancel()
+                    throw DriverError(message: "MAYBE_SENT", maybeSent: true, kind: .failedTurnError(retried: false))
+                }
                 throw DriverError(message: "MAYBE_SENT", maybeSent: true, kind: .maybeSent)
             }
             func observation(chatUUID: String) -> TurnObservation {
@@ -2516,8 +2683,9 @@ final class TimeoutDiagnosticsTests {
         let logFile = dir.appendingPathComponent("turn.log").path
         let turnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: dir.path)
         let store = SessionStore(directory: dir, environment: [:])
+        let driver = TimeoutSnapshotFailDriver(snapshot: snapshot)
         let coordinator = TurnSubmissionCoordinator(
-            driver: TimeoutSnapshotFailDriver(snapshot: snapshot),
+            driver: driver,
             sessions: store,
             turnLog: turnLog,
             recorder: TurnTraceRecorder(turnLog: turnLog)
@@ -2548,6 +2716,19 @@ final class TimeoutDiagnosticsTests {
         let content = try String(contentsOfFile: logFile, encoding: .utf8)
         XCTAssertTrue(content.contains("submit_timeout_snapshot"), content)
         XCTAssertTrue(content.contains("phase=writeSendMaybeSent"), content)
+
+        let control = TurnControl()
+        driver.cancelOnSubmit = control
+        let result = coordinator.submit(
+            host: TimeoutDiagnosticsNoopHost(), record: record, text: "hello", control: control,
+            adapter: GenericClientAdapter(), attachments: [], unhandledPromptBlocks: [], environment: [:]
+        )
+        guard case .finished(let outcome) = result else { return XCTFail("expected uncertain submission") }
+        XCTAssertTrue(control.isCancelled())
+        XCTAssertTrue(outcome.failure?.contains("MAYBE_SENT") == true)
+        XCTAssertEqual(outcome.errorData?["code"] as? String, "MAYBE_SENT")
+        XCTAssertEqual(outcome.errorData?["maybeSent"] as? Bool, true)
+        XCTAssertEqual(outcome.errorData?["cancelled"] as? Bool, true)
     }
 
     func testFailedTurnRetryGuardPreconditions() {
@@ -3160,31 +3341,41 @@ private final class NoUserRowTimeoutScriptDriver: AgentDriver {
 }
 
 private final class AllowOncePermissionTransport: AcpTransport {
+    var outputClosed: Bool { false }
     func readMessage() -> [String: Any]? { nil }
     func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-    func respond(id: Any, result: Any) {}
-    func respondError(id: Any, code: Int, message: String) {}
-    func notify(method: String, params: [String: Any]) {}
+    @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { .complete }
+    @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult { .complete }
+    @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
     func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
         _ = params
         _ = timeout
         guard method == "session/request_permission" else { return nil }
         return ["result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]]]
     }
+
+    @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
 }
 
 private final class RecordingPermissionTransport: AcpTransport {
+    var outputClosed: Bool { false }
     func readMessage() -> [String: Any]? { nil }
     func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-    func respond(id: Any, result: Any) {}
-    func respondError(id: Any, code: Int, message: String) {}
-    func notify(method: String, params: [String: Any]) {}
+    @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { .complete }
+    @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult { .complete }
+    @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
     func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
         _ = params
         _ = timeout
         guard method == "session/request_permission" else { return nil }
         return ["result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]]]
     }
+
+    @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
 }
 
 private final class ConvergenceStopTelemetryDriver: AgentDriver {

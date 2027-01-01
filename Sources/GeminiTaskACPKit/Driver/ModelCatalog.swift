@@ -92,9 +92,15 @@ enum ModelCatalog {
         guard let rawDict = NSDictionary(contentsOfFile: file) as? [String: Any] else {
             return []
         }
-        let resolvedAlias = RuntimeConfig.cleaned(alias)
-            ?? AccountResolver.resolveStore(home: home, environment: environment).alias
-        return badgeModelNames(fromPlistDictionary: rawDict, alias: resolvedAlias)
+        let explicitAlias = RuntimeConfig.cleaned(alias)
+        if let explicitAlias {
+            return badgeModelNames(fromPlistDictionary: rawDict, alias: explicitAlias)
+        }
+        let location = AccountResolver.resolveStore(home: home, environment: environment)
+        if location.isAmbiguous || location.alias == nil {
+            return []
+        }
+        return badgeModelNames(fromPlistDictionary: rawDict, alias: location.alias)
     }
 
     /// Switchable model list shown in `availableModels` and `configOptions[model].options`.

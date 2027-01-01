@@ -13,6 +13,11 @@ final class MockAgentDriver: AgentDriver {
     private var stallUntil: Date?
     private var frozen = false
     private var stopFails = false
+    private var lastStopEvidenceValue: StopTurnEvidence = .notAttempted
+    private var mockUnsettledBaselineByChat: [String: StopTurnBaseline] = [:]
+    private var mockStoreDevice: UInt64 = 7
+    private var mockStoreInode: UInt64 = 42
+    var mockUnsettledTerminalConfirmed = false
     private var folder = false
     private var bytes = 0
     private var streaming = false
@@ -225,6 +230,7 @@ final class MockAgentDriver: AgentDriver {
         } else {
             chatUUID = existingChatUUID
         }
+        mockUnsettledBaselineByChat[chatUUID] = StopTurnBaseline(userPK: 10, assistantPK: 11)
         shown = ""
         bytes = 1
         stopVisible = true
@@ -399,33 +405,51 @@ final class MockAgentDriver: AgentDriver {
         return true
     }
 
-    func stopConversation(chatUUID: String) -> Bool {
-        _ = chatUUID
-        return stopGeneration()
+    func lastStopEvidence() -> StopTurnEvidence? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastStopEvidenceValue
     }
 
-    private var deletedChatUUIDs: [String] = []
-    private var mockDeleteResult = true
-
-    func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-        _ = timeout
+    func unsettledTurnBaseline(chatUUID: String) -> StopTurnBaseline? {
         lock.lock()
-        deletedChatUUIDs.append(chatUUID)
-        let ok = mockDeleteResult
+        defer { lock.unlock() }
+        return mockUnsettledBaselineByChat[chatUUID]
+    }
+
+    func storeIdentity(forChatUUID chatUUID: String) -> (UInt64, UInt64)? {
+        _ = chatUUID
+        lock.lock()
+        defer { lock.unlock() }
+        return (mockStoreDevice, mockStoreInode)
+    }
+
+    func confirmUnsettledTurnTerminal(chatUUID: String, marker: UnsettledTurnMarker) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = chatUUID
+        guard marker.matchesStore(device: mockStoreDevice, inode: mockStoreInode) else { return false }
+        return mockUnsettledTerminalConfirmed
+    }
+
+    func setMockUnsettledTerminalConfirmed(_ confirmed: Bool) {
+        lock.lock()
+        mockUnsettledTerminalConfirmed = confirmed
         lock.unlock()
+    }
+
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        let ok = stopGeneration()
+        lastStopEvidenceValue = ok
+            ? StopTurnEvidence(outcome: .confirmedTerminal, stopConfirmed: true, axPressed: true)
+            : StopTurnEvidence(outcome: .axPressFailed, stopConfirmed: false, axPressed: false)
         return ok
     }
 
-    func setMockDeleteResult(_ result: Bool) {
-        lock.lock()
-        mockDeleteResult = result
-        lock.unlock()
-    }
-
-    func recordedDeletedChatUUIDs() -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return deletedChatUUIDs
+    var bindingProbe: ((String) throws -> ChatBinding)?
+    func chatBinding(_ id: String) throws -> ChatBinding {
+        try bindingProbe?(id) ?? .synthetic(id)
     }
 
     func recordedSubmissions() -> [(mountDir: String, prompt: String)] {

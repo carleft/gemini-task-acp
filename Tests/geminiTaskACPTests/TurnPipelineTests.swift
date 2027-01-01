@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 
 final class TurnPipelineTests {
@@ -28,8 +29,11 @@ final class TurnPipelineTests {
         testUnresolvedConsentBlockResetsGraceOnProgressAndHandlesCancel()
         testBrowserWaitingForUserDoesNotConvergeAsConsentBlock()
         testF52ElicitationTakesPriorityOverUnresolvedConsentBlock()
+        testControlPlaneTruncatedStoppedAllowsReadyToFinish()
+        testControlPlaneTruncatedBlocksReadyToFinish()
         testStickyConsentBlockWithRunningGoalDoesNotConverge()
         testConfirmReadMaterialChangePreventsPrematureConsentFinish()
+        testApprovalFlickerWithTrailingRowPKChangeReattachesLedger()
         testFallbackToolCallFailurePreservesIDTitleAndShowsFailureReason()
         testMixedOpenAndCompletedToolsIdempotentFinishAndTimeout()
         testHostLevelConsentSkipsPermissionRequestAndPassesThroughReply()
@@ -54,6 +58,557 @@ final class TurnPipelineTests {
         testMaybeBeginConvergencePreservesInitialSecondaryDialogOutcome()
         testPostClickProbeSecondaryDialogChangeLogsOnce()
         testRetryClickHostLevelDenyBlindIDBlockedDoesNotRetry()
+        testBareBlockedGoalWithoutToolConsentDoesNotTriggerUnresolvedConsentBlock()
+        testBlockedGoalWithToolConsentBlockStillTriggersUnresolvedConsentBlock()
+        testP04ApprovalNilFlickerRetainsSinglePromptAndClick()
+        testP04UncertainCannotCompleteClickSingleResolveWithProductionPolicy()
+        testPermissionClickFailureOutcomeRegistersStopUnconfirmedKind()
+        testP04DirectCardFlickerABAAndLedgerMatrix()
+        testP07UnknownBaselineDefersWithoutAXExport()
+        testP07MissingSlotKeySkipsAXExport()
+        testP07SupportsAXFalseNeverCallsExport()
+        testP07InlineBytesBypassExportDriver()
+        testP07IncompleteImageSettlesOnlyAfterConfirmation()
+        testP07FailurePhaseFlushesPendingWithoutExportRetry()
+        testP07ExportDeadlineSkipsDriverCall()
+        testP07AddressChatMismatchSkipsExport()
+        testP07BelowBaselineSkipsExport()
+        testP07SettledRetrySkipsAlreadyAttemptedExport()
+    }
+
+    func testPermissionClickFailureOutcomeRegistersStopUnconfirmedKind() {
+        let evidence = StopTurnEvidence(outcome: .axPressedUnconfirmed, stopConfirmed: false, axPressed: true)
+        let detail =
+            "permission click failed (host-level-deny-blind-id-blocked); please handle it manually in Gemini.app"
+        let data = TurnIsolationCoordinator.attachStopUnconfirmedData(to: nil, evidence: evidence)
+        let outcome = TurnExecutor.TurnOutcome.failure(detail, data: data)
+        XCTAssertEqual(
+            TurnIsolationCoordinator.registrationKind(outcome: outcome, evidence: evidence, sendAttempted: true),
+            .stopUnconfirmed
+        )
+        XCTAssertTrue(outcome.failure?.contains("host-level-deny-blind-id-blocked") == true)
+        XCTAssertEqual(outcome.errorData?["code"] as? String, "STOP_UNCONFIRMED")
+    }
+
+    func testP04ApprovalNilFlickerRetainsSinglePromptAndClick() {
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Run?",
+            target: "echo hi",
+            identity: "db-action-card:flicker",
+            stableIdentity: "db-action-card:flicker",
+            allowLabel: "Allow once",
+            denyLabel: "Cancel"
+        )
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 3)
+        driver.resolveScript = { _ in .success }
+        let transport = RecordingPermissionTransport()
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("p04-flicker-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let flow = TurnPermissionFlow(
+            driver: driver,
+            transport: transport,
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log)
+        )
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let sample = TurnObservation(
+            thoughtText: "",
+            markdown: "partial",
+            stopVisible: true,
+            byteSize: 7,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            origin: .assistant,
+            dbCompletion: .streaming,
+            latestRowPK: 10
+        )
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        let control = TurnControl()
+        let first = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s",
+            chatUUID: "c",
+            turnId: "t",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: control,
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        if case .finish = first { return XCTFail("expected continue after first click") }
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+        XCTAssertNotNil(approvalClick.convergence)
+        approvalClick.noteCardHidden()
+        permissions.cardHidden()
+        let second = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s",
+            chatUUID: "c",
+            turnId: "t",
+            obsSeq: 2,
+            turnDeadline: nil,
+            trace: trace,
+            control: control,
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        if case .finish = second { return XCTFail("flicker should resume convergence") }
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+        XCTAssertNotNil(approvalClick.convergence)
+    }
+
+    func testP04UncertainCannotCompleteClickSingleResolveWithProductionPolicy() {
+        let approval = ApprovalRequest(
+            kind: "tool",
+            title: "Run?",
+            target: "ls",
+            identity: "db-action-card:uncertain",
+            stableIdentity: "db-action-card:uncertain",
+            allowLabel: "Allow once",
+            denyLabel: "Cancel"
+        )
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 3)
+        driver.resolveScript = { _ in
+            ToolCardResolveResult(
+                ok: false,
+                reason: "ax-press-failed:axErr=\(AXError.cannotComplete.rawValue)",
+                pressAttempted: true
+            )
+        }
+        let transport = RecordingPermissionTransport()
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("p04-uncertain-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let flow = TurnPermissionFlow(
+            driver: driver,
+            transport: transport,
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log)
+        )
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let sample = TurnObservation(
+            thoughtText: "",
+            markdown: "partial",
+            stopVisible: true,
+            byteSize: 7,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            origin: .assistant,
+            dbCompletion: .streaming,
+            latestRowPK: 12
+        )
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .production)
+        _ = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s",
+            chatUUID: "c",
+            turnId: "t",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+        XCTAssertEqual(approvalClick.convergence?.isUncertainClick, true)
+    }
+
+    func testP04DirectCardFlickerABAAndLedgerMatrix() {
+        let toolCall = DecodedToolCall(toolCallId: "tc-p04", name: "run", summary: "run")
+        func sample(
+            for approval: ApprovalRequest?,
+            markdown: String = "partial",
+            origin: TurnObservationOrigin = .assistant,
+            rowPK: Int64 = 10
+        ) -> TurnObservation {
+            TurnObservation(
+                thoughtText: "",
+                markdown: markdown,
+                stopVisible: true,
+                byteSize: markdown.count,
+                approval: approval,
+                blocksFinish: approval != nil,
+                replyFromDB: true,
+                origin: origin,
+                dbCompletion: .streaming,
+                activityBlockCount: 2,
+                latestRowPK: rowPK,
+                remyToolCalls: [toolCall]
+            )
+        }
+        func makeFlow(driver: AgentDriver, transport: RecordingPermissionTransport) -> (
+            TurnPermissionFlow,
+            TurnTrace,
+            TurnLog
+        ) {
+            let logDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("p04-ledger-\(UUID().uuidString)").path
+            let log = TurnLog(environment: [:], directory: logDir)
+            let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+            let flow = TurnPermissionFlow(
+                driver: driver,
+                transport: transport,
+                turnLog: log,
+                recorder: TurnTraceRecorder(turnLog: log)
+            )
+            return (flow, trace, log)
+        }
+        let commonHandlers = (
+            finishClientCancel: { TurnExecutor.TurnOutcome.stop("cancelled") },
+            finishPermissionCancel: { TurnExecutor.TurnOutcome.stop("cancelled") },
+            failPermissionClick: { TurnExecutor.TurnOutcome.failure($0) }
+        )
+
+        let approvalA = ApprovalRequest(
+            kind: "tool", title: "A", target: "echo a", identity: "db-action-card:a", stableIdentity: "db-action-card:a",
+            allowLabel: "Allow once", denyLabel: "Cancel"
+        )
+        let approvalB = ApprovalRequest(
+            kind: "tool", title: "B", target: "echo b", identity: "db-action-card:b", stableIdentity: "db-action-card:b",
+            allowLabel: "Allow once", denyLabel: "Cancel"
+        )
+        let driverABA = ScriptPermissionDriver(approval: approvalA, approvalPolls: 5)
+        let transportABA = RecordingPermissionTransport()
+        let (flowABA, traceABA, _) = makeFlow(driver: driverABA, transport: transportABA)
+        var permissionsABA = PermissionGate()
+        var clickABA = ApprovalClickCoordinator(policy: .instant)
+        let control = TurnControl()
+        driverABA.observationApproval = approvalA
+        _ = flowABA.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceABA, control: control, permissions: &permissionsABA, approvalClick: &clickABA,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        driverABA.observationApproval = approvalB
+        _ = flowABA.handleApprovalPoll(
+            approval: approvalB, sample: sample(for: approvalB), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceABA, control: control, permissions: &permissionsABA, approvalClick: &clickABA,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        driverABA.observationApproval = approvalA
+        _ = flowABA.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 3,
+            turnDeadline: nil, trace: traceABA, control: control, permissions: &permissionsABA, approvalClick: &clickABA,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        XCTAssertEqual(transportABA.permissionRequestCount, 2)
+        XCTAssertEqual(driverABA.resolveCallCount, 2)
+        XCTAssertEqual(clickABA.convergence?.dedupKey, approvalA.dedupKey)
+
+        let approvalA1 = ApprovalRequest(
+            kind: "tool", title: "A", target: "echo a", identity: "db-action-card:a1", stableIdentity: "db-action-card:a1",
+            allowLabel: "Allow once", denyLabel: "Cancel"
+        )
+        let approvalA2 = ApprovalRequest(
+            kind: "tool", title: "A2", target: "echo z", identity: "db-action-card:a2", stableIdentity: "db-action-card:a2",
+            allowLabel: "Allow once", denyLabel: "Cancel"
+        )
+        let driverNil = ScriptPermissionDriver(approval: approvalA1, approvalPolls: 5)
+        let transportNil = RecordingPermissionTransport()
+        let (flowNil, traceNil, _) = makeFlow(driver: driverNil, transport: transportNil)
+        var permissionsNil = PermissionGate()
+        var clickNil = ApprovalClickCoordinator(policy: .instant)
+        driverNil.observationApproval = approvalA1
+        _ = flowNil.handleApprovalPoll(
+            approval: approvalA1, sample: sample(for: approvalA1), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceNil, control: control, permissions: &permissionsNil, approvalClick: &clickNil,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        clickNil.noteCardHidden()
+        permissionsNil.cardHidden()
+        driverNil.observationApproval = approvalA2
+        _ = flowNil.handleApprovalPoll(
+            approval: approvalA2, sample: sample(for: approvalA2), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceNil, control: control, permissions: &permissionsNil, approvalClick: &clickNil,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        XCTAssertEqual(transportNil.permissionRequestCount, 2)
+
+        var warned = ApprovalRequest(
+            kind: "tool", title: "W", target: "cmd", identity: "db-action-card:w", stableIdentity: "db-action-card:w",
+            allowLabel: "Allow once", denyLabel: "Cancel", warningText: "first"
+        )
+        let driverWarn = ScriptPermissionDriver(approval: warned, approvalPolls: 5)
+        let transportWarn = RecordingPermissionTransport()
+        let (flowWarn, traceWarn, _) = makeFlow(driver: driverWarn, transport: transportWarn)
+        var permissionsWarn = PermissionGate()
+        var clickWarn = ApprovalClickCoordinator(policy: .instant)
+        driverWarn.observationApproval = warned
+        _ = flowWarn.handleApprovalPoll(
+            approval: warned, sample: sample(for: warned), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceWarn, control: control, permissions: &permissionsWarn, approvalClick: &clickWarn,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        warned.warningText = "second"
+        clickWarn.noteCardHidden()
+        permissionsWarn.cardHidden()
+        driverWarn.observationApproval = warned
+        _ = flowWarn.handleApprovalPoll(
+            approval: warned, sample: sample(for: warned), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceWarn, control: control, permissions: &permissionsWarn, approvalClick: &clickWarn,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        XCTAssertEqual(transportWarn.permissionRequestCount, 2)
+
+        let host = ApprovalRequest(
+            kind: "tool", title: "Host", target: "Tool", identity: "db-action-card:host", stableIdentity: "db-action-card:host",
+            allowLabel: "Continue", denyLabel: "Not now", allowActionField: 8, actionSemantics: .connectExternalApp
+        )
+        let driverHost = ScriptPermissionDriver(approval: host, approvalPolls: 5)
+        let transportHost = RecordingPermissionTransport()
+        let (flowHost, traceHost, _) = makeFlow(driver: driverHost, transport: transportHost)
+        var permissionsHost = PermissionGate()
+        var clickHost = ApprovalClickCoordinator(policy: .instant)
+        driverHost.observationApproval = host
+        _ = flowHost.handleApprovalPoll(
+            approval: host, sample: sample(for: host), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceHost, control: control, permissions: &permissionsHost, approvalClick: &clickHost,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        clickHost.noteCardHidden()
+        permissionsHost.cardHidden()
+        driverHost.observationApproval = host
+        _ = flowHost.handleApprovalPoll(
+            approval: host, sample: sample(for: host), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceHost, control: control, permissions: &permissionsHost, approvalClick: &clickHost,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        XCTAssertEqual(transportHost.permissionRequestCount, 0)
+        XCTAssertEqual(driverHost.resolveCallCount, 1)
+
+        let driverHeld = ScriptPermissionDriver(approval: approvalA, approvalPolls: 5)
+        let transportHeld = RecordingPermissionTransport()
+        let (flowHeld, traceHeld, _) = makeFlow(driver: driverHeld, transport: transportHeld)
+        var permissionsHeld = PermissionGate()
+        var clickHeld = ApprovalClickCoordinator(policy: .instant)
+        driverHeld.observationApproval = approvalA
+        _ = flowHeld.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceHeld, control: control, permissions: &permissionsHeld, approvalClick: &clickHeld,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        driverHeld.observationApproval = approvalA
+        _ = flowHeld.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA, origin: .heldAfterAssistant), sessionId: "s", chatUUID: "c",
+            turnId: "t", obsSeq: 2, turnDeadline: nil, trace: traceHeld, control: control, permissions: &permissionsHeld,
+            approvalClick: &clickHeld, finishClientCancel: commonHandlers.finishClientCancel,
+            finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        driverHeld.observationApproval = approvalA
+        _ = flowHeld.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 3,
+            turnDeadline: nil, trace: traceHeld, control: control, permissions: &permissionsHeld, approvalClick: &clickHeld,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick
+        )
+        XCTAssertEqual(transportHeld.permissionRequestCount, 1)
+        XCTAssertEqual(driverHeld.resolveCallCount, 1)
+
+        let driverUncertain = ScriptPermissionDriver(approval: approvalA, approvalPolls: 5)
+        driverUncertain.resolveScript = { _ in
+            ToolCardResolveResult(ok: false, reason: "ax-press-failed:axErr=\(AXError.cannotComplete.rawValue)", pressAttempted: true)
+        }
+        let transportUncertain = RecordingPermissionTransport()
+        let (flowUncertain, traceUncertain, _) = makeFlow(driver: driverUncertain, transport: transportUncertain)
+        var permissionsUncertain = PermissionGate()
+        var clickUncertain = ApprovalClickCoordinator(policy: .instant)
+        var uncertainFailure: String?
+        driverUncertain.observationApproval = approvalA
+        _ = flowUncertain.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceUncertain, control: control, permissions: &permissionsUncertain,
+            approvalClick: &clickUncertain, convergenceTimeout: 0.02, allowConvergenceTimeout: 0.02,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: { msg in uncertainFailure = msg; return .failure(msg) }
+        )
+        Thread.sleep(forTimeInterval: 0.03)
+        driverUncertain.observationApproval = approvalA
+        let timeoutStep = flowUncertain.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceUncertain, control: control, permissions: &permissionsUncertain,
+            approvalClick: &clickUncertain, convergenceTimeout: 0.02, allowConvergenceTimeout: 0.02,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: { msg in uncertainFailure = msg; return .failure(msg) }
+        )
+        if case .finish = timeoutStep {
+            XCTAssertTrue(uncertainFailure?.contains("uncertain outcome") == true, uncertainFailure ?? "")
+        } else {
+            XCTFail("expected uncertain convergence timeout failure")
+        }
+
+        let recoveryDriver = RecoveringObservationDriver(initial: approvalA)
+        let transportRecovery = RecordingPermissionTransport()
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("p04-rec-\(UUID().uuidString)").path
+        let log = TurnLog(environment: [:], directory: logDir)
+        let traceRecovery = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let flowRecovery = TurnPermissionFlow(
+            driver: recoveryDriver,
+            transport: transportRecovery,
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log),
+            probePostClickReadOnly: { _, _ in
+                PostClickAXProbe(cardState: .gone, stopVisibleAX: false, secondaryDialogOutcome: .none)
+            }
+        )
+        var permissionsRecovery = PermissionGate()
+        var clickRecovery = ApprovalClickCoordinator(policy: .instant)
+        _ = flowRecovery.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: traceRecovery, control: control, permissions: &permissionsRecovery,
+            approvalClick: &clickRecovery, convergenceTimeout: 0.02, allowConvergenceTimeout: 0.02,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick,
+            finishConvergenceTimeout: { _ in .stop("end_turn") }
+        )
+        recoveryDriver.clearApprovalAfterReads = 1
+        Thread.sleep(forTimeInterval: 0.03)
+        let deferred = flowRecovery.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: traceRecovery, control: control, permissions: &permissionsRecovery,
+            approvalClick: &clickRecovery, convergenceTimeout: 0.02, allowConvergenceTimeout: 0.02,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick,
+            finishConvergenceTimeout: { _ in .stop("end_turn") }
+        )
+        if case .continueLoop = deferred {
+            XCTAssertTrue(clickRecovery.convergence?.rereadRecoveryDeferred == true)
+        } else {
+            XCTFail("expected deferred convergence recovery continueLoop")
+        }
+        Thread.sleep(forTimeInterval: 0.03)
+        let recovered = flowRecovery.handleApprovalPoll(
+            approval: approvalA, sample: sample(for: approvalA), sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 3,
+            turnDeadline: nil, trace: traceRecovery, control: control, permissions: &permissionsRecovery,
+            approvalClick: &clickRecovery, convergenceTimeout: 0.02, allowConvergenceTimeout: 0.02,
+            finishClientCancel: commonHandlers.finishClientCancel, finishPermissionCancel: commonHandlers.finishPermissionCancel,
+            failPermissionClick: commonHandlers.failPermissionClick,
+            finishConvergenceTimeout: { _ in .stop("end_turn") }
+        )
+        if case .finish(let outcome) = recovered {
+            XCTAssertEqual(outcome.stopReason, "end_turn")
+        } else {
+            XCTFail("expected convergence recovery end_turn")
+        }
+    }
+
+    func testApprovalFlickerWithTrailingRowPKChangeReattachesLedger() {
+        let approval = ApprovalRequest(
+            kind: "command",
+            title: "Run Command",
+            target: "echo once",
+            identity: "db-action-card:p14",
+            stableIdentity: "db-action-card:p14",
+            allowLabel: "Allow once",
+            denyLabel: "Cancel"
+        )
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("p14-ledger-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 5)
+        driver.observationApproval = approval
+        driver.resolveScript = { _ in
+            ToolCardResolveResult(ok: false, reason: "axErr=-25204", pressAttempted: true)
+        }
+        let transport = RecordingPermissionTransport()
+        let flow = TurnPermissionFlow(
+            driver: driver,
+            transport: transport,
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log)
+        )
+        var permissions = PermissionGate()
+        var click = ApprovalClickCoordinator(policy: .instant)
+        let control = TurnControl()
+
+        // Poll 1: card originates from row PK 10; click returns .uncertain.
+        let s1 = TurnObservation(
+            markdown: "",
+            stopVisible: true,
+            byteSize: 10,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            origin: .assistant,
+            dbCompletion: .streaming,
+            activityBlockCount: 2,
+            latestRowPK: 10,
+            approvalSourceRowPK: 10
+        )
+        _ = flow.handleApprovalPoll(
+            approval: approval, sample: s1, sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: trace, control: control, permissions: &permissions, approvalClick: &click,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+
+        // Flicker: card temporarily hidden.
+        click.noteCardHidden()
+        permissions.cardHidden()
+
+        // Poll 2: card inherited from row PK 10 while aggregate latestRowPK advanced to 11.
+        // Ledger must reattach and neither re-prompt nor re-click.
+        let s2 = TurnObservation(
+            markdown: "",
+            stopVisible: true,
+            byteSize: 12,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            origin: .assistant,
+            dbCompletion: .streaming,
+            activityBlockCount: 2,
+            latestRowPK: 11,
+            approvalSourceRowPK: 10
+        )
+        _ = flow.handleApprovalPoll(
+            approval: approval, sample: s2, sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: trace, control: control, permissions: &permissions, approvalClick: &click,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+        XCTAssertEqual(click.convergence?.dedupKey, approval.dedupKey)
     }
 
     func testNormalStreamingPhases() {
@@ -2853,6 +3408,49 @@ final class TurnPipelineTests {
     }
 }
 
+private final class RecoveringObservationDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    let approval: ApprovalRequest
+    var clearApprovalAfterReads = 0
+    private var reads = 0
+
+    init(initial: ApprovalRequest) {
+        approval = initial
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { "Neon" }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        existingChatUUID.isEmpty ? "c_recovery" : existingChatUUID
+    }
+
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        reads += 1
+        let pendingApproval = (clearApprovalAfterReads > 0 && reads >= clearApprovalAfterReads) ? nil : approval
+        return TurnObservation(
+            thoughtText: "",
+            markdown: "partial",
+            stopVisible: true,
+            byteSize: 7,
+            approval: pendingApproval,
+            blocksFinish: pendingApproval != nil,
+            replyFromDB: true,
+            origin: .assistant,
+            dbCompletion: .streaming
+        )
+    }
+
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        _ = chatUUID
+        _ = allow
+        _ = expected
+        return .success
+    }
+
+    func stopConversation(chatUUID: String) -> Bool { true }
+}
+
 private final class ScriptPermissionDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.01
     private let lock = NSLock()
@@ -2862,6 +3460,8 @@ private final class ScriptPermissionDriver: AgentDriver {
     var resolveCallCount = 0
     var stopCalls = 0
     var resolveScript: (Int) -> ToolCardResolveResult = { _ in .success }
+    /// When set, `observation` and DB re-read paths use this instead of `approval`.
+    var observationApproval: ApprovalRequest?
 
     init(approval: ApprovalRequest, approvalPolls: Int) {
         self.approval = approval
@@ -2886,13 +3486,14 @@ private final class ScriptPermissionDriver: AgentDriver {
         polls += 1
         let poll = polls
         lock.unlock()
+        let activeApproval = observationApproval ?? approval
         if poll <= approvalPolls {
             return TurnObservation(
                 thoughtText: "",
                 markdown: "partial",
                 stopVisible: true,
                 byteSize: 7,
-                approval: approval,
+                approval: activeApproval,
                 blocksFinish: true,
                 replyFromDB: true,
                 origin: .assistant,
@@ -3040,19 +3641,21 @@ private final class HostConsentScriptDriver: AgentDriver {
 }
 
 private final class RecordingPermissionTransport: AcpTransport {
+    var outputClosed: Bool { false }
     private let lock = NSLock()
     private var updates: [[String: Any]] = []
     var permissionRequestCount = 0
 
     func readMessage() -> [String: Any]? { nil }
     func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-    func respond(id: Any, result: Any) {}
-    func respondError(id: Any, code: Int, message: String) {}
+    @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { .complete }
+    @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult { .complete }
 
-    func notify(method: String, params: [String: Any]) {
+    @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult {
         lock.lock()
         updates.append(["method": method, "params": params])
         lock.unlock()
+        return .complete
     }
 
     func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
@@ -3113,6 +3716,10 @@ private final class RecordingPermissionTransport: AcpTransport {
             return false
         }
     }
+
+    @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
 }
 
 private extension TurnPipelineTests {
@@ -3223,7 +3830,7 @@ private extension TurnPipelineTests {
         let complete = obs(markdown: "done", stop: false, completion: .complete)
         _ = engine.process(TurnEngineInput(observation: complete, obsSeq: 1, now: now))
         let ready = engine.process(TurnEngineInput(observation: complete, obsSeq: 2, now: now + 1))
-        XCTAssertEqual(ready.phase, .complete)
+        XCTAssertEqual(ready.phase, .settling)
         XCTAssertTrue(ready.readyToFinish)
         XCTAssertEqual(engine.markFailed(reason: "post_assistant_stall").phase, .failed)
         var uncached = TurnStallWatchdog(timeout: 10, clock: { now })
@@ -3287,5 +3894,451 @@ private extension TurnPipelineTests {
         }
         now += 1
         XCTAssertEqual(watchdog.observe(row)?.elapsed, 10)
+    }
+
+    func testControlPlaneTruncatedStoppedAllowsReadyToFinish() {
+        var obs = TurnObservation(
+            markdown: "stopped",
+            stopVisible: true,
+            byteSize: 10,
+            replyFromDB: true,
+            dbCompletion: .stopped,
+            wasStopped: true
+        )
+        obs.controlPlaneTruncated = true
+        XCTAssertFalse(TurnEngine.controlPlaneBlocksFinish(obs))
+    }
+
+    func testControlPlaneTruncatedBlocksReadyToFinish() {
+        let engine = TurnEngine()
+        var obs = TurnObservation(
+            markdown: "done",
+            stopVisible: false,
+            byteSize: 10,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .complete
+        )
+        obs.controlPlaneTruncated = true
+        let out = engine.process(TurnEngineInput(observation: obs, obsSeq: 1, now: 1))
+        XCTAssertFalse(out.readyToFinish)
+        XCTAssertFalse(engine.isUnresolvedConsentBlocked(obs))
+    }
+
+    func testP07UnknownBaselineDefersWithoutAXExport() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .unknown,
+            supportsAX: true,
+            address: sampleDBAddress()
+        )
+        let (events, log) = runP07Materialize(
+            driver: driver,
+            image: urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0"),
+            finishing: false,
+            allowNewAX: true
+        )
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=deferred_baseline"), log)
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testP07MissingSlotKeySkipsAXExport() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: sampleDBAddress()
+        )
+        let image = DecodedGeneratedImage(
+            dedupKey: "url:no-slot",
+            url: "https://img.example/a.png",
+            blockSource: "f19.f21"
+        )
+        let (_, log) = runP07Materialize(driver: driver, image: image, finishing: true, allowNewAX: true)
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=no_address"), log)
+    }
+
+    func testP07SupportsAXFalseNeverCallsExport() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: false,
+            address: sampleDBAddress()
+        )
+        let (events, log) = runP07Materialize(
+            driver: driver,
+            image: urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0"),
+            finishing: true,
+            allowNewAX: true
+        )
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=capability_off"), log)
+        XCTAssertEqual(events.count, 1)
+        XCTAssertNil(events.first.flatMap { event -> Data? in
+            if case .imageGenerated(let img, _) = event { return img.data }
+            return nil
+        })
+    }
+
+    func testP07IncompleteImageSettlesOnlyAfterConfirmation() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for recovered in [true, false] {
+            let driver = P07ImageExportTestDriver(baseline: .verifiedEmpty, supportsAX: false, address: sampleDBAddress())
+            let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: TurnLog(environment: [:], directory: dir.path))
+            let state = coordinator.makeInitialState(chatUUID: "chat")
+            var image = urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0")
+            image.url = nil
+            image.data = Data(ToolCallImageTests.tinyPNG().prefix(12))
+            var sample = TurnObservation(markdown: "caption", stopVisible: false, byteSize: 7, dbCompletion: .complete)
+            func observe(_ final: Bool) -> [TurnEvent] {
+                sample.generatedImages = [image]
+                return coordinator.materializeGeneratedImages(
+                    events: final ? [] : [.imageGenerated(image: image, obsSeq: 1)], chatUUID: "chat",
+                    turnId: "t", obsSeq: final ? 2 : 1, sample: sample, finishing: final,
+                    allowNewAXImageExport: true, exportDeadline: nil, imageExport: state, control: TurnControl())
+            }
+            XCTAssertTrue(observe(false).isEmpty)
+            XCTAssertFalse(state.missingImage)
+            if recovered { image.data = ToolCallImageTests.tinyPNG() }
+            XCTAssertEqual(observe(true).count, recovered ? 1 : 0)
+            XCTAssertEqual(state.missingImage, !recovered)
+            XCTAssertEqual(driver.exportCallCount, 0)
+        }
+    }
+
+    func testP07InlineBytesBypassExportDriver() {
+        let png = ToolCallImageTests.tinyPNG()
+        XCTAssertNil(ImageExportSupport.verifiedImageMIME(Data(png.prefix(12))))
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: sampleDBAddress()
+        )
+        var image = urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0")
+        image.data = png
+        let (events, log) = runP07Materialize(driver: driver, image: image, finishing: true, allowNewAX: true)
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertFalse(log.contains("image_export"), log)
+        XCTAssertEqual(events.count, 1)
+        if case .imageGenerated(let out, _) = events[0] {
+            XCTAssertEqual(out.data, png)
+        } else {
+            XCTFail("expected imageGenerated")
+        }
+    }
+
+    func testP07FailurePhaseFlushesPendingWithoutExportRetry() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: sampleDBAddress(),
+            missExport: true
+        )
+        let image = urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0")
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("p07-fail-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: log)
+        let sample = TurnObservation(markdown: "x", stopVisible: false, byteSize: 1, dbCompletion: .streaming)
+        let control = TurnControl()
+        let pendingState = coordinator.makeInitialState(chatUUID: "chat")
+        _ = coordinator.materializeGeneratedImages(
+            events: [.imageGenerated(image: image, obsSeq: 1)],
+            chatUUID: "chat",
+            turnId: "t",
+            obsSeq: 1,
+            sample: sample,
+            finishing: false,
+            allowNewAXImageExport: true,
+            exportDeadline: nil,
+            imageExport: pendingState,
+            control: control
+        )
+        XCTAssertEqual(driver.exportCallCount, 1)
+        XCTAssertFalse(pendingState.pending.isEmpty)
+        let failedSample = sample
+        let flushed = coordinator.materializeGeneratedImages(
+            events: [],
+            chatUUID: "chat",
+            turnId: "t",
+            obsSeq: 2,
+            sample: failedSample,
+            finishing: false,
+            allowNewAXImageExport: false,
+            exportDeadline: nil,
+            imageExport: pendingState,
+            control: control
+        )
+        XCTAssertEqual(driver.exportCallCount, 1)
+        XCTAssertTrue(pendingState.pending.isEmpty)
+        XCTAssertEqual(flushed.count, 1)
+        if case .imageGenerated(let out, _) = flushed[0] {
+            XCTAssertEqual(out.url, image.url)
+            XCTAssertNil(out.data)
+        } else {
+            XCTFail("expected url fallback image")
+        }
+        let logText = (try? String(contentsOfFile: log.path, encoding: .utf8)) ?? ""
+        XCTAssertFalse(logText.contains("retry=true"), logText)
+    }
+
+    func testP07AddressChatMismatchSkipsExport() {
+        var address = sampleDBAddress()
+        address.chatUUID = "other-chat"
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: address
+        )
+        let (_, log) = runP07Materialize(
+            driver: driver,
+            image: urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0"),
+            finishing: true,
+            allowNewAX: true
+        )
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=address_chat_mismatch"), log)
+        XCTAssertFalse(log.contains("slot:"), log)
+    }
+
+    func testP07BelowBaselineSkipsExport() {
+        var address = sampleDBAddress()
+        address.conversationImageIndex = 0
+        let driver = P07ImageExportTestDriver(
+            baseline: .assistantPK(100),
+            supportsAX: true,
+            address: address,
+            baselineImageCount: 2
+        )
+        let (_, log) = runP07Materialize(
+            driver: driver,
+            image: urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0"),
+            finishing: true,
+            allowNewAX: true
+        )
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=below_baseline"), log)
+        XCTAssertTrue(log.contains("minIdx=2"), log)
+    }
+
+    func testP07SettledRetrySkipsAlreadyAttemptedExport() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: sampleDBAddress(),
+            missExport: true
+        )
+        let image = urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0")
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("p07-retry-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: log)
+        let state = coordinator.makeInitialState(chatUUID: "chat")
+        var sample = TurnObservation(markdown: "x", stopVisible: false, byteSize: 1, dbCompletion: .streaming)
+        let control = TurnControl()
+        _ = coordinator.materializeGeneratedImages(
+            events: [.imageGenerated(image: image, obsSeq: 1)],
+            chatUUID: "chat",
+            turnId: "t",
+            obsSeq: 1,
+            sample: sample,
+            finishing: false,
+            allowNewAXImageExport: true,
+            exportDeadline: nil,
+            imageExport: state,
+            control: control
+        )
+        XCTAssertEqual(driver.exportCallCount, 1)
+        XCTAssertFalse(state.pending.isEmpty)
+        sample.dbCompletion = .complete
+        _ = coordinator.materializeGeneratedImages(
+            events: [],
+            chatUUID: "chat",
+            turnId: "t",
+            obsSeq: 2,
+            sample: sample,
+            finishing: true,
+            allowNewAXImageExport: true,
+            exportDeadline: nil,
+            imageExport: state,
+            control: control
+        )
+        XCTAssertEqual(driver.exportCallCount, 1)
+        let logText = (try? String(contentsOfFile: log.path, encoding: .utf8)) ?? ""
+        XCTAssertTrue(logText.contains("result=already_attempted"), logText)
+    }
+
+    func testP07ExportDeadlineSkipsDriverCall() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: sampleDBAddress()
+        )
+        let past = Date().addingTimeInterval(-1)
+        let (_, log) = runP07Materialize(
+            driver: driver,
+            image: urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0"),
+            finishing: true,
+            allowNewAX: true,
+            exportDeadline: past
+        )
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=deadline"), log)
+    }
+
+    func runP07Materialize(
+        driver: P07ImageExportTestDriver,
+        image: DecodedGeneratedImage,
+        finishing: Bool,
+        allowNewAX: Bool,
+        exportDeadline: Date? = nil
+    ) -> ([TurnEvent], String) {
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("p07-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: log)
+        let imageExport = coordinator.makeInitialState(chatUUID: "chat")
+        let sample = TurnObservation(
+            markdown: "x",
+            stopVisible: false,
+            byteSize: 1,
+            dbCompletion: finishing ? .complete : .streaming
+        )
+        let events = coordinator.materializeGeneratedImages(
+            events: [.imageGenerated(image: image, obsSeq: 1)],
+            chatUUID: "chat",
+            turnId: "t",
+            obsSeq: 1,
+            sample: sample,
+            finishing: finishing,
+            allowNewAXImageExport: allowNewAX,
+            exportDeadline: exportDeadline,
+            imageExport: imageExport,
+            control: TurnControl()
+        )
+        let logText = (try? String(contentsOfFile: log.path, encoding: .utf8)) ?? ""
+        return (events, logText)
+    }
+
+    func urlOnlyImage(slotKey: String) -> DecodedGeneratedImage {
+        DecodedGeneratedImage(
+            dedupKey: slotKey,
+            url: "https://img.example/p07.png",
+            altText: "cube",
+            blockSource: "f19.f21",
+            slotKey: slotKey
+        )
+    }
+
+    func sampleDBAddress() -> DBImageAddress {
+        DBImageAddress(
+            chatUUID: "chat",
+            messagePK: 418,
+            messageUUID: "m",
+            messageIndex: 0,
+            assistantTurnOrdinal: 0,
+            totalAssistantTurnsInChat: 1,
+            imageIndexInMessage: 0,
+            messageImageCount: 1,
+            conversationImageIndex: 0,
+            totalConversationImages: 1
+        )
+    }
+}
+
+private final class P07ImageExportTestDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    private let baseline: ImageExportBaseline
+    private let supportsAX: Bool
+    private let address: DBImageAddress?
+    private let baselineImageCount: Int?
+    private let missExport: Bool
+    private let exportPayload: ExportedGeneratedImage
+    private(set) var exportCallCount = 0
+
+    init(
+        baseline: ImageExportBaseline,
+        supportsAX: Bool,
+        address: DBImageAddress?,
+        missExport: Bool = false,
+        baselineImageCount: Int? = 0
+    ) {
+        self.baseline = baseline
+        self.supportsAX = supportsAX
+        self.address = address
+        self.baselineImageCount = baselineImageCount
+        self.missExport = missExport
+        self.exportPayload = ExportedGeneratedImage(
+            data: Data([0x01]),
+            mimeType: "image/png",
+            cardIdentifier: "card0",
+            widthPx: 1,
+            heightPx: 1,
+            elapsedMs: 1
+        )
+    }
+
+    var supportsAXImageExport: Bool { supportsAX }
+
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        _ = chatUUID
+        return baseline
+    }
+
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        _ = chatUUID
+        _ = messagePK
+        _ = imageSlotKey
+        return address
+    }
+
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        _ = chatUUID
+        _ = upToInclusivePK
+        return baselineImageCount
+    }
+
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        _ = chatUUID
+        _ = image
+        _ = excludedCardIdentifiers
+        _ = address
+        _ = minConversationImageIndex
+        if shouldCancel() { return nil }
+        exportCallCount += 1
+        return missExport ? nil : exportPayload
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { nil }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        return existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        return TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        _ = chatUUID
+        _ = expected
+        _ = allow
+        return .success
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
     }
 }

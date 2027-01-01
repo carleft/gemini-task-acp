@@ -111,6 +111,9 @@ final class TurnEngine {
     var thoughtHistory: String { thoughts.history }
 
     func process(_ input: TurnEngineInput) -> TurnEngineOutput {
+        if hasEnded {
+            return frozenTerminalOutput()
+        }
         var events: [TurnEvent] = []
         let sample = input.observation
         lastObsSeq = input.obsSeq
@@ -207,6 +210,62 @@ final class TurnEngine {
         return output
     }
 
+    /// Commits a failed turn: flushes trailing answer/media from the same frame, closes open tools as `failed`,
+    /// emits a single `turnEnded`, and blocks further `process` / `finish` / `finishFailure` events.
+    func finishFailure(
+        _ input: TurnEngineInput,
+        reason: String,
+        terminal: TurnTerminalOutcome? = nil
+    ) -> TurnEngineOutput {
+        if hasEnded {
+            return frozenTerminalOutput()
+        }
+        let terminal = terminal ?? TurnTerminalOutcome.failure(reason: reason)
+        let sample = input.observation
+        lastObsSeq = input.obsSeq
+        var events: [TurnEvent] = []
+        lastFollowUp = nil
+        lastArtifacts = []
+        lastSources = []
+        lastApprovalIdentity = nil
+        emitToolCalls(sample, obsSeq: input.obsSeq, into: &events)
+        emitThoughts(sample, into: &events)
+        emitStatus(sample, into: &events)
+        var answerSample = sample
+        if sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !answer.authoritative.isEmpty {
+            answerSample.markdown = answer.authoritative
+        }
+        let update = pushAnswer(answerSample, now: input.now, commitFinal: true, forceFlush: true)
+        lastUpdate = update
+        emitDiff(update, into: &events)
+        if !update.delta.isEmpty {
+            events.append(.answerDelta(text: update.delta, reflowed: update.reflowed, update: update))
+        }
+        emitImages(sample, obsSeq: input.obsSeq, into: &events)
+        completeOpenToolCalls(status: "failed", obsSeq: input.obsSeq, failureReason: reason, into: &events)
+        let previousPhase = phase
+        if previousPhase != terminal.phase {
+            events.append(.phaseChanged(from: previousPhase, to: terminal.phase, reason: terminal.because))
+        }
+        phase = terminal.phase
+        if !hasEnded {
+            events.append(.turnEnded(reason: terminal.because))
+            hasEnded = true
+        }
+        return TurnEngineOutput(
+            phase: terminal.phase,
+            events: events,
+            update: update,
+            readyToFinish: false,
+            needsReconcile: false,
+            needsConfirmRead: false,
+            canFinish: false,
+            because: terminal.because,
+            terminal: terminal
+        )
+    }
+
     var turnHasEnded: Bool { hasEnded }
 
     func markStopped(reason: String) -> TurnEngineOutput {
@@ -237,7 +296,7 @@ final class TurnEngine {
         failureReason: String,
         notice: String
     ) -> TurnEngineOutput {
-        if hasEnded || phase == .complete {
+        if hasEnded {
             return frozenTerminalOutput()
         }
         lastObsSeq = obsSeq
@@ -286,7 +345,7 @@ final class TurnEngine {
         reason: String,
         openToolFailureReason: String
     ) -> TurnEngineOutput {
-        if hasEnded || phase == .complete {
+        if hasEnded {
             return frozenTerminalOutput()
         }
         lastObsSeq = obsSeq
@@ -598,8 +657,15 @@ final class TurnEngine {
         return true
     }
 
+    static func controlPlaneBlocksFinish(_ sample: TurnObservation) -> Bool {
+        guard sample.controlPlaneTruncated else { return false }
+        if sample.wasStopped && sample.dbCompletion == .stopped { return false }
+        return true
+    }
+
     func isUnresolvedConsentBlocked(_ sample: TurnObservation) -> Bool {
-        !sample.blocksFinish && Self.hasCardlessConsent(sample)
+        guard !sample.controlPlaneTruncated else { return false }
+        return !sample.blocksFinish && Self.hasCardlessConsent(sample)
     }
 
     // A hold retains the consent wait bit, but cannot itself authorize completion.
@@ -750,7 +816,9 @@ final class TurnEngine {
     private func emitImages(_ sample: TurnObservation, obsSeq: Int, into events: inout [TurnEvent]) {
         for image in sample.generatedImages {
             if emittedImageKeys.contains(image.dedupKey) { continue }
-            if let urlKey = image.urlKey, emittedImageURLKeys.contains(urlKey) { continue }
+            if let urlKey = image.urlKey {
+                if image.slotKey == nil && emittedImageURLKeys.contains(urlKey) { continue }
+            }
             emittedImageKeys.insert(image.dedupKey)
             if let urlKey = image.urlKey {
                 emittedImageURLKeys.insert(urlKey)
@@ -831,6 +899,7 @@ final class TurnEngine {
         now: TimeInterval,
         consentReady: Bool
     ) -> Bool {
+        if Self.controlPlaneBlocksFinish(sample) || sample.blocksFinish || sample.resultEvidence != .none { return false }
         if needsReconcile(update) { return false }
         if isF52Elicitation(sample, requireSuggestions: true) {
             return true
@@ -877,7 +946,7 @@ final class TurnEngine {
     }
 
     private func nextPhase(sample: TurnObservation, update: StreamUpdate, interrupt: TurnInterrupt?) -> TurnPhase {
-        if phase == .complete || phase == .stopped || phase == .failed {
+        if hasEnded || phase == .stopped || phase == .failed {
             return phase
         }
         if interrupt == .clientCancel { return .stopped }
@@ -889,8 +958,7 @@ final class TurnEngine {
             return .streaming
         }
         if (!answerEmpty || hasMedia) && !sample.stopVisible {
-            if hasMedia && answerEmpty { return .settling }
-            return update.finished && sample.dbCompletion == .complete ? .complete : .settling
+            return .settling
         }
         if !sample.thoughtText.isEmpty || !sample.thoughts.isEmpty || !sample.remyStatusLines.isEmpty
             || !sample.remyToolCalls.isEmpty {

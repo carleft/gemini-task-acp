@@ -1,6 +1,11 @@
 import Foundation
 
 extension L10n {
+    static func acpImageUnavailable(locale: AppLocale) -> String {
+        pick(locale, en: "A generated image could not be verified or delivered.",
+             zh: "有生成的图片无法核实或交付。")
+    }
+
     // MARK: - ACP JSON-RPC & Server Messages
 
     static func acpListSeparator(locale: AppLocale = L10n.current) -> String {
@@ -131,6 +136,14 @@ extension L10n {
 
     static func acpTurnFailed(locale: AppLocale = L10n.current) -> String {
         pick(locale, en: "Turn failed", zh: "回合失败")
+    }
+
+    static func acpTurnOutcomeUnknown(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "Turn outcome could not be verified", zh: "无法确认回合结果")
+    }
+
+    static func acpTurnDeliveryFailed(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "Output stream closed before the turn finished", zh: "输出流在回合结束前已关闭")
     }
 
     static func acpSetTitleRequiresTitle(locale: AppLocale = L10n.current) -> String {

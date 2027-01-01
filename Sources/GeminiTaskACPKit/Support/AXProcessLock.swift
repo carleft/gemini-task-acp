@@ -117,33 +117,43 @@ final class AXProcessLock {
             return .cancelled
         }
 
-        do {
-            try FileManager.default.createDirectory(
-                at: lockURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-        } catch {
-            StderrLog.write("ax_lock_mkdir_failed op=\(op) err=\(error)")
+        let lockDir = lockURL.deletingLastPathComponent().path
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(lockDir, enforceLeafMode0700: false) else {
+            StderrLog.write("ax_lock_mkdir_failed op=\(op) errno=\(errno)")
             return .failed(errno: EIO)
         }
+        var dirSt = stat()
+        let dirStatRC = fstat(dirFD, &dirSt)
+        guard dirStatRC == 0,
+              (dirSt.st_mode & S_IFMT) == S_IFDIR,
+              dirSt.st_uid == geteuid() else {
+            let err: Int32 = dirStatRC == 0 ? EINVAL : (errno == 0 ? EINVAL : errno)
+            close(dirFD)
+            StderrLog.write("ax_lock_mkdir_failed op=\(op) errno=\(err)")
+            return .failed(errno: err)
+        }
 
-        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, S_IRUSR | S_IWUSR)
-        guard fd >= 0 else {
-            let err = errno
+        let openResult = SecureFileSupport.openSingleLinkRegularFile(
+            dirFD: dirFD,
+            name: Self.lockFileName,
+            flags: O_CREAT | O_RDWR,
+            enforceMode0600: true
+        )
+        guard openResult.fd >= 0 else {
+            let err = openResult.errno
+            close(dirFD)
             StderrLog.write("ax_lock_open_or_flock_failed op=\(op) errno=\(err)")
             return .failed(errno: err)
         }
-
-        var st = stat()
-        let statResult = fstat(fd, &st)
-        guard statResult == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_uid == geteuid() else {
-            let err = statResult == 0 ? EINVAL : errno
+        let fd = openResult.fd
+        guard SessionTurnLease.matchingIdentity(fd: fd, dirfd: dirFD, name: Self.lockFileName) != nil else {
+            let err = EINVAL
             close(fd)
+            close(dirFD)
             StderrLog.write("ax_lock_invalid_file op=\(op) errno=\(err)")
             return .failed(errno: err)
         }
+        close(dirFD)
 
         // Uncontended fast path: avoid ticket file I/O when no queue tickets exist and both
         // the in-process slot and kernel flock are immediately free. Re-check queue emptiness
@@ -297,10 +307,23 @@ final class AXProcessLock {
             return AXLockStatus(state: "busy", holderPID: parsed.pid ?? Int(getpid()), holderOp: parsed.op)
         }
 
-        let fd = open(lockURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        let lockDir = lockURL.deletingLastPathComponent().path
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(
+            lockDir,
+            enforceLeafMode0700: false,
+            createMissing: false
+        ) else {
+            let err = errno
+            if err == ENOENT {
+                return AXLockStatus(state: "idle")
+            }
+            return AXLockStatus(state: "error")
+        }
+        defer { close(dirFD) }
+        let fd = openat(dirFD, Self.lockFileName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         if fd < 0 {
             let err = errno
-            if err == ENOENT || err == ENOTDIR {
+            if err == ENOENT {
                 return AXLockStatus(state: "idle")
             }
             return AXLockStatus(state: "error")
@@ -308,7 +331,10 @@ final class AXProcessLock {
         defer { close(fd) }
 
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else {
             return AXLockStatus(state: "error")
         }
 
@@ -330,11 +356,23 @@ final class AXProcessLock {
     }
 
     private func readDiagnosticPayload() -> (pid: Int?, op: String?) {
-        let fd = open(lockURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        let lockDir = lockURL.deletingLastPathComponent().path
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(
+            lockDir,
+            enforceLeafMode0700: false,
+            createMissing: false
+        ) else {
+            return (nil, nil)
+        }
+        defer { close(dirFD) }
+        let fd = openat(dirFD, Self.lockFileName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return (nil, nil) }
         defer { close(fd) }
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return (nil, nil) }
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else { return (nil, nil) }
         return parseDiagnosticPayload(from: fd)
     }
 
@@ -455,8 +493,16 @@ final class AXProcessLock {
     }
 
     private func createTicket(op: String, priority: AXLockPriority) -> TicketHandle? {
-        guard ensureQueueDirectory() else {
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(queueURL.path, enforceLeafMode0700: true) else {
             StderrLog.write("ax_lock_queue_unavailable op=\(op) errno=\(errno)")
+            return nil
+        }
+        defer { close(dirFD) }
+        var dirSt = stat()
+        guard fstat(dirFD, &dirSt) == 0,
+              (dirSt.st_mode & S_IFMT) == S_IFDIR,
+              dirSt.st_uid == geteuid() else {
+            StderrLog.write("ax_lock_queue_unavailable op=\(op) errno=\(EINVAL)")
             return nil
         }
         let pid = getpid()
@@ -465,9 +511,12 @@ final class AXProcessLock {
         let name = String(format: "%d_%019llu_%d_%06llu.ticket", priority.rawValue, nowNs, pid, seq)
         let finalPath = queueURL.appendingPathComponent(name).path
 
-        // Publish directly to the final ticket name (ordering depends only on the filename)
-        // so there is no .tmp -> rename invisibility window for concurrent waiters.
-        let fd = open(finalPath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        let fd = openat(
+            dirFD,
+            name,
+            O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW,
+            S_IRUSR | S_IWUSR
+        )
         guard fd >= 0 else {
             StderrLog.write("ax_lock_ticket_create_failed op=\(op) errno=\(errno)")
             return nil
@@ -662,6 +711,13 @@ final class AXProcessLock {
     }
 
     private func writeDiagnosticPayload(fd: Int32, op: String) {
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else {
+            return
+        }
         let payload = "pid=\(getpid()) op=\(op)\n"
         _ = ftruncate(fd, 0)
         payload.utf8CString.withUnsafeBytes { buffer in

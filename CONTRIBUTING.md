@@ -165,7 +165,7 @@ Public configuration keys and the 2 public env vars live in [`docs/configuration
 | `GEMINI_TASK_ACP_USER_ALIAS` | Auto-detected | Override Gemini account alias resolution. |
 | `GEMINI_TASK_ACP_ACCOUNT_CONFIG` | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | Override account config path (active alias is protobuf field 4). |
 | `GEMINI_TASK_ACP_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | Override plist containing associated-folder bookmarks. |
-| `GEMINI_TASK_ACP_GC_MIN_AGE` | `3600` | Default minimum age in seconds for `gc-chats` and `doctor` cleanup stats (closed `closedAt` records are exempt). |
+| `GEMINI_TASK_ACP_GC_MIN_AGE` | `3600` | Default minimum age in seconds for `gc-chats` and `doctor` cleanup stats (closed chats bypass this default). Explicit `--older-than` covers all records using the later of update and closure. |
 | `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT` | `30` | Seconds to wait for the cross-process AX queue lock `<stateDir>/ax-ui.lock`. Finite positive values only. |
 | `GEMINI_TASK_ACP_STALL_TIMEOUT` | 600 | Seconds of silence after the first assistant row. Active streaming tasks get three times this interval. Accepts positive finite seconds, including fractions, with a finite triple. Permission and user waits are excluded. |
 | `GEMINI_TASK_ACP_TURN_TIMEOUT` | unlimited | Whole-turn timeout in seconds. Unset, non-numeric, or `<= 0` means no cap. |
@@ -173,7 +173,7 @@ Public configuration keys and the 2 public env vars live in [`docs/configuration
 | `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | How long DB content must stay stable before flush (seconds). |
 | `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE` | `0.15` | Settle time (seconds) after proto reports complete/stopped. |
 | `GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT` | `12` | Timeout in seconds for `session/close` AX deletion and DB confirmation (`1...30`). |
-| `GEMINI_TASK_ACP_IMAGE_AX_EXPORT` | on | Internal toggle used by tests for AX original image export. |
+| `GEMINI_TASK_ACP_IMAGE_AX_EXPORT` | on | Internal toggle used by tests for verifiable image-export coordination. Live `Gemini.app` original-image `Copy image` is disabled before `Copy` due to lack of independent byte-source proof ([`docs/decisions.md` §16](docs/decisions.md)); this toggle does not re-enable unverified Live clipboard copying (and P0.7 live host behavior remains unverified). |
 | `GEMINI_TASK_ACP_DECODE_F13_CONSENT` | on | Internal toggle used by tests for `f13` consent decoding. |
 | `GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE` | `4.0` | Internal grace timeout (seconds) used by tests for unresolved consent cards. |
 | `GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT` | `12.0` | Timeout (seconds) for post-click convergence on host-level denies and unexpected secondary dialogs (non-negative finite values). |

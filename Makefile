@@ -68,6 +68,7 @@ $(TEST_BIN): $(TEST_OBJ_DIR)/sources.txt $(KIT) $(TESTS) scripts/gen_output_file
 check-guards:
 	python3 scripts/check_architecture_dag.py
 	python3 scripts/check_design_guards.py
+	python3 scripts/check_test_guards.py
 
 test: check-guards
 	@$(MAKE) --no-print-directory $(TEST_BIN) $(DEBUG_APP)

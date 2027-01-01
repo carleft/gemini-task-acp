@@ -1,7 +1,13 @@
 import Foundation
 
+private final class TruncationFlag {
+    var value = false
+    func absorb(_ nested: Bool) {
+        if nested { value = true }
+    }
+}
+
 extension ChatMessageProto {
-    private static let maxBlocksPerTree = 4096
     private static let maxImages = DecodedMediaSupport.maxImagesPerMessage
     /// Robin / Hydrofoil `Images.Image.image_type` icon values.
     private static let iconImageTypes: Set<UInt64> = [5, 6]
@@ -14,6 +20,10 @@ extension ChatMessageProto {
         var followUpSuggestions: DecodedFollowUpSuggestions? = nil
         var documentArtifacts: [DecodedDocumentArtifact] = []
         var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+        var controlPlaneTruncated = false
+        var clearedPriorActionCards = false
+        var unparsedConsentAfterLastCard = false
+        var missingGeneratedImage = false
     }
 
     static func decodeMessageTree(
@@ -21,17 +31,35 @@ extension ChatMessageProto {
         depth: Int,
         imagesBlockOrdinal: inout Int,
         generationBlockOrdinal: inout Int,
-        decodeF13Consent: Bool = RuntimeConfig.decodeF13Consent()
+        decodeF13Consent: Bool = RuntimeConfig.decodeF13Consent(),
+        limits: ChatMessageDecodeLimits = .default
     ) -> MessageTreeFlags? {
         var flags = MessageTreeFlags()
         var blockCount = 0
-        let ok = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        var treeTruncated = false
+        let ok = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: limits.maxNestedFields,
+            truncated: &treeTruncated
+        ) { field, value in
             guard field == 1, case .bytes(let range) = value else { return }
-            guard blockCount < maxBlocksPerTree,
-                  let block = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+            guard blockCount < limits.maxBlocksPerTree,
+                  let block = ChatMessageProtoWire.nestedSlice(data, range: range) else {
+                if blockCount >= limits.maxBlocksPerTree {
+                    flags.controlPlaneTruncated = true
+                }
+                return
+            }
             blockCount += 1
             var blockFlags = MessageTreeFlags()
-            let parsed = ChatMessageProtoWire.parseNested(block, depth: depth + 1) { blockField, blockValue in
+            var blockTruncated = false
+            let parsed = ChatMessageProtoWire.parseNested(
+                block,
+                depth: depth + 1,
+                maxFields: limits.maxNestedFields,
+                truncated: &blockTruncated
+            ) { blockField, blockValue in
                 if blockField == 13 {
                     blockFlags.hasToolConsentBlock = true
                 }
@@ -53,13 +81,40 @@ extension ChatMessageProto {
                 guard case .bytes(let nestedRange) = blockValue,
                       let nested = ChatMessageProtoWire.nestedSlice(block, range: nestedRange) else { return }
                 if blockField == 24 {
-                    if let card = decodeActionCardBlock(nested, depth: depth + 2) {
+                    var cardTruncated = false
+                    if let card = decodeActionCardBlock(
+                        nested,
+                        depth: depth + 2,
+                        maxNestedFields: limits.maxNestedFields,
+                        truncated: &cardTruncated
+                    ) {
                         blockFlags.actionCards.append(card)
+                        blockFlags.unparsedConsentAfterLastCard = false
+                    } else if cardTruncated {
+                        blockFlags.controlPlaneTruncated = true
+                    } else if !nested.isEmpty {
+                        blockFlags.actionCards = []
+                        blockFlags.clearedPriorActionCards = true
+                        blockFlags.unparsedConsentAfterLastCard = true
                     }
                 } else if blockField == 13 {
+                    blockFlags.hasToolConsentBlock = true
+                    var consentTruncated = false
                     if decodeF13Consent,
-                       let card = decodeToolConsentBlock(nested, depth: depth + 2) {
+                       let card = decodeToolConsentBlock(
+                           nested,
+                           depth: depth + 2,
+                           maxNestedFields: limits.maxNestedFields,
+                           truncated: &consentTruncated
+                       ) {
                         blockFlags.actionCards.append(card)
+                        blockFlags.unparsedConsentAfterLastCard = false
+                    } else if consentTruncated {
+                        blockFlags.controlPlaneTruncated = true
+                    } else if !nested.isEmpty {
+                        blockFlags.actionCards = []
+                        blockFlags.clearedPriorActionCards = true
+                        blockFlags.unparsedConsentAfterLastCard = true
                     }
                 } else if blockField == 2 {
                     let decoded = decodeImagesBlock(
@@ -76,7 +131,10 @@ extension ChatMessageProto {
                         blockOrdinal: generationBlockOrdinal
                     )
                     generationBlockOrdinal += 1
-                    blockFlags.images = DecodedMediaSupport.mergeImages(blockFlags.images, decoded)
+                    blockFlags.images = DecodedMediaSupport.mergeImages(blockFlags.images, decoded.images)
+                    if decoded.missingImage {
+                        blockFlags.missingGeneratedImage = true
+                    }
                 } else if blockField == 52 {
                     if let suggestions = decodeFollowUpSuggestions(nested, depth: depth + 2) {
                         blockFlags.followUpSuggestions = suggestions
@@ -97,7 +155,13 @@ extension ChatMessageProto {
                     }
                 }
             }
+            if blockTruncated {
+                blockFlags.controlPlaneTruncated = true
+            }
             if parsed {
+                if blockFlags.clearedPriorActionCards {
+                    flags.actionCards = []
+                }
                 flags.hasToolConsentBlock = flags.hasToolConsentBlock || blockFlags.hasToolConsentBlock
                 flags.hasElicitationsBlock = flags.hasElicitationsBlock || blockFlags.hasElicitationsBlock
                 flags.images = DecodedMediaSupport.mergeImages(flags.images, blockFlags.images)
@@ -113,7 +177,25 @@ extension ChatMessageProto {
                     flags.unhandledMessageTreeFields,
                     blockFlags.unhandledMessageTreeFields
                 )
+                if blockFlags.clearedPriorActionCards {
+                    flags.clearedPriorActionCards = true
+                }
+                if blockFlags.unparsedConsentAfterLastCard {
+                    flags.unparsedConsentAfterLastCard = true
+                }
+                if !blockFlags.actionCards.isEmpty {
+                    flags.unparsedConsentAfterLastCard = false
+                }
+                if blockFlags.controlPlaneTruncated {
+                    flags.controlPlaneTruncated = true
+                }
+                if blockFlags.missingGeneratedImage {
+                    flags.missingGeneratedImage = true
+                }
             }
+        }
+        if treeTruncated {
+            flags.controlPlaneTruncated = true
         }
         return ok ? flags : nil
     }
@@ -139,12 +221,24 @@ extension ChatMessageProto {
 
     /// `BlockNode.f13` (`ROBINToolConsentBlock`): app / extension tool consent card.
     /// Returns `nil` for non-interactive or unknown shapes so callers safely fall back to the 4s grace.
-    private static func decodeToolConsentBlock(_ data: Data, depth: Int) -> DecodedActionCard? {
+    private static func decodeToolConsentBlock(
+        _ data: Data,
+        depth: Int,
+        maxNestedFields: Int,
+        truncated: inout Bool
+    ) -> DecodedActionCard? {
         var workspaceDenied = false
         var hasNetworkReauth = false
         var toolData: ToolConsentToolData?
         var actions: ToolConsentActionsPayload?
-        let parsed = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        var localTruncated = false
+        let nestedTruncated = TruncationFlag()
+        let parsed = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: maxNestedFields,
+            truncated: &localTruncated
+        ) { field, value in
             switch field {
             case 2:
                 if case .varint(let raw) = value, raw != 0 {
@@ -153,16 +247,34 @@ extension ChatMessageProto {
             case 3:
                 guard case .bytes(let range) = value,
                       let nested = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-                toolData = decodeToolData(nested, depth: depth + 1)
+                var toolTruncated = false
+                toolData = decodeToolData(
+                    nested,
+                    depth: depth + 1,
+                    maxNestedFields: maxNestedFields,
+                    truncated: &toolTruncated
+                )
+                nestedTruncated.absorb(toolTruncated)
             case 4:
                 guard case .bytes(let range) = value,
                       let nested = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-                actions = decodeToolConsentActions(nested, depth: depth + 1)
+                var actionsTruncated = false
+                actions = decodeToolConsentActions(
+                    nested,
+                    depth: depth + 1,
+                    maxNestedFields: maxNestedFields,
+                    truncated: &actionsTruncated
+                )
+                nestedTruncated.absorb(actionsTruncated)
             case 6:
                 hasNetworkReauth = true
             default:
                 break
             }
+        }
+        if localTruncated || nestedTruncated.value {
+            truncated = true
+            return nil
         }
         guard parsed, !workspaceDenied, !hasNetworkReauth, let actions else { return nil }
 
@@ -176,6 +288,7 @@ extension ChatMessageProto {
             let isPrimary = btn.buttonType == 1 || btn.buttonType == 3
             guard isPrimary else { return false }
             guard let action = btn.actionField else { return true }
+            if action >= 12 { return false }
             return !nonConsentActions.contains(action)
         }
 
@@ -215,7 +328,12 @@ extension ChatMessageProto {
         )
     }
 
-    private static func decodeToolData(_ data: Data, depth: Int) -> ToolConsentToolData? {
+    private static func decodeToolData(
+        _ data: Data,
+        depth: Int,
+        maxNestedFields: Int,
+        truncated: inout Bool
+    ) -> ToolConsentToolData? {
         var name = ""
         var title = ""
         var description = ""
@@ -224,7 +342,14 @@ extension ChatMessageProto {
         var displayName = ""
         var displayDesc = ""
         var displayToolName = ""
-        let parsed = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        var scanTruncated = false
+        let nestedTruncated = TruncationFlag()
+        let parsed = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: maxNestedFields,
+            truncated: &scanTruncated
+        ) { field, value in
             switch field {
             case 1:
                 if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
@@ -241,7 +366,14 @@ extension ChatMessageProto {
             case 13:
                 guard case .bytes(let range) = value,
                       let payload = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-                _ = ChatMessageProtoWire.parseNested(payload, depth: depth + 1) { pField, pValue in
+                var payloadTruncated = false
+                let payloadFlag = TruncationFlag()
+                _ = ChatMessageProtoWire.parseNested(
+                    payload,
+                    depth: depth + 1,
+                    maxFields: maxNestedFields,
+                    truncated: &payloadTruncated
+                ) { pField, pValue in
                     switch pField {
                     case 1:
                         if case .bytes(let stringRange) = pValue,
@@ -251,7 +383,13 @@ extension ChatMessageProto {
                     case 3:
                         guard case .bytes(let propsRange) = pValue,
                               let props = ChatMessageProtoWire.nestedSlice(payload, range: propsRange) else { return }
-                        _ = ChatMessageProtoWire.parseNested(props, depth: depth + 2) { propField, propValue in
+                        var propsTruncated = false
+                        _ = ChatMessageProtoWire.parseNested(
+                            props,
+                            depth: depth + 2,
+                            maxFields: maxNestedFields,
+                            truncated: &propsTruncated
+                        ) { propField, propValue in
                             guard case .bytes(let stringRange) = propValue,
                                   let string = ChatMessageProtoWire.bestEffortUTF8(props, range: stringRange) else { return }
                             switch propField {
@@ -261,10 +399,12 @@ extension ChatMessageProto {
                             default: break
                             }
                         }
+                        payloadFlag.absorb(propsTruncated)
                     default:
                         break
                     }
                 }
+                nestedTruncated.absorb(payloadTruncated || payloadFlag.value)
             case 29:
                 if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
                     shortDescription = string
@@ -273,6 +413,7 @@ extension ChatMessageProto {
                 break
             }
         }
+        if scanTruncated || nestedTruncated.value { truncated = true }
         guard parsed else { return nil }
         return ToolConsentToolData(
             name: firstNonEmpty([name, prefToolName, displayToolName]) ?? "",
@@ -281,21 +422,41 @@ extension ChatMessageProto {
         )
     }
 
-    private static func decodeToolConsentActions(_ data: Data, depth: Int) -> ToolConsentActionsPayload? {
+    private static func decodeToolConsentActions(
+        _ data: Data,
+        depth: Int,
+        maxNestedFields: Int,
+        truncated: inout Bool
+    ) -> ToolConsentActionsPayload? {
         var title = ""
         var body = ""
         var buttons: [ToolConsentActionButton] = []
         var buttonIndex = 0
-        let parsed = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        var scanTruncated = false
+        let nestedTruncated = TruncationFlag()
+        let parsed = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: maxNestedFields,
+            truncated: &scanTruncated
+        ) { field, value in
             switch field {
             case 1:
                 let currentIndex = buttonIndex
                 buttonIndex += 1
                 guard case .bytes(let range) = value,
                       let nested = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-                if let button = decodeToolConsentActionButton(nested, index: currentIndex, depth: depth + 1) {
+                var buttonTruncated = false
+                if let button = decodeToolConsentActionButton(
+                    nested,
+                    index: currentIndex,
+                    depth: depth + 1,
+                    maxNestedFields: maxNestedFields,
+                    truncated: &buttonTruncated
+                ) {
                     buttons.append(button)
                 }
+                nestedTruncated.absorb(buttonTruncated)
             case 2:
                 if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
                     title = string
@@ -308,6 +469,7 @@ extension ChatMessageProto {
                 break
             }
         }
+        if scanTruncated || nestedTruncated.value { truncated = true }
         guard parsed else { return nil }
         return ToolConsentActionsPayload(title: title, body: body, buttons: buttons)
     }
@@ -315,12 +477,19 @@ extension ChatMessageProto {
     private static func decodeToolConsentActionButton(
         _ data: Data,
         index: Int,
-        depth: Int
+        depth: Int,
+        maxNestedFields: Int,
+        truncated: inout Bool
     ) -> ToolConsentActionButton? {
         var buttonType: UInt64 = 0
         var label = ""
         var actionField: UInt64? = nil
-        let parsed = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        let parsed = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: maxNestedFields,
+            truncated: &truncated
+        ) { field, value in
             switch field {
             case 1:
                 if case .varint(let raw) = value {
@@ -331,6 +500,8 @@ extension ChatMessageProto {
                     label = string
                 }
             case 4...11:
+                actionField = field
+            case 12...:
                 actionField = field
             default:
                 break
@@ -346,18 +517,33 @@ extension ChatMessageProto {
     }
 
     /// `BlockNode.f24` action_card_block: `f1` payload with card UI and optional metadata.
-    private static func decodeActionCardBlock(_ data: Data, depth: Int) -> DecodedActionCard? {
+    private static func decodeActionCardBlock(
+        _ data: Data,
+        depth: Int,
+        maxNestedFields: Int,
+        truncated: inout Bool
+    ) -> DecodedActionCard? {
         var payload: Data?
-        let parsed = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        let parsed = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: maxNestedFields,
+            truncated: &truncated
+        ) { field, value in
             if field == 1, case .bytes(let range) = value {
                 payload = ChatMessageProtoWire.nestedSlice(data, range: range)
             }
         }
-        guard parsed, let payload else { return nil }
-        return decodeActionCardPayload(payload, depth: depth + 1)
+        guard parsed, !truncated, let payload else { return nil }
+        return decodeActionCardPayload(payload, depth: depth + 1, maxNestedFields: maxNestedFields, truncated: &truncated)
     }
 
-    private static func decodeActionCardPayload(_ data: Data, depth: Int) -> DecodedActionCard? {
+    private static func decodeActionCardPayload(
+        _ data: Data,
+        depth: Int,
+        maxNestedFields: Int,
+        truncated: inout Bool
+    ) -> DecodedActionCard? {
         var cardID = ""
         var title = ""
         var body = ""
@@ -369,23 +555,40 @@ extension ChatMessageProto {
         var iconName: String?
         var actionKindCode: Int?
         var targetPath: String?
-        let parsed = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        var scanTruncated = false
+        let nestedTruncated = TruncationFlag()
+        let parsed = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: maxNestedFields,
+            truncated: &scanTruncated
+        ) { field, value in
             switch field {
             case 2:
                 guard case .bytes(let range) = value,
                       let nested = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-                _ = ChatMessageProtoWire.parseNested(nested, depth: depth + 1) { nestedField, nestedValue in
+                var innerTruncated = false
+                _ = ChatMessageProtoWire.parseNested(
+                    nested,
+                    depth: depth + 1,
+                    maxFields: maxNestedFields,
+                    truncated: &innerTruncated
+                ) { nestedField, nestedValue in
                     if nestedField == 1, case .bytes(let stringRange) = nestedValue,
                        let string = ChatMessageProtoWire.bestEffortUTF8(nested, range: stringRange) {
                         cardID = string
                     }
                 }
+                nestedTruncated.absorb(innerTruncated)
             case 154:
                 guard case .bytes(let range) = value,
                       let ui = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+                var uiTruncated = false
                 decodeActionCardUI(
                     ui,
                     depth: depth + 1,
+                    maxNestedFields: maxNestedFields,
+                    truncated: &uiTruncated,
                     title: &title,
                     body: &body,
                     allowLabel: &allowLabel,
@@ -395,10 +598,18 @@ extension ChatMessageProto {
                     detailText: &detailText,
                     iconName: &iconName
                 )
+                nestedTruncated.absorb(uiTruncated)
             case 166:
                 guard case .bytes(let range) = value,
                       let metadata = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-                _ = ChatMessageProtoWire.parseNested(metadata, depth: depth + 1) { nestedField, nestedValue in
+                var metaTruncated = false
+                let metaFlag = TruncationFlag()
+                _ = ChatMessageProtoWire.parseNested(
+                    metadata,
+                    depth: depth + 1,
+                    maxFields: maxNestedFields,
+                    truncated: &metaTruncated
+                ) { nestedField, nestedValue in
                     switch nestedField {
                     case 1:
                         if case .varint(let raw) = nestedValue {
@@ -407,21 +618,30 @@ extension ChatMessageProto {
                     case 2:
                         guard case .bytes(let pathRange) = nestedValue,
                               let pathMsg = ChatMessageProtoWire.nestedSlice(metadata, range: pathRange) else { return }
-                        _ = ChatMessageProtoWire.parseNested(pathMsg, depth: depth + 2) { pathField, pathValue in
+                        var pathTruncated = false
+                        _ = ChatMessageProtoWire.parseNested(
+                            pathMsg,
+                            depth: depth + 2,
+                            maxFields: maxNestedFields,
+                            truncated: &pathTruncated
+                        ) { pathField, pathValue in
                             if pathField == 1, case .bytes(let stringRange) = pathValue,
                                let string = ChatMessageProtoWire.bestEffortUTF8(pathMsg, range: stringRange) {
                                 targetPath = string
                             }
                         }
+                        metaFlag.absorb(pathTruncated)
                     default:
                         break
                     }
                 }
+                nestedTruncated.absorb(metaTruncated || metaFlag.value)
             default:
                 break
             }
         }
-        guard parsed else { return nil }
+        if scanTruncated || nestedTruncated.value { truncated = true }
+        guard parsed, !truncated else { return nil }
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedID = cardID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -446,6 +666,8 @@ extension ChatMessageProto {
     private static func decodeActionCardUI(
         _ data: Data,
         depth: Int,
+        maxNestedFields: Int,
+        truncated: inout Bool,
         title: inout String,
         body: inout String,
         allowLabel: inout String,
@@ -455,7 +677,14 @@ extension ChatMessageProto {
         detailText: inout String?,
         iconName: inout String?
     ) {
-        _ = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        var scanTruncated = false
+        let nestedTruncated = TruncationFlag()
+        _ = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: maxNestedFields,
+            truncated: &scanTruncated
+        ) { field, value in
             switch field {
             case 2:
                 if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
@@ -468,11 +697,25 @@ extension ChatMessageProto {
             case 7:
                 guard case .bytes(let range) = value,
                       let button = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-                allowLabel = decodeActionCardButtonLabel(button, depth: depth + 1) ?? allowLabel
+                var allowTruncated = false
+                allowLabel = decodeActionCardButtonLabel(
+                    button,
+                    depth: depth + 1,
+                    maxNestedFields: maxNestedFields,
+                    truncated: &allowTruncated
+                ) ?? allowLabel
+                nestedTruncated.absorb(allowTruncated)
             case 9:
                 guard case .bytes(let range) = value,
                       let button = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-                denyLabel = decodeActionCardButtonLabel(button, depth: depth + 1) ?? denyLabel
+                var denyTruncated = false
+                denyLabel = decodeActionCardButtonLabel(
+                    button,
+                    depth: depth + 1,
+                    maxNestedFields: maxNestedFields,
+                    truncated: &denyTruncated
+                ) ?? denyLabel
+                nestedTruncated.absorb(denyTruncated)
             case 11:
                 if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
                     let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -481,7 +724,13 @@ extension ChatMessageProto {
             case 12:
                 guard case .bytes(let range) = value,
                       let box = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-                _ = ChatMessageProtoWire.parseNested(box, depth: depth + 1) { boxField, boxValue in
+                var boxTruncated = false
+                _ = ChatMessageProtoWire.parseNested(
+                    box,
+                    depth: depth + 1,
+                    maxFields: maxNestedFields,
+                    truncated: &boxTruncated
+                ) { boxField, boxValue in
                     guard case .bytes(let stringRange) = boxValue,
                           let string = ChatMessageProtoWire.bestEffortUTF8(box, range: stringRange) else { return }
                     let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -491,6 +740,7 @@ extension ChatMessageProto {
                         detailText = string
                     }
                 }
+                nestedTruncated.absorb(boxTruncated)
             case 16:
                 if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
                     let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -500,12 +750,25 @@ extension ChatMessageProto {
                 break
             }
         }
+        if scanTruncated || nestedTruncated.value { truncated = true }
     }
 
-    private static func decodeActionCardButtonLabel(_ data: Data, depth: Int) -> String? {
+    private static func decodeActionCardButtonLabel(
+        _ data: Data,
+        depth: Int,
+        maxNestedFields: Int,
+        truncated: inout Bool
+    ) -> String? {
         var primary = ""
         var fallback = ""
-        _ = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        var scanTruncated = false
+        let nestedTruncated = TruncationFlag()
+        _ = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: maxNestedFields,
+            truncated: &scanTruncated
+        ) { field, value in
             switch field {
             case 1:
                 if case .bytes(let range) = value, let string = ChatMessageProtoWire.bestEffortUTF8(data, range: range) {
@@ -514,18 +777,26 @@ extension ChatMessageProto {
             case 2:
                 guard case .bytes(let range) = value,
                       let nested = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-                _ = ChatMessageProtoWire.parseNested(nested, depth: depth + 1) { nestedField, nestedValue in
+                var innerTruncated = false
+                _ = ChatMessageProtoWire.parseNested(
+                    nested,
+                    depth: depth + 1,
+                    maxFields: maxNestedFields,
+                    truncated: &innerTruncated
+                ) { nestedField, nestedValue in
                     if nestedField == 4, case .bytes(let stringRange) = nestedValue,
                        let string = ChatMessageProtoWire.bestEffortUTF8(nested, range: stringRange) {
                         fallback = string
                     }
                 }
+                nestedTruncated.absorb(innerTruncated)
             case 10:
                 break
             default:
                 break
             }
         }
+        if scanTruncated || nestedTruncated.value { truncated = true }
         return firstNonEmpty([primary, fallback])
     }
 
@@ -631,29 +902,43 @@ extension ChatMessageProto {
     /// `BlockNode.f21` ImageGenerationBlock: `f1[]` GeneratedImage.
     /// GeneratedImage (Robin/Hydrofoil): 1 image_url, 2 download_url, 4 has_error, 5 is_pending,
     /// 12 image_metadata, 14 image_size. GeneratedImageMetadata.f2 = prompt. ImageSize: 1 width, 2 height.
+    private enum GeneratedImageDecodeResult {
+        case image(DecodedGeneratedImage)
+        case pending
+        case error
+        case skipped
+    }
+
     private static func decodeImageGenerationBlock(
         _ data: Data,
         depth: Int,
         blockOrdinal: Int
-    ) -> [DecodedGeneratedImage] {
+    ) -> (images: [DecodedGeneratedImage], missingImage: Bool) {
         var images: [DecodedGeneratedImage] = []
+        var missingImage = false
         var itemIndex = 0
         _ = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
             guard field == 1, case .bytes(let range) = value else { return }
             let currentIndex = itemIndex
             itemIndex += 1
-            guard images.count < maxImages,
-                  let imageData = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-            if let image = decodeGeneratedImage(
+            guard let imageData = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+            switch decodeGeneratedImage(
                 imageData,
                 depth: depth + 1,
                 blockOrdinal: blockOrdinal,
                 itemIndex: currentIndex
             ) {
-                images = DecodedMediaSupport.mergeImages(images, [image])
+            case .image(let image):
+                if images.count < maxImages {
+                    images = DecodedMediaSupport.mergeImages(images, [image])
+                }
+            case .error:
+                missingImage = true
+            case .pending, .skipped:
+                break
             }
         }
-        return images
+        return (images, missingImage)
     }
 
     private static func decodeGeneratedImage(
@@ -661,7 +946,7 @@ extension ChatMessageProto {
         depth: Int,
         blockOrdinal: Int,
         itemIndex: Int
-    ) -> DecodedGeneratedImage? {
+    ) -> GeneratedImageDecodeResult {
         var imageURL = ""
         var downloadURL = ""
         var hasError = false
@@ -710,11 +995,12 @@ extension ChatMessageProto {
                 }
             }
         }
-        guard parsed else { return nil }
-        if isPending || hasError { return nil }
+        guard parsed else { return .skipped }
+        if hasError { return .error }
+        if isPending { return .pending }
         let validatedURL = DecodedMediaSupport.validatedHTTPURL(downloadURL)
             ?? DecodedMediaSupport.validatedHTTPURL(imageURL)
-        return DecodedMediaSupport.makeImage(
+        guard let image = DecodedMediaSupport.makeImage(
             url: validatedURL,
             data: inlineBytes,
             mimeType: nil,
@@ -724,7 +1010,10 @@ extension ChatMessageProto {
             blockSource: "f19.f21",
             blockOrdinal: blockOrdinal,
             itemIndex: itemIndex
-        )
+        ) else {
+            return .skipped
+        }
+        return .image(image)
     }
 
     private static func decodeGeneratedImagePrompt(_ data: Data, depth: Int) -> String? {

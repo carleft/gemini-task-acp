@@ -13,6 +13,12 @@ struct AXNodeValues {
     var children: [AXUIElement]
 }
 
+struct PreClickDialogBaseline {
+    var window: AXUIElement
+    var elements: [AXUIElement]
+    var complete: Bool
+}
+
 private let batchedNodeAttributes: CFArray = [
     kAXRoleAttribute,
     "AXIdentifier",
@@ -107,11 +113,18 @@ private func isAXErrorValue(_ object: AnyObject) -> Bool {
     return AXValueGetType(ref as! AXValue) == .axError
 }
 
-func axCopyMultiple(_ element: AXUIElement, attributes: CFArray, timeout: Float = 1.5) -> [AnyObject?]? {
+func axCopyMultiple(_ element: AXUIElement, attributes: CFArray, timeout: Float = 1.5, strict: Bool = false) -> [AnyObject?]? {
     AXUIElementSetMessagingTimeout(element, timeout)
     var values: CFArray?
     let error = AXUIElementCopyMultipleAttributeValues(element, attributes, [], &values)
     guard error == .success, let array = values as? [AnyObject] else { return nil }
+    if strict {
+        for item in array where isAXErrorValue(item) {
+            var failure = AXError.failure
+            guard AXValueGetValue(item as! AXValue, .axError, &failure),
+                  failure == .attributeUnsupported || failure == .noValue else { return nil }
+        }
+    }
     return array.map { item in isAXErrorValue(item) ? nil : item }
 }
 
@@ -195,6 +208,36 @@ func axAttrStatus(_ element: AXUIElement, _ name: String, timeout: Float = 1.5) 
 
 func axString(_ element: AXUIElement, _ name: String) -> String {
     axAttr(element, name) as? String ?? ""
+}
+
+enum AXStringRead: Equatable {
+    case ok(String)
+    case missing
+    case fault
+}
+
+func axStringRead(_ element: AXUIElement, _ name: String) -> AXStringRead {
+    let result = axAttrStatus(element, name)
+    switch result.error {
+    case .success:
+        guard let value = result.value as? String else { return .fault }
+        return .ok(value)
+    case .noValue, .attributeUnsupported:
+        return .missing
+    default:
+        return .fault
+    }
+}
+
+func axStringReadValue(_ read: AXStringRead) -> String? {
+    switch read {
+    case .ok(let value):
+        return value
+    case .missing:
+        return ""
+    case .fault:
+        return nil
+    }
 }
 
 func axBool(_ element: AXUIElement, _ name: String) -> Bool? {
@@ -465,23 +508,54 @@ enum GeminiAX {
         var isSheet: Bool
     }
 
+    struct SecondaryDialogScanResult {
+        var candidates: [SecondaryDialogCandidate]
+        var complete: Bool
+    }
+
     /// Enumerates visible secondary dialogs: AXSheets attached to `mainWindow` and
     /// independent visible windows (e.g. `NSPanel` like `BundledMcpConsentWindow`).
     static func secondaryDialogCandidates(
         in application: AXUIElement,
-        mainWindow: AXUIElement?
+        mainWindow: AXUIElement?,
+        requireWindowOwnership: Bool = false
     ) -> [SecondaryDialogCandidate] {
+        secondaryDialogCandidatesWithStatus(
+            in: application,
+            mainWindow: mainWindow,
+            requireWindowOwnership: requireWindowOwnership
+        ).candidates
+    }
+
+    static func secondaryDialogCandidatesWithStatus(
+        in application: AXUIElement,
+        mainWindow: AXUIElement?,
+        requireWindowOwnership: Bool = false
+    ) -> SecondaryDialogScanResult {
         var candidates: [SecondaryDialogCandidate] = []
         if let mainWindow,
            let sheet = axFind(mainWindow, maxDepth: 5, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
             candidates.append(SecondaryDialogCandidate(element: sheet, isSheet: true))
         }
-        let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        guard let windowsRaw = axAttr(application, kAXWindowsAttribute),
+              let windows = windowsRaw as? [AXUIElement] else {
+            return SecondaryDialogScanResult(candidates: candidates, complete: false)
+        }
+        if requireWindowOwnership, let mainWindow, axParent(mainWindow) == nil {
+            return SecondaryDialogScanResult(candidates: candidates, complete: false)
+        }
         for window in windows {
             if let mainWindow, axSame(window, mainWindow) { continue }
             let identifier = axString(window, "AXIdentifier")
             if identifier == "open-panel" || identifier == sidebarSearchSheetID { continue }
             if axString(window, kAXSubroleAttribute) == "AXStandardWindow" { continue }
+            if requireWindowOwnership {
+                guard let mainWindow else { continue }
+                guard let parent = axParent(window) else {
+                    return SecondaryDialogScanResult(candidates: candidates, complete: false)
+                }
+                guard axSame(parent, mainWindow) else { continue }
+            }
             guard let frame = axFrame(window),
                   frame.size.width.isFinite, frame.size.height.isFinite,
                   frame.size.width > 1, frame.size.height > 1 else {
@@ -489,7 +563,26 @@ enum GeminiAX {
             }
             candidates.append(SecondaryDialogCandidate(element: window, isSheet: false))
         }
-        return candidates
+        return SecondaryDialogScanResult(candidates: candidates, complete: true)
+    }
+
+    /// Filters secondary dialogs that appeared after a trusted pre-click baseline.
+    static func newSecondaryDialogs(
+        scan: SecondaryDialogScanResult,
+        baseline: PreClickDialogBaseline?,
+        currentMain: AXUIElement?,
+        originalWindow: AXUIElement?
+    ) -> [SecondaryDialogCandidate] {
+        guard let baseline, baseline.complete,
+              let currentMain, let originalWindow,
+              axSame(currentMain, originalWindow),
+              axSame(currentMain, baseline.window),
+              scan.complete else {
+            return []
+        }
+        return scan.candidates.filter { candidate in
+            !baseline.elements.contains(where: { axSame($0, candidate.element) })
+        }
     }
 
     static func splitPanes(in window: AXUIElement) -> [AXUIElement] {
@@ -590,6 +683,9 @@ func sidebarSelectedButton(
 
 struct SidebarButtonSnapshot {
     var entries: [(element: AXUIElement, identifier: String, description: String, isSelected: Bool)]
+    var scanComplete: Bool = true
+    /// Action reads set this when a parent-row probe failed on a non-self-selected button.
+    var hasIndeterminateSelection: Bool = false
 
     var conversationIDs: [String] {
         entries.compactMap { entry in
@@ -608,18 +704,121 @@ struct SidebarButtonSnapshot {
     }
 }
 
+/// Surface selectors such as Agent are siblings of the scroll area.
+enum SidebarActionScope {
+    static func outline<Node>(in pane: Node, read: (Node) -> (role: String, children: [Node])?) -> Node? {
+        var found: Node?
+        func visit(_ node: Node, depth: Int, inScroll: Bool) -> Bool {
+            guard depth <= 12, let (role, children) = read(node) else { return false }
+            if role == "AXOutline" {
+                guard inScroll, found == nil else { return false }
+                found = node
+                return true
+            }
+            if role == "AXButton" || role == "AXMenuButton" { return true }
+            return children.allSatisfy { visit($0, depth: depth + 1, inScroll: inScroll || role == "AXScrollArea") }
+        }
+        return visit(pane, depth: 0, inScroll: false) ? found : nil
+    }
+}
+
 func collectSidebarButtonSnapshot(
     in window: AXUIElement,
     sidebar: AXUIElement? = nil,
-    deadline: CFAbsoluteTime = .infinity
+    deadline: CFAbsoluteTime = .infinity,
+    forAction: Bool = false
 ) -> SidebarButtonSnapshot {
-    guard let root = sidebar ?? GeminiAX.sidebarContainer(in: window) else {
-        return SidebarButtonSnapshot(entries: [])
+    guard let pane = sidebar ?? GeminiAX.sidebarContainer(in: window) else {
+        return SidebarButtonSnapshot(entries: [], scanComplete: false)
+    }
+    let root: AXUIElement
+    if forAction {
+        guard let outline = SidebarActionScope.outline(in: pane, read: { node -> (String, [AXUIElement])? in
+            guard CFAbsoluteTimeGetCurrent() < deadline,
+                  let attrs = axCopyMultiple(node, attributes: sidebarScanAttributes, strict: true),
+                  attrs.count == 6, let role = attrs[0] as? String else { return nil }
+            return (role, attrs[3] as? [AXUIElement] ?? [])
+        }) else { return SidebarButtonSnapshot(entries: [], scanComplete: false) }
+        root = outline
+    } else {
+        root = pane
     }
     var scanned: [SidebarButtonScanEntry] = []
-    collectSidebarButtons(root, maxDepth: 12, depth: 0, deadline: deadline, into: &scanned)
-    let anySelfSelected = scanned.contains { $0.buttonSelected || $0.valueSelected }
-    let entries = scanned.map { entry -> (
+    var scanComplete = true
+    var unidentifiedSelected = false
+    collectSidebarButtons(
+        root,
+        maxDepth: 12,
+        depth: 0,
+        deadline: deadline,
+        into: &scanned,
+        forAction: forAction,
+        scanComplete: &scanComplete,
+        unidentifiedSelected: &unidentifiedSelected
+    )
+    let mapped = mapSidebarScanEntries(scanned, forAction: forAction)
+    return SidebarButtonSnapshot(
+        entries: mapped.entries,
+        scanComplete: scanComplete,
+        hasIndeterminateSelection: mapped.indeterminate || unidentifiedSelected
+    )
+}
+
+/// Test hook: synthesize action snapshot from injected per-node AX reads (button/value/parent-row).
+func sidebarActionSnapshotFromNodeReads(
+    _ nodes: [(identifier: String, buttonSelected: Bool, valueSelected: Bool, rowSelected: Bool?)],
+    scanComplete: Bool = true
+) -> SidebarButtonSnapshot {
+    let stub = AXUIElementCreateApplication(0)
+    let scanned = nodes.map { node in
+        SidebarButtonScanEntry(element: stub, identifier: node.identifier.hasPrefix("sidebar.conversation.")
+            ? node.identifier : "sidebar.conversation." + node.identifier, description: "",
+            buttonSelected: node.buttonSelected, valueSelected: node.valueSelected)
+    }
+    let mapped = mapSidebarScanEntries(scanned, forAction: true) { index, _ in nodes[index].rowSelected }
+    return SidebarButtonSnapshot(entries: mapped.entries, scanComplete: scanComplete,
+                                 hasIndeterminateSelection: mapped.indeterminate)
+}
+
+/// Test hook: same collection rules as production action scans (no `sidebar.conversation.` prefix injection).
+func sidebarActionSnapshotFromRawAttributeReads(
+    _ nodes: [(identifier: String, buttonSelected: Bool, valueSelected: Bool, rowSelected: Bool?)],
+    scanComplete: Bool = true
+) -> SidebarButtonSnapshot {
+    let stub = AXUIElementCreateApplication(0)
+    var unidentifiedSelected = false
+    var scanned: [SidebarButtonScanEntry] = []
+    var rowByScannedIndex: [Bool?] = []
+    for node in nodes {
+        if node.identifier.hasPrefix("sidebar.conversation.") {
+            scanned.append(SidebarButtonScanEntry(
+                element: stub,
+                identifier: node.identifier,
+                description: "",
+                buttonSelected: node.buttonSelected,
+                valueSelected: node.valueSelected
+            ))
+            rowByScannedIndex.append(node.rowSelected)
+        } else if node.buttonSelected || node.valueSelected || node.rowSelected == true {
+            unidentifiedSelected = true
+        }
+    }
+    let mapped = mapSidebarScanEntries(scanned, forAction: true) { index, _ in rowByScannedIndex[index] }
+    return SidebarButtonSnapshot(
+        entries: mapped.entries,
+        scanComplete: scanComplete,
+        hasIndeterminateSelection: mapped.indeterminate || unidentifiedSelected
+    )
+}
+
+private func mapSidebarScanEntries(
+    _ scanned: [SidebarButtonScanEntry],
+    forAction: Bool,
+    readRow: (Int, AXUIElement) -> Bool? = { _, button in selectionRowStateCertain(button) }
+) -> (entries: [(element: AXUIElement, identifier: String, description: String, isSelected: Bool)], indeterminate: Bool) {
+    var indeterminate = false
+    let anySelfSelected = forAction ? false : scanned.contains { $0.buttonSelected || $0.valueSelected }
+    let entries = scanned.enumerated().map { index, entry -> (
         element: AXUIElement,
         identifier: String,
         description: String,
@@ -627,15 +826,23 @@ func collectSidebarButtonSnapshot(
     ) in
         let selfSelected = entry.buttonSelected || entry.valueSelected
         let isSelected: Bool
-        if anySelfSelected {
+        if forAction {
+            if let row = readRow(index, entry.element) {
+                isSelected = selfSelected || row
+            } else if selfSelected {
+                isSelected = true
+            } else {
+                indeterminate = true
+                isSelected = false
+            }
+        } else if anySelfSelected {
             isSelected = selfSelected
         } else {
-            let row = selectionRowState(entry.element)
-            isSelected = selfSelected || row
+            isSelected = selfSelected || selectionRowState(entry.element)
         }
         return (entry.element, entry.identifier, entry.description, isSelected)
     }
-    return SidebarButtonSnapshot(entries: entries)
+    return (entries, indeterminate)
 }
 
 enum SidebarSelectionReadResult: Equatable {
@@ -661,13 +868,15 @@ func readSelectedSidebarChatUUID(
     }
     var scanned: [SidebarButtonScanEntry] = []
     var scanComplete = true
+    var unusedUnidentified = false
     collectSidebarButtons(
         root,
         maxDepth: 12,
         depth: 0,
         deadline: deadline,
         into: &scanned,
-        scanComplete: &scanComplete
+        scanComplete: &scanComplete,
+        unidentifiedSelected: &unusedUnidentified
     )
     for entry in scanned {
         guard CFAbsoluteTimeGetCurrent() < deadline else { return .unreadable }
@@ -678,6 +887,40 @@ func readSelectedSidebarChatUUID(
         }
     }
     return scanComplete ? .noneSelected : .unreadable
+}
+
+/// Full sidebar scan for send/focus actions: rejects ambiguous multi-select and truncated scans.
+func readSelectedSidebarChatUUIDForAction(
+    in window: AXUIElement,
+    sidebar: AXUIElement? = nil,
+    deadline: CFAbsoluteTime = .infinity
+) -> SidebarSelectionReadResult {
+    guard let root = sidebar ?? GeminiAX.sidebarContainer(in: window) else { return .unreadable }
+    guard CFAbsoluteTimeGetCurrent() < deadline else { return .unreadable }
+    let snapshot = collectSidebarButtonSnapshot(
+        in: window,
+        sidebar: root,
+        deadline: deadline,
+        forAction: true
+    )
+    guard CFAbsoluteTimeGetCurrent() < deadline else { return .unreadable }
+    return SidebarSelectionActionRead.fromSnapshot(snapshot)
+}
+
+enum SidebarSelectionActionRead {
+    static func fromSnapshot(_ snapshot: SidebarButtonSnapshot) -> SidebarSelectionReadResult {
+        guard snapshot.scanComplete else { return .unreadable }
+        if snapshot.hasIndeterminateSelection { return .unreadable }
+        var selected: [String] = []
+        for entry in snapshot.entries where entry.isSelected {
+            let suffix = GeminiAX.sidebarSuffix(entry.identifier)
+            guard !suffix.isEmpty else { return .unreadable }
+            selected.append(suffix)
+        }
+        if selected.count > 1 { return .unreadable }
+        if let only = selected.first { return .selected(only) }
+        return .noneSelected
+    }
 }
 
 func selectedSidebarChatUUID(
@@ -753,20 +996,27 @@ private func collectSidebarSelectedEarly(
 }
 
 private func selectionRowState(_ button: AXUIElement) -> Bool {
-    guard let initial = axCopyMultiple(button, attributes: buttonSelectAttributes),
-          initial.count == 4 else { return false }
+    selectionRowStateCertain(button) ?? false
+}
+
+/// Parent AXRow selection; `nil` when the parent walk failed (distinct from “not selected”).
+private func selectionRowStateCertain(_ button: AXUIElement) -> Bool? {
+    guard let initial = axCopyMultiple(button, attributes: buttonSelectAttributes, strict: true),
+          initial.count == 4 else { return nil }
     var nextParent: AXUIElement? = initial[2].map { $0 as! AXUIElement }
     for _ in 0..<6 {
-        guard let parent = nextParent else { break }
-        guard let values = axCopyMultiple(parent, attributes: parentSelectAttributes), values.count == 3 else { break }
+        guard let parent = nextParent else { return nil }
+        guard let values = axCopyMultiple(parent, attributes: parentSelectAttributes, strict: true), values.count == 3 else {
+            return nil
+        }
         let role = values[0] as? String ?? ""
         if role == "AXRow" || role == "AXCell" || role == "AXGroup" {
             if asBool(values[1]) { return true }
         }
-        if role == "AXOutline" || role == "AXScrollArea" { break }
+        if role == "AXOutline" || role == "AXScrollArea" { return false }
         nextParent = values[2].map { $0 as! AXUIElement }
     }
-    return false
+    return nil
 }
 
 private func collectSidebarButtons(
@@ -775,32 +1025,51 @@ private func collectSidebarButtons(
     depth: Int,
     deadline: CFAbsoluteTime,
     into output: inout [SidebarButtonScanEntry],
-    scanComplete: inout Bool
+    forAction: Bool = false,
+    scanComplete: inout Bool,
+    unidentifiedSelected: inout Bool
 ) {
     guard CFAbsoluteTimeGetCurrent() < deadline else {
         scanComplete = false
         return
     }
-    guard let values = axCopyMultiple(element, attributes: sidebarScanAttributes), values.count == 6 else {
+    guard let values = axCopyMultiple(element, attributes: sidebarScanAttributes, strict: forAction), values.count == 6 else {
         scanComplete = false
         return
     }
     let role = values[0] as? String ?? ""
     let identifier = values[1] as? String ?? ""
-    if role == "AXButton", identifier.hasPrefix("sidebar.conversation.") {
+    if role == "AXButton" {
         let buttonSelected = asBool(values[4])
         let valueSelected = asBool(values[5]) || (values[5] as? String == "1")
-        output.append(SidebarButtonScanEntry(
-            element: element,
-            identifier: identifier,
-            description: values[2] as? String ?? "",
-            buttonSelected: buttonSelected,
-            valueSelected: valueSelected
-        ))
+        if identifier.hasPrefix("sidebar.conversation.") {
+            output.append(SidebarButtonScanEntry(
+                element: element,
+                identifier: identifier,
+                description: values[2] as? String ?? "",
+                buttonSelected: buttonSelected,
+                valueSelected: valueSelected
+            ))
+            return
+        }
+        if forAction && (buttonSelected || valueSelected) {
+            unidentifiedSelected = true
+        }
+    }
+    if role == "AXMenu" || role == "AXMenuBar" { return }
+    if forAction && (role.isEmpty || ((depth == 0 || ["AXOutline", "AXRow", "AXScrollArea"].contains(role))
+        && !(values[3] is [AXUIElement]))) { scanComplete = false; return }
+    let start = output.count
+    defer {
+        if forAction && role == "AXRow" && asBool(values[4]) && start == output.count {
+            unidentifiedSelected = true
+        }
+    }
+    let children = values[3] as? [AXUIElement] ?? []
+    if depth >= maxDepth {
+        if !children.isEmpty { scanComplete = false }
         return
     }
-    if depth >= maxDepth || role == "AXMenu" || role == "AXMenuBar" { return }
-    let children = values[3] as? [AXUIElement] ?? []
     for child in children {
         collectSidebarButtons(
             child,
@@ -808,7 +1077,9 @@ private func collectSidebarButtons(
             depth: depth + 1,
             deadline: deadline,
             into: &output,
-            scanComplete: &scanComplete
+            forAction: forAction,
+            scanComplete: &scanComplete,
+            unidentifiedSelected: &unidentifiedSelected
         )
     }
 }
@@ -821,13 +1092,15 @@ private func collectSidebarButtons(
     into output: inout [SidebarButtonScanEntry]
 ) {
     var unusedComplete = true
+    var unusedUnidentified = false
     collectSidebarButtons(
         element,
         maxDepth: maxDepth,
         depth: depth,
         deadline: deadline,
         into: &output,
-        scanComplete: &unusedComplete
+        scanComplete: &unusedComplete,
+        unidentifiedSelected: &unusedUnidentified
     )
 }
 

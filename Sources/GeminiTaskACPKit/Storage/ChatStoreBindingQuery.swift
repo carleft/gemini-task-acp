@@ -45,13 +45,11 @@ struct ChatStoreBindingQuery {
         return sqlite.columnInt64(statement, 0)
     }
 
-    /// Chat UUIDs that currently have zero rows in `ZCHATMESSAGESTOREDMODEL`.
-    func emptyChatUUIDs() throws -> Set<String> {
+    private func zeroMessageChatSnapshot() throws -> (emptyPlaceholders: Set<String>, allZeroMessage: Set<String>) {
         let sql = """
-        SELECT c.ZCHATUUID
+        SELECT c.ZCHATUUID, IFNULL(c.Z_OPT, 0)
         FROM ZCHATINFOSTOREDMODEL c
         WHERE IFNULL(c.ZCHATUUID, '') != ''
-          AND IFNULL(c.Z_OPT, 0) <= 1
           AND NOT EXISTS (
             SELECT 1 FROM ZCHATMESSAGESTOREDMODEL m
             WHERE m.ZCHATUUID = c.ZCHATUUID
@@ -59,7 +57,8 @@ struct ChatStoreBindingQuery {
         """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
-        var ids: Set<String> = []
+        var emptyPlaceholders: Set<String> = []
+        var allZeroMessage: Set<String> = []
         while true {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { break }
@@ -67,9 +66,23 @@ struct ChatStoreBindingQuery {
                 throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
             }
             let value = sqlite.columnText(statement, 0)
-            if !value.isEmpty { ids.insert(value) }
+            guard !value.isEmpty else { continue }
+            allZeroMessage.insert(value)
+            if sqlite.columnInt(statement, 1) <= 1 {
+                emptyPlaceholders.insert(value)
+            }
         }
-        return ids
+        return (emptyPlaceholders, allZeroMessage)
+    }
+
+    /// Chat UUIDs that currently have zero rows in `ZCHATMESSAGESTOREDMODEL` and `Z_OPT <= 1`.
+    func emptyChatUUIDs() throws -> Set<String> {
+        try zeroMessageChatSnapshot().emptyPlaceholders
+    }
+
+    /// Every chat UUID with no rows in `ZCHATMESSAGESTOREDMODEL`, regardless of `Z_OPT`.
+    func zeroMessageChatUUIDs() throws -> Set<String> {
+        try zeroMessageChatSnapshot().allZeroMessage
     }
 
     func chatRowID(for chatUUID: String) throws -> Int64? {
@@ -145,7 +158,8 @@ struct ChatStoreBindingQuery {
     /// `ZCREATEDTIME > 0` older than `minCreatedTimestamp` are excluded.
     func newUserMessageChats(
         afterMessagePK: Int64,
-        minCreatedTimestamp: Double?
+        minCreatedTimestamp: Double?,
+        requireCiphertext: Bool = true
     ) throws -> [NewUserMessageCandidate] {
         let sql = """
         SELECT IFNULL(m.ZCHATUUID, ''), c.rowid, m.Z_PK, IFNULL(m.ZCREATEDTIME, 0)
@@ -153,13 +167,13 @@ struct ChatStoreBindingQuery {
         JOIN ZCHATINFOSTOREDMODEL c ON c.ZCHATUUID = m.ZCHATUUID
         WHERE m.ZISUSERTURN = 1
           AND m.Z_PK > ?1
-          AND m.ZENCRYPTEDPROTOBYTES IS NOT NULL
-          AND length(m.ZENCRYPTEDPROTOBYTES) > 0
+          AND (?2 = 0 OR length(m.ZENCRYPTEDPROTOBYTES) > 0)
         ORDER BY m.Z_PK DESC
         """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
         sqlite.bindInt64(afterMessagePK, to: statement, at: 1)
+        sqlite.bindInt(requireCiphertext ? 1 : 0, to: statement, at: 2)
         var rows: [NewUserMessageCandidate] = []
         while true {
             let step = sqlite3_step(statement)
@@ -186,11 +200,13 @@ struct ChatStoreBindingQuery {
     }
 
     func newChatStoreSnapshot() throws -> NewChatStoreSnapshot {
-        NewChatStoreSnapshot(
+        let zeroMessage = try zeroMessageChatSnapshot()
+        return NewChatStoreSnapshot(
             maxChatRowID: try maxChatRowID(),
             allChatUUIDs: try allChatUUIDs(),
             maxMessagePK: try maxMessagePK() ?? 0,
-            emptyChatUUIDs: try emptyChatUUIDs()
+            emptyChatUUIDs: zeroMessage.emptyPlaceholders,
+            zeroMessageChatUUIDs: zeroMessage.allZeroMessage
         )
     }
 

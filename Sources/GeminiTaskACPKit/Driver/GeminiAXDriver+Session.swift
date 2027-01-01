@@ -124,7 +124,7 @@ enum NewTaskTransitionEvaluator {
         if foundAssignButton { return .ready }
         guard inTaskModeNow else { return .keepWaiting }
         if !wasInTaskModeBefore { return .ready }
-        if !previousComposerStillSameAndValid { return .ready }
+        _ = previousComposerStillSameAndValid
 
         switch previousChatState {
         case .known:
@@ -231,6 +231,12 @@ extension LiveGeminiAXDriver {
         report.alias = location.alias
         report.aliasSource = location.aliasSource
         report.storePath = location.path
+        if location.isAmbiguous {
+            report.storeReadable = false
+            report.storeError =
+                "Multiple Gemini account stores found (\(location.candidateAliases.joined(separator: ", "))) and active account is unresolved; set GEMINI_TASK_ACP_USER_ALIAS or GEMINI_TASK_ACP_CHAT_STORE"
+            report.notes.append(report.storeError ?? "")
+        }
         report.replySourceMode = "db"
         report.connectedFolders = FolderAuthResolver.connectedFolders()
         if !report.accessibilityTrusted {
@@ -254,7 +260,9 @@ extension LiveGeminiAXDriver {
                 report.geminiSignedIn = false
                 report.notes.append("Gemini is not signed in. Sign in to Gemini.app before dispatching tasks.")
             }
-            report.storeReadable = readableStore(location.path, into: &report)
+            if !location.isAmbiguous {
+                report.storeReadable = readableStore(location.path, into: &report)
+            }
             return report
         }
         report.geminiRunning = true
@@ -295,7 +303,9 @@ extension LiveGeminiAXDriver {
         } else {
             report.notes.append("Gemini is running, but no readable standard main window is available.")
         }
-        report.storeReadable = readableStore(location.path, into: &report)
+        if !location.isAmbiguous {
+            report.storeReadable = readableStore(location.path, into: &report)
+        }
         if report.connectedFolders.isEmpty {
             report.notes.append("No parent directories are authorized for the current account. The first turn will still include the Working Directory, and Gemini will prompt for folder access as needed.")
         }
@@ -525,13 +535,8 @@ extension LiveGeminiAXDriver {
                 }
             }
         }
-        defer {
-            if expandedSidebarForTransition,
-               let current = GeminiAX.mainWindow(in: application),
-               !isSidebarCollapsed(current) {
-                _ = collapseSidebar(application: application, window: current)
-                cache.sidebarContainer = nil
-            }
+        if expandedSidebarForTransition {
+            pendingNewTaskSidebarCollapse = true
         }
 
         let previousComposer = cache.composer ?? GeminiAX.composer(in: cachedContentContainer(in: activeWindow))
@@ -561,20 +566,20 @@ extension LiveGeminiAXDriver {
         }()
 
         var triggered = false
-        if let button = axFind(activeWindow, maxDepth: 12, where: { element in
+        let newChatButton = axFind(activeWindow, maxDepth: 12, where: { element in
             guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
             return GeminiUICatalog.isNewChatLabel(axString(element, kAXDescriptionAttribute))
-        }), axPress(button) == .success {
-            triggered = true
-        }
-        if !triggered, let item = axFindTopLevelMenuItem(in: application, matching: { info in
+        })
+        if let button = newChatButton {
+            triggered = axPress(button) == .success
+        } else if let item = axFindTopLevelMenuItem(in: application, matching: { info in
             GeminiUICatalog.isNewChatMenuItem(
                 title: info.title,
                 cmdChar: info.cmdChar,
                 cmdModifiers: info.cmdModifiers
             )
-        }), axPress(item) == .success {
-            triggered = true
+        }) {
+            triggered = axPress(item) == .success
         }
         guard triggered else { throw DriverError(message: "Could not find \"New Chat\"", kind: .newChatNotFound) }
         cache.clearConversationRefs()
@@ -609,16 +614,13 @@ extension LiveGeminiAXDriver {
                 guard let live = liveComposer else { return true }
                 return axSame(prev, live)
             }()
-            if !previousStillSameAndValid {
-                return true
-            }
             let now = CFAbsoluteTimeGetCurrent()
             let elapsed = now - pressedAt
             let currentVisibility: SidebarVisibility = self.isSidebarCollapsed(current) ? .collapsed : .visible
             let sidebarSelection: SidebarSelectionRelation = {
                 guard previousChat.state == .known, currentVisibility == .visible else { return .unknown }
                 guard let sidebar = self.cachedSidebarContainer(in: current) else { return .unknown }
-                let selectionResult = readSelectedSidebarChatUUID(
+                let selectionResult = readSelectedSidebarChatUUIDForAction(
                     in: current,
                     sidebar: sidebar,
                     deadline: CFAbsoluteTimeGetCurrent() + 0.08
@@ -628,6 +630,9 @@ extension LiveGeminiAXDriver {
                     selectionResult: selectionResult
                 )
             }()
+            if !previousStillSameAndValid, sidebarSelection == .noneSelected,
+               let live = liveComposer, case .ok("") = axStringRead(live, kAXValueAttribute),
+               self.findStopFast(in: current, content: root) == nil { return true }
             let sidebarUnresolved = sidebarSelection == .unknown || sidebarSelection == .noneSelected
             if previousChat.state != .confirmedBlank && sidebarUnresolved {
                 if unknownSince == nil { unknownSince = now }
@@ -697,16 +702,8 @@ extension LiveGeminiAXDriver {
         cache.clearConversationRefs()
         cache.contentContainer = nil
         cache.clearSelectedChat(clearLastKnown: true)
-        // Lightweight cleanup: clear any residual folder chip left on a new chat composer.
-        if let current = cache.window ?? GeminiAX.mainWindow(in: application),
-           let remove = removeFolderButton(current) {
-            _ = axPress(remove)
-            _ = waitUntil(1.5, intervalUs: 20_000) {
-                guard let win = GeminiAX.mainWindow(in: application) else { return false }
-                return self.removeFolderButton(win) == nil || self.folderButton(win) != nil
-            }
-            cache.clearConversationRefs()
-        }
+        // A residual folder selection has no ownership proof. The attachment
+        // scan rejects it before sending, leaving the user's selection intact.
     }
     func nextModelMenuItem(application: AXUIElement) -> AXUIElement? {
         axFindTopLevelMenuItem(in: application, matching: { info in

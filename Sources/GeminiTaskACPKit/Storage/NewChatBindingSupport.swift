@@ -6,12 +6,14 @@ struct NewChatStoreSnapshot: Equatable {
     var allChatUUIDs: Set<String>
     var maxMessagePK: Int64
     var emptyChatUUIDs: Set<String>
+    var zeroMessageChatUUIDs: Set<String> = []
 
     static let empty = NewChatStoreSnapshot(
         maxChatRowID: 0,
         allChatUUIDs: [],
         maxMessagePK: 0,
-        emptyChatUUIDs: []
+        emptyChatUUIDs: [],
+        zeroMessageChatUUIDs: []
     )
 }
 
@@ -82,19 +84,35 @@ enum NewChatBindingSupport {
         selectedSidebarUUID: String?,
         allowPriority2: Bool,
         allowPriority2WithoutMessages: Bool,
-        allowSidebarFallback: Bool,
-        allowAmbiguousFallback: Bool = false
+        allowSidebarFallback: Bool
     ) -> String? {
         let eligibleMessages = newUserMessages.filter {
             isEligibleMessageChat($0, before: before, prewarmedPlaceholderUUID: prewarmedPlaceholderUUID)
         }
-        if let chosen = pickMessageCandidate(
-            eligibleMessages,
-            prewarmedPlaceholderUUID: prewarmedPlaceholderUUID,
-            selectedSidebarUUID: selectedSidebarUUID,
-            allowAmbiguousFallback: allowAmbiguousFallback
-        ) {
-            return chosen
+        if !eligibleMessages.isEmpty {
+            if let prewarmedPlaceholderUUID, !prewarmedPlaceholderUUID.isEmpty {
+                let targetRows = eligibleMessages.filter { $0.chatUUID == prewarmedPlaceholderUUID }
+                if targetRows.count > 1 { return nil }
+                if targetRows.count == 1 { return prewarmedPlaceholderUUID }
+                return nil
+            }
+            if eligibleMessages.filter({ $0.chatUUID == eligibleMessages[0].chatUUID }).count > 1,
+               Set(eligibleMessages.map(\.chatUUID)).count == 1 {
+                return nil
+            }
+            if let selectedSidebarUUID, !selectedSidebarUUID.isEmpty,
+               eligibleMessages.contains(where: { $0.chatUUID == selectedSidebarUUID }) {
+                let forSelected = eligibleMessages.filter { $0.chatUUID == selectedSidebarUUID }
+                if forSelected.count == 1 { return selectedSidebarUUID }
+                return nil
+            }
+            let distinct = Set(eligibleMessages.map(\.chatUUID))
+            if distinct.count == 1, let only = distinct.first {
+                let rowsForOnly = eligibleMessages.filter { $0.chatUUID == only }
+                if rowsForOnly.count == 1 { return only }
+                return nil
+            }
+            return nil
         }
 
         if allowPriority2 {
@@ -105,46 +123,46 @@ enum NewChatBindingSupport {
                 if row.messageCount > 0 || row.zOpt > 1 { return true }
                 return allowPriority2WithoutMessages
             }
-            let distinctReady = Set(ready.map(\.chatUUID))
-            if distinctReady.count > 1 {
-                if let prewarmedPlaceholderUUID, !prewarmedPlaceholderUUID.isEmpty,
-                   let match = ready.first(where: { $0.chatUUID == prewarmedPlaceholderUUID }) {
-                    return match.chatUUID
-                }
-                if let selectedSidebarUUID, !selectedSidebarUUID.isEmpty,
-                   let match = ready.first(where: { $0.chatUUID == selectedSidebarUUID }) {
-                    return match.chatUUID
-                }
-                if !allowAmbiguousFallback {
+            if !ready.isEmpty {
+                if let prewarmedPlaceholderUUID, !prewarmedPlaceholderUUID.isEmpty {
+                    if ready.contains(where: { $0.chatUUID == prewarmedPlaceholderUUID }) {
+                        return prewarmedPlaceholderUUID
+                    }
                     return nil
                 }
-            }
-            if let prewarmedPlaceholderUUID, !prewarmedPlaceholderUUID.isEmpty,
-               let match = ready.first(where: { $0.chatUUID == prewarmedPlaceholderUUID }) {
-                return match.chatUUID
-            }
-            if let selectedSidebarUUID, !selectedSidebarUUID.isEmpty,
-               let match = ready.first(where: { $0.chatUUID == selectedSidebarUUID }) {
-                return match.chatUUID
-            }
-            if let withMessages = ready.first(where: { $0.messageCount > 0 }) {
-                return withMessages.chatUUID
-            }
-            if let newest = ready.first {
-                return newest.chatUUID
+                if let selectedSidebarUUID, !selectedSidebarUUID.isEmpty,
+                   ready.contains(where: { $0.chatUUID == selectedSidebarUUID }) {
+                    return selectedSidebarUUID
+                }
+                let distinctReady = Set(ready.map(\.chatUUID))
+                if distinctReady.count == 1, let only = distinctReady.first {
+                    return only
+                }
+                if distinctReady.count > 1 {
+                    return nil
+                }
             }
         }
 
         if allowSidebarFallback {
             let eligible = sidebar.filter { isEligibleSidebarChat($0, before: before) }
-            if let selected = eligible.first(where: \.isSelected) {
-                return selected.chatUUID
+            let selected = eligible.filter(\.isSelected)
+            if !selected.isEmpty {
+                let distinctSelected = Set(selected.map(\.chatUUID))
+                if distinctSelected.count == 1 {
+                    return selected[0].chatUUID
+                }
+                return nil
             }
-            if let selectedSidebarUUID,
-               let match = eligible.first(where: { $0.chatUUID == selectedSidebarUUID }) {
-                return match.chatUUID
+            if let selectedSidebarUUID, !selectedSidebarUUID.isEmpty,
+               eligible.contains(where: { $0.chatUUID == selectedSidebarUUID }) {
+                return selectedSidebarUUID
             }
-            return eligible.first?.chatUUID
+            let distinctEligible = Set(eligible.map(\.chatUUID))
+            if distinctEligible.count == 1, let only = distinctEligible.first {
+                return only
+            }
+            return nil
         }
 
         return nil
@@ -165,6 +183,40 @@ enum NewChatBindingSupport {
         messages.filter {
             isEligibleMessageChat($0, before: before, prewarmedPlaceholderUUID: prewarmedPlaceholderUUID)
         }
+    }
+
+    /// True when an unpinned send sees a fresh or provisional user row on a high-`Z_OPT` zero-message chat.
+    static func hasConflictingZeroMessageUserRow(
+        _ rawNewUserMessages: [NewUserMessageCandidate],
+        before: NewChatStoreSnapshot,
+        minCreatedTimestamp: Double
+    ) -> Bool {
+        rawNewUserMessages.contains { candidate in
+            guard before.zeroMessageChatUUIDs.contains(candidate.chatUUID),
+                  !before.emptyChatUUIDs.contains(candidate.chatUUID) else { return false }
+            return candidate.createdTimestamp <= 0 || candidate.createdTimestamp >= minCreatedTimestamp
+        }
+    }
+
+    /// True only when there is exactly one eligible new user row, optionally pinned to `verifiedTargetUUID`.
+    static func hasUniqueEligibleNewUserRow(
+        _ messages: [NewUserMessageCandidate],
+        before: NewChatStoreSnapshot,
+        verifiedTargetUUID: String?,
+        prewarmedPlaceholderUUID: String?
+    ) -> Bool {
+        let pin = verifiedTargetUUID ?? prewarmedPlaceholderUUID
+        let eligible = eligibleNewUserMessages(
+            messages,
+            before: before,
+            prewarmedPlaceholderUUID: prewarmedPlaceholderUUID ?? verifiedTargetUUID
+        )
+        if let pin, !pin.isEmpty {
+            let forTarget = eligible.filter { $0.chatUUID == pin }
+            return forTarget.count == 1
+        }
+        guard eligible.count == 1 else { return false }
+        return true
     }
 
     static func requiresSelectedSidebarUUID(
@@ -197,10 +249,7 @@ enum NewChatBindingSupport {
            ready.contains(where: { $0.chatUUID == prewarmedPlaceholderUUID }) {
             return false
         }
-        let withMessages = ready.filter { $0.messageCount > 0 }
-        if Set(withMessages.map(\.chatUUID)).count > 1 { return true }
-        if !withMessages.isEmpty { return false }
-        return distinctReady.count > 1
+        return true
     }
 
     static func captureAXRequirement(
@@ -282,30 +331,5 @@ enum NewChatBindingSupport {
             )
         }
         return (candidates, selectedChatUUID)
-    }
-
-    private static func pickMessageCandidate(
-        _ candidates: [NewUserMessageCandidate],
-        prewarmedPlaceholderUUID: String?,
-        selectedSidebarUUID: String?,
-        allowAmbiguousFallback: Bool
-    ) -> String? {
-        guard !candidates.isEmpty else { return nil }
-        if let prewarmedPlaceholderUUID, !prewarmedPlaceholderUUID.isEmpty,
-           candidates.contains(where: { $0.chatUUID == prewarmedPlaceholderUUID }) {
-            return prewarmedPlaceholderUUID
-        }
-        if let selectedSidebarUUID, !selectedSidebarUUID.isEmpty,
-           candidates.contains(where: { $0.chatUUID == selectedSidebarUUID }) {
-            return selectedSidebarUUID
-        }
-        if Set(candidates.map(\.chatUUID)).count > 1, !allowAmbiguousFallback {
-            return nil
-        }
-        let newest = candidates.max { lhs, rhs in
-            if lhs.messagePK != rhs.messagePK { return lhs.messagePK < rhs.messagePK }
-            return lhs.chatRowID < rhs.chatRowID
-        }
-        return newest?.chatUUID
     }
 }

@@ -8,13 +8,17 @@ enum SendConfirmCoordinator {
     static func confirmSend(
         waitPrimary: () -> Bool,
         dismissBackup: () -> Bool,
-        waitAfterDismiss: () -> Bool
+        waitAfterDismiss: () -> Bool,
+        isCancelled: () -> Bool = { false }
     ) -> Bool {
+        if isCancelled() { return false }
         if waitPrimary() {
-            return true
+            return !isCancelled()
         }
+        if isCancelled() { return false }
         if dismissBackup() {
-            return waitAfterDismiss()
+            if isCancelled() { return false }
+            return waitAfterDismiss() && !isCancelled()
         }
         return false
     }
@@ -372,37 +376,64 @@ enum SendConfirmSignalEvaluator {
 
 /// Read the live sidebar only after the button is located, including on retry.
 final class SendSelectionGuard {
+    static func newTaskReady(previous: SidebarSelectionReadResult, current: SidebarSelectionReadResult,
+                             verifiedEmpty: Bool) -> Bool {
+        switch current {
+        case .noneSelected: return true
+        case .unreadable: return false
+        case .selected(let id):
+            guard verifiedEmpty, previous != .unreadable else { return false }
+            if case .selected(let prior) = previous { return !SidebarLocate.idsMatch(prior, id) }
+            return true
+        }
+    }
+
     enum Target {
-        case followup(candidateIDs: Set<String>)
+        case followup(exactChatUUID: String)
         case newTask(initial: SidebarSelectionReadResult)
     }
 
-    private var target: Target
+    private let target: Target
     private let clearCachedSelection: () -> Void
     private let readSelection: () -> SidebarSelectionReadResult
+    private let readUI: () -> SidebarSelectionReadResult
 
-    init(target: Target, clearCachedSelection: @escaping () -> Void, readSelection: @escaping () -> SidebarSelectionReadResult) {
+    init(target: Target, clearCachedSelection: @escaping () -> Void, readSelection: @escaping () -> SidebarSelectionReadResult, readUI: (() -> SidebarSelectionReadResult)? = nil) {
         self.target = target
         self.clearCachedSelection = clearCachedSelection
         self.readSelection = readSelection
+        self.readUI = readUI ?? readSelection
     }
 
     func validate() throws {
         clearCachedSelection()
-        let current = readSelection()
+        try requireTarget(readSelection())
+    }
+
+    func validateUI() throws {
+        clearCachedSelection()
+        try requireTarget(readUI())
+    }
+
+    func performValidatedAction<T>(
+        prepare: () throws -> Void, verifyAttachments: () throws -> Void, action: () throws -> T
+    ) throws -> T {
+        try validate()
+        try prepare()
+        try verifyAttachments()
+        try validateUI()
+        return try action()
+    }
+
+    private func requireTarget(_ current: SidebarSelectionReadResult) throws {
         let matches: Bool
         switch (target, current) {
-        case (.followup(let ids), .selected(let id)):
-            matches = SidebarLocate.matchesAny(id, candidateIDs: ids)
+        case (.followup(let exact), .selected(let id)):
+            matches = SidebarLocate.idsMatch(exact, id)
         case (.followup, _):
             matches = false
-        case (.newTask(.unreadable), _):
-            // Pin the first readable identity (including a blank task) for the retry.
-            target = .newTask(initial: current)
-            matches = true
-        case (.newTask, .unreadable):
-            // A collapsed sidebar or a task without a readable identity still relies on startNewTask.
-            matches = true
+        case (.newTask(.unreadable), _), (.newTask, .unreadable):
+            matches = false
         case (.newTask(.noneSelected), .noneSelected):
             matches = true
         case (.newTask(.selected(let initial)), .selected(let id)):
@@ -420,30 +451,26 @@ final class SendSelectionGuard {
     }
 }
 
-/// Pure decision helper for send-button press: refreshes the button ONLY when the AXPress call itself
-/// failed, and never performs a second press after a successful AXPress.
+/// Pure decision helper for send-button press: re-locates the button once before the only `AXPress`.
 enum SendButtonPressCoordinator {
     enum Outcome: Equatable {
-        case pressedFirstTry
-        case pressedAfterRefresh
+        case pressedOnce
         case failed(Int32)
     }
 
-    static func pressOnceOrRefreshOnError<Button>(
+    static func pressOnce<Button>(
         initial: Button,
         refresh: () -> Button?,
         validate: () throws -> Void,
         onBeforeFirstPress: (() -> Void)? = nil,
-        press: (Button) -> Int32
+        press: (Button) throws -> Int32
     ) rethrows -> Outcome {
         try validate()
-        onBeforeFirstPress?()
-        let first = press(initial)
-        if first == 0 { return .pressedFirstTry }
-        guard let refreshed = refresh() else { return .failed(first) }
+        let button = refresh() ?? initial
         try validate()
-        let second = press(refreshed)
-        return second == 0 ? .pressedAfterRefresh : .failed(second)
+        onBeforeFirstPress?()
+        let err = try press(button)
+        return err == 0 ? .pressedOnce : .failed(err)
     }
 }
 

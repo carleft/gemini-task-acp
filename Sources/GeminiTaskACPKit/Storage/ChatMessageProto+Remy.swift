@@ -10,15 +10,24 @@ extension ChatMessageProto {
         var goalStatus: RemyGoalStatus?
         var browserActuationState: UInt64?
         var taskComplete = false
+        var controlPlaneTruncated = false
     }
 
     static func decodeRemyProcessingState(
         _ data: Data,
         depth: Int,
-        decodeDisplay: Bool
+        decodeDisplay: Bool,
+        maxNestedFields: Int = ChatMessageProtoWire.maxNestedFields
     ) -> ParsedRemyState? {
         var result = ParsedRemyState()
-        let ok = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
+        var nestedTruncated = false
+        var goalOrChildTruncated = false
+        let ok = ChatMessageProtoWire.parseNested(
+            data,
+            depth: depth,
+            maxFields: maxNestedFields,
+            truncated: &nestedTruncated
+        ) { field, value in
             switch field {
             case 1:
                 // Always decode f1 so an existing `callID` update is not dropped past
@@ -38,12 +47,23 @@ extension ChatMessageProto {
                 }
             case 5:
                 guard case .bytes(let range) = value,
-                      let goal = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+                      let goal = ChatMessageProtoWire.nestedSlice(data, range: range) else {
+                    goalOrChildTruncated = true
+                    return
+                }
                 var status: RemyGoalStatus?
-                let parsed = ChatMessageProtoWire.parseNested(goal, depth: depth + 1) { field, value in
-                    if field == 1, case .varint(let raw) = value {
-                        status = RemyGoalStatus(raw: raw)
+                var goalTruncated = false
+                let parsed = ChatMessageProtoWire.parseNested(goal, depth: depth + 1, truncated: &goalTruncated) { field, value in
+                    if field == 1 {
+                        if case .varint(let raw) = value {
+                            status = RemyGoalStatus(raw: raw)
+                        } else {
+                            goalOrChildTruncated = true
+                        }
                     }
+                }
+                if goalTruncated || !parsed {
+                    goalOrChildTruncated = true
                 }
                 if parsed, let status {
                     result.goalStatus = status
@@ -119,13 +139,18 @@ extension ChatMessageProto {
                     result.browserActuationState = state
                 }
             case 14:
-                if case .varint(let raw) = value, raw != 0 {
-                    result.taskComplete = true
+                if case .varint(let raw) = value {
+                    if raw != 0 {
+                        result.taskComplete = true
+                    }
+                } else {
+                    goalOrChildTruncated = true
                 }
             default:
                 break
             }
         }
+        result.controlPlaneTruncated = nestedTruncated || goalOrChildTruncated
         return ok ? result : nil
     }
 

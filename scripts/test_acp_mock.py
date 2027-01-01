@@ -65,15 +65,28 @@ def parse_layered_turn_log(turn_log):
 class Server:
     def __init__(self, binary, extra_env=None, args=None):
         self.state = tempfile.TemporaryDirectory(prefix="gemini-task-acp-")
+        root = self.state.name
+        for sub in ("home", "tmp", "traces", "gemini"):
+            os.makedirs(os.path.join(root, sub), mode=0o700, exist_ok=True)
         env = os.environ.copy()
-        env["GEMINI_TASK_ACP_STATE_DIR"] = self.state.name
-        env["GEMINI_TASK_ACP_LOG_DIR"] = self.state.name
-        env["GEMINI_TASK_ACP_LOG"] = os.path.join(self.state.name, "last-turn.log")
-        env["GEMINI_TASK_ACP_BRIDGE_LOG"] = os.path.join(self.state.name, "bridge.log")
-        self.log_path = env["GEMINI_TASK_ACP_LOG"]
         for key in list(env):
-            if key.startswith("T3CODE_"):
+            if key.startswith("GEMINI_TASK_ACP_") or key.startswith("T3CODE_"):
                 env.pop(key, None)
+        env["HOME"] = os.path.join(root, "home")
+        env["CFFIXED_USER_HOME"] = env["HOME"]
+        env["TMPDIR"] = os.path.join(root, "tmp")
+        env["GEMINI_TASK_ACP_STATE_DIR"] = root
+        env["GEMINI_TASK_ACP_LOG_DIR"] = root
+        env["GEMINI_TASK_ACP_LOG"] = os.path.join(root, "last-turn.log")
+        env["GEMINI_TASK_ACP_BRIDGE_LOG"] = os.path.join(root, "bridge.log")
+        env["GEMINI_TASK_ACP_AUTO_WAKE"] = "0"
+        env["GEMINI_TASK_ACP_KEYCHAIN_INTERACTION"] = "0"
+        env["GEMINI_TASK_ACP_TRACE_DIR"] = os.path.join(root, "traces")
+        env["GEMINI_TASK_ACP_TRACE_CONTENT"] = "0"
+        env["GEMINI_TASK_ACP_ACCOUNT_CONFIG"] = os.path.join(root, "gemini", "account_config")
+        env["GEMINI_TASK_ACP_CHAT_STORE"] = os.path.join(root, "gemini", "ChatInfo2.store")
+        env["GEMINI_TASK_ACP_PLIST"] = os.path.join(root, "gemini", "com.google.GeminiMacOS.plist")
+        self.log_path = env["GEMINI_TASK_ACP_LOG"]
         if extra_env:
             for key, value in extra_env.items():
                 if value is None:
@@ -179,6 +192,8 @@ def kill_active_servers():
 def run_cli(binary, args, timeout=10, extra_env=None, cmd_prefix=None):
     env = os.environ.copy()
     env["GEMINI_TASK_ACP_BRIDGE_LOG"] = "off"
+    env["GEMINI_TASK_ACP_KEYCHAIN_INTERACTION"] = "0"
+    env["GEMINI_TASK_ACP_AUTO_WAKE"] = "0"
     if extra_env:
         env.update(extra_env)
     cmd = (list(cmd_prefix) if cmd_prefix else [binary]) + list(args)
@@ -1189,9 +1204,10 @@ def run_stall_recovery(server, cwd):
     check(updates and all(m["params"]["sessionId"] == b for m in updates), "late A output")
     prompt(6, a, "hello")
     response, _ = collect_turn(server, 6)
-    check(response["result"]["stopReason"] == "end_turn", response)
+    check(response["error"]["data"]["code"] == "UNSETTLED_TURN", response)
     check(binding and load_session(server, a)["chatUUID"] == binding, "lost A binding")
 
+    a = server.request("session/new", {"cwd": cwd, "mcpServers": []}, 11)["result"]["sessionId"]
     prompt(7, a, "[mock-stall]")
     check(server.read(2).get("method") == "session/update", "missing pre-cancel update")
     started = time.monotonic()

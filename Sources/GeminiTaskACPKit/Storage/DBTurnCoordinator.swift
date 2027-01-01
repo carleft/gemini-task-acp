@@ -19,6 +19,12 @@ struct TurnBaseline: Equatable {
     var turnStartedAt: TimeInterval? = nil
     /// When false, DB follow-up must not query with a nil / unknown cursor.
     var dbBaselineValid: Bool = true
+    /// `ChatInfo2.store` path pinned when this baseline was armed (mid-turn DB switch detection).
+    var storePath: String? = nil
+    /// Store open generation pinned with the baseline snapshot (P0.6§3).
+    var storeGeneration: UInt64? = nil
+    var storeDevice: UInt64 = 0
+    var storeInode: UInt64 = 0
 
     static let empty = TurnBaseline(
         assistantByteSize: 0
@@ -39,6 +45,9 @@ struct TurnReplyState: Equatable {
     var userRowConfirmed = false
     /// Stage-2 clock: when the user row was first confirmed.
     var userRowConfirmedAt: TimeInterval?
+    /// Unique post-baseline user row claimed for this turn (P0-1: rejects competing rows).
+    var claimedUserMeta: MessageMeta? = nil
+    var claimedUserUUID: String? = nil
 }
 
 /// Pure-DB turn observation. Streaming, thoughts, waiting, and completion all
@@ -48,6 +57,9 @@ enum DBTurnCoordinator {
     static let defaultNoUserRowTimeout: TimeInterval = RuntimeConfig.defaultNoUserRowTimeout
     static let defaultNoAssistantRowTimeout: TimeInterval = 120.0
     static let deliveryFailureError = "Gemini message send/response failed"
+    static let unknownOutcomeError = "Gemini turn outcome is unknown or contradictory"
+    static let truncatedControlError =
+        "DB reply control metadata truncated; cannot verify approval or completion state"
     static let noUserRowTimeoutError =
         "Timed out waiting for new user message in Gemini DB (no-user-row-timeout; chat may be misbound or send failed)"
     static let noAssistantRowTimeoutError =
@@ -96,33 +108,63 @@ enum DBTurnCoordinator {
                 state.emittedFromDB = true
             }
             state.lastDBSnapshot = snapshot
-            let stopVisible = snapshot.completionSignal == .streaming
-            let surfacedError: String?
-            if snapshot.hasDeliveryFailure && snapshot.deliveryFailureRetryable {
-                surfacedError = nil
-            } else if ((snapshot.hasDeliveryFailure && !snapshot.deliveryFailureRetryable) || snapshot.hasNonUserAbort)
-                && markdownEmpty
-                && snapshot.generatedImages.isEmpty
-                && !stopVisible {
-                surfacedError = deliveryFailureError
-            } else {
-                surfacedError = nil
-            }
             var resolvedApproval = approval
-            if resolvedApproval == nil, let card = snapshot.pendingActionCard {
-                resolvedApproval = ApprovalRequest.fromDBActionCard(
-                    card,
-                    pk: snapshot.pk,
-                    toolCalls: snapshot.remyToolCalls
-                )
+            var blocksFinish = false
+            var resolvedStopVisible = snapshot.completionSignal == .streaming
+            var observationError: String? = nil
+
+            switch snapshot.resultEvidence {
+            case .failed:
+                // Content-independent: markdown, images, stopVisible, and wasStopped cannot suppress explicit failure.
+                observationError = deliveryFailureError
+                resolvedApproval = nil
+                blocksFinish = true
+                resolvedStopVisible = false
+            case .unknown:
+                observationError = snapshot.controlPlaneTruncated
+                    ? truncatedControlError
+                    : unknownOutcomeError
+                resolvedApproval = nil
+                blocksFinish = true
+                resolvedStopVisible = false
+            case .retrying:
+                // Wait for update on this turn; never authorize or settle as success while retrying.
+                observationError = nil
+                resolvedApproval = nil
+                blocksFinish = true
+                resolvedStopVisible = true
+            case .none:
+                if !snapshot.controlPlaneTruncated,
+                   resolvedApproval == nil,
+                   let card = snapshot.pendingActionCard {
+                    resolvedApproval = ApprovalRequest.fromDBActionCard(
+                        card,
+                        pk: snapshot.actionCardSourceRowPK ?? snapshot.pk,
+                        toolCalls: snapshot.remyToolCalls
+                    )
+                }
+                blocksFinish = resolvedApproval != nil
+                if snapshot.controlPlaneTruncated {
+                    let userStopped = snapshot.wasStopped || snapshot.completionSignal == .stopped
+                    if !userStopped {
+                        blocksFinish = true
+                        resolvedStopVisible = true
+                        resolvedApproval = nil
+                    }
+                    if snapshot.completenessLabel == "complete" || snapshot.remyTaskComplete {
+                        observationError = truncatedControlError
+                    }
+                }
             }
             return dbObservation(
                 snapshot: snapshot,
                 origin: .assistant,
                 approval: resolvedApproval,
-                blocksFinish: resolvedApproval != nil,
-                error: surfacedError,
-                diagnostic: snapshot.diagnosticSummary
+                stopVisible: resolvedStopVisible,
+                blocksFinish: blocksFinish,
+                error: observationError,
+                diagnostic: snapshot.diagnosticSummary,
+                controlPlaneTruncated: snapshot.controlPlaneTruncated
             )
 
         case .noNewRow(let readUserConfirmed):
@@ -136,7 +178,8 @@ enum DBTurnCoordinator {
                         stopVisible: true,
                         blocksFinish: true,
                         error: nil,
-                        diagnostic: held.diagnosticSummary
+                        diagnostic: held.diagnosticSummary,
+                        controlPlaneTruncated: held.controlPlaneTruncated
                     )
                 }
                 return pendingObservation(
@@ -214,12 +257,24 @@ enum DBTurnCoordinator {
             )
 
         case .hardFailure(let reason):
+            let diagnostic: String
+            let surfacedError: String
+            if reason == TurnDBDiagnostics.storeIdentityMismatch {
+                diagnostic = reason
+                surfacedError = "Pinned chat store identity changed; refusing DB reply delivery"
+            } else if reason == TurnDBDiagnostics.ambiguousUserRow {
+                diagnostic = reason
+                surfacedError = "Competing user message detected in Gemini DB; cannot safely attribute reply"
+            } else {
+                diagnostic = "hard-failure"
+                surfacedError = "DB reply read failed: \(reason)"
+            }
             return heldOrPending(
                 snapshot: state.lastDBSnapshot,
                 approval: approval,
                 fallbackByteSize: state.lastDBSnapshot?.byteSize ?? baselineByteSize,
-                error: "DB reply read failed: \(reason)",
-                diagnostic: "hard-failure"
+                error: surfacedError,
+                diagnostic: diagnostic
             )
         }
     }
@@ -228,11 +283,12 @@ enum DBTurnCoordinator {
         _ approval: ApprovalRequest?,
         snapshot: DBReplySnapshot
     ) -> ApprovalRequest? {
+        guard snapshot.resultEvidence == .none, !snapshot.controlPlaneTruncated else { return nil }
         if let approval { return approval }
         guard let card = snapshot.pendingActionCard else { return nil }
         return ApprovalRequest.fromDBActionCard(
             card,
-            pk: snapshot.pk,
+            pk: snapshot.actionCardSourceRowPK ?? snapshot.pk,
             toolCalls: snapshot.remyToolCalls
         )
     }
@@ -251,7 +307,8 @@ enum DBTurnCoordinator {
         stopVisible: Bool? = nil,
         blocksFinish: Bool,
         error: String?,
-        diagnostic: String
+        diagnostic: String,
+        controlPlaneTruncated: Bool = false
     ) -> TurnObservation {
         let streaming = stopVisible ?? (snapshot.completionSignal == .streaming)
         return TurnObservation(
@@ -277,6 +334,7 @@ enum DBTurnCoordinator {
             hasTaskArtifacts: snapshot.hasTaskArtifacts,
             rowCount: snapshot.rowCount,
             latestRowPK: snapshot.pk,
+            approvalSourceRowPK: snapshot.actionCardSourceRowPK,
             unknownVarints: ChatMessageDecryptor.unknownVarintsSummary(snapshot.topLevelVarints),
             thoughtField21Count: snapshot.thoughtField21Count,
             remyStatusLines: snapshot.remyStatusLines,
@@ -291,7 +349,10 @@ enum DBTurnCoordinator {
             followUpSuggestions: snapshot.followUpSuggestions,
             documentArtifacts: snapshot.documentArtifacts,
             webSources: snapshot.webSources,
-            unhandledMessageTreeFields: snapshot.unhandledMessageTreeFields
+            unhandledMessageTreeFields: snapshot.unhandledMessageTreeFields,
+            controlPlaneTruncated: controlPlaneTruncated,
+            resultEvidence: snapshot.resultEvidence,
+            missingGeneratedImage: snapshot.missingGeneratedImage
         )
     }
 
@@ -346,13 +407,16 @@ enum DBTurnCoordinator {
         diagnostic: String
     ) -> TurnObservation {
         if let snapshot {
+            let heldApproval = error == nil ? holdPreservingApproval(approval, snapshot: snapshot) : nil
             return dbObservation(
                 snapshot: snapshot,
-                approval: holdPreservingApproval(approval, snapshot: snapshot),
+                origin: .heldAfterAssistant,
+                approval: heldApproval,
                 stopVisible: true,
                 blocksFinish: true,
                 error: error,
-                diagnostic: diagnostic
+                diagnostic: diagnostic,
+                controlPlaneTruncated: snapshot.controlPlaneTruncated
             )
         }
         var pending = pendingObservation(

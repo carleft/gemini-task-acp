@@ -915,6 +915,77 @@ test("file mode update is idempotent, backs up, and preserves existing fields", 
 
 });
 
+test("file mode creates 0600 backup when settings.json is 0644 with another provider secret", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const settingsPath = settingsPathFor(baseDir);
+  const secret = "other-provider-api-key";
+  const original = {
+    providerInstances: {
+      other: {
+        driver: "acpRegistry",
+        displayName: "Other",
+        enabled: true,
+        config: { agentId: "other", source: "local", commandPath: "/bin/other" },
+        environment: [{ name: "API_KEY", value: secret, sensitive: true }],
+      },
+    },
+  };
+  writeJson(settingsPath, original);
+  fs.chmodSync(settingsPath, 0o644);
+  const before = fs.readFileSync(settingsPath, "utf8");
+  const port = await getClosedPort();
+  const env = minimalEnv(home);
+  const res = runNode(
+    SETUP_SCRIPT,
+    [
+      "--mode",
+      "file",
+      "--base-dir",
+      baseDir,
+      "--port",
+      String(port),
+      "--command-path",
+      STUB_COMMAND_PATH,
+    ],
+    env,
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const dir = path.dirname(settingsPath);
+  const backup = fs.readdirSync(dir).find((name) => name.startsWith("settings.json.bak-"));
+  assert.ok(backup);
+  assert.equal(fs.statSync(path.join(dir, backup)).mode & 0o777, 0o600);
+  assert.equal(fs.readFileSync(path.join(dir, backup), "utf8"), before);
+  assert.match(fs.readFileSync(path.join(dir, backup), "utf8"), new RegExp(secret));
+});
+
+test("file mode refuses symlinked settings.json", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const real = path.join(home, "real-settings.json");
+  writeJson(real, { providerInstances: {} });
+  const settingsPath = settingsPathFor(baseDir);
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  fs.symlinkSync(real, settingsPath);
+  const port = await getClosedPort();
+  const res = runNode(
+    SETUP_SCRIPT,
+    [
+      "--mode",
+      "file",
+      "--base-dir",
+      baseDir,
+      "--port",
+      String(port),
+      "--command-path",
+      STUB_COMMAND_PATH,
+    ],
+    minimalEnv(home),
+  );
+  assert.notEqual(res.status, 0);
+  assert.match(`${res.stderr}${res.stdout}`, /refusing non-regular settings file/i);
+});
+
 test("refuses to overwrite an incompatible or unrelated local acpRegistry instance", async (t) => {
   const home = makeTmp(t);
   const port = await getClosedPort();
@@ -3915,3 +3986,22 @@ test(
     assert.doesNotMatch(output, /final result is unconfirmed/);
   },
 );
+
+test("ensureStateDirectory preserves 0755 and rejects 0777", () => {
+  const dir755 = fs.mkdtempSync(path.join(os.tmpdir(), "p02-state-755-"));
+  const dir777 = fs.mkdtempSync(path.join(os.tmpdir(), "p02-state-777-"));
+  fs.chmodSync(dir755, 0o755);
+  fs.chmodSync(dir777, 0o777);
+  try {
+    accessibilityModule.ensureStateDirectory(dir755);
+    assert.equal(fs.statSync(dir755).mode & 0o777, 0o755);
+    assert.throws(
+      () => accessibilityModule.ensureStateDirectory(dir777),
+      /refusing group\/world-writable/,
+    );
+    assert.equal(fs.statSync(dir777).mode & 0o777, 0o777);
+  } finally {
+    fs.rmSync(dir755, { recursive: true, force: true });
+    fs.rmSync(dir777, { recursive: true, force: true });
+  }
+});

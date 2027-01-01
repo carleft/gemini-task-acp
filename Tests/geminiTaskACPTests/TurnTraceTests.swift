@@ -1,6 +1,21 @@
+import Darwin
 import Foundation
 
 final class TurnTraceTests {
+    private static func validTurnBeginJSONLine(turnId: String) -> String {
+        let payload: [String: Any] = [
+            "v": 1,
+            "type": "turn_begin",
+            "ts": "2020-01-01T00:00:00.000Z",
+            "elapsedMs": 0,
+            "turnId": turnId,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return text + "\n"
+    }
     func runAll() throws {
         try testDefaultOffCreatesZeroFiles()
         try testToggleFileActivationAndDynamicDeactivation()
@@ -95,9 +110,11 @@ final class TurnTraceTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let traces = root.appendingPathComponent("traces")
         try FileManager.default.createDirectory(at: traces, withIntermediateDirectories: true)
+        chmod(traces.path, 0o755)
         for index in 0..<22 {
-            let name = String(format: "20200101-000000-%03d-old%05d.jsonl", index, index)
-            try "old\n".write(to: traces.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            let name = String(format: "20200101-000000-%03d-%08x.jsonl", index, index + 0x1000)
+            let line = Self.validTurnBeginJSONLine(turnId: String(format: "%08x", index + 0x1000))
+            try line.write(to: traces.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
         try "keep-me\n".write(to: traces.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
         let tracer = TurnTrace(
@@ -108,20 +125,40 @@ final class TurnTraceTests {
             sessionId: "sess-perm",
             chatUUID: "c_perm",
             prompt: "perm",
-            turnId: "permturn",
+            turnId: "abcd1234",
         )
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let lastTrace = root.appendingPathComponent("last-trace.jsonl").path
         XCTAssertEqual(posixPermissions(lastTrace), 0o600)
-        let archives = archiveNames(in: traces.path)
-        XCTAssertTrue(archives.count <= 20, "archive pruning must keep at most 20 jsonl files, got \(archives.count)")
+        let tracesFD = open(traces.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        XCTAssertGreaterThan(tracesFD, 0)
+        defer { close(tracesFD) }
+        let archives = archiveNames(in: traces.path).filter { name in
+            TurnTrace.isManagedArchiveFile(dirFD: tracesFD, name: name)
+        }
+        XCTAssertEqual(archives.count, 20, "archive pruning must keep exactly 20 jsonl archives")
+        XCTAssertFalse(archives.contains(String(format: "20200101-000000-%03d-%08x.jsonl", 0, 0x1000)))
         XCTAssertTrue(FileManager.default.fileExists(atPath: traces.appendingPathComponent("notes.txt").path))
         if let newest = archives.last {
             XCTAssertEqual(posixPermissions(traces.appendingPathComponent(newest).path), 0o600)
         } else {
             XCTAssertTrue(false, "expected a current archive")
         }
-        XCTAssertEqual(posixPermissions(traces.path), 0o700)
+        XCTAssertEqual(posixPermissions(traces.path), 0o755, "pre-existing traces dir must keep its mode")
+        let freshRoot = try makeTempDir("trace-fresh-perm")
+        defer { try? FileManager.default.removeItem(at: freshRoot) }
+        let freshTracer = TurnTrace(
+            logDir: freshRoot.path,
+            env: ["GEMINI_TASK_ACP_TRACE_CONTENT": "true"]
+        )
+        freshTracer.begin(
+            sessionId: "sess-fresh",
+            chatUUID: "c_fresh",
+            prompt: "fresh",
+            turnId: "fresh01",
+        )
+        freshTracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
+        XCTAssertEqual(posixPermissions(freshRoot.appendingPathComponent("traces").path), 0o700)
     }
 
     func testSymlinkRefusalOnLastTrace() throws {
@@ -144,13 +181,10 @@ final class TurnTraceTests {
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let victimText = try String(contentsOf: victim, encoding: .utf8)
         XCTAssertEqual(victimText, "DO_NOT_OVERWRITE", "O_NOFOLLOW must refuse to write through last-trace.jsonl")
-        let archives = archiveNames(in: root.appendingPathComponent("traces").path)
-        XCTAssertEqual(archives.count, 1)
-        let archiveText = try String(
-            contentsOf: root.appendingPathComponent("traces").appendingPathComponent(archives[0]),
-            encoding: .utf8
-        )
-        XCTAssertTrue(archiveText.contains("\"type\":\"turn_begin\""), archiveText)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lastTrace.path))
+        var lst = stat()
+        XCTAssertEqual(lstat(lastTrace.path, &lst), 0)
+        XCTAssertEqual(lst.st_mode & S_IFMT, S_IFLNK)
     }
 
     func testObservationDedupAndChangeKinds() throws {

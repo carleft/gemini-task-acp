@@ -5,23 +5,6 @@ enum SessionClientKind: String, Codable, Equatable {
     case t3Delegated = "t3-delegated"
     case t3Main = "t3-main"
     case generic = "generic"
-
-    static let delegatedThreadPrefix = "thread:delegated-task:"
-
-    static func isDelegatedThreadID(_ threadId: String?) -> Bool {
-        guard let cleaned = RuntimeConfig.cleaned(threadId) else { return false }
-        return cleaned.hasPrefix(delegatedThreadPrefix)
-    }
-
-    static func classify(threadId: String?, adapterId: String) -> SessionClientKind {
-        if isDelegatedThreadID(threadId) {
-            return .t3Delegated
-        }
-        if adapterId == "t3" {
-            return .t3Main
-        }
-        return .generic
-    }
 }
 
 struct SessionRecord: Codable, Equatable {
@@ -38,11 +21,16 @@ struct SessionRecord: Codable, Equatable {
     var threadId: String? = nil
     var clientKind: SessionClientKind? = nil
     var closedAt: Double? = nil
-    var pendingDeleteAt: Double? = nil
-
-    var isDelegated: Bool {
-        clientKind == .t3Delegated || SessionClientKind.isDelegatedThreadID(threadId)
+    var pendingDeleteAt: Double? = nil {
+        didSet { if pendingDeleteAt != oldValue { pendingDeleteAll = nil } }
     }
+    var pendingDeleteAll: Bool?
+
+    var deleteAttempt: DeleteAttempt?
+    /// Blocks further submits on this session and alias-linked siblings until read-only DB clears it.
+    var unsettledTurn: UnsettledTurnMarker? = nil
+    var deletionBlocked: Bool { pendingDeleteAt != nil || deleteAttempt != nil }
+    var hasUnsettledTurn: Bool { unsettledTurn != nil }
 
     init(
         sessionId: String,
@@ -58,7 +46,8 @@ struct SessionRecord: Codable, Equatable {
         threadId: String? = nil,
         clientKind: SessionClientKind? = nil,
         closedAt: Double? = nil,
-        pendingDeleteAt: Double? = nil
+        pendingDeleteAt: Double? = nil,
+        deleteAttempt: DeleteAttempt? = nil
     ) {
         self.sessionId = sessionId
         self.chatUUID = chatUUID
@@ -74,6 +63,7 @@ struct SessionRecord: Codable, Equatable {
         self.clientKind = clientKind
         self.closedAt = closedAt
         self.pendingDeleteAt = pendingDeleteAt
+        self.deleteAttempt = deleteAttempt
     }
 
     init(from decoder: Decoder) throws {
@@ -90,13 +80,16 @@ struct SessionRecord: Codable, Equatable {
         threadId = RuntimeConfig.cleaned(try container.decodeIfPresent(String.self, forKey: .threadId))
         // Unknown clientKind values from newer builds decode as nil (legacy unmarked) instead of
         // failing the whole record.
-        if let rawClientKind = (try? container.decodeIfPresent(String.self, forKey: .clientKind)) ?? nil {
+        if let rawClientKind = try container.decodeIfPresent(String.self, forKey: .clientKind) {
             clientKind = SessionClientKind(rawValue: rawClientKind)
         } else {
             clientKind = nil
         }
         closedAt = try container.decodeIfPresent(Double.self, forKey: .closedAt)
         pendingDeleteAt = try container.decodeIfPresent(Double.self, forKey: .pendingDeleteAt)
+        pendingDeleteAll = try container.decodeIfPresent(Bool.self, forKey: .pendingDeleteAll)
+        deleteAttempt = try container.decodeIfPresent(DeleteAttempt.self, forKey: .deleteAttempt)
+        unsettledTurn = try container.decodeIfPresent(UnsettledTurnMarker.self, forKey: .unsettledTurn)
         var decodedTitle = try container.decode(String.self, forKey: .title)
         if decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let legacy = try container.decodeIfPresent(String.self, forKey: .lastSyncedTitle) {
@@ -123,7 +116,10 @@ struct SessionRecord: Codable, Equatable {
         try container.encodeIfPresent(RuntimeConfig.cleaned(threadId), forKey: .threadId)
         try container.encodeIfPresent(clientKind, forKey: .clientKind)
         try container.encodeIfPresent(closedAt, forKey: .closedAt)
+        try container.encodeIfPresent(deleteAttempt, forKey: .deleteAttempt)
         try container.encodeIfPresent(pendingDeleteAt, forKey: .pendingDeleteAt)
+        try container.encodeIfPresent(pendingDeleteAll, forKey: .pendingDeleteAll)
+        try container.encodeIfPresent(unsettledTurn, forKey: .unsettledTurn)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -141,12 +137,14 @@ struct SessionRecord: Codable, Equatable {
         case threadId
         case clientKind
         case closedAt
-        case pendingDeleteAt
+        case pendingDeleteAt, pendingDeleteAll, deleteAttempt
+        case unsettledTurn
     }
 }
 
 enum SessionStoreReadError: Error {
     case unreadable
+    case conflicted
 }
 
 enum SessionStoreWriteResult: Equatable {
@@ -160,6 +158,7 @@ enum SessionStoreWriteFailure: Equatable {
     case lockUnavailable
     case unreadable
     case saveFailed
+    case conflicted
 }
 
 /// Thread-safe `sessionId` map.
@@ -196,10 +195,12 @@ final class SessionStore {
     let directory: URL
     private let lock = NSLock()
     private var sessions: [String: SessionRecord] = [:]
+    private var sawRegistry = false
     private var lastLoadedState: DiskState?
     private var lastParseFailureFingerprint: FileFingerprint?
     private var lastReloadHadCorruptEntry = false
     private var preservedCorruptRawObjects: [Any] = []
+    private var conflictedSessionIDs: Set<String> = []
 
     private var sessionsURL: URL { directory.appendingPathComponent("sessions.json") }
     private var lockURL: URL { directory.appendingPathComponent("sessions.lock") }
@@ -213,6 +214,7 @@ final class SessionStore {
         lock.lock()
         defer { lock.unlock() }
         reloadIfChangedOnDiskLocked()
+        if conflictedSessionIDs.contains(sessionId) { return nil }
         return sessions[sessionId]
     }
 
@@ -222,6 +224,9 @@ final class SessionStore {
         defer { lock.unlock() }
         guard reloadFromDisk() else {
             throw SessionStoreReadError.unreadable
+        }
+        if conflictedSessionIDs.contains(sessionId) {
+            throw SessionStoreReadError.conflicted
         }
         return sessions[sessionId]
     }
@@ -278,7 +283,7 @@ final class SessionStore {
     func allFreshStrict() throws -> [SessionRecord] {
         lock.lock()
         defer { lock.unlock() }
-        guard reloadFromDisk(), !lastReloadHadCorruptEntry else {
+        guard reloadFromDisk(), lastLoadedState != nil, !lastReloadHadCorruptEntry, !(sawRegistry && lastLoadedState == .missing) else {
             throw SessionStoreReadError.unreadable
         }
         return sessions.values.sorted { lhs, rhs in
@@ -298,10 +303,22 @@ final class SessionStore {
         guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return .failed(.unreadable) }
+        if conflictedSessionIDs.contains(record.sessionId) {
+            return .failed(.conflicted)
+        }
         var incoming = record
         incoming.requestedModel = RuntimeConfig.cleaned(incoming.requestedModel)
         incoming.threadId = RuntimeConfig.cleaned(incoming.threadId)
         if let existing = sessions[record.sessionId] {
+            guard existing.deleteAttempt == nil else { return .failed(.conflicted) }
+            // Only conditional mutation may clear or replace unsettled evidence.
+            if let marker = existing.unsettledTurn {
+                guard incoming.chatUUID == existing.chatUUID,
+                      incoming.unsettledTurn == nil || incoming.unsettledTurn == marker else {
+                    return .failed(.conflicted)
+                }
+                incoming.unsettledTurn = marker
+            }
             let storedTitle = existing.title.trimmingCharacters(in: .whitespacesAndNewlines)
             if !storedTitle.isEmpty {
                 incoming.title = existing.title
@@ -323,15 +340,20 @@ final class SessionStore {
     }
 
     /// Explicit in-place update path, including title changes.
-    func mutate(_ sessionId: String, _ body: (inout SessionRecord) -> Void) -> SessionStoreWriteResult {
+    func mutate(_ sessionId: String, requireActive: Bool = false, _ body: (inout SessionRecord) -> Void) -> SessionStoreWriteResult {
         lock.lock()
         defer { lock.unlock() }
         guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return .failed(.unreadable) }
+        if conflictedSessionIDs.contains(sessionId) {
+            return .failed(.conflicted)
+        }
         guard let existing = sessions[sessionId] else { return .notFound }
+        guard !requireActive || !existing.deletionBlocked else { return .failed(.conflicted) }
         var record = existing
         body(&record)
+        guard existing.deleteAttempt == nil || record == existing else { return .failed(.conflicted) }
         guard record != existing else { return .unchanged }
         let snapshot = sessions
         sessions[sessionId] = record
@@ -342,13 +364,33 @@ final class SessionStore {
         return .written
     }
 
+    /// Compare the entire group under sessions.lock. No DB or AX work runs here.
+    func replaceGroup(_ expected: [SessionRecord], aliases: Set<String>, with replacements: [SessionRecord]) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let fd = acquireFileLock() else { return false }
+        defer { releaseFileLock(fd) }
+        guard reloadFromDisk(), lastLoadedState != nil, !lastReloadHadCorruptEntry, !expected.isEmpty,
+              SessionRecord.group(Array(sessions.values), id: expected[0].sessionId, aliases: aliases) == expected
+        else { return false }
+        let snapshot = sessions
+        for row in expected { sessions.removeValue(forKey: row.sessionId) }
+        for row in replacements { sessions[row.sessionId] = row }
+        guard saveLocked() else { sessions = snapshot; return false }
+        return true
+    }
+
     func remove(_ sessionId: String) -> SessionStoreWriteResult {
         lock.lock()
         defer { lock.unlock() }
         guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
         defer { releaseFileLock(fileLock) }
         guard reloadFromDisk() else { return .failed(.unreadable) }
-        guard sessions[sessionId] != nil else { return .notFound }
+        if conflictedSessionIDs.contains(sessionId) {
+            return .failed(.conflicted)
+        }
+        guard let row = sessions[sessionId] else { return .notFound }
+        guard row.deleteAttempt == nil else { return .failed(.conflicted) }
         let snapshot = sessions
         sessions.removeValue(forKey: sessionId)
         guard saveLocked() else {
@@ -367,7 +409,7 @@ final class SessionStore {
             return .present(FileFingerprint(stat: st))
         }
         let err = errno
-        if err == ENOENT || err == ENOTDIR {
+        if err == ENOENT {
             return .missing
         }
         return .error(err)
@@ -398,9 +440,10 @@ final class SessionStore {
         let fd = open(sessionsURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         if fd < 0 {
             let err = errno
-            if err == ENOENT || err == ENOTDIR {
+            if err == ENOENT {
                 sessions = [:]
                 preservedCorruptRawObjects = []
+                conflictedSessionIDs = []
                 lastLoadedState = .missing
                 lastParseFailureFingerprint = nil
                 lastReloadHadCorruptEntry = false
@@ -410,6 +453,7 @@ final class SessionStore {
         }
         defer { close(fd) }
 
+        sawRegistry = true
         var beforeStat = stat()
         guard fstat(fd, &beforeStat) == 0, (beforeStat.st_mode & S_IFMT) == S_IFREG else {
             return false
@@ -446,14 +490,29 @@ final class SessionStore {
         var preservedRaw: [Any] = []
         var hadCorruptEntry = false
         let decoder = JSONDecoder()
+        var idCounts: [String: Int] = [:]
         for object in array {
+            if let rawID = object["sessionId"] as? String {
+                idCounts[rawID, default: 0] += 1
+            }
+            if let recordData = try? JSONSerialization.data(withJSONObject: object),
+               let record = try? decoder.decode(SessionRecord.self, from: recordData) {
+                let rawID = object["sessionId"] as? String
+                if rawID != record.sessionId {
+                    idCounts[record.sessionId, default: 0] += 1
+                }
+            }
+        }
+        let conflicted = Set(idCounts.filter { $0.value > 1 }.map(\.key))
+        for object in array {
+            let rawID = object["sessionId"] as? String
             guard let recordData = try? JSONSerialization.data(withJSONObject: object),
                   let record = try? decoder.decode(SessionRecord.self, from: recordData) else {
                 hadCorruptEntry = true
                 preservedRaw.append(object)
                 continue
             }
-            if loaded[record.sessionId] != nil {
+            if conflicted.contains(record.sessionId) || (rawID.map { conflicted.contains($0) } ?? false) {
                 hadCorruptEntry = true
                 preservedRaw.append(object)
                 continue
@@ -461,6 +520,7 @@ final class SessionStore {
             loaded[record.sessionId] = record
         }
         sessions = loaded
+        conflictedSessionIDs = conflicted
         preservedCorruptRawObjects = preservedRaw
         lastReloadHadCorruptEntry = hadCorruptEntry
         lastParseFailureFingerprint = nil
@@ -469,30 +529,53 @@ final class SessionStore {
     }
 
     private func acquireFileLock() -> Int32? {
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        } catch {
-            StderrLog.write("failed to create session directory \(error)")
+        let dirPath = directory.path
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(
+            dirPath,
+            enforceLeafMode0700: false,
+            createMissing: true,
+            fchmodIfNeeded: false
+        ) else {
+            StderrLog.write("failed to open session directory securely errno=\(errno)")
             return nil
         }
-        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
-        guard fd >= 0 else {
-            StderrLog.write("failed to open sessions.lock errno=\(errno)")
+        let fd = openat(
+            dirFD,
+            "sessions.lock",
+            O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+            0o600
+        )
+        if fd < 0 {
+            let err = errno
+            close(dirFD)
+            StderrLog.write("failed to open sessions.lock errno=\(err)")
             return nil
         }
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            StderrLog.write("sessions.lock is not a regular file")
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else {
+            StderrLog.write("sessions.lock ownership or link check failed")
             close(fd)
+            close(dirFD)
             return nil
         }
-        _ = fchmod(fd, 0o600)
+        guard fchmod(fd, 0o600) == 0 else {
+            let err = errno
+            close(fd)
+            close(dirFD)
+            StderrLog.write("failed to chmod sessions.lock errno=\(err)")
+            return nil
+        }
         while flock(fd, LOCK_EX) != 0 {
             if errno == EINTR { continue }
             StderrLog.write("failed to lock sessions.lock errno=\(errno)")
             close(fd)
+            close(dirFD)
             return nil
         }
+        close(dirFD)
         return fd
     }
 
@@ -561,20 +644,18 @@ final class SessionStore {
             return false
         }
         lastParseFailureFingerprint = nil
+        sawRegistry = true
         lastLoadedState = gotStat ? .present(FileFingerprint(stat: writtenStat)) : nil
         return true
     }
 }
 
-extension DeleteOnClosePolicy {
-    func shouldDelete(record: SessionRecord) -> Bool {
-        switch self {
-        case .off:
-            return false
-        case .all:
-            return true
-        case .delegated:
-            return record.isDelegated
-        }
+extension SessionRecord {
+    static func group(_ rows: [SessionRecord], id: String, aliases: Set<String>) -> [SessionRecord] {
+        rows.filter {
+            $0.sessionId == id || ChatIDNormalizer.matchesAny($0.chatUUID, candidateIDs: aliases)
+                || ChatIDNormalizer.matchesAny($0.unsettledTurn?.chatUUID ?? "", candidateIDs: aliases)
+                || $0.deleteAttempt?.aliases.isDisjoint(with: aliases) == false
+        }.sorted { $0.sessionId < $1.sessionId }
     }
 }

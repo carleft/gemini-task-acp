@@ -58,7 +58,16 @@ final class ChatDecryptRowCache {
         return entry.row
     }
 
-    /// Keep the first non-empty alt / inline bytes / dimensions for a slot across row re-flushes.
+    func row(pk: Int64, opt: Int, expectedGeneration: UInt64) -> CachedDecodedRow? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard cachedStoreGeneration == expectedGeneration else { return nil }
+        guard let entry = cache[pk], entry.opt == opt else { return nil }
+        return entry.row
+    }
+
+    /// Keep first-seen non-empty alt/dimensions across row re-flushes, while allowing newer non-empty
+    /// inline bytes (e.g. a later Z_OPT completing a truncated header) to replace stale bytes.
     func preserveFirstSeenImageMetadata(
         pk: Int64,
         images: [DecodedGeneratedImage]
@@ -76,6 +85,10 @@ final class ChatDecryptRowCache {
         return images.map { image in
             guard let slot = image.slotKey, let earlier = previousBySlot[slot] else { return image }
             var merged = DecodedMediaSupport.mergeImageMetadata(earlier, image)
+            if let incomingData = image.data, !incomingData.isEmpty {
+                merged.data = incomingData
+                merged.mimeType = image.mimeType ?? merged.mimeType
+            }
             merged.url = image.url ?? merged.url
             merged.urlKey = image.urlKey ?? merged.urlKey
             merged.dedupKey = image.dedupKey
@@ -91,6 +104,20 @@ final class ChatDecryptRowCache {
     func store(_ row: CachedDecodedRow) {
         lock.lock()
         defer { lock.unlock() }
+        if cache[row.pk] == nil {
+            cacheOrder.append(row.pk)
+        }
+        cache[row.pk] = CachedDecryptEntry(opt: row.opt, row: row)
+        while cacheOrder.count > maxCachedRows {
+            let oldest = cacheOrder.removeFirst()
+            cache.removeValue(forKey: oldest)
+        }
+    }
+
+    func store(_ row: CachedDecodedRow, generation: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == cachedStoreGeneration else { return }
         if cache[row.pk] == nil {
             cacheOrder.append(row.pk)
         }

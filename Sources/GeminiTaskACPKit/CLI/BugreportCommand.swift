@@ -111,14 +111,7 @@ enum BugreportCommand {
             healthProvider: { driver.health() },
             decryptCheckProvider: { driver.checkDecrypt() },
             sessionCleanupProvider: {
-                GCChatsCommand.inspectReclaimable(sessions: sessions, chatExists: { chatUUID in
-                    guard let exists = try chatStore.withReader({ reader in
-                        try reader.chatExists(chatUUID: chatUUID)
-                    }) else {
-                        throw DriverError(message: "cannot open ChatInfo2.store read-only")
-                    }
-                    return exists
-                })
+                GCChatsCommand.inspectReclaimable(sessions: sessions, lookup: chatStore.binding)
             },
             environment: ProcessInfo.processInfo.environment,
             homeDirectory: NSHomeDirectory(),
@@ -408,7 +401,7 @@ enum BugreportCommand {
         let stateDir = BridgeLogStore.normalizedPath(RuntimeConfig.stateDirectory(environment: environment).path)
         let bugreportsDir = (stateDir as NSString).appendingPathComponent("bugreports")
         let leaf = outputDirectory ? bundleName : "\(bundleName).zip"
-        return ((bugreportsDir as NSString).appendingPathComponent(leaf), true)
+        return ((bugreportsDir as NSString).appendingPathComponent(leaf), false)
     }
 
     private static func utcStamp(_ date: Date) -> String {
@@ -484,7 +477,10 @@ enum BugreportCommand {
         defer { close(fd) }
 
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else { return nil }
         let fileSize = Int(st.st_size)
         if fileSize <= 0 { return "" }
 
@@ -537,7 +533,7 @@ enum BugreportCommand {
         homeDirectory: String,
         extraAliases: [String]
     ) -> [(name: String, text: String)] {
-        guard limit > 0,
+        guard limit > 0, !logDir.isEmpty,
               let parentFD = BridgeLogStore.openSecureDirectoryFD(logDir, enforceLeafMode0700: false, createMissing: false) else {
             return []
         }
@@ -567,12 +563,8 @@ enum BugreportCommand {
                     String(cString: cstr)
                 }
             }
-            guard name.hasSuffix(".log"), !name.hasPrefix(".") else { continue }
-            var st = stat()
-            if fstatat(turnsFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
-               (st.st_mode & S_IFMT) == S_IFREG {
-                names.append(name)
-            }
+            guard TurnLog.isManagedArchiveFile(dirFD: turnsFD, name: name) else { continue }
+            names.append(name)
         }
         names.sort()
         let selected = Array(names.suffix(limit))
@@ -608,8 +600,8 @@ enum BugreportCommand {
         defer { close(parentFD) }
 
         var existing = stat()
-        if fstatat(parentFD, baseName, &existing, AT_SYMLINK_NOFOLLOW) == 0,
-           (existing.st_mode & S_IFMT) != S_IFREG {
+        let existingStat = fstatat(parentFD, baseName, &existing, AT_SYMLINK_NOFOLLOW)
+        if existingStat == 0 || errno != ENOENT {
             return false
         }
 
@@ -670,7 +662,7 @@ enum BugreportCommand {
         close(dstFD)
         dstClosed = true
 
-        guard renameat(parentFD, tempName, parentFD, baseName) == 0 else {
+        guard SecureFileSupport.publishExclusive(dirFD: parentFD, tempName: tempName, targetName: baseName) else {
             _ = unlinkat(parentFD, tempName, 0)
             return false
         }

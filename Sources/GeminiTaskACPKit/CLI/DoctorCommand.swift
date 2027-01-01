@@ -53,14 +53,7 @@ enum DoctorCommand {
             arguments,
             healthProvider: { driver.health() },
             sessionCleanupProvider: {
-                GCChatsCommand.inspectReclaimable(sessions: sessions, chatExists: { chatUUID in
-                    guard let exists = try chatStore.withReader({ reader in
-                        try reader.chatExists(chatUUID: chatUUID)
-                    }) else {
-                        throw DriverError(message: "cannot open ChatInfo2.store read-only")
-                    }
-                    return exists
-                })
+                GCChatsCommand.inspectReclaimable(sessions: sessions, lookup: chatStore.binding)
             },
             colorEnabled: defaultColorEnabled(),
             locale: locale,

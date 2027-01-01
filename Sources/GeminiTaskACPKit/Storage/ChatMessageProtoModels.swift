@@ -241,6 +241,19 @@ struct DecodedChatMessage: Equatable {
     var toolCallsDisplayTruncated: Bool = false
     /// True when top-level field walking hit `maxTopLevelFields`; control-plane fields still scanned.
     var topLevelFieldsTruncated: Bool = false
+    /// Consent / completion control metadata was truncated past tree/block/nested limits.
+    var controlPlaneTruncated: Bool = false
+    /// A newer unparseable `f13`/`f24` block cleared prior action cards in wire order.
+    var unparsedConsentAfterLastCard: Bool = false
+    /// True when `f9` had malformed wire type, nested decode failure, truncation, conflicting branches, or invalid bool varints.
+    var deliveryStatusCorrupt: Bool = false
+    /// True when `f9` was present with an unknown oneof field number outside `{1, 2, 3}`.
+    var deliveryStatusUnknownBranch: Bool = false
+    /// True when `f41` had a non-varint wire type or contradictory non-zero values in the same row.
+    var abortReasonCorrupt: Bool = false
+    /// True when `f19.f1.f21` explicitly reported a missing/errored generated image (`has_error == true`).
+    /// Pending images (`is_pending == true`) do not set this flag.
+    var missingGeneratedImage: Bool = false
 
     var modelName: String {
         ModelNameNormalizer.normalize(
@@ -275,6 +288,7 @@ struct DecodedChatMessage: Equatable {
     }
 
     var pendingActionCard: DecodedActionCard? {
+        guard !controlPlaneTruncated else { return nil }
         guard !actionCards.isEmpty else { return nil }
         let blocked = latestGoalStatus == .blocked || activeToolConsentBlock
         guard blocked, !remyTaskComplete, !wasStopped else { return nil }
@@ -285,8 +299,24 @@ struct DecodedChatMessage: Equatable {
         thoughtLines.joined(separator: "\n")
     }
 
+    /// Preserved for existing unit assertions; prefer `hasKnownNonUserAbort` / `hasUnknownAbortReason`
+    /// and `resultEvidence` in Storage adjudication so unknown `f41` is never folded into failure.
     var hasNonUserAbort: Bool {
         abortReason != .unspecified && abortReason != .userStopped
+    }
+
+    var hasKnownNonUserAbort: Bool {
+        switch abortReason {
+        case .remoteToolSessionFailed, .responseFailed, .cancelledOnTeardown, .serverResponseAborted:
+            return true
+        case .unspecified, .userStopped, .unknown:
+            return false
+        }
+    }
+
+    var hasUnknownAbortReason: Bool {
+        if case .unknown = abortReason { return true }
+        return false
     }
 
     var hasDeliveryFailure: Bool {
@@ -307,7 +337,40 @@ struct DecodedChatMessage: Equatable {
         hasDeliveryFailure && deliveryFailureRetryable
     }
 
-    var completionSignal: DBCompletionSignal {
+    var resultEvidence: TurnResultEvidence {
+        let hasCorruptFailure = deliveryStatusCorrupt || abortReasonCorrupt
+        let hasUnknownControl = deliveryStatusUnknownBranch || hasUnknownAbortReason
+        let hasHardFailure = isNonRetryableDeliveryFailure || hasKnownNonUserAbort || latestGoalStatus == .failed
+        let hasRetryableFailure = isRetryableDeliveryFailure
+        let hasExplicitSuccess = remyTaskComplete || latestGoalStatus == .done
+        let hasUserStop = abortReason == .userStopped
+
+        if hasCorruptFailure || hasUnknownControl {
+            return .unknown
+        }
+        if hasUserStop && (hasHardFailure || hasRetryableFailure || hasExplicitSuccess) {
+            return .unknown
+        }
+        if hasHardFailure && hasExplicitSuccess {
+            return .unknown
+        }
+        if hasRetryableFailure && !hasKnownNonUserAbort && (hasExplicitSuccess || wasStopped) {
+            return .unknown
+        }
+        if hasHardFailure {
+            return .failed
+        }
+        if hasRetryableFailure {
+            return .retrying
+        }
+        if controlPlaneTruncated && !hasUserStop && !wasStopped && (completenessState == .complete || hasExplicitSuccess) {
+            return .unknown
+        }
+        return .none
+    }
+
+    /// Completion evidence before `resultEvidence` / `controlPlaneTruncated` presentation overrides.
+    var rawCompletionSignal: DBCompletionSignal {
         if wasStopped || abortReason == .userStopped {
             return .stopped
         }
@@ -327,6 +390,20 @@ struct DecodedChatMessage: Equatable {
             return .complete
         }
         return .unknown
+    }
+
+    var completionSignal: DBCompletionSignal {
+        let evidence = resultEvidence
+        if evidence == .failed || evidence == .unknown {
+            return .unknown
+        }
+        if evidence == .retrying {
+            return .streaming
+        }
+        if controlPlaneTruncated && !wasStopped && abortReason != .userStopped {
+            return .streaming
+        }
+        return rawCompletionSignal
     }
 
     var deliveryFailureMessage: String? {
@@ -356,6 +433,9 @@ struct ChatMessageDecodeLimits: Equatable {
     var maxTopLevelFields: Int = 65_536
     var maxDecodedRemyInstances: Int = 8_192
     var maxToolCalls: Int = DecodedMediaSupport.maxToolCallsPerRow
+    var maxDecodedTreeInstances: Int = 64
+    var maxBlocksPerTree: Int = 4_096
+    var maxNestedFields: Int = ChatMessageProtoWire.maxNestedFields
     var decodeF13Consent: Bool = RuntimeConfig.decodeF13Consent()
 
     static var `default`: ChatMessageDecodeLimits { ChatMessageDecodeLimits() }

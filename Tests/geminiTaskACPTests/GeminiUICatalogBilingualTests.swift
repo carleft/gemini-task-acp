@@ -12,6 +12,30 @@ final class GeminiUICatalogBilingualTests {
         testDeleteMenuItem()
         testCommandApprovalPromptPreservesLanguage()
         testFailedTurnErrorButtons()
+        testP04SingleScopeAllowAndCommandParsing()
+    }
+
+    private func testP04SingleScopeAllowAndCommandParsing() {
+        for label in ["Always allow", "Allow for this chat", "始终允许", "在此对话中允许", "Always allow ⌘↵"] {
+            XCTAssertFalse(GeminiUICatalog.isAllow(id: "", title: label, description: ""))
+            XCTAssertTrue(GeminiUICatalog.isExpandedScopeAllow(id: "", title: label, description: ""))
+            XCTAssertEqual(GeminiUICatalog.dialogCancelMatchPriority(id: "", title: label, description: "", help: ""), 0)
+            XCTAssertTrue(GeminiUICatalog.isForbiddenHostPositiveButton(title: label, description: ""))
+        }
+        for label in ["Allow", "Allow once", "允许", "允许一次"] {
+            XCTAssertTrue(GeminiUICatalog.isAllow(id: "", title: label, description: ""))
+        }
+        let hostile = GeminiUICatalog.parse("Run Command\nrm -rf /tmp/x\ncommand\necho alpha")
+        XCTAssertEqual(hostile?.target, "rm -rf /tmp/x\ncommand\necho alpha")
+        let hostile2 = GeminiUICatalog.parse("Run Command\nrm -rf /tmp/x\nCommand\necho alpha")
+        XCTAssertEqual(hostile2?.target, "rm -rf /tmp/x\nCommand\necho alpha")
+        let benign = GeminiUICatalog.parse("Run Command\nAllow the following command\nCommand\necho alpha")
+        XCTAssertEqual(benign?.target, "echo alpha")
+        let dbBacked = GeminiUICatalog.parse(
+            "Run Command\nwarn line\nCommand\necho alpha",
+            allowedPreLabelLines: ["warn line"]
+        )
+        XCTAssertEqual(dbBacked?.target, "echo alpha")
     }
 
     private func containsHan(_ text: String) -> Bool {

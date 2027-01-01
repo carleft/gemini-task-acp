@@ -2,19 +2,25 @@ import Foundation
 
 enum DeleteConversationOutcome: Equatable {
     case deleted
-    case alreadyDeleted
+    case resultUnknown
     case skipped
     case transientFailure(reason: String)
     case permanentFailure(reason: String)
 
     var isSuccess: Bool {
         switch self {
-        case .deleted, .alreadyDeleted:
+        case .deleted:
             return true
-        case .skipped, .transientFailure, .permanentFailure:
+        case .resultUnknown, .skipped, .transientFailure, .permanentFailure:
             return false
         }
     }
+}
+
+enum ImageExportBaseline: Equatable {
+    case unknown
+    case verifiedEmpty
+    case assistantPK(Int64)
 }
 
 protocol AgentDriver: AnyObject {
@@ -55,15 +61,7 @@ protocol AgentDriver: AnyObject {
     func stopSelectedConversation(chatUUID: String) -> Bool
     /// Drops per-conversation AX/baseline state once a session is closed.
     func releaseSession(chatUUID: String)
-    /// Deletes a conversation in Gemini.app and verifies removal from the read-only DB.
-    func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool
-    /// Detailed variant supporting batch restore deferral and under-lock re-verification.
-    func deleteConversationDetailed(
-        chatUUID: String,
-        timeout: TimeInterval,
-        deferRestore: Bool,
-        shouldProceed: (() -> Bool)?
-    ) -> DeleteConversationOutcome
+    func chatBinding(_ id: String) throws -> ChatBinding
     /// Restores any sidebar/focus state deferred across a batch of `deleteConversationDetailed` calls.
     func finishDeleteBatch()
     /// Copies a generated image out of Gemini.app through the AX `Copy image` action.
@@ -81,20 +79,27 @@ protocol AgentDriver: AnyObject {
         minConversationImageIndex: Int,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage?
-    /// Live Gemini AX can materialize URL-only generated images. Mocks default to false.
+    /// Only drivers with independent proof of image provenance may opt in.
     var supportsAXImageExport: Bool { get }
     /// DB address of one generated image. Mocks default to `nil`.
     func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress?
-    /// Generated-image count across assistant rows. Mocks default to `0`.
+    /// Generated-image count across assistant rows. An unavailable count is unknown.
     func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int?
-    /// Latest assistant `Z_PK` recorded as this turn's baseline. Mocks default to `nil`.
-    func turnBaselineAssistantPK(chatUUID: String) -> Int64?
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline
     /// Last AX image-export selection diagnostics for `image_export` logs.
     func lastImageExportLogFields() -> String
     /// Submit confirmation provenance from the most recent successful `submit`.
     func lastSubmitDiagnostics() -> SubmitDiagnostics?
     /// Metadata-only control-plane snapshot from the most recent submit failure path.
     func lastSubmitTimeoutSnapshot() -> SubmitTimeoutSnapshot?
+    /// Stop confirmation evidence from the most recent `stopConversation` call.
+    func lastStopEvidence() -> StopTurnEvidence?
+    /// DB user/assistant cursors after the latest submit on `chatUUID` (for unsettled-turn clearance).
+    func unsettledTurnBaseline(chatUUID: String) -> StopTurnBaseline?
+    /// Pinned ChatInfo2 store identity for isolation metadata.
+    func storeIdentity(forChatUUID: String) -> (UInt64, UInt64)?
+    /// Read-only: DB shows the turn described by `marker` reached a confirmed terminal state.
+    func confirmUnsettledTurnTerminal(chatUUID: String, marker: UnsettledTurnMarker) -> Bool
     /// Timeout-only read-only AX + DB snapshot for `no-user-row-timeout` diagnostics.
     func probeNoUserRowTimeoutState(chatUUID: String, shouldCancel: (() -> Bool)?) -> NoUserRowTimeoutSnapshot?
     /// Reports interactive Keychain access phases so the ACP client can tell the user why a turn is waiting.
@@ -105,6 +110,26 @@ extension AgentDriver {
     // Synthetic drivers have no foreground selection. The live driver checks AX under lock.
     func stopSelectedConversation(chatUUID: String) -> Bool {
         stopConversation(chatUUID: chatUUID)
+    }
+
+    func lastStopEvidence() -> StopTurnEvidence? {
+        nil
+    }
+
+    func unsettledTurnBaseline(chatUUID: String) -> StopTurnBaseline? {
+        _ = chatUUID
+        return nil
+    }
+
+    func storeIdentity(forChatUUID chatUUID: String) -> (UInt64, UInt64)? {
+        _ = chatUUID
+        return nil
+    }
+
+    func confirmUnsettledTurnTerminal(chatUUID: String, marker: UnsettledTurnMarker) -> Bool {
+        _ = chatUUID
+        _ = marker
+        return false
     }
 
     func geminiVersionInfo() -> GeminiAppVersionInfo? {
@@ -177,23 +202,7 @@ extension AgentDriver {
     func releaseSession(chatUUID: String) {
         _ = chatUUID
     }
-    func deleteConversation(chatUUID: String, timeout: TimeInterval) -> Bool {
-        _ = chatUUID
-        _ = timeout
-        return false
-    }
-    func deleteConversationDetailed(
-        chatUUID: String,
-        timeout: TimeInterval,
-        deferRestore: Bool,
-        shouldProceed: (() -> Bool)?
-    ) -> DeleteConversationOutcome {
-        _ = deferRestore
-        if shouldProceed?() == false {
-            return .skipped
-        }
-        return deleteConversation(chatUUID: chatUUID, timeout: timeout) ? .deleted : .transientFailure(reason: "delete_failed")
-    }
+    func chatBinding(_ id: String) throws -> ChatBinding { throw BindingError.unavailable }
     func finishDeleteBatch() {}
     func exportGeneratedImage(
         chatUUID: String,
@@ -215,14 +224,8 @@ extension AgentDriver {
         minConversationImageIndex: Int,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
-        _ = address
-        _ = minConversationImageIndex
-        return exportGeneratedImage(
-            chatUUID: chatUUID,
-            image: image,
-            excludedCardIdentifiers: excludedCardIdentifiers,
-            shouldCancel: shouldCancel
-        )
+        // Never discard the address by delegating to the unscoped overload.
+        nil
     }
     func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
         _ = chatUUID
@@ -233,11 +236,10 @@ extension AgentDriver {
     func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
         _ = chatUUID
         _ = upToInclusivePK
-        return 0
-    }
-    func turnBaselineAssistantPK(chatUUID: String) -> Int64? {
-        _ = chatUUID
         return nil
+    }
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        .unknown
     }
     func lastImageExportLogFields() -> String { "" }
     func lastSubmitDiagnostics() -> SubmitDiagnostics? { nil }

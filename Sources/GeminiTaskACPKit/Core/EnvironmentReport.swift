@@ -725,19 +725,22 @@ struct SessionCleanupReport: Equatable {
     var unverifiedDelegatedChats: Int = 0
     var dbReadable: Bool = true
     var minAgeSeconds: Int
+    var registryReadable = true
 
     var reclaimableTotal: Int {
         reclaimableEmptyShells + staleRegistryCount + reclaimableDelegatedChats
     }
 
     var status: String {
-        if !dbReadable && unverifiedDelegatedChats > 0 { return "WARN" }
+        if !registryReadable { return "WARN" }
+        if unverifiedDelegatedChats > 0 { return "WARN" }
         return reclaimableTotal > 0 ? "INFO" : "PASS"
     }
 
     func jsonObject() -> [String: Any] {
         [
             "totalSessions": totalSessions,
+            "registryReadable": registryReadable,
             "reclaimableEmptyShells": reclaimableEmptyShells,
             "staleRegistryCount": staleRegistryCount,
             "reclaimableDelegatedChats": reclaimableDelegatedChats,
@@ -749,7 +752,13 @@ struct SessionCleanupReport: Equatable {
     }
 
     func text(locale: AppLocale = L10n.current) -> String {
-        L10n.doctorSessionCleanupText(
+        guard registryReadable else { return L10n.pick(locale, en: "Session registry unreadable", zh: "会话记录不可读") }
+        if dbReadable && unverifiedDelegatedChats > 0 {
+            return L10n.pick(locale,
+                en: "Chat ownership or deletion result unresolved (\(unverifiedDelegatedChats)). Records retained.",
+                zh: "有 \(unverifiedDelegatedChats) 个聊天归属或删除结果未确认，已保留记录。")
+        }
+        return L10n.doctorSessionCleanupText(
             productName: Product.name,
             totalSessions: totalSessions,
             reclaimableEmptyShells: reclaimableEmptyShells,

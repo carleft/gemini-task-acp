@@ -3,6 +3,7 @@ import Foundation
 
 final class SetupConfigAndDoctorTests {
     func runAll() throws {
+        try testUnitTestSandboxIsolationDefaults()
         try testUserConfigHermeticAndPermissions()
         try testUserConfigValidationAndCorruptHandling()
         try testUserConfigPrecedenceWiring()
@@ -380,5 +381,42 @@ final class SetupConfigAndDoctorTests {
 
     private func testCLIHelpCommandExtraArgument() {
         XCTAssertEqual(GeminiTaskACPCLI.run(arguments: ["help", "doctor"]), 2)
+    }
+
+    private func testUnitTestSandboxIsolationDefaults() throws {
+        let env = ProcessInfo.processInfo.environment
+        let stateDir = env["GEMINI_TASK_ACP_STATE_DIR"] ?? ""
+        XCTAssertFalse(stateDir.isEmpty)
+        XCTAssertTrue(stateDir.contains("gemini-task-acp-unit"), "expected unit test sandbox state dir, got \(stateDir)")
+        for key in env.keys where key.hasPrefix("T3CODE_") {
+            XCTFail("unexpected \(key) in unit test environment")
+        }
+
+        let canonicalState = PathCanonicalizer.canonical(stateDir)
+        let canonicalRoot = PathCanonicalizer.canonical((canonicalState as NSString).deletingLastPathComponent)
+        let canonicalRootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        let canonicalStatePrefix = canonicalState.hasSuffix("/") ? canonicalState : canonicalState + "/"
+        let home = NSHomeDirectory()
+        XCTAssertEqual(PathCanonicalizer.canonical(home),
+                       PathCanonicalizer.canonical((canonicalRoot as NSString).appendingPathComponent("home")))
+        XCTAssertTrue(PathCanonicalizer.canonical(RuntimeConfig.stateDirectory().path).hasPrefix(canonicalRootPrefix))
+        XCTAssertFalse(RuntimeConfig.autoWakeDisplay())
+        XCTAssertFalse(RuntimeConfig.keychainInteractionAllowed())
+        XCTAssertNil(TurnTrace.activationTrigger(logDir: stateDir, env: env))
+
+        let accountPath = AccountResolver.accountConfigPath(home: home, environment: env)
+        let chatPath = AccountResolver.resolveStore(environment: env).path
+        XCTAssertTrue(PathCanonicalizer.canonical(accountPath).hasPrefix(canonicalRootPrefix))
+        XCTAssertTrue(PathCanonicalizer.canonical(chatPath).hasPrefix(canonicalRootPrefix))
+
+        if let plistOverride = RuntimeConfig.first(["GEMINI_TASK_ACP_PLIST"], environment: env)?.value {
+            XCTAssertTrue(PathCanonicalizer.canonical(plistOverride).hasPrefix(canonicalRootPrefix))
+        }
+
+        XCTAssertTrue(PathCanonicalizer.canonical(DocumentArtifactStore.defaultDirectory).hasPrefix(canonicalStatePrefix))
+        XCTAssertTrue(PathCanonicalizer.canonical(GeneratedImageMediaStore.defaultDirectory).hasPrefix(canonicalStatePrefix))
+        XCTAssertNil(env["GEMINI_TASK_ACP_LOG"])
+        XCTAssertNil(env["GEMINI_TASK_ACP_LOG_DIR"])
+        XCTAssertNil(env["GEMINI_TASK_ACP_TRACE_DIR"])
     }
 }

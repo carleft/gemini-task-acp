@@ -16,6 +16,7 @@ final class BridgeLogTests {
         try testSessionStoreRejectsSymlinkLockAndPreservesCorruptWithoutSpam()
         try testSessionStoreConcurrentReadWriteConsistency()
         try testSessionStoreWriteResultsAndRollbackOnSaveFailure()
+        try testSessionStoreDuplicateSessionIdIsolation()
         try testAcpSessionNewFailsWhenSessionsUnreadable()
         try testAcpSetTitleFailsWhenSessionLockUnavailable()
         try testPostSubmitPersistenceFailureSurfacesMaybeSent()
@@ -60,7 +61,7 @@ final class BridgeLogTests {
                 "GEMINI_TASK_ACP_LOG": "/tmp/other/last-turn.log",
                 "GEMINI_TASK_ACP_STATE_DIR": "/tmp/state",
             ]),
-            "/private/tmp/other/bridge.log"
+            "/private/tmp/state/bridge.log"
         )
         XCTAssertEqual(
             BridgeLogStore.resolvedPath(environment: [
@@ -512,6 +513,59 @@ final class BridgeLogTests {
         XCTAssertEqual(store.get("sess_roll")?.title, "T1")
     }
 
+    func testSessionStoreDuplicateSessionIdIsolation() throws {
+        let root = try makeTempDir("sessionstore-dup")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionsPath = root.appendingPathComponent("sessions.json")
+        let json = """
+        [
+          {"sessionId":"sess_ok","chatUUID":"c_ok","cwd":"/tmp","model":"Neon","title":"OK","createdAt":1,"updatedAt":1,"turnCount":1},
+          {"sessionId":"sess_dup","chatUUID":"c_A","cwd":"/tmp","model":"Neon","title":"A","createdAt":1,"updatedAt":1,"turnCount":1},
+          {"sessionId":"sess_dup","chatUUID":"c_B","cwd":"/tmp","model":"Neon","title":"B","createdAt":2,"updatedAt":2,"turnCount":1}
+        ]
+        """
+        try json.write(to: sessionsPath, atomically: true, encoding: .utf8)
+        let store = SessionStore(directory: root, environment: [:])
+        XCTAssertNil(store.get("sess_dup"))
+        XCTAssertEqual(store.get("sess_ok")?.chatUUID, "c_ok")
+        do {
+            _ = try store.getFresh("sess_dup")
+            XCTFail("expected conflicted read")
+        } catch SessionStoreReadError.conflicted {
+        } catch {
+            XCTFail("expected conflicted, got \(error)")
+        }
+        let now = Date().timeIntervalSince1970
+        XCTAssertEqual(
+            store.upsert(SessionRecord(
+                sessionId: "sess_dup",
+                chatUUID: "c_new",
+                cwd: "/tmp",
+                model: "Neon",
+                title: "N",
+                createdAt: now,
+                updatedAt: now,
+                turnCount: 1
+            )),
+            .failed(.conflicted)
+        )
+        XCTAssertEqual(store.mutate("sess_dup") { $0.title = "X" }, .failed(.conflicted))
+        XCTAssertEqual(store.remove("sess_dup"), .failed(.conflicted))
+        do {
+            _ = try store.allFreshStrict()
+            XCTFail("expected unreadable strict load")
+        } catch SessionStoreReadError.unreadable {
+        } catch {
+            XCTFail("expected unreadable, got \(error)")
+        }
+        XCTAssertEqual(store.mutate("sess_ok") { $0.title = "Still OK" }, .written)
+        XCTAssertEqual(store.get("sess_ok")?.title, "Still OK")
+        let disk = try String(contentsOf: sessionsPath, encoding: .utf8)
+        XCTAssertTrue(disk.contains("sess_dup"))
+        XCTAssertTrue(disk.contains("c_A"))
+        XCTAssertTrue(disk.contains("c_B"))
+    }
+
     func testAcpSessionNewFailsWhenSessionsUnreadable() throws {
         let root = try makeTempDir("session-new-corrupt")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -670,7 +724,9 @@ final class BridgeLogTests {
         XCTAssertEqual(errData?["maybeSent"] as? Bool, true)
         XCTAssertEqual(driver.submitCount, 1)
         XCTAssertEqual(store.get("sess_maybe")?.chatUUID, "")
-        try waitUntilSessionTurnLeaseFree(directory: store.directory, sessionId: "sess_maybe", timeout: 5)
+        guard case .busy = SessionTurnLease.tryAcquire(directory: store.directory, sessionId: "sess_maybe") else {
+            XCTFail("memory-only isolation must hold lease"); return
+        }
 
         try restoreBrokenSessionsJSON(store: store, record: baseRecord)
         driver.breakPersistenceOnSubmit = false
@@ -723,33 +779,19 @@ final class BridgeLogTests {
         XCTAssertNotNil(close2)
         XCTAssertNil(close2?["error"])
 
-        let host = TrackingTurnHost()
-        let turnLog = TurnLog()
-        let coordinator = TurnSubmissionCoordinator(
-            driver: driver,
-            sessions: store,
-            turnLog: turnLog,
-            recorder: TurnTraceRecorder(turnLog: turnLog)
-        )
+        try waitUntilSessionTurnLeaseFree(directory: store.directory, sessionId: "sess_maybe", timeout: 5)
+        XCTAssertNotNil(store.get("sess_maybe")?.unsettledTurn)
+        driver.lateTerminal = true
+        server.handle(["id": 12, "method": "session/prompt",
+                       "params": ["sessionId": "sess_maybe", "prompt": [["type": "text", "text": "reuse-uuid"]]]])
+        let resumed = transport.waitForResponse(id: 12, timeout: 5)
+        XCTAssertNotNil(resumed?["result"])
+        XCTAssertNil(store.get("sess_maybe")?.unsettledTurn)
         guard let recovered = store.get("sess_maybe") else {
             XCTFail("expected session after close recovery")
             return
         }
-        let followUp = coordinator.submit(
-            host: host,
-            record: recovered,
-            text: "reuse-uuid",
-            control: TurnControl(),
-            adapter: GenericClientAdapter(),
-            attachments: [],
-            unhandledPromptBlocks: [],
-            environment: [:]
-        )
-        guard case .submitted(let submitted) = followUp else {
-            XCTFail("expected submit after close recovery, got \(followUp)")
-            return
-        }
-        XCTAssertEqual(submitted.chatUUID, driver.boundChatUUID)
+        XCTAssertEqual(recovered.chatUUID, driver.boundChatUUID)
         XCTAssertEqual(driver.submitCount, 2)
         XCTAssertEqual(driver.submittedExistingUUIDs.last, driver.boundChatUUID)
     }
@@ -831,6 +873,10 @@ private final class MaybeSentFullServerDriver: AgentDriver {
     let boundChatUUID = "chat-bound-after-send"
     var submitCount = 0
     var submittedExistingUUIDs: [String] = []
+    var lateTerminal = false
+    func confirmUnsettledTurnTerminal(chatUUID: String, marker: UnsettledTurnMarker) -> Bool {
+        lateTerminal && chatUUID == boundChatUUID && marker.chatUUID == boundChatUUID
+    }
     var breakPersistenceOnSubmit = true
     private var observationCalls = 0
 
@@ -866,10 +912,10 @@ private final class MaybeSentFullServerDriver: AgentDriver {
     }
     func observation(chatUUID: String) -> TurnObservation {
         observationCalls += 1
-        let text = "ok-\(observationCalls)"
+        let text = "ok"
         return TurnObservation(
             markdown: text,
-            stopVisible: true,
+            stopVisible: false,
             byteSize: text.utf8.count,
             replyFromDB: true,
             dbCompletion: .complete

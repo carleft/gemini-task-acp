@@ -42,6 +42,27 @@ enum RemyGoalStatus: Equatable {
     }
 }
 
+/// Metadata-only DB observation labels surfaced to ACP isolation wiring (never includes body text).
+enum TurnDBDiagnostics {
+    static let storeIdentityMismatch = "store-identity-mismatch"
+    static let ambiguousUserRow = "ambiguous-user-row"
+}
+
+/// Pinned `ChatInfo2.store` identity for a single turn read batch (P0.6§3 / R4).
+struct TurnStoreReadPin: Equatable {
+    var generation: UInt64?
+    var device: UInt64 = 0
+    var inode: UInt64 = 0
+
+    func accepts(actualGeneration: UInt64, device: UInt64, inode: UInt64) -> Bool {
+        if let generation, generation != actualGeneration { return false }
+        if self.device != 0 || self.inode != 0 {
+            guard self.device == device, self.inode == inode else { return false }
+        }
+        return true
+    }
+}
+
 enum DBCompletionSignal: String, Equatable {
     case unknown
     case streaming
@@ -49,6 +70,23 @@ enum DBCompletionSignal: String, Equatable {
     case stopped
 
     var label: String { rawValue }
+}
+
+/// Content-independent turn execution result evidence derived from decrypted DB rows.
+enum TurnResultEvidence: Equatable, Sendable {
+    case none
+    case retrying
+    case failed
+    case unknown
+
+    var label: String {
+        switch self {
+        case .none: return "none"
+        case .retrying: return "retrying"
+        case .failed: return "failed"
+        case .unknown: return "unknown"
+        }
+    }
 }
 
 enum KeychainInteractionPhase: Equatable {
@@ -91,6 +129,9 @@ struct TurnObservation: Equatable {
     var hasTaskArtifacts: Bool = false
     var rowCount: Int = 0
     var latestRowPK: Int64? = nil
+    /// Source row PK that originated `pendingActionCard` / `approval`, kept distinct from
+    /// `latestRowPK` when an incomplete trailing row inherits an older card (P1-4).
+    var approvalSourceRowPK: Int64? = nil
     /// Compact `field:value` list of top-level protobuf varints. Never includes reply text.
     var unknownVarints: String? = nil
     /// Count of thought `f21` blocks from the decrypted chat row.
@@ -112,6 +153,12 @@ struct TurnObservation: Equatable {
     var documentArtifacts: [DecodedDocumentArtifact] = []
     var webSources: [DecodedWebSource] = []
     var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
+    var controlPlaneTruncated: Bool = false
+    /// Content-independent execution result evidence (`none`, `retrying`, `failed`, `unknown`).
+    var resultEvidence: TurnResultEvidence = .none
+    /// True when `f19.f1.f21` explicitly reports an errored/missing generated image (`has_error == true`).
+    /// Pending generation (`is_pending == true`) does not set this flag.
+    var missingGeneratedImage: Bool = false
 
     /// True only when this sample comes from a fresh decrypted assistant DB row
     /// rather than a held snapshot, transient error, or hard failure.
@@ -182,8 +229,37 @@ public struct ExportedGeneratedImage: Equatable, Sendable {
     }
 }
 
+/// Result of one AX stop attempt for the current turn (for logs and P0.6§6 isolation).
+enum StopConversationOutcome: String, Equatable, Sendable {
+    case confirmedTerminal
+    case skippedAlreadyTerminal
+    case skippedNoEligibleUserRow
+    case skippedNotSelected
+    case skippedNoStopButton
+    case skippedNewTurnStarted
+    case axPressedUnconfirmed
+    case axPressFailed
+    case notAttempted
+}
+
+struct StopTurnEvidence: Equatable, Sendable {
+    var outcome: StopConversationOutcome
+    /// DB shows this turn reached a terminal assistant row (not merely AX success).
+    var stopConfirmed: Bool
+    var axPressed: Bool
+
+    init(outcome: StopConversationOutcome, stopConfirmed: Bool, axPressed: Bool) {
+        self.outcome = outcome
+        self.stopConfirmed = stopConfirmed
+        self.axPressed = axPressed
+    }
+
+    static let notAttempted = StopTurnEvidence(outcome: .notAttempted, stopConfirmed: false, axPressed: false)
+}
+
 enum SubmitFailureStage: String, Equatable, Sendable {
     case axLockFailed
+    case dbBaselineArmFailed
     case dbSnapshotFailed
     case newChatTransitionFailed
     case sidebarChatNotFound

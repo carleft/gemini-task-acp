@@ -349,9 +349,15 @@ Setting `AXValue` on the sidebar bar is a write. A read-only probe should only *
 
 Conversation buttons (`AXButton`, `AXIdentifier = sidebar.conversation.<ZCHATUUID>`) advertise `AXShowMenu` and `AXPress`. There is no persistent `...` overflow button on the conversation row in the live tree; `AXShowMenu` is the overflow path.
 
-**Temporary Chat boundary (live verified on `1.159.4.1815`):** Task mode has no Temporary Chat entry point; entering Temporary Chat from Chat mode removes `chat-input-mode-toggle` and disables `View → Switch to Task` (`AXEnabled=false`). Cleanup therefore relies on explicit `gc-chats --apply` sweeps rather than Temporary Chat: by default (`GEMINI_TASK_ACP_DELETE_ON_CLOSE=off`), `session/close` marks non-empty delegated records with `closedAt` (zero AX, zero focus steal) so `gc-chats` reclaims them immediately; opt-in `delegated` / `all` enables automatic AX deletion on `session/close` (falling back to `closedAt` if deletion fails or exceeds budget).
+**Temporary Chat boundary (live verified on `1.159.4.1815`):** Task mode has no Temporary Chat entry point; entering Temporary Chat from Chat mode removes `chat-input-mode-toggle` and disables `View → Switch to Task` (`AXEnabled=false`). Cleanup therefore relies on explicit `gc-chats --apply` sweeps rather than Temporary Chat: by default (`GEMINI_TASK_ACP_DELETE_ON_CLOSE=off`), `session/close` marks non-empty delegated records with `closedAt` (zero AX, zero focus steal) so default-age `gc-chats` can reclaim them immediately; opt-in `delegated` / `all` enables automatic AX deletion on `session/close` (falling back to `closedAt` if deletion fails or exceeds budget).
 
-**Verified AX deletion flow (`1.159.4.1815`):**
+**Current safety requirements**. Pin the original application, main window and unique visible sidebar row. Deletion may use the pinned window’s sidebar toggle and scroll controls. It skips application-wide menu toggles and search because those can affect another window. A partial scan or any pre-existing menu or sheet blocks ShowMenu. Try in the background first. Activation requires a settled request and a clean new baseline. Only a unique new menu parented to that row and a unique new confirmation sheet parented to that window can authorize the corresponding enabled action. Recheck controls, DB ownership, registry and budget before each press. Other windows and root menus can veto but cannot authorize. The stricter ownership requirements still need live validation.
+
+- The row suffix must match the local UUID (with or without `c_`). Robin aliases can reveal a conflict but cannot authorize a press. Each parent hop must agree with the original window. An intervening window, application, or competing conversation button stops the attempt.
+- Scan attached `AXSheets` even when absent from `AXChildren`, deduplicating by AX identity. Within the polling deadline, an owned menu or titled sheet may wait for its action to appear or become enabled. Replacing that container invalidates the attempt. Every nonempty action label must agree with the localized action and its identifier. Empty labels alone never authorize a press.
+- Viewport and sidebar scroll checks run once in preflight. After the application scan, registry checks, and trusted re-read of the chosen control, a pin pass re-checks only the fixed row/window references and parent chains without another sidebar traversal. `AXStringRead` treats `cannotComplete` and malformed values as faults for menu items, confirm buttons, and conflicting sidebar rows; empty/absent values stay distinct from faults. After DB and registry checks, repeat the UI snapshot before each press. Both submit and deletion can dismiss a unique original-window orphan only with `AXCancel` on the sheet and cross-check that no matching sheet remains in `AXChildren`. They stop if dismissal cannot be verified. Scroll and sidebar restoration use the original window and skip writes after a main-window change.
+
+**Historical AX observations (`1.159.4.1815`):**
 
 1. **Locate row:** `AXButton` with `AXIdentifier = sidebar.conversation.<ZCHATUUID>` (via `findConversation`).
 2. **Activate & open menu:** Activate `Gemini.app` inside `FocusGuard` / `preservingFocus`, then perform `AXShowMenu` asynchronously on the row button. On `1.159.4.1815`, `AXShowMenu` returns `kAXErrorCannotComplete` (`-25204`) even when the context menu opens normally—never treat `-25204` alone as failure; poll `AXApplication` for a visible `AXMenu`.
@@ -486,6 +492,10 @@ Chinese response-action copy changed in this build: `复制回复` → `复制�
 ### 6.1 Approval and confirmation cards
 
 > **Detection vs actuation (DB-first):** Consent detection and structured card payload come **100% from `ChatInfo2.store`** (`f19.f1.f24` `action_card_content` + `f31.f5.f1 = 2` `goal = blocked` + `!remyTaskComplete` + `!wasStopped`). AX is used **only as a pure-background click actuator** after the user decides — matching localized and shortcut-suffixed button labels (e.g. `Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`) in addition to the base labels and `tab_stop_*` identifiers below.
+
+**ACP single-scope enforcement:** `Allow for this chat` / `Always allow` / `在此对话中允许` / `始终允许` are classified as `expandedScopeAllowLabels`. They are never clicked for ACP `allow-once`, and Deny / defensive Cancel never match them. Cards that expose only expanded-scope allow plus Cancel fail closed with `expanded-scope-allow-blocked` (zero presses) while Deny still works.
+
+**Run Command parsing:** English `Run Command` cards require an exact section line `Command` (case-sensitive); Chinese `运行命令` cards require exact `命令`. Unknown pre-label command lines are kept in the parsed target (fail closed). Secondary folder sheets are matched to the DB folder target before Allow/Deny is pressed (at most one press per dialog).
 
 | Key | English | 简体中文 | Kind | Allow | Deny |
 | --- | --- | --- | --- | --- | --- |
@@ -672,19 +682,26 @@ Live 1.159.4 generated-image chrome. Identifiers and action names only; no promp
 
 The card exposes 9 custom actions in total; the remaining names follow the same `Name:…\nTarget:0x0\nSelector:(null)` pattern. Chinese UI uses `复制图片` for the copy action.
 
-#### DB-addressed localization strategy
+#### DB-addressed localization strategy (target verification contract)
 
 Image cards are located deterministically from the database, never guessed from screen coordinates:
 
 1. **Compute `DBImageAddress` from `ChatInfo2.store`:** `chatUUID`, `assistantTurnOrdinal`, `imageIndexInMessage`, `conversationImageIndex`, and `totalConversationImages`.
-2. **Verify active chat in sidebar:** confirm `sidebar.conversation.<chatUUID>` is selected before touching any card in the content pane.
+2. **Verify baseline and active chat:** distinguish proven-empty history, valid DB cursor, and unknown baseline (only proven-empty allows starting at `0`; missing baseline or address performs **zero AX** and delivers zero historical images). Confirm `sidebar.conversation.<chatUUID>` is selected before touching any card in the content pane.
 3. **Scope to the chat `AXScrollArea` in pure AX tree order:** collect `tab_stop_rich_image_card_*` (fallback `rich_image_card_*`) strictly in AX tree traversal order. **Never** sort or filter by `AXButton.frame.maxY` because off-screen virtualized buttons collapse to `(0, 1080, 0, 0)`.
-4. **Fail closed if AX lags DB:** if the AX card count has not caught up to the DB total (`totalConversationImages` / target index), abort and defer instead of copying the wrong image.
-5. **Pure-background actuation:** use AX strictly to invoke `Name:Copy image` on the resolved card while Gemini.app stays in the background.
+4. **Require full structural agreement (fail closed, no global-index fallback):** assistant row count, target-row image count, in-row index, global image count, and global index must all agree (rejecting cases such as two single-image rows shifting from A to B). Do not fall back to a global conversation index when row alignment fails.
+5. **Re-verify before actuation:** re-check main window, current chat, unique card, and action under lock and immediately before copying. On Live, actuation stops **before** `Copy image` (see below).
 
-#### Background copy (no activation)
+#### Background copy (historical `1.159.4.1815` probe; currently **disabled on Live**)
 
-Measured live with a zero-activation probe while another app stayed frontmost; Gemini.app never became frontmost during or after the copy:
+> **Current Live status (P0.7, [decisions.md §16](decisions.md)):** Live `Copy image` is **disabled before `Copy`** (enforced across `supportsAXImageExport`, both `exportGeneratedImage` overloads, and the final copy entry point—not just the flag). `NSPasteboard.general` `changeCount + 1`, decodable bytes, dimensions, appearance timing, and `AXUIElementPerformAction == .success` alone or combined cannot rule out another app copying a different same-size image once. Current `ChatInfo2.store` (`f19.f2` / `f19.f21`) and local caches expose no independent digest or ownership token binding clipboard bytes to the requested image. No marker-overwrite heuristics, frontmost-app checks, spoofable UTI names, repeat copy retries, or longer waits are used as substitutes.
+>
+> - **Retained Live outputs:** only independently verifiable current-turn DB inline images (historically `0` observed in the 102-row snapshot) and safe `https://` URL fallback (`markdown_url`, validated via `validatedHTTPURL`).
+> - **Link auth & missing output:** downgraded `https://` links may require a signed-in Google/Gemini session or RPC (`JANElementsImageLoader`/`ELMNImageLoader` or `DownloadGeneratedImage`), so ACP clients (e.g. T3 `<img>`) may fail to open them directly. Non-`https://` URLs (such as `http://googleusercontent.com/image_generation_content/...`) or missing URLs are undeliverable and must be reported explicitly as missing (handed off to P0.8) instead of returning an empty success, while preserving previously verified body text and media. Non-image DB artifacts (`f19.f1.f61`/`f62`+`f38`, `f19.f1.f52`, `f22`/`f21.f7.f3.f6`, `f31.f1`) are unaffected.
+> - **Single-press / finishing rules (for verifiable paths & test doubles):** do not retry after AX error or pending; `.failed`/`.stopped` finishing paths must not issue new copies or deferred retries; explicit allow-new-AX gating and deadlines apply across immediate and deferred paths; unverified bytes never enter the dedup cache, presenter, or media directory.
+> - **Re-enabling & live status:** re-enabling Live original-image copying requires independent evidence tying copied bytes to the requested DB image. P0.7 behavior, concurrent clipboard contention, original-image capability, and newer UI versions are **unverified on live `Gemini.app` (`未实测`)**.
+
+**Historical read-only probe measurements (`Gemini.app 1.159.4.1815`):** Measured live with a zero-activation probe while another app stayed frontmost; Gemini.app never became frontmost during or after the copy:
 
 | Observation | Result |
 | --- | --- |
@@ -693,7 +710,7 @@ Measured live with a zero-activation probe while another app stayed frontmost; G
 | First uncached image | Gemini runs `DownloadGeneratedImage` first; the pasteboard changes after ~6–13 s |
 | Window focus | unchanged; `frontmostApplication` is the same non-Gemini app before and after |
 
-`AXUIElementPerformAction(card, rawCopyImageAction)` is the sanctioned way to place the full-resolution image on `NSPasteboard.general`, and it works in pure background. The driver performs it once, retries once after ~200 ms only when the call itself returns non-`.success` and the pasteboard still has not changed, and then polls `NSPasteboard.changeCount` for the whole remaining export deadline (default 15 s) so the first uncached RPC completes without activating Gemini.app. Neither the retry nor the poll activates anything; the only focus interaction is a defensive `preservingFocus` wrapper around the short action call. The user pasteboard is snapshotted before the copy and restored only when the snapshot was complete (`isComplete`) and this export was its sole writer. If another app writes the pasteboard (`changeCount > snapshot + 1`), the export aborts early without overwriting the user's clipboard.
+*Historical implementation note (pre-P0.7):* Previously, the driver invoked `AXUIElementPerformAction(card, rawCopyImageAction)` once, retried once after ~200 ms on non-`.success` when the pasteboard had not changed, and polled `NSPasteboard.changeCount` (default 15 s) inside `preservingFocus` without activating Gemini.app, restoring the clipboard when `isComplete` and `changeCount == snapshot + 1`. That retry and unverified clipboard delivery path are superseded by the P0.7 Live disablement above.
 
 ### 6.7 Input image attachment (pure background, R2-Exp)
 
@@ -713,7 +730,14 @@ Key hierarchy & timing details for Method E:
 - **`AXShowMenu` blocks until dismissed:** dispatch `AXShowMenu` asynchronously on a background queue, poll `AXApplication` for the floating `AXMenu`, match `AXIdentifier == "_NS:29"` or title `"Paste"` / `"粘贴"`, and `AXPress` it (calling `AXCancel` on menu if Paste is missing or disabled).
 - **Attachment strip & chip selectors:** the attachment strip lives inside an `AXScrollArea` above the composer. Active uploads show `AXBusyIndicator`; settled chips are `AXButton`s with `AXDescription` matching `"Preview attachment"` / `"预览附件"` or a custom action matching `"Remove attachment"` / `"移除附件"`.
 - **Upload gating & image-only send:** wait for zero `AXBusyIndicator`s after pasting all attachments (up to 12 s). For image-only submissions (`prompt` empty), wait for `send_button` `AXEnabled == true` (up to 10 s) and press `send_button`.
-- **Clipboard safety:** reuse `ImageExportSupport.clipboardLock`, `snapshotPasteboard`, `shouldRestorePasteboard`, and `restorePasteboard`. Restore only when `isComplete`, `NSPasteboard.general.changeCount == lastExpectedChangeCount` (sole writer), and no foreign pasteboard write occurred. Abort before `clearContents()` if `changeCount` changed unexpectedly.
+- **P0.7 shared ownership, verification, and rollback limitations ([decisions.md §16](decisions.md)):**
+  - **Shared per-submit record:** new-chat and follow-up submits share one local attachment record from before the first paste through the single Send press, reusing the pinned main window, unique chat, verified composer, cancel, and deadline checks.
+  - **Scoped container & folder cleanup:** scan only the composer's `hop 2` / `hop 3` container (never whole window, menus, outline, or timeline) and distinguish scan failure from an empty set. A pre-existing folder selection blocks Send and is left intact.
+  - **Clipboard ownership & post-restore generation:** keep `ImageExportSupport.clipboardLock` and `ax-ui.lock`. Start only from a complete, consistent snapshot (`isComplete` + matching `changeCount`). Re-check before clear, after clear/before write, after write, after menu wait immediately before Paste, after Paste, and before restore. Validate ownership using the generation returned by `clearContents()` and the single canonical file URL written (arbitrary new `changeCount` values are never accepted as self-owned); reject extra items, unexpected increments, read-time count drift, or mismatched content. Write failure restores only while still proving the self-owned empty generation. Carry the verified post-restore generation to Send; any external write aborts Send and ends restoration attempts.
+  - **Menu baseline & ownership:** snapshot floating `AXMenu` state before `AXShowMenu` and accept only a unique newly appearing enabled `Paste` linked to this composer by AX ancestry or its `AXShownMenu` attribute. A floating menu without either link cannot be used. on missing, ambiguous, or cancelled paste, `AXCancel` only a menu proven to belong to this attempt.
+  - **Ordered chip verification & pre-Send gate:** each paste must preserve the existing chip set intact and add exactly one uniquely verifiable chip (element identity + exact `AXHelp` filename bound to the verified URL and write generation; duplicates, missing evidence, or replaced elements are rejected, and `localFile` cannot match basename alone). After upload settles and immediately before Send, re-scan the same composer: set, order, identity, and expectation must match exactly. Unexpected existing attachments, unrecognized items, active `AXBusyIndicator`, or incomplete scans block Send—including for text-only requests.
+  - **Pre-Send-only rollback:** cleanup handles partial failure and cancellation, removing recorded chips only when explicitly before any Send attempt (`maybeSent`/pressed forbids rollback), still on the same composer, after re-verifying each original recorded element and remove action. Unverifiable items are left untouched and reported; user-added, same-name replacement, or pre-existing items are never removed.
+  - **Residual race & live status:** `NSPasteboard` has no cross-app atomic compare-and-swap, so a race window remains between the final check and the pasteboard/Paste call; absolute mutual exclusion cannot be claimed. The P0.7 attachment ownership/rollback checks, concurrent clipboard contention, and newer UI versions remain **unverified on live `Gemini.app` (`未实测`)**. The Method A–E table above reflects historical `1.159.4` probe evidence only.
 - **Focus:** `kAXFocusedAttribute` write on the composer is **not** used (omitted); `AXShowMenu` does not require keyboard focus.
 - **Chip scan:** prefer composer's direct container (`hop 2`) before `hop 3` when counting attachment chips.
 
@@ -728,6 +752,8 @@ When Gemini cannot continue an agent turn, the transcript shows a card on the la
 | `chat.failedTurnErrorView` | shared on title, body, and both buttons | `AGENT_SESSION_ERROR_TITLE`; actions `AGENT_SESSION_ERROR_TRY_AGAIN` / `AGENT_SESSION_ERROR_GO_BACK` |
 
 Automation matches **only** `AXButton` nodes with identifier `chat.failedTurnErrorView` and label `Try again` / `重试` (never `Go back` / `返回`). Positional button matching is forbidden.
+
+**P0.6 send contract:** `writeAndSend` performs at most one `AXPress` on `send_button` per submit (re-locate the button once immediately beforehand; no second press on `cannotComplete` / failure). The bridge never auto-clicks `Try again` / `重试` to recover an unconfirmed send; unconfirmed delivery surfaces `MAYBE_SENT` instead. `readSelectedSidebarChatUUIDForAction` (send/focus) locates the unique `AXOutline` under a sidebar `AXScrollArea` and combines button, value and parent selection for each row. The selected Agent surface button outside the outline does not participate. An empty, fully scanned sidebar can indicate a blank task. Missing containers, failed reads, truncated scans and multiple selections prevent the action. Expansion is retained through verification. Ordinary observation and new-task transition waits keep the early-return `readSelectedSidebarChatUUID` path. New Chat uses the toolbar button when present (no menu fallback after a toolbar press attempt).
 
 #### Unverified binary string candidates (`1.159.5`)
 
@@ -794,7 +820,7 @@ Focus-safe order: read first, act only when the identifier is missing, restore a
 7. **Model.** Read `tab_stop_model_selector` description; cycle with `Next Model` / `Previous Model` if needed.
 8. **Write prompt.** Set composer value; send with `send_button` or Return. Do not send during a documentation probe.
 9. **Wait.** `stop_button` present ⇒ still generating. Exact waiting/needs-input strings ⇒ hold the turn. Disclaimer and backup banners are noise.
-10. **Read answer.** Assistant `AXTableRow` / `AXGroup` description, skipping noise in §6.4.
+10. **Read answer.** Use read-only `ChatInfo2.store` (decrypted assistant rows) as the sole source of answer text and completion; do not scrape reply body text from the AX tree.
 11. **Cards.** Detection & payload come 100% from DB (`f19.f1.f24` + `f31.f5.f1 = 2`); after user decision, AX acts purely as a background click actuator matching `tab_stop_*` or localized/shortcut-suffixed labels (`Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`).
 12. **Locale labels.** Use only after identifiers fail. Prefer English and 简体中文 pairs from this catalog.
 13. **Menus.** Prefer menu actions for New Chat, model cycle, sidebar, and search when chrome identifiers are missing.

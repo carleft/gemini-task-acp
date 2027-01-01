@@ -20,12 +20,15 @@ struct TurnErrorGraceTracker {
         let since = errorSince ?? now
         if errorSince == nil { errorSince = since }
         let diag = diagnostic ?? ""
-        let bypassErrorGrace = diag == "no-user-row-timeout"
+        let unsafeToStop = diag == "no-user-row-timeout"
+            || diag == TurnDBDiagnostics.storeIdentityMismatch
+            || diag == TurnDBDiagnostics.ambiguousUserRow
+        let bypassErrorGrace = unsafeToStop
             || diag == "no-assistant-row-timeout"
             || diag == "transient-timeout"
             || diag == "hard-failure"
         let shouldFail = bypassErrorGrace || now - since >= graceInterval
-        return (shouldFail: shouldFail, shouldStopConversation: diag != "no-user-row-timeout")
+        return (shouldFail: shouldFail, shouldStopConversation: !unsafeToStop)
     }
 }
 
@@ -37,6 +40,11 @@ enum TurnPollPolicy {
         current.markdown != previous.markdown
             || current.thoughtText != previous.thoughtText
             || current.dbCompletion != previous.dbCompletion
+            || current.resultEvidence != previous.resultEvidence
+            || current.missingGeneratedImage != previous.missingGeneratedImage
+            || current.controlPlaneTruncated != previous.controlPlaneTruncated
+            || current.wasStopped != previous.wasStopped
+            || current.abortReason != previous.abortReason
             || current.remyStatusLines != previous.remyStatusLines
             || current.remyToolCalls != previous.remyToolCalls
             || current.generatedImages != previous.generatedImages

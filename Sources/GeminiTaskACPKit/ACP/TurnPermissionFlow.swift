@@ -36,6 +36,8 @@ struct TurnPermissionFlow {
         reason == "host-level-deny-blind-id-blocked"
             || reason == "host-level-allow-blocked"
             || reason == "permission-context-changed"
+            || reason == "expanded-scope-allow-blocked"
+            || reason.hasPrefix("ambiguous-card-match")
     }
 
     init(
@@ -79,6 +81,9 @@ struct TurnPermissionFlow {
            body != approval.target.trimmingCharacters(in: .whitespacesAndNewlines) {
             rawInput["description"] = body
         }
+        if let warning = approval.warningText?.trimmingCharacters(in: .whitespacesAndNewlines), !warning.isEmpty {
+            rawInput["warning"] = warning
+        }
         let params: [String: Any] = [
             "sessionId": sessionId,
             "toolCall": [
@@ -98,14 +103,6 @@ struct TurnPermissionFlow {
             event: "permission_req",
             fields: "method=session/request_permission kind=\(approval.acpKind) optionCount=\(optionCount)"
         )
-        turnLog.layer(
-            "acp",
-            turnId: turnId,
-            obsSeq: obsSeq,
-            event: "acp_send",
-            fields: "kind=permission_request messageId=- textLen=0 cumulativeLen=0 reflowed=0 source=-"
-        )
-        trace?.recordAcpSend(kind: "permission_request", text: "[\(approval.acpKind)]", obsSeq: obsSeq)
         let baseTimeout: TimeInterval = 600
         let effectiveTimeout: TimeInterval
         if let turnDeadline {
@@ -118,17 +115,28 @@ struct TurnPermissionFlow {
             method: "session/request_permission",
             params: params,
             timeout: effectiveTimeout,
-            control: control
+            control: control,
+            onWritten: {
+                self.turnLog.layer(
+                    "acp",
+                    turnId: turnId,
+                    obsSeq: obsSeq,
+                    event: "acp_send",
+                    fields: "kind=permission_request messageId=- textLen=0 cumulativeLen=0 reflowed=0 source=-"
+                )
+                trace?.recordAcpSend(kind: "permission_request", text: "[\(approval.acpKind)]", obsSeq: obsSeq)
+            }
         )
+        if transport.outputClosed || control?.isCancelled() == true || turnDeadline.map({ Date() >= $0 }) == true {
+            return .cancelled
+        }
         let elapsedMs = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
         let decision: String
         let outcome: String
-        let responseSummary: String
         let choice: TurnExecutor.PermissionChoice
         if response == nil {
             decision = "cancelled"
             outcome = "no_response_or_failed"
-            responseSummary = "outcome=no_response_or_failed"
             choice = .cancelled
         } else {
             let decoded = AcpCodec.permissionDecisionDetailed(
@@ -139,17 +147,14 @@ struct TurnPermissionFlow {
             case .some(true):
                 decision = "allow"
                 outcome = "selected"
-                responseSummary = "outcome=selected optionId=\(decoded.matchedOptionId ?? PermissionOfferedOption.allowOnce.optionId)"
                 choice = .allow
             case .some(false):
                 decision = "reject"
                 outcome = "selected"
-                responseSummary = "outcome=selected optionId=\(decoded.matchedOptionId ?? PermissionOfferedOption.rejectOnce.optionId)"
                 choice = .reject
             case .none:
                 decision = "cancelled"
                 outcome = "cancelled"
-                responseSummary = "outcome=cancelled"
                 choice = .cancelled
             }
         }
@@ -160,14 +165,6 @@ struct TurnPermissionFlow {
             event: "permission_res",
             fields: "outcome=\(outcome) decision=\(decision) kind=\(approval.acpKind) optionCount=\(optionCount) elapsedMs=\(elapsedMs)"
         )
-        turnLog.layer(
-            "acp",
-            turnId: turnId,
-            obsSeq: obsSeq,
-            event: "acp_send",
-            fields: "kind=permission_response messageId=- textLen=0 cumulativeLen=0 reflowed=0 source=-"
-        )
-        trace?.recordAcpSend(kind: "permission_response", text: responseSummary, obsSeq: obsSeq)
         return choice
     }
 
@@ -191,13 +188,32 @@ struct TurnPermissionFlow {
         finishPermissionCancel: () -> TurnExecutor.TurnOutcome,
         onClickFailureReason: ((String?) -> Void)? = nil,
         failPermissionClick: (String) -> TurnExecutor.TurnOutcome,
+        finishResultEvidence: ((TurnObservation) -> TurnExecutor.TurnOutcome)? = nil,
+        finishDeliveryClosed: (() -> TurnExecutor.TurnOutcome)? = nil,
         finishConvergenceTimeout: (PostClickConvergence) -> TurnExecutor.TurnOutcome = { _ in .stop("end_turn") }
     ) -> TurnPermissionStepResult {
         let pollNow = Date().timeIntervalSince1970
         var skipDriverPollWait = false
+        let approvalRowPK = sample.approvalSourceRowPK ?? sample.latestRowPK
+        if approvalClick.convergence?.matches(approval) != true,
+           approvalClick.resumeAttemptedConvergenceIfFlicker(
+            approval: approval,
+            rowPK: approvalRowPK,
+            now: pollNow,
+            sample: sample,
+            locale: locale
+           ) {
+            _ = permissions.claim(approval)
+            turnLog.layer(
+                "acp",
+                turnId: turnId,
+                obsSeq: obsSeq,
+                event: "permission_flicker_reattached",
+                fields: "kind=\(approval.acpKind) rowPK=\(approvalRowPK.map(String.init) ?? "-")"
+            )
+        }
         if permissions.claim(approval) {
-            approvalClick.clearRetry()
-            approvalClick.clearConvergence()
+            approvalClick.noteCardHidden()
             if approval.isHostLevelConsent {
                 // Host-level consent (DB actionField 4/8/10): skip session/request_permission
                 // so full-access clients never log a misleading allow-once, and deny inline directly.
@@ -228,6 +244,8 @@ struct TurnPermissionFlow {
                     approvalClick: &approvalClick,
                     locale: locale,
                     finishClientCancel: finishClientCancel,
+                    finishResultEvidence: finishResultEvidence,
+                    finishDeliveryClosed: finishDeliveryClosed,
                     onClickFailureReason: onClickFailureReason,
                     failPermissionClick: failPermissionClick
                 ) {
@@ -261,6 +279,8 @@ struct TurnPermissionFlow {
                     approvalClick: &approvalClick,
                     locale: locale,
                     finishClientCancel: finishClientCancel,
+                    finishResultEvidence: finishResultEvidence,
+                    finishDeliveryClosed: finishDeliveryClosed,
                     onClickFailureReason: onClickFailureReason,
                     failPermissionClick: failPermissionClick
                 ) {
@@ -284,6 +304,8 @@ struct TurnPermissionFlow {
                     approvalClick: &approvalClick,
                     locale: locale,
                     finishClientCancel: finishClientCancel,
+                    finishResultEvidence: finishResultEvidence,
+                    finishDeliveryClosed: finishDeliveryClosed,
                     onClickFailureReason: onClickFailureReason,
                     failPermissionClick: failPermissionClick
                 ) {
@@ -295,6 +317,9 @@ struct TurnPermissionFlow {
             case .cancelled:
                 approvalClick.clearRetry()
                 approvalClick.clearConvergence()
+                if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+                    return .finish(finishDeliveryClosed())
+                }
                 if control.isCancelled() {
                     return .finish(finishClientCancel())
                 }
@@ -331,7 +356,11 @@ struct TurnPermissionFlow {
                             control: control,
                             approvalClick: &approvalClick,
                             finishClientCancel: finishClientCancel,
-                            finishConvergenceTimeout: finishConvergenceTimeout
+                            finishConvergenceTimeout: finishConvergenceTimeout,
+                            finishResultEvidence: finishResultEvidence,
+                            finishDeliveryClosed: finishDeliveryClosed,
+                            onClickFailureReason: onClickFailureReason,
+                            failPermissionClick: failPermissionClick
                         )
                     }
                     return .continueLoop(skipDriverPollWait: false)
@@ -352,17 +381,29 @@ struct TurnPermissionFlow {
                             control: control,
                             approvalClick: &approvalClick,
                             finishClientCancel: finishClientCancel,
-                            finishConvergenceTimeout: finishConvergenceTimeout
+                            finishConvergenceTimeout: finishConvergenceTimeout,
+                            finishResultEvidence: finishResultEvidence,
+                            finishDeliveryClosed: finishDeliveryClosed,
+                            onClickFailureReason: onClickFailureReason,
+                            failPermissionClick: failPermissionClick
                         )
                     }
                     return .continueLoop(skipDriverPollWait: false)
                 }
                 if convergence.isHostLevelDeny {
+                    if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+                        approvalClick.clearConvergence()
+                        return .finish(finishDeliveryClosed())
+                    }
                     if control.isCancelled() {
                         approvalClick.clearConvergence()
                         return .finish(finishClientCancel())
                     }
                     let probeResult = probePostClick?(chatUUID, approval)
+                    if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+                        approvalClick.clearConvergence()
+                        return .finish(finishDeliveryClosed())
+                    }
                     if control.isCancelled() {
                         approvalClick.clearConvergence()
                         return .finish(finishClientCancel())
@@ -417,7 +458,11 @@ struct TurnPermissionFlow {
                         control: control,
                         approvalClick: &approvalClick,
                         finishClientCancel: finishClientCancel,
-                        finishConvergenceTimeout: finishConvergenceTimeout
+                        finishConvergenceTimeout: finishConvergenceTimeout,
+                        finishResultEvidence: finishResultEvidence,
+                        finishDeliveryClosed: finishDeliveryClosed,
+                        onClickFailureReason: onClickFailureReason,
+                        failPermissionClick: failPermissionClick
                     )
                 }
                 return .continueLoop(skipDriverPollWait: false)
@@ -459,12 +504,15 @@ struct TurnPermissionFlow {
                     turnDeadline: turnDeadline,
                     control: control
                 )
+                if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+                    return .finish(finishDeliveryClosed())
+                }
                 if control.isCancelled() {
                     return .finish(finishClientCancel())
                 }
                 skipDriverPollWait = true
             case .retryClick(let allow):
-                let resolve = clickToolCard(
+                let clickOutcome = clickToolCard(
                     chatUUID: chatUUID,
                     allow: allow,
                     approval: approval,
@@ -472,8 +520,29 @@ struct TurnPermissionFlow {
                     turnDeadline: turnDeadline,
                     policy: approvalClick.policy
                 )
+                if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+                    approvalClick.clearRetry()
+                    approvalClick.clearConvergence()
+                    return .finish(finishDeliveryClosed())
+                }
                 if control.isCancelled() {
                     return .finish(finishClientCancel())
+                }
+                let resolve: ToolCardResolveResult
+                switch clickOutcome {
+                case .resultEvidence(let refreshed):
+                    if refreshed.resultEvidence == .retrying {
+                        return .continueLoop(skipDriverPollWait: false)
+                    }
+                    approvalClick.clearRetry()
+                    approvalClick.clearConvergence()
+                    if let finishResultEvidence {
+                        return .finish(finishResultEvidence(refreshed))
+                    }
+                    onClickFailureReason?("result-evidence-\(refreshed.resultEvidence)")
+                    return .finish(failPermissionClick("result-evidence-\(refreshed.resultEvidence)"))
+                case .resolved(let value):
+                    resolve = value
                 }
                 if !resolve.ok, turnDeadline.map({ Date() >= $0 }) == true {
                     return .continueLoop(skipDriverPollWait: true)
@@ -502,6 +571,48 @@ struct TurnPermissionFlow {
                         approvalClick: &approvalClick,
                         locale: locale
                     )
+                    approvalClick.recordAttemptedApproval(
+                        approval,
+                        rowPK: sample.approvalSourceRowPK ?? sample.latestRowPK,
+                        pressAttempted: true,
+                        convergence: approvalClick.convergence
+                    )
+                } else if resolve.clickOutcome == .uncertain {
+                    permissions.resolved(
+                        now: nowAfterClick,
+                        byteSize: sample.byteSize,
+                        answer: sample.markdown
+                    )
+                    approvalClick.beginConvergence(
+                        PostClickConvergence(
+                            dedupKey: approval.dedupKey,
+                            clickedAt: nowAfterClick,
+                            reasonCode: "requires-user-consent",
+                            failureDetail: L10n.acpPermissionNotConvergedDetail(locale: locale),
+                            noticeText: L10n.acpPermissionNotConvergedNotice(locale: locale),
+                            baselineMarkdown: sample.markdown,
+                            allowActionField: approval.allowActionField,
+                            semantics: approval.actionSemantics.rawValue,
+                            lastActivityBlockCount: sample.activityBlockCount,
+                            lastRemyStatusLineCount: sample.remyStatusLines.count,
+                            lastToolCallCount: sample.remyToolCalls.count,
+                            isUncertainClick: true,
+                            uncertainClickReason: resolve.reason
+                        )
+                    )
+                    approvalClick.recordAttemptedApproval(
+                        approval,
+                        rowPK: sample.approvalSourceRowPK ?? sample.latestRowPK,
+                        pressAttempted: true,
+                        convergence: approvalClick.convergence
+                    )
+                    skipDriverPollWait = false
+                } else if resolve.clickOutcome == .definitivePressRejected {
+                    approvalClick.recordNonRetryableFailure(reason: resolve.reason)
+                    onClickFailureReason?(resolve.reason)
+                    return .finish(failPermissionClick(
+                        "permission click failed (\(resolve.reason)); please handle it manually in Gemini.app"
+                    ))
                 } else if resolve.reason == "screen-locked" {
                     return handleScreenLockedResolveFailure(
                         allow: allow,
@@ -513,6 +624,7 @@ struct TurnPermissionFlow {
                         now: nowAfterClick,
                         approvalClick: &approvalClick,
                         finishClientCancel: finishClientCancel,
+                        finishDeliveryClosed: finishDeliveryClosed,
                         onClickFailureReason: onClickFailureReason,
                         failPermissionClick: failPermissionClick
                     )
@@ -550,15 +662,35 @@ struct TurnPermissionFlow {
         control: TurnControl,
         approvalClick: inout ApprovalClickCoordinator,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
-        finishConvergenceTimeout: (PostClickConvergence) -> TurnExecutor.TurnOutcome
+        finishConvergenceTimeout: (PostClickConvergence) -> TurnExecutor.TurnOutcome,
+        finishResultEvidence: ((TurnObservation) -> TurnExecutor.TurnOutcome)? = nil,
+        finishDeliveryClosed: (() -> TurnExecutor.TurnOutcome)? = nil,
+        onClickFailureReason: ((String?) -> Void)? = nil,
+        failPermissionClick: (String) -> TurnExecutor.TurnOutcome
     ) -> TurnPermissionStepResult {
+        if convergence.isUncertainClick && !convergence.hasObservedNewReply {
+            let detail = convergence.uncertainClickReason ?? "ax-press-failed"
+            onClickFailureReason?(detail)
+            approvalClick.clearConvergence()
+            return .finish(failPermissionClick(
+                "permission click timed out with uncertain outcome (\(detail)); stopped retrying to avoid duplicate action — check Gemini.app"
+            ))
+        }
         convergence.resolvedSettleMode = convergence.settleModeToken(at: pollNow, timeout: effectiveTimeout)
         approvalClick.convergence = convergence
+        if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+            approvalClick.clearConvergence()
+            return .finish(finishDeliveryClosed())
+        }
         if control.isCancelled() {
             approvalClick.clearConvergence()
             return .finish(finishClientCancel())
         }
         let probeResult = probePostClickReadOnly?(chatUUID, approval)
+        if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+            approvalClick.clearConvergence()
+            return .finish(finishDeliveryClosed())
+        }
         if control.isCancelled() {
             approvalClick.clearConvergence()
             return .finish(finishClientCancel())
@@ -567,12 +699,29 @@ struct TurnPermissionFlow {
             return .continueLoop(skipDriverPollWait: true)
         }
         let refreshed = driver.observation(chatUUID: chatUUID)
+        if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+            approvalClick.clearConvergence()
+            return .finish(finishDeliveryClosed())
+        }
         if control.isCancelled() {
             approvalClick.clearConvergence()
             return .finish(finishClientCancel())
         }
         if turnDeadline.map({ Date() >= $0 }) == true {
             return .continueLoop(skipDriverPollWait: true)
+        }
+        if refreshed.origin == .assistant,
+           refreshed.dbDiagnostic != "transient-error",
+           refreshed.dbDiagnostic != "transient-timeout",
+           refreshed.dbDiagnostic != "hard-failure" {
+            if (refreshed.resultEvidence == .failed || refreshed.resultEvidence == .unknown),
+               let finishResultEvidence {
+                approvalClick.clearConvergence()
+                return .finish(finishResultEvidence(refreshed))
+            }
+            if refreshed.resultEvidence == .retrying {
+                return .continueLoop(skipDriverPollWait: false)
+            }
         }
         if refreshed.error == nil {
             if !convergence.rereadRecoveryDeferred,
@@ -656,10 +805,12 @@ struct TurnPermissionFlow {
         approvalClick: inout ApprovalClickCoordinator,
         locale: AppLocale = L10n.current,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        finishResultEvidence: ((TurnObservation) -> TurnExecutor.TurnOutcome)? = nil,
+        finishDeliveryClosed: (() -> TurnExecutor.TurnOutcome)? = nil,
         onClickFailureReason: ((String?) -> Void)? = nil,
         failPermissionClick: (String) -> TurnExecutor.TurnOutcome
     ) -> PermissionClickStep {
-        let resolve = clickToolCard(
+        let clickOutcome = clickToolCard(
             chatUUID: chatUUID,
             allow: allow,
             approval: approval,
@@ -667,8 +818,29 @@ struct TurnPermissionFlow {
             turnDeadline: turnDeadline,
             policy: approvalClick.policy
         )
+        if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+            approvalClick.clearRetry()
+            approvalClick.clearConvergence()
+            return .finish(finishDeliveryClosed())
+        }
         if control.isCancelled() {
             return .finish(finishClientCancel())
+        }
+        let resolve: ToolCardResolveResult
+        switch clickOutcome {
+        case .resultEvidence(let refreshed):
+            if refreshed.resultEvidence == .retrying {
+                return .continueLoop(skipDriverPollWait: false)
+            }
+            approvalClick.clearRetry()
+            approvalClick.clearConvergence()
+            if let finishResultEvidence {
+                return .finish(finishResultEvidence(refreshed))
+            }
+            onClickFailureReason?("result-evidence-\(refreshed.resultEvidence)")
+            return .finish(failPermissionClick("result-evidence-\(refreshed.resultEvidence)"))
+        case .resolved(let value):
+            resolve = value
         }
         if !resolve.ok, turnDeadline.map({ Date() >= $0 }) == true {
             return .continueLoop(skipDriverPollWait: true)
@@ -693,7 +865,47 @@ struct TurnPermissionFlow {
                 approvalClick: &approvalClick,
                 locale: locale
             )
+            approvalClick.recordAttemptedApproval(
+                approval,
+                rowPK: sample.approvalSourceRowPK ?? sample.latestRowPK,
+                pressAttempted: true,
+                convergence: approvalClick.convergence
+            )
             return .continueLoop(skipDriverPollWait: false)
+        }
+        if resolve.clickOutcome == .uncertain {
+            permissions.resolved(now: nowAfterClick, byteSize: sample.byteSize, answer: sample.markdown)
+            approvalClick.beginConvergence(
+                PostClickConvergence(
+                    dedupKey: approval.dedupKey,
+                    clickedAt: nowAfterClick,
+                    reasonCode: "requires-user-consent",
+                    failureDetail: L10n.acpPermissionNotConvergedDetail(locale: locale),
+                    noticeText: L10n.acpPermissionNotConvergedNotice(locale: locale),
+                    baselineMarkdown: sample.markdown,
+                    allowActionField: approval.allowActionField,
+                    semantics: approval.actionSemantics.rawValue,
+                    lastActivityBlockCount: sample.activityBlockCount,
+                    lastRemyStatusLineCount: sample.remyStatusLines.count,
+                    lastToolCallCount: sample.remyToolCalls.count,
+                    isUncertainClick: true,
+                    uncertainClickReason: resolve.reason
+                )
+            )
+            approvalClick.recordAttemptedApproval(
+                approval,
+                rowPK: sample.approvalSourceRowPK ?? sample.latestRowPK,
+                pressAttempted: true,
+                convergence: approvalClick.convergence
+            )
+            return .continueLoop(skipDriverPollWait: false)
+        }
+        if resolve.clickOutcome == .definitivePressRejected {
+            approvalClick.recordNonRetryableFailure(reason: resolve.reason)
+            onClickFailureReason?(resolve.reason)
+            return .finish(failPermissionClick(
+                "permission click failed (\(resolve.reason)); please handle it manually in Gemini.app"
+            ))
         }
         if resolve.reason == "screen-locked" {
             let step = handleScreenLockedResolveFailure(
@@ -706,6 +918,7 @@ struct TurnPermissionFlow {
                     now: nowAfterClick,
                     approvalClick: &approvalClick,
                     finishClientCancel: finishClientCancel,
+                    finishDeliveryClosed: finishDeliveryClosed,
                     onClickFailureReason: onClickFailureReason,
                     failPermissionClick: failPermissionClick
                 )
@@ -812,9 +1025,15 @@ struct TurnPermissionFlow {
         now: TimeInterval,
         approvalClick: inout ApprovalClickCoordinator,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        finishDeliveryClosed: (() -> TurnExecutor.TurnOutcome)? = nil,
         onClickFailureReason: ((String?) -> Void)?,
         failPermissionClick: (String) -> TurnExecutor.TurnOutcome
     ) -> TurnPermissionStepResult {
+        if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+            approvalClick.clearRetry()
+            approvalClick.clearConvergence()
+            return .finish(finishDeliveryClosed())
+        }
         if control.isCancelled() {
             return .finish(finishClientCancel())
         }
@@ -849,6 +1068,7 @@ struct TurnPermissionFlow {
             control: control,
             approvalClick: &approvalClick,
             finishClientCancel: finishClientCancel,
+            finishDeliveryClosed: finishDeliveryClosed,
             onClickFailureReason: onClickFailureReason,
             failPermissionClick: failPermissionClick
         )
@@ -863,9 +1083,15 @@ struct TurnPermissionFlow {
         control: TurnControl,
         approvalClick: inout ApprovalClickCoordinator,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        finishDeliveryClosed: (() -> TurnExecutor.TurnOutcome)? = nil,
         onClickFailureReason: ((String?) -> Void)?,
         failPermissionClick: (String) -> TurnExecutor.TurnOutcome
     ) -> TurnPermissionStepResult {
+        if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+            approvalClick.clearRetry()
+            approvalClick.clearConvergence()
+            return .finish(finishDeliveryClosed())
+        }
         if control.isCancelled() {
             return .finish(finishClientCancel())
         }
@@ -932,6 +1158,11 @@ struct TurnPermissionFlow {
         StderrLog.write("acp: permission_wait_screen_unlocked waitedMs=\(waitedMs) outcome=\(waitOutcome)")
         switch waitOutcome {
         case "cancelled":
+            if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
+                approvalClick.clearRetry()
+                approvalClick.clearConvergence()
+                return .finish(finishDeliveryClosed())
+            }
             return .finish(finishClientCancel())
         case "deadline":
             return .continueLoop(skipDriverPollWait: true)
@@ -971,6 +1202,11 @@ struct TurnPermissionFlow {
         }
     }
 
+    private enum ClickToolCardOutcome {
+        case resolved(ToolCardResolveResult)
+        case resultEvidence(TurnObservation)
+    }
+
     private func clickToolCard(
         chatUUID: String,
         allow: Bool,
@@ -978,7 +1214,7 @@ struct TurnPermissionFlow {
         control: TurnControl,
         turnDeadline: Date?,
         policy: ApprovalClickRetryPolicy
-    ) -> ToolCardResolveResult {
+    ) -> ClickToolCardOutcome {
         let attempts = max(1, policy.intraRoundAttempts)
         var last = ToolCardResolveResult.failure("card-not-found")
         let deadlineUptime = turnDeadline.map {
@@ -995,25 +1231,32 @@ struct TurnPermissionFlow {
             return false
         }
         for attempt in 0..<attempts {
-            if control.isCancelled() { return .failure("cancelled") }
-            if deadlineExceeded() { return .failure("turn-deadline-exceeded") }
+            if control.isCancelled() { return .resolved(.failure("cancelled")) }
+            if deadlineExceeded() { return .resolved(.failure("turn-deadline-exceeded")) }
             // Re-read the DB before EVERY click attempt (including attempt 0, because
             // session/request_permission waits for the user and the card may have changed meanwhile).
             let refreshed = driver.observation(chatUUID: chatUUID)
-            if control.isCancelled() { return .failure("cancelled") }
-            if deadlineExceeded() { return .failure("turn-deadline-exceeded") }
+            if control.isCancelled() { return .resolved(.failure("cancelled")) }
+            if deadlineExceeded() { return .resolved(.failure("turn-deadline-exceeded")) }
             // Only accept a fresh assistant DB observation before clicking so a cached/held
             // .noNewRow snapshot (for example after the next user message arrived with no
             // assistant row yet) can never authorize clicking an outdated card.
+            if refreshed.origin == .assistant,
+               refreshed.dbDiagnostic != "transient-error",
+               refreshed.dbDiagnostic != "transient-timeout",
+               refreshed.dbDiagnostic != "hard-failure",
+               refreshed.resultEvidence != .none {
+                return .resultEvidence(refreshed)
+            }
             guard refreshed.isFreshAssistantObservation,
                   let currentApproval = refreshed.approval else {
-                return last
+                return .resolved(last)
             }
             guard currentApproval == approval else {
                 if currentApproval.dedupKey == approval.dedupKey {
-                    return .failure("permission-context-changed")
+                    return .resolved(.failure("permission-context-changed"))
                 }
-                return last
+                return .resolved(last)
             }
             let remainingLockTimeout = deadlineUptime.map {
                 max(0, $0 - ProcessInfo.processInfo.systemUptime)
@@ -1026,12 +1269,15 @@ struct TurnPermissionFlow {
                 lockTimeout: remainingLockTimeout
             )
             if resolve.reason == "ax-lock-cancelled" {
-                if control.isCancelled() { return .failure("cancelled") }
-                if deadlineExceeded() { return .failure("turn-deadline-exceeded") }
-                return resolve
+                if control.isCancelled() { return .resolved(.failure("cancelled")) }
+                if deadlineExceeded() { return .resolved(.failure("turn-deadline-exceeded")) }
+                return .resolved(resolve)
             }
-            if resolve.ok || Self.isNonRetryableReason(resolve.reason) || resolve.reason == "screen-locked" {
-                return resolve
+            if resolve.ok
+                || resolve.clickOutcome != .notAttempted
+                || Self.isNonRetryableReason(resolve.reason)
+                || resolve.reason == "screen-locked" {
+                return .resolved(resolve)
             }
             last = resolve
             if attempt + 1 < attempts, policy.intraRoundDelay > 0 {
@@ -1042,11 +1288,11 @@ struct TurnPermissionFlow {
                     control: control,
                     deadlineUptime: deadlineUptime
                 )
-                if control.isCancelled() { return .failure("cancelled") }
-                if deadlineExceeded() { return .failure("turn-deadline-exceeded") }
+                if control.isCancelled() { return .resolved(.failure("cancelled")) }
+                if deadlineExceeded() { return .resolved(.failure("turn-deadline-exceeded")) }
             }
         }
         StderrLog.write("ax: resolveToolCard failed after \(attempts) intra-round attempts kind=\(approval.kind) reason=\(last.reason)")
-        return last
+        return .resolved(last)
     }
 }

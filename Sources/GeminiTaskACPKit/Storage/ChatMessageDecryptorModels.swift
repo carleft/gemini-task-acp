@@ -17,6 +17,8 @@ struct DBReplySnapshot: Equatable {
     var plainBytes: Int
     var thoughtText: String = ""
     var completionSignal: DBCompletionSignal = .unknown
+    /// Row-local completion before `DBReplySnapshotCombiner` evidence overrides.
+    var rawCompletionSignal: DBCompletionSignal = .unknown
     var completenessLabel: String = "unspecified"
     var segmentLabel: String = "unspecified"
     var wasStopped: Bool = false
@@ -44,6 +46,8 @@ struct DBReplySnapshot: Equatable {
     var chatUUID: String = ""
     var messageUUID: String = ""
     var actionCards: [DecodedActionCard] = []
+    /// Source row PK that originated `actionCards` when inherited past a trailing incomplete row.
+    var actionCardSourceRowPK: Int64? = nil
     var followUpSuggestions: DecodedFollowUpSuggestions? = nil
     var documentArtifacts: [DecodedDocumentArtifact] = []
     var webSources: [DecodedWebSource] = []
@@ -55,6 +59,12 @@ struct DBReplySnapshot: Equatable {
     var remyDisplayTruncated: Bool = false
     var toolCallsDisplayTruncated: Bool = false
     var topLevelFieldsTruncated: Bool = false
+    var controlPlaneTruncated: Bool = false
+    var unparsedConsentAfterLastCard: Bool = false
+    /// Content-independent turn execution result evidence (`none`, `retrying`, `failed`, `unknown`).
+    var resultEvidence: TurnResultEvidence = .none
+    /// True when `f19.f1.f21` explicitly reports an errored/missing generated image (`has_error == true`).
+    var missingGeneratedImage: Bool = false
 
     var activeToolConsentBlock: Bool {
         ToolConsentBlockState.isActive(
@@ -68,6 +78,8 @@ struct DBReplySnapshot: Equatable {
 
     /// Non-nil only while the latest action card is waiting on a user decision.
     var pendingActionCard: DecodedActionCard? {
+        guard !controlPlaneTruncated else { return nil }
+        guard resultEvidence == .none else { return nil }
         guard !actionCards.isEmpty else { return nil }
         let blocked = goalStatus == .blocked || activeToolConsentBlock
         guard blocked, !remyTaskComplete, !wasStopped else { return nil }
@@ -93,7 +105,7 @@ struct DBReplySnapshot: Equatable {
                 "\(key):\(topLevelVarints[key] ?? 0)"
             }.joined(separator: ",")
         }
-        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) toolCalls=\(remyToolCalls.count) images=\(generatedImages.count) actionCards=\(actionCards.count) pendingCard=\(pendingActionCard == nil ? 0 : 1) taskComplete=\(remyTaskComplete ? 1 : 0) f52=\(followUpSuggestions?.items.count ?? 0) f61=\(documentArtifacts.count) sources=\(webSources.count) unkF19=\(unhandledFieldToken) truncR=\(remyDisplayTruncated ? 1 : 0) truncT=\(toolCallsDisplayTruncated ? 1 : 0) truncF=\(topLevelFieldsTruncated ? 1 : 0) v=\(varintsSummary)"
+        return "pk=\(pk) opt=\(opt) idx=\(messageIndex) rows=\(rowCount) act=\(activityBlockCount) comp=\(completenessLabel) seg=\(segmentLabel) stopped=\(wasStopped ? 1 : 0) abort=\(abortReasonLabel) deliv=\(deliveryStatusLabel) res=\(resultEvidence.label) missImg=\(missingGeneratedImage ? 1 : 0) wait=\(waitingForUser ? 1 : 0) consent=\(hasToolConsentBlock ? 1 : 0) elicit=\(hasElicitationsBlock ? 1 : 0) goal=\(goalStatusLabel) thChars=\(thoughtChars) remyLines=\(remyStatusLines.count) remyChars=\(remyChars) toolCalls=\(remyToolCalls.count) images=\(generatedImages.count) actionCards=\(actionCards.count) pendingCard=\(pendingActionCard == nil ? 0 : 1) taskComplete=\(remyTaskComplete ? 1 : 0) f52=\(followUpSuggestions?.items.count ?? 0) f61=\(documentArtifacts.count) sources=\(webSources.count) unkF19=\(unhandledFieldToken) truncR=\(remyDisplayTruncated ? 1 : 0) truncT=\(toolCallsDisplayTruncated ? 1 : 0) truncF=\(topLevelFieldsTruncated ? 1 : 0) truncC=\(controlPlaneTruncated ? 1 : 0) v=\(varintsSummary)"
     }
 }
 
@@ -130,6 +142,7 @@ struct CachedDecodedRow {
     var plainBytes: Int
     var thoughtLines: [String]
     var completionSignal: DBCompletionSignal
+    var rawCompletionSignal: DBCompletionSignal = .unknown
     var completenessLabel: String
     var segmentLabel: String
     var wasStopped: Bool
@@ -163,4 +176,12 @@ struct CachedDecodedRow {
     var remyDisplayTruncated: Bool = false
     var toolCallsDisplayTruncated: Bool = false
     var topLevelFieldsTruncated: Bool = false
+    var controlPlaneTruncated: Bool = false
+    var unparsedConsentAfterLastCard: Bool = false
+    var deliveryStatusCorrupt: Bool = false
+    var deliveryStatusUnknownBranch: Bool = false
+    var hasUnknownAbortReason: Bool = false
+    var abortReasonCorrupt: Bool = false
+    var missingGeneratedImage: Bool = false
+    var resultEvidence: TurnResultEvidence = .none
 }

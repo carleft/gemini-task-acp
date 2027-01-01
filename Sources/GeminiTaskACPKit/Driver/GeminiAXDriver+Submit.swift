@@ -21,36 +21,75 @@ extension LiveGeminiAXDriver {
         }
         StderrLog.write("submit begin existing=\(existingChatUUID.isEmpty ? "new" : existingChatUUID) mounted=\(mountDir.isEmpty ? 0 : 1) attachments=\(attachments.count)")
         let context = try requireApp()
-        dismissOrphanedDeleteSheetIfPresent(in: context.window)
+        guard clearOrphanedDeleteSheet(context) else {
+            throw DriverError(message: "Cannot verify dismissal of the previous confirmation sheet.")
+        }
         if signInScreenVisible(application: context.application, window: context.window) {
             throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
         }
         ensureWALWatch()
 
+        func uiSelection() -> SidebarSelectionReadResult {
+            guard !isScreenLocked(), let window = GeminiAX.mainWindow(in: context.application), axSame(window, context.window) else { return .unreadable }
+            return readSelectedSidebarChatUUIDForAction(in: window)
+        }
+
         func liveSelection() -> SidebarSelectionReadResult {
-            guard let window = GeminiAX.mainWindow(in: context.application) else { return .unreadable }
-            return readSelectedSidebarChatUUID(in: window)
+            let selection = uiSelection()
+            if armedBaseline != nil && !verifyArmedStore() { return .unreadable }
+            if let baseline = armedBaseline, case .selected(let id) = selection,
+               !verifySubmitTarget(id, creating: existingChatUUID.isEmpty, expectedPath: baseline.storePath) {
+                return .unreadable
+            }
+            return uiSelection() == selection ? selection : .unreadable
         }
 
         func selectionGuard(_ target: SendSelectionGuard.Target) -> SendSelectionGuard {
             SendSelectionGuard(
                 target: target,
                 clearCachedSelection: { self.cache.clearSelectedChat(clearLastKnown: false) },
-                readSelection: liveSelection
+                readSelection: liveSelection, readUI: uiSelection
             )
         }
 
         if existingChatUUID.isEmpty {
-            let beforeStore = try snapshotStoreBeforeNewChat()
+            defer { restorePendingNewTaskSidebarCollapse(application: context.application) }
+            var beforeStore = try snapshotStoreBeforeNewChat()
             if shouldCancel?() == true {
                 throw DriverError(
                     message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
                     kind: .axLockCancelled
                 )
             }
+            if inTaskMode(context.window) && isSidebarCollapsed(context.window) {
+                guard expandSidebar(application: context.application, window: context.window) else {
+                    throw DriverError(message: "Unable to open sidebar for selection verification.")
+                }
+                pendingNewTaskSidebarCollapse = true
+                cache.sidebarContainer = nil
+                guard waitUntil(1, intervalUs: 40_000, {
+                    !self.isSidebarCollapsed(context.window)
+                }) else { throw DriverError(message: "Sidebar expansion not confirmed.") }
+            }
+            let priorSelection = liveSelection()
             let tNewTaskStart = CFAbsoluteTimeGetCurrent()
             try startNewTask(application: context.application, window: context.window)
             let initialSelection = liveSelection()
+            let verifiedTargetUUID: String?
+            if case .selected(let id) = initialSelection {
+                let (target, database) = try chatStore.verifiedSnapshot { reader -> String? in
+                    guard let uuid = try reader.verifiedBindingInSnapshot(id).0,
+                          try reader.messageCount(chatUUID: uuid) == 0 else { return nil }
+                    return uuid
+                }
+                verifiedTargetUUID = database == beforeStore.database ? target : nil
+            } else {
+                verifiedTargetUUID = nil
+            }
+            guard SendSelectionGuard.newTaskReady(previous: priorSelection, current: initialSelection,
+                                                  verifiedEmpty: verifiedTargetUUID != nil) else {
+                throw DriverError(message: "Could not verify the new task target.", stage: .newChatTransitionFailed)
+            }
             let newTaskMs = Int(((CFAbsoluteTimeGetCurrent() - tNewTaskStart) * 1000).rounded())
             StderrLog.write("new task ready (\(newTaskMs)ms)")
 
@@ -65,23 +104,49 @@ extension LiveGeminiAXDriver {
             armedBaseline = TurnBaseline(
                 assistantByteSize: 0,
                 requireNewUserRow: true,
-                turnStartedAt: Date().timeIntervalSince1970
+                turnStartedAt: Date().timeIntervalSince1970,
+                storePath: beforeStore.storePath
             )
+            guard let pinned = beforeStore.database else { throw BindingError.unavailable }
+            armedBaseline?.storeGeneration = pinned.generation
+            armedBaseline?.storeDevice = pinned.device
+            armedBaseline?.storeInode = pinned.inode
+            guard verifyArmedStore() else { throw BindingError.unavailable }
 
             let tSendStart = CFAbsoluteTimeGetCurrent()
-            var attachedRoots: [AXUIElement] = []
-            var attachedBaseline = 0
-            var attachmentChipBaseline = 0
-            if !attachments.isEmpty {
-                if let (_, window) = cachedWindow(for: context.app),
-                   let composer = cachedComposer(in: window) {
-                    attachedRoots = composerAttachmentRoots(from: composer)
-                    attachedBaseline = countAttachmentChips(in: attachedRoots)
+            let sendSelectionGuard = selectionGuard(.newTask(initial: initialSelection))
+            var inputAttachmentContext: SubmitInputAttachmentContext?
+            var attachmentRoots: [AXUIElement] = []
+            defer {
+                if !submitSendPressAttempted, let ctx = inputAttachmentContext {
+                    let roots = attachmentRoots.isEmpty
+                        ? composerAttachmentRoots(from: ctx.composer)
+                        : attachmentRoots
+                    if !roots.isEmpty {
+                        bestEffortRemoveAddedChips(
+                            in: roots, context: ctx, selectionGuard: sendSelectionGuard, sendPressAttempted: false
+                        )
+                    }
                 }
-                try attachImages(app: context.app, application: context.application, attachments: attachments)
-                if !attachedRoots.isEmpty {
-                    attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
+            }
+            do {
+                let prepared = try prepareInputAttachmentsForSend(
+                    app: context.app,
+                    application: context.application,
+                    attachments: attachments,
+                    selectionGuard: sendSelectionGuard,
+                    shouldCancel: shouldCancel
+                )
+                inputAttachmentContext = prepared.context
+                attachmentRoots = prepared.roots
+            } catch {
+                if shouldCancel?() == true {
+                    throw DriverError(
+                        message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                        kind: .axLockCancelled
+                    )
                 }
+                throw error
             }
             let sendStartedAt = Date()
             let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: sendStartedAt)
@@ -92,6 +157,8 @@ extension LiveGeminiAXDriver {
                 )
             }
             StderrLog.write("sending prompt")
+            let armedNew = armedBaseline ?? .empty
+            inFlightSubmittedBaseline = pinnedStopBaseline(from: armedNew)
             let writeReport: WriteSendReport
             do {
                 writeReport = try writeAndSend(
@@ -99,24 +166,26 @@ extension LiveGeminiAXDriver {
                     application: context.application,
                     prompt: prompt,
                     hasAttachments: !attachments.isEmpty,
-                    attachmentRoots: attachedRoots,
-                    attachmentChipBaseline: attachmentChipBaseline,
+                    attachmentContext: inputAttachmentContext,
+                    attachmentRoots: attachmentRoots,
+                    beforePress: {
+                        beforeStore.maxMessagePK = try self.prepareNewChatPress(
+                            before: beforeStore.bindingSnapshot, target: verifiedTargetUUID, minCreated: minCreated
+                        )
+                    },
                     dbNewUserRowCheck: {
                         self.hasNewEligibleUserRow(
                             before: beforeStore.bindingSnapshot,
-                            minCreatedTimestamp: minCreated
+                            minCreatedTimestamp: minCreated,
+                            expectedStorePath: beforeStore.storePath,
+                            verifiedTargetUUID: verifiedTargetUUID
                         )
                     },
-                    selectionGuard: selectionGuard(.newTask(initial: initialSelection))
+                    selectionGuard: sendSelectionGuard,
+                    shouldCancel: shouldCancel
                 )
             } catch {
-                if !attachments.isEmpty, !attachedRoots.isEmpty {
-                    bestEffortRemoveAddedChips(
-                        in: attachedRoots,
-                        baselineAtStart: attachedBaseline,
-                        count: attachments.count
-                    )
-                }
+                clearInFlightSubmittedBaselineUnlessSendPressed()
                 throw error
             }
             let newChatOutcome = try FollowupSendConfirmCoordinator.evaluate(
@@ -133,7 +202,9 @@ extension LiveGeminiAXDriver {
                         let gen = self.eventMonitor.currentGeneration()
                         if self.hasNewEligibleUserRow(
                             before: beforeStore.bindingSnapshot,
-                            minCreatedTimestamp: minCreated
+                            minCreatedTimestamp: minCreated,
+                            expectedStorePath: beforeStore.storePath,
+                            verifiedTargetUUID: verifiedTargetUUID
                         ) {
                             return true
                         }
@@ -143,83 +214,33 @@ extension LiveGeminiAXDriver {
                     }
                     return self.hasNewEligibleUserRow(
                         before: beforeStore.bindingSnapshot,
-                        minCreatedTimestamp: minCreated
+                        minCreatedTimestamp: minCreated,
+                        expectedStorePath: beforeStore.storePath,
+                        verifiedTargetUUID: verifiedTargetUUID
                     )
                 }
             )
-            var failedTurnRetried = false
             if newChatOutcome == .maybeSent {
                 let maybeConfirm = writeReport.confirmReason ?? .unknown
-                let probe = probeFailedTurnRetryCandidateLocked(
+                let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
+                recordSubmitTimeoutSnapshot(captureSubmitTimeoutSnapshot(
+                    phase: .writeSendMaybeSent,
+                    confirm: maybeConfirm,
+                    elapsedMs: totalMs,
                     before: beforeStore.bindingSnapshot,
-                    initialSelection: initialSelection,
+                    includeDBDeltas: true,
                     minCreatedTimestamp: minCreated,
-                    shouldCancel: shouldCancel
+                    axErr: writeReport.axErr,
+                    shouldCancel: shouldCancel,
+                    sidebarCandidateIDs: Set()
+                ))
+                StderrLog.write("new chat send unconfirmed MAYBE_SENT locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
+                recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
+                throw DriverError(
+                    message: "MAYBE_SENT: New task send could not be confirmed (neither AX nor database confirmed). To avoid duplicate sending, it will not be retried automatically.",
+                    maybeSent: true,
+                    kind: .maybeSent
                 )
-                if let probe,
-                   let clicked = clickFailedTurnRetryIfEligible(
-                       using: probe,
-                       before: beforeStore.bindingSnapshot,
-                       initialSelection: initialSelection,
-                       minCreated: minCreated,
-                       confirm: maybeConfirm,
-                       retryAttempted: false,
-                       shouldCancel: shouldCancel,
-                       phase: .writeSendFailedTurn,
-                       elapsedBase: startedAt
-                   ) {
-                    failedTurnRetried = clicked
-                } else {
-                    let ctx = probe?.context
-                    let selectionSafe = ctx.map {
-                        FailedTurnRetryGuard.selectionSafe(
-                            before: beforeStore.bindingSnapshot,
-                            initialSelection: initialSelection,
-                            liveSelection: $0.liveSelection,
-                            selectedChatUUID: $0.resolvedSelectedChatUUID,
-                            nonSpacerRowCount: $0.nonSpacerRowCount
-                        )
-                    } ?? false
-                    if FailedTurnRetryGuard.shouldFailDefinitive(
-                        dbUserDelta: ctx?.dbUserDelta,
-                        failedCard: ctx?.failedCard,
-                        stopAX: ctx?.stopAX,
-                        signInVisible: ctx?.signInVisible,
-                        selectionSafe: selectionSafe,
-                        retryAttempted: false
-                    ), ctx?.tryAgainEnabled == false {
-                        try throwCaptureFailedTurnFinalOrMaybeSent(
-                            using: probe,
-                            before: beforeStore.bindingSnapshot,
-                            initialSelection: initialSelection,
-                            minCreated: minCreated,
-                            confirm: maybeConfirm,
-                            retryAttempted: false,
-                            shouldCancel: shouldCancel,
-                            startedAt: startedAt,
-                            phase: .writeSendMaybeSent
-                        )
-                    }
-                    let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
-                    recordSubmitTimeoutSnapshot(captureSubmitTimeoutSnapshot(
-                        phase: .writeSendMaybeSent,
-                        confirm: maybeConfirm,
-                        elapsedMs: totalMs,
-                        before: beforeStore.bindingSnapshot,
-                        includeDBDeltas: true,
-                        minCreatedTimestamp: minCreated,
-                        axErr: writeReport.axErr,
-                        shouldCancel: shouldCancel,
-                        sidebarCandidateIDs: Set()
-                    ))
-                    StderrLog.write("new chat send unconfirmed MAYBE_SENT locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) axErr=\(writeReport.axErr)")
-                    recordAXOperationHealth(op: "submit_new", elapsedMs: totalMs, timedOut: writeReport.timedOut)
-                    throw DriverError(
-                        message: "MAYBE_SENT: New task send could not be confirmed (neither AX nor database confirmed). To avoid duplicate sending, it will not be retried automatically.",
-                        maybeSent: true,
-                        kind: .maybeSent
-                    )
-                }
             }
             let sendMs = Int(((CFAbsoluteTimeGetCurrent() - tSendStart) * 1000).rounded())
 
@@ -230,42 +251,39 @@ extension LiveGeminiAXDriver {
                 : (writeReport.confirmReason ?? .unknown)
             let captured = try captureChatUUID(
                 before: beforeStore.bindingSnapshot,
-                previousLatest: beforeStore.latestUUID,
                 turnStartedAt: sendStartedAt,
                 shouldCancel: shouldCancel,
                 confirm: captureConfirm,
-                initialSelection: initialSelection,
-                allowFailedCardRetry: !failedTurnRetried,
-                alreadyRetried: failedTurnRetried,
-                initialDeadlineSeconds: failedTurnRetried
-                    ? FailedTurnRetryGuard.postRetryDeadlineSeconds
-                    : 8.0
+                initialDeadlineSeconds: 8.0,
+                expectedStorePath: beforeStore.storePath,
+                verifiedTargetUUID: verifiedTargetUUID
             )
-            failedTurnRetried = captured.failedTurnRetried || failedTurnRetried
+            if let verifiedTargetUUID, captured.chatUUID != verifiedTargetUUID {
+                throw DriverError(message: "New chat ownership could not be verified.", maybeSent: true, kind: .maybeSent)
+            }
+            guard verifyArmedStore(), verifySubmitTarget(captured.chatUUID, creating: true, expectedPath: beforeStore.storePath) else {
+                throw DriverError(message: "New chat ownership could not be verified.", maybeSent: true, kind: .maybeSent)
+            }
+            inFlightSubmittedBaselineChat = captured.chatUUID
             let uuidMs = Int(((CFAbsoluteTimeGetCurrent() - tUUIDStart) * 1000).rounded())
             if let reused = beforeStore.latestUUID,
                !reused.isEmpty,
                captured.chatUUID == reused {
                 applyReusedExistingChatBaseline(chatUUID: captured.chatUUID, preSend: beforeStore)
-                let armed = armedBaseline ?? .empty
-                lastSubmittedBaselineByChat[captured.chatUUID] = StopTurnBaseline(
-                    userPK: armed.dbUserPK ?? 0,
-                    assistantPK: armed.dbAssistantPK ?? 0,
-                    valid: armed.dbBaselineValid
-                )
-            } else {
-                lastSubmittedBaselineByChat[captured.chatUUID] = StopTurnBaseline(userPK: 0, assistantPK: 0)
             }
             let confirm: SubmitConfirmReason = newChatOutcome == .confirmedByDB
                 ? .dbFallback
                 : (writeReport.confirmReason ?? .unknown)
             let binding: SubmitBindingKind = captured.hasUserRow ? .newWithUser : .newWithoutUser
-            lastSubmitDiagnosticsValue = SubmitDiagnostics(
-                confirm: confirm,
-                binding: binding,
-                failedTurnRetried: failedTurnRetried
-            )
-            commitBaseline(chatUUID: captured.chatUUID)
+            lastSubmitDiagnosticsValue = SubmitDiagnostics(confirm: confirm, binding: binding)
+            let armedForStop = armedBaseline ?? .empty
+            let stopBaseline: StopTurnBaseline
+            if armedForStop.dbBaselineValid {
+                stopBaseline = pinnedStopBaseline(from: armedForStop)
+            } else {
+                stopBaseline = StopTurnBaseline(userPK: 0, assistantPK: 0, valid: false)
+            }
+            commitBaseline(chatUUID: captured.chatUUID, stopBaseline: stopBaseline)
             cache.clearConversationRefs()
             cache.setSelectedChat(captured.chatUUID, button: nil)
             let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
@@ -281,8 +299,12 @@ extension LiveGeminiAXDriver {
             )
         }
         let tFocusStart = CFAbsoluteTimeGetCurrent()
-        if !isSelectedChat(existingChatUUID, in: context.window) {
-            try focusImpl(existingChatUUID)
+        var focusSearch: ScrollSearch?
+        defer {
+            if let focusSearch { restoreFocusArtifacts(application: context.application, search: focusSearch) }
+        }
+        if isSidebarCollapsed(context.window) || !isSelectedChat(existingChatUUID, in: context.window) {
+            focusSearch = try focusImpl(existingChatUUID, deferRestore: true)
         }
         let focusMs = Int(((CFAbsoluteTimeGetCurrent() - tFocusStart) * 1000).rounded())
         let focused = try refreshedWindow(context.app, context.application)
@@ -291,22 +313,53 @@ extension LiveGeminiAXDriver {
         try selectModelIfNeeded(application: context.application, window: focused, target: model)
         let modelMs = Int(((CFAbsoluteTimeGetCurrent() - tModelStart) * 1000).rounded())
         let tBaseStart = CFAbsoluteTimeGetCurrent()
-        lastSubmittedBaselineByChat[existingChatUUID] = armBaseline(chatUUID: existingChatUUID)
+        let stopBaselineForTurn = armBaseline(chatUUID: existingChatUUID)
+        guard let armedForSend = armedBaseline, armedForSend.dbBaselineValid else {
+            armedBaseline = nil
+            clearInFlightSubmittedBaselineUnlessSendPressed()
+            throw DriverError(
+                message: "Unable to read conversation database baseline before sending; aborted to avoid binding to the wrong turn.",
+                stage: .dbBaselineArmFailed
+            )
+        }
+        inFlightSubmittedBaseline = stopBaselineForTurn.valid ? stopBaselineForTurn : pinnedStopBaseline(from: armedForSend)
+        inFlightSubmittedBaselineChat = existingChatUUID
         let baseMs = Int(((CFAbsoluteTimeGetCurrent() - tBaseStart) * 1000).rounded())
         let tSendStart = CFAbsoluteTimeGetCurrent()
-        var attachedRoots: [AXUIElement] = []
-        var attachedBaseline = 0
-        var attachmentChipBaseline = 0
-        if !attachments.isEmpty {
-            if let (_, window) = cachedWindow(for: context.app),
-               let composer = cachedComposer(in: window) {
-                attachedRoots = composerAttachmentRoots(from: composer)
-                attachedBaseline = countAttachmentChips(in: attachedRoots)
+        let sendSelectionGuard = selectionGuard(.followup(exactChatUUID: existingChatUUID))
+        var inputAttachmentContext: SubmitInputAttachmentContext?
+        var attachmentRoots: [AXUIElement] = []
+        defer {
+            if !submitSendPressAttempted, let ctx = inputAttachmentContext {
+                let roots = attachmentRoots.isEmpty
+                    ? composerAttachmentRoots(from: ctx.composer)
+                    : attachmentRoots
+                if !roots.isEmpty {
+                    bestEffortRemoveAddedChips(
+                        in: roots, context: ctx, selectionGuard: sendSelectionGuard, sendPressAttempted: false
+                    )
+                }
             }
-            try attachImages(app: context.app, application: context.application, attachments: attachments)
-            if !attachedRoots.isEmpty {
-                attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
+        }
+        do {
+            let prepared = try prepareInputAttachmentsForSend(
+                app: context.app,
+                application: context.application,
+                attachments: attachments,
+                selectionGuard: sendSelectionGuard,
+                shouldCancel: shouldCancel
+            )
+            inputAttachmentContext = prepared.context
+            attachmentRoots = prepared.roots
+        } catch {
+            clearInFlightSubmittedBaselineUnlessSendPressed()
+            if shouldCancel?() == true {
+                throw DriverError(
+                    message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                    kind: .axLockCancelled
+                )
             }
+            throw error
         }
         let armed = armedBaseline ?? .empty
         if shouldCancel?() == true {
@@ -322,21 +375,17 @@ extension LiveGeminiAXDriver {
                 application: context.application,
                 prompt: prompt,
                 hasAttachments: !attachments.isEmpty,
-                attachmentRoots: attachedRoots,
-                attachmentChipBaseline: attachmentChipBaseline,
+                attachmentContext: inputAttachmentContext,
+                attachmentRoots: attachmentRoots,
+                beforePress: { try self.verifyFollowupPress(chatUUID: existingChatUUID, baseline: armed) },
                 dbNewUserRowCheck: {
                     self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed)
                 },
-                selectionGuard: selectionGuard(.followup(candidateIDs: locateCandidateIDs(existingChatUUID)))
+                selectionGuard: sendSelectionGuard,
+                shouldCancel: shouldCancel
             )
         } catch {
-            if !attachments.isEmpty, !attachedRoots.isEmpty {
-                bestEffortRemoveAddedChips(
-                    in: attachedRoots,
-                    baselineAtStart: attachedBaseline,
-                    count: attachments.count
-                )
-            }
+            clearInFlightSubmittedBaselineUnlessSendPressed()
             throw error
         }
         let followupOutcome = try FollowupSendConfirmCoordinator.evaluate(
@@ -388,7 +437,11 @@ extension LiveGeminiAXDriver {
             : (writeReport.confirmReason ?? .unknown)
         let binding: SubmitBindingKind = .existing
         lastSubmitDiagnosticsValue = SubmitDiagnostics(confirm: confirm, binding: binding)
-        commitBaseline(chatUUID: existingChatUUID)
+        guard verifyArmedStore() else {
+            throw DriverError(message: "Database changed after Send.", maybeSent: true, kind: .maybeSent)
+        }
+        let committedStop = inFlightSubmittedBaseline ?? pinnedStopBaseline(from: armed)
+        commitBaseline(chatUUID: existingChatUUID, stopBaseline: committedStop)
         let totalMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded())
         StderrLog.write("followup sent timing total=\(totalMs)ms focusMs=\(focusMs) modelMs=\(modelMs) baselineMs=\(baseMs) locateComposerMs=\(writeReport.locateComposerMs) writeMs=\(writeReport.writeMs) sendMs=\(sendMs) writeConfirmed=\(writeReport.confirmed ? 1 : 0) axErr=\(writeReport.axErr) confirm=\(confirm.rawValue) binding=\(binding.rawValue)")
         recordAXOperationHealth(op: "submit_followup", elapsedMs: totalMs, timedOut: writeReport.timedOut)

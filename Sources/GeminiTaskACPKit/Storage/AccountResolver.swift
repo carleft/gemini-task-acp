@@ -1,9 +1,14 @@
 import Foundation
 
 struct StoreLocation: Equatable {
+    static let ambiguousSource = "ambiguous-multiple-stores"
+
     var alias: String?
     var aliasSource: String
     var path: String
+    var candidateAliases: [String] = []
+
+    var isAmbiguous: Bool { aliasSource == Self.ambiguousSource }
 }
 
 enum AccountAuthStatus: Equatable {
@@ -87,7 +92,7 @@ enum AccountResolver {
     }
 
     static func resolveStore(
-        home: String = NSHomeDirectory(),
+        home: String? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
         directoryChildren: (String) -> [String] = { path in
@@ -97,13 +102,14 @@ enum AccountResolver {
             try? Data(contentsOf: URL(fileURLWithPath: path))
         }
     ) -> StoreLocation {
+        let resolvedHome = home ?? RuntimeConfig.cleaned(environment["HOME"]) ?? NSHomeDirectory()
         if let override = RuntimeConfig.first(["GEMINI_TASK_ACP_CHAT_STORE"], environment: environment) {
-            let identity = alias(environment: environment, home: home, readData: readData)
+            let identity = alias(environment: environment, home: resolvedHome, readData: readData)
             return StoreLocation(alias: identity.alias, aliasSource: identity.source, path: override.value)
         }
 
-        let identity = alias(environment: environment, home: home, readData: readData)
-        let root = (home as NSString).appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini")
+        let identity = alias(environment: environment, home: resolvedHome, readData: readData)
+        let root = (resolvedHome as NSString).appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini")
         if let name = identity.alias, !name.isEmpty {
             let path = (root as NSString).appendingPathComponent(name + "/ChatInfo2.store")
             return StoreLocation(alias: name, aliasSource: identity.source, path: path)
@@ -113,14 +119,25 @@ enum AccountResolver {
             let path = (root as NSString).appendingPathComponent(child + "/ChatInfo2.store")
             return fileExists(path) ? child : nil
         }
-        let chosen = stores.contains("user1") ? "user1" : stores.first
-        if let chosen {
-            let path = (root as NSString).appendingPathComponent(chosen + "/ChatInfo2.store")
-            let source = stores.count > 1 ? "fallback-preferred-user1" : "only-cache-directory"
-            return StoreLocation(alias: chosen, aliasSource: source, path: path)
+        if stores.count == 1, let only = stores.first {
+            let path = (root as NSString).appendingPathComponent(only + "/ChatInfo2.store")
+            return StoreLocation(
+                alias: only,
+                aliasSource: "only-cache-directory",
+                path: path,
+                candidateAliases: stores
+            )
+        }
+        if stores.count > 1 {
+            return StoreLocation(
+                alias: nil,
+                aliasSource: StoreLocation.ambiguousSource,
+                path: "",
+                candidateAliases: stores
+            )
         }
         let fallback = (root as NSString).appendingPathComponent("user1/ChatInfo2.store")
-        return StoreLocation(alias: "user1", aliasSource: "fallback-user1-missing", path: fallback)
+        return StoreLocation(alias: nil, aliasSource: "fallback-user1-missing", path: fallback, candidateAliases: [])
     }
 
     private static func alias(

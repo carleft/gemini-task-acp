@@ -9,7 +9,8 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     let pollInterval: TimeInterval = 0.20
     let fastPollInterval: TimeInterval = 0.10
-    var supportsAXImageExport: Bool { true }
+    // No independent byte provenance for native Copy. Both export overloads default to nil.
+    var supportsAXImageExport: Bool { false }
     static let signInMessage = "Gemini.app is not signed in. Open Gemini, sign in, and try again."
     let queue = DispatchQueue(label: "gemini-task-acp.ax")
     let marker = DispatchSpecificKey<Bool>()
@@ -27,37 +28,44 @@ final class LiveGeminiAXDriver: AgentDriver {
     var watchedStorePath = ""
     var baselines: [String: TurnBaseline] = [:]
     var lastSubmittedBaselineByChat: [String: StopTurnBaseline] = [:]
+    var inFlightSubmittedBaseline: StopTurnBaseline? = nil
+    var inFlightSubmittedBaselineChat: String? = nil
     var turnReplyStates: [String: TurnReplyState] = [:]
     var sessionRecency: [String] = []
     static let maxCachedSessions = 64
     var armedBaseline: TurnBaseline?
+    /// Set immediately before the single Send `AXPress` for the current submit; cleared when the submit ends.
+    var submitSendPressAttempted = false
+    var newChatPress: (before: NewChatStoreSnapshot, target: String?, minCreated: Double)?
     var armedSendPressedAt: TimeInterval?
     var sendPressedAtByChat: [String: TimeInterval] = [:]
     var lastObservedGeneration: UInt64 = 0
     var cache = AXCache()
     var healthTracker = AXHealthTracker()
-    var lastImageExportDiagnostics = ""
     var lastSubmitDiagnosticsValue: SubmitDiagnostics?
     var lastSubmitTimeoutSnapshotValue: SubmitTimeoutSnapshot?
+    var lastStopEvidenceValue: StopTurnEvidence = .notAttempted
     var pendingDeleteBatchFocusSnapshot: FocusSnapshot?
     var pendingDeleteBatchGeminiPID: pid_t = 0
-    var pendingDeleteBatchSidebarWasCollapsed = false
+    var pendingDeleteBatchWindow: AXUIElement?
+    /// New-task path expanded a collapsed sidebar; collapse after send-side selection review.
+    var pendingNewTaskSidebarCollapse = false
     private let preClickDialogsLock = NSLock()
-    private var preClickDialogsByChat: [String: [AXUIElement]] = [:]
+    private var preClickDialogsByChat: [String: PreClickDialogBaseline] = [:]
 
-    func setPreClickDialogs(_ dialogs: [AXUIElement], for chatUUID: String) {
+    func setPreClickDialogBaseline(_ baseline: PreClickDialogBaseline, for chatUUID: String) {
         let key = chatUUID.isEmpty ? "__default__" : chatUUID
         preClickDialogsLock.lock()
-        preClickDialogsByChat[key] = dialogs
+        preClickDialogsByChat[key] = baseline
         preClickDialogsLock.unlock()
     }
 
-    func preClickDialogs(for chatUUID: String) -> [AXUIElement] {
+    func preClickDialogBaseline(for chatUUID: String) -> PreClickDialogBaseline? {
         let key = chatUUID.isEmpty ? "__default__" : chatUUID
         preClickDialogsLock.lock()
-        let dialogs = preClickDialogsByChat[key] ?? []
+        let baseline = preClickDialogsByChat[key]
         preClickDialogsLock.unlock()
-        return dialogs
+        return baseline
     }
 
     func removePreClickDialogs(for chatUUID: String) {
@@ -169,19 +177,70 @@ final class LiveGeminiAXDriver: AgentDriver {
         attachments: [PromptAttachment],
         shouldCancel: (() -> Bool)?
     ) throws -> String {
+        try submit(
+            existingChatUUID: existingChatUUID,
+            mountDir: mountDir,
+            model: model,
+            prompt: prompt,
+            attachments: attachments,
+            shouldCancel: shouldCancel,
+            performSubmit: {
+                try self.submitImpl(
+                    existingChatUUID: existingChatUUID,
+                    mountDir: mountDir,
+                    model: model,
+                    prompt: prompt,
+                    attachments: attachments,
+                    shouldCancel: shouldCancel
+                )
+            }
+        )
+    }
+
+    func submit(
+        existingChatUUID: String,
+        mountDir: String,
+        model: String,
+        prompt: String,
+        attachments: [PromptAttachment],
+        shouldCancel: (() -> Bool)?,
+        performSubmit: () throws -> String
+    ) throws -> String {
         sync {
             lastSubmitDiagnosticsValue = nil
             lastSubmitTimeoutSnapshotValue = nil
         }
         return try withAXLock(op: "submit", timeout: AXProcessLock.submitTimeout, shouldCancel: shouldCancel) {
-            try submitImpl(
-                existingChatUUID: existingChatUUID,
-                mountDir: mountDir,
-                model: model,
-                prompt: prompt,
-                attachments: attachments,
-                shouldCancel: shouldCancel
-            )
+            if shouldCancel?() == true {
+                throw DriverError(
+                    message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                    kind: .axLockCancelled
+                )
+            }
+            submitSendPressAttempted = false
+            armedBaseline = nil
+            inFlightSubmittedBaseline = nil
+            inFlightSubmittedBaselineChat = nil
+            defer {
+                // Preserve one uncertain Send through ACP marker registration.
+                // The next serialized submit resets it before arming a new turn.
+                newChatPress = nil
+                clearInFlightSubmittedBaselineUnlessSendPressed()
+                submitSendPressAttempted = false
+                armedBaseline = nil
+            }
+            do {
+                return try performSubmit()
+            } catch {
+                if submitSendPressAttempted, shouldCancel?() == true,
+                   let recovered = recoverCancelledSend(existingChatUUID: existingChatUUID) {
+                    return recovered
+                }
+                guard submitSendPressAttempted, (error as? DriverError)?.maybeSent != true else { throw error }
+                // A failure in confirmation or UUID capture cannot prove that Send failed.
+                throw DriverError(message: L10n.Errors.renderKind(.maybeSent, locale: .en),
+                                  maybeSent: true, kind: .maybeSent)
+            }
         }
     }
 
@@ -233,6 +292,19 @@ final class LiveGeminiAXDriver: AgentDriver {
             return ToolCardResolveResult(
                 ok: false,
                 reason: "host-level-allow-blocked",
+                allowActionField: actionField,
+                actionSemantics: semantics
+            )
+        }
+        if allow, let expected,
+           GeminiUICatalog.isExpandedScopeAllow(
+            id: expected.allowButtonID ?? "",
+            title: expected.allowLabel ?? "",
+            description: expected.allowLabel ?? ""
+           ) {
+            return ToolCardResolveResult(
+                ok: false,
+                reason: "expanded-scope-allow-blocked",
                 allowActionField: actionField,
                 actionSemantics: semantics
             )
@@ -299,6 +371,10 @@ final class LiveGeminiAXDriver: AgentDriver {
         sync { lastSubmitTimeoutSnapshotValue }
     }
 
+    func lastStopEvidence() -> StopTurnEvidence? {
+        sync { lastStopEvidenceValue }
+    }
+
     func stopSelectedConversation(chatUUID: String) -> Bool {
         stopConversation(chatUUID: chatUUID, allowFocus: false)
     }
@@ -308,91 +384,178 @@ final class LiveGeminiAXDriver: AgentDriver {
     }
 
     private func stopConversation(chatUUID: String, allowFocus: Bool) -> Bool {
-        guard !chatUUID.isEmpty else { return false }
+        guard !chatUUID.isEmpty else {
+            sync { lastStopEvidenceValue = .notAttempted }
+            return false
+        }
         eventMonitor.signal()
-        return StopConversationCoordinator.stop(
+        let baseline = sync { lastSubmittedBaselineByChat[chatUUID] }
+        let turnBaseline = sync { baselines[chatUUID] }
+        let confirmBudget = min(8.0, RuntimeConfig.axLockTimeout())
+        let stopStarted = CFAbsoluteTimeGetCurrent()
+        var axAttempt: StopAXPressAttempt?
+        let result = StopConversationCoordinator.stopTurn(
             chatUUID: chatUUID,
-            isAlreadyTerminal: {
-                self.sync {
-                    let skip = StopConversationCoordinator.shouldSkipAXStop(
-                        chatUUID: chatUUID,
-                        chatStore: self.chatStore,
-                        decryptor: self.decryptor,
-                        baseline: self.lastSubmittedBaselineByChat[chatUUID]
-                    )
-                    if skip {
-                        StderrLog.write("stopConversation skipped AX (db already terminal) chat=\(chatUUID)")
-                    }
-                    return skip
-                }
-            },
+            preflight: { self.stopPreflightEvidence(chatUUID: chatUUID, baseline: baseline, turnBaseline: turnBaseline) },
             performAXStop: {
                 let timeout = min(5.0, RuntimeConfig.axLockTimeout())
-                return self.tryWithAXLock(op: "stopConversation", timeout: timeout) {
-                    if allowFocus {
-                        do { try self.focusImpl(chatUUID) } catch { return false }
+                let attempt = self.tryWithAXLock(op: "stopConversation", timeout: timeout) {
+                    guard self.verifyStopStoreIdentity(chatUUID: chatUUID, turnBaseline: turnBaseline) else {
+                        return StopAXPressAttempt.pressFailed
                     }
-                    let ids = self.locateCandidateIDs(chatUUID)
-                    return self.preservingFocus("stopConversation") { self.stopImpl(candidateIDs: ids) }
-                } ?? false
+                    var focusSearch: ScrollSearch?
+                    defer {
+                        if let focusSearch, let ctx = try? self.requireApp() {
+                            self.restoreFocusArtifacts(application: ctx.application, search: focusSearch)
+                        }
+                    }
+                    if allowFocus {
+                        do {
+                            focusSearch = try self.focusImpl(chatUUID, deferRestore: true)
+                        } catch {
+                            return .pressFailed
+                        }
+                    }
+                    guard self.verifyStopStoreIdentity(chatUUID: chatUUID, turnBaseline: turnBaseline) else {
+                        return .pressFailed
+                    }
+                    return self.preservingFocus("stopConversation") {
+                        self.stopImpl(chatUUID: chatUUID) {
+                            self.stopPreflightEvidence(chatUUID: chatUUID, baseline: baseline, turnBaseline: turnBaseline) == nil
+                        }
+                    }
+                }
+                axAttempt = attempt
+                return attempt == .pressed
+            },
+            confirmAfterAX: {
+                StopConversationCoordinator.waitForDBTerminalConfirmation(
+                    chatUUID: chatUUID,
+                    chatStore: self.chatStore,
+                    decryptor: self.decryptor,
+                    baseline: baseline,
+                    timeout: confirmBudget
+                )
+            },
+            postTerminalCheck: {
+                StopConversationCoordinator.shouldSkipAXStop(
+                    chatUUID: chatUUID,
+                    chatStore: self.chatStore,
+                    decryptor: self.decryptor,
+                    baseline: baseline
+                )
             }
         )
+        let evidence: StopTurnEvidence
+        if result.evidence.outcome == .axPressFailed, let axAttempt {
+            switch axAttempt {
+            case .noStopButton:
+                evidence = StopConversationCoordinator.evidence(
+                    for: false,
+                    outcome: .skippedNoStopButton,
+                    axPressed: false
+                )
+            case .notSelected:
+                evidence = StopConversationCoordinator.evidence(
+                    for: false,
+                    outcome: .skippedNotSelected,
+                    axPressed: false
+                )
+            default:
+                evidence = result.evidence
+            }
+        } else {
+            evidence = result.evidence
+        }
+        sync { lastStopEvidenceValue = evidence }
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - stopStarted) * 1000).rounded())
+        StderrLog.write("stop_turn outcome=\(evidence.outcome.rawValue) confirmed=\(evidence.stopConfirmed ? 1 : 0) axPressed=\(evidence.axPressed ? 1 : 0) elapsedMs=\(elapsedMs) budgetMs=\(Int(confirmBudget * 1000))")
+        return evidence.stopConfirmed
+            || evidence.outcome == .skippedAlreadyTerminal
     }
 
-    func exportGeneratedImage(
+    private func stopPreflightEvidence(
         chatUUID: String,
-        image: DecodedGeneratedImage,
-        excludedCardIdentifiers: Set<String>,
-        shouldCancel: @escaping () -> Bool
-    ) -> ExportedGeneratedImage? {
-        exportGeneratedImage(
-            chatUUID: chatUUID,
-            image: image,
-            excludedCardIdentifiers: excludedCardIdentifiers,
-            address: nil,
-            minConversationImageIndex: 0,
-            shouldCancel: shouldCancel
-        )
+        baseline: StopTurnBaseline?,
+        turnBaseline: TurnBaseline?
+    ) -> StopTurnEvidence? {
+        sync {
+            guard let baseline, baseline.generation != nil,
+                  verifyStopStoreIdentity(chatUUID: chatUUID, turnBaseline: turnBaseline) else {
+                return .notAttempted
+            }
+            switch StopConversationCoordinator.turnState(chatUUID: chatUUID, chatStore: chatStore,
+                                                         decryptor: decryptor, baseline: baseline) {
+            case .unknown:
+                return StopConversationCoordinator.evidence(for: false, outcome: .skippedNoEligibleUserRow, axPressed: false)
+            case .terminal:
+                return StopConversationCoordinator.evidence(for: true, outcome: .skippedAlreadyTerminal, axPressed: false)
+            case .active:
+                return nil
+            }
+        }
     }
 
-    func exportGeneratedImage(
-        chatUUID: String,
-        image: DecodedGeneratedImage,
-        excludedCardIdentifiers: Set<String>,
-        address: DBImageAddress?,
-        minConversationImageIndex: Int,
-        shouldCancel: @escaping () -> Bool
-    ) -> ExportedGeneratedImage? {
-        tryWithAXLock(
-            op: "exportGeneratedImage",
-            timeout: RuntimeConfig.axLockTimeout(),
-            shouldCancel: shouldCancel
-        ) {
-            exportGeneratedImageImpl(
-                chatUUID: chatUUID,
-                image: image,
-                excludedCardIdentifiers: excludedCardIdentifiers,
-                address: address,
-                minConversationImageIndex: minConversationImageIndex,
-                shouldCancel: shouldCancel
-            )
-        } ?? nil
+    private func verifyStopStoreIdentity(chatUUID: String, turnBaseline: TurnBaseline?) -> Bool {
+        guard let turnBaseline, turnBaseline.dbBaselineValid, let expected = turnBaseline.storePath,
+              let binding = try? chatBinding(chatUUID), binding.database.path == expected,
+              binding.uuid == chatUUID else { return false }
+        if turnBaseline.storeDevice != 0 || turnBaseline.storeInode != 0 {
+            guard binding.database.device == turnBaseline.storeDevice,
+                  binding.database.inode == turnBaseline.storeInode else { return false }
+        }
+        if let pinnedGen = turnBaseline.storeGeneration {
+            guard binding.database.generation == pinnedGen else { return false }
+        }
+        return true
+    }
+
+    func clearInFlightSubmittedBaselineUnlessSendPressed() {
+        guard !submitSendPressAttempted else { return }
+        inFlightSubmittedBaseline = nil
+        inFlightSubmittedBaselineChat = nil
+    }
+
+    private func imageBaseline(_ chatUUID: String) -> (TurnBaseline, TurnStoreReadPin)? {
+        guard let baseline = baselines[chatUUID], baseline.dbBaselineValid,
+              baseline.requireNewUserRow, baseline.storePath?.isEmpty == false,
+              let generation = baseline.storeGeneration,
+              baseline.storeDevice != 0, baseline.storeInode != 0,
+              (baseline.dbAssistantPK == nil) == (baseline.dbAssistantIndex == nil)
+        else { return nil }
+        return (baseline, TurnStoreReadPin(
+            generation: generation, device: baseline.storeDevice, inode: baseline.storeInode
+        ))
+    }
+
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        sync {
+            guard let (baseline, _) = imageBaseline(chatUUID) else { return .unknown }
+            guard let pk = baseline.dbAssistantPK else { return .verifiedEmpty }
+            return pk > 0 ? .assistantPK(pk) : .unknown
+        }
     }
 
     func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
-        sync { decryptor.computeImageAddress(chatUUID: chatUUID, messagePK: messagePK, imageSlotKey: imageSlotKey) }
+        sync {
+            guard let (baseline, pin) = imageBaseline(chatUUID) else { return nil }
+            return decryptor.computeImageAddress(
+                chatUUID: chatUUID, messagePK: messagePK, imageSlotKey: imageSlotKey,
+                expectedStorePath: baseline.storePath, expectedStorePin: pin,
+                afterAssistantPK: baseline.dbAssistantPK
+            )
+        }
     }
 
     func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
-        sync { decryptor.conversationImageCount(chatUUID: chatUUID, upToInclusivePK: upToInclusivePK) }
-    }
-
-    func turnBaselineAssistantPK(chatUUID: String) -> Int64? {
-        sync { baselines[chatUUID]?.dbAssistantPK }
-    }
-
-    func lastImageExportLogFields() -> String {
-        sync { lastImageExportDiagnostics }
+        sync {
+            guard let (baseline, pin) = imageBaseline(chatUUID),
+                  let pk = upToInclusivePK, pk == baseline.dbAssistantPK else { return nil }
+            return decryptor.conversationImageCount(
+                chatUUID: chatUUID, upToInclusivePK: pk,
+                expectedStorePath: baseline.storePath, expectedStorePin: pin
+            )
+        }
     }
 
     func releaseSession(chatUUID: String) {
@@ -435,6 +598,12 @@ final class LiveGeminiAXDriver: AgentDriver {
             axLockDepth += 1
             defer { axLockDepth -= 1 }
             invalidateCrossProcessUICache()
+            if shouldCancel?() == true {
+                throw DriverError(
+                    message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                    kind: .axLockCancelled
+                )
+            }
             return try body()
         }
     }
@@ -464,6 +633,7 @@ final class LiveGeminiAXDriver: AgentDriver {
             axLockDepth += 1
             defer { axLockDepth -= 1 }
             invalidateCrossProcessUICache()
+            if shouldCancel?() == true { return nil }
             return body()
         }
     }

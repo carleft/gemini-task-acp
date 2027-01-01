@@ -419,6 +419,39 @@ final class FocusGuardTests {
         XCTAssertEqual(activated, [prev])
     }
 
+    func testAccountResolverFailsClosedOnMultipleStores() {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        let root = (home as NSString).appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini")
+        for alias in ["user1", "user2"] {
+            let dir = (root as NSString).appendingPathComponent(alias)
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            FileManager.default.createFile(
+                atPath: (dir as NSString).appendingPathComponent("ChatInfo2.store"),
+                contents: Data()
+            )
+        }
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        let resolved = AccountResolver.resolveStore(home: home, environment: [:])
+        XCTAssertNil(resolved.alias)
+        XCTAssertEqual(resolved.path, "")
+        XCTAssertTrue(resolved.isAmbiguous)
+        XCTAssertEqual(resolved.candidateAliases, ["user1", "user2"])
+        XCTAssertEqual(resolved.aliasSource, StoreLocation.ambiguousSource)
+    }
+
+    func testAccountResolverSingleStoreUsesOnlyCacheDirectory() {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        let dir = (home as NSString).appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini/user9")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let store = (dir as NSString).appendingPathComponent("ChatInfo2.store")
+        FileManager.default.createFile(atPath: store, contents: Data())
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        let resolved = AccountResolver.resolveStore(home: home, environment: [:])
+        XCTAssertEqual(resolved.alias, "user9")
+        XCTAssertEqual(resolved.aliasSource, "only-cache-directory")
+        XCTAssertEqual(resolved.path, store)
+    }
+
     func testStoreResolverUsesAliasAndOverride() {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
         let root = (home as NSString).appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini/user3")
@@ -480,6 +513,8 @@ final class FocusGuardTests {
         testCaptureSnapshotReturnsNilWhenGeminiAlreadyFrontmost()
         testCaptureSnapshotRecordsPreviousAppAndState()
         testRestoreIfGeminiStoleFocusActivatesPreviousApp()
+        testAccountResolverFailsClosedOnMultipleStores()
+        testAccountResolverSingleStoreUsesOnlyCacheDirectory()
         testStoreResolverUsesAliasAndOverride()
         try testReaderJoinsRobinToChatUUIDWithoutBlob()
     }

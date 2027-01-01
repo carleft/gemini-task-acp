@@ -39,23 +39,15 @@ extension LiveGeminiAXDriver {
     }
 
     func removeFolderButton(_ window: AXUIElement) -> AXUIElement? {
-        let content = cachedContentContainer(in: window)
-        let root = CachedAXValidation.resolveComposerContainerRoot(
-            cachedContainer: cache.composerContainer,
-            content: content,
-            isValidInContent: {
-                axIsLiveElement($0, requireVisibleFrame: true)
-                    && axHasAncestor($0, matching: content, maxHops: axDefaultAncestorMaxHops)
-            },
-            clearContainer: { self.cache.composerContainer = nil }
-        )
-        return axFind(root, maxDepth: 12, where: { element in
-            guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
-            return GeminiUICatalog.isRemoveFolder(
-                help: axString(element, kAXHelpAttribute),
-                description: axString(element, kAXDescriptionAttribute)
-            )
-        })
+        guard let composer = cachedComposer(in: window) else { return nil }
+        guard let area = composerAttachmentRootsWithHop(from: composer),
+              area.hopLevel >= 2, let root = area.roots.first else { return nil }
+        var matches: [AXUIElement] = []
+        axFindAll(root, maxDepth: 10, where: { element in
+            axString(element, kAXRoleAttribute) == "AXButton"
+                && GeminiUICatalog.removeFolderHelps.all.contains(axString(element, kAXHelpAttribute))
+        }, into: &matches)
+        return matches.count == 1 ? matches.first : nil
     }
 
     static let backupScanAttributes: CFArray = [
@@ -65,14 +57,32 @@ extension LiveGeminiAXDriver {
         kAXChildrenAttribute,
     ] as CFArray
 
-    func dismissBackupFast(in root: AXUIElement) -> Bool {
-        guard let button = findBackupContinueFast(in: root, depth: 0) else { return false }
-        return preservingFocus("dismissBackupFast") {
-            axPress(button) == .success
-        }
+    func dismissBackupFast(in root: AXUIElement, shouldCancel: (() -> Bool)? = nil) -> Bool {
+        Self.dismissBackupIfActive(
+            shouldCancel: shouldCancel,
+            find: { self.findBackupContinueFast(in: root, depth: 0, shouldCancel: shouldCancel) },
+            press: { button in
+                self.preservingFocus("dismissBackupFast") {
+                    guard shouldCancel?() != true else { return false }
+                    return axPress(button) == .success
+                }
+            }
+        )
     }
 
-    func findBackupContinueFast(in element: AXUIElement, depth: Int) -> AXUIElement? {
+    static func dismissBackupIfActive<Button>(
+        shouldCancel: (() -> Bool)?, find: () -> Button?, press: (Button) -> Bool
+    ) -> Bool {
+        guard shouldCancel?() != true, let button = find(), shouldCancel?() != true else { return false }
+        return press(button)
+    }
+
+    func findBackupContinueFast(
+        in element: AXUIElement,
+        depth: Int,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> AXUIElement? {
+        if shouldCancel?() == true { return nil }
         if depth > 12 { return nil }
         guard let values = axCopyMultiple(element, attributes: Self.backupScanAttributes), values.count == 4 else { return nil }
         let role = values[0] as? String ?? ""
@@ -90,7 +100,10 @@ extension LiveGeminiAXDriver {
         }
         let children = values[3] as? [AXUIElement] ?? []
         for child in children {
-            if let found = findBackupContinueFast(in: child, depth: depth + 1) { return found }
+            if shouldCancel?() == true { return nil }
+            if let found = findBackupContinueFast(in: child, depth: depth + 1, shouldCancel: shouldCancel) {
+                return found
+            }
         }
         return nil
     }

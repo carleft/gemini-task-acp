@@ -241,12 +241,50 @@ function resolveCommandPath(flagValue) {
 }
 
 function readSettingsFile(settingsPath) {
-  let raw;
+  const parent = path.dirname(settingsPath);
   try {
-    raw = fs.readFileSync(settingsPath, "utf8");
+    const pst = fs.lstatSync(parent);
+    if (pst.isSymbolicLink()) {
+      throw new Error(`refusing symlink parent directory for settings: ${parent}`);
+    }
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+  const settingsMaxBytes = 16 * 1024 * 1024;
+  let raw;
+  let fileMode = 0o600;
+  try {
+    const st = fs.lstatSync(settingsPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`refusing non-regular settings file: ${settingsPath}`);
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new Error(`refusing foreign-owned settings file: ${settingsPath}`);
+    }
+    fileMode = st.mode & 0o777;
+    const flags =
+      fs.constants.O_RDONLY |
+      (fs.constants.O_NOFOLLOW || 0) |
+      (fs.constants.O_NONBLOCK || 0);
+    const fd = fs.openSync(settingsPath, flags);
+    try {
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile() || (typeof process.getuid === "function" && fst.uid !== process.getuid())) {
+        throw new Error(`refusing non-regular settings file: ${settingsPath}`);
+      }
+      if (fst.size > settingsMaxBytes) {
+        throw new Error(`refusing oversized settings file: ${settingsPath}`);
+      }
+      raw = fs.readFileSync(fd, "utf8");
+      fileMode = fst.mode & 0o777;
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch (err) {
     if (err && err.code === "ENOENT") return { existed: false, settings: {} };
-    throw new Error(`failed to read ${settingsPath}: ${err.message}`);
+    throw err instanceof Error && err.message.startsWith("refusing")
+      ? err
+      : new Error(`failed to read ${settingsPath}: ${err.message}`);
   }
   let parsed;
   try {
@@ -262,7 +300,7 @@ function readSettingsFile(settingsPath) {
       `existing ${settingsPath} has a non-object "providerInstances" value; refusing to modify it.`
     );
   }
-  return { existed: true, settings: parsed };
+  return { existed: true, settings: parsed, rawText: raw, fileMode };
 }
 
 function buildInstance(existing, opts, commandPath) {
@@ -361,37 +399,56 @@ function chooseMode(opts, { portOpen, hasWebSocket, t3 }) {
   );
 }
 
-function makeBackupPath(settingsPath) {
+function createSecureBackup(settingsPath, rawText) {
   const stamp = new Date().toISOString().replace(/[-:.]/g, "");
   const base = `${settingsPath}.bak-${stamp}`;
-  if (!fs.existsSync(base)) return base;
-  for (let n = 1; ; n++) {
-    const candidate = `${base}-${n}`;
-    if (!fs.existsSync(candidate)) return candidate;
+  for (let n = 0; ; n++) {
+    const candidate = n === 0 ? base : `${base}-${n}`;
+    try {
+      const flags =
+        fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        (fs.constants.O_NOFOLLOW || 0);
+      const fd = fs.openSync(candidate, flags, 0o600);
+      try {
+        fs.fchmodSync(fd, 0o600);
+        fs.writeFileSync(fd, rawText, "utf8");
+        fs.fsyncSync(fd);
+      } catch (writeErr) {
+        try {
+          fs.unlinkSync(candidate);
+        } catch (_unlinkErr) {
+          // ignore cleanup errors
+        }
+        throw writeErr;
+      } finally {
+        fs.closeSync(fd);
+      }
+      return candidate;
+    } catch (err) {
+      if (err && err.code === "EEXIST") continue;
+      throw err;
+    }
   }
 }
 
-function writeSettingsFile(settingsPath, settings, instanceId, instance) {
+function writeSettingsFile(settingsPath, settings, instanceId, instance, readMeta = {}) {
   const next = deepClone(settings);
   next.providerInstances = {
     ...(isPlainObject(next.providerInstances) ? next.providerInstances : {}),
     [instanceId]: deepClone(instance),
   };
 
-  let fileMode = 0o600;
-  let hasExistingFile = false;
-  try {
-    fileMode = fs.statSync(settingsPath).mode & 0o777;
-    hasExistingFile = true;
-  } catch {}
+  const fileMode = readMeta.fileMode ?? 0o600;
+  const hasExistingFile = Boolean(readMeta.rawText);
 
   const dir = path.dirname(settingsPath);
   fs.mkdirSync(dir, { recursive: true });
 
   let backupPath = null;
   if (hasExistingFile) {
-    backupPath = makeBackupPath(settingsPath);
-    fs.copyFileSync(settingsPath, backupPath);
+    backupPath = createSecureBackup(settingsPath, readMeta.rawText);
   }
 
   const tmpPath = path.join(
@@ -401,7 +458,13 @@ function writeSettingsFile(settingsPath, settings, instanceId, instance) {
   const text = JSON.stringify(next, null, 2) + "\n";
   let fd;
   try {
-    fd = fs.openSync(tmpPath, "wx", fileMode);
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(tmpPath, flags, fileMode);
+    fs.fchmodSync(fd, fileMode);
     fs.writeFileSync(fd, text, "utf8");
     fs.fsyncSync(fd);
     fs.closeSync(fd);
@@ -1025,7 +1088,13 @@ async function execute(opts, env, addCleanup) {
   };
 
   if (mode === "file") {
-    const { backupPath } = writeSettingsFile(settingsPath, settings, opts.instanceId, instance);
+    const { backupPath } = writeSettingsFile(
+      settingsPath,
+      settings,
+      opts.instanceId,
+      instance,
+      read
+    );
     console.log("mode: file");
     console.log(`updated ${settingsPath}` + (backupPath ? ` (backup: ${backupPath})` : ""));
     console.log("Start or restart T3 Code to load the gemini-task-acp provider.");

@@ -1,17 +1,57 @@
 import Darwin
 import Foundation
 
-// Prevent unit tests from writing into the user's real ~/.config/gemini-task-acp/
-// unless a test explicitly overrides env vars via withEnvironment.
-_ = setenv(BridgeLogStore.envKey, "off", 1)
-let unitTestSandboxRoot = FileManager.default.temporaryDirectory
-    .appendingPathComponent("gemini-task-acp-unit-\(getpid())-\(UUID().uuidString)")
-try? FileManager.default.createDirectory(at: unitTestSandboxRoot, withIntermediateDirectories: true)
-_ = setenv("GEMINI_TASK_ACP_STATE_DIR", unitTestSandboxRoot.path, 1)
+private var unitTestSandboxRoot: URL = {
+    let env = ProcessInfo.processInfo.environment
+    let parentPath = env["TMPDIR"].flatMap { raw -> String? in
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: trimmed, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        return trimmed
+    }
+    let parent = parentPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        ?? FileManager.default.temporaryDirectory
+    let root = parent
+        .appendingPathComponent("gemini-task-acp-unit-\(getpid())-\(UUID().uuidString)", isDirectory: true)
+        .resolvingSymlinksInPath()
+    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    for sub in ["home", "tmp", "state", "gemini"] {
+        let url = root.appendingPathComponent(sub, isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+    return root
+}()
 
 func cleanupUnitTestSandbox() {
     try? FileManager.default.removeItem(at: unitTestSandboxRoot)
 }
+
+atexit(cleanupUnitTestSandbox)
+
+for key in Array(ProcessInfo.processInfo.environment.keys)
+where key.hasPrefix("GEMINI_TASK_ACP_") || key.hasPrefix("T3CODE_") {
+    unsetenv(key)
+}
+
+let unitHome = unitTestSandboxRoot.appendingPathComponent("home", isDirectory: true).path
+let unitTmp = unitTestSandboxRoot.appendingPathComponent("tmp", isDirectory: true).path
+let unitState = unitTestSandboxRoot.appendingPathComponent("state", isDirectory: true).path
+let unitGemini = unitTestSandboxRoot.appendingPathComponent("gemini", isDirectory: true).path
+
+_ = setenv("HOME", unitHome, 1)
+_ = setenv("CFFIXED_USER_HOME", unitHome, 1)
+_ = setenv("TMPDIR", unitTmp, 1)
+_ = setenv("GEMINI_TASK_ACP_STATE_DIR", unitState, 1)
+_ = setenv(BridgeLogStore.envKey, "off", 1)
+_ = setenv("GEMINI_TASK_ACP_AUTO_WAKE", "0", 1)
+_ = setenv("GEMINI_TASK_ACP_KEYCHAIN_INTERACTION", "0", 1)
+_ = setenv("GEMINI_TASK_ACP_TRACE_CONTENT", "0", 1)
+_ = setenv("GEMINI_TASK_ACP_ACCOUNT_CONFIG", unitGemini + "/account_config", 1)
+_ = setenv("GEMINI_TASK_ACP_CHAT_STORE", unitGemini + "/ChatInfo2.store", 1)
+_ = setenv("GEMINI_TASK_ACP_PLIST", unitGemini + "/com.google.GeminiMacOS.plist", 1)
 
 let suites: [(name: String, run: () throws -> Void)] = [
     ("FocusGuard", { try FocusGuardTests().runAll() }),
@@ -37,6 +77,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("ImageInputAndPromptGuard", { try ImageInputAndPromptGuardTests().runAll() }),
     ("ReduceAXOperations", { try ReduceAXOperationsTests().runAll() }),
     ("ChatHistoryCleanup", { try ChatHistoryCleanupTests().runAll() }),
+    ("DeleteControlFlow", { try DeleteControlFlowTests().runAll() }),
     ("AXSelfHeal", { try AXSelfHealTests().runAll() }),
     ("L10n", { try L10nTests().runAll() }),
     ("CliLocalization", { try CliLocalizationTests().runAll() }),
@@ -51,6 +92,11 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("BridgeLog", { try BridgeLogTests().runAll() }),
     ("BugreportAndDrift", { try BugreportAndDriftTests().runAll() }),
     ("SetupConfigAndDoctor", { try SetupConfigAndDoctorTests().runAll() }),
+    ("P0FileOwnership", { try P0FileOwnershipRegressionTests().runAll() }),
+    ("P06Send", { try P06SendTests().runAll() }),
+    ("P06Stop", { try P06StopTests().runAll() }),
+    ("P06Isolation", { try P06IsolationTests().runAll() }),
+    ("TransportWrite", { try TransportWriteTests().runAll() }),
 ]
 
 private func writeStderr(_ text: String) {
@@ -95,7 +141,6 @@ if parsed.listOnly {
     for suite in suites {
         print(suite.name)
     }
-    cleanupUnitTestSandbox()
     exit(0)
 }
 
@@ -120,7 +165,6 @@ if parsed.filtered {
     selected = suites.filter { matchedNames.contains($0.name) }
     if selected.isEmpty {
         writeStderr("error: no test suites matched '\(parsed.selectors.joined(separator: ","))'\n")
-        cleanupUnitTestSandbox()
         exit(2)
     }
 } else {
@@ -130,8 +174,6 @@ if parsed.filtered {
 for suite in selected {
     runSection(suite.name, suite.run)
 }
-
-cleanupUnitTestSandbox()
 
 if TestLog.failures > 0 {
     writeStderr("\(TestLog.failures) assertion(s) failed\n")

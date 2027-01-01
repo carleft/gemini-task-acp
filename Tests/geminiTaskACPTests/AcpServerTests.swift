@@ -2185,6 +2185,7 @@ final class AcpServerTests {
         }
 
         final class SpyPermissionTransport: AcpTransport {
+            var outputClosed: Bool { false }
             private let lock = NSLock()
             private var responses: [String: [String: Any]] = [:]
             private var updates: [[String: Any]] = []
@@ -2193,22 +2194,25 @@ final class AcpServerTests {
 
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func respondError(id: Any, code: Int, message: String) {
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func notify(method: String, params: [String: Any]) {
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult {
                 lock.lock()
                 updates.append(["method": method, "params": params])
                 lock.unlock()
+                return .complete
             }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
                 if method == "session/request_permission" {
@@ -2241,7 +2245,11 @@ final class AcpServerTests {
                 }
                 return response(id: id)
             }
-        }
+
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         withEnvironment([
             "T3CODE_HOME": t3Home.path,
@@ -2273,7 +2281,8 @@ final class AcpServerTests {
             ])
             let finished = transport.waitForResponse(id: 3, timeout: 5.0)
             XCTAssertNotNil(finished, "cardless blocked turn must finish instead of hanging")
-            XCTAssertEqual((finished?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+            XCTAssertEqual((finished?["error"] as? [String: Any])?["code"] as? Int, -32603)
+            XCTAssertEqual(store.get(sessionId)?.unsettledTurn?.kind, .stopUnconfirmed)
             XCTAssertEqual(transport.permissionRequestCount(), 0)
             XCTAssertEqual(driver.resolveCallCount(), 0)
 
@@ -2385,6 +2394,7 @@ final class AcpServerTests {
         }
 
         final class PermissionDecisionTransport: AcpTransport {
+            var outputClosed: Bool { false }
             private let lock = NSLock()
             private var responses: [String: [String: Any]] = [:]
             private var updates: [[String: Any]] = []
@@ -2398,22 +2408,25 @@ final class AcpServerTests {
 
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func respondError(id: Any, code: Int, message: String) {
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func notify(method: String, params: [String: Any]) {
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult {
                 lock.lock()
                 updates.append(["method": method, "params": params])
                 lock.unlock()
+                return .complete
             }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
                 _ = timeout
@@ -2446,7 +2459,11 @@ final class AcpServerTests {
                 }
                 return response(id: id)
             }
-        }
+
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         let approval = ApprovalRequest(
             kind: "tool",
@@ -2568,24 +2585,27 @@ final class AcpServerTests {
         }
 
         final class AllowOnceTransport: AcpTransport {
+            var outputClosed: Bool { false }
             private let lock = NSLock()
             private var responses: [String: [String: Any]] = [:]
             private let signal = DispatchSemaphore(value: 0)
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func respondError(id: Any, code: Int, message: String) {
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func notify(method: String, params: [String: Any]) {}
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
                 _ = timeout
                 guard method == "session/request_permission" else { return nil }
@@ -2604,7 +2624,11 @@ final class AcpServerTests {
                 }
                 return response(id: id)
             }
-        }
+
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         withEnvironment([
             "T3CODE_HOME": t3Home.path,
@@ -2848,6 +2872,10 @@ private extension AcpServerTests {
             Thread.sleep(forTimeInterval: timeout)
         }
         func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+        var lateTerminal = false
+        func confirmUnsettledTurnTerminal(chatUUID: String, marker: UnsettledTurnMarker) -> Bool {
+            lateTerminal && chatUUID == "chat-1" && marker.chatUUID == chatUUID
+        }
         func stopSelectedConversation(chatUUID: String) -> Bool {
             selectedStops.append(chatUUID)
             return stopConversation(chatUUID: chatUUID)
@@ -2888,7 +2916,11 @@ private extension AcpServerTests {
             } else {
                 XCTAssertEqual(outcome.failure, L10n.acpTurnTimeout(seconds: "0.15", locale: .en))
             }
-            XCTAssertNil(outcome.errorData)
+            if cancel {
+                XCTAssertNil(outcome.errorData)
+            } else {
+                XCTAssertEqual(outcome.errorData?["code"] as? String, "STOP_UNCONFIRMED")
+            }
             XCTAssertEqual(driver.stops, ["chat-1"])
         }
     }
@@ -2937,12 +2969,14 @@ private extension AcpServerTests {
             return
         }
         let error = response["error"] as? [String: Any]
-        let succeeds = [.consentReady, .completeAtExpiry, .shortSettle, .confirmationBusyOnce, .busyThenProgress].contains(freeze)
+        let succeeds = [.completeAtExpiry, .shortSettle, .confirmationBusyOnce, .busyThenProgress].contains(freeze)
         if succeeds {
             XCTAssertEqual((response["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
         } else {
             XCTAssertEqual(error?["code"] as? Int, -32603)
             switch freeze {
+            case .consentReady:
+                XCTAssertEqual((error?["data"] as? [String: Any])?["code"] as? String, "STOP_UNCONFIRMED")
             case .confirmationHardFailure:
                 XCTAssertEqual(error?["message"] as? String, "DB reply read failed: fixture")
             case .confirmationBusy:
@@ -2957,7 +2991,15 @@ private extension AcpServerTests {
         }
         expectSuccess(6)
         prompt(7, a)
-        expectSuccess(7)
+        if succeeds {
+            expectSuccess(7)
+        } else {
+            let blocked = harness.waitForResponse(id: 7, timeout: 2)?["error"] as? [String: Any]
+            XCTAssertEqual((blocked?["data"] as? [String: Any])?["code"] as? String, "UNSETTLED_TURN")
+            driver.lateTerminal = true
+            prompt(8, a)
+            expectSuccess(8)
+        }
         switch freeze {
         case .permanentHold, .confirmationHold, .consentHold, .consentConfirmationHold:
             XCTAssertGreaterThan(driver.holds, 1)
@@ -2972,7 +3014,7 @@ private extension AcpServerTests {
         default:
             XCTAssertEqual(driver.confirmations, 0)
         }
-        XCTAssertEqual(driver.stops, succeeds ? [] : ["chat-1"])
+        XCTAssertEqual(driver.stops, succeeds || freeze == .consentReady ? [] : ["chat-1"])
         XCTAssertEqual(driver.selectedStops, driver.stops)
         XCTAssertEqual(harness.responseCount(id: 4), 1)
         if freeze == .consentHold {

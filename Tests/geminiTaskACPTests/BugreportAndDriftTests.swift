@@ -310,8 +310,15 @@ final class BugreportAndDriftTests {
         let lastTurnFile = stateDir.appendingPathComponent("last-turn.log")
         try "2026-12-25T00:00:01.000Z +00001ms [engine] turnId=abc obsSeq=0 begin cwd=/Users/alice/proj\n".write(to: lastTurnFile, atomically: true, encoding: .utf8)
         for i in 1...7 {
-            let f = turnsDir.appendingPathComponent(String(format: "20261225-00000%d-000-t%d.log", i, i))
-            try "turn \(i) path=/Users/alice/t\(i)\n".write(to: f, atomically: true, encoding: .utf8)
+            let f = turnsDir.appendingPathComponent(String(format: "20261225-00000%d-000-%08x.log", i, i))
+            let body = TurnLog.layerLine(
+                layer: "engine",
+                turnId: String(format: "%08x", i),
+                obsSeq: 0,
+                event: "begin",
+                fields: "session/prompt pid=1 sessionId=s-\(i) chatUUID=c rawPromptLen=0 promptLen=0 replySource=db buffering=line dbSettle=0.0 dbCompleteSettle=0.0"
+            )
+            try "2026-12-25T00:00:0\(i).000Z +00000ms \(body)\n".write(to: f, atomically: true, encoding: .utf8)
         }
 
         // Sensitive files that MUST NEVER be included in the bundle.
@@ -851,17 +858,20 @@ final class BugreportAndDriftTests {
         }
 
         final class NullTransport: AcpTransport {
+            var outputClosed: Bool { false }
             var permissionReply: [String: Any]? = nil
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {}
-            func respondError(id: Any, code: Int, message: String) {}
-            func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {}
-            func notify(method: String, params: [String: Any]) {}
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { .complete }
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult { .complete }
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
                 permissionReply
             }
-        }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         final class StubHost: TurnExecutionHost {
             func currentAdapter() -> ClientAdapter { GenericClientAdapter() }
@@ -1085,7 +1095,9 @@ final class BugreportAndDriftTests {
             )
             XCTAssertTrue(outcome.failure?.contains("failed to click the allow button") == true, outcome.failure ?? "nil")
             XCTAssertFalse(outcome.failure?.contains("verified baseline") == true, outcome.failure ?? "nil")
-            XCTAssertNil(outcome.errorData)
+            XCTAssertEqual(outcome.errorData?["code"] as? String, "STOP_UNCONFIRMED")
+            XCTAssertEqual(outcome.errorData?["stopConfirmed"] as? Bool, false)
+            XCTAssertNil(outcome.errorData?["geminiVersionDrift"])
         }
 
         // 8. Observation error caused by Keychain denial + newer Gemini.app -> NO drift hint.

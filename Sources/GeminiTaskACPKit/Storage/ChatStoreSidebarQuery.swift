@@ -109,31 +109,38 @@ struct ChatStoreSidebarQuery {
 
     /// Resolves sidebar button identifiers (`ZCHATUUID` or `ZROBINCONVERSATIONID`) in one or few queries.
     func sidebarChatMetas(matching identifiers: [String]) throws -> [String: ChatStoreReader.SidebarChatMeta] {
-        let needles = Array(
-            Set(
-                identifiers
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-            )
-        )
+        let trimmed = identifiers
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let needles = Array(Set(trimmed))
         guard !needles.isEmpty else { return [:] }
 
+        var lookupNeedles: [String] = []
+        var seenNeedles = Set<String>()
+        for needle in needles {
+            for expanded in orderedLookupNeedles(needle) where seenNeedles.insert(expanded).inserted {
+                lookupNeedles.append(expanded)
+            }
+        }
+
         struct FetchedRow {
+            var pk: Int64
+            var zOpt: Int
             var chatUUID: String
             var robinConversationID: String
-            var rowID: Int64
             var messageCount: Int
         }
         var fetched: [FetchedRow] = []
         let chunkSize = 500
         var offset = 0
-        while offset < needles.count {
-            let chunk = Array(needles[offset..<min(offset + chunkSize, needles.count)])
+        while offset < lookupNeedles.count {
+            let chunk = Array(lookupNeedles[offset..<min(offset + chunkSize, lookupNeedles.count)])
             offset += chunkSize
             let placeholders = (1...chunk.count).map { "?\($0)" }.joined(separator: ", ")
             let robinPlaceholders = (1...chunk.count).map { "?\(chunk.count + $0)" }.joined(separator: ", ")
             let sql = """
-            SELECT c.ZCHATUUID, IFNULL(c.ZROBINCONVERSATIONID, ''), c.rowid, IFNULL(m.cnt, 0)
+            SELECT c.Z_PK, IFNULL(c.Z_OPT, 0), c.ZCHATUUID, IFNULL(c.ZROBINCONVERSATIONID, ''),
+                   IFNULL(m.cnt, 0)
             FROM ZCHATINFOSTOREDMODEL c
             LEFT JOIN (
               SELECT ZCHATUUID, COUNT(*) AS cnt
@@ -156,30 +163,45 @@ struct ChatStoreSidebarQuery {
                     throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
                 }
                 fetched.append(FetchedRow(
-                    chatUUID: sqlite.columnText(statement, 0),
-                    robinConversationID: sqlite.columnText(statement, 1),
-                    rowID: sqlite.columnInt64(statement, 2),
-                    messageCount: sqlite.columnInt(statement, 3)
+                    pk: sqlite.columnInt64(statement, 0),
+                    zOpt: sqlite.columnInt(statement, 1),
+                    chatUUID: sqlite.columnText(statement, 2),
+                    robinConversationID: sqlite.columnText(statement, 3),
+                    messageCount: sqlite.columnInt(statement, 4)
                 ))
             }
         }
 
-        var out: [String: ChatStoreReader.SidebarChatMeta] = [:]
-        for needle in needles {
-            guard let row = fetched.first(where: { $0.chatUUID == needle || $0.robinConversationID == needle })
-            else { continue }
-            let meta = ChatStoreReader.SidebarChatMeta(
+        func meta(for row: FetchedRow) -> ChatStoreReader.SidebarChatMeta {
+            ChatStoreReader.SidebarChatMeta(
                 chatUUID: row.chatUUID,
-                rowID: row.rowID,
+                rowID: row.pk,
                 messageCount: row.messageCount
             )
-            out[needle] = meta
-            if row.chatUUID != needle, out[row.chatUUID] == nil {
-                out[row.chatUUID] = meta
-            }
-            if !row.robinConversationID.isEmpty, row.robinConversationID != needle,
-               out[row.robinConversationID] == nil {
-                out[row.robinConversationID] = meta
+        }
+
+        var out: [String: ChatStoreReader.SidebarChatMeta] = [:]
+        for needle in needles {
+            guard let row = resolveUniqueMatch(for: needle, rows: fetched, meta: {
+                SidebarMatchRow(
+                    pk: $0.pk,
+                    zOpt: $0.zOpt,
+                    chatUUID: $0.chatUUID,
+                    robinConversationID: $0.robinConversationID
+                )
+            }) else { continue }
+            out[needle] = meta(for: row)
+            let chatUUID = row.chatUUID
+            if !chatUUID.isEmpty, out[chatUUID] == nil,
+               resolveUniqueMatch(for: chatUUID, rows: fetched, meta: {
+                   SidebarMatchRow(
+                       pk: $0.pk,
+                       zOpt: $0.zOpt,
+                       chatUUID: $0.chatUUID,
+                       robinConversationID: $0.robinConversationID
+                   )
+               })?.chatUUID == chatUUID {
+                out[chatUUID] = meta(for: row)
             }
         }
         return out
@@ -258,6 +280,13 @@ struct ChatStoreSidebarQuery {
         return rows
     }
 
+    private struct SidebarMatchRow {
+        var pk: Int64
+        var zOpt: Int
+        var chatUUID: String
+        var robinConversationID: String
+    }
+
     private struct MatchedChatInfoRow {
         var pk: Int64
         var zOpt: Int
@@ -265,6 +294,42 @@ struct ChatStoreSidebarQuery {
         var robinConversationID: String
         var updatedTime: Double
         var encryptedBytes: Data?
+    }
+
+    private func resolveUniqueMatch<T>(
+        for needle: String,
+        rows: [T],
+        meta: (T) -> SidebarMatchRow
+    ) -> T? {
+        let needles = orderedLookupNeedles(needle)
+        guard let primary = needles.first else { return nil }
+        let needleSet = Set(needles)
+
+        func pick(from tier: [T]) -> T? {
+            let distinctUUIDs = Set(tier.map { meta($0).chatUUID }.filter { !$0.isEmpty })
+            guard distinctUUIDs.count == 1 else { return nil }
+            return tier.max { lhs, rhs in
+                let l = meta(lhs)
+                let r = meta(rhs)
+                if l.zOpt != r.zOpt { return l.zOpt < r.zOpt }
+                return l.pk < r.pk
+            }
+        }
+
+        let tier0 = rows.filter { meta($0).chatUUID == primary }
+        let tier1 = rows.filter {
+            let m = meta($0)
+            return m.chatUUID != primary && needleSet.contains(m.chatUUID)
+        }
+        let tier2 = rows.filter { meta($0).robinConversationID == primary }
+        let tier3 = rows.filter {
+            let m = meta($0)
+            return m.robinConversationID != primary && needleSet.contains(m.robinConversationID)
+        }
+        for tier in [tier0, tier1, tier2, tier3] where !tier.isEmpty {
+            return pick(from: tier)
+        }
+        return nil
     }
 
     private func orderedLookupNeedles(_ needle: String) -> [String] {
@@ -294,20 +359,14 @@ struct ChatStoreSidebarQuery {
 
     private func matchedChatInfoRow(matching needle: String) throws -> MatchedChatInfoRow? {
         let needles = orderedLookupNeedles(needle)
-        guard let primary = needles.first else { return nil }
+        guard needles.first != nil else { return nil }
         let placeholders = Array(repeating: "?", count: needles.count).joined(separator: ", ")
         let sql = """
         SELECT Z_PK, IFNULL(Z_OPT, 0), IFNULL(ZCHATUUID, ''), IFNULL(ZROBINCONVERSATIONID, ''),
                IFNULL(ZLASTUPDATEDTIME, 0), ZENCRYPTEDPROTOBYTES
         FROM ZCHATINFOSTOREDMODEL
         WHERE ZCHATUUID IN (\(placeholders)) OR ZROBINCONVERSATIONID IN (\(placeholders))
-        ORDER BY CASE
-          WHEN ZCHATUUID = ? THEN 0
-          WHEN ZCHATUUID IN (\(placeholders)) THEN 1
-          WHEN ZROBINCONVERSATIONID = ? THEN 2
-          ELSE 3
-        END, Z_OPT DESC, Z_PK DESC
-        LIMIT 1
+        LIMIT 32
         """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
@@ -320,26 +379,30 @@ struct ChatStoreSidebarQuery {
             sqlite.bind(value, to: statement, at: position)
             position += 1
         }
-        sqlite.bind(primary, to: statement, at: position)
-        position += 1
-        for value in needles {
-            sqlite.bind(value, to: statement, at: position)
-            position += 1
+        var fetched: [MatchedChatInfoRow] = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else {
+                throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+            }
+            fetched.append(MatchedChatInfoRow(
+                pk: sqlite.columnInt64(statement, 0),
+                zOpt: sqlite.columnInt(statement, 1),
+                chatUUID: sqlite.columnText(statement, 2),
+                robinConversationID: sqlite.columnText(statement, 3),
+                updatedTime: sqlite.columnDouble(statement, 4),
+                encryptedBytes: sqlite.columnBlob(statement, 5)
+            ))
         }
-        sqlite.bind(primary, to: statement, at: position)
-        let step = sqlite3_step(statement)
-        if step == SQLITE_DONE { return nil }
-        guard step == SQLITE_ROW else {
-            throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+        return resolveUniqueMatch(for: needle, rows: fetched) { row in
+            SidebarMatchRow(
+                pk: row.pk,
+                zOpt: row.zOpt,
+                chatUUID: row.chatUUID,
+                robinConversationID: row.robinConversationID
+            )
         }
-        return MatchedChatInfoRow(
-            pk: sqlite.columnInt64(statement, 0),
-            zOpt: sqlite.columnInt(statement, 1),
-            chatUUID: sqlite.columnText(statement, 2),
-            robinConversationID: sqlite.columnText(statement, 3),
-            updatedTime: sqlite.columnDouble(statement, 4),
-            encryptedBytes: sqlite.columnBlob(statement, 5)
-        )
     }
 
     private func sidebarVisibleCount() throws -> Int {

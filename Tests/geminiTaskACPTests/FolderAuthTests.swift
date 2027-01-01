@@ -8,6 +8,42 @@ final class FolderAuthTests {
         try testT3ScratchDirectoryDetection()
         try testScratchAndWorkspaceSessionsCompleteWithoutFolderBlocking()
         try testGenericScratchAndUnauthorizedSessionsPassThrough()
+        testConnectedFoldersFailsClosedWithoutAlias()
+        try testExplicitAliasSkipsAmbiguousResolver()
+    }
+
+    func testConnectedFoldersFailsClosedWithoutAlias() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-auth-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = root.appendingPathComponent("Gemini.plist")
+        let dict: NSDictionary = [
+            "user1_connected_folders_bookmarks": [:],
+            "user2_connected_folders_bookmarks": [:],
+        ]
+        XCTAssertTrue(dict.write(toFile: plist.path, atomically: true))
+        XCTAssertEqual(
+            FolderAuthResolver.connectedFolders(environment: ["GEMINI_TASK_ACP_PLIST": plist.path], plist: plist.path),
+            []
+        )
+    }
+
+    func testExplicitAliasSkipsAmbiguousResolver() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("gemdex-auth-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Projects")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let plist = root.appendingPathComponent("Gemini.plist")
+        let bookmark = try folder.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        let dict: NSDictionary = ["user9_connected_folders_bookmarks": ["projects": bookmark]]
+        XCTAssertTrue(dict.write(toFile: plist.path, atomically: true))
+        let folders = FolderAuthResolver.connectedFolders(
+            environment: ["GEMINI_TASK_ACP_PLIST": plist.path],
+            alias: "user9",
+            plist: plist.path
+        )
+        XCTAssertEqual(folders, [FolderAuthResolver.canonical(folder.path)])
     }
 
     func testFolderBookmarkResolvesConnectedFolders() throws {

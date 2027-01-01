@@ -1,10 +1,19 @@
 import Foundation
 
 struct TurnDispatchCounters {
+    var missingImage = false
     var answerChunks = 0
     var thoughtChunks = 0
     var statusChunks = 0
+    var imageChunks = 0
+    var toolCallChunks = 0
+    var richMediaChunks = 0
     var reflows = 0
+
+    var hasPartialOutput: Bool {
+        answerChunks > 0 || imageChunks > 0 || thoughtChunks > 0
+            || statusChunks > 0 || richMediaChunks > 0 || toolCallChunks > 0
+    }
 }
 
 /// Emits ACP `session/update` notifications and records presenter emit/drop decisions.
@@ -34,7 +43,8 @@ struct TurnEventEmitter {
         return (status, contentText)
     }
 
-    func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) {
+    @discardableResult
+    func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) -> FrameWriteResult {
         var update: [String: Any] = [
             "sessionUpdate": kind,
             "content": [
@@ -45,12 +55,13 @@ struct TurnEventEmitter {
         if let messageId, !messageId.isEmpty {
             update["messageId"] = messageId
         }
-        transport.notify(method: "session/update", params: [
+        return transport.notify(method: "session/update", params: [
             "sessionId": sessionId,
             "update": update,
         ])
     }
 
+    @discardableResult
     func emitToolCall(
         sessionId: String,
         toolCallId: String,
@@ -60,7 +71,7 @@ struct TurnEventEmitter {
         isUpdate: Bool,
         rawInput: [String: String],
         contentText: String?
-    ) {
+    ) -> FrameWriteResult {
         let wired = Self.wireToolCallStatus(status, contentText: contentText)
         var update: [String: Any] = [
             "sessionUpdate": isUpdate ? "tool_call_update" : "tool_call",
@@ -83,13 +94,14 @@ struct TurnEventEmitter {
                 ],
             ]
         }
-        transport.notify(method: "session/update", params: [
+        return transport.notify(method: "session/update", params: [
             "sessionId": sessionId,
             "update": update,
         ])
     }
 
-    func emitImageBlock(sessionId: String, dataBase64: String, mimeType: String, messageId: String?) {
+    @discardableResult
+    func emitImageBlock(sessionId: String, dataBase64: String, mimeType: String, messageId: String?) -> FrameWriteResult {
         var update: [String: Any] = [
             "sessionUpdate": "agent_message_chunk",
             "content": [
@@ -101,7 +113,7 @@ struct TurnEventEmitter {
         if let messageId, !messageId.isEmpty {
             update["messageId"] = messageId
         }
-        transport.notify(method: "session/update", params: [
+        return transport.notify(method: "session/update", params: [
             "sessionId": sessionId,
             "update": update,
         ])
@@ -160,9 +172,14 @@ struct TurnEventEmitter {
             }
         }
         for event in presented.events {
+            if transport.outputClosed { break }
             switch event {
             case .thought(let text, let messageId, let source, let cumulative):
-                emit(sessionId: sessionId, kind: "agent_thought_chunk", text: text, messageId: messageId)
+                let result = emit(sessionId: sessionId, kind: "agent_thought_chunk", text: text, messageId: messageId)
+                guard result == .complete else {
+                    if result == .notWritten || result == .partial { return }
+                    continue
+                }
                 if source == .f31 {
                     counters.statusChunks += 1
                     trace.statusChunks = counters.statusChunks
@@ -186,10 +203,17 @@ struct TurnEventEmitter {
                     fields: "kind=agent_thought_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(cumulative) reflowed=0 source=\(source.rawValue)"
                 )
             case .answer(let text, let messageId, let reflowed, let cumulative):
-                emit(sessionId: sessionId, kind: "agent_message_chunk", text: text, messageId: messageId)
+                let result = emit(sessionId: sessionId, kind: "agent_message_chunk", text: text, messageId: messageId)
+                guard result == .complete else {
+                    if result == .notWritten || result == .partial { return }
+                    continue
+                }
                 counters.answerChunks += 1
                 trace.answerChunks = counters.answerChunks
-                if reflowed { trace.reflows += 1 }
+                if reflowed {
+                    counters.reflows += 1
+                    trace.reflows += 1
+                }
                 trace.recordAcpSend(
                     kind: "agent_message_chunk",
                     text: text,
@@ -207,7 +231,7 @@ struct TurnEventEmitter {
                 )
             case .toolCall(let toolCallId, let title, let kind, let status, let isUpdate, let rawInput, let contentText, _):
                 let wired = Self.wireToolCallStatus(status, contentText: contentText)
-                emitToolCall(
+                let result = emitToolCall(
                     sessionId: sessionId,
                     toolCallId: toolCallId,
                     title: title,
@@ -217,6 +241,11 @@ struct TurnEventEmitter {
                     rawInput: rawInput,
                     contentText: contentText
                 )
+                guard result == .complete else {
+                    if result == .notWritten || result == .partial { return }
+                    continue
+                }
+                counters.toolCallChunks += 1
                 trace.recordToolCallSend(
                     isUpdate: isUpdate,
                     toolCallId: toolCallId,
@@ -232,7 +261,12 @@ struct TurnEventEmitter {
                     fields: "kind=\(isUpdate ? "tool_call_update" : "tool_call") toolKind=\(kind) status=\(wired.status) source=f31_tool"
                 )
             case .richMedia(let text, let messageId, let source, let cumulative):
-                emit(sessionId: sessionId, kind: "agent_message_chunk", text: text, messageId: messageId)
+                let result = emit(sessionId: sessionId, kind: "agent_message_chunk", text: text, messageId: messageId)
+                guard result == .complete else {
+                    if result == .notWritten || result == .partial { return }
+                    continue
+                }
+                counters.richMediaChunks += 1
                 trace.recordAcpSend(
                     kind: "agent_message_chunk",
                     text: text,
@@ -249,11 +283,19 @@ struct TurnEventEmitter {
                     fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(text.count) cumulativeLen=\(cumulative) reflowed=0 source=\(source.rawValue)"
                 )
             case .image(let markdownText, let imageDataBase64, let mimeType, let renderMode, let imageKey, let byteSize, let messageId, _):
+                let result: FrameWriteResult
                 if let imageDataBase64, let mimeType, renderMode == "acp_image_block" {
-                    emitImageBlock(sessionId: sessionId, dataBase64: imageDataBase64, mimeType: mimeType, messageId: messageId)
+                    result = emitImageBlock(sessionId: sessionId, dataBase64: imageDataBase64, mimeType: mimeType, messageId: messageId)
                 } else if let markdownText {
-                    emit(sessionId: sessionId, kind: "agent_message_chunk", text: markdownText, messageId: messageId)
+                    result = emit(sessionId: sessionId, kind: "agent_message_chunk", text: markdownText, messageId: messageId)
+                } else {
+                    continue
                 }
+                guard result == .complete else {
+                    if result == .notWritten || result == .partial { return }
+                    continue
+                }
+                counters.imageChunks += 1
                 trace.recordImageSend(
                     renderMode: renderMode,
                     mimeType: mimeType,

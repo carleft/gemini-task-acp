@@ -87,6 +87,11 @@ final class ChatStoreReader {
         try bindingQuery.emptyChatUUIDs()
     }
 
+    /// Every chat UUID with no message rows, regardless of `Z_OPT`.
+    func zeroMessageChatUUIDs() throws -> Set<String> {
+        try bindingQuery.zeroMessageChatUUIDs()
+    }
+
     func chatRowID(for chatUUID: String) throws -> Int64? {
         try bindingQuery.chatRowID(for: chatUUID)
     }
@@ -104,11 +109,13 @@ final class ChatStoreReader {
     /// `ZCREATEDTIME > 0` older than `minCreatedTimestamp` are excluded.
     func newUserMessageChats(
         afterMessagePK: Int64,
-        minCreatedTimestamp: Double?
+        minCreatedTimestamp: Double?,
+        requireCiphertext: Bool = true
     ) throws -> [NewUserMessageCandidate] {
         try bindingQuery.newUserMessageChats(
             afterMessagePK: afterMessagePK,
-            minCreatedTimestamp: minCreatedTimestamp
+            minCreatedTimestamp: minCreatedTimestamp,
+            requireCiphertext: requireCiphertext
         )
     }
 
@@ -160,6 +167,10 @@ final class ChatStoreReader {
         )
     }
 
+    func rawUserPKs(chatUUID: String, afterPK: Int64) throws -> [Int64] {
+        try messageQuery.rawUserPKs(chatUUID: chatUUID, afterPK: afterPK)
+    }
+
     func latestAssistantMeta(chatUUID: String) throws -> AssistantMessageMeta? {
         try messageQuery.latestAssistantMeta(chatUUID: chatUUID)
     }
@@ -196,5 +207,13 @@ final class ChatStoreReader {
 
     func recentEncryptedAssistantRows(chatUUID: String? = nil, limit: Int) throws -> [EncryptedAssistantRow] {
         try messageQuery.recentEncryptedAssistantRows(chatUUID: chatUUID, limit: limit)
+    }
+
+    func withReadSnapshot<T>(_ body: () throws -> T) throws -> T {
+        do {
+            return try sqlite.withReadTransaction(body)
+        } catch let failure as SQLiteFailure {
+            throw StoreError.query(failure.message, code: failure.code)
+        }
     }
 }

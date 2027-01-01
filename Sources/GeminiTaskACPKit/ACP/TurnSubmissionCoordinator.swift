@@ -47,7 +47,7 @@ struct TurnSubmissionCoordinator {
     ) -> TurnSubmissionResult {
         var stored: SessionRecord
         do {
-            guard let fresh = try sessions.getFresh(record.sessionId) else {
+            guard let fresh = try sessions.getFresh(record.sessionId), !fresh.deletionBlocked else {
                 let locale = L10n.resolve(environment: environment)
                 return .finished(.failure(L10n.acpUnknownSession(locale: locale)))
             }
@@ -55,6 +55,17 @@ struct TurnSubmissionCoordinator {
         } catch {
             let locale = L10n.resolve(environment: environment)
             return .finished(.failure(L10n.acpTurnFailed(locale: locale)))
+        }
+        switch host.verifyTurnIsolationAdmission(record: stored) {
+        case .allowed:
+            break
+        case .blockedUnsettled:
+            return .finished(.failure(
+                L10n.acpTurnFailed(locale: L10n.resolve(environment: environment)),
+                data: ["code": "UNSETTLED_TURN", "stopConfirmed": false]
+            ))
+        case .groupLeaseBusy:
+            return .finished(.failure(L10n.acpTurnAlreadyInProgress(locale: L10n.resolve(environment: environment))))
         }
         let firstTurn = stored.chatUUID.isEmpty
         let selected = adapter ?? host.currentAdapter()
@@ -107,6 +118,22 @@ struct TurnSubmissionCoordinator {
         let consumedRequestedModel = RuntimeConfig.cleaned(stored.requestedModel)
         let requestedModel = consumedRequestedModel ?? ""
         do {
+            guard let current = try sessions.getFresh(stored.sessionId), !current.deletionBlocked,
+                  current.chatUUID == stored.chatUUID else {
+                return .finished(.failure(L10n.acpTurnFailed(locale: L10n.resolve(environment: environment))))
+            }
+            stored = current
+            switch host.verifyTurnIsolationAdmission(record: stored) {
+            case .allowed:
+                break
+            case .blockedUnsettled:
+                return .finished(.failure(
+                    L10n.acpTurnFailed(locale: L10n.resolve(environment: environment)),
+                    data: ["code": "UNSETTLED_TURN", "stopConfirmed": false]
+                ))
+            case .groupLeaseBusy:
+                return .finished(.failure(L10n.acpTurnAlreadyInProgress(locale: L10n.resolve(environment: environment))))
+            }
             chatUUID = try driver.submit(
                 existingChatUUID: stored.chatUUID,
                 mountDir: scratchFirstTurn ? "" : (firstTurn ? (stored.mountDir ?? "") : ""),
@@ -142,7 +169,50 @@ struct TurnSubmissionCoordinator {
         } catch {
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
             let driverError = error as? DriverError
-            if driverError?.kind == .axLockCancelled || control.isCancelled() {
+            // Cancellation cannot undo an attempted send. Preserve the no-retry signal.
+            let isMaybeSent = driverError?.maybeSent == true
+            let outputClosed = control.isOutputClosed()
+            let cancelled = driverError?.kind == .axLockCancelled || control.isCancelled()
+            if outputClosed && !isMaybeSent {
+                let locale = L10n.resolve(environment: environment)
+                turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=0 outputClosed=1")
+                trace.begin(
+                    sessionId: stored.sessionId,
+                    chatUUID: stored.chatUUID,
+                    prompt: text,
+                    turnId: turnId,
+                    startedAt: turnStart,
+                    clientAdapter: selected.id
+                )
+                recorder.logPromptIngress(
+                    turnId: turnId,
+                    attachments: attachments,
+                    unhandledPromptBlocks: unhandledPromptBlocks,
+                    trace: trace,
+                    writeTurnLog: false
+                )
+                trace.recordEngineEvent(event: "fail", obsSeq: 0, reason: "transport-closed")
+                recorder.logEnd(
+                    trace: trace,
+                    turnId: turnId,
+                    obsSeq: 0,
+                    stopReason: "failure",
+                    because: "transport-closed",
+                    sample: nil,
+                    engine: nil,
+                    polls: 0,
+                    counters: TurnDispatchCounters()
+                )
+                return .finished(.failure(
+                    L10n.acpTurnDeliveryFailed(locale: locale),
+                    data: [
+                        "code": TurnTerminalOutcome.outcomeFailedCode,
+                        "reason": "transport-closed",
+                        "partial": false,
+                    ]
+                ))
+            }
+            if cancelled && !isMaybeSent {
                 turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=0 cancelled=1")
                 trace.begin(
                     sessionId: stored.sessionId,
@@ -174,11 +244,10 @@ struct TurnSubmissionCoordinator {
                 )
                 return .finished(.stop("cancelled"))
             }
-            let isMaybeSent = driverError?.maybeSent == true
-            let isUnavailableModel = driverError?.unavailableModel == true
+            let isUnavailableModel = !isMaybeSent && driverError?.unavailableModel == true
             if isUnavailableModel, let consumed = consumedRequestedModel {
                 let now = Date().timeIntervalSince1970
-                let resetResult = sessions.mutate(stored.sessionId) { record in
+                let resetResult = sessions.mutate(stored.sessionId, requireActive: true) { record in
                     if RuntimeConfig.cleaned(record.requestedModel) == consumed {
                         record.requestedModel = nil
                         record.updatedAt = now
@@ -195,10 +264,16 @@ struct TurnSubmissionCoordinator {
             }
             let maybeSent = isMaybeSent ? 1 : 0
             let errorData: [String: Any]?
-            if case .failedTurnError(let retried) = driverError?.kind {
+            if isMaybeSent {
+                var data: [String: Any] = ["code": "MAYBE_SENT", "maybeSent": true]
+                if outputClosed {
+                    data["transportClosed"] = true
+                } else if cancelled {
+                    data["cancelled"] = true
+                }
+                errorData = data
+            } else if case .failedTurnError(let retried) = driverError?.kind {
                 errorData = ["code": "GEMINI_FAILED_TURN", "maybeSent": false, "retried": retried]
-            } else if isMaybeSent {
-                errorData = ["code": "MAYBE_SENT", "maybeSent": true]
             } else if isUnavailableModel {
                 errorData = ["code": "MODEL_UNAVAILABLE"]
             } else {
@@ -241,8 +316,13 @@ struct TurnSubmissionCoordinator {
             }
             let locale = L10n.resolve(environment: environment)
             let annotator = TurnFailureAnnotator(driver: driver, turnLog: turnLog)
+            var message = L10n.Errors.render(error, locale: locale)
+            if isMaybeSent && !message.contains("MAYBE_SENT") {
+                let warning = L10n.Errors.renderKind(.maybeSent, locale: locale)
+                message = driverError?.kind == .maybeSent ? warning + " " + message : warning
+            }
             let outcome = annotator.annotate(
-                message: L10n.Errors.render(error, locale: locale),
+                message: message,
                 errorData: errorData,
                 plausible: GeminiRuntimeDriftHint.isDriftPlausible(error: error),
                 reason: "send_prompt",
@@ -284,11 +364,6 @@ struct TurnSubmissionCoordinator {
         if control.isCancelled() {
             let persistedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
             let now = Date().timeIntervalSince1970
-            defer {
-                if !persistedChatUUID.isEmpty && control.claimStopConversation() {
-                    _ = driver.stopConversation(chatUUID: persistedChatUUID)
-                }
-            }
             if let persistError = Self.persistBindingAfterSend(
                 sessions: sessions,
                 sessionId: stored.sessionId,
@@ -302,7 +377,41 @@ struct TurnSubmissionCoordinator {
                 trace: trace,
                 recorder: recorder
             ) {
+                if !persistedChatUUID.isEmpty {
+                    _ = TurnStopCoordinator.stopIfNeeded(
+                        driver: driver,
+                        chatUUID: persistedChatUUID,
+                        control: control,
+                        selectedOnly: false
+                    )
+                }
                 return persistError
+            }
+            if !persistedChatUUID.isEmpty {
+                _ = TurnStopCoordinator.stopIfNeeded(
+                    driver: driver,
+                    chatUUID: persistedChatUUID,
+                    control: control,
+                    selectedOnly: false
+                )
+            }
+            if control.isOutputClosed() {
+                let locale = L10n.resolve(environment: environment)
+                var data: [String: Any] = [
+                    "code": TurnTerminalOutcome.outcomeFailedCode,
+                    "reason": "transport-closed",
+                    "partial": false,
+                ]
+                data = TurnIsolationCoordinator.attachStopUnconfirmedData(
+                    to: data,
+                    evidence: control.lastStopEvidence()
+                ) ?? data
+                trace.recordEngineEvent(event: "fail", obsSeq: 0, reason: "transport-closed")
+                recorder.logEnd(
+                    trace: trace, turnId: turnId, obsSeq: 0, stopReason: "failure", because: "transport-closed",
+                    sample: nil, engine: nil, polls: 0, counters: TurnDispatchCounters()
+                )
+                return .finished(.failure(L10n.acpTurnDeliveryFailed(locale: locale), data: data))
             }
             turnLog.layer("engine", turnId: turnId, obsSeq: 0, event: "cancel", fields: "because=client")
             trace.recordEngineEvent(event: "cancel", obsSeq: 0, reason: "client")
@@ -357,7 +466,7 @@ struct TurnSubmissionCoordinator {
     ) -> TurnSubmissionResult? {
         let trimmedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
         var conflict = false
-        let writeResult = sessions.mutate(sessionId) { record in
+        let writeResult = sessions.mutate(sessionId, requireActive: true) { record in
             let bound = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
             if !bound.isEmpty, !trimmedChatUUID.isEmpty, !ChatIDNormalizer.idsMatch(bound, trimmedChatUUID) {
                 conflict = true
@@ -375,7 +484,6 @@ struct TurnSubmissionCoordinator {
             }
             record.updatedAt = now
             record.closedAt = nil
-            record.pendingDeleteAt = nil
             if let fallbackTitle,
                record.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 record.title = fallbackTitle

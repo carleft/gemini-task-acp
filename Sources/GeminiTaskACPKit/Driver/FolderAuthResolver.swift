@@ -46,7 +46,17 @@ enum FolderAuthResolver {
     ) -> [String] {
         let file = path ?? plistPath(home: home, environment: environment)
         let customPlist = RuntimeConfig.first(["GEMINI_TASK_ACP_PLIST"], environment: environment) != nil
-        let resolvedAlias = alias ?? AccountResolver.resolveStore(home: home, environment: environment).alias
+        let explicitAlias = RuntimeConfig.cleaned(alias)
+        let resolvedAlias: String?
+        if let explicitAlias {
+            resolvedAlias = explicitAlias
+        } else {
+            let location = AccountResolver.resolveStore(home: home, environment: environment)
+            if location.isAmbiguous || location.alias == nil {
+                return []
+            }
+            resolvedAlias = location.alias
+        }
         if let stamp = fileStamp(file) {
             let key = CacheKey(
                 file: file,
@@ -115,15 +125,10 @@ enum FolderAuthResolver {
             }
             return []
         }
-        var found: [[String: Data]] = []
-        let keys = (dict.allKeys as? [String] ?? []).sorted()
-        for key in keys {
-            let isBookmarkKey = key == "connected_folders_bookmarks"
-                || (key.count > bookmarkSuffix.count && key.hasSuffix(bookmarkSuffix))
-            guard isBookmarkKey, let bookmarks = dict[key] as? [String: Data] else { continue }
-            found.append(bookmarks)
+        if let bookmarks = dict["connected_folders_bookmarks"] as? [String: Data] {
+            return [bookmarks]
         }
-        return found
+        return []
     }
 
     private static func resolveBookmark(_ data: Data) -> String? {

@@ -49,7 +49,13 @@ enum GeminiRuntimeDriftHint {
         "ax-lock-cancelled",
         "cancelled",
         "host-level-allow-blocked",
+        "expanded-scope-allow-blocked",
     ]
+
+    private static func isNonDriftPermissionClickReason(_ reason: String) -> Bool {
+        if nonDriftPermissionClickReasons.contains(reason) { return true }
+        return reason.hasPrefix("ambiguous-card-match")
+    }
 
     private static func isLocalKeychainOrAvailabilityReason(_ text: String) -> Bool {
         nonDriftKeychainSubstrings.contains(where: { text.contains($0) })
@@ -57,7 +63,7 @@ enum GeminiRuntimeDriftHint {
 
     static func isDriftPlausiblePermissionClickReason(_ reason: String?) -> Bool {
         guard let cleaned = RuntimeConfig.cleaned(reason) else { return true }
-        return !nonDriftPermissionClickReasons.contains(cleaned)
+        return !isNonDriftPermissionClickReason(cleaned)
     }
 
     static func isDriftPlausible(kind: RuntimeErrorKind?, invariantMessage: String?) -> Bool {
@@ -93,7 +99,9 @@ enum GeminiRuntimeDriftHint {
             if raw.hasPrefix("Failed to acquire AX process lock (") {
                 return false
             }
-            if raw.hasPrefix("permission click blocked (host-level-allow-blocked)") {
+            if raw.hasPrefix("permission click blocked (host-level-allow-blocked)")
+                || raw.hasPrefix("permission click blocked (expanded-scope-allow-blocked)")
+                || raw.hasPrefix("permission click blocked (ambiguous-card-match)") {
                 return false
             }
             if isLocalKeychainOrAvailabilityReason(raw) {

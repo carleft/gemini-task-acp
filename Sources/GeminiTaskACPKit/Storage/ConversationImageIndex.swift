@@ -14,24 +14,30 @@ struct ConversationImageIndex {
         chatUUID: String,
         messagePK: Int64,
         imageSlotKey: String,
-        onBeforeDecode: () -> Void,
-        decodeRow: (MessageMeta, String, EncryptedAssistantRow) -> CachedDecodedRow?
+        expectedStorePath: String? = nil,
+        expectedStorePin: TurnStoreReadPin? = nil,
+        afterAssistantPK: Int64? = nil,
+        onBeforeDecode: (UInt64) -> Void,
+        decodeRow: (MessageMeta, String, EncryptedAssistantRow, UInt64) -> CachedDecodedRow?
     ) -> DBImageAddress? {
         guard let layout = conversationImageLayout(
             chatUUID: chatUUID,
+            expectedStorePath: expectedStorePath,
+            expectedStorePin: expectedStorePin,
             onBeforeDecode: onBeforeDecode,
             decodeRow: decodeRow
         ) else {
             return nil
         }
         guard let turn = layout.turns.first(where: { $0.pk == messagePK }) else { return nil }
-        let needle = imageSlotKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return nil }
-        guard let imageIndex = turn.images.firstIndex(where: { image in
-            image.slotKey == needle || image.dedupKey == needle || image.localSlotKey == needle
-        }) else {
-            return nil
+        if let pk = afterAssistantPK {
+            guard pk > 0, messagePK > pk,
+                  let previous = layout.turns.first(where: { $0.pk == pk }),
+                  previous.ordinal < turn.ordinal else { return nil }
         }
+        guard messagePK > 0, imageSlotKey.hasPrefix("slot:pk\(messagePK):") else { return nil }
+        let matches = turn.images.indices.filter { turn.images[$0].slotKey == imageSlotKey }
+        guard matches.count == 1, let imageIndex = matches.first else { return nil }
         return DBImageAddress(
             chatUUID: chatUUID,
             messagePK: messagePK,
@@ -47,32 +53,28 @@ struct ConversationImageIndex {
     }
 
     /// Counts generated images on assistant rows in `chatUUID`.
-    /// When `upToInclusivePK` is set, only rows with `Z_PK <= upToInclusivePK` are counted.
+    /// When `upToInclusivePK` is set, count through that exact row in conversation order.
     /// Fails closed when any required assistant row cannot be decrypted.
     func conversationImageCount(
         chatUUID: String,
         upToInclusivePK: Int64?,
-        onBeforeDecode: () -> Void,
-        decodeRow: (MessageMeta, String, EncryptedAssistantRow) -> CachedDecodedRow?
+        expectedStorePath: String? = nil,
+        expectedStorePin: TurnStoreReadPin? = nil,
+        onBeforeDecode: (UInt64) -> Void,
+        decodeRow: (MessageMeta, String, EncryptedAssistantRow, UInt64) -> CachedDecodedRow?
     ) -> Int? {
         guard let layout = conversationImageLayout(
             chatUUID: chatUUID,
+            expectedStorePath: expectedStorePath,
+            expectedStorePin: expectedStorePin,
             onBeforeDecode: onBeforeDecode,
             decodeRow: decodeRow
         ) else {
             return nil
         }
         guard let upToInclusivePK else { return layout.totalImages }
-        let baselineIndex = layout.turns.first(where: { $0.pk == upToInclusivePK })?.messageIndex
-        return layout.turns
-            .filter { turn in
-                if let baselineIndex {
-                    return turn.messageIndex < baselineIndex
-                        || (turn.messageIndex == baselineIndex && turn.pk <= upToInclusivePK)
-                }
-                return turn.pk <= upToInclusivePK
-            }
-            .reduce(0) { $0 + $1.images.count }
+        guard let baseline = layout.turns.first(where: { $0.pk == upToInclusivePK }) else { return nil }
+        return baseline.conversationImageOffset + baseline.images.count
     }
 
     private struct ConversationImageTurn {
@@ -89,42 +91,51 @@ struct ConversationImageIndex {
         var totalImages: Int
     }
 
+    private struct SnapshotBatch {
+        var assistant: [MessageMeta]
+        var encryptedRows: [Int64: EncryptedAssistantRow]
+    }
+
     private func conversationImageLayout(
         chatUUID: String,
-        onBeforeDecode: () -> Void,
-        decodeRow: (MessageMeta, String, EncryptedAssistantRow) -> CachedDecodedRow?
+        expectedStorePath: String? = nil,
+        expectedStorePin: TurnStoreReadPin? = nil,
+        onBeforeDecode: (UInt64) -> Void,
+        decodeRow: (MessageMeta, String, EncryptedAssistantRow, UInt64) -> CachedDecodedRow?
     ) -> ConversationImageLayout? {
         guard !chatUUID.isEmpty else { return nil }
         do {
-            guard let metas = try chatStore.withReader({ reader in
-                try reader.allMessageMetas(chatUUID: chatUUID)
-            }) else {
-                return nil
-            }
-            onBeforeDecode()
-            let assistant = collapsedAssistantMetas(metas.filter { !$0.isUser })
-            var encryptedRows: [Int64: EncryptedAssistantRow]?
-            do {
-                try chatStore.withReader { reader in
+            guard let fetched = try chatStore.withReaderWithGeneration(expectedPath: expectedStorePath, expectedStorePin: expectedStorePin, { reader in
+                try reader.withReadSnapshot {
+                    let metas = try reader.allMessageMetas(chatUUID: chatUUID)
+                    let assistant = collapsedAssistantMetas(metas.filter { !$0.isUser })
                     var map: [Int64: EncryptedAssistantRow] = [:]
                     for meta in assistant {
-                        guard let row = try reader.encryptedAssistantRow(pk: meta.pk) else {
-                            encryptedRows = nil
-                            return
+                        guard let row = try reader.encryptedAssistantRow(pk: meta.pk) else { return nil as SnapshotBatch? }
+                        guard row.pk == meta.pk,
+                              row.opt == meta.opt,
+                              row.chatUUID.isEmpty || row.chatUUID == chatUUID,
+                              meta.messageUUID.isEmpty || row.messageUUID.isEmpty || row.messageUUID == meta.messageUUID else {
+                            return nil
                         }
                         map[meta.pk] = row
                     }
-                    encryptedRows = map
+                    return SnapshotBatch(assistant: assistant, encryptedRows: map)
                 }
-            } catch {
+            }) else {
                 return nil
             }
-            guard let encryptedRows else { return nil }
+            let generation = fetched.generation
+            if chatStore.generation != generation {
+                return nil
+            }
+            onBeforeDecode(generation)
+            guard let batch = fetched.value else { return nil }
             var turns: [ConversationImageTurn] = []
             var offset = 0
-            for (ordinal, meta) in assistant.enumerated() {
-                guard let encrypted = encryptedRows[meta.pk],
-                      let row = decodeRow(meta, chatUUID, encrypted) else {
+            for (ordinal, meta) in batch.assistant.enumerated() {
+                guard let encrypted = batch.encryptedRows[meta.pk],
+                      let row = decodeRow(meta, chatUUID, encrypted, generation) else {
                     return nil
                 }
                 turns.append(
@@ -139,6 +150,7 @@ struct ConversationImageIndex {
                 )
                 offset += row.generatedImages.count
             }
+            guard chatStore.generation == generation else { return nil }
             return ConversationImageLayout(turns: turns, totalImages: offset)
         } catch {
             return nil

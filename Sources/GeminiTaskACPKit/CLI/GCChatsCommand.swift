@@ -5,6 +5,7 @@ struct GCChatsOptions: Equatable {
     var apply = false
     var all = false
     var olderThan: TimeInterval
+    var explicitAge = false
     var json = false
     var help = false
     var drainPending = false
@@ -15,12 +16,6 @@ struct GCChatsParseError: Error, CustomStringConvertible, Equatable {
     init(_ description: String) {
         self.description = description
     }
-}
-
-enum GCCandidateKind: String, Equatable {
-    case emptyShell = "empty-shell"
-    case staleRegistry = "stale-registry"
-    case liveChat = "live-chat"
 }
 
 struct GCChatsSummary: Equatable {
@@ -35,6 +30,7 @@ struct GCChatsSummary: Equatable {
     var deletedStaleRegistryCount: Int = 0
     var deletedChatCount: Int = 0
     var failedCount: Int = 0
+    var databaseReadFailed = false
     var skippedRecentCount: Int = 0
     var skippedUntaggedCount: Int = 0
     var skippedNonDelegatedCount: Int = 0
@@ -96,22 +92,24 @@ enum GCChatsCommand {
         case failed
     }
 
-    private static func isRecordEligibleForGC(
-        _ record: SessionRecord,
-        options: GCChatsOptions,
-        now: TimeInterval
-    ) -> Bool {
-        let chatUUID = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-        if chatUUID.isEmpty {
-            return now - record.updatedAt >= options.olderThan
+    typealias Lookup = (String) throws -> ChatBinding
+    typealias Delete = (String, Bool, DeleteGate) -> DeleteConversationOutcome
+
+    private enum Skip { case recent, untagged, protected }
+    private static func skip(_ row: SessionRecord, _ options: GCChatsOptions, _ now: Double) -> Skip? {
+        if row.hasUnsettledTurn { return .protected }
+        if options.drainPending {
+            return row.pendingDeleteAt == nil || (row.conflictingIdentity && row.pendingDeleteAll != true) ? .protected : nil
         }
-        if record.closedAt == nil && now - record.updatedAt < options.olderThan {
-            return false
+        let shell = RuntimeConfig.cleaned(row.chatUUID) == nil
+        if options.explicitAge || shell || row.closedAt == nil {
+            let latest = options.explicitAge ? max(row.updatedAt, row.closedAt ?? row.updatedAt) : row.updatedAt
+            if now - latest < options.olderThan { return .recent }
         }
-        if !options.all {
-            return record.isDelegated
+        if !shell && !options.all && !row.isDelegated {
+            return row.clientKind == nil ? .untagged : .protected
         }
-        return true
+        return nil
     }
 
     private static func acquireSiblingLeases(
@@ -152,158 +150,68 @@ enum GCChatsCommand {
             FileHandle.standardOutput.write(Data((helpText(locale: locale) + "\n").utf8))
             return 0
         }
-        if arguments.contains("--drain-pending") {
-            guard arguments == ["--drain-pending"] else {
-                StderrLog.write("gc-chats: --drain-pending cannot be combined with other arguments")
-                return 2
-            }
-            let environment = ProcessInfo.processInfo.environment
-            let sessions = SessionStore()
-            let chatStore = PersistentChatStore()
-            let driver = LiveGeminiAXDriver(sessions: sessions)
-            let timeout = RuntimeConfig.deleteOnCloseTimeout(environment: environment)
-            return drainPending(
-                sessions: sessions,
-                chatExists: { chatUUID in
-                    guard let exists = try chatStore.withReader({ reader in
-                        try reader.chatExists(chatUUID: chatUUID)
-                    }) else {
-                        throw DriverError(message: "cannot open ChatInfo2.store read-only")
-                    }
-                    return exists
-                },
-                deleteChatDetailed: { chatUUID, deferRestore, shouldProceed in
-                    driver.deleteConversationDetailed(
-                        chatUUID: chatUUID,
-                        timeout: timeout,
-                        deferRestore: deferRestore,
-                        shouldProceed: shouldProceed
-                    )
-                },
-                finishBatch: { driver.finishDeleteBatch() },
-                hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
-                coalesceDelay: defaultDrainCoalesceDelay,
-                lockTimeout: timeout
-            )
-        }
-        let environment = ProcessInfo.processInfo.environment
         let sessions = SessionStore()
         let chatStore = PersistentChatStore()
-        let driver = LiveGeminiAXDriver(sessions: sessions)
-        let timeout = RuntimeConfig.deleteOnCloseTimeout(environment: environment)
-        let chatExists: (String) throws -> Bool = { chatUUID in
-            guard let exists = try chatStore.withReader({ reader in
-                try reader.chatExists(chatUUID: chatUUID)
-            }) else {
-                throw DriverError(message: "cannot open ChatInfo2.store read-only")
-            }
-            return exists
+        let driver = LiveGeminiAXDriver(chatStore: chatStore, sessions: sessions)
+        let timeout = RuntimeConfig.deleteOnCloseTimeout()
+        let delete: Delete = { id, deferred, gate in
+            driver.deleteConversationDetailed(chatUUID: id, timeout: timeout, deferRestore: deferred, gate: gate)
         }
-        let deleteChatDetailed: (_ chatUUID: String, _ deferRestore: Bool, _ shouldProceed: @escaping () -> Bool) -> DeleteConversationOutcome = { chatUUID, deferRestore, shouldProceed in
-            let outcome = driver.deleteConversationDetailed(
-                chatUUID: chatUUID,
-                timeout: timeout,
-                deferRestore: deferRestore,
-                shouldProceed: shouldProceed
-            )
-            if outcome.isSuccess {
-                driver.releaseSession(chatUUID: chatUUID)
-            }
-            return outcome
+        if arguments.contains("--drain-pending") {
+            guard arguments == ["--drain-pending"] else { return 2 }
+            return drainPending(sessions: sessions, lookup: chatStore.binding, deleteChatDetailed: delete,
+                finishBatch: driver.finishDeleteBatch, hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
+                coalesceDelay: defaultDrainCoalesceDelay, lockTimeout: timeout)
         }
-        if arguments.contains("--apply") {
-            return runManualApplyWithLock(
-                arguments: arguments,
-                sessions: sessions,
-                environment: environment,
-                now: Date().timeIntervalSince1970,
-                lockTimeout: timeout,
-                chatExists: chatExists,
-                deleteChatDetailed: deleteChatDetailed,
-                finishBatch: { driver.finishDeleteBatch() },
-                hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
-                locale: locale,
-                writeStdout: { FileHandle.standardOutput.write($0) }
-            )
-        }
-        var ignored: Set<PendingDeleteKey> = []
-        return run(
-            arguments,
-            sessions: sessions,
-            environment: environment,
-            now: Date().timeIntervalSince1970,
-            chatExists: chatExists,
-            deleteChatDetailed: deleteChatDetailed,
-            attemptedPendingKeys: &ignored,
-            locale: locale,
-            writeStdout: { FileHandle.standardOutput.write($0) }
-        )
+        return runManualApplyWithLock(arguments: arguments, sessions: sessions, lockTimeout: timeout,
+            lookup: chatStore.binding, deleteChatDetailed: delete, finishBatch: driver.finishDeleteBatch,
+            hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
+            writeStdout: { FileHandle.standardOutput.write($0) })
     }
 
-    @discardableResult
     static func runManualApplyWithLock(
-        arguments: [String],
-        sessions: SessionStore,
+        arguments: [String], sessions: SessionStore,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         now: TimeInterval = Date().timeIntervalSince1970,
-        lockTimeout: TimeInterval,
-        chatExists: (String) throws -> Bool,
-        deleteChatDetailed: (_ chatUUID: String, _ deferRestore: Bool, _ shouldProceed: @escaping () -> Bool) -> DeleteConversationOutcome,
-        finishBatch: () -> Void = {},
-        hasPendingHighPriority: () -> Bool = { false },
-        locale: AppLocale = L10n.current,
-        writeStdout: (Data) -> Void
+        lockTimeout: TimeInterval, lookup: Lookup, deleteChatDetailed: Delete,
+        finishBatch: () -> Void = {}, hasPendingHighPriority: () -> Bool = { false },
+        locale: AppLocale = L10n.current, writeStdout: (Data) -> Void
     ) -> Int32 {
-        if case .failure(let error) = parseArguments(arguments, environment: environment, locale: locale) {
+        let options: GCChatsOptions
+        switch parseArguments(arguments, environment: environment, locale: locale) {
+        case .failure(let error):
             StderrLog.write(error.description, prefixed: false)
             return 2
+        case .success(let parsed): options = parsed
         }
-        guard let fd = tryAcquireGCLock(directory: sessions.directory, timeout: lockTimeout) else {
-            StderrLog.write("gc-chats: another cleanup process holds gc.lock; try again shortly")
-            return 1
+        if options.help {
+            writeStdout(Data((helpText(locale: locale) + "\n").utf8))
+            return 0
         }
-        // Snapshot pre-existing pendingDeleteAt keys before manual GC runs so post-unlock
-        // catch-up only compensates for NEW closes queued while gc.lock was held (never
-        // sweeping pre-existing out-of-scope records such as a main chat under --delegated-only).
-        let initialPendingSnapshot: Set<PendingDeleteKey>? = (try? sessions.allFreshStrict()).map { list in
-            Set(list.compactMap { rec in
-                rec.pendingDeleteAt.map { PendingDeleteKey(sessionId: rec.sessionId, pendingDeleteAt: $0) }
-            })
+        let fd = options.apply ? tryAcquireGCLock(directory: sessions.directory, timeout: lockTimeout) : nil
+        var summary = initialSummary(options)
+        var attempted = Set<PendingDeleteKey>()
+        if (!options.apply || fd != nil), let rows = try? sessions.allFreshStrict() {
+            attempted = Set(rows.compactMap(pendingKey))
+            summary = sweep(rows, options: options, sessions: sessions, now: now, lookup: lookup,
+                            delete: deleteChatDetailed, attempted: &attempted)
+        } else {
+            summary.failedCount += 1
+            StderrLog.write("gc-chats: registry or cleanup lock unavailable")
         }
-        var attemptedPending: Set<PendingDeleteKey> = []
-        let manualCode = run(
-            arguments,
-            sessions: sessions,
-            environment: environment,
-            now: now,
-            chatExists: chatExists,
-            deleteChatDetailed: deleteChatDetailed,
-            attemptedPendingKeys: &attemptedPending,
-            locale: locale,
-            writeStdout: writeStdout
-        )
-        releaseGCLock(fd)
-        // A detached --drain-pending sweeper may have exited 0 while manual GC held gc.lock.
-        // Re-check after unlocking and drain only newly queued pendingDeleteAt records.
-        if let initialPendingKeys = initialPendingSnapshot {
-            let skipKeys = initialPendingKeys.union(attemptedPending)
-            let hasNewlyQueuedPending = (try? sessions.allFreshStrict())?.contains { rec in
-                guard let ts = rec.pendingDeleteAt else { return false }
-                return !skipKeys.contains(PendingDeleteKey(sessionId: rec.sessionId, pendingDeleteAt: ts))
-            } ?? false
-            if hasNewlyQueuedPending {
-                _ = drainPending(
-                    sessions: sessions,
-                    chatExists: chatExists,
-                    deleteChatDetailed: deleteChatDetailed,
-                    finishBatch: finishBatch,
-                    hasPendingHighPriority: hasPendingHighPriority,
-                    coalesceDelay: 0,
-                    skipping: skipKeys
-                )
-            }
+        if let fd {
+            releaseGCLock(fd)
+            do {
+                let after = try sessions.allFreshStrict()
+                if summary.totalSessions > 0 || summary.failedCount == 0,
+                   after.compactMap(pendingKey).contains(where: { !attempted.contains($0) }),
+                   drainPending(sessions: sessions, lookup: lookup, deleteChatDetailed: deleteChatDetailed,
+                       finishBatch: finishBatch, hasPendingHighPriority: hasPendingHighPriority, skipping: attempted) != 0 {
+                    summary.failedCount += 1
+                }
+            } catch { summary.failedCount += 1 }
         }
-        return manualCode
+        return report(summary, options: options, locale: locale, writeStdout: writeStdout)
     }
 
     static func parseArguments(
@@ -336,19 +244,21 @@ enum GCChatsCommand {
             case "--older-than":
                 guard index + 1 < arguments.count,
                       let seconds = Double(arguments[index + 1]),
-                      seconds.isFinite,
+                      seconds.isFinite, Int(exactly: seconds.rounded()) != nil,
                       seconds >= 0
                 else {
                     return .failure(GCChatsParseError(L10n.gcChatsErrorOlderThan(locale: locale)))
                 }
+                options.explicitAge = true
                 options.olderThan = seconds
                 index += 1
             default:
                 if arg.hasPrefix("--older-than=") {
                     let raw = String(arg.dropFirst("--older-than=".count))
-                    guard let seconds = Double(raw), seconds.isFinite, seconds >= 0 else {
+                    guard let seconds = Double(raw), seconds.isFinite, Int(exactly: seconds.rounded()) != nil, seconds >= 0 else {
                         return .failure(GCChatsParseError(L10n.gcChatsErrorOlderThan(locale: locale)))
                     }
+                    options.explicitAge = true
                     options.olderThan = seconds
                 } else {
                     return .failure(GCChatsParseError(L10n.gcChatsErrorUnknownArg(arg, locale: locale)))
@@ -366,440 +276,63 @@ enum GCChatsCommand {
         sessions: SessionStore,
         now: TimeInterval = Date().timeIntervalSince1970,
         minAge: TimeInterval = RuntimeConfig.gcMinAge(),
+        lookup: Lookup? = nil,
         chatExists: ((String) throws -> Bool)? = nil
     ) -> SessionCleanupReport {
-        let records = sessions.all()
-        var emptyShells = 0
-        var staleRegistry = 0
-        var delegatedChats = 0
-        var unverifiedDelegated = 0
-        var dbReadable = chatExists != nil
-        var existenceCache: [String: Bool] = [:]
-        for record in records {
-            let chatUUID = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-            if chatUUID.isEmpty {
-                guard now - record.updatedAt >= minAge else { continue }
-                emptyShells += 1
-                continue
-            }
-            guard record.closedAt != nil || now - record.updatedAt >= minAge else { continue }
-            guard record.isDelegated else { continue }
-            guard let chatExists, dbReadable else {
-                unverifiedDelegated += 1
-                continue
-            }
-            if let exists = existenceCache[chatUUID] {
-                if exists { delegatedChats += 1 } else { staleRegistry += 1 }
-                continue
-            }
-            do {
-                let exists = try chatExists(chatUUID)
-                existenceCache[chatUUID] = exists
-                if exists { delegatedChats += 1 } else { staleRegistry += 1 }
-            } catch {
-                dbReadable = false
-                unverifiedDelegated += 1
-            }
-        }
-        return SessionCleanupReport(
-            totalSessions: records.count,
-            reclaimableEmptyShells: emptyShells,
-            staleRegistryCount: staleRegistry,
-            reclaimableDelegatedChats: delegatedChats,
-            unverifiedDelegatedChats: unverifiedDelegated,
-            dbReadable: dbReadable,
-            minAgeSeconds: max(0, Int(minAge.rounded()))
-        )
+        let options = GCChatsOptions(olderThan: minAge)
+        var attempted = Set<PendingDeleteKey>()
+        let rows = try? sessions.allFreshStrict()
+        let summary = sweep(rows ?? [], options: options, sessions: sessions, now: now,
+            lookup: { id in
+                if let lookup { return try lookup(id) }
+                guard let chatExists else { throw BindingError.unavailable }
+                return .synthetic(id, exists: try chatExists(id))
+            }, delete: { _, _, _ in .skipped }, attempted: &attempted)
+        return SessionCleanupReport(totalSessions: summary.totalSessions,
+            reclaimableEmptyShells: summary.emptyShellCount, staleRegistryCount: summary.staleRegistryCount,
+            reclaimableDelegatedChats: summary.liveChatCount, unverifiedDelegatedChats: summary.failedCount,
+            dbReadable: rows != nil && (lookup != nil || chatExists != nil) && !summary.databaseReadFailed,
+            minAgeSeconds: summary.olderThanSeconds, registryReadable: rows != nil)
     }
 
-    @discardableResult
-    static func execute(
-        options: GCChatsOptions,
-        sessions: SessionStore,
-        now: TimeInterval,
-        chatExists: (String) throws -> Bool,
-        deleteChat: (String) -> Bool
-    ) -> GCChatsSummary {
-        var ignored: Set<PendingDeleteKey> = []
-        return execute(
-            options: options,
-            sessions: sessions,
-            now: now,
-            chatExists: chatExists,
-            deleteChatDetailed: { chatUUID, _, shouldProceed in
-                guard shouldProceed() else { return .skipped }
-                return deleteChat(chatUUID) ? .deleted : .transientFailure(reason: "delete_failed")
-            },
-            attemptedPendingKeys: &ignored
-        )
+    static func execute(options: GCChatsOptions, sessions: SessionStore, now: TimeInterval,
+                        chatExists: (String) throws -> Bool, deleteChat: (String) -> Bool) -> GCChatsSummary {
+        var attempted = Set<PendingDeleteKey>()
+        return execute(options: options, sessions: sessions, now: now,
+            lookup: { .synthetic($0, exists: try chatExists($0)) },
+            deleteChatDetailed: { id, _, gate in
+                guard gate.check() else { return .skipped }
+                return deleteChat(id) ? .deleted : .transientFailure(reason: "delete_failed")
+            }, attemptedPendingKeys: &attempted)
     }
 
-    @discardableResult
-    static func execute(
-        options: GCChatsOptions,
-        sessions: SessionStore,
-        now: TimeInterval,
-        chatExists: (String) throws -> Bool,
-        deleteChatDetailed: (_ chatUUID: String, _ deferRestore: Bool, _ shouldProceed: @escaping () -> Bool) -> DeleteConversationOutcome,
-        attemptedPendingKeys: inout Set<PendingDeleteKey>
-    ) -> GCChatsSummary {
-        let records = sessions.all()
-        var summary = GCChatsSummary(
-            apply: options.apply,
-            scope: options.all ? "all" : "delegated-only",
-            olderThanSeconds: max(0, Int(options.olderThan.rounded())),
-            totalSessions: records.count
-        )
-
-        var existenceCache: [String: Result<Bool, Error>] = [:]
-        var seenLiveChats: Set<String> = []
-        var failedLiveChats: Set<String> = []
-        var removedSessionIDs: Set<String> = []
-
-        func recordAttemptedPending(_ record: SessionRecord) {
-            if let ts = record.pendingDeleteAt {
-                attemptedPendingKeys.insert(PendingDeleteKey(sessionId: record.sessionId, pendingDeleteAt: ts))
-            }
+    static func execute(options: GCChatsOptions, sessions: SessionStore, now: TimeInterval,
+                        lookup: Lookup, deleteChatDetailed: Delete,
+                        attemptedPendingKeys: inout Set<PendingDeleteKey>) -> GCChatsSummary {
+        guard let rows = try? sessions.allFreshStrict() else {
+            var summary = initialSummary(options)
+            summary.failedCount = 1
+            return summary
         }
-
-        func lookupExists(_ chatUUID: String) -> Result<Bool, Error> {
-            if let cached = existenceCache[chatUUID] {
-                return cached
-            }
-            let result: Result<Bool, Error>
-            do {
-                result = .success(try chatExists(chatUUID))
-            } catch {
-                result = .failure(error)
-            }
-            existenceCache[chatUUID] = result
-            return result
-        }
-
-        for record in records {
-            if removedSessionIDs.contains(record.sessionId) {
-                continue
-            }
-            let chatUUID = record.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-            if chatUUID.isEmpty {
-                if now - record.updatedAt < options.olderThan {
-                    summary.skippedRecentCount += 1
-                    continue
-                }
-                summary.emptyShellCount += 1
-                if options.apply {
-                    let leaseResult = acquireSiblingLeases(directory: sessions.directory, sessionIDs: [record.sessionId])
-                    guard case .acquired(let leases) = leaseResult else {
-                        if case .failed = leaseResult {
-                            summary.failedCount += 1
-                            recordAttemptedPending(record)
-                            StderrLog.write(
-                                "gc-chats: failed to acquire lease for empty-shell sessionId=\(record.sessionId)"
-                            )
-                        } else {
-                            StderrLog.write(
-                                "gc-chats: skipping busy empty-shell sessionId=\(record.sessionId)"
-                            )
-                        }
-                        continue
-                    }
-                    defer {
-                        for lease in leases.reversed() {
-                            lease.release()
-                        }
-                    }
-                    guard let allFresh = try? sessions.allFreshStrict() else {
-                        summary.failedCount += 1
-                        recordAttemptedPending(record)
-                        StderrLog.write(
-                            "gc-chats: sessions store unreadable before removing empty-shell sessionId=\(record.sessionId)"
-                        )
-                        continue
-                    }
-                    guard let fresh = allFresh.first(where: { $0.sessionId == record.sessionId }),
-                          fresh.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                          isRecordEligibleForGC(fresh, options: options, now: now) else {
-                        StderrLog.write(
-                            "gc-chats: skipping empty-shell that changed before removal sessionId=\(record.sessionId)"
-                        )
-                        continue
-                    }
-                    switch sessions.remove(record.sessionId) {
-                    case .written, .unchanged, .notFound:
-                        summary.deletedShellCount += 1
-                        removedSessionIDs.insert(record.sessionId)
-                    case .failed:
-                        summary.failedCount += 1
-                        recordAttemptedPending(fresh)
-                        StderrLog.write(
-                            "gc-chats: failed to remove empty-shell sessionId=\(record.sessionId)"
-                        )
-                    }
-                }
-                continue
-            }
-
-            if record.closedAt == nil && now - record.updatedAt < options.olderThan {
-                summary.skippedRecentCount += 1
-                continue
-            }
-
-            if !options.all {
-                if record.isDelegated {
-                    // Explicitly marked delegated sub-task: eligible.
-                } else if record.clientKind == nil && record.threadId == nil {
-                    summary.skippedUntaggedCount += 1
-                    continue
-                } else {
-                    summary.skippedNonDelegatedCount += 1
-                    continue
-                }
-            }
-
-            switch lookupExists(chatUUID) {
-            case .failure(let error):
-                summary.failedCount += 1
-                recordAttemptedPending(record)
-                StderrLog.write(
-                    "gc-chats: failed to read ChatInfo2.store; skipping delete sessionId=\(record.sessionId) chatUUID=\(chatUUID) err=\(error)"
-                )
-            case .success(false):
-                summary.staleRegistryCount += 1
-                if options.apply {
-                    let leaseResult = acquireSiblingLeases(directory: sessions.directory, sessionIDs: [record.sessionId])
-                    guard case .acquired(let leases) = leaseResult else {
-                        if case .failed = leaseResult {
-                            summary.failedCount += 1
-                            recordAttemptedPending(record)
-                            StderrLog.write(
-                                "gc-chats: failed to acquire lease for stale-registry sessionId=\(record.sessionId)"
-                            )
-                        } else {
-                            StderrLog.write(
-                                "gc-chats: skipping busy stale-registry sessionId=\(record.sessionId)"
-                            )
-                        }
-                        continue
-                    }
-                    defer {
-                        for lease in leases.reversed() {
-                            lease.release()
-                        }
-                    }
-                    guard let allFresh = try? sessions.allFreshStrict() else {
-                        summary.failedCount += 1
-                        recordAttemptedPending(record)
-                        StderrLog.write(
-                            "gc-chats: sessions store unreadable before removing stale-registry sessionId=\(record.sessionId)"
-                        )
-                        continue
-                    }
-                    guard let fresh = allFresh.first(where: { $0.sessionId == record.sessionId }),
-                          fresh.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) == chatUUID,
-                          isRecordEligibleForGC(fresh, options: options, now: now) else {
-                        StderrLog.write(
-                            "gc-chats: skipping stale-registry that changed before removal sessionId=\(record.sessionId)"
-                        )
-                        continue
-                    }
-                    switch sessions.remove(record.sessionId) {
-                    case .written, .unchanged, .notFound:
-                        summary.deletedStaleRegistryCount += 1
-                        removedSessionIDs.insert(record.sessionId)
-                    case .failed:
-                        summary.failedCount += 1
-                        recordAttemptedPending(fresh)
-                        StderrLog.write(
-                            "gc-chats: failed to remove stale-registry sessionId=\(record.sessionId)"
-                        )
-                    }
-                }
-            case .success(true):
-                let firstSeen = seenLiveChats.insert(chatUUID).inserted
-                if firstSeen {
-                    summary.liveChatCount += 1
-                }
-                if options.apply {
-                    if failedLiveChats.contains(chatUUID) {
-                        recordAttemptedPending(record)
-                        continue
-                    }
-                    guard let allFreshBeforeLock = try? sessions.allFreshStrict() else {
-                        summary.failedCount += 1
-                        recordAttemptedPending(record)
-                        StderrLog.write(
-                            "gc-chats: sessions store unreadable before delete sessionId=\(record.sessionId) chatUUID=\(chatUUID)"
-                        )
-                        continue
-                    }
-                    guard let freshBeforeLock = allFreshBeforeLock.first(where: { $0.sessionId == record.sessionId }),
-                          freshBeforeLock.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) == chatUUID,
-                          isRecordEligibleForGC(freshBeforeLock, options: options, now: now) else {
-                        StderrLog.write(
-                            "gc-chats: skipping session that changed or became active before delete sessionId=\(record.sessionId) chatUUID=\(chatUUID)"
-                        )
-                        continue
-                    }
-                    let matchingSiblings = allFreshBeforeLock
-                        .filter { ChatIDNormalizer.idsMatch($0.chatUUID, chatUUID) }
-                    let siblingIDs = Array(Set(matchingSiblings.map(\.sessionId) + [record.sessionId])).sorted()
-                    let leaseResult = acquireSiblingLeases(directory: sessions.directory, sessionIDs: siblingIDs)
-                    guard case .acquired(let leases) = leaseResult else {
-                        if case .failed = leaseResult {
-                            summary.failedCount += 1
-                            for sibling in matchingSiblings {
-                                recordAttemptedPending(sibling)
-                            }
-                            StderrLog.write(
-                                "gc-chats: failed to acquire lease for live-chat sessionId=\(record.sessionId) chatUUID=\(chatUUID)"
-                            )
-                        } else {
-                            StderrLog.write(
-                                "gc-chats: skipping busy live-chat sessionId=\(record.sessionId) chatUUID=\(chatUUID)"
-                            )
-                        }
-                        continue
-                    }
-                    defer {
-                        for lease in leases.reversed() {
-                            lease.release()
-                        }
-                    }
-
-                    let lockedSiblingSet = Set(siblingIDs)
-                    var lockedSnapshots: [SessionRecord] = matchingSiblings
-                    func isStillEligible() -> Bool {
-                        guard let allFresh = try? sessions.allFreshStrict(),
-                              let fresh = allFresh.first(where: { $0.sessionId == record.sessionId }) else {
-                            return false
-                        }
-                        let freshChat = fresh.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard freshChat == chatUUID,
-                              isRecordEligibleForGC(fresh, options: options, now: now) else {
-                            return false
-                        }
-                        var currentSiblings: [SessionRecord] = []
-                        for other in allFresh where ChatIDNormalizer.idsMatch(other.chatUUID, freshChat) {
-                            if !lockedSiblingSet.contains(other.sessionId) {
-                                return false
-                            }
-                            if other.sessionId != record.sessionId,
-                               !isRecordEligibleForGC(other, options: options, now: now) {
-                                return false
-                            }
-                            currentSiblings.append(other)
-                        }
-                        lockedSnapshots = currentSiblings
-                        return true
-                    }
-
-                    guard isStillEligible() else {
-                        StderrLog.write(
-                            "gc-chats: skipping session that changed or became active under lease sessionId=\(record.sessionId) chatUUID=\(chatUUID)"
-                        )
-                        continue
-                    }
-
-                    let outcome = deleteChatDetailed(chatUUID, false, isStillEligible)
-                    switch outcome {
-                    case .deleted, .alreadyDeleted:
-                        summary.deletedChatCount += 1
-                        for siblingID in siblingIDs {
-                            switch sessions.remove(siblingID) {
-                            case .written, .unchanged, .notFound:
-                                removedSessionIDs.insert(siblingID)
-                            case .failed:
-                                summary.failedCount += 1
-                                if let snap = lockedSnapshots.first(where: { $0.sessionId == siblingID }) {
-                                    recordAttemptedPending(snap)
-                                }
-                                StderrLog.write(
-                                    "gc-chats: failed to remove deleted-chat sessionId=\(siblingID) chatUUID=\(chatUUID)"
-                                )
-                            }
-                        }
-                    case .skipped:
-                        StderrLog.write(
-                            "gc-chats: skipped delete after re-verification sessionId=\(record.sessionId) chatUUID=\(chatUUID)"
-                        )
-                    case .permanentFailure(let reason), .transientFailure(let reason):
-                        failedLiveChats.insert(chatUUID)
-                        summary.failedCount += 1
-                        for snap in lockedSnapshots {
-                            recordAttemptedPending(snap)
-                        }
-                        StderrLog.write(
-                            "gc-chats: failed to delete conversation (\(reason)); keeping record for retry sessionId=\(record.sessionId) chatUUID=\(chatUUID)"
-                        )
-                    }
-                }
-            }
-        }
-
-        return summary
+        return sweep(rows, options: options, sessions: sessions, now: now, lookup: lookup,
+                     delete: deleteChatDetailed, attempted: &attemptedPendingKeys)
     }
 
-    static func run(
-        _ arguments: [String],
-        sessions: SessionStore,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        now: TimeInterval = Date().timeIntervalSince1970,
-        chatExists: (String) throws -> Bool,
-        deleteChat: (String) -> Bool,
-        locale: AppLocale = L10n.current,
-        writeStdout: (Data) -> Void
-    ) -> Int32 {
-        var ignored: Set<PendingDeleteKey> = []
-        return run(
-            arguments,
-            sessions: sessions,
-            environment: environment,
-            now: now,
-            chatExists: chatExists,
-            deleteChatDetailed: { chatUUID, _, shouldProceed in
-                guard shouldProceed() else { return .skipped }
-                return deleteChat(chatUUID) ? .deleted : .transientFailure(reason: "delete_failed")
-            },
-            attemptedPendingKeys: &ignored,
-            locale: locale,
-            writeStdout: writeStdout
-        )
+    static func run(_ arguments: [String], sessions: SessionStore,
+                    environment: [String: String] = ProcessInfo.processInfo.environment,
+                    now: TimeInterval = Date().timeIntervalSince1970,
+                    chatExists: (String) throws -> Bool, deleteChat: (String) -> Bool,
+                    locale: AppLocale = L10n.current, writeStdout: (Data) -> Void) -> Int32 {
+        runManualApplyWithLock(arguments: arguments, sessions: sessions, environment: environment,
+            now: now, lockTimeout: 0, lookup: { .synthetic($0, exists: try chatExists($0)) },
+            deleteChatDetailed: { id, _, gate in
+                guard gate.check() else { return .skipped }
+                return deleteChat(id) ? .deleted : .transientFailure(reason: "delete_failed")
+            }, locale: locale, writeStdout: writeStdout)
     }
 
-    static func run(
-        _ arguments: [String],
-        sessions: SessionStore,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        now: TimeInterval = Date().timeIntervalSince1970,
-        chatExists: (String) throws -> Bool,
-        deleteChatDetailed: (_ chatUUID: String, _ deferRestore: Bool, _ shouldProceed: @escaping () -> Bool) -> DeleteConversationOutcome,
-        attemptedPendingKeys: inout Set<PendingDeleteKey>,
-        locale: AppLocale = L10n.current,
-        writeStdout: (Data) -> Void
-    ) -> Int32 {
-        let options: GCChatsOptions
-        switch parseArguments(arguments, environment: environment, locale: locale) {
-        case .failure(let error):
-            StderrLog.write(error.description, prefixed: false)
-            return 2
-        case .success(let parsed):
-            options = parsed
-        }
-
-        if options.help {
-            writeStdout(Data((helpText(locale: locale) + "\n").utf8))
-            return 0
-        }
-
-        let summary = execute(
-            options: options,
-            sessions: sessions,
-            now: now,
-            chatExists: chatExists,
-            deleteChatDetailed: deleteChatDetailed,
-            attemptedPendingKeys: &attemptedPendingKeys
-        )
-
+    private static func report(_ summary: GCChatsSummary, options: GCChatsOptions,
+                               locale: AppLocale, writeStdout: (Data) -> Void) -> Int32 {
         if options.json {
             guard let data = try? JSONSerialization.data(
                 withJSONObject: summary.jsonObject(),
@@ -818,26 +351,41 @@ enum GCChatsCommand {
     }
 
     static func tryAcquireGCLock(directory: URL, timeout: TimeInterval = 0) -> Int32? {
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let lockPath = directory.appendingPathComponent(gcLockFileName).path
-        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, S_IRUSR | S_IWUSR)
-        guard fd >= 0 else {
-            let err = errno
-            StderrLog.write("gc-chats: open gc.lock failed errno=\(err)")
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(directory.path, enforceLeafMode0700: false) else {
+            StderrLog.write("gc-chats: open state directory failed errno=\(errno)")
             return nil
         }
-        var st = stat()
-        guard fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_uid == geteuid() else {
-            let err = errno
-            close(fd)
-            StderrLog.write("gc-chats: invalid gc.lock file errno=\(err)")
+        var dirSt = stat()
+        guard fstat(dirFD, &dirSt) == 0,
+              (dirSt.st_mode & S_IFMT) == S_IFDIR,
+              dirSt.st_uid == geteuid() else {
+            close(dirFD)
+            StderrLog.write("gc-chats: invalid state directory errno=\(errno)")
             return nil
         }
+        let openResult = SecureFileSupport.openSingleLinkRegularFile(
+            dirFD: dirFD,
+            name: gcLockFileName,
+            flags: O_CREAT | O_RDWR,
+            enforceMode0600: true
+        )
+        guard openResult.fd >= 0 else {
+            close(dirFD)
+            StderrLog.write("gc-chats: open gc.lock failed errno=\(openResult.errno)")
+            return nil
+        }
+        let fd = openResult.fd
         let deadline = CFAbsoluteTimeGetCurrent() + max(0, timeout)
         while true {
             if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                guard SessionTurnLease.matchingIdentity(fd: fd, dirfd: dirFD, name: gcLockFileName) != nil else {
+                    _ = flock(fd, LOCK_UN)
+                    close(fd)
+                    close(dirFD)
+                    StderrLog.write("gc-chats: gc.lock inode identity mismatch")
+                    return nil
+                }
+                close(dirFD)
                 return fd
             }
             let err = errno
@@ -850,6 +398,7 @@ enum GCChatsCommand {
                 StderrLog.write("gc-chats: flock gc.lock failed errno=\(err)")
             }
             close(fd)
+            close(dirFD)
             return nil
         }
     }
@@ -862,196 +411,201 @@ enum GCChatsCommand {
     /// Single-instance background sweeper for records explicitly marked `pendingDeleteAt != nil`
     /// by `session/close`. Uses an unlock-then-recheck loop on `gc.lock` so concurrent closes that
     /// race the sweeper's exit are never missed.
+    private static func pendingKey(_ row: SessionRecord) -> PendingDeleteKey? {
+        row.pendingDeleteAt.map { PendingDeleteKey(sessionId: row.sessionId, pendingDeleteAt: $0) }
+    }
+
+    private static func initialSummary(_ options: GCChatsOptions) -> GCChatsSummary {
+        GCChatsSummary(apply: options.apply, scope: options.all ? "all" : "delegated-only",
+                       olderThanSeconds: max(0, Int(exactly: options.olderThan.rounded()) ?? Int.max))
+    }
+
+    private static func sweep(
+        _ rows: [SessionRecord], options: GCChatsOptions, sessions: SessionStore, now: TimeInterval,
+        lookup: Lookup, delete: Delete, attempted: inout Set<PendingDeleteKey>,
+        finishBatch: () -> Void = {}, highPriority: () -> Bool = { false }
+    ) -> GCChatsSummary {
+        var summary = initialSummary(options)
+        summary.totalSessions = rows.count
+        let background = options.drainPending
+        let candidates = background ? rows.filter { $0.pendingDeleteAt != nil }
+            .sorted { ($0.pendingDeleteAt ?? 0) < ($1.pendingDeleteAt ?? 0) } : rows
+        var processed = Set<String>()
+        var busyRetries = 3
+        var deferred = false
+        defer { if deferred { finishBatch() } }
+
+        for (index, row) in candidates.enumerated() {
+            if deferred && highPriority() { finishBatch(); deferred = false }
+            if let reason = skip(row, options, now) {
+                switch reason {
+                case .recent: summary.skippedRecentCount += 1
+                case .untagged: summary.skippedUntaggedCount += 1
+                case .protected: summary.skippedNonDelegatedCount += 1
+                }
+                if let key = pendingKey(row) { attempted.insert(key) }
+                continue
+            }
+            guard !processed.contains(row.sessionId) else { continue }
+            if background, let key = pendingKey(row), attempted.contains(key) { continue }
+            let id = ChatIDNormalizer.trimmedID(row.chatUUID)
+            let target: ChatBinding
+            do {
+                target = id.isEmpty ? .synthetic("", exists: false) : try lookup(id)
+            } catch {
+                if case BindingError.ambiguous = error {} else { summary.databaseReadFailed = true }
+                summary.failedCount += 1
+                if let key = pendingKey(row) { attempted.insert(key) }
+                continue
+            }
+            let aliases = target.aliases.union(row.deleteAttempt?.aliases ?? [])
+            let group = SessionRecord.group(rows, id: row.sessionId, aliases: aliases)
+            let keys = Set(group.compactMap(pendingKey))
+            // A re-close changes its timestamp. It cannot become a new baseline during
+            // this sweep or carry another member of a previously excluded group.
+            let groupIDs = Set(group.map(\.sessionId))
+            let alreadyAttempted = background && attempted.contains { groupIDs.contains($0.sessionId) }
+            processed.formUnion(group.map(\.sessionId))
+            attempted.formUnion(keys)
+            guard !alreadyAttempted, group.allSatisfy({ skip($0, options, now) == nil }) else { continue }
+            if let uuid = target.uuid, !group.allSatisfy({ ChatIDNormalizer.idsMatch($0.chatUUID, uuid) }) {
+                summary.failedCount += 1
+                continue
+            }
+            let attempt = group.compactMap(\.deleteAttempt).first
+            func confirmedAbsent() -> Bool {
+                do {
+                    if let store = target.database.store {
+                        return try store.confirmedAbsent(aliases, database: target.database)
+                    }
+                    // In-memory fixtures have only one normalized key.
+                    guard target.database.path.isEmpty, aliases == ChatIDNormalizer.seedCandidateIDs(id) else { return false }
+                    return try lookup(id) == target && target.uuid == nil
+                } catch {
+                    summary.databaseReadFailed = true
+                    return false
+                }
+            }
+            if let attempt {
+                guard !id.isEmpty, target.uuid == nil, attempt.device == target.database.device,
+                      attempt.inode == target.database.inode, attempt.aliases == aliases,
+                      ChatIDNormalizer.idsMatch(attempt.uuid, id),
+                      group.allSatisfy({ $0.deleteAttempt == attempt }), confirmedAbsent() else {
+                    StderrLog.write("gc-chats: deletion result unknown; keeping original binding")
+                    summary.failedCount += 1
+                    continue
+                }
+            }
+            if id.isEmpty { summary.emptyShellCount += 1 }
+            else if target.uuid == nil { summary.staleRegistryCount += group.count }
+            else { summary.liveChatCount += 1 }
+            guard options.apply else { continue }
+
+            let ids = group.map(\.sessionId)
+            var result = acquireSiblingLeases(directory: sessions.directory, sessionIDs: ids)
+            // Each unsuccessful acquisition releases every partial lease. Retry the
+            // same plan only, never a newly read group after resume or re-close.
+            while case .busy = result, background, busyRetries > 0 {
+                busyRetries -= 1
+                usleep(50_000)
+                result = acquireSiblingLeases(directory: sessions.directory, sessionIDs: ids)
+            }
+            guard case .acquired(let leases) = result else {
+                if case .failed = result { summary.failedCount += 1 }
+                continue
+            }
+            defer { for lease in leases.reversed() { lease.release() } }
+
+            var expected = group
+            var readFailed = false
+            func unchanged() -> Bool {
+                guard let fresh = try? sessions.allFreshStrict() else { readFailed = true; return false }
+                return SessionRecord.group(fresh, id: row.sessionId, aliases: aliases) == expected
+            }
+            guard unchanged() else {
+                if readFailed { summary.failedCount += 1 }
+                continue
+            }
+            guard let uuid = target.uuid else {
+                guard (id.isEmpty || confirmedAbsent()), sessions.replaceGroup(group, aliases: aliases, with: []) else {
+                    summary.failedCount += 1
+                    continue
+                }
+                if id.isEmpty { summary.deletedShellCount += 1 }
+                else { summary.deletedStaleRegistryCount += group.count }
+                continue
+            }
+            guard (try? lookup(id)) == target else { summary.failedCount += 1; continue }
+            let gate = DeleteGate(target: target, check: unchanged, begin: {
+                guard expected == group else { return false }
+                let stamp = DeleteAttempt(startedAt: Date().timeIntervalSince1970, uuid: uuid, aliases: aliases,
+                                          device: target.database.device, inode: target.database.inode)
+                var marked = group
+                for i in marked.indices { marked[i].deleteAttempt = stamp }
+                guard sessions.replaceGroup(group, aliases: aliases, with: marked) else {
+                    readFailed = true
+                    return false
+                }
+                expected = marked
+                return true
+            }, rollback: {
+                guard expected != group, sessions.replaceGroup(expected, aliases: aliases, with: group) else {
+                    readFailed = true
+                    return false
+                }
+                expected = group
+                return true
+            })
+            let batch = background && index + 1 < candidates.count && !highPriority()
+            let outcome = delete(uuid, batch, gate)
+            deferred = deferred || batch
+            if outcome.isSuccess {
+                guard (target.database.path.isEmpty || (expected != group && confirmedAbsent())),
+                      sessions.replaceGroup(expected, aliases: aliases, with: []) else {
+                    summary.failedCount += 1
+                    continue
+                }
+                summary.deletedChatCount += 1
+            } else if outcome != .skipped || readFailed || expected != group {
+                summary.failedCount += 1
+                if background, outcome == .permanentFailure(reason: "sidebar_row_not_found"), expected == group {
+                    var cleared = group
+                    for i in cleared.indices { cleared[i].pendingDeleteAt = nil }
+                    if !sessions.replaceGroup(group, aliases: aliases, with: cleared) {
+                        StderrLog.write("gc-chats: failed to clear pending deletion")
+                    }
+                }
+            }
+        }
+        return summary
+    }
+
     @discardableResult
     static func drainPending(
-        sessions: SessionStore,
-        chatExists: (String) throws -> Bool,
-        deleteChatDetailed: (_ chatUUID: String, _ deferRestore: Bool, _ shouldProceed: @escaping () -> Bool) -> DeleteConversationOutcome,
-        finishBatch: () -> Void = {},
-        hasPendingHighPriority: () -> Bool = { false },
-        coalesceDelay: TimeInterval = 0,
-        skipping initialAttemptedKeys: Set<PendingDeleteKey> = [],
+        sessions: SessionStore, lookup: Lookup, deleteChatDetailed: Delete,
+        finishBatch: () -> Void = {}, hasPendingHighPriority: () -> Bool = { false },
+        coalesceDelay: TimeInterval = 0, skipping initial: Set<PendingDeleteKey> = [],
         lockTimeout: TimeInterval = 0
     ) -> Int32 {
-        guard var lockFD = tryAcquireGCLock(directory: sessions.directory, timeout: lockTimeout) else {
-            if lockTimeout > 0 {
-                StderrLog.write("gc-chats: drain-pending timed out waiting for gc.lock after \(String(format: "%.1f", lockTimeout))s")
-                return 1
-            }
-            return 0
+        guard var fd = tryAcquireGCLock(directory: sessions.directory, timeout: lockTimeout) else {
+            return lockTimeout > 0 || (try? sessions.allFreshStrict()) == nil ? 1 : 0
         }
-        if coalesceDelay > 0 {
-            Thread.sleep(forTimeInterval: coalesceDelay)
-        }
-
-        var attemptedKeys = initialAttemptedKeys
-        var deferredActive = false
-        var busyRetriesRemaining = 3
-
+        if coalesceDelay > 0 { Thread.sleep(forTimeInterval: coalesceDelay) }
+        var attempted = initial
+        var code: Int32 = 0
+        let options = GCChatsOptions(apply: true, olderThan: 0, drainPending: true)
         while true {
-            guard let freshList = try? sessions.allFreshStrict() else {
-                StderrLog.write("gc-chats: drain-pending sessions store unreadable; exiting")
-                if deferredActive {
-                    finishBatch()
-                }
-                releaseGCLock(lockFD)
-                return 0
-            }
-            let candidates = freshList
-                .filter { rec in
-                    guard let ts = rec.pendingDeleteAt else { return false }
-                    return !attemptedKeys.contains(PendingDeleteKey(sessionId: rec.sessionId, pendingDeleteAt: ts))
-                }
-                .sorted { ($0.pendingDeleteAt ?? 0) < ($1.pendingDeleteAt ?? 0) }
-            var busyKeysThisPass: Set<PendingDeleteKey> = []
-
-            for (index, candidate) in candidates.enumerated() {
-                if deferredActive && hasPendingHighPriority() {
-                    finishBatch()
-                    deferredActive = false
-                }
-
-                let sessionId = candidate.sessionId
-                let candidatePendingAt = candidate.pendingDeleteAt ?? 0
-                let pendingKey = PendingDeleteKey(sessionId: sessionId, pendingDeleteAt: candidatePendingAt)
-                let chatUUID = candidate.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-
-                // Lock every known session referencing the same normalized chatUUID in sorted order
-                // so a sibling cannot resume/prompt mid-delete and race deletion of a shared chat.
-                let siblingIDs: [String]
-                if chatUUID.isEmpty {
-                    siblingIDs = [sessionId]
-                } else {
-                    let matching = freshList
-                        .filter { ChatIDNormalizer.idsMatch($0.chatUUID, chatUUID) }
-                        .map(\.sessionId)
-                    siblingIDs = Array(Set(matching + [sessionId])).sorted()
-                }
-                let leaseResult = acquireSiblingLeases(directory: sessions.directory, sessionIDs: siblingIDs)
-                guard case .acquired(let heldLeases) = leaseResult else {
-                    if case .busy = leaseResult {
-                        busyKeysThisPass.insert(pendingKey)
-                    } else {
-                        attemptedKeys.insert(pendingKey)
-                    }
-                    continue
-                }
-                defer {
-                    for lease in heldLeases.reversed() {
-                        lease.release()
-                    }
-                }
-
-                let lockedSiblingSet = Set(siblingIDs)
-                func isStillEligible() -> Bool {
-                    guard let allFresh = try? sessions.allFreshStrict(),
-                          let fresh = allFresh.first(where: { $0.sessionId == sessionId }),
-                          fresh.pendingDeleteAt == candidatePendingAt else {
-                        return false
-                    }
-                    let freshChat = fresh.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard freshChat == chatUUID else { return false }
-                    if !freshChat.isEmpty {
-                        for other in allFresh where ChatIDNormalizer.idsMatch(other.chatUUID, freshChat) {
-                            if !lockedSiblingSet.contains(other.sessionId) {
-                                return false
-                            }
-                            if other.sessionId != sessionId && other.pendingDeleteAt == nil {
-                                return false
-                            }
-                        }
-                    }
-                    return true
-                }
-
-                guard isStillEligible() else {
-                    attemptedKeys.insert(pendingKey)
-                    continue
-                }
-
-                if chatUUID.isEmpty {
-                    if case .failed = sessions.remove(sessionId) {
-                        attemptedKeys.insert(pendingKey)
-                    }
-                    continue
-                }
-
-                let exists: Bool
-                do {
-                    exists = try chatExists(chatUUID)
-                } catch {
-                    StderrLog.write("gc-chats: drain-pending store unreadable; retaining pendingDeleteAt sessionId=\(sessionId)")
-                    attemptedKeys.insert(pendingKey)
-                    continue
-                }
-
-                if !exists {
-                    if case .failed = sessions.remove(sessionId) {
-                        attemptedKeys.insert(pendingKey)
-                    }
-                    continue
-                }
-
-                let hasMore = index + 1 < candidates.count
-                let shouldDefer = hasMore && !hasPendingHighPriority()
-                let outcome = deleteChatDetailed(chatUUID, shouldDefer, isStillEligible)
-                if shouldDefer {
-                    deferredActive = true
-                }
-                switch outcome {
-                case .deleted, .alreadyDeleted:
-                    if case .failed = sessions.remove(sessionId) {
-                        attemptedKeys.insert(pendingKey)
-                    }
-                case .skipped:
-                    attemptedKeys.insert(pendingKey)
-                case .permanentFailure(let reason):
-                    StderrLog.write(
-                        "gc-chats: drain-pending permanent failure (\(reason)); clearing pendingDeleteAt sessionId=\(sessionId)"
-                    )
-                    _ = sessions.mutate(sessionId) { $0.pendingDeleteAt = nil }
-                    attemptedKeys.insert(pendingKey)
-                case .transientFailure(let reason):
-                    StderrLog.write(
-                        "gc-chats: drain-pending transient failure (\(reason)); retaining pendingDeleteAt sessionId=\(sessionId)"
-                    )
-                    attemptedKeys.insert(pendingKey)
-                }
-            }
-
-            if deferredActive {
-                finishBatch()
-                deferredActive = false
-            }
-
-            // Unlock first, then perform a lock-free re-check so a close that landed while
-            // gc.lock was held is never lost.
-            releaseGCLock(lockFD)
-            let pendingAfter = (try? sessions.allFreshStrict())?
-                .filter { rec in
-                    guard let ts = rec.pendingDeleteAt else { return false }
-                    return !attemptedKeys.contains(PendingDeleteKey(sessionId: rec.sessionId, pendingDeleteAt: ts))
-                } ?? []
-            guard !pendingAfter.isEmpty else {
-                return 0
-            }
-            let remainingKeys = Set(pendingAfter.compactMap { rec -> PendingDeleteKey? in
-                guard let ts = rec.pendingDeleteAt else { return nil }
-                return PendingDeleteKey(sessionId: rec.sessionId, pendingDeleteAt: ts)
-            })
-            let hasFreshKey = !remainingKeys.subtracting(busyKeysThisPass).isEmpty
-            if !hasFreshKey && !busyKeysThisPass.isEmpty {
-                guard busyRetriesRemaining > 0 else {
-                    if deferredActive { finishBatch() }
-                    return 0
-                }
-                busyRetriesRemaining -= 1
-                usleep(50_000)
-            }
-            guard let reacquired = tryAcquireGCLock(directory: sessions.directory, timeout: 0) else {
-                return 0
-            }
-            lockFD = reacquired
+            guard let rows = try? sessions.allFreshStrict() else { releaseGCLock(fd); return 1 }
+            let summary = sweep(rows, options: options, sessions: sessions, now: 0, lookup: lookup,
+                                delete: deleteChatDetailed, attempted: &attempted,
+                                finishBatch: finishBatch, highPriority: hasPendingHighPriority)
+            if summary.failedCount > 0 { code = 1 }
+            releaseGCLock(fd)
+            guard let after = try? sessions.allFreshStrict() else { return 1 }
+            let remaining = Set(after.compactMap(pendingKey)).subtracting(attempted)
+            guard !remaining.isEmpty else { return code }
+            guard let next = tryAcquireGCLock(directory: sessions.directory) else { return code }
+            fd = next
         }
     }
 }
