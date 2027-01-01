@@ -97,33 +97,113 @@ extension DecodedMediaSupport {
     }
 
     static func inferACPKind(name: String, action: String) -> String {
-        let blob = (name + " " + action).lowercased()
-        if blob.contains("search") || blob.contains("google") || blob.contains("web_search") {
-            return "search"
-        }
-        if blob.contains("fetch") || blob.contains("download") || blob.contains("http") {
-            return "fetch"
-        }
-        if blob.contains("read") || blob.contains("list_dir") || blob.contains("list")
-            || blob.contains("cat") || blob.contains("open_file")
-            || blob.contains("viewing file") || blob.contains("view file") || blob.contains("view_file") {
-            return "read"
-        }
-        if blob.contains("edit") || blob.contains("write") || blob.contains("update")
-            || blob.contains("patch") || blob.contains("apply") {
-            return "edit"
-        }
-        if blob.contains("delete") || blob.contains("remove") || blob.contains("unlink") {
+        let nameL = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let actionL = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let nameTokens = tokens(nameL)
+
+        if toolNameImpliesDelete(nameL) || nameTokens.contains("rm") {
             return "delete"
         }
-        if blob.contains("move") || blob.contains("rename") {
+        if nameTokens.contains("edit") || nameTokens.contains("write") || nameTokens.contains("patch")
+            || nameTokens.contains("apply") || nameTokens.contains("update") {
+            return "edit"
+        }
+        if isReadToolName(nameL) || (nameL.contains("viewing") && nameL.contains("file")) {
+            return "read"
+        }
+        if nameTokens.contains(where: { $0.hasPrefix("search") }) || nameTokens.contains("google")
+            || nameL.contains("web_search") {
+            return "search"
+        }
+        if nameTokens.contains("fetch") || nameTokens.contains("download") || nameTokens.contains("http") {
+            return "fetch"
+        }
+        if nameTokens.contains("move") || nameTokens.contains("rename") {
             return "move"
         }
-        if blob.contains("exec") || blob.contains("run") || blob.contains("shell")
-            || blob.contains("command") || blob.contains("bash") || blob.contains("terminal") {
+        if nameTokens.contains("exec") || nameTokens.contains("run") || nameTokens.contains("shell")
+            || nameTokens.contains("command") || nameTokens.contains("bash") || nameTokens.contains("terminal") {
             return "execute"
         }
+
+        if actionL.hasPrefix("reading ") || actionL == "reading" {
+            return "read"
+        }
+        if actionL.hasPrefix("editing ") || actionL == "editing" {
+            return "edit"
+        }
+        if actionL.contains("viewing file") || actionL.contains("view file") || actionL.contains("view_file") {
+            return "read"
+        }
+        if nameTokens.isEmpty || inconclusiveToolName(nameTokens) {
+            if wordBoundaryMatch(actionL, "search") || wordBoundaryMatch(actionL, "google")
+                || actionL.localizedCaseInsensitiveContains("google search") {
+                return "search"
+            }
+            if wordBoundaryMatch(actionL, "delete") || wordBoundaryMatch(actionL, "remove")
+                || wordBoundaryMatch(actionL, "unlink") || wordBoundaryMatch(actionL, "rm") {
+                return "delete"
+            }
+            if wordBoundaryMatch(actionL, "search") || wordBoundaryMatch(actionL, "google") {
+                return "search"
+            }
+            if wordBoundaryMatch(actionL, "fetch") || wordBoundaryMatch(actionL, "download") {
+                return "fetch"
+            }
+            if wordBoundaryMatch(actionL, "read") || wordBoundaryMatch(actionL, "list")
+                || wordBoundaryMatch(actionL, "cat") {
+                return "read"
+            }
+            if wordBoundaryMatch(actionL, "edit") || wordBoundaryMatch(actionL, "write")
+                || wordBoundaryMatch(actionL, "patch") {
+                return "edit"
+            }
+        }
         return "other"
+    }
+
+    private static func isReadToolName(_ nameL: String) -> Bool {
+        if nameL.contains("list_dir") || nameL.contains("listdir") { return true }
+        if nameL.contains("open_file") || nameL.contains("openfile") { return true }
+        let parts = tokens(nameL)
+        if parts.contains("read") { return true }
+        if parts.contains("list"), parts.contains("dir") { return true }
+        if parts.contains("open"), parts.contains("file") { return true }
+        if parts.contains("view"), parts.contains("file") { return true }
+        return false
+    }
+
+    private static func inconclusiveToolName(_ tokens: [String]) -> Bool {
+        tokens.isEmpty || (tokens.count == 1 && ["tool", "function", "call"].contains(tokens[0]))
+    }
+
+    private static func tokens(_ text: String) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        for ch in text {
+            if ch.isLetter || ch.isNumber {
+                current.append(ch)
+            } else if !current.isEmpty {
+                parts.append(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty { parts.append(current) }
+        return parts
+    }
+
+    private static func containsToken(_ text: String, _ token: String) -> Bool {
+        tokens(text).contains(token)
+    }
+
+    private static func toolNameImpliesDelete(_ name: String) -> Bool {
+        let parts = tokens(name)
+        return parts.contains("delete") || parts.contains("remove") || parts.contains("unlink") || parts.contains("rm")
+    }
+
+    private static func wordBoundaryMatch(_ text: String, _ token: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        return tokens(text).contains(token)
     }
 
     static func mergeUnique(_ left: [String], _ right: [String]) -> [String] {
@@ -137,12 +217,25 @@ extension DecodedMediaSupport {
         return merged
     }
 
+    struct ToolCallMergeResult: Equatable {
+        var calls: [DecodedToolCall]
+        var truncated: Bool
+    }
+
     static func mergeToolCalls(_ existing: [DecodedToolCall], _ incoming: [DecodedToolCall], cap: Int) -> [DecodedToolCall] {
+        mergeToolCallsDetailed(existing, incoming, cap: cap).calls
+    }
+
+    static func mergeToolCallsDetailed(
+        _ existing: [DecodedToolCall],
+        _ incoming: [DecodedToolCall],
+        cap: Int
+    ) -> ToolCallMergeResult {
         var acc = ToolCallMergeAccumulator(cap: cap)
         for call in existing + incoming {
             acc.ingest(call)
         }
-        return acc.orderedCalls
+        return ToolCallMergeResult(calls: acc.orderedCalls, truncated: acc.truncated)
     }
 
     /// Merge tool calls without aliasing distinct `tool_call_id`s on a shared `tool_execution_id`.
@@ -176,7 +269,7 @@ extension DecodedMediaSupport {
                 if toolID.hasPrefix("fallback:") {
                     guard allowNew else { return }
                     let canon = toolID
-                    callAliases["call:\(toolID)"] = canon
+                    recordCallAlias("call:\(toolID)", canon: canon)
                     if let execKey {
                         recordProvisionalFallback(execKey: execKey, canon: canon)
                     }
@@ -189,7 +282,7 @@ extension DecodedMediaSupport {
                        existing.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                        DecodedMediaSupport.compatibleToolCallNames(existing.name, call.name) {
                         mergeInto(provCanon, call)
-                        callAliases["call:\(toolID)"] = provCanon
+                        recordCallAlias("call:\(toolID)", canon: provCanon)
                         provisionalExec.removeValue(forKey: execKey)
                         recordConcreteOwner(execKey: execKey, canon: provCanon)
                         return
@@ -206,14 +299,14 @@ extension DecodedMediaSupport {
                             provisionalFallbackExec[execKey] = fbList
                         }
                         mergeInto(fbCanon, call, preserveFallbackID: true)
-                        callAliases["call:\(toolID)"] = fbCanon
+                        recordCallAlias("call:\(toolID)", canon: fbCanon)
                         recordConcreteOwner(execKey: execKey, canon: fbCanon)
                         return
                     }
                 }
                 let canon = toolID
                 if allowNew {
-                    callAliases["call:\(toolID)"] = canon
+                    recordCallAlias("call:\(toolID)", canon: canon)
                     if let execKey {
                         recordConcreteOwner(execKey: execKey, canon: canon)
                     }
@@ -243,7 +336,7 @@ extension DecodedMediaSupport {
                    byID[execution] == nil {
                     guard allowNew else { return }
                     let canon = execution
-                    provisionalExec[execKey] = canon
+                    guard recordProvisionalExec(execKey: execKey, canon: canon) else { return }
                     upsert(canon, call, rewriteToolCallID: false, allowNew: allowNew)
                     return
                 }
@@ -263,7 +356,7 @@ extension DecodedMediaSupport {
                 case .fallback(let disambiguator):
                     guard allowNew else { return }
                     let canon = DecodedMediaSupport.sharedExecFallbackID(for: call, disambiguator: disambiguator)
-                    callAliases["call:\(canon)"] = canon
+                    recordCallAlias("call:\(canon)", canon: canon)
                     if !(concreteExecOwners[execKey]?.contains(canon) ?? false) {
                         recordProvisionalFallback(execKey: execKey, canon: canon)
                     }
@@ -279,7 +372,7 @@ extension DecodedMediaSupport {
             }
             guard allowNew else { return }
             let canon = call.stableID
-            fallbackAliases[fb] = canon
+            guard recordFallbackAlias(fb, canon: canon) else { return }
             upsert(canon, call, rewriteToolCallID: false, allowNew: allowNew)
         }
 
@@ -318,20 +411,68 @@ extension DecodedMediaSupport {
             }
         }
 
+        private mutating func recordCallAlias(_ key: String, canon: String) {
+            if callAliases[key] != nil {
+                callAliases[key] = canon
+                return
+            }
+            if callAliases.count >= cap {
+                truncated = true
+                return
+            }
+            callAliases[key] = canon
+        }
+
         private mutating func recordProvisionalFallback(execKey: String, canon: String) {
             var list = provisionalFallbackExec[execKey, default: []]
-            if !list.contains(canon) {
-                list.append(canon)
+            if list.contains(canon) {
+                return
             }
+            if list.count >= cap {
+                truncated = true
+                return
+            }
+            list.append(canon)
             provisionalFallbackExec[execKey] = list
         }
 
         private mutating func recordConcreteOwner(execKey: String, canon: String) {
             var owners = concreteExecOwners[execKey, default: []]
-            if !owners.contains(canon) {
-                owners.append(canon)
+            if owners.contains(canon) {
+                return
             }
+            if owners.count >= cap {
+                truncated = true
+                return
+            }
+            owners.append(canon)
             concreteExecOwners[execKey] = owners
+        }
+
+        private mutating func recordProvisionalExec(execKey: String, canon: String) -> Bool {
+            if provisionalExec[execKey] != nil {
+                provisionalExec[execKey] = canon
+                return true
+            }
+            if provisionalExec.count >= cap {
+                truncated = true
+                return false
+            }
+            provisionalExec[execKey] = canon
+            return true
+        }
+
+        private mutating func recordFallbackAlias(_ key: String, canon: String) -> Bool {
+            if fallbackAliases[key] != nil {
+                fallbackAliases[key] = canon
+                return true
+            }
+            if fallbackAliases.count >= cap {
+                truncated = true
+                return false
+            }
+            fallbackAliases[key] = canon
+            return true
         }
     }
 }

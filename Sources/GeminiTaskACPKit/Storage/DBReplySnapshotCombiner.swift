@@ -16,6 +16,7 @@ enum DBReplySnapshotCombiner {
         let thoughtText = combinedThoughtText(rows)
         var remyStatusLines: [String] = []
         var remyToolCalls: [DecodedToolCall] = []
+        var combinedToolCallsTruncated = false
         var generatedImages: [DecodedGeneratedImage] = []
         var followUpSuggestions: DecodedFollowUpSuggestions? = nil
         var documentArtifacts: [DecodedDocumentArtifact] = []
@@ -28,11 +29,15 @@ enum DBReplySnapshotCombiner {
         for row in rows {
             topLevelFieldSet.formUnion(row.topLevelFieldNumbers)
             remyStatusLines.append(contentsOf: row.remyStatusLines)
-            remyToolCalls = DecodedMediaSupport.mergeToolCalls(
+            let mergedTools = DecodedMediaSupport.mergeToolCallsDetailed(
                 remyToolCalls,
                 row.remyToolCalls,
                 cap: DecodedMediaSupport.maxToolCallsPerRow
             )
+            remyToolCalls = mergedTools.calls
+            combinedToolCallsTruncated = combinedToolCallsTruncated
+                || mergedTools.truncated
+                || row.toolCallsDisplayTruncated
             generatedImages = DecodedMediaSupport.mergeImages(generatedImages, row.generatedImages)
             if let suggestions = row.followUpSuggestions, !suggestions.isEmpty {
                 followUpSuggestions = suggestions
@@ -169,7 +174,7 @@ enum DBReplySnapshotCombiner {
             protoTimestamp: latest.protoTimestamp,
             turnPairUserUUID: latest.turnPairUserUUID,
             remyDisplayTruncated: rows.contains(where: \.remyDisplayTruncated),
-            toolCallsDisplayTruncated: rows.contains(where: \.toolCallsDisplayTruncated),
+            toolCallsDisplayTruncated: combinedToolCallsTruncated,
             topLevelFieldsTruncated: rows.contains(where: \.topLevelFieldsTruncated),
             controlPlaneTruncated: controlPlaneTruncated,
             resultEvidence: evaluation.evidence,

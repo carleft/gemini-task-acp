@@ -10,6 +10,8 @@ struct StreamSample: Equatable {
     var isStreaming: Bool = false
     /// When true, bypass line buffering so held text is delivered before approval / user-input blocks.
     var flushTail: Bool = false
+    /// True when the decrypted answer row reports completion (not mid-stream).
+    var dbReplyComplete: Bool = false
 }
 
 struct StreamUpdate: Equatable {
@@ -30,6 +32,8 @@ struct StreamUpdate: Equatable {
     var holdbackFlushed: Int = 0
     /// Why the held tail flushed: `flush_tail`, `commit`, or `complete`.
     var holdbackFlushReason: String = ""
+    /// Earlier delivered text was substantively revised (not tail-only resync).
+    var substantiveRevision: Bool = false
     /// Shared prefix length between the previously emitted body and the current sample.
     var sharedPrefixCount: Int = 0
     /// Length of `emitted` before this push was applied.
@@ -52,6 +56,7 @@ struct ThoughtChunk: Equatable {
 struct ThoughtDelta: Equatable {
     var line: String
     var isAppend: Bool
+    var messageId: String = ""
 }
 
 /// Deduplicates Gemini thought snapshots line by line so fold-header changes
@@ -82,6 +87,11 @@ struct ThoughtStream: Equatable {
         return String(history.dropFirst(before))
     }
 
+    private struct PendingThoughtDelta: Equatable {
+        var delta: ThoughtDelta
+        var fullLine: String
+    }
+
     mutating func pushDeltas(_ current: String) -> [ThoughtDelta] {
         let lines = current
             .components(separatedBy: .newlines)
@@ -91,19 +101,18 @@ struct ThoughtStream: Equatable {
 
         let hasRealInSnapshot = lines.contains { !Self.isPlaceholder($0) }
         let priorLine = lastEmittedLine
-        let priorID = lastEmittedID
+        let priorID = lastEmittedID.isEmpty ? idPrefix : lastEmittedID
         let lastStillPresent = lines.contains(priorLine)
         var extendedPrior = false
         var carried = previousLines
         previousLines = lines
-        var deltas: [ThoughtDelta] = []
+        var pending: [PendingThoughtDelta] = []
 
         for line in lines {
             if let index = carried.firstIndex(of: line) {
                 carried.remove(at: index)
                 continue
             }
-            // DB snapshots can drop a line for one poll and then restore it.
             if dedupAcrossTurn, emittedLineSet.contains(line) {
                 continue
             }
@@ -112,43 +121,49 @@ struct ThoughtStream: Equatable {
                 emittedPlaceholder = true
             }
 
-            // In-place growth: the old last line is gone from this snapshot and the
-            // new line extends it. Match against the frame-start `priorLine` so a
-            // simultaneous fold-header swap earlier in the same frame still reuses
-            // the tail line's `messageId` instead of duplicating it.
             if !extendedPrior,
                !priorLine.isEmpty,
-               !priorID.isEmpty,
                !lastStillPresent,
                !Self.isPlaceholder(priorLine),
                line.hasPrefix(priorLine) {
                 let suffix = String(line.dropFirst(priorLine.count))
                 if !suffix.isEmpty {
-                    deltas.append(ThoughtDelta(line: suffix, isAppend: true))
-                    if deltas.count == 1 {
-                        history += suffix
-                    } else {
-                        history += history.isEmpty ? line : "\n\n" + line
-                    }
+                    pending.append(
+                        PendingThoughtDelta(
+                            delta: ThoughtDelta(line: suffix, isAppend: true, messageId: priorID),
+                            fullLine: line
+                        )
+                    )
                     hasEmittedAny = true
                     if dedupAcrossTurn { emittedLineSet.insert(line) }
+                    extendedPrior = true
+                    hasRealStep = true
+                    continue
                 }
-                lastEmittedLine = line
-                lastEmittedID = priorID
-                extendedPrior = true
-                hasRealStep = true
-                continue
             }
 
-            deltas.append(ThoughtDelta(line: line, isAppend: false))
-            history += history.isEmpty ? line : "\n\n" + line
-            lastEmittedLine = line
-            lastEmittedID = idPrefix
+            pending.append(
+                PendingThoughtDelta(
+                    delta: ThoughtDelta(line: line, isAppend: false, messageId: idPrefix),
+                    fullLine: line
+                )
+            )
             hasEmittedAny = true
             if dedupAcrossTurn { emittedLineSet.insert(line) }
             if !Self.isPlaceholder(line) { hasRealStep = true }
         }
-        return deltas
+
+        let ordered = pending.filter { $0.delta.isAppend } + pending.filter { !$0.delta.isAppend }
+        for entry in ordered {
+            if entry.delta.isAppend {
+                history += entry.delta.line
+            } else {
+                history += history.isEmpty ? entry.delta.line : "\n\n" + entry.delta.line
+            }
+            lastEmittedLine = entry.fullLine
+            lastEmittedID = entry.delta.messageId.isEmpty ? idPrefix : entry.delta.messageId
+        }
+        return ordered.map(\.delta)
     }
 
     mutating func pushChunks(_ current: String) -> [ThoughtChunk] {
@@ -158,12 +173,14 @@ struct ThoughtStream: Equatable {
         var emittedAny = hadHistory
         for delta in deltas {
             if delta.isAppend {
-                chunks.append(ThoughtChunk(messageId: idPrefix, text: delta.line))
+                let messageId = delta.messageId.isEmpty ? idPrefix : delta.messageId
+                chunks.append(ThoughtChunk(messageId: messageId, text: delta.line))
                 emittedAny = true
                 continue
             }
+            let messageId = delta.messageId.isEmpty ? idPrefix : delta.messageId
             let text = emittedAny ? "\n\n" + delta.line : delta.line
-            chunks.append(ThoughtChunk(messageId: idPrefix, text: text))
+            chunks.append(ThoughtChunk(messageId: messageId, text: text))
             emittedAny = true
         }
         return chunks
@@ -237,10 +254,26 @@ struct StreamingDiffEngine: Equatable {
     private var calmSince: TimeInterval = -1
     private var byteSize = Int.min
     private var reflowCandidate = ""
-    let lineBuffered: Bool
+    private var shorterPrefixCandidate = ""
+    private var shorterPrefixStableCount = 0
+    private let lineBuffered: Bool
+    private let revisionNotice: String
+    private let failureRevisionNotice: String
 
-    init(lineBuffered: Bool = true) {
+    static let shorterPrefixStableThreshold = 5
+
+    init(
+        lineBuffered: Bool = true,
+        revisionNotice: String = "",
+        failureRevisionNotice: String = ""
+    ) {
         self.lineBuffered = lineBuffered
+        self.revisionNotice = revisionNotice
+        self.failureRevisionNotice = failureRevisionNotice
+    }
+
+    func noticeForRevision(failedTurn: Bool) -> String {
+        failedTurn ? failureRevisionNotice : revisionNotice
     }
 
     /// Returns all completed lines before the currently-typing last line.
@@ -296,7 +329,8 @@ struct StreamingDiffEngine: Equatable {
     mutating func push(
         _ sample: StreamSample,
         settle: TimeInterval = 0.5,
-        commitFinal: Bool = false
+        commitFinal: Bool = false,
+        failedTurn: Bool = false
     ) -> StreamUpdate {
         let text = sample.text
         let previousEmitted = emitted
@@ -321,6 +355,7 @@ struct StreamingDiffEngine: Equatable {
         var holding = false
         var reflowed = false
         var resynced = false
+        var substantiveRevision = false
         var delta = ""
 
         if target.hasPrefix(emitted) {
@@ -328,23 +363,64 @@ struct StreamingDiffEngine: Equatable {
             emitted = target
             authoritative = text
             reflowCandidate = ""
+            shorterPrefixCandidate = ""
+            shorterPrefixStableCount = 0
         } else if emitted.hasPrefix(target) {
             if text.hasPrefix(emitted) {
-                // Normal line-buffered holdback after an ahead-of-target resync.
                 authoritative = text
                 reflowCandidate = ""
                 delta = ""
+                shorterPrefixCandidate = ""
+                shorterPrefixStableCount = 0
+            } else if target.count < emitted.count, sample.dbReplyComplete,
+                      Self.isTrueShorterPrefixRevision(emitted: emitted, shorter: target) {
+                if shorterPrefixCandidate == target {
+                    shorterPrefixStableCount += 1
+                } else {
+                    shorterPrefixCandidate = target
+                    shorterPrefixStableCount = 1
+                }
+                if shorterPrefixStableCount >= Self.shorterPrefixStableThreshold {
+                    let notice = revisionNotice.isEmpty ? "" : noticeForRevision(failedTurn: failedTurn)
+                    delta = emitted.isEmpty ? notice + target : notice + "\n\n" + target
+                    substantiveRevision = !notice.isEmpty
+                    emitted = target
+                    authoritative = text
+                    reflowCandidate = ""
+                    shorterPrefixCandidate = ""
+                    shorterPrefixStableCount = 0
+                } else {
+                    glitch = true
+                    if text.count >= authoritative.count {
+                        authoritative = text
+                    }
+                    delta = ""
+                }
             } else {
                 glitch = true
+                shorterPrefixCandidate = ""
+                shorterPrefixStableCount = 0
                 if text.count >= authoritative.count {
                     authoritative = text
                 }
                 delta = ""
             }
         } else {
+            shorterPrefixCandidate = ""
+            shorterPrefixStableCount = 0
             let persisted = !reflowCandidate.isEmpty && (target == reflowCandidate || target.hasPrefix(reflowCandidate))
             if commitFinal || persisted {
-                if let anchorEnd = Self.findTailAnchorEnd(emitted: emitted, in: text) {
+                let normalizedFullResync = Self.normalizeSafetyURLSubstitution(emitted)
+                    == Self.normalizeSafetyURLSubstitution(text)
+                let normalizedTargetResync = Self.normalizeSafetyURLSubstitution(emitted)
+                    == Self.normalizeSafetyURLSubstitution(target)
+                if let anchorEnd = Self.findTailAnchorEnd(emitted: emitted, in: text),
+                   Self.permittedTailAnchorResync(
+                       emitted: emitted,
+                       target: target,
+                       authoritative: text,
+                       anchorEnd: anchorEnd
+                   ) {
                     if anchorEnd <= target.count {
                         delta = String(target.dropFirst(anchorEnd))
                         emitted = target
@@ -356,8 +432,27 @@ struct StreamingDiffEngine: Equatable {
                     resynced = true
                     reflowed = false
                     reflowCandidate = ""
+                } else if normalizedFullResync || normalizedTargetResync {
+                    let shared = Self.sharedPrefixCount(emitted, target)
+                    delta = String(target.dropFirst(shared))
+                    emitted = target
+                    authoritative = text
+                    resynced = shared > 0 || !delta.isEmpty
+                    reflowed = false
+                    reflowCandidate = ""
                 } else {
-                    delta = emitted.isEmpty ? target : "\n\n" + target
+                    let substantive = Self.isSubstantiveEarlierRewrite(
+                        emitted: previousEmitted,
+                        target: target,
+                        sharedPrefix: Self.sharedPrefixCount(previousEmitted, target)
+                    )
+                    let notice = revisionNotice.isEmpty ? "" : noticeForRevision(failedTurn: failedTurn)
+                    if substantive && (!notice.isEmpty) {
+                        delta = emitted.isEmpty ? notice + target : notice + "\n\n" + target
+                        substantiveRevision = true
+                    } else {
+                        delta = emitted.isEmpty ? target : "\n\n" + target
+                    }
                     emitted = target
                     authoritative = text
                     reflowed = true
@@ -417,13 +512,14 @@ struct StreamingDiffEngine: Equatable {
             heldChars: heldChars,
             holdbackFlushed: holdbackFlushed,
             holdbackFlushReason: holdbackFlushReason,
+            substantiveRevision: substantiveRevision,
             sharedPrefixCount: sharedPrefixCount,
             previousEmittedCount: previousEmitted.count
         )
     }
 
     private static let tailAnchorLengths = [64, 48, 32, 24]
-    private static let minTailAnchorLength = 24
+    static let minTailAnchorLength = 24
     private static let maxTailAnchorTrim = 8
     private static let minPrefixResyncEmittedLength = 64
     private static let lowEntropyAnchorDelimiters: Set<Character> = Set("|-:*#`~_=")
@@ -432,6 +528,39 @@ struct StreamingDiffEngine: Equatable {
         anchor.allSatisfy { ch in
             ch.isWhitespace || ch.isNewline || lowEntropyAnchorDelimiters.contains(ch)
         }
+    }
+
+    private static func isTrueShorterPrefixRevision(emitted: String, shorter: String) -> Bool {
+        guard shorter.count < emitted.count, emitted.hasPrefix(shorter) else { return false }
+        let rest = emitted.dropFirst(shorter.count)
+        guard let first = rest.first else { return true }
+        return first.isWhitespace || first.isNewline
+    }
+
+    private static func normalizeSafetyURLSubstitution(_ text: String) -> String {
+        text.replacingOccurrences(of: "Gemini.app", with: "[invalid URL]")
+    }
+
+    static func permittedTailAnchorResync(
+        emitted: String,
+        target: String,
+        authoritative: String,
+        anchorEnd: Int
+    ) -> Bool {
+        if normalizeSafetyURLSubstitution(emitted) == normalizeSafetyURLSubstitution(authoritative) {
+            return true
+        }
+        guard anchorEnd > 0 else { return true }
+        let emittedPrefix = String(emitted.prefix(anchorEnd))
+        let authoritativePrefix = String(authoritative.prefix(anchorEnd))
+        let normEmitted = normalizeSafetyURLSubstitution(emittedPrefix)
+        let normAuthoritative = normalizeSafetyURLSubstitution(authoritativePrefix)
+        if normEmitted == normAuthoritative { return true }
+        return !isSubstantiveEarlierRewrite(
+            emitted: normEmitted,
+            target: normAuthoritative,
+            sharedPrefix: sharedPrefixCount(normEmitted, normAuthoritative)
+        )
     }
 
     /// Locates where the already-emitted tail lands inside `text` after an
@@ -541,5 +670,23 @@ struct StreamingDiffEngine: Equatable {
             rightIndex = right.index(after: rightIndex)
         }
         return count
+    }
+
+    /// Pure trailing append does not need a revision notice; mid-body edits do.
+    static func isSubstantiveEarlierRewrite(emitted: String, target: String, sharedPrefix: Int) -> Bool {
+        guard !emitted.isEmpty, !target.isEmpty else { return false }
+        if target.hasPrefix(emitted) || emitted.hasPrefix(target) { return false }
+        if sharedPrefix >= emitted.count || sharedPrefix >= target.count { return false }
+        let emittedTailLen = emitted.count - sharedPrefix
+        let targetTailLen = target.count - sharedPrefix
+        if emittedTailLen <= 4 && targetTailLen <= 4 {
+            let emittedTail = String(emitted.suffix(emittedTailLen))
+            let targetTail = String(target.suffix(targetTailLen))
+            if emittedTail == targetTail { return false }
+            let emittedAlnum = emittedTail.allSatisfy { $0.isLetter || $0.isNumber }
+            let targetAlnum = targetTail.allSatisfy { $0.isLetter || $0.isNumber }
+            return emittedAlnum && targetAlnum
+        }
+        return sharedPrefix < emitted.count
     }
 }

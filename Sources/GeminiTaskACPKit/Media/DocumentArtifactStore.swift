@@ -3,6 +3,41 @@ import Foundation
 
 /// Writes canvas / document artifacts to a local directory for T3 `file://` rendering.
 enum DocumentArtifactStore {
+    private static let protectLock = NSLock()
+    private static var turnProtectedPaths: Set<String> = []
+    private static var turnProtectionActive = false
+
+    static func protectForActiveTurn(_ path: String) {
+        let normalized = BridgeLogStore.normalizedPath(path)
+        guard !normalized.isEmpty else { return }
+        protectLock.lock()
+        turnProtectionActive = true
+        turnProtectedPaths.insert(normalized)
+        protectLock.unlock()
+    }
+
+    private static func registerPublishedPathIfTurnActive(_ path: String) {
+        protectLock.lock()
+        if turnProtectionActive {
+            turnProtectedPaths.insert(BridgeLogStore.normalizedPath(path))
+        }
+        protectLock.unlock()
+    }
+
+    private static func touchPublishedFile(dirFD: Int32, name: String) {
+        var now = timespec()
+        clock_gettime(CLOCK_REALTIME, &now)
+        var times = [now, now]
+        _ = utimensat(dirFD, name, &times, AT_SYMLINK_NOFOLLOW)
+    }
+
+    static func clearTurnProtection() {
+        protectLock.lock()
+        turnProtectionActive = false
+        turnProtectedPaths.removeAll()
+        protectLock.unlock()
+    }
+
     static var defaultDirectory: String {
         defaultDirectory(environment: ProcessInfo.processInfo.environment)
     }
@@ -94,6 +129,8 @@ enum DocumentArtifactStore {
                 maxBytes: DecodedMediaSupport.maxArtifactBytes,
                 requireSingleLink: true
             ), match.data == data {
+                protectForActiveTurn(path)
+                touchPublishedFile(dirFD: dirFD, name: name)
                 prune(in: dir, keep: DecodedMediaSupport.maxArtifactFiles)
                 return path
             }
@@ -123,11 +160,15 @@ enum DocumentArtifactStore {
                 maxBytes: DecodedMediaSupport.maxArtifactBytes,
                 requireSingleLink: true
             ), match.data == data {
+                protectForActiveTurn(path)
+                touchPublishedFile(dirFD: dirFD, name: name)
                 prune(in: dir, keep: DecodedMediaSupport.maxArtifactFiles)
                 return path
             }
             return nil
         }
+        registerPublishedPathIfTurnActive(path)
+        touchPublishedFile(dirFD: dirFD, name: name)
         prune(in: dir, keep: DecodedMediaSupport.maxArtifactFiles)
         return path
     }
@@ -155,6 +196,9 @@ enum DocumentArtifactStore {
             close(dirFD)
         }
         let pattern = managedFilenameRegex
+        protectLock.lock()
+        let protected = turnProtectedPaths
+        protectLock.unlock()
         var ranked: [(name: String, mtime: timespec, identity: (dev: dev_t, ino: ino_t))] = []
         while let entry = readdir(dir) {
             let entryName = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
@@ -181,6 +225,8 @@ enum DocumentArtifactStore {
             ), DecodedMediaSupport.sha256Hex16(read.data) == hexStem else {
                 continue
             }
+            let fullPath = BridgeLogStore.normalizedPath((directory as NSString).appendingPathComponent(entryName))
+            if protected.contains(fullPath) { continue }
             ranked.append((entryName, st.st_mtimespec, read.identity))
         }
         guard ranked.count > keep else { return }
@@ -242,10 +288,6 @@ enum DocumentArtifactStore {
         }
         if DecodedMediaSupport.looksLikeHTML(content) {
             return "html"
-        }
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.contains("\n#") || trimmed.hasPrefix("#") || trimmed.contains("```") {
-            return "md"
         }
         return "txt"
     }

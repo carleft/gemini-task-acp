@@ -317,15 +317,19 @@ class BaseTurnPresenter: TurnPresenter {
         thoughtMessageID
     }
 
+    func commitActiveF21StepIfNeeded() {
+        let key = Self.canonicalStepKey(activeF21StepText)
+        guard !key.isEmpty else { return }
+        seenF21Keys.insert(key)
+        activeF21StepText = ""
+    }
+
     func recordF21Step(line: String, isAppend: Bool) {
         if isAppend {
             activeF21StepText += line
         } else {
             activeF21StepText = line
         }
-        let key = Self.canonicalStepKey(activeF21StepText)
-        guard !key.isEmpty else { return }
-        seenF21Keys.insert(key)
     }
 
     static func canonicalStepKey(_ text: String) -> String {
@@ -619,7 +623,12 @@ class BaseTurnPresenter: TurnPresenter {
         if !artifact.inlineContent.isEmpty
             && !alwaysPersist
             && byteCount <= DecodedMediaSupport.inlineArtifactRenderLimit {
-            return "### \(displayTitle)\n\n\(artifact.inlineContent)"
+            if resolvedExt == "md" || resolvedExt == "markdown" {
+                return "### \(displayTitle)\n\n\(artifact.inlineContent)"
+            }
+            let fenceLang = DocumentArtifactStore.sanitizedExtension(for: resolvedExt) ?? "text"
+            let fence = Self.markdownCodeFenceDelimiter(for: artifact.inlineContent)
+            return "### \(displayTitle)\n\n\(fence)\(fenceLang)\n\(artifact.inlineContent)\n\(fence)"
         }
         if !artifact.inlineContent.isEmpty
             && (alwaysPersist || byteCount > DecodedMediaSupport.inlineArtifactRenderLimit) {
@@ -753,6 +762,20 @@ class BaseTurnPresenter: TurnPresenter {
             notice += " [\(L10n.presenterOpenInGemini(locale: locale))](\(extLink))"
         }
         return notice
+    }
+
+    static func markdownCodeFenceDelimiter(for content: String) -> String {
+        var maxRun = 0
+        var run = 0
+        for ch in content {
+            if ch == "`" {
+                run += 1
+                maxRun = max(maxRun, run)
+            } else {
+                run = 0
+            }
+        }
+        return String(repeating: "`", count: max(3, maxRun + 1))
     }
 
     static func byteSizeLabel(_ count: Int) -> String {

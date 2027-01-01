@@ -72,6 +72,7 @@ final class AcpSessionServer {
     let turnLog: TurnLog
     private let turnExecutor: TurnExecutor
     private var adapter: ClientAdapter = GenericClientAdapter()
+    private let promptInputImageStore: PromptInputImageStore
     private let deleteSweepTrigger: (() -> Void)?
     private let pendingIsolationRecovery: PendingTurnIsolationStore
 
@@ -94,12 +95,23 @@ final class AcpSessionServer {
             fallbackStateDirectory: sessions.directory.path
         )
         self.turnLog = turnLog
+        let runtimeEnv: [String: String] = {
+            guard var env = environment else { return ProcessInfo.processInfo.environment }
+            if RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_STATE_DIR"]) == nil {
+                env["GEMINI_TASK_ACP_STATE_DIR"] = sessions.directory.path
+            }
+            return env
+        }()
+        self.promptInputImageStore = PromptInputImageStore(
+            baseDirectory: PromptInputImageStore.defaultDirectory(environment: runtimeEnv)
+        )
         self.turnExecutor = TurnExecutor(
             driver: driver,
             sessions: sessions,
             transport: transport,
             turnLog: turnLog,
-            environmentOverride: environment
+            environmentOverride: environment,
+            promptInputImageStore: promptInputImageStore
         )
         self.pendingIsolationRecovery = PendingTurnIsolationStore(directory: sessions.directory)
         driver.setKeychainInteractionHandler { [weak self] phase in
@@ -126,7 +138,7 @@ final class AcpSessionServer {
 
     func serve() -> Int32 {
         SessionTurnLease.sweepStale(directory: sessions.directory)
-        PromptInputImageStore.shared.sweepStaleTempFiles()
+        promptInputImageStore.sweepStaleTempFiles()
         replayPendingIsolationRecovery()
         let mode = mock ? " --mock" : ""
         StderrLog.write("\(Product.cliVersionLine) ACP v1\(mode)")
@@ -159,7 +171,7 @@ final class AcpSessionServer {
         }
         lock.unlock()
         for item in detachedQueued {
-            PromptInputImageStore.shared.cleanup(item.attachments)
+            promptInputImageStore.cleanup(item.attachments)
             if !item.closeOwnsLease {
                 item.lease.release()
             }
@@ -183,7 +195,7 @@ final class AcpSessionServer {
         let group = DispatchGroup()
         group.enter()
         turnQueue.async {
-            defer { group.leave() }
+            group.leave()
         }
         if group.wait(timeout: timeout) == .timedOut {
             StderrLog.write(
@@ -518,9 +530,9 @@ final class AcpSessionServer {
             return
         }
         let cwd = FolderAuthResolver.canonical(raw)
-        maybeUpgradeAdapter(params: params, prompt: "")
         let threadId = RuntimeConfig.cleaned(ClientAdapterRegistry.threadID(environment: runtimeEnvironment, params: params))
-        let clientKind = SessionClientKind.classify(threadId: threadId, adapterId: currentAdapter().id)
+        let sessionAdapter = adapterForSession(params: params, prompt: "")
+        let clientKind = SessionClientKind.classify(threadId: threadId, adapterId: sessionAdapter.id)
         let explicitRaw = (params["model"] as? String) ?? (params["modelId"] as? String) ?? ""
         let explicit = ModelNameNormalizer.normalizeRaw(explicitRaw)
         let inputs = loadModelCatalogInputs()
@@ -548,7 +560,8 @@ final class AcpSessionServer {
             updatedAt: now,
             turnCount: 0,
             threadId: threadId,
-            clientKind: clientKind
+            clientKind: clientKind,
+            inferredAdapterId: sessionAdapter.id == "t3" ? "t3" : nil
         )
         switch sessions.upsert(record) {
         case .written, .unchanged:
@@ -673,8 +686,7 @@ final class AcpSessionServer {
             return SessionRecord.group(rows, id: sessionId, aliases: aliases) == [original]
         }
         if binding != nil && !soleBinding() { return rejectResume("chat_binding_conflict") }
-        maybeUpgradeAdapter(params: params, prompt: "")
-        record = applyIdentityBackfill(record, params: params)
+        record = applyIdentityBackfill(record, params: params, promptText: "")
         record.requestedModel = nil
         let inputs = loadModelCatalogInputs()
         let resolved = resolveResumedObservedModel(
@@ -1202,10 +1214,13 @@ final class AcpSessionServer {
                 text = text.isEmpty ? placeholder : "\(text)\n\n\(placeholder)"
             }
         }
-        maybeUpgradeAdapter(params: params, prompt: text)
-        let turnAdapter = currentAdapter()
         let ready: SessionRecord
-        switch prepareSessionIdentityForPrompt(sessionId: sessionId, fallback: record, params: params) {
+        switch prepareSessionIdentityForPrompt(
+            sessionId: sessionId,
+            fallback: record,
+            params: params,
+            promptText: text
+        ) {
         case .ready(let readyRecord):
             ready = readyRecord
         case .persistenceFailed:
@@ -1228,6 +1243,7 @@ final class AcpSessionServer {
             )
             return
         }
+        let turnAdapter = adapterForSession(params: params, prompt: text, record: ready)
         let control = TurnControl()
         let admission = ActiveTurn(control: control, lease: acquiredLease!)
         admission.siblings = admissionGroupLeases
@@ -1251,7 +1267,7 @@ final class AcpSessionServer {
         var attachments: [PromptAttachment] = []
         defer {
             if !dispatched {
-                PromptInputImageStore.shared.cleanup(attachments)
+                promptInputImageStore.cleanup(attachments)
                 lock.lock()
                 if let entry = active[sessionId], entry.control === control {
                     if !entry.closeOwnsLease {
@@ -1264,7 +1280,7 @@ final class AcpSessionServer {
         }
         if !parsed.images.isEmpty {
             do {
-                attachments = try PromptInputImageStore.shared.materialize(parsed.images)
+                attachments = try promptInputImageStore.materialize(parsed.images)
             } catch {
                 respondOutOfTurnError(
                     method: "session/prompt",
@@ -1286,7 +1302,7 @@ final class AcpSessionServer {
         turnQueue.async { [weak self] in
             guard let self else { return }
             var stagedAttachments: [PromptAttachment] = []
-            defer { PromptInputImageStore.shared.cleanup(stagedAttachments) }
+            defer { promptInputImageStore.cleanup(stagedAttachments) }
             self.lock.lock()
             guard let entry = self.active[sessionId],
                   entry.control === control,
@@ -1571,27 +1587,43 @@ final class AcpSessionServer {
         lock.unlock()
     }
 
-    private func maybeUpgradeAdapter(params: [String: Any], prompt: String) {
+    private func adapterForSession(
+        params: [String: Any],
+        prompt: String,
+        record: SessionRecord? = nil
+    ) -> ClientAdapter {
         let environment = runtimeEnvironment
         lock.lock()
-        let currentID = adapter.id
+        let processAdapter = adapter
         let overrideLocked = adapterOverrideLocked
         let title = clientTitle
         let name = clientName
         lock.unlock()
-        guard let upgraded = ClientAdapterRegistry.upgradeIfNeeded(
-            currentID: currentID,
+        if let stored = record?.inferredAdapterId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           stored == "t3",
+           !overrideLocked,
+           processAdapter.id != "t3" {
+            return ClientAdapterRegistry.adapter(for: stored, environment: environment)
+        }
+        if let scoped = ClientAdapterRegistry.sessionScopedAdapter(
+            processAdapterID: processAdapter.id,
             environment: environment,
             params: params,
             prompt: prompt,
             overrideLocked: overrideLocked,
             clientTitle: title,
             clientName: name
-        ) else { return }
-        applyAdapter(upgraded)
+        ) {
+            return scoped
+        }
+        return processAdapter
     }
 
-    private func applyIdentityBackfill(_ record: SessionRecord, params: [String: Any]) -> SessionRecord {
+    private func applyIdentityBackfill(
+        _ record: SessionRecord,
+        params: [String: Any],
+        promptText: String
+    ) -> SessionRecord {
         var updated = record
         let detectedThreadId = RuntimeConfig.cleaned(
             ClientAdapterRegistry.threadID(environment: runtimeEnvironment, params: params)
@@ -1600,7 +1632,12 @@ final class AcpSessionServer {
               record.clientKind == nil || record.clientKind == .generic,
               let detectedThreadId else { return record }
         updated.threadId = detectedThreadId
-        updated.clientKind = SessionClientKind.classify(threadId: detectedThreadId, adapterId: currentAdapter().id)
+        let inferred = adapterForSession(params: params, prompt: promptText, record: nil)
+        updated.clientKind = SessionClientKind.classify(
+            threadId: detectedThreadId,
+            adapterId: inferred.id
+        )
+        updated.inferredAdapterId = inferred.id
         return updated
     }
 
@@ -1613,11 +1650,30 @@ final class AcpSessionServer {
     private func prepareSessionIdentityForPrompt(
         sessionId: String,
         fallback: SessionRecord,
-        params: [String: Any]
+        params: [String: Any],
+        promptText: String
     ) -> PromptIdentityReadiness {
         let current = sessions.get(sessionId) ?? fallback
-        let updated = applyIdentityBackfill(current, params: params)
-        guard updated.threadId != current.threadId || updated.clientKind != current.clientKind else {
+        var updated = applyIdentityBackfill(current, params: params, promptText: promptText)
+        if updated.inferredAdapterId != "t3" {
+            lock.lock()
+            let scoped = ClientAdapterRegistry.sessionScopedAdapter(
+                processAdapterID: adapter.id,
+                environment: runtimeEnvironment,
+                params: params,
+                prompt: promptText,
+                overrideLocked: adapterOverrideLocked,
+                clientTitle: clientTitle,
+                clientName: clientName
+            )
+            lock.unlock()
+            if let scoped, scoped.id == "t3" {
+                updated.inferredAdapterId = "t3"
+            }
+        }
+        guard updated.threadId != current.threadId
+            || updated.clientKind != current.clientKind
+            || updated.inferredAdapterId != current.inferredAdapterId else {
             return .ready(current)
         }
         switch sessions.mutate(sessionId, requireActive: true, { record in
@@ -1681,7 +1737,7 @@ final class AcpSessionServer {
             }
             active.removeValue(forKey: sessionId)
             lock.unlock()
-            PromptInputImageStore.shared.cleanup(attachments)
+            promptInputImageStore.cleanup(attachments)
             if !closeOwnsLease {
                 lease.release()
             }

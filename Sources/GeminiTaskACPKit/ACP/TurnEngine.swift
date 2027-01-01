@@ -91,7 +91,10 @@ final class TurnEngine {
         locale: AppLocale = L10n.current
     ) {
         thoughts = ThoughtStream(idPrefix: thoughtPrefix, dedupAcrossTurn: true)
-        answer = StreamingDiffEngine()
+        answer = StreamingDiffEngine(
+            revisionNotice: L10n.streamingEarlierTextRevisionNotice(locale: locale),
+            failureRevisionNotice: L10n.streamingEarlierTextFailureNotice(locale: locale)
+        )
         gate = TurnEndGate(emptyWait: emptyWait)
         self.dbSettle = dbSettle
         self.dbCompleteSettle = dbCompleteSettle
@@ -236,7 +239,13 @@ final class TurnEngine {
            !answer.authoritative.isEmpty {
             answerSample.markdown = answer.authoritative
         }
-        let update = pushAnswer(answerSample, now: input.now, commitFinal: true, forceFlush: true)
+        let update = pushAnswer(
+            answerSample,
+            now: input.now,
+            commitFinal: true,
+            forceFlush: true,
+            failedTurn: true
+        )
         lastUpdate = update
         emitDiff(update, into: &events)
         if !update.delta.isEmpty {
@@ -879,7 +888,8 @@ final class TurnEngine {
         _ sample: TurnObservation,
         now: TimeInterval,
         commitFinal: Bool,
-        forceFlush: Bool
+        forceFlush: Bool,
+        failedTurn: Bool = false
     ) -> StreamUpdate {
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasMedia = !sample.generatedImages.isEmpty || hasEmittedImages
@@ -891,6 +901,7 @@ final class TurnEngine {
         } else {
             settle = dbSettle
         }
+        let dbReplyComplete = sample.dbCompletion == .complete || sample.dbCompletion == .stopped
         return answer.push(
             StreamSample(
                 text: sample.markdown,
@@ -900,10 +911,12 @@ final class TurnEngine {
                 isStreaming: (sample.stopVisible || sample.dbCompletion == .streaming)
                     && sample.approval == nil
                     && !sample.waitingForInput,
-                flushTail: forceFlush
+                flushTail: forceFlush,
+                dbReplyComplete: dbReplyComplete
             ),
             settle: settle,
-            commitFinal: commitFinal
+            commitFinal: commitFinal,
+            failedTurn: failedTurn
         )
     }
 
@@ -914,7 +927,8 @@ final class TurnEngine {
     }
 
     private func needsReconcile(_ update: StreamUpdate) -> Bool {
-        !update.authoritative.isEmpty && update.emitted != update.authoritative
+        if update.substantiveRevision { return true }
+        return !update.authoritative.isEmpty && update.emitted != update.authoritative
     }
 
     private func readyToFinish(

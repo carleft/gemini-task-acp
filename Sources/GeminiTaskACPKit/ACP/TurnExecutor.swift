@@ -119,19 +119,22 @@ final class TurnExecutor {
     private let submissionCoordinator: TurnSubmissionCoordinator
     private let finalizationCoordinator: TurnFinalizationCoordinator
     private let failureAnnotator: TurnFailureAnnotator
+    private let promptInputImageStore: PromptInputImageStore
 
     init(
         driver: AgentDriver,
         sessions: SessionStore,
         transport: AcpTransport,
         turnLog: TurnLog,
-        environmentOverride: [String: String]? = nil
+        environmentOverride: [String: String]? = nil,
+        promptInputImageStore: PromptInputImageStore = .shared
     ) {
         self.driver = driver
         self.sessions = sessions
         self.transport = transport
         self.turnLog = turnLog
         self.environmentOverride = environmentOverride
+        self.promptInputImageStore = promptInputImageStore
         let recorder = TurnTraceRecorder(turnLog: turnLog)
         self.recorder = recorder
         self.emitter = TurnEventEmitter(transport: transport, turnLog: turnLog)
@@ -317,7 +320,19 @@ final class TurnExecutor {
             unresolvedConsentGrace: RuntimeConfig.unresolvedConsentGrace(environment: environment),
             locale: locale
         )
-        let presenter = selected.makeTurnPresenter(turnTag: turnTag, locale: locale)
+        let env = runtimeEnvironment
+        let mediaDirectory = GeneratedImageMediaStore.resolvedDirectory(environment: env)
+        let artifactDirectory = DocumentArtifactStore.resolvedDirectory(environment: env)
+        let presenter = selected.makeTurnPresenter(
+            turnTag: turnTag,
+            locale: locale,
+            mediaDirectory: mediaDirectory,
+            artifactDirectory: artifactDirectory
+        )
+        defer {
+            DocumentArtifactStore.clearTurnProtection()
+            GeneratedImageMediaStore.clearTurnProtection()
+        }
         let imageExport = imageExportCoordinator.makeInitialState(chatUUID: chatUUID)
         var permissions = PermissionGate()
         let clickRetryPolicy = approvalClickRetryPolicy ?? ApprovalClickRetryPolicy.from(environment: environment)
@@ -1557,6 +1572,6 @@ final class TurnExecutor {
     }
 
     private func cleanupTemporaryAttachments(_ attachments: [PromptAttachment]) {
-        PromptInputImageStore.shared.cleanup(attachments)
+        promptInputImageStore.cleanup(attachments)
     }
 }

@@ -61,7 +61,21 @@ final class T3CodeClientAdapter: ClientAdapter {
     }
 
     func makeTurnPresenter(turnTag: String, locale: AppLocale) -> TurnPresenter {
-        T3CodeTurnPresenter(turnTag: turnTag, locale: locale)
+        makeTurnPresenter(turnTag: turnTag, locale: locale, mediaDirectory: nil, artifactDirectory: nil)
+    }
+
+    func makeTurnPresenter(
+        turnTag: String,
+        locale: AppLocale,
+        mediaDirectory: String?,
+        artifactDirectory: String?
+    ) -> TurnPresenter {
+        T3CodeTurnPresenter(
+            turnTag: turnTag,
+            mediaDirectory: mediaDirectory,
+            artifactDirectory: artifactDirectory,
+            locale: locale
+        )
     }
 
     static func resolvePromptMode(
@@ -142,6 +156,7 @@ final class T3CodeClientAdapter: ClientAdapter {
         case leadingNonTagText
         case unclosedWrapperTag
         case noUserRequestAnchor
+        case ambiguousUserRequestClose
     }
 
     /// Known T3 blocks whose contents are compacted. At least one must be present before rewriting.
@@ -196,6 +211,8 @@ final class T3CodeClientAdapter: ClientAdapter {
             return "unclosed_wrapper_tag"
         case .noUserRequestAnchor:
             return "no_user_request_anchor"
+        case .ambiguousUserRequestClose:
+            return "ambiguous_user_request_close"
         }
     }
 
@@ -245,8 +262,10 @@ final class T3CodeClientAdapter: ClientAdapter {
         guard let userOpenEnd = openingTagEnd(in: text, tag: "user_request", at: index) else {
             return .failure(.noUserRequestAnchor)
         }
-        guard let closeRange = lastUserRequestCloseRange(in: text),
-              closeRange.lowerBound >= userOpenEnd else {
+        if userRequestCloseAmbiguous(in: text, innerStart: userOpenEnd) {
+            return .failure(.ambiguousUserRequestClose)
+        }
+        guard let closeRange = resolveUserRequestClose(in: text, innerStart: userOpenEnd) else {
             return .failure(.noUserRequestAnchor)
         }
 
@@ -403,97 +422,106 @@ final class T3CodeClientAdapter: ClientAdapter {
         compactionWrapperTags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
     }
 
-    /// Keeps only the `## T3 Code interaction mode: ...` section up to the next `## ` heading.
+    /// Compacts harness boilerplate inside `<t3_code_instructions>` while preserving unknown `##` sections.
     private static func extractInteractionModeSection(from instructions: String) -> String? {
         let normalized = instructions
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
         let lines = normalized.components(separatedBy: "\n")
-        guard let startIndex = lines.firstIndex(where: {
-            $0.trimmingCharacters(in: .whitespaces)
-                .lowercased()
-                .hasPrefix("## t3 code interaction mode:")
-        }) else {
+        var parts: [String] = []
+        var cursor = 0
+        while cursor < lines.count {
+            let trimmed = lines[cursor].trimmingCharacters(in: .whitespaces)
+            if !trimmed.hasPrefix("## ") {
+                var end = cursor
+                while end < lines.count, !lines[end].trimmingCharacters(in: .whitespaces).hasPrefix("## ") {
+                    end += 1
+                }
+                parts.append(lines[cursor..<end].joined(separator: "\n"))
+                cursor = end
+                continue
+            }
+            let title = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces).lowercased()
+            var sectionEnd = lines.count
+            for index in (cursor + 1)..<lines.count {
+                if lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("## ") {
+                    sectionEnd = index
+                    break
+                }
+            }
+            let body = lines[cursor..<sectionEnd].joined(separator: "\n")
+            if title.hasPrefix("t3 code interaction mode:") {
+                parts.append(body)
+            } else if !knownRemovableInstructionSectionTitles.contains(title) {
+                parts.append(body)
+            }
+            cursor = sectionEnd
+        }
+        let joined = parts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard joined.localizedCaseInsensitiveContains("t3 code interaction mode:") else {
             return nil
         }
-        var collected: [String] = [lines[startIndex]]
-        for index in (startIndex + 1)..<lines.count {
-            let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("## ") {
-                break
-            }
-            collected.append(lines[index])
-        }
-        let joined = collected.joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
         return joined.isEmpty ? nil : joined
     }
 
-    /// Keeps only rendering rules for absolute-path media embeds and file links; drops harness/model self-descriptions.
+    /// Exact titles (lowercased, without `##`) stripped from compacted `t3_code_instructions`.
+    private static let knownRemovableInstructionSectionTitles: Set<String> = [
+        "t3 code browser",
+        "t3 code devices",
+        "t3 code orchestration",
+    ]
+
+    /// Strips the leading harness self-description sentence; keeps all other `runtime_info` verbatim.
     private static func filterRuntimeInfo(_ content: String) -> String? {
-        let normalized = content
+        let text = content
             .replacingOccurrences(of: "\r\n", with: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return nil }
-        let folded = normalized.lowercased()
-        let hasHarnessMarker = folded.contains("running in t3 code")
-            || folded.contains("acpregistry")
-            || folded.contains("in case you're asked")
-        if !hasHarnessMarker {
-            return normalized
+            .replacingOccurrences(of: "\r", with: "\n")
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let regex = try? NSRegularExpression(
+            pattern:
+                #"^\s*In case you(?:'|’)re asked:\s*you are running in T3 Code\b.*?\bas\s+[^.\n]+(?:\.\s*[^.\n]+)*\.\s*No need to mention this otherwise\.\s*"#,
+            options: [.caseInsensitive, .dotMatchesLineSeparators]
+        ) else {
+            return trimmed
         }
-        let sentences = splitSentences(normalized)
-        let kept = sentences.filter(isUsefulRuntimeInfoSentence)
-        guard !kept.isEmpty else { return nil }
-        return kept.joined(separator: " ")
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        let stripped = regex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: "")
+        let output = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        return output.isEmpty ? nil : output
     }
 
-    private static func splitSentences(_ text: String) -> [String] {
-        var result: [String] = []
-        var start = text.startIndex
-        var index = text.startIndex
-        while index < text.endIndex {
-            let ch = text[index]
-            let next = text.index(after: index)
-            if ch == "." || ch == "!" || ch == "?" {
-                if next == text.endIndex || text[next].isWhitespace {
-                    let sentence = text[start..<next].trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !sentence.isEmpty {
-                        result.append(sentence)
-                    }
-                    start = next
-                    while start < text.endIndex && text[start].isWhitespace {
-                        start = text.index(after: start)
-                    }
-                    index = start
-                    continue
+    private static func removeCaseInsensitiveSubstring(_ needle: String, from haystack: String) -> String {
+        guard !needle.isEmpty else { return haystack }
+        var output = haystack
+        while let range = output.range(of: needle, options: [.caseInsensitive]) {
+            output.removeSubrange(range)
+        }
+        return output
+    }
+
+    private static func collapseWhitespacePreservingNewlines(_ text: String) -> String {
+        var out = ""
+        var previousWasSpace = false
+        for ch in text {
+            if ch.isNewline {
+                previousWasSpace = false
+                out.append(ch)
+                continue
+            }
+            if ch.isWhitespace {
+                if !previousWasSpace {
+                    out.append(" ")
+                    previousWasSpace = true
                 }
+                continue
             }
-            index = next
+            previousWasSpace = false
+            out.append(ch)
         }
-        if start < text.endIndex {
-            let tail = text[start..<text.endIndex].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tail.isEmpty {
-                result.append(tail)
-            }
-        }
-        return result
-    }
-
-    private static func isUsefulRuntimeInfoSentence(_ sentence: String) -> Bool {
-        let folded = sentence.lowercased()
-        if folded.contains("running in t3 code")
-            || folded.contains("acpregistry")
-            || folded.contains("in case you're asked")
-            || folded.contains("no need to mention this") {
-            return false
-        }
-        let isMediaEmbedRule = folded.contains("markdown image syntax")
-            || (folded.contains("embed") && (folded.contains("image") || folded.contains("video") || folded.contains("audio")))
-        let isFileLinkRule = folded.contains("absolute path")
-            || folded.contains("absolute file path")
-            || (folded.contains("link") && (folded.contains("files viewer") || folded.contains("/abs/path")))
-        return isMediaEmbedRule || isFileLinkRule
+        return out
     }
 
     private static func skipWhitespace(in text: String, from index: String.Index) -> String.Index {
@@ -589,6 +617,66 @@ final class T3CodeClientAdapter: ClientAdapter {
         return text[index..<next].contains(where: \.isNewline)
     }
 
+    private static func resolveUserRequestClose(in text: String, innerStart: String.Index) -> Range<String.Index>? {
+        userRequestCloseRange(in: text, innerStart: innerStart)
+    }
+
+    private static func userRequestCloseAmbiguous(in text: String, innerStart: String.Index) -> Bool {
+        let valid = validUserRequestCloseRanges(in: text, innerStart: innerStart)
+        return valid.count > 1 && userRequestCloseRange(in: text, innerStart: innerStart) == nil
+    }
+
+    private static func countValidUserRequestCloses(in text: String, innerStart: String.Index) -> Int {
+        validUserRequestCloseRanges(in: text, innerStart: innerStart).count
+    }
+
+    private static func validUserRequestCloseRanges(
+        in text: String,
+        innerStart: String.Index
+    ) -> [Range<String.Index>] {
+        let token = "</user_request>"
+        var search = innerStart
+        var valid: [Range<String.Index>] = []
+        while search < text.endIndex {
+            search = skipHTMLComments(in: text, from: search)
+            if search >= text.endIndex { break }
+            guard let range = text.range(
+                of: token,
+                options: [.caseInsensitive],
+                range: search..<text.endIndex
+            ) else {
+                break
+            }
+            if !rangeOverlapsHTMLComment(text, range: range),
+               hasCleanTrailingBoundary(text, after: range.upperBound) {
+                valid.append(range)
+            }
+            search = range.upperBound
+        }
+        return valid
+    }
+
+    private static func userRequestCloseRange(in text: String, innerStart: String.Index) -> Range<String.Index>? {
+        let valid = validUserRequestCloseRanges(in: text, innerStart: innerStart)
+        let plausible = valid.filter { close in
+            trailingAllowsUserRequestClose(String(text[close.upperBound...]))
+        }
+        if plausible.count >= 2 { return nil }
+        if let onlyPlausible = plausible.first {
+            if valid.count == 1 || onlyPlausible.lowerBound == valid[0].lowerBound {
+                return onlyPlausible
+            }
+            let afterFirstValid = String(text[valid[0].upperBound...])
+            let trimmed = afterFirstValid.drop(while: \.isWhitespace)
+            if trimmed.lowercased().hasPrefix("</user_request>") {
+                return onlyPlausible
+            }
+            return nil
+        }
+        if valid.count == 1 { return valid[0] }
+        return nil
+    }
+
     private static func lastUserRequestCloseRange(in text: String) -> Range<String.Index>? {
         let token = "</user_request>"
         var searchEnd = text.endIndex
@@ -606,5 +694,63 @@ final class T3CodeClientAdapter: ClientAdapter {
             searchEnd = range.lowerBound
         }
         return nil
+    }
+
+    private static func trailingAllowsUserRequestClose(_ trailing: String) -> Bool {
+        var index = trailing.startIndex
+        while index < trailing.endIndex {
+            index = skipWhitespace(in: trailing, from: index)
+            if index >= trailing.endIndex { return true }
+            if trailing[index...].lowercased().hasPrefix("</") {
+                return false
+            }
+            if trailing[index] != "<" {
+                index = trailing.index(after: index)
+                continue
+            }
+            if trailing[index...].hasPrefix("<!--") {
+                index = skipHTMLComments(in: trailing, from: index)
+                continue
+            }
+            guard isAtCleanOpeningBoundary(in: trailing, before: index),
+                  let tagName = readTagName(in: trailing, from: index),
+                  let blockEnd = closingTagEnd(
+                    in: trailing,
+                    tag: tagName,
+                    searchFrom: index,
+                    requireCleanCloseSuffix: true
+                  ) else {
+                return false
+            }
+            index = blockEnd
+        }
+        return true
+    }
+
+    private static func skipHTMLComments(in text: String, from index: String.Index) -> String.Index {
+        var cursor = index
+        while cursor < text.endIndex {
+            cursor = skipWhitespace(in: text, from: cursor)
+            if cursor >= text.endIndex { break }
+            guard text[cursor...].hasPrefix("<!--") else { break }
+            guard let end = text.range(of: "-->", range: cursor..<text.endIndex) else {
+                return text.endIndex
+            }
+            cursor = end.upperBound
+        }
+        return cursor
+    }
+
+    private static func rangeOverlapsHTMLComment(_ text: String, range: Range<String.Index>) -> Bool {
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            guard let open = text.range(of: "<!--", range: cursor..<text.endIndex) else { break }
+            guard let close = text.range(of: "-->", range: open.upperBound..<text.endIndex) else { break }
+            if range.lowerBound < close.upperBound && range.upperBound > open.lowerBound {
+                return true
+            }
+            cursor = close.upperBound
+        }
+        return false
     }
 }

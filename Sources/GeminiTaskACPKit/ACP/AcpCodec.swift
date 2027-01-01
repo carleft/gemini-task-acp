@@ -95,19 +95,21 @@ enum AcpCodec {
                 parseInlineImage(object, into: &images, errors: &imageErrors, locale: locale)
 
             case "resource":
-                guard let resource = object["resource"] as? [String: Any] else { continue }
+                guard let resource = Self.resourceDictionary(object["resource"]) else { continue }
+                let trimmedURI = (resource["uri"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasURI = trimmedURI?.isEmpty == false
                 if let text = resource["text"] as? String, !text.isEmpty {
                     parts.append(text)
-                } else if let uri = (resource["uri"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !uri.isEmpty {
+                } else if let uri = trimmedURI, !uri.isEmpty {
                     parts.append(uri)
-                } else if let blob = resource["blob"] as? String, !blob.isEmpty {
+                }
+                if let blob = resource["blob"] as? String, !blob.isEmpty {
                     unhandled.append(
                         UnhandledPromptBlock(
                             type: "resource",
                             mimeType: sanitizeMIME(resource["mimeType"] as? String),
                             hasData: true,
-                            hasURI: false,
+                            hasURI: hasURI,
                             byteHint: estimatedBase64Bytes(blob)
                         )
                     )
@@ -363,6 +365,18 @@ enum AcpCodec {
         }
         guard n > 0 else { return nil }
         return Data(buffer.prefix(n))
+    }
+
+    private static func resourceDictionary(_ value: Any?) -> [String: Any]? {
+        guard let value else { return nil }
+        if let object = value as? [String: Any] { return object }
+        if let object = value as? [String: String] {
+            return Dictionary(uniqueKeysWithValues: object.map { ($0.key, $0.value as Any) })
+        }
+        if let object = value as? NSDictionary {
+            return object as? [String: Any]
+        }
+        return nil
     }
 
     private static func append(_ text: String?, to parts: inout [String]) {

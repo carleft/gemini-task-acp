@@ -20,6 +20,8 @@ struct SessionRecord: Codable, Equatable {
     var turnCount: Int
     var threadId: String? = nil
     var clientKind: SessionClientKind? = nil
+    /// Adapter selected at `session/new` or first inference; reused for plain follow-ups.
+    var inferredAdapterId: String? = nil
     var closedAt: Double? = nil
     var pendingDeleteAt: Double? = nil {
         didSet { if pendingDeleteAt != oldValue { pendingDeleteAll = nil } }
@@ -45,6 +47,7 @@ struct SessionRecord: Codable, Equatable {
         turnCount: Int,
         threadId: String? = nil,
         clientKind: SessionClientKind? = nil,
+        inferredAdapterId: String? = nil,
         closedAt: Double? = nil,
         pendingDeleteAt: Double? = nil,
         deleteAttempt: DeleteAttempt? = nil
@@ -61,6 +64,7 @@ struct SessionRecord: Codable, Equatable {
         self.turnCount = turnCount
         self.threadId = RuntimeConfig.cleaned(threadId)
         self.clientKind = clientKind
+        self.inferredAdapterId = RuntimeConfig.cleaned(inferredAdapterId)
         self.closedAt = closedAt
         self.pendingDeleteAt = pendingDeleteAt
         self.deleteAttempt = deleteAttempt
@@ -78,6 +82,9 @@ struct SessionRecord: Codable, Equatable {
         updatedAt = try container.decode(Double.self, forKey: .updatedAt)
         turnCount = try container.decode(Int.self, forKey: .turnCount)
         threadId = RuntimeConfig.cleaned(try container.decodeIfPresent(String.self, forKey: .threadId))
+        inferredAdapterId = RuntimeConfig.cleaned(
+            try container.decodeIfPresent(String.self, forKey: .inferredAdapterId)
+        )
         // Unknown clientKind values from newer builds decode as nil (legacy unmarked) instead of
         // failing the whole record.
         if let rawClientKind = try container.decodeIfPresent(String.self, forKey: .clientKind) {
@@ -115,6 +122,7 @@ struct SessionRecord: Codable, Equatable {
         try container.encode(turnCount, forKey: .turnCount)
         try container.encodeIfPresent(RuntimeConfig.cleaned(threadId), forKey: .threadId)
         try container.encodeIfPresent(clientKind, forKey: .clientKind)
+        try container.encodeIfPresent(RuntimeConfig.cleaned(inferredAdapterId), forKey: .inferredAdapterId)
         try container.encodeIfPresent(closedAt, forKey: .closedAt)
         try container.encodeIfPresent(deleteAttempt, forKey: .deleteAttempt)
         try container.encodeIfPresent(pendingDeleteAt, forKey: .pendingDeleteAt)
@@ -136,6 +144,7 @@ struct SessionRecord: Codable, Equatable {
         case lastSyncedTitle
         case threadId
         case clientKind
+        case inferredAdapterId
         case closedAt
         case pendingDeleteAt, pendingDeleteAll, deleteAttempt
         case unsettledTurn
@@ -328,6 +337,10 @@ final class SessionStore {
             }
             if incoming.clientKind == nil, let existingKind = existing.clientKind {
                 incoming.clientKind = existingKind
+            }
+            if incoming.inferredAdapterId == nil,
+               let existingAdapter = RuntimeConfig.cleaned(existing.inferredAdapterId) {
+                incoming.inferredAdapterId = existingAdapter
             }
         }
         let snapshot = sessions

@@ -33,13 +33,13 @@ final class StreamingDiffTests {
         var deltas = ThoughtStream(idPrefix: "thought-t1", dedupAcrossTurn: true)
         var chunks = ThoughtStream(idPrefix: "thought-t1", dedupAcrossTurn: true)
         let first = deltas.pushDeltas("Step one")
-        XCTAssertEqual(first, [ThoughtDelta(line: "Step one", isAppend: false)])
+        XCTAssertEqual(first, [ThoughtDelta(line: "Step one", isAppend: false, messageId: "thought-t1")])
         XCTAssertEqual(chunks.pushChunks("Step one"), [ThoughtChunk(messageId: "thought-t1", text: "Step one")])
         let grown = deltas.pushDeltas("Step one more")
-        XCTAssertEqual(grown, [ThoughtDelta(line: " more", isAppend: true)])
+        XCTAssertEqual(grown, [ThoughtDelta(line: " more", isAppend: true, messageId: "thought-t1")])
         XCTAssertEqual(chunks.pushChunks("Step one more"), [ThoughtChunk(messageId: "thought-t1", text: " more")])
         let next = deltas.pushDeltas("Step one more\nStep two")
-        XCTAssertEqual(next, [ThoughtDelta(line: "Step two", isAppend: false)])
+        XCTAssertEqual(next, [ThoughtDelta(line: "Step two", isAppend: false, messageId: "thought-t1")])
         XCTAssertEqual(chunks.pushChunks("Step one more\nStep two"), [ThoughtChunk(messageId: "thought-t1", text: "\n\nStep two")])
     }
 
@@ -180,8 +180,8 @@ final class StreamingDiffTests {
         XCTAssertEqual(
             chunked.pushChunks("Checking official Apple stores\nBrowsing JD online to check December prices in China"),
             [
-                ThoughtChunk(messageId: "thought-t1", text: "\n\nChecking official Apple stores"),
                 ThoughtChunk(messageId: "thought-t1", text: " in China"),
+                ThoughtChunk(messageId: "thought-t1", text: "\n\nChecking official Apple stores"),
             ]
         )
         XCTAssertEqual(
