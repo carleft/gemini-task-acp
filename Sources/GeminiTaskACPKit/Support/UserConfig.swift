@@ -43,13 +43,25 @@ enum UserConfigError: Error, Equatable, CustomStringConvertible {
     case corrupt(String)
     case ioFailed(String)
     case invalidValue(String)
+    case fileTooLarge(Int)
 
     var description: String {
         switch self {
         case .corrupt(let detail), .ioFailed(let detail), .invalidValue(let detail):
             return detail
+        case .fileTooLarge(let limit):
+            return "config would exceed \(limit) byte limit"
         }
     }
+}
+
+struct UserConfigResolution: Equatable {
+    var source: UserConfigSource
+    /// Non-empty trimmed input when env/config supplied a value; nil when the built-in default applies.
+    var rawValue: String?
+    var isValid: Bool
+    var invalidReason: String?
+    var effectiveValue: String
 }
 
 /// Persistent user configuration stored at `<stateDir>/config.json` (mode 0600).
@@ -220,6 +232,9 @@ struct UserConfig: Equatable {
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         )
         payload.append(0x0A)
+        guard payload.count <= maxFileBytes else {
+            throw UserConfigError.fileTooLarge(maxFileBytes)
+        }
 
         let tempName = ".\(url.lastPathComponent).tmp.\(getpid()).\(UUID().uuidString)"
         let fd = openat(
@@ -302,13 +317,85 @@ struct UserConfig: Equatable {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         config: UserConfig? = nil
     ) -> (value: String, source: UserConfigSource) {
+        let detail = resolveDetail(key: key, environment: environment, config: config)
+        if let raw = detail.rawValue, detail.source != .defaultValue {
+            return (raw, detail.source)
+        }
+        return (detail.effectiveValue, detail.source)
+    }
+
+    static func resolveDetail(
+        key: UserConfigKey,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        config: UserConfig? = nil
+    ) -> UserConfigResolution {
+        let source: UserConfigSource
+        let rawOptional: String?
         if let envValue = RuntimeConfig.cleaned(environment[key.envKey]) {
-            return (envValue, .env)
+            source = .env
+            rawOptional = envValue
+        } else {
+            let loaded = config ?? UserConfig.load(environment: environment)
+            if let cfgValue = loaded.rawValue(for: key) {
+                source = .config
+                rawOptional = cfgValue
+            } else {
+                return UserConfigResolution(
+                    source: .defaultValue,
+                    rawValue: nil,
+                    isValid: true,
+                    invalidReason: nil,
+                    effectiveValue: key.defaultValue
+                )
+            }
         }
-        let loaded = config ?? UserConfig.load(environment: environment)
-        if let cfgValue = loaded.rawValue(for: key) {
-            return (cfgValue, .config)
+        guard let raw = rawOptional else {
+            return UserConfigResolution(
+                source: .defaultValue,
+                rawValue: nil,
+                isValid: true,
+                invalidReason: nil,
+                effectiveValue: key.defaultValue
+            )
         }
-        return (key.defaultValue, .defaultValue)
+        switch key {
+        case .autoWake:
+            if let bool = parseBool(raw) {
+                let canonical = bool ? "true" : "false"
+                return UserConfigResolution(
+                    source: source,
+                    rawValue: raw,
+                    isValid: true,
+                    invalidReason: nil,
+                    effectiveValue: canonical
+                )
+            }
+            return UserConfigResolution(
+                source: source,
+                rawValue: raw,
+                isValid: false,
+                invalidReason: "expected one of: \(key.allowedValuesDescription)",
+                effectiveValue: "true"
+            )
+        case .deleteOnClose:
+            switch raw.lowercased() {
+            case "off", "delegated", "all":
+                return UserConfigResolution(
+                    source: source,
+                    rawValue: raw,
+                    isValid: true,
+                    invalidReason: nil,
+                    effectiveValue: raw.lowercased()
+                )
+            default:
+                return UserConfigResolution(
+                    source: source,
+                    rawValue: raw,
+                    isValid: false,
+                    invalidReason: "expected one of: \(key.allowedValuesDescription)",
+                    effectiveValue: key.defaultValue
+                )
+            }
+        }
     }
 }

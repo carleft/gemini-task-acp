@@ -24,8 +24,7 @@ enum RuntimeConfig {
             ["GEMINI_TASK_ACP_TURN_TIMEOUT"],
             environment: environment
         )?.value,
-        let seconds = TimeInterval(raw),
-        seconds > 0 else { return nil }
+        let seconds = BoundedTime.parseStrictlyPositiveSeconds(raw) else { return nil }
         return seconds
     }
 
@@ -49,8 +48,7 @@ enum RuntimeConfig {
             ["GEMINI_TASK_ACP_ERROR_GRACE"],
             environment: environment
         )?.value,
-        let seconds = TimeInterval(raw),
-        seconds >= 0 else { return 15 }
+        let seconds = BoundedTime.parseNonNegativeSeconds(raw) else { return 15 }
         return seconds
     }
 
@@ -117,8 +115,7 @@ enum RuntimeConfig {
             ["GEMINI_TASK_ACP_DB_SETTLE"],
             environment: environment
         )?.value,
-        let seconds = TimeInterval(raw),
-        seconds > 0 else { return 2.0 }
+        let seconds = BoundedTime.parseStrictlyPositiveSeconds(raw) else { return 2.0 }
         return seconds
     }
 
@@ -128,8 +125,7 @@ enum RuntimeConfig {
             ["GEMINI_TASK_ACP_DB_COMPLETE_SETTLE"],
             environment: environment
         )?.value,
-        let seconds = TimeInterval(raw),
-        seconds > 0 else { return 0.15 }
+        let seconds = BoundedTime.parseStrictlyPositiveSeconds(raw) else { return 0.15 }
         return seconds
     }
 
@@ -166,15 +162,8 @@ enum RuntimeConfig {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         config: UserConfig? = nil
     ) -> Bool {
-        let raw: String
-        if let envValue = first(["GEMINI_TASK_ACP_AUTO_WAKE"], environment: environment)?.value {
-            raw = envValue
-        } else if let cfgValue = (config ?? UserConfig.load(environment: environment)).rawValue(for: .autoWake) {
-            raw = cfgValue
-        } else {
-            return true
-        }
-        return UserConfig.parseBool(raw) ?? true
+        let detail = UserConfig.resolveDetail(key: .autoWake, environment: environment, config: config)
+        return detail.effectiveValue == "true"
     }
 
     static let axLockTimeoutKey = "GEMINI_TASK_ACP_AX_LOCK_TIMEOUT"
@@ -220,23 +209,28 @@ enum RuntimeConfig {
         config: UserConfig? = nil,
         onUnknown: ((String) -> Void)? = nil
     ) -> DeleteOnClosePolicy {
-        let raw: String
+        let loaded = config ?? UserConfig.load(environment: environment)
+        let configuredRaw: String?
         if let envValue = cleaned(environment[deleteOnCloseKey]) {
-            raw = envValue
+            configuredRaw = envValue
         } else if let cfgValue = (config ?? UserConfig.load(environment: environment)).rawValue(for: .deleteOnClose) {
-            raw = cfgValue
+            configuredRaw = cfgValue
         } else {
             return .off
         }
-        switch raw.lowercased() {
-        case "off":
-            return .off
+        let detail = UserConfig.resolveDetail(key: .deleteOnClose, environment: environment, config: loaded)
+        if !detail.isValid, let configuredRaw {
+            onUnknown?(configuredRaw)
+        }
+        switch detail.effectiveValue.lowercased() {
         case "delegated":
             return .delegated
         case "all":
             return .all
+        case "off":
+            return .off
         default:
-            onUnknown?(raw)
+            onUnknown?(detail.effectiveValue)
             return .off
         }
     }

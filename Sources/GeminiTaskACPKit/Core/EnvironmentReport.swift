@@ -84,10 +84,11 @@ struct HostAccessibilitySnapshot: Equatable {
     var updatedAt: TimeInterval
 
     func jsonObject() -> [String: Any] {
-        [
+        let updatedField: Any = BoundedTime.unixTimestampSeconds(updatedAt) ?? NSNull()
+        return [
             "trusted": trusted,
             "promptRequested": promptRequested,
-            "updatedAt": Int(updatedAt),
+            "updatedAt": updatedField,
         ]
     }
 }

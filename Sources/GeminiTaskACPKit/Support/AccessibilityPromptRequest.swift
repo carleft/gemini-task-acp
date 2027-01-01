@@ -143,13 +143,14 @@ final class AccessibilityPromptRequestStore {
         let updatedAt: TimeInterval
 
         func jsonObject() -> [String: Any] {
-            [
+            let updatedField: Any = BoundedTime.unixTimestampSeconds(updatedAt) ?? NSNull()
+            return [
                 "schemaVersion": AccessibilityPromptRequest.schemaVersion,
                 "nonce": nonce,
                 "stage": stage.rawValue,
                 "trusted": trusted,
                 "promptRequested": promptRequested,
-                "updatedAt": Int(updatedAt),
+                "updatedAt": updatedField,
             ]
         }
     }
@@ -248,8 +249,7 @@ final class AccessibilityPromptRequestStore {
               CFGetTypeID(promptNum) == CFBooleanGetTypeID(),
               let updatedNum = dict["updatedAt"] as? NSNumber,
               CFGetTypeID(updatedNum) != CFBooleanGetTypeID(),
-              updatedNum.doubleValue.isFinite,
-              updatedNum.doubleValue > 0 else {
+              let updatedAt = BoundedTime.unixTimestampSeconds(updatedNum.doubleValue) else {
             return nil
         }
         return Result(
@@ -257,7 +257,7 @@ final class AccessibilityPromptRequestStore {
             stage: stage,
             trusted: trustedNum.boolValue,
             promptRequested: promptNum.boolValue,
-            updatedAt: updatedNum.doubleValue
+            updatedAt: TimeInterval(updatedAt)
         )
     }
 

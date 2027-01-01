@@ -34,9 +34,10 @@ struct GCChatsSummary: Equatable {
     var skippedRecentCount: Int = 0
     var skippedUntaggedCount: Int = 0
     var skippedNonDelegatedCount: Int = 0
+    var registryStatus: SessionRegistryLoadStatus? = nil
 
     func jsonObject() -> [String: Any] {
-        [
+        var object: [String: Any] = [
             "ok": failedCount == 0,
             "mode": apply ? "apply" : "dry-run",
             "scope": scope,
@@ -53,6 +54,10 @@ struct GCChatsSummary: Equatable {
             "skippedUntaggedCount": skippedUntaggedCount,
             "skippedNonDelegatedCount": skippedNonDelegatedCount,
         ]
+        if let registryStatus {
+            object["registry"] = registryStatus.jsonObject()
+        }
+        return object
     }
 
     func text(locale: AppLocale = L10n.current) -> String {
@@ -191,12 +196,22 @@ enum GCChatsCommand {
         let fd = options.apply ? tryAcquireGCLock(directory: sessions.directory, timeout: lockTimeout) : nil
         var summary = initialSummary(options)
         var attempted = Set<PendingDeleteKey>()
-        if (!options.apply || fd != nil), let rows = try? sessions.allFreshStrict() {
-            attempted = Set(rows.compactMap(pendingKey))
-            summary = sweep(rows, options: options, sessions: sessions, now: now, lookup: lookup,
-                            delete: deleteChatDetailed, attempted: &attempted)
+        if !options.apply || fd != nil {
+            do {
+                let rows = try sessions.allFreshStrict()
+                attempted = Set(rows.compactMap(pendingKey))
+                summary = sweep(rows, options: options, sessions: sessions, now: now, lookup: lookup,
+                                delete: deleteChatDetailed, attempted: &attempted)
+                summary.registryStatus = sessions.registryLoadStatus()
+            } catch {
+                summary.failedCount += 1
+                summary.registryStatus = sessions.registryLoadStatus()
+                let detail = summary.registryStatus?.label ?? "unreadable"
+                StderrLog.write("gc-chats: registry unavailable (\(detail))")
+            }
         } else {
             summary.failedCount += 1
+            summary.registryStatus = sessions.registryLoadStatus()
             StderrLog.write("gc-chats: registry or cleanup lock unavailable")
         }
         if let fd {
@@ -312,6 +327,7 @@ enum GCChatsCommand {
         guard let rows = try? sessions.allFreshStrict() else {
             var summary = initialSummary(options)
             summary.failedCount = 1
+            summary.registryStatus = sessions.registryLoadStatus()
             return summary
         }
         return sweep(rows, options: options, sessions: sessions, now: now, lookup: lookup,

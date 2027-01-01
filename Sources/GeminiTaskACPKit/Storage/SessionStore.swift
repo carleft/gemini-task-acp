@@ -156,6 +156,48 @@ enum SessionStoreReadError: Error {
     case conflicted
 }
 
+enum SessionRegistryLoadStatus: Equatable {
+    case missing
+    case empty
+    case ok(Int)
+    case unreadable
+    case corrupt
+    case partial(loaded: Int, skipped: Int)
+
+    func allowsStrictRead(fileEverLoaded: Bool) -> Bool {
+        switch self {
+        case .ok, .empty:
+            return true
+        case .missing:
+            return !fileEverLoaded
+        case .unreadable, .corrupt, .partial:
+            return false
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .missing: return "missing"
+        case .empty: return "empty"
+        case .ok(let count): return "ok"
+        case .unreadable: return "unreadable"
+        case .corrupt: return "corrupt"
+        case .partial: return "partial"
+        }
+    }
+
+    func jsonObject() -> [String: Any] {
+        switch self {
+        case .missing, .empty, .unreadable, .corrupt:
+            return ["state": label]
+        case .ok(let count):
+            return ["state": label, "recordCount": count]
+        case .partial(let loaded, let skipped):
+            return ["state": label, "loadedCount": loaded, "skippedCount": skipped]
+        }
+    }
+}
+
 enum SessionStoreWriteResult: Equatable {
     case written
     case unchanged
@@ -188,6 +230,14 @@ final class SessionStore {
             self.mtimeSec = st.st_mtimespec.tv_sec
             self.mtimeNsec = st.st_mtimespec.tv_nsec
         }
+
+        init(dev: dev_t, ino: ino_t, size: off_t, mtimeSec: Int = 0, mtimeNsec: Int = 0) {
+            self.dev = dev
+            self.ino = ino
+            self.size = size
+            self.mtimeSec = mtimeSec
+            self.mtimeNsec = mtimeNsec
+        }
     }
 
     private enum DiskState: Equatable {
@@ -210,6 +260,20 @@ final class SessionStore {
     private var lastReloadHadCorruptEntry = false
     private var preservedCorruptRawObjects: [Any] = []
     private var conflictedSessionIDs: Set<String> = []
+    private var lastRegistryStatus: SessionRegistryLoadStatus = .missing
+    private var registryFileEverLoaded = false
+    private static let registryMaxBytes = 16 * 1024 * 1024
+
+    private struct SessionDirectoryLock {
+        let dirFD: Int32
+        let lockFD: Int32
+
+        func release() {
+            _ = flock(lockFD, LOCK_UN)
+            close(lockFD)
+            close(dirFD)
+        }
+    }
 
     private var sessionsURL: URL { directory.appendingPathComponent("sessions.json") }
     private var lockURL: URL { directory.appendingPathComponent("sessions.lock") }
@@ -292,13 +356,21 @@ final class SessionStore {
     func allFreshStrict() throws -> [SessionRecord] {
         lock.lock()
         defer { lock.unlock() }
-        guard reloadFromDisk(), lastLoadedState != nil, !lastReloadHadCorruptEntry, !(sawRegistry && lastLoadedState == .missing) else {
+        guard reloadFromDisk(),
+              lastRegistryStatus.allowsStrictRead(fileEverLoaded: registryFileEverLoaded),
+              !lastReloadHadCorruptEntry else {
             throw SessionStoreReadError.unreadable
         }
         return sessions.values.sorted { lhs, rhs in
             if lhs.updatedAt == rhs.updatedAt { return lhs.sessionId < rhs.sessionId }
             return lhs.updatedAt > rhs.updatedAt
         }
+    }
+
+    func registryLoadStatus() -> SessionRegistryLoadStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastRegistryStatus
     }
 
     /// Inserts a new session or updates an existing one from a caller-held snapshot.
@@ -309,8 +381,8 @@ final class SessionStore {
     func upsert(_ record: SessionRecord) -> SessionStoreWriteResult {
         lock.lock()
         defer { lock.unlock() }
-        guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
-        defer { releaseFileLock(fileLock) }
+        guard let fileLock = acquireDirectoryLock() else { return .failed(.lockUnavailable) }
+        defer { fileLock.release() }
         guard reloadFromDisk() else { return .failed(.unreadable) }
         if conflictedSessionIDs.contains(record.sessionId) {
             return .failed(.conflicted)
@@ -345,7 +417,7 @@ final class SessionStore {
         }
         let snapshot = sessions
         sessions[incoming.sessionId] = incoming
-        guard saveLocked() else {
+        guard saveLocked(dirFD: fileLock.dirFD) else {
             sessions = snapshot
             return .failed(.saveFailed)
         }
@@ -356,8 +428,8 @@ final class SessionStore {
     func mutate(_ sessionId: String, requireActive: Bool = false, _ body: (inout SessionRecord) -> Void) -> SessionStoreWriteResult {
         lock.lock()
         defer { lock.unlock() }
-        guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
-        defer { releaseFileLock(fileLock) }
+        guard let fileLock = acquireDirectoryLock() else { return .failed(.lockUnavailable) }
+        defer { fileLock.release() }
         guard reloadFromDisk() else { return .failed(.unreadable) }
         if conflictedSessionIDs.contains(sessionId) {
             return .failed(.conflicted)
@@ -370,7 +442,7 @@ final class SessionStore {
         guard record != existing else { return .unchanged }
         let snapshot = sessions
         sessions[sessionId] = record
-        guard saveLocked() else {
+        guard saveLocked(dirFD: fileLock.dirFD) else {
             sessions = snapshot
             return .failed(.saveFailed)
         }
@@ -381,23 +453,26 @@ final class SessionStore {
     func replaceGroup(_ expected: [SessionRecord], aliases: Set<String>, with replacements: [SessionRecord]) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let fd = acquireFileLock() else { return false }
-        defer { releaseFileLock(fd) }
-        guard reloadFromDisk(), lastLoadedState != nil, !lastReloadHadCorruptEntry, !expected.isEmpty,
+        guard let fileLock = acquireDirectoryLock() else { return false }
+        defer { fileLock.release() }
+        guard reloadFromDisk(),
+              lastRegistryStatus.allowsStrictRead(fileEverLoaded: registryFileEverLoaded),
+              !lastReloadHadCorruptEntry,
+              !expected.isEmpty,
               SessionRecord.group(Array(sessions.values), id: expected[0].sessionId, aliases: aliases) == expected
         else { return false }
         let snapshot = sessions
         for row in expected { sessions.removeValue(forKey: row.sessionId) }
         for row in replacements { sessions[row.sessionId] = row }
-        guard saveLocked() else { sessions = snapshot; return false }
+        guard saveLocked(dirFD: fileLock.dirFD) else { sessions = snapshot; return false }
         return true
     }
 
     func remove(_ sessionId: String) -> SessionStoreWriteResult {
         lock.lock()
         defer { lock.unlock() }
-        guard let fileLock = acquireFileLock() else { return .failed(.lockUnavailable) }
-        defer { releaseFileLock(fileLock) }
+        guard let fileLock = acquireDirectoryLock() else { return .failed(.lockUnavailable) }
+        defer { fileLock.release() }
         guard reloadFromDisk() else { return .failed(.unreadable) }
         if conflictedSessionIDs.contains(sessionId) {
             return .failed(.conflicted)
@@ -406,7 +481,7 @@ final class SessionStore {
         guard row.deleteAttempt == nil else { return .failed(.conflicted) }
         let snapshot = sessions
         sessions.removeValue(forKey: sessionId)
-        guard saveLocked() else {
+        guard saveLocked(dirFD: fileLock.dirFD) else {
             sessions = snapshot
             return .failed(.saveFailed)
         }
@@ -450,56 +525,48 @@ final class SessionStore {
     /// so callers skip writing over it.
     @discardableResult
     private func reloadFromDisk() -> Bool {
-        let fd = open(sessionsURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-        if fd < 0 {
-            let err = errno
-            if err == ENOENT {
+        guard let dirFD = openOwnedStateDirectory(createMissing: true) else {
+            lastRegistryStatus = .unreadable
+            return false
+        }
+        defer { close(dirFD) }
+
+        guard let loaded = SecureFileSupport.readBoundedRegularFile(
+            dirFD: dirFD,
+            name: "sessions.json",
+            maxBytes: Self.registryMaxBytes,
+            requireSingleLink: true
+        ) else {
+            var st = stat()
+            if fstatat(dirFD, "sessions.json", &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT {
+                sawRegistry = true
                 sessions = [:]
                 preservedCorruptRawObjects = []
                 conflictedSessionIDs = []
                 lastLoadedState = .missing
                 lastParseFailureFingerprint = nil
                 lastReloadHadCorruptEntry = false
+                lastRegistryStatus = .missing
                 return true
             }
+            lastRegistryStatus = .unreadable
             return false
         }
-        defer { close(fd) }
 
         sawRegistry = true
-        var beforeStat = stat()
-        guard fstat(fd, &beforeStat) == 0, (beforeStat.st_mode & S_IFMT) == S_IFREG else {
-            return false
-        }
-        let fp = FileFingerprint(stat: beforeStat)
+        registryFileEverLoaded = true
+        let fp = FileFingerprint(dev: loaded.identity.dev, ino: loaded.identity.ino, size: off_t(loaded.data.count))
 
-        var data = Data()
-        var chunk = [UInt8](repeating: 0, count: 16_384)
-        while true {
-            let n = Darwin.read(fd, &chunk, chunk.count)
-            if n > 0 {
-                data.append(chunk, count: n)
-            } else if n == 0 {
-                break
-            } else if errno == EINTR {
-                continue
-            } else {
-                return false
-            }
-        }
-
-        var afterStat = stat()
-        let mutatedInPlace = fstat(fd, &afterStat) != 0 || FileFingerprint(stat: afterStat) != fp
-
-        guard let raw = try? JSONSerialization.jsonObject(with: data),
+        guard let raw = try? JSONSerialization.jsonObject(with: loaded.data),
               let array = raw as? [[String: Any]] else {
             if lastParseFailureFingerprint != fp {
                 StderrLog.write("sessions.json could not be parsed; keeping in-memory session table")
                 lastParseFailureFingerprint = fp
             }
+            lastRegistryStatus = .corrupt
             return false
         }
-        var loaded: [String: SessionRecord] = [:]
+        var loadedSessions: [String: SessionRecord] = [:]
         var preservedRaw: [Any] = []
         var hadCorruptEntry = false
         let decoder = JSONDecoder()
@@ -530,76 +597,73 @@ final class SessionStore {
                 preservedRaw.append(object)
                 continue
             }
-            loaded[record.sessionId] = record
+            loadedSessions[record.sessionId] = record
         }
-        sessions = loaded
+        sessions = loadedSessions
         conflictedSessionIDs = conflicted
         preservedCorruptRawObjects = preservedRaw
         lastReloadHadCorruptEntry = hadCorruptEntry
         lastParseFailureFingerprint = nil
-        lastLoadedState = mutatedInPlace ? nil : .present(fp)
+        lastLoadedState = .present(fp)
+        if hadCorruptEntry {
+            lastRegistryStatus = .partial(loaded: loadedSessions.count, skipped: preservedRaw.count)
+        } else if loadedSessions.isEmpty {
+            lastRegistryStatus = .empty
+        } else {
+            lastRegistryStatus = .ok(loadedSessions.count)
+        }
         return true
     }
 
-    private func acquireFileLock() -> Int32? {
-        let dirPath = directory.path
+    private func openOwnedStateDirectory(createMissing: Bool) -> Int32? {
         guard let dirFD = BridgeLogStore.openSecureDirectoryFD(
-            dirPath,
+            directory.path,
             enforceLeafMode0700: false,
-            createMissing: true,
+            createMissing: createMissing,
             fchmodIfNeeded: false
         ) else {
+            return nil
+        }
+        var st = stat()
+        guard fstat(dirFD, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == geteuid() else {
+            close(dirFD)
+            return nil
+        }
+        return dirFD
+    }
+
+    private func acquireDirectoryLock() -> SessionDirectoryLock? {
+        guard let dirFD = openOwnedStateDirectory(createMissing: true) else {
             StderrLog.write("failed to open session directory securely errno=\(errno)")
             return nil
         }
-        let fd = openat(
-            dirFD,
-            "sessions.lock",
-            O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-            0o600
+        let openResult = SecureFileSupport.openSingleLinkRegularFile(
+            dirFD: dirFD,
+            name: "sessions.lock",
+            flags: O_CREAT | O_RDWR,
+            enforceMode0600: true
         )
-        if fd < 0 {
-            let err = errno
+        guard openResult.fd >= 0 else {
+            let err = openResult.errno
             close(dirFD)
             StderrLog.write("failed to open sessions.lock errno=\(err)")
             return nil
         }
-        var st = stat()
-        guard fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_uid == geteuid(),
-              st.st_nlink == 1 else {
-            StderrLog.write("sessions.lock ownership or link check failed")
-            close(fd)
-            close(dirFD)
-            return nil
-        }
-        guard fchmod(fd, 0o600) == 0 else {
-            let err = errno
-            close(fd)
-            close(dirFD)
-            StderrLog.write("failed to chmod sessions.lock errno=\(err)")
-            return nil
-        }
-        while flock(fd, LOCK_EX) != 0 {
+        let lockFD = openResult.fd
+        while flock(lockFD, LOCK_EX) != 0 {
             if errno == EINTR { continue }
             StderrLog.write("failed to lock sessions.lock errno=\(errno)")
-            close(fd)
+            close(lockFD)
             close(dirFD)
             return nil
         }
-        close(dirFD)
-        return fd
-    }
-
-    private func releaseFileLock(_ fd: Int32?) {
-        guard let fd else { return }
-        _ = flock(fd, LOCK_UN)
-        close(fd)
+        return SessionDirectoryLock(dirFD: dirFD, lockFD: lockFD)
     }
 
     @discardableResult
-    private func saveLocked() -> Bool {
+    private func saveLocked(dirFD: Int32) -> Bool {
         let records = sessions.values.sorted { $0.sessionId < $1.sessionId }
         guard let encoded = try? JSONEncoder().encode(records) else { return false }
         let data: Data
@@ -615,20 +679,24 @@ final class SessionStore {
             }
             data = merged
         }
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        } catch {
-            StderrLog.write("failed to create session directory \(error)")
-            return false
-        }
-        let destination = sessionsURL.path
+
         var existing = stat()
-        if lstat(destination, &existing) == 0, (existing.st_mode & S_IFMT) != S_IFREG {
-            StderrLog.write("refusing to write non-regular sessions.json")
-            return false
+        if fstatat(dirFD, "sessions.json", &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (existing.st_mode & S_IFMT) == S_IFREG,
+                  existing.st_uid == geteuid(),
+                  existing.st_nlink == 1 else {
+                StderrLog.write("refusing to replace sessions.json with unsafe destination")
+                return false
+            }
         }
-        let temporary = directory.appendingPathComponent("sessions.json.\(getpid()).\(UUID().uuidString).tmp").path
-        let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+
+        let tempName = "sessions.json.\(getpid()).\(UUID().uuidString).tmp"
+        let fd = openat(
+            dirFD,
+            tempName,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o600
+        )
         guard fd >= 0 else {
             StderrLog.write("failed to open temp sessions.json errno=\(errno)")
             return false
@@ -641,7 +709,7 @@ final class SessionStore {
               BridgeLogStore.writeAll(fd: fd, data: data),
               fsync(fd) == 0 else {
             let err = errno
-            unlink(temporary)
+            _ = unlinkat(dirFD, tempName, 0)
             StderrLog.write("failed to write temp sessions.json errno=\(err)")
             return false
         }
@@ -650,15 +718,21 @@ final class SessionStore {
         close(fd)
         closed = true
 
-        guard rename(temporary, destination) == 0 else {
+        guard renameat(dirFD, tempName, dirFD, "sessions.json") == 0 else {
             let err = errno
-            unlink(temporary)
+            _ = unlinkat(dirFD, tempName, 0)
             StderrLog.write("failed to replace sessions.json errno=\(err)")
             return false
         }
+        _ = fsync(dirFD)
         lastParseFailureFingerprint = nil
         sawRegistry = true
         lastLoadedState = gotStat ? .present(FileFingerprint(stat: writtenStat)) : nil
+        if sessions.isEmpty {
+            lastRegistryStatus = .empty
+        } else {
+            lastRegistryStatus = .ok(sessions.count)
+        }
         return true
     }
 }

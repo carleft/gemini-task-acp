@@ -197,7 +197,7 @@ final class SetupConfigAndDoctorTests {
         )
         let mixedList = String(data: stdout, encoding: .utf8) ?? ""
         XCTAssertTrue(mixedList.contains("delete-on-close  delegated  (config)"))
-        XCTAssertTrue(mixedList.contains("auto-wake        0  (env)"))
+        XCTAssertTrue(mixedList.contains("auto-wake        false  (env; raw=0)"))
 
         // --unset is idempotent.
         XCTAssertEqual(
