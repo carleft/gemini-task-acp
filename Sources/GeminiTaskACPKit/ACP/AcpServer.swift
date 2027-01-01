@@ -73,6 +73,7 @@ final class AcpSessionServer {
     private let turnExecutor: TurnExecutor
     private var adapter: ClientAdapter = GenericClientAdapter()
     private let deleteSweepTrigger: (() -> Void)?
+    private let pendingIsolationRecovery: PendingTurnIsolationStore
 
     init(
         driver: AgentDriver,
@@ -100,6 +101,7 @@ final class AcpSessionServer {
             turnLog: turnLog,
             environmentOverride: environment
         )
+        self.pendingIsolationRecovery = PendingTurnIsolationStore(directory: sessions.directory)
         driver.setKeychainInteractionHandler { [weak self] phase in
             self?.handleKeychainInteraction(phase)
         }
@@ -125,6 +127,7 @@ final class AcpSessionServer {
     func serve() -> Int32 {
         SessionTurnLease.sweepStale(directory: sessions.directory)
         PromptInputImageStore.shared.sweepStaleTempFiles()
+        replayPendingIsolationRecovery()
         let mode = mock ? " --mock" : ""
         StderrLog.write("\(Product.cliVersionLine) ACP v1\(mode)")
         while let message = transport.readMessage() {
@@ -138,6 +141,7 @@ final class AcpSessionServer {
     private func teardownTurnsOnEOF(deliveryClosed: Bool = false) {
         lock.lock()
         var runningControls: [TurnControl] = []
+        var runningSessionIDs: [String] = []
         var detachedQueuedKeys: [String] = []
         var detachedQueued: [(lease: SessionTurnLease, attachments: [PromptAttachment], closeOwnsLease: Bool)] = []
         for (sessionId, entry) in active {
@@ -147,6 +151,7 @@ final class AcpSessionServer {
                 detachedQueued.append((entry.lease, entry.promptAttachments, entry.closeOwnsLease))
             case .running:
                 runningControls.append(entry.control)
+                runningSessionIDs.append(sessionId)
             }
         }
         for key in detachedQueuedKeys {
@@ -167,6 +172,129 @@ final class AcpSessionServer {
             }
         }
         transport.cancelPendingReverseRequests()
+        if !deliveryClosed {
+            waitForTurnQueueDrainOnEOF(activeSessionIDs: runningSessionIDs)
+        }
+    }
+
+    private func waitForTurnQueueDrainOnEOF(activeSessionIDs: [String]) {
+        let base = mock ? 2.0 : min(RuntimeConfig.axLockTimeout(environment: runtimeEnvironment), 8.0) + 2.0
+        let timeout = DispatchTime.now() + base
+        let group = DispatchGroup()
+        group.enter()
+        turnQueue.async {
+            defer { group.leave() }
+        }
+        if group.wait(timeout: timeout) == .timedOut {
+            StderrLog.write(
+                "serve: EOF turn-queue drain timed out after \(String(format: "%.1f", base))s activeCount=\(activeSessionIDs.count)"
+            )
+            for sessionId in activeSessionIDs {
+                lock.lock()
+                var tracked = (turnChatUUIDs[sessionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let stored = sessions.get(sessionId)?.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                lock.unlock()
+                if tracked.isEmpty { tracked = stored }
+                guard !tracked.isEmpty else { continue }
+                let stopOutcome = TurnExecutor.TurnOutcome.failure(
+                    L10n.acpTurnFailed(locale: locale),
+                    data: ["code": "STOP_UNCONFIRMED", "stopConfirmed": false]
+                )
+                _ = registerTurnIsolationOutcome(sessionId: sessionId, outcome: stopOutcome, control: TurnControl())
+            }
+        }
+    }
+
+    private func replayPendingIsolationRecovery() {
+        switch pendingIsolationRecovery.loadResult() {
+        case .missing:
+            return
+        case .unreadable(let reason):
+            StderrLog.write("pending turn recovery sidecar unreadable reason=\(reason)")
+            return
+        case .loaded(let recovered):
+            guard !recovered.isEmpty else { return }
+            for entry in recovered {
+                if !promoteSidecarMarkerToRegistry(sessionId: entry.sessionId, marker: entry.marker, logReplay: true) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    let sessionId = entry.sessionId
+                    if let onDisk = sessions.get(sessionId)?.unsettledTurn, onDisk != entry.marker {
+                        StderrLog.write("pending turn recovery refused conflicting registry marker sessionId=\(sessionId)")
+                        continue
+                    }
+                    if let memory = unsettledTurnFallback[sessionId], memory != entry.marker {
+                        StderrLog.write("pending turn recovery refused conflicting memory marker sessionId=\(sessionId)")
+                        continue
+                    }
+                    if sessions.get(sessionId)?.unsettledTurn == nil {
+                        unsettledTurnFallback[sessionId] = entry.marker
+                        StderrLog.write(
+                            "pending turn recovery replayed sessionId=\(sessionId) kind=\(entry.marker.kind.rawValue) chatLen=\(entry.marker.chatUUID.count)"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func promoteSidecarMarkerToRegistry(
+        sessionId: String,
+        marker: UnsettledTurnMarker,
+        logReplay: Bool = false
+    ) -> Bool {
+        if let onDisk = sessions.get(sessionId)?.unsettledTurn, onDisk != marker {
+            return false
+        }
+        var matches = false
+        let result = sessions.mutate(sessionId, requireActive: true) { row in
+            guard row.chatUUID.isEmpty || row.chatUUID == marker.chatUUID,
+                  row.unsettledTurn == nil || row.unsettledTurn == marker else { return }
+            if row.chatUUID.isEmpty { row.chatUUID = marker.chatUUID }
+            row.unsettledTurn = marker
+            matches = true
+        }
+        guard matches, result == .written || result == .unchanged else { return false }
+        if pendingIsolationRecovery.clear(sessionId: sessionId, matching: marker) != true {
+            StderrLog.write("pending turn sidecar clearance failed after promote sessionId=\(sessionId)")
+        }
+        lock.lock()
+        unsettledTurnFallback.removeValue(forKey: sessionId)
+        isolationLeaseFallback.removeValue(forKey: sessionId)
+        lock.unlock()
+        if logReplay {
+            StderrLog.write(
+                "pending turn recovery promoted sessionId=\(sessionId) kind=\(marker.kind.rawValue) chatLen=\(marker.chatUUID.count)"
+            )
+        }
+        return true
+    }
+
+    private func sidecarFallbackBySession() -> [String: UnsettledTurnMarker] {
+        switch pendingIsolationRecovery.loadResult() {
+        case .missing, .unreadable:
+            return [:]
+        case .loaded(let entries):
+            var map: [String: UnsettledTurnMarker] = [:]
+            for entry in entries {
+                map[entry.sessionId] = entry.marker
+            }
+            return map
+        }
+    }
+
+    private func mergedIsolationFallback() -> [String: UnsettledTurnMarker] {
+        lock.lock()
+        defer { lock.unlock() }
+        var merged = unsettledTurnFallback
+        for (sessionId, marker) in sidecarFallbackBySession() {
+            if let existing = merged[sessionId], existing != marker {
+                continue
+            }
+            merged[sessionId] = marker
+        }
+        return merged
     }
 
     private func drainPendingCloseSessionsOnEOF() {
@@ -287,6 +415,7 @@ final class AcpSessionServer {
             guard requireInitialized(method: method, id: id) else { return }
             setSessionTitle(id: id, params: params)
         case "session/set_mode":
+            guard requireInitialized(method: method, id: id) else { return }
             StderrLog.write("Ignoring session/set_mode")
             var result: [String: Any] = [:]
             if let mode = params["mode"] { result["mode"] = mode }
@@ -859,6 +988,16 @@ final class AcpSessionServer {
                                data: ["code": "UNSETTLED_TURN", "stopConfirmed": false])
     }
 
+    private func respondTurnIsolationSidecarUnreadable(method: String, id: Any, sessionId: String) {
+        StderrLog.write("\(method) rejected reason=recovery_sidecar_unreadable sessionId=\(sessionId)")
+        transport.respondError(
+            id: id,
+            code: -32603,
+            message: L10n.acpTurnFailed(locale: locale),
+            data: ["code": "RECOVERY_SIDECAR_UNREADABLE", "stopConfirmed": false]
+        )
+    }
+
     private func respondTurnAlreadyInProgress(method: String, id: Any, sessionId: String) {
         respondOutOfTurnError(
             method: method,
@@ -910,11 +1049,6 @@ final class AcpSessionServer {
             return
         }
 
-        retryIsolationPersistence(sessionId)
-        if unsettledTurnFallbackMarkers()[sessionId] != nil {
-            respondTurnIsolationBlocked(method: "session/prompt", id: id, sessionId: sessionId)
-            return
-        }
         let leaseResult = SessionTurnLease.tryAcquire(directory: sessions.directory, sessionId: sessionId)
         var acquiredLease: SessionTurnLease?
         defer {
@@ -1007,6 +1141,29 @@ final class AcpSessionServer {
         } catch {
             respondSessionLeaseFailed(method: "session/prompt", id: id, sessionId: sessionId, errno: EIO)
             return
+        }
+        switch pendingIsolationRecovery.loadResult() {
+        case .unreadable:
+            respondTurnIsolationSidecarUnreadable(method: "session/prompt", id: id, sessionId: sessionId)
+            return
+        case .loaded(let sidecarEntries):
+            for entry in sidecarEntries {
+                _ = promoteSidecarMarkerToRegistry(sessionId: entry.sessionId, marker: entry.marker)
+            }
+        case .missing:
+            break
+        }
+        retryIsolationPersistence(sessionId)
+        if unsettledTurnFallbackMarkers()[sessionId] != nil {
+            respondTurnIsolationBlocked(method: "session/prompt", id: id, sessionId: sessionId)
+            return
+        }
+        switch pendingIsolationRecovery.loadResult() {
+        case .unreadable:
+            respondTurnIsolationSidecarUnreadable(method: "session/prompt", id: id, sessionId: sessionId)
+            return
+        case .missing, .loaded:
+            break
         }
         // Local references release on early return. ActiveTurn owns them across queueing and delivery.
         // Terminal verification can wait for the driver or Keychain. Run it on
@@ -2077,21 +2234,45 @@ extension AcpSessionServer: TurnExecutionHost {
         let leased = Set((active[sessionId]?.siblings.map(\.sessionId) ?? []) + [sessionId])
         lock.unlock()
         guard let rows = try? sessions.allFreshStrict() else { return }
-        for member in rows where leased.contains(member.sessionId) && member.hasUnsettledTurn {
+        let fallback = mergedIsolationFallback()
+        for member in rows where leased.contains(member.sessionId) {
+            guard TurnIsolationCoordinator.effectiveMarker(on: member, fallback: fallback[member.sessionId]) != nil else {
+                continue
+            }
             let aliases = TurnIsolationCoordinator.aliasSet(for: member, driver: driver)
             let group = SessionRecord.group(rows, id: member.sessionId, aliases: aliases)
             guard group.allSatisfy({ leased.contains($0.sessionId) }) else { continue }
             TurnIsolationCoordinator.tryClearUnsettledIfTerminal(
-                driver: driver, sessions: sessions, sessionId: member.sessionId,
-                record: member, fallback: nil, clearFallback: { _ in }
+                driver: driver,
+                sessions: sessions,
+                sessionId: member.sessionId,
+                record: member,
+                fallback: fallback[member.sessionId],
+                recovery: pendingIsolationRecovery,
+                clearFallback: { [weak self] marker in
+                    self?.clearIsolationMemoryFallback(sessionId: member.sessionId, marker: marker)
+                }
             )
         }
     }
 
-    func verifyTurnIsolationAdmission(record: SessionRecord) -> TurnIsolationAdmission {
+    private func clearIsolationMemoryFallback(sessionId: String, marker: UnsettledTurnMarker) {
         lock.lock()
-        let fallback = unsettledTurnFallback
-        lock.unlock()
+        defer { lock.unlock() }
+        if unsettledTurnFallback[sessionId] == marker {
+            unsettledTurnFallback.removeValue(forKey: sessionId)
+            isolationLeaseFallback.removeValue(forKey: sessionId)
+        }
+    }
+
+    func verifyTurnIsolationAdmission(record: SessionRecord) -> TurnIsolationAdmission {
+        switch pendingIsolationRecovery.loadResult() {
+        case .unreadable:
+            return .sidecarUnreadable
+        case .missing, .loaded:
+            break
+        }
+        let fallback = mergedIsolationFallback()
         let rows: [SessionRecord]
         do {
             rows = try sessions.allFreshStrict()
@@ -2110,7 +2291,8 @@ extension AcpSessionServer: TurnExecutionHost {
             sessionId: record.sessionId,
             record: record,
             rows: rows,
-            fallbackBySession: fallback, aliases: aliases
+            fallbackBySession: fallback,
+            aliases: aliases
         )
     }
 
@@ -2142,7 +2324,8 @@ extension AcpSessionServer: TurnExecutionHost {
             sessions: sessions,
             sessionId: sessionId,
             marker: marker,
-            memoryFallback: &fallback
+            memoryFallback: &fallback,
+            recovery: pendingIsolationRecovery
         )
         lock.lock()
         unsettledTurnFallback[sessionId] = fallback[sessionId]

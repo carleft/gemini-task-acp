@@ -13,6 +13,7 @@ final class GeminiUICatalogBilingualTests {
         testCommandApprovalPromptPreservesLanguage()
         testFailedTurnErrorButtons()
         testP04SingleScopeAllowAndCommandParsing()
+        testBackupFailureAlertMatching()
     }
 
     private func testP04SingleScopeAllowAndCommandParsing() {
@@ -218,5 +219,127 @@ final class GeminiUICatalogBilingualTests {
         XCTAssertFalse(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: id, role: "AXStaticText", title: "Try again"))
         XCTAssertFalse(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: "", role: "AXButton", title: "Try again"))
         XCTAssertFalse(GeminiUICatalog.isFailedTurnTryAgainButton(identifier: "send_button", role: "AXButton", title: "Try again"))
+    }
+
+    private func testBackupFailureAlertMatching() {
+        let stopAndContinue: [ToolCardMatching.ButtonSnapshot] = [
+            .init(identifier: "", title: "Stop Esc", description: ""),
+            .init(identifier: "", title: "Continue ⌘↩", description: ""),
+        ]
+        // Positive: exact screenshot English copy (curly apostrophe + Settings link text).
+        let enScreenshotText = """
+        Backup can’t be completed
+        “t3code” is over the 100,000-file backup limit
+        To back up files, connect a smaller folder with just the files Gemini needs. You can also continue without a backup.
+        Manage alerts for failed backups in Settings
+        """
+        XCTAssertTrue(GeminiUICatalog.isBackupFailureAlertCard(text: enScreenshotText, buttons: stopAndContinue))
+        XCTAssertTrue(GeminiUICatalog.isBackupFailureAlertCard(
+            text: enScreenshotText,
+            buttons: stopAndContinue + [.init(identifier: "", title: "Settings", description: "")]
+        ))
+
+        // Positive: straight apostrophe and alternate Backup failed copy.
+        XCTAssertTrue(GeminiUICatalog.isBackupFailureAlertCard(
+            text: "Backup can't be completed\n\"repo\" has more than 100,000 files.",
+            buttons: [
+                .init(identifier: "tab_stop_Stop", title: "", description: ""),
+                .init(identifier: "tab_stop_Continue", title: "", description: ""),
+            ]
+        ))
+        XCTAssertTrue(GeminiUICatalog.isBackupFailureAlertCard(
+            text: "Backup failed for \"repo\" because it has more than 100,000 files.",
+            buttons: [
+                .init(identifier: "", title: "Stop", description: ""),
+                .init(identifier: "", title: "Continue", description: ""),
+            ]
+        ))
+
+        // Positive: Chinese copy.
+        XCTAssertTrue(GeminiUICatalog.isBackupFailureAlertCard(
+            text: "无法完成备份\n“t3code”超过 100,000 个文件的备份限制",
+            buttons: [
+                .init(identifier: "", title: "停止 Esc", description: ""),
+                .init(identifier: "", title: "继续 ⌘↩", description: ""),
+            ]
+        ))
+        XCTAssertTrue(GeminiUICatalog.isBackupFailureAlertCard(
+            text: "“t3code”的备份失败",
+            buttons: [
+                .init(identifier: "tab_stop_停止", title: "", description: ""),
+                .init(identifier: "tab_stop_继续", title: "", description: ""),
+            ]
+        ))
+
+        // Negative: Full Disk Access / TCC / On-demand backups prompts mentioning "backup".
+        XCTAssertFalse(GeminiUICatalog.isBackupFailureAlertCard(
+            text: "Full Disk Access Required\nGrant Full Disk Access to Gemini in System Settings to back up files.",
+            buttons: [
+                .init(identifier: "", title: "Cancel", description: ""),
+                .init(identifier: "", title: "Continue", description: ""),
+            ]
+        ))
+        XCTAssertFalse(GeminiUICatalog.isBackupFailureAlertCard(
+            text: "Backup can't be completed\nFull Disk Access Required",
+            buttons: stopAndContinue
+        ))
+        XCTAssertFalse(GeminiUICatalog.isBackupFailureAlertCard(
+            text: "On-demand file backups\nAllow Gemini to back up files before edits.",
+            buttons: [
+                .init(identifier: "", title: "Not now", description: ""),
+                .init(identifier: "", title: "Continue", description: ""),
+            ]
+        ))
+
+        // Negative: real Run Command or folder card mentioning backup failure text.
+        XCTAssertFalse(GeminiUICatalog.isBackupFailureAlertCard(
+            text: "Run Command\necho \"Backup can't be completed\"",
+            buttons: [
+                .init(identifier: "", title: "Cancel Esc", description: ""),
+                .init(identifier: "", title: "Allow once ⌘↩", description: ""),
+            ]
+        ))
+        XCTAssertFalse(GeminiUICatalog.isBackupFailureAlertCard(
+            text: "Allow Gemini to access files in backup-failed?",
+            buttons: [
+                .init(identifier: "", title: "Cancel", description: ""),
+                .init(identifier: "", title: "Allow", description: ""),
+            ]
+        ))
+
+        // Negative: unknown card with Stop/Continue not about backup failures.
+        XCTAssertFalse(GeminiUICatalog.isBackupFailureAlertCard(
+            text: "Are you sure you want to proceed?",
+            buttons: stopAndContinue
+        ))
+
+        // Negative: expanded-scope allow button, composer stop_button, duplicate Continue, or Cancel/Deny.
+        XCTAssertFalse(GeminiUICatalog.isBackupFailureAlertCard(
+            text: enScreenshotText,
+            buttons: stopAndContinue + [.init(identifier: "", title: "Always allow", description: "")]
+        ))
+        XCTAssertFalse(GeminiUICatalog.isBackupFailureAlertCard(
+            text: enScreenshotText,
+            buttons: [
+                .init(identifier: "stop_button", title: "Stop", description: ""),
+                .init(identifier: "", title: "Continue", description: ""),
+            ]
+        ))
+        XCTAssertFalse(GeminiUICatalog.isBackupFailureAlertCard(
+            text: enScreenshotText,
+            buttons: [
+                .init(identifier: "", title: "Stop", description: ""),
+                .init(identifier: "", title: "Continue", description: ""),
+                .init(identifier: "", title: "Continue", description: ""),
+            ]
+        ))
+        XCTAssertFalse(GeminiUICatalog.isBackupFailureAlertCard(
+            text: enScreenshotText,
+            buttons: [
+                .init(identifier: "", title: "Stop", description: ""),
+                .init(identifier: "", title: "Continue", description: ""),
+                .init(identifier: "", title: "Cancel", description: ""),
+            ]
+        ))
     }
 }

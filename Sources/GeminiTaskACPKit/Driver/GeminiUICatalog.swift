@@ -252,6 +252,59 @@ enum GeminiUICatalog {
         zhHans: ["切换边栏", "显示边栏", "隐藏边栏", "打开/关闭边栏", "边栏"]
     )
 
+    static let backupFailureContinueLabels = BilingualTerms(
+        name: "backupFailureContinueLabels",
+        en: ["Continue"],
+        zhHans: ["继续"]
+    )
+
+    static let backupFailureStopLabels = BilingualTerms(
+        name: "backupFailureStopLabels",
+        en: ["Stop"],
+        zhHans: ["停止"]
+    )
+
+    static let backupFailureAlertTexts = BilingualTerms(
+        name: "backupFailureAlertTexts",
+        en: [
+            "backup can't be completed",
+            "backup can’t be completed",
+            "over the 100,000-file backup limit",
+            "continue without a backup",
+            "manage alerts for failed backups",
+            "backup failed for",
+        ],
+        zhHans: [
+            "无法完成备份",
+            "备份无法完成",
+            "备份失败",
+            "超过 100,000 个文件的备份限制",
+            "管理备份失败",
+        ]
+    )
+
+    static let backupFailureExcludedTexts = BilingualTerms(
+        name: "backupFailureExcludedTexts",
+        en: [
+            "full disk access",
+            "background item",
+            "system settings",
+            "on-demand file backups",
+            "allow gemini to access files",
+            "allow gemini to see and control",
+            "run command",
+        ],
+        zhHans: [
+            "完全磁盘访问权限",
+            "后台项目",
+            "系统设置",
+            "按需文件备份",
+            "允许 gemini 访问",
+            "查看和控制",
+            "运行命令",
+        ]
+    )
+
     static let allBilingualTerms: [BilingualTerms] = [
         allowLabels,
         expandedScopeAllowLabels,
@@ -288,6 +341,10 @@ enum GeminiUICatalog {
         sidebarExpandTitles,
         sidebarCollapseTitles,
         sidebarToggleTitles,
+        backupFailureContinueLabels,
+        backupFailureStopLabels,
+        backupFailureAlertTexts,
+        backupFailureExcludedTexts,
     ]
 
     /// Strip Unicode bidi isolate/formatting characters Gemini.app wraps around folder names in AX text.
@@ -997,6 +1054,127 @@ enum GeminiUICatalog {
             let rest = head.dropFirst(prefix.count)
             return rest.allSatisfy { " ?？吗。.!！".contains($0) }
         }
+    }
+
+    /// Exact match for the backup-failure alert's `Continue` / `继续` button.
+    static func isBackupFailureContinueButton(
+        id: String,
+        title: String,
+        description: String,
+        help: String = ""
+    ) -> Bool {
+        if isExpandedScopeAllow(id: id, title: title, description: description, help: help) {
+            return false
+        }
+        let foldedID = stripUnicodeBidiFormatting(id).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if foldedID == "tab_stop_continue" || foldedID == "tab_stop_继续" {
+            return true
+        }
+        for raw in [title, description] {
+            let cleaned = stripButtonShortcut(raw)
+            if backupFailureContinueLabels.all.contains(where: { exactCaseInsensitive(cleaned, $0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Exact match for the backup-failure alert's `Stop` / `停止` button (never composer `stop_button`).
+    static func isBackupFailureStopButton(
+        id: String,
+        title: String,
+        description: String,
+        help: String = ""
+    ) -> Bool {
+        _ = help
+        let foldedID = stripUnicodeBidiFormatting(id).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if foldedID == "stop_button" || foldedID == "send_button" {
+            return false
+        }
+        if foldedID == "tab_stop_stop" || foldedID == "tab_stop_停止" {
+            return true
+        }
+        for raw in [title, description] {
+            let cleaned = stripButtonShortcut(raw)
+            if backupFailureStopLabels.all.contains(where: { exactCaseInsensitive(cleaned, $0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Strictly matches Gemini.app's local backup-failure alert (`CONFIRMATION_TYPE_BACKUP_FAILURE`),
+    /// such as `"Backup can’t be completed"` / `"over the 100,000-file backup limit"` with `Stop`/`Continue`.
+    /// Rejects real tool consent cards, `Cancel`/`Not now`/`Allow` modals, and TCC/Full Disk Access prompts.
+    static func isBackupFailureAlertCard(
+        text: String,
+        buttons: [ToolCardMatching.ButtonSnapshot]
+    ) -> Bool {
+        let normalized = stripUnicodeBidiFormatting(text)
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, normalized.count <= 800 else { return false }
+        let folded = normalized.lowercased()
+        if backupFailureExcludedTexts.all.contains(where: { folded.contains($0.lowercased()) }) {
+            return false
+        }
+        let hasKnownPhrase = backupFailureAlertTexts.all.contains { folded.contains($0.lowercased()) }
+        let hasLimitPair = (folded.contains("backup") || folded.contains("备份"))
+            && folded.contains("100,000")
+        guard hasKnownPhrase || hasLimitPair else { return false }
+
+        var continueCount = 0
+        var stopCount = 0
+        for button in buttons {
+            if isExpandedScopeAllow(
+                id: button.identifier,
+                title: button.title,
+                description: button.description,
+                help: button.help
+            ) {
+                return false
+            }
+            let foldedID = stripUnicodeBidiFormatting(button.identifier)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if foldedID == "stop_button" || foldedID == "send_button" {
+                return false
+            }
+            if isBackupFailureContinueButton(
+                id: button.identifier,
+                title: button.title,
+                description: button.description,
+                help: button.help
+            ) {
+                continueCount += 1
+                continue
+            }
+            if isBackupFailureStopButton(
+                id: button.identifier,
+                title: button.title,
+                description: button.description,
+                help: button.help
+            ) {
+                stopCount += 1
+                continue
+            }
+            if isAllow(id: button.identifier, title: button.title, description: button.description)
+                || isDeny(id: button.identifier, title: button.title, description: button.description) {
+                return false
+            }
+        }
+        return continueCount == 1 && stopCount >= 1
+    }
+
+    private static func exactCaseInsensitive(_ text: String, _ label: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let target = label.lowercased()
+        if trimmed == target { return true }
+        if trimmed.hasPrefix(target) {
+            let rest = trimmed.dropFirst(target.count)
+            if rest.hasPrefix("，") || rest.hasPrefix(",") { return true }
+        }
+        return false
     }
 
     private static func exact(_ text: String, _ label: String) -> Bool {

@@ -282,9 +282,33 @@ final class TurnEngine {
         if hasEnded {
             return frozenTerminalOutput()
         }
+        let terminal = TurnTerminalOutcome.failure(reason: reason)
+        lastFollowUp = nil
+        lastArtifacts = []
+        lastSources = []
+        lastApprovalIdentity = nil
+        var events: [TurnEvent] = []
+        completeOpenToolCalls(status: "failed", obsSeq: lastObsSeq, failureReason: reason, into: &events)
         let previousPhase = phase
-        phase = .failed
-        return terminalOutput(reason: reason, phase: .failed, previousPhase: previousPhase, toolStatus: "failed")
+        if previousPhase != terminal.phase {
+            events.append(.phaseChanged(from: previousPhase, to: terminal.phase, reason: reason))
+        }
+        phase = terminal.phase
+        if !hasEnded {
+            events.append(.turnEnded(reason: terminal.because))
+            hasEnded = true
+        }
+        return TurnEngineOutput(
+            phase: terminal.phase,
+            events: events,
+            update: lastUpdate,
+            readyToFinish: false,
+            needsReconcile: false,
+            needsConfirmRead: false,
+            canFinish: false,
+            because: terminal.because,
+            terminal: terminal
+        )
     }
 
     /// Controlled completion when post-click convergence times out (e.g. host-level deny or unexpected dialog).

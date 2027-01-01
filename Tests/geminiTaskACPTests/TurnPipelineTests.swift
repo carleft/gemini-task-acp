@@ -74,6 +74,7 @@ final class TurnPipelineTests {
         testP07AddressChatMismatchSkipsExport()
         testP07BelowBaselineSkipsExport()
         testP07SettledRetrySkipsAlreadyAttemptedExport()
+        testBackupAlertRunnerGuardsAndMidTurnRecovery()
     }
 
     func testPermissionClickFailureOutcomeRegistersStopUnconfirmedKind() {
@@ -3406,6 +3407,242 @@ final class TurnPipelineTests {
             thoughts: thought.isEmpty ? [] : thought.components(separatedBy: "\n")
         )
     }
+
+    private func testBackupAlertRunnerGuardsAndMidTurnRecovery() {
+        func makeOps(
+            detail: String,
+            hasCard: Bool = false,
+            dismissCalled: UnsafeMutablePointer<Int>,
+            dismissResult: Bool = true
+        ) -> ToolCardResolveOps<Int, Int> {
+            ToolCardResolveOps(
+                isChatMatched: { _ in true },
+                invalidateSidebarCache: {},
+                focusTarget: { _ in (false, nil) },
+                refreshAndCheckChatMatched: { _ in true },
+                refreshWindowAfterMatch: {},
+                isAgentViewActive: { false },
+                scanCards: {
+                    ToolCardScanOutcome(
+                        hasCard: hasCard,
+                        allowButton: hasCard ? 1 : nil,
+                        denyButton: hasCard ? 2 : nil,
+                        detail: detail
+                    )
+                },
+                refreshAndScanCards: { nil },
+                isButtonEnabled: { _ in true },
+                pressButton: { _ in .success },
+                pressDecisionSheet: {},
+                restoreFocusArtifacts: { _ in },
+                recordHealth: { _, _ in },
+                dismissBackupAlert: {
+                    dismissCalled.pointee += 1
+                    return dismissResult
+                },
+                shouldCancel: { false },
+                waitUntil: { _, _, body in body() }
+            )
+        }
+
+        // 1. allow == true, inTaskTool, card-not-found:s0/c0/o0 -> invokes dismissBackupAlert and returns backup-alert-dismissed.
+        var called = 0
+        let dismissed = ToolCardResolveRunner.run(
+            chatUUID: "c-1",
+            allow: true,
+            actionSemantics: ToolConsentActionSemantics.inTaskTool.rawValue,
+            ops: makeOps(detail: "card-not-found:s0/c0/o0", dismissCalled: &called, dismissResult: true)
+        )
+        XCTAssertEqual(called, 1)
+        XCTAssertFalse(dismissed.ok)
+        XCTAssertEqual(dismissed.reason, "backup-alert-dismissed")
+        XCTAssertEqual(dismissed.clickOutcome, .notAttempted)
+
+        // 2. allow == false -> NEVER dismisses backup alert.
+        called = 0
+        let denyResult = ToolCardResolveRunner.run(
+            chatUUID: "c-1",
+            allow: false,
+            actionSemantics: ToolConsentActionSemantics.inTaskTool.rawValue,
+            ops: makeOps(detail: "card-not-found:s0/c0/o0", dismissCalled: &called)
+        )
+        XCTAssertEqual(called, 0)
+        XCTAssertEqual(denyResult.reason, "card-not-found:s0/c0/o0")
+
+        // 3. Host-level consent -> NEVER dismisses backup alert.
+        called = 0
+        let hostDeny = ToolCardResolveRunner.run(
+            chatUUID: "c-1",
+            allow: false,
+            actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            ops: makeOps(detail: "card-not-found:s0/c0/o0", dismissCalled: &called)
+        )
+        XCTAssertEqual(called, 0)
+        XCTAssertEqual(hostDeny.reason, "card-not-found:s0/c0/o0")
+
+        // 4. Non-empty / ambiguous card scan -> NEVER dismisses backup alert.
+        called = 0
+        let partialScan = ToolCardResolveRunner.run(
+            chatUUID: "c-1",
+            allow: true,
+            actionSemantics: ToolConsentActionSemantics.inTaskTool.rawValue,
+            ops: makeOps(detail: "card-not-found:s0/c1/o0", dismissCalled: &called)
+        )
+        XCTAssertEqual(called, 0)
+        XCTAssertEqual(partialScan.reason, "card-not-found:s0/c1/o0")
+
+        called = 0
+        let ambiguous = ToolCardResolveRunner.run(
+            chatUUID: "c-1",
+            allow: true,
+            actionSemantics: ToolConsentActionSemantics.inTaskTool.rawValue,
+            ops: makeOps(detail: "ambiguous-card-match:n=2", dismissCalled: &called)
+        )
+        XCTAssertEqual(called, 0)
+        XCTAssertEqual(ambiguous.reason, "ambiguous-card-match:n=2")
+
+        // 5. Real tool card found -> presses Allow directly, never touches backup alert.
+        called = 0
+        let realCard = ToolCardResolveRunner.run(
+            chatUUID: "c-1",
+            allow: true,
+            actionSemantics: ToolConsentActionSemantics.inTaskTool.rawValue,
+            ops: makeOps(detail: "card-not-found:s0/c1/o0", hasCard: true, dismissCalled: &called)
+        )
+        XCTAssertEqual(called, 0)
+        XCTAssertTrue(realCard.ok)
+
+        // 6. Mid-turn flow: backup-alert-dismissed once, then real Allow click succeeds on next poll.
+        let approval = ApprovalRequest(
+            kind: "command",
+            title: "Run Command",
+            target: "echo ok",
+            identity: "db-action-card:backup-mid-turn",
+            stableIdentity: "db-action-card:backup-mid-turn",
+            allowLabel: "Allow once",
+            denyLabel: "Cancel"
+        )
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 4)
+        driver.resolveScript = { call in
+            call == 1 ? .failure("backup-alert-dismissed") : .success
+        }
+        let logDir = FileManager.default.temporaryDirectory.appendingPathComponent("backup-alert-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let transport = RecordingPermissionTransport()
+        let flow = TurnPermissionFlow(
+            driver: driver,
+            transport: transport,
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log)
+        )
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let sample = TurnObservation(
+            thoughtText: "",
+            markdown: "",
+            stopVisible: true,
+            byteSize: 10,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            dbCompletion: .streaming
+        )
+        var permissions = PermissionGate()
+        var approvalClick = ApprovalClickCoordinator(policy: .instant)
+        var failureMessage: String?
+
+        let step1 = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s-backup",
+            chatUUID: "c-backup",
+            turnId: "t-backup",
+            obsSeq: 1,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { msg in failureMessage = msg; return .failure(msg) }
+        )
+        if case .finish = step1 {
+            return XCTFail("backup-alert-dismissed must not fail the turn")
+        }
+        XCTAssertEqual(approvalClick.backupAlertDismissals, 1)
+        XCTAssertEqual(approvalClick.retry?.completedPollRounds, 0)
+        XCTAssertNil(failureMessage)
+
+        let step2 = flow.handleApprovalPoll(
+            approval: approval,
+            sample: sample,
+            sessionId: "s-backup",
+            chatUUID: "c-backup",
+            turnId: "t-backup",
+            obsSeq: 2,
+            turnDeadline: nil,
+            trace: trace,
+            control: TurnControl(),
+            permissions: &permissions,
+            approvalClick: &approvalClick,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { msg in failureMessage = msg; return .failure(msg) }
+        )
+        if case .finish = step2 {
+            return XCTFail("expected recovery click to succeed")
+        }
+        XCTAssertEqual(driver.resolveCallCount, 2)
+        XCTAssertEqual(approvalClick.backupAlertDismissals, 0)
+        XCTAssertNil(approvalClick.retry)
+        XCTAssertNotNil(approvalClick.convergence)
+        XCTAssertNil(failureMessage)
+
+        // 7. Stuck backup alert fails cleanly after maxBackupAlertDismissals.
+        let stuckDriver = ScriptPermissionDriver(approval: approval, approvalPolls: 8)
+        stuckDriver.resolveScript = { _ in .failure("backup-alert-dismissed") }
+        let stuckFlow = TurnPermissionFlow(
+            driver: stuckDriver,
+            transport: RecordingPermissionTransport(),
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log)
+        )
+        var stuckPerms = PermissionGate()
+        var stuckClick = ApprovalClickCoordinator(policy: .instant)
+        var stuckFailure: String?
+        var stuckReason: String?
+        for poll in 1...(ApprovalClickCoordinator.maxBackupAlertDismissals + 1) {
+            let step = stuckFlow.handleApprovalPoll(
+                approval: approval,
+                sample: sample,
+                sessionId: "s-backup-stuck",
+                chatUUID: "c-backup-stuck",
+                turnId: "t-backup-stuck",
+                obsSeq: poll,
+                turnDeadline: nil,
+                trace: trace,
+                control: TurnControl(),
+                permissions: &stuckPerms,
+                approvalClick: &stuckClick,
+                finishClientCancel: { .stop("cancelled") },
+                finishPermissionCancel: { .stop("cancelled") },
+                onClickFailureReason: { stuckReason = $0 },
+                failPermissionClick: { msg in stuckFailure = msg; return .failure(msg) }
+            )
+            if poll <= ApprovalClickCoordinator.maxBackupAlertDismissals {
+                if case .finish = step {
+                    return XCTFail("should retry backup dismissal on poll \(poll)")
+                }
+            } else {
+                if case .continueLoop = step {
+                    return XCTFail("should fail cleanly after exceeding maxBackupAlertDismissals")
+                }
+            }
+        }
+        XCTAssertEqual(stuckReason, "backup-alert-stuck")
+        XCTAssertTrue(stuckFailure?.contains("backup failure alert") == true)
+    }
 }
 
 private final class RecoveringObservationDriver: AgentDriver {
@@ -3869,31 +4106,33 @@ private extension TurnPipelineTests {
     }
 
     func testStallWaitsAndRecovery() {
-        var now = 0.0
-        var watchdog = TurnStallWatchdog(timeout: 10, clock: { now })
-        var row = obs(markdown: "", stop: true, completion: .streaming)
-        row.origin = .assistant
-        row.goalStatus = .blocked
-        row.hasElicitationsBlock = true
-        XCTAssertNil(watchdog.observe(row))
-        enum Wait: CaseIterable { case input, browser, approval, recovery }
-        for mode in Wait.allCases {
-            var wait = row
-            wait.waitingForInput = mode == .input
-            wait.browserWaitingForUser = mode == .browser
-            if mode == .approval {
-                wait.approval = ApprovalRequest(kind: "execute", title: "Run?", target: "test", identity: "test")
-            }
-            now += 10
-            XCTAssertNil(watchdog.observe(wait, waiting: mode == .recovery))
-            now += 500
-            XCTAssertNil(watchdog.observe(wait, waiting: mode == .recovery))
-            XCTAssertNil(watchdog.observe(row))
-            now += 9
-            XCTAssertNil(watchdog.observe(row))
+        enum PauseMode: CaseIterable {
+            case input
+            case browser
+            case recovery
         }
-        now += 1
-        XCTAssertEqual(watchdog.observe(row)?.elapsed, 10)
+        for mode in PauseMode.allCases {
+            var now = 0.0
+            var watchdog = TurnStallWatchdog(timeout: 10, clock: { now })
+            var row = obs(markdown: "", stop: true, completion: .streaming)
+            row.origin = .assistant
+            row.goalStatus = .blocked
+            row.hasElicitationsBlock = true
+            XCTAssertNil(watchdog.observe(row), "mode=\(mode)")
+            now = 8
+            row.waitingForInput = mode == .input
+            row.browserWaitingForUser = mode == .browser
+            XCTAssertNil(watchdog.observe(row, waiting: mode == .recovery), "mode=\(mode)")
+            now = 800
+            XCTAssertNil(watchdog.observe(row, waiting: mode == .recovery), "mode=\(mode)")
+            row.waitingForInput = false
+            row.browserWaitingForUser = false
+            XCTAssertNil(watchdog.observe(row), "mode=\(mode)")
+            now = 801
+            XCTAssertNil(watchdog.observe(row), "mode=\(mode)")
+            now = 802
+            XCTAssertEqual(watchdog.observe(row)?.elapsed, 10, "mode=\(mode)")
+        }
     }
 
     func testControlPlaneTruncatedStoppedAllowsReadyToFinish() {

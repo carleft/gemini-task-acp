@@ -4,6 +4,7 @@ enum TurnIsolationAdmission {
     case allowed
     case blockedUnsettled(sessionId: String)
     case groupLeaseBusy
+    case sidecarUnreadable
 }
 
 enum TurnIsolationPersistResult: Equatable {
@@ -91,19 +92,29 @@ enum TurnIsolationCoordinator {
         sessionId: String,
         record: SessionRecord,
         fallback: UnsettledTurnMarker?,
+        recovery: PendingTurnIsolationStore? = nil,
         clearFallback: (UnsettledTurnMarker) -> Void
     ) {
         guard let marker = effectiveMarker(on: record, fallback: fallback) else { return }
         let chat = marker.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !chat.isEmpty, driver.confirmUnsettledTurnTerminal(chatUUID: chat, marker: marker) else { return }
-        switch sessions.mutate(sessionId, { row in
-            guard row.unsettledTurn == marker, row.chatUUID == record.chatUUID,
-                  row.chatUUID.isEmpty || ChatIDNormalizer.idsMatch(row.chatUUID, chat) else { return }
-            if row.chatUUID.isEmpty { row.chatUUID = chat }
-            row.unsettledTurn = nil
-            row.updatedAt = Date().timeIntervalSince1970
-        }) {
+        let mutResult = sessions.mutate(sessionId, { row in
+            if let disk = row.unsettledTurn {
+                guard disk == marker, row.chatUUID == record.chatUUID,
+                      row.chatUUID.isEmpty || ChatIDNormalizer.idsMatch(row.chatUUID, chat) else { return }
+                if row.chatUUID.isEmpty { row.chatUUID = chat }
+                row.unsettledTurn = nil
+                row.updatedAt = Date().timeIntervalSince1970
+            } else if fallback == marker {
+                if row.chatUUID.isEmpty { row.chatUUID = chat }
+            }
+        })
+        switch mutResult {
         case .written, .unchanged, .notFound:
+            if recovery?.clear(sessionId: sessionId, matching: marker) != true,
+               fallback != nil {
+                StderrLog.write("pending turn sidecar clearance failed sessionId=\(sessionId)")
+            }
             clearFallback(marker)
         case .failed:
             StderrLog.write("unsettled turn clearance persistence failed sessionId=\(sessionId)")
@@ -164,7 +175,8 @@ enum TurnIsolationCoordinator {
         sessions: SessionStore,
         sessionId: String,
         marker: UnsettledTurnMarker,
-        memoryFallback: inout [String: UnsettledTurnMarker]
+        memoryFallback: inout [String: UnsettledTurnMarker],
+        recovery: PendingTurnIsolationStore? = nil
     ) -> TurnIsolationPersistResult {
         let result = sessions.mutate(sessionId) { record in
             if record.chatUUID.isEmpty { record.chatUUID = marker.chatUUID }
@@ -174,14 +186,23 @@ enum TurnIsolationCoordinator {
         switch result {
         case .written, .unchanged:
             memoryFallback.removeValue(forKey: sessionId)
+            if recovery?.clear(sessionId: sessionId, matching: marker) != true {
+                StderrLog.write("pending turn sidecar clearance failed sessionId=\(sessionId)")
+            }
             return .written
         case .notFound:
             memoryFallback[sessionId] = marker
             StderrLog.write("unsettled turn registry persistence missing sessionId=\(sessionId)")
+            if recovery?.upsert(sessionId: sessionId, marker: marker) != true {
+                StderrLog.write("pending turn recovery sidecar unavailable sessionId=\(sessionId)")
+            }
             return .memoryOnly
         case .failed:
             memoryFallback[sessionId] = marker
             StderrLog.write("unsettled turn registry persistence failed sessionId=\(sessionId)")
+            if recovery?.upsert(sessionId: sessionId, marker: marker) != true {
+                StderrLog.write("pending turn recovery sidecar unavailable sessionId=\(sessionId)")
+            }
             return .memoryOnly
         }
     }

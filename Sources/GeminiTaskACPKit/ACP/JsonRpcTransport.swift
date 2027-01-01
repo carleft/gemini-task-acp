@@ -108,6 +108,11 @@ final class JsonRpcTransport: AcpTransport {
     private var waiters: [String: ([String: Any]?) -> Void] = [:]
     private var buffer = Data()
     private var nextServerID = 0
+    static let maxFrameBytes = 64 * 1024 * 1024
+
+    static func wouldRejectFrame(currentBufferLength: Int, incomingBytes: Int) -> Bool {
+        currentBufferLength + incomingBytes > maxFrameBytes
+    }
 
     var outputClosed: Bool {
         stateLock.lock()
@@ -157,10 +162,13 @@ final class JsonRpcTransport: AcpTransport {
                 }
                 return object
             }
-            let count = chunk.withUnsafeMutableBytes { raw in
-                Darwin.read(inputFD, raw.baseAddress, raw.count)
-            }
+            let count = Self.readChunkIgnoringEINTR(inputFD: inputFD, chunk: &chunk)
             if count <= 0 { return nil }
+            if buffer.count + count > Self.maxFrameBytes {
+                StderrLog.write("Rejecting oversized JSON-RPC frame")
+                buffer.removeAll(keepingCapacity: false)
+                return nil
+            }
             buffer.append(contentsOf: chunk[0..<count])
         }
     }
@@ -168,15 +176,27 @@ final class JsonRpcTransport: AcpTransport {
     /// A client reply to `sendReverseRequest` has an `id` and no `method`.
     func deliverIfResponse(_ message: [String: Any]) -> Bool {
         if message["method"] != nil { return false }
-        guard let id = message["id"] else { return true }
-        let key = Self.idKey(id)
-        waitLock.lock()
-        let waiter = waiters.removeValue(forKey: key)
-        waitLock.unlock()
-        if let waiter {
-            waiter(message)
+        if let id = message["id"] {
+            let key = Self.idKey(id)
+            waitLock.lock()
+            let waiter = waiters.removeValue(forKey: key)
+            waitLock.unlock()
+            if let waiter {
+                waiter(message)
+                return true
+            }
+            if message["result"] != nil || message["error"] != nil {
+                StderrLog.write("Ignoring JSON-RPC response without matching waiter id=\(key)")
+                return true
+            }
+            return false
         }
-        return true
+        if message["result"] != nil || message["error"] != nil {
+            StderrLog.write("Ignoring method-less JSON-RPC response without id")
+            return true
+        }
+        StderrLog.write("Ignoring method-less JSON-RPC message without id")
+        return false
     }
 
     @discardableResult
@@ -364,5 +384,15 @@ final class JsonRpcTransport: AcpTransport {
         if let text = id as? String { return text }
         if let number = id as? NSNumber { return number.stringValue }
         return String(describing: id)
+    }
+
+    static func readChunkIgnoringEINTR(inputFD: Int32, chunk: inout [UInt8]) -> Int {
+        chunk.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return -1 }
+            while true {
+                let n = Darwin.read(inputFD, base, raw.count)
+                if n >= 0 || errno != EINTR { return n }
+            }
+        }
     }
 }

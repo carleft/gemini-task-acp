@@ -66,6 +66,11 @@ struct TurnSubmissionCoordinator {
             ))
         case .groupLeaseBusy:
             return .finished(.failure(L10n.acpTurnAlreadyInProgress(locale: L10n.resolve(environment: environment))))
+        case .sidecarUnreadable:
+            return .finished(.failure(
+                L10n.acpTurnFailed(locale: L10n.resolve(environment: environment)),
+                data: ["code": "RECOVERY_SIDECAR_UNREADABLE", "stopConfirmed": false]
+            ))
         }
         let firstTurn = stored.chatUUID.isEmpty
         let selected = adapter ?? host.currentAdapter()
@@ -133,6 +138,11 @@ struct TurnSubmissionCoordinator {
                 ))
             case .groupLeaseBusy:
                 return .finished(.failure(L10n.acpTurnAlreadyInProgress(locale: L10n.resolve(environment: environment))))
+            case .sidecarUnreadable:
+                return .finished(.failure(
+                    L10n.acpTurnFailed(locale: L10n.resolve(environment: environment)),
+                    data: ["code": "RECOVERY_SIDECAR_UNREADABLE", "stopConfirmed": false]
+                ))
             }
             chatUUID = try driver.submit(
                 existingChatUUID: stored.chatUUID,

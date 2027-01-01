@@ -2919,7 +2919,9 @@ private extension AcpServerTests {
             if cancel {
                 XCTAssertNil(outcome.errorData)
             } else {
-                XCTAssertEqual(outcome.errorData?["code"] as? String, "STOP_UNCONFIRMED")
+                XCTAssertEqual(outcome.errorData?["code"] as? String, "GEMINI_TURN_FAILED")
+                XCTAssertEqual(outcome.errorData?["reason"] as? String, "turn-timeout")
+                XCTAssertEqual(outcome.errorData?["stopConfirmed"] as? Bool, false)
             }
             XCTAssertEqual(driver.stops, ["chat-1"])
         }
@@ -2932,9 +2934,17 @@ private extension AcpServerTests {
         let driver = FrozenDriver(freeze)
         let resume = DispatchSemaphore(value: 0)
         driver.onSecondRead = { _ = resume.wait(timeout: .now() + 2) }
+        let stallTimeout: String = {
+            switch freeze {
+            case .shortSettle, .consentReady: return "0.001"
+            case .completeAtExpiry, .busyThenProgress: return "0.25"
+            case .confirmationBusyOnce: return "0.25"
+            default: return "0.25"
+            }
+        }()
         let harness = try PipeServerHarness(stateDir: root, environment: [
             "GEMINI_TASK_ACP_MODELS": "Neon", "GEMINI_TASK_ACP_LOG": root.appendingPathComponent("turn.log").path,
-            "GEMINI_TASK_ACP_STALL_TIMEOUT": [.shortSettle, .consentReady].contains(freeze) ? "0.001" : "0.25",
+            "GEMINI_TASK_ACP_STALL_TIMEOUT": stallTimeout,
             "GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE": "0.1", "GEMINI_TASK_ACP_DB_COMPLETE_SETTLE": "0.01",
         ], driver: driver)
         defer { harness.shutdown() }

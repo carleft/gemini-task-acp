@@ -36,6 +36,8 @@ public enum GeminiTaskACPCLI {
             return ProbeDBCommand.run(Array(args.dropFirst()))
         case "gc-chats":
             return GCChatsCommand.run(Array(args.dropFirst()))
+        case "recover-turn":
+            return RecoverTurnCommand.run(Array(args.dropFirst()))
         default:
             StderrLog.write(
                 L10n.cliUnknownCommand(args[0], productName: Product.name),

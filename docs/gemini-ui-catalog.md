@@ -551,6 +551,15 @@ Chinese response-action copy changed in this build: `复制回复` → `复制�
 
 Card decision identifiers seen on older builds: `tab_stop_Allow` / `tab_stop_Cancel` / `tab_stop_Skip`. Chinese builds use `tab_stop_允许`, `tab_stop_取消`, `tab_stop_跳过`, `tab_stop_拒绝`. When acting as a pure-background click actuator, match both bare labels and shortcut-suffixed labels (`Allow ⌘↵`, `Cancel Esc`, `允许`, `跳过`, `拒绝`). No approval card was on screen during this scan.
 
+#### Mid-turn backup-failure alert (`CONFIRMATION_TYPE_BACKUP_FAILURE`)
+
+When a connected folder exceeds the backup limit (e.g. 100,000 files), `Gemini.app`'s local backup daemon (`BackupDaemon`) can display an inline alert card **mid-turn** even while the DB still holds the underlying pending `f24` command/folder card:
+
+- **Observed English copy:** title `Backup can’t be completed`, detail `“<folder>” is over the 100,000-file backup limit`, prose `To back up files, connect a smaller folder with just the files Gemini needs. You can also continue without a backup.`, settings hint `Manage alerts for failed backups in Settings`.
+- **Chinese equivalents (`backupFailureAlertTexts`):** `无法完成备份` / `备份无法完成` / `备份失败` / `超过 100,000 个文件的备份限制` / `管理备份失败`.
+- **Buttons:** `Stop` (`Esc`) and `Continue` (`⌘↩`) — localized `停止` / `继续`. Does **not** expose `Allow`, `Deny`, `Cancel`, or `Not now`.
+- **Strict matching guard (`GeminiUICatalog.isBackupFailureAlertCard`):** invoked only when `resolveToolCard` runs with `allow == true`, `!isHostLevelConsent`, and `scanCards` returned `card-not-found:s0/c0/o0`. Requires explicit backup-failure copy (or `backup`/`备份` paired with `100,000`), exactly one `Continue`/`继续` button, at least one non-composer `Stop`/`停止` button, zero `Allow`/`Deny`/`Cancel`/`Not now`/expanded-scope buttons, and no TCC/Full Disk Access/System Settings/tool-card copy (`backupFailureExcludedTexts`). Pressing `Continue` returns `backup-alert-dismissed` (never `ok: true`), re-checks DB/chat identity before pressing, and is capped by `ApprovalClickCoordinator.maxBackupAlertDismissals` (`3`).
+
 ### 6.2 Turn status that must not end the turn
 
 An exact match blocks `end_turn`. A sentence that only mentions the words does not.
