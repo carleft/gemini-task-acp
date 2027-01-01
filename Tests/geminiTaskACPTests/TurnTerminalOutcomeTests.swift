@@ -1045,6 +1045,10 @@ final class TurnTerminalOutcomeTests {
             }
             func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .failure("not-implemented") }
             func stopConversation(chatUUID: String) -> Bool { stopCalled += 1; return true }
+            func stopSelectedConversation(chatUUID: String) -> Bool { stopCalled += 1; return false }
+            func lastStopEvidence() -> StopTurnEvidence? {
+                stopCalled > 0 ? StopTurnEvidence(outcome: .axPressedUnconfirmed, stopConfirmed: false, axPressed: true) : nil
+            }
         }
 
         for (evidence, expectedCode) in [
@@ -1071,6 +1075,14 @@ final class TurnTerminalOutcomeTests {
             let data = errObj?["data"] as? [String: Any]
             XCTAssertEqual(data?["code"] as? String, expectedCode)
             XCTAssertEqual(data?["partial"] as? Bool, true)
+            if evidence == .unknown {
+                XCTAssertEqual(driver.stopCalled, 1)
+                XCTAssertEqual(data?["stopConfirmed"] as? Bool, false)
+                XCTAssertEqual(sessions.get(sid)?.unsettledTurn?.kind, .stopUnconfirmed)
+            } else {
+                XCTAssertEqual(driver.stopCalled, 0)
+                XCTAssertNil(sessions.get(sid)?.unsettledTurn)
+            }
             XCTAssertTrue(transport.recordedMessageText().contains("partial body"))
             let failedTool = transport.recordedUpdates().contains { item in
                 let update = (item["params"] as? [String: Any])?["update"] as? [String: Any]

@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前状态：P0.1–P0.8 已全部完成并逐批通过审查，正在执行 P0 整体审查。** 整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` 的 `0a46743`）。完成 P0 整体审查后暂停，等待确认再推进 P1。下方历史交接仅反映当时状态。
+**当前状态：P0.1–P0.8 已全部完成并通过 P0 跨批次总审（总审 `CONDITIONAL GO`，唯一新发现 P1 已修复验证）；暂停等待确认再进入 P1.1。** 整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` 的 `0a46743`）。下方历史交接仅反映当时状态。
 
 ## 接手说明
 
@@ -48,6 +48,8 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **P0 跨批次总审与收口 · 2027-01-01**　经 `gemini/Neon` 对 `0a46743..287db88`（10 个提交）做只读总审（`P0-overall-review.md`）：**CONDITIONAL GO（0 P0 / 1 P1 / 2 P2）**。十条设计红线、8 层 DAG、P0.3×P0.4×P0.8（阻断危险授权）与 P0.6×P0.7×P0.8（按后不回滚附件且保留 `MAYBE_SENT`）及 P0.5×P0.6（GC 保护与 `resume` 无死锁）均已闭环。唯一新发现跨批次 P1（`P1-CROSS-1`：`finishResultEvidenceTurn` 与 `ended` 报 `GEMINI_TURN_OUTCOME_UNKNOWN` 时未尝试 Stop 且未登记 `unsettledTurn`）已在 `TurnExecutor.swift` 与 `TurnIsolationCoordinator.swift` 修复并补齐回归断言（`.unknown` 调用 `stopIfNeeded`、附带 `stopConfirmed: false` 且登记 `.stopUnconfirmed`）。离线 `make test` 43/43 套件、三项静态守卫、ACP mock、`git diff --check` 全部通过（16.22s）；固定签名 `make restart` 返回 ACP probe Success（5156ms）。2 项新发现跨批次 P2 留待后续批次（`SessionStore` 统一接入 `SecureFileSupport` → P1.3；`TurnEngine.markFailed` 对齐抑制陈旧追问/富媒体 → P1.1/P1.2）。所有 P0.4–P0.8 真实 `Gemini.app` 实机 E2E 均尚未执行。
 
 - **P0.8 失败与部分结果 · 2027-01-01**　新增无正文 `TurnResultEvidence`（`.none`/`.retrying`/`.failed`/`.unknown`）与 `missingGeneratedImage`（仅 `f19.f1.f21` 明确错误，排除 `pending`），经 `DBTurnResultEvaluator` 贯穿解码/行缓存/合并/协调/观察；`f32`/`f9=delivered` 不能推翻 `f9.f3` 不可重试失败、`f41=2..5` 或失败目标，`f41=3+f29=1` 与可重试 `f9+f41=3` 均为 `.failed`，未知/损坏/截断/无恢复依据冲突报 `.unknown`，原始 `f9` 错误消息不出解码层，`StopConversationCoordinator.isDBTerminal` 拒绝 `.unknown`/`.retrying` 误解隔离。`TurnEngine.finishFailure` 强制刷新未发尾部（空失败帧回落 `answer.authoritative`、不重播前缀）、屏蔽追问/文档/来源与新授权、将未闭合工具闭合为 `failed`、发唯一 `turnEnded` 并以 `hasEnded` 防重入；`nextPhase` 保持 `.settling`；`TurnTerminalOutcome.fromFinishBecause` 收紧成功白名单并保留受控分支兼容，未知原因映射 `GEMINI_TURN_OUTCOME_UNKNOWN`。`AcpTransport`/`JsonRpcTransport` 返回逐帧 `FrameWriteResult`、首写前忽略 `SIGPIPE`、处理 `EINTR`/短写、失败后永久关闭并在锁外唤醒全部反向请求与 `onOutputClosed`，`onWritten` 仅在 `.complete` 后触发；`TurnEventEmitter`/`TurnTraceRecorder`/`TurnPermissionFlow` 仅在完整写出后更新计数（含 `imageChunks`/`toolCallChunks`/`richMediaChunks`）/reflows/`acp_send`，移除 `permission_response` 误记。详见[决策 17](decisions.md#17-separate-turn-result-evidence-from-content-enforce-strict-terminal-outcomes-and-count-only-complete-wire-writes-p08)。
 - **验证与审查**　首审（`P0.8-review.md`）发现 3 项 P0、2 项 P1、2 项 P2；修复点击前复读结果证据透传、`TurnControl.markOutputClosed()` 优先于 `control.isCancelled()`、严格按 `.complete` 计数计算 `hasPartialOutput`、断连准入竞态、`f52` 快捷结束顺序及 2 项 P2-1 边界项。复审（`P0.8-rereview.md`）确认 0 P0，余 2 项 P1 遗漏断连出口（`TurnSubmissionCoordinator` 提交成功后、`TurnPermissionFlow` 锁屏等待/重试路径）及 1 项 P2 单测建议。已全部修复并补齐 3 项回归测试，经 `gemini/Neon` 终验 **PASS（0 P0 / 0 P1 / 0 P2）**（`P0.8-final-check.md`）。离线 `make test` 43/43 套件、三项静态守卫（DAG 146 文件、设计 147 文件、测试 43 套件）、ACP mock、`git diff --check` 全部通过（15.87s）；固定签名 `make restart` 返回 ACP probe Success（5153ms）。尚未实测真实宿主断连与客户端部分结果呈现。

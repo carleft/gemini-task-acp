@@ -151,6 +151,9 @@ enum TurnIsolationCoordinator {
         if code == "STOP_UNCONFIRMED" {
             return .stopUnconfirmed
         }
+        if code == TurnTerminalOutcome.outcomeUnknownCode, evidence?.stopConfirmed != true {
+            return .stopUnconfirmed
+        }
         if let evidence, !evidence.stopConfirmed {
             return .stopUnconfirmed
         }

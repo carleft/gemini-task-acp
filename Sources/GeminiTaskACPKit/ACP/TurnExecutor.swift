@@ -468,11 +468,25 @@ final class TurnExecutor {
                 control: control,
                 counters: &counters
             )
-            let data: [String: Any] = [
+            if isUnknown {
+                _ = TurnStopCoordinator.stopIfNeeded(
+                    driver: driver,
+                    chatUUID: chatUUID,
+                    control: control,
+                    selectedOnly: true
+                )
+                if control.lastStopEvidence() == nil {
+                    control.recordStopEvidence(.notAttempted)
+                }
+            }
+            var data: [String: Any] = [
                 "code": terminal.errorCode ?? TurnTerminalOutcome.outcomeFailedCode,
                 "reason": reason,
                 "partial": hasPartialOutput(),
             ]
+            if isUnknown, control.lastStopEvidence()?.stopConfirmed != true {
+                data["stopConfirmed"] = false
+            }
             let message = isUnknown
                 ? L10n.acpTurnOutcomeUnknown(locale: locale)
                 : L10n.acpTurnFailed(locale: locale)
@@ -796,7 +810,9 @@ final class TurnExecutor {
                                 turnId: turnId,
                                 obsSeq: obsSeq,
                                 polls: polls,
-                                counters: counters
+                                counters: counters,
+                                control: control,
+                                chatUUID: chatUUID
                             )
                         }
                         let stopRequested = !convergence.fastSettled
@@ -850,7 +866,9 @@ final class TurnExecutor {
                             turnId: turnId,
                             obsSeq: obsSeq,
                             polls: polls,
-                            counters: counters
+                            counters: counters,
+                            control: control,
+                            chatUUID: chatUUID
                         )
                     }
                 )
@@ -924,7 +942,8 @@ final class TurnExecutor {
                 }
                 return ended(
                     &stored, because: "waitingForUser", sample: sample, engine: engine, trace: trace,
-                    turnId: turnId, obsSeq: obsSeq, polls: polls, counters: counters
+                    turnId: turnId, obsSeq: obsSeq, polls: polls, counters: counters,
+                    control: control, chatUUID: chatUUID
                 )
             }
             if output.readyToFinish {
@@ -1026,7 +1045,8 @@ final class TurnExecutor {
                         }
                         return ended(
                             &stored, because: because, sample: finalSample, engine: engine, trace: trace,
-                            turnId: turnId, obsSeq: obsSeq, polls: polls, counters: counters
+                            turnId: turnId, obsSeq: obsSeq, polls: polls, counters: counters,
+                            control: control, chatUUID: chatUUID
                         )
                     }
                 )
@@ -1124,7 +1144,9 @@ final class TurnExecutor {
         turnId: String,
         obsSeq: Int,
         polls: Int,
-        counters: TurnDispatchCounters
+        counters: TurnDispatchCounters,
+        control: TurnControl? = nil,
+        chatUUID: String? = nil
     ) -> TurnOutcome {
         let now = Date().timeIntervalSince1970
         stored.updatedAt = now
@@ -1156,17 +1178,34 @@ final class TurnExecutor {
         if terminal.isError {
             let locale = L10n.resolve(environment: runtimeEnvironment)
             let hasPartial = counters.hasPartialOutput
+            if terminal.kind == .unknown, let control {
+                if let chatUUID, !chatUUID.isEmpty {
+                    _ = TurnStopCoordinator.stopIfNeeded(
+                        driver: driver,
+                        chatUUID: chatUUID,
+                        control: control,
+                        selectedOnly: true
+                    )
+                }
+                if control.lastStopEvidence() == nil {
+                    control.recordStopEvidence(.notAttempted)
+                }
+            }
+            var errorData: [String: Any] = [
+                "code": terminal.errorCode ?? TurnTerminalOutcome.outcomeUnknownCode,
+                "reason": because,
+                "partial": hasPartial,
+            ]
+            if terminal.kind == .unknown, control?.lastStopEvidence()?.stopConfirmed != true {
+                errorData["stopConfirmed"] = false
+            }
             recorder.logEnd(
                 trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: because,
                 sample: sample, engine: engine, polls: polls, counters: counters
             )
             return .failure(
                 terminal.kind == .unknown ? L10n.acpTurnOutcomeUnknown(locale: locale) : L10n.acpTurnFailed(locale: locale),
-                data: [
-                    "code": terminal.errorCode ?? TurnTerminalOutcome.outcomeUnknownCode,
-                    "reason": because,
-                    "partial": hasPartial,
-                ]
+                data: errorData
             )
         }
         recorder.logEnd(
