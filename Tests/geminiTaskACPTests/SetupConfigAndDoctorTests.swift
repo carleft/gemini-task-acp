@@ -392,27 +392,29 @@ final class SetupConfigAndDoctorTests {
             XCTFail("unexpected \(key) in unit test environment")
         }
 
-        let stateURL = URL(fileURLWithPath: stateDir, isDirectory: true).standardizedFileURL
-        let sandboxRoot = stateURL.deletingLastPathComponent().path
+        let canonicalState = PathCanonicalizer.canonical(stateDir)
+        let canonicalRoot = PathCanonicalizer.canonical((canonicalState as NSString).deletingLastPathComponent)
+        let canonicalRootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        let canonicalStatePrefix = canonicalState.hasSuffix("/") ? canonicalState : canonicalState + "/"
         let home = NSHomeDirectory()
-        XCTAssertEqual(URL(fileURLWithPath: home, isDirectory: true).standardizedFileURL.path,
-                       stateURL.deletingLastPathComponent().appendingPathComponent("home", isDirectory: true).standardizedFileURL.path)
-        XCTAssertTrue(RuntimeConfig.stateDirectory().path.hasPrefix(sandboxRoot))
+        XCTAssertEqual(PathCanonicalizer.canonical(home),
+                       PathCanonicalizer.canonical((canonicalRoot as NSString).appendingPathComponent("home")))
+        XCTAssertTrue(PathCanonicalizer.canonical(RuntimeConfig.stateDirectory().path).hasPrefix(canonicalRootPrefix))
         XCTAssertFalse(RuntimeConfig.autoWakeDisplay())
         XCTAssertFalse(RuntimeConfig.keychainInteractionAllowed())
         XCTAssertNil(TurnTrace.activationTrigger(logDir: stateDir, env: env))
 
         let accountPath = AccountResolver.accountConfigPath(home: home, environment: env)
         let chatPath = AccountResolver.resolveStore(environment: env).path
-        XCTAssertTrue(accountPath.hasPrefix(sandboxRoot))
-        XCTAssertTrue(chatPath.hasPrefix(sandboxRoot))
+        XCTAssertTrue(PathCanonicalizer.canonical(accountPath).hasPrefix(canonicalRootPrefix))
+        XCTAssertTrue(PathCanonicalizer.canonical(chatPath).hasPrefix(canonicalRootPrefix))
 
         if let plistOverride = RuntimeConfig.first(["GEMINI_TASK_ACP_PLIST"], environment: env)?.value {
-            XCTAssertTrue(plistOverride.hasPrefix(sandboxRoot))
+            XCTAssertTrue(PathCanonicalizer.canonical(plistOverride).hasPrefix(canonicalRootPrefix))
         }
 
-        XCTAssertTrue(DocumentArtifactStore.defaultDirectory.hasPrefix(stateDir))
-        XCTAssertTrue(GeneratedImageMediaStore.defaultDirectory.hasPrefix(stateDir))
+        XCTAssertTrue(PathCanonicalizer.canonical(DocumentArtifactStore.defaultDirectory).hasPrefix(canonicalStatePrefix))
+        XCTAssertTrue(PathCanonicalizer.canonical(GeneratedImageMediaStore.defaultDirectory).hasPrefix(canonicalStatePrefix))
         XCTAssertNil(env["GEMINI_TASK_ACP_LOG"])
         XCTAssertNil(env["GEMINI_TASK_ACP_LOG_DIR"])
         XCTAssertNil(env["GEMINI_TASK_ACP_TRACE_DIR"])
