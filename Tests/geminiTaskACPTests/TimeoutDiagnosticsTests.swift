@@ -1957,6 +1957,17 @@ final class TimeoutDiagnosticsTests {
             sheetText: "Allow access to A?",
             expected: bareLeafExpected
         ))
+        let bareFolderA = ApprovalRequest(
+            kind: "folder",
+            title: "Allow access to A",
+            target: "A",
+            identity: "folder:A"
+        )
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(bareFolderA, expected: bareFolderA))
+        XCTAssertFalse(ToolCardMatching.folderSecondarySheetMatches(
+            sheetText: "Allow access to A?",
+            expected: bareFolderA
+        ))
     }
 
     func testFolderAndMultilineCommandParsingAndMatching() {

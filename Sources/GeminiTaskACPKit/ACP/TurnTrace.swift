@@ -200,7 +200,6 @@ final class TurnTrace {
         _ = ftruncate(lastOpen.fd, 0)
         lastTraceFD = lastOpen.fd
         if closeLastDir { close(lastDirFD) }
-        pruneArchives(in: traceDir)
         close(traceDirFD)
         var payload: [String: Any] = commonFields(type: "turn_begin")
         payload["sessionId"] = sessionId
@@ -211,6 +210,7 @@ final class TurnTrace {
         payload["obsSeq"] = 0
         payload["clientAdapter"] = clientAdapter
         writeLocked(payload)
+        pruneArchives(in: traceDir)
     }
 
     func recordObservation(_ sample: TurnObservation, obsSeq: Int) {
@@ -752,14 +752,8 @@ final class TurnTrace {
                     String(cString: cstr)
                 }
             }
-            guard Self.isArchiveName(name) else { continue }
-            var st = stat()
-            if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
-               (st.st_mode & S_IFMT) == S_IFREG,
-               st.st_uid == geteuid(),
-               st.st_nlink == 1 {
-                archives.append(name)
-            }
+            guard Self.isManagedArchiveFile(dirFD: dirFD, name: name) else { continue }
+            archives.append(name)
         }
         archives.sort()
         guard archives.count > 20 else { return }
@@ -770,6 +764,14 @@ final class TurnTrace {
 
     static func isArchiveName(_ name: String) -> Bool {
         SecureFileSupport.isTimestampedArchiveName(name, suffix: ".jsonl")
+    }
+
+    static func isManagedArchiveFile(dirFD: Int32, name: String) -> Bool {
+        guard isArchiveName(name) else { return false }
+        guard let prefix = SecureFileSupport.readRegularFilePrefix(dirFD: dirFD, name: name) else {
+            return false
+        }
+        return SecureFileSupport.isTurnTraceArchiveHeader(prefix)
     }
 
     static func isAnswerBodySource(_ source: String?) -> Bool {

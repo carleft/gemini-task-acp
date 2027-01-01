@@ -2440,6 +2440,87 @@ final class AXSelfHealTests {
         XCTAssertEqual(unexpectedCannotCompletePresses, 1)
     }
 
+    func testSecondaryDialogBaselineGateBlocksUnexpectedCancel() {
+        let baselineWindow = AXUIElementCreateApplication(10)
+        let otherWindow = AXUIElementCreateApplication(11)
+        let dialog = AXUIElementCreateApplication(12)
+        let baseline = PreClickDialogBaseline(window: baselineWindow, elements: [], complete: true)
+        let scan = GeminiAX.SecondaryDialogScanResult(
+            candidates: [GeminiAX.SecondaryDialogCandidate(element: dialog, isSheet: false)],
+            complete: true
+        )
+        XCTAssertTrue(GeminiAX.newSecondaryDialogs(
+            scan: scan,
+            baseline: baseline,
+            currentMain: otherWindow,
+            originalWindow: otherWindow
+        ).isEmpty)
+        var presses = 0
+        let incomplete = SecondaryDialogRunner.run(
+            allow: true,
+            expected: nil,
+            listNewDialogs: {
+                GeminiAX.newSecondaryDialogs(
+                    scan: scan,
+                    baseline: PreClickDialogBaseline(window: baselineWindow, elements: [], complete: false),
+                    currentMain: baselineWindow,
+                    originalWindow: baselineWindow
+                )
+            },
+            isSameDialog: { _, _ in true },
+            sheetText: { _ in "Cancel?" },
+            isFolderSheet: { _ in false },
+            findFolderButton: { _ in nil },
+            findUnexpectedCancel: { _ in (dialog, true) },
+            pressButton: { _ in presses += 1; return .success },
+            shouldCancel: { false }
+        )
+        XCTAssertEqual(incomplete, .none)
+        XCTAssertEqual(presses, 0)
+    }
+
+    func testVerifyBeforePressHostLevelDenyBlindIDOnRescan() {
+        var presses = 0
+        var ops = ToolCardResolveOps<String, String>(
+            isChatMatched: { _ in true },
+            invalidateSidebarCache: {},
+            focusTarget: { _ in (true, nil) },
+            refreshAndCheckChatMatched: { _ in true },
+            refreshWindowAfterMatch: {},
+            isAgentViewActive: { false },
+            scanCards: {
+                ToolCardScanOutcome(
+                    hasCard: true,
+                    allowButton: "allow",
+                    denyButton: "deny",
+                    detail: "ok",
+                    denyButtonID: "ToolConsentActionButton_0",
+                    denyMatchPriority: 2,
+                    denyButtonTextEmpty: false
+                )
+            },
+            refreshAndScanCards: { nil },
+            isButtonEnabled: { _ in true },
+            pressButton: { _ in presses += 1; return .success },
+            pressDecisionSheet: {},
+            captureSecondaryDialogSnapshot: {},
+            verifyBeforePress: { _ in "host-level-deny-blind-id-blocked" },
+            restoreFocusArtifacts: { _ in },
+            recordHealth: { _, _ in },
+            waitUntil: Self.testWaitUntil
+        )
+        let blocked = ToolCardResolveRunner.run(
+            chatUUID: "c_host",
+            allow: false,
+            allowActionField: 8,
+            actionSemantics: ToolConsentActionSemantics.connectExternalApp.rawValue,
+            timings: Self.fastToolCardTimings,
+            ops: ops
+        )
+        XCTAssertEqual(blocked.reason, "host-level-deny-blind-id-blocked")
+        XCTAssertEqual(presses, 0)
+    }
+
     func testP04ToolCardResolveRunnerVerifyBeforePressAbortsWithoutPress() {
         var pressed = 0
         var ops = ToolCardResolveOps<String, String>(
@@ -2508,5 +2589,7 @@ final class AXSelfHealTests {
         try testConfirmedUserRowRetainsBackfillToleranceWhenAnchoredByUserPK()
         try testHostLevelAllowBlockedAndDenyChecksSecondaryDialog()
         testHostLevelDenyBlindIDBlocked()
+        testSecondaryDialogBaselineGateBlocksUnexpectedCancel()
+        testVerifyBeforePressHostLevelDenyBlindIDOnRescan()
     }
 }

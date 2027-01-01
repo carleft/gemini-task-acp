@@ -13,6 +13,12 @@ struct AXNodeValues {
     var children: [AXUIElement]
 }
 
+struct PreClickDialogBaseline {
+    var window: AXUIElement
+    var elements: [AXUIElement]
+    var complete: Bool
+}
+
 private let batchedNodeAttributes: CFArray = [
     kAXRoleAttribute,
     "AXIdentifier",
@@ -502,6 +508,11 @@ enum GeminiAX {
         var isSheet: Bool
     }
 
+    struct SecondaryDialogScanResult {
+        var candidates: [SecondaryDialogCandidate]
+        var complete: Bool
+    }
+
     /// Enumerates visible secondary dialogs: AXSheets attached to `mainWindow` and
     /// independent visible windows (e.g. `NSPanel` like `BundledMcpConsentWindow`).
     static func secondaryDialogCandidates(
@@ -509,24 +520,42 @@ enum GeminiAX {
         mainWindow: AXUIElement?,
         requireWindowOwnership: Bool = false
     ) -> [SecondaryDialogCandidate] {
+        secondaryDialogCandidatesWithStatus(
+            in: application,
+            mainWindow: mainWindow,
+            requireWindowOwnership: requireWindowOwnership
+        ).candidates
+    }
+
+    static func secondaryDialogCandidatesWithStatus(
+        in application: AXUIElement,
+        mainWindow: AXUIElement?,
+        requireWindowOwnership: Bool = false
+    ) -> SecondaryDialogScanResult {
         var candidates: [SecondaryDialogCandidate] = []
         if let mainWindow,
            let sheet = axFind(mainWindow, maxDepth: 5, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
             candidates.append(SecondaryDialogCandidate(element: sheet, isSheet: true))
         }
-        let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        guard let windowsRaw = axAttr(application, kAXWindowsAttribute),
+              let windows = windowsRaw as? [AXUIElement] else {
+            return SecondaryDialogScanResult(candidates: candidates, complete: false)
+        }
+        if requireWindowOwnership, let mainWindow, axParent(mainWindow) == nil {
+            return SecondaryDialogScanResult(candidates: candidates, complete: false)
+        }
         for window in windows {
             if let mainWindow, axSame(window, mainWindow) { continue }
-            if requireWindowOwnership {
-                guard let mainWindow,
-                      let parent = axParent(window),
-                      axSame(parent, mainWindow) else {
-                    continue
-                }
-            }
             let identifier = axString(window, "AXIdentifier")
             if identifier == "open-panel" || identifier == sidebarSearchSheetID { continue }
             if axString(window, kAXSubroleAttribute) == "AXStandardWindow" { continue }
+            if requireWindowOwnership {
+                guard let mainWindow else { continue }
+                guard let parent = axParent(window) else {
+                    return SecondaryDialogScanResult(candidates: candidates, complete: false)
+                }
+                guard axSame(parent, mainWindow) else { continue }
+            }
             guard let frame = axFrame(window),
                   frame.size.width.isFinite, frame.size.height.isFinite,
                   frame.size.width > 1, frame.size.height > 1 else {
@@ -534,7 +563,26 @@ enum GeminiAX {
             }
             candidates.append(SecondaryDialogCandidate(element: window, isSheet: false))
         }
-        return candidates
+        return SecondaryDialogScanResult(candidates: candidates, complete: true)
+    }
+
+    /// Filters secondary dialogs that appeared after a trusted pre-click baseline.
+    static func newSecondaryDialogs(
+        scan: SecondaryDialogScanResult,
+        baseline: PreClickDialogBaseline?,
+        currentMain: AXUIElement?,
+        originalWindow: AXUIElement?
+    ) -> [SecondaryDialogCandidate] {
+        guard let baseline, baseline.complete,
+              let currentMain, let originalWindow,
+              axSame(currentMain, originalWindow),
+              axSame(currentMain, baseline.window),
+              scan.complete else {
+            return []
+        }
+        return scan.candidates.filter { candidate in
+            !baseline.elements.contains(where: { axSame($0, candidate.element) })
+        }
     }
 
     static func splitPanes(in window: AXUIElement) -> [AXUIElement] {

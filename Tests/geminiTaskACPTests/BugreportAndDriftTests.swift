@@ -311,7 +311,14 @@ final class BugreportAndDriftTests {
         try "2026-12-25T00:00:01.000Z +00001ms [engine] turnId=abc obsSeq=0 begin cwd=/Users/alice/proj\n".write(to: lastTurnFile, atomically: true, encoding: .utf8)
         for i in 1...7 {
             let f = turnsDir.appendingPathComponent(String(format: "20261225-00000%d-000-%08x.log", i, i))
-            try "turn \(i) path=/Users/alice/t\(i)\n".write(to: f, atomically: true, encoding: .utf8)
+            let body = TurnLog.layerLine(
+                layer: "engine",
+                turnId: String(format: "%08x", i),
+                obsSeq: 0,
+                event: "begin",
+                fields: "session/prompt pid=1 sessionId=s-\(i) chatUUID=c rawPromptLen=0 promptLen=0 replySource=db buffering=line dbSettle=0.0 dbCompleteSettle=0.0"
+            )
+            try "2026-12-25T00:00:0\(i).000Z +00000ms \(body)\n".write(to: f, atomically: true, encoding: .utf8)
         }
 
         // Sensitive files that MUST NEVER be included in the bundle.

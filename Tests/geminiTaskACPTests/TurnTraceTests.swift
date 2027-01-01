@@ -1,6 +1,21 @@
+import Darwin
 import Foundation
 
 final class TurnTraceTests {
+    private static func validTurnBeginJSONLine(turnId: String) -> String {
+        let payload: [String: Any] = [
+            "v": 1,
+            "type": "turn_begin",
+            "ts": "2020-01-01T00:00:00.000Z",
+            "elapsedMs": 0,
+            "turnId": turnId,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return text + "\n"
+    }
     func runAll() throws {
         try testDefaultOffCreatesZeroFiles()
         try testToggleFileActivationAndDynamicDeactivation()
@@ -98,7 +113,8 @@ final class TurnTraceTests {
         chmod(traces.path, 0o755)
         for index in 0..<22 {
             let name = String(format: "20200101-000000-%03d-%08x.jsonl", index, index + 0x1000)
-            try "old\n".write(to: traces.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            let line = Self.validTurnBeginJSONLine(turnId: String(format: "%08x", index + 0x1000))
+            try line.write(to: traces.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
         try "keep-me\n".write(to: traces.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
         let tracer = TurnTrace(
@@ -114,7 +130,12 @@ final class TurnTraceTests {
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let lastTrace = root.appendingPathComponent("last-trace.jsonl").path
         XCTAssertEqual(posixPermissions(lastTrace), 0o600)
-        let archives = archiveNames(in: traces.path)
+        let tracesFD = open(traces.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        XCTAssertGreaterThan(tracesFD, 0)
+        defer { close(tracesFD) }
+        let archives = archiveNames(in: traces.path).filter { name in
+            TurnTrace.isManagedArchiveFile(dirFD: tracesFD, name: name)
+        }
         XCTAssertEqual(archives.count, 20, "archive pruning must keep exactly 20 jsonl archives")
         XCTAssertFalse(archives.contains(String(format: "20200101-000000-%03d-%08x.jsonl", 0, 0x1000)))
         XCTAssertTrue(FileManager.default.fileExists(atPath: traces.appendingPathComponent("notes.txt").path))

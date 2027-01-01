@@ -51,21 +51,21 @@ final class LiveGeminiAXDriver: AgentDriver {
     /// New-task path expanded a collapsed sidebar; collapse after send-side selection review.
     var pendingNewTaskSidebarCollapse = false
     private let preClickDialogsLock = NSLock()
-    private var preClickDialogsByChat: [String: [AXUIElement]] = [:]
+    private var preClickDialogsByChat: [String: PreClickDialogBaseline] = [:]
 
-    func setPreClickDialogs(_ dialogs: [AXUIElement], for chatUUID: String) {
+    func setPreClickDialogBaseline(_ baseline: PreClickDialogBaseline, for chatUUID: String) {
         let key = chatUUID.isEmpty ? "__default__" : chatUUID
         preClickDialogsLock.lock()
-        preClickDialogsByChat[key] = dialogs
+        preClickDialogsByChat[key] = baseline
         preClickDialogsLock.unlock()
     }
 
-    func preClickDialogs(for chatUUID: String) -> [AXUIElement] {
+    func preClickDialogBaseline(for chatUUID: String) -> PreClickDialogBaseline? {
         let key = chatUUID.isEmpty ? "__default__" : chatUUID
         preClickDialogsLock.lock()
-        let dialogs = preClickDialogsByChat[key] ?? []
+        let baseline = preClickDialogsByChat[key]
         preClickDialogsLock.unlock()
-        return dialogs
+        return baseline
     }
 
     func removePreClickDialogs(for chatUUID: String) {

@@ -369,17 +369,8 @@ struct DecodedChatMessage: Equatable {
         return .none
     }
 
-    var completionSignal: DBCompletionSignal {
-        let evidence = resultEvidence
-        if evidence == .failed || evidence == .unknown {
-            return .unknown
-        }
-        if evidence == .retrying {
-            return .streaming
-        }
-        if controlPlaneTruncated && !wasStopped && abortReason != .userStopped {
-            return .streaming
-        }
+    /// Completion evidence before `resultEvidence` / `controlPlaneTruncated` presentation overrides.
+    var rawCompletionSignal: DBCompletionSignal {
         if wasStopped || abortReason == .userStopped {
             return .stopped
         }
@@ -399,6 +390,20 @@ struct DecodedChatMessage: Equatable {
             return .complete
         }
         return .unknown
+    }
+
+    var completionSignal: DBCompletionSignal {
+        let evidence = resultEvidence
+        if evidence == .failed || evidence == .unknown {
+            return .unknown
+        }
+        if evidence == .retrying {
+            return .streaming
+        }
+        if controlPlaneTruncated && !wasStopped && abortReason != .userStopped {
+            return .streaming
+        }
+        return rawCompletionSignal
     }
 
     var deliveryFailureMessage: String? {

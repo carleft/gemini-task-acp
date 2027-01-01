@@ -563,14 +563,8 @@ enum BugreportCommand {
                     String(cString: cstr)
                 }
             }
-            guard TurnLog.isManagedArchiveName(name) else { continue }
-            var st = stat()
-            if fstatat(turnsFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
-               (st.st_mode & S_IFMT) == S_IFREG,
-               st.st_uid == geteuid(),
-               st.st_nlink == 1 {
-                names.append(name)
-            }
+            guard TurnLog.isManagedArchiveFile(dirFD: turnsFD, name: name) else { continue }
+            names.append(name)
         }
         names.sort()
         let selected = Array(names.suffix(limit))

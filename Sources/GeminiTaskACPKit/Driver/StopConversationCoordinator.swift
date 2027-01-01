@@ -116,9 +116,6 @@ enum StopConversationCoordinator {
             || snapshot.rawCompletionSignal == .complete
             || snapshot.rawCompletionSignal == .stopped
             || snapshot.wasStopped
-            || (snapshot.resultEvidence == .unknown
-                && snapshot.completenessLabel == "complete"
-                && !snapshot.controlPlaneTruncated)
         guard settledSignal else { return false }
         let activeConsent = snapshot.wasStopped ? false : snapshot.activeToolConsentBlock
         return snapshot.pendingActionCard == nil

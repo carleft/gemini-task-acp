@@ -90,7 +90,7 @@ enum DBReplySnapshotCombiner {
         let controlPlaneTruncated = rows.contains(where: \.controlPlaneTruncated)
         let missingGeneratedImage = rows.contains(where: \.missingGeneratedImage)
         let evaluation = DBTurnResultEvaluator.evaluate(rows)
-        let rawCompletionSignal = latest.completionSignal
+        let rawCompletionSignal = latest.rawCompletionSignal
         let completionSignal: DBCompletionSignal
         if evaluation.evidence == .failed || evaluation.evidence == .unknown {
             completionSignal = .unknown

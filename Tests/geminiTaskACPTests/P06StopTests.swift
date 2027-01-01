@@ -31,7 +31,8 @@ final class P06StopTests {
             cachedRow(
                 pk: 13,
                 completenessLabel: "complete",
-                completionSignal: .complete,
+                completionSignal: .unknown,
+                rawCompletionSignal: .complete,
                 remyTaskComplete: true,
                 deliveryStatusUnknownBranch: true
             ),
@@ -39,6 +40,44 @@ final class P06StopTests {
         XCTAssertEqual(unknownDelivered.resultEvidence, .unknown)
         XCTAssertEqual(unknownDelivered.completionSignal, .unknown)
         XCTAssertEqual(unknownDelivered.rawCompletionSignal, .complete)
+        let unknownRunning = DBReplySnapshotCombiner.combine([
+            cachedRow(
+                pk: 15,
+                completenessLabel: "complete",
+                completionSignal: .unknown,
+                rawCompletionSignal: .streaming,
+                deliveryStatusUnknownBranch: true,
+                goalStatus: .running
+            ),
+        ])
+        let unknownRunningResult = DBReplyReadResult.decrypted(unknownRunning)
+        XCTAssertFalse(StopConversationCoordinator.isDBSettledForClearance(
+            latestUserMeta: user,
+            latestAssistantMeta: AssistantMessageMeta(
+                pk: 15, opt: 1, messageIndex: 6, byteSize: 10, messageUUID: "a4", hasTaskArtifacts: false
+            ),
+            latestAssistantResult: unknownRunningResult,
+            baseline: baseline
+        ))
+        let truncatedComplete = DBReplySnapshotCombiner.combine([
+            cachedRow(
+                pk: 16,
+                completenessLabel: "complete",
+                completionSignal: .streaming,
+                rawCompletionSignal: .complete,
+                remyTaskComplete: true,
+                deliveryStatusUnknownBranch: true,
+                controlPlaneTruncated: true
+            ),
+        ])
+        XCTAssertTrue(StopConversationCoordinator.isDBSettledForClearance(
+            latestUserMeta: user,
+            latestAssistantMeta: AssistantMessageMeta(
+                pk: 16, opt: 1, messageIndex: 7, byteSize: 10, messageUUID: "a5", hasTaskArtifacts: false
+            ),
+            latestAssistantResult: .decrypted(truncatedComplete),
+            baseline: baseline
+        ))
         let unknownResult = DBReplyReadResult.decrypted(unknownDelivered)
         XCTAssertFalse(StopConversationCoordinator.isDBTerminal(
             latestUserMeta: user,
@@ -77,11 +116,13 @@ final class P06StopTests {
         pk: Int64,
         completenessLabel: String = "unspecified",
         completionSignal: DBCompletionSignal = .unknown,
+        rawCompletionSignal: DBCompletionSignal? = nil,
         remyTaskComplete: Bool = false,
         deliveryStatusUnknownBranch: Bool = false,
         wasStopped: Bool = false,
         hasToolConsentBlock: Bool = false,
-        goalStatus: RemyGoalStatus = .unspecified
+        goalStatus: RemyGoalStatus = .unspecified,
+        controlPlaneTruncated: Bool = false
     ) -> CachedDecodedRow {
         CachedDecodedRow(
             chatUUID: "c_clear",
@@ -101,6 +142,7 @@ final class P06StopTests {
             plainBytes: 10,
             thoughtLines: [],
             completionSignal: completionSignal,
+            rawCompletionSignal: rawCompletionSignal ?? completionSignal,
             completenessLabel: completenessLabel,
             segmentLabel: "final",
             wasStopped: wasStopped,
@@ -117,7 +159,9 @@ final class P06StopTests {
             modelName: "Neon",
             goalStatus: goalStatus,
             remyTaskComplete: remyTaskComplete,
-            deliveryStatusUnknownBranch: deliveryStatusUnknownBranch
+            controlPlaneTruncated: controlPlaneTruncated,
+            deliveryStatusUnknownBranch: deliveryStatusUnknownBranch,
+            resultEvidence: (deliveryStatusUnknownBranch || controlPlaneTruncated) ? .unknown : .none
         )
     }
 

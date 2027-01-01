@@ -58,6 +58,14 @@ final class TurnLog {
         SecureFileSupport.isTimestampedArchiveName(name, suffix: ".log")
     }
 
+    static func isManagedArchiveFile(dirFD: Int32, name: String) -> Bool {
+        guard isManagedArchiveName(name) else { return false }
+        guard let prefix = SecureFileSupport.readRegularFilePrefix(dirFD: dirFD, name: name) else {
+            return false
+        }
+        return SecureFileSupport.isTurnLogArchiveHeader(prefix)
+    }
+
     /// Starts a turn by replacing `last-turn.log` and opening a new archive file.
     /// Prompt text is never written; only `rawPromptLen` and `promptLen` are recorded.
     func begin(sessionId: String, chatUUID: String, prompt: String) {
@@ -456,14 +464,8 @@ final class TurnLog {
                     String(cString: cstr)
                 }
             }
-            guard Self.isManagedArchiveName(name) else { continue }
-            var st = stat()
-            if fstatat(turnsFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
-               (st.st_mode & S_IFMT) == S_IFREG,
-               st.st_uid == geteuid(),
-               st.st_nlink == 1 {
-                logs.append(name)
-            }
+            guard Self.isManagedArchiveFile(dirFD: turnsFD, name: name) else { continue }
+            logs.append(name)
         }
         logs.sort()
         guard logs.count > archiveKeep else { return }

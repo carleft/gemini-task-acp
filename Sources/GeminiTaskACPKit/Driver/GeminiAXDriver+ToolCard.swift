@@ -405,7 +405,6 @@ enum ToolCardMatching {
     ) -> Bool {
         let requestTarget = ApprovalRequest.unwrapEnclosingCodeSpan(rawRequestTarget)
         let expectedTarget = ApprovalRequest.unwrapEnclosingCodeSpan(rawExpectedTarget)
-        if requestTarget == expectedTarget { return true }
         if isFolderKind(expectedKind) || isFolderKind(requestKind) {
             let normReq = normalizePathForComparison(requestTarget)
             let normExp = normalizePathForComparison(expectedTarget)
@@ -413,6 +412,7 @@ enum ToolCardMatching {
             guard normReq.hasPrefix("/"), normExp.hasPrefix("/") else { return false }
             return normReq == normExp
         }
+        if requestTarget == expectedTarget { return true }
         if isCommandKind(expectedKind) || isCommandKind(requestKind) {
             return requestTarget == expectedTarget
         }
@@ -843,7 +843,9 @@ extension LiveGeminiAXDriver {
                 }
             }
 
-            var preClickDialogs: [AXUIElement] = []
+            var preClickDialogBaseline: PreClickDialogBaseline?
+            let toolActionSemantics = expected?.actionSemantics.rawValue
+                ?? ToolConsentActionSemantics.inTaskTool.rawValue
 
             let ops = ToolCardResolveOps<AXUIElement, ScrollSearch>(
                 isChatMatched: { targetUUID in
@@ -903,12 +905,18 @@ extension LiveGeminiAXDriver {
                 },
                 pressDecisionSheet: {},
                 captureSecondaryDialogSnapshot: {
-                    preClickDialogs = GeminiAX.secondaryDialogCandidates(
+                    let scan = GeminiAX.secondaryDialogCandidatesWithStatus(
                         in: application,
                         mainWindow: window,
                         requireWindowOwnership: true
-                    ).map(\.element)
-                    self.setPreClickDialogs(preClickDialogs, for: chatUUID ?? "")
+                    )
+                    let baseline = PreClickDialogBaseline(
+                        window: window,
+                        elements: scan.candidates.map(\.element),
+                        complete: scan.complete
+                    )
+                    preClickDialogBaseline = baseline
+                    self.setPreClickDialogBaseline(baseline, for: chatUUID ?? "")
                 },
                 pressDecisionSheetWithOutcome: {
                     self.pressDecisionSheetImpl(
@@ -917,7 +925,7 @@ extension LiveGeminiAXDriver {
                         chatUUID: chatUUID,
                         allow: allow,
                         expected: expected,
-                        preClickDialogs: preClickDialogs,
+                        preClickDialogBaseline: preClickDialogBaseline,
                         shouldCancel: shouldCancel
                     )
                 },
@@ -930,10 +938,15 @@ extension LiveGeminiAXDriver {
                         return "chat-mismatch-before-press"
                     }
                     let snap = self.buttonSnapshot(button)
+                    let rescanPriority = ToolCardMatching.matchPriority(button: snap, allow: allow, expected: expected)
+                    let isHostLevel = ToolConsentActionSemantics(rawValue: toolActionSemantics)?.isHostLevelConsent == true
+                    if isHostLevel && !allow && rescanPriority == 2 && !snap.hasTitleOrDescription {
+                        return "host-level-deny-blind-id-blocked"
+                    }
                     guard axIsLiveElement(button, requireVisibleFrame: true),
                           axString(button, kAXRoleAttribute) == "AXButton",
                           axHasAncestor(button, matching: currentWin, maxHops: axDefaultAncestorMaxHops),
-                          ToolCardMatching.matchPriority(button: snap, allow: allow, expected: expected) > 0 else {
+                          rescanPriority > 0 else {
                         return "button-changed-before-press"
                     }
                     if expected != nil {
@@ -973,7 +986,7 @@ extension LiveGeminiAXDriver {
                 allow: allow,
                 expected: expected,
                 allowActionField: expected?.allowActionField,
-                actionSemantics: expected?.actionSemantics.rawValue ?? ToolConsentActionSemantics.inTaskTool.rawValue,
+                actionSemantics: toolActionSemantics,
                 timings: .default,
                 ops: ops
             )
@@ -996,7 +1009,7 @@ extension LiveGeminiAXDriver {
                 originalWindow: mainWin,
                 allow: allow,
                 expected: expected,
-                preClickDialogs: []
+                preClickDialogBaseline: nil
             )
         }
     }
@@ -1007,7 +1020,7 @@ extension LiveGeminiAXDriver {
         chatUUID: String? = nil,
         allow: Bool,
         expected: ApprovalRequest?,
-        preClickDialogs: [AXUIElement],
+        preClickDialogBaseline: PreClickDialogBaseline?,
         shouldCancel: (() -> Bool)? = nil
     ) -> SecondaryDialogOutcome {
         SecondaryDialogRunner.run(
@@ -1023,14 +1036,17 @@ extension LiveGeminiAXDriver {
                    !self.strictChatMatchesForApproval(chatUUID, in: currentMain) {
                     return []
                 }
-                let candidates = GeminiAX.secondaryDialogCandidates(
+                let scan = GeminiAX.secondaryDialogCandidatesWithStatus(
                     in: application,
                     mainWindow: originalWindow,
                     requireWindowOwnership: true
                 )
-                return candidates.filter { candidate in
-                    !preClickDialogs.contains(where: { axSame($0, candidate.element) })
-                }
+                return GeminiAX.newSecondaryDialogs(
+                    scan: scan,
+                    baseline: preClickDialogBaseline,
+                    currentMain: currentMain,
+                    originalWindow: originalWindow
+                )
             },
             isSameDialog: { lhs, rhs in axSame(lhs.element, rhs.element) },
             sheetText: { dialog in
@@ -1198,16 +1214,19 @@ extension LiveGeminiAXDriver {
         guard chatUUID.isEmpty || strictChatMatchesForApproval(chatUUID, in: window) else {
             return nil
         }
-        let baselineDialogs = preClickDialogs(for: chatUUID)
+        let preClickBaseline = preClickDialogBaseline(for: chatUUID)
         var secondaryOutcome: SecondaryDialogOutcome = .none
-        let candidates = GeminiAX.secondaryDialogCandidates(
+        let scan = GeminiAX.secondaryDialogCandidatesWithStatus(
             in: axApp,
             mainWindow: window,
             requireWindowOwnership: true
         )
-        let newDialogs = candidates.filter { candidate in
-            !baselineDialogs.contains(where: { axSame($0, candidate.element) })
-        }
+        let newDialogs = GeminiAX.newSecondaryDialogs(
+            scan: scan,
+            baseline: preClickBaseline,
+            currentMain: window,
+            originalWindow: window
+        )
         if !newDialogs.isEmpty {
             var sawUnexpectedDialog = false
             var sawFailedCancelPress = false

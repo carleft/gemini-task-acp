@@ -84,14 +84,29 @@ final class P0FileOwnershipRegressionTests {
             let name = String(format: "20260102-120000-%03d-%08x.log", i, i)
             try "a\n".write(to: turns.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
+        try "forged-shape\n".write(
+            to: turns.appendingPathComponent("20260105-120000-000-deadbeef.log"),
+            atomically: true,
+            encoding: .utf8
+        )
         let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG_DIR": root.path])
         for _ in 0..<3 {
             log.begin(sessionId: "s", chatUUID: "c", prompt: "p")
         }
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: turns.appendingPathComponent("20260105-120000-000-deadbeef.log").path
+        ))
         XCTAssertTrue(FileManager.default.fileExists(atPath: turns.appendingPathComponent("000_other.log").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: turns.appendingPathComponent("20260101-000000-000-dir.log").path))
         XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "victim")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: turns.appendingPathComponent(legacy).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: turns.appendingPathComponent(legacy).path))
+        let turnsFD = open(turns.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        XCTAssertGreaterThan(turnsFD, 0)
+        defer { close(turnsFD) }
+        let managedArchives = try FileManager.default.contentsOfDirectory(atPath: turns.path).filter { name in
+            TurnLog.isManagedArchiveFile(dirFD: turnsFD, name: name)
+        }
+        XCTAssertEqual(managedArchives.count, 3)
         XCTAssertEqual(mode(turns.path), 0o755)
     }
 
@@ -199,7 +214,23 @@ final class P0FileOwnershipRegressionTests {
         try FileManager.default.createDirectory(at: turns, withIntermediateDirectories: true)
         try "SECRET_TOKEN".write(to: turns.appendingPathComponent("other-app.log"), atomically: true, encoding: .utf8)
         let stamp = "20260103-120000-000-00000001"
-        try "ok\n".write(to: turns.appendingPathComponent("\(stamp).log"), atomically: true, encoding: .utf8)
+        let managedHeader = TurnLog.layerLine(
+            layer: "engine",
+            turnId: "00000001",
+            obsSeq: 0,
+            event: "begin",
+            fields: "session/prompt pid=1 sessionId=s chatUUID=c rawPromptLen=0 promptLen=0 replySource=db buffering=line dbSettle=0.0 dbCompleteSettle=0.0"
+        )
+        try "2026-01-03T00:00:00.000Z +00000ms \(managedHeader)\n".write(
+            to: turns.appendingPathComponent("\(stamp).log"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "forged\n".write(
+            to: turns.appendingPathComponent("20260105-120000-000-deadbeef.log"),
+            atomically: true,
+            encoding: .utf8
+        )
         let outDir = root.appendingPathComponent("bundle")
         let env: [String: String] = [
             "GEMINI_TASK_ACP_STATE_DIR": root.path,
@@ -225,8 +256,12 @@ final class P0FileOwnershipRegressionTests {
         let bundleTurns = outDir.appendingPathComponent("turns")
         XCTAssertFalse(FileManager.default.fileExists(atPath: bundleTurns.appendingPathComponent("other-app.log").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: bundleTurns.appendingPathComponent("\(stamp).log").path))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: bundleTurns.appendingPathComponent("20260105-120000-000-deadbeef.log").path
+        ))
         let manifest = try String(contentsOf: outDir.appendingPathComponent("manifest.json"), encoding: .utf8)
         XCTAssertFalse(manifest.contains("other-app.log"))
+        XCTAssertFalse(manifest.contains("deadbeef.log"))
         XCTAssertTrue(manifest.contains("turns/\(stamp).log"))
     }
 
@@ -360,7 +395,18 @@ final class P0FileOwnershipRegressionTests {
         try FileManager.default.createDirectory(at: turns, withIntermediateDirectories: true)
         try "LEAK".write(to: turns.appendingPathComponent("foreign.log"), atomically: true, encoding: .utf8)
         let managed = "20260104-120000-000-deadbeef.log"
-        try "managed\n".write(to: turns.appendingPathComponent(managed), atomically: true, encoding: .utf8)
+        let managedBody = TurnLog.layerLine(
+            layer: "engine",
+            turnId: "deadbeef",
+            obsSeq: 0,
+            event: "begin",
+            fields: "session/prompt pid=1 sessionId=s chatUUID=c rawPromptLen=0 promptLen=0 replySource=db buffering=line dbSettle=0.0 dbCompleteSettle=0.0"
+        )
+        try "2026-01-04T00:00:00.000Z +00000ms \(managedBody)\n".write(
+            to: turns.appendingPathComponent(managed),
+            atomically: true,
+            encoding: .utf8
+        )
         let logPath = root.appendingPathComponent("shared-last-turn.log").path
         let outDir = root.appendingPathComponent("bundle2")
         let env: [String: String] = [
@@ -446,18 +492,14 @@ final class P0FileOwnershipRegressionTests {
         tracer.begin(sessionId: "s", chatUUID: "c", prompt: "p", turnId: "abcd1234")
         tracer.recordTurnEnd(stopReason: "end_turn", because: "x", sample: nil)
         let names = try FileManager.default.contentsOfDirectory(atPath: traces.path)
-        let prunableArchives = names.filter { name in
-            guard TurnTrace.isArchiveName(name) else { return false }
-            var st = stat()
-            let entryPath = traces.appendingPathComponent(name).path
-            guard lstat(entryPath, &st) == 0,
-                  (st.st_mode & S_IFMT) == S_IFREG,
-                  st.st_uid == geteuid(),
-                  st.st_nlink == 1 else { return false }
-            return true
+        let tracesFD = open(traces.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        XCTAssertGreaterThan(tracesFD, 0)
+        defer { close(tracesFD) }
+        let managedArchives = names.filter { name in
+            TurnTrace.isManagedArchiveFile(dirFD: tracesFD, name: name)
         }
-        XCTAssertEqual(prunableArchives.count, 20)
-        XCTAssertFalse(prunableArchives.contains(String(format: "20260106-120000-%03d-%08x.jsonl", 0, 0x2000)))
+        XCTAssertEqual(managedArchives.count, 1)
+        XCTAssertEqual(names.filter { $0.hasPrefix("20260106-120000-") }.count, 25)
         XCTAssertTrue(names.contains(where: { $0 == "00000000-aaaaaa-bbb-keep.jsonl" }))
         XCTAssertTrue(FileManager.default.fileExists(atPath: victim.path))
     }

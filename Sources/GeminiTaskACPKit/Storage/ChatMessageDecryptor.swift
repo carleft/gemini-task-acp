@@ -631,6 +631,7 @@ final class ChatMessageDecryptor {
             // ACP thoughts are f21 thinking only; f31 Remy status stays in remyStatusLines.
             thoughtLines: decoded.thoughtLines,
             completionSignal: decoded.completionSignal,
+            rawCompletionSignal: decoded.rawCompletionSignal,
             completenessLabel: decoded.completenessState.label,
             segmentLabel: decoded.segmentType.label,
             wasStopped: decoded.wasStopped,

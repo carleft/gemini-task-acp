@@ -3752,6 +3752,49 @@ final class DBReplySourceTests {
             return
         }
         XCTAssertEqual(unkBranchSnap.resultEvidence, .unknown)
+        XCTAssertEqual(unkBranchSnap.completionSignal, .unknown)
+        XCTAssertEqual(unkBranchSnap.rawCompletionSignal, .complete)
+
+        let chatRunningUnk = "c_p08_unk_f9_running"
+        var runningUnkF9 = Data()
+        ProtobufWireWriter.appendBytes(4, Data([0x08, 0x01]), to: &runningUnkF9)
+        var runningUnkProto = ChatMessageProto.encodeForTesting(
+            messageUUID: "m1123b",
+            text: "Body",
+            chatUUID: chatRunningUnk,
+            completenessState: .complete,
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .running, isTaskComplete: false),
+            ]
+        )
+        ProtobufWireWriter.appendBytes(9, runningUnkF9, to: &runningUnkProto)
+        try fixture.insertRawAssistantProto(
+            pk: 11231,
+            opt: 1,
+            chatUUID: chatRunningUnk,
+            index: 1,
+            messageUUID: "m1123b",
+            proto: runningUnkProto
+        )
+        let runningUnkRead = fixture.decryptor.readLatestReply(chatUUID: chatRunningUnk, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let runningUnkSnap) = runningUnkRead else {
+            TestLog.fail("expected decrypt for unknown f9 branch with running goal")
+            return
+        }
+        XCTAssertEqual(runningUnkSnap.resultEvidence, .unknown)
+        XCTAssertEqual(runningUnkSnap.rawCompletionSignal, .streaming)
+        let userRow = MessageMeta(
+            pk: 1, opt: 1, isUser: true, messageIndex: 0, byteSize: 1, messageUUID: "u", hasTaskArtifacts: false
+        )
+        let assistantRow = AssistantMessageMeta(
+            pk: 11231, opt: 1, messageIndex: 1, byteSize: 1, messageUUID: "m1123b", hasTaskArtifacts: false
+        )
+        XCTAssertFalse(StopConversationCoordinator.isDBSettledForClearance(
+            latestUserMeta: userRow,
+            latestAssistantMeta: assistantRow,
+            latestAssistantResult: runningUnkRead,
+            baseline: StopTurnBaseline(userPK: 0, assistantPK: 0)
+        ))
 
         // Mutually exclusive terminal states on same row (explicit task success + non-retryable f9 failure)
         let chatConflict = "c_p08_conflict"

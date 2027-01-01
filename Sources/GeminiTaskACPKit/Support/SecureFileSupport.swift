@@ -139,4 +139,72 @@ enum SecureFileSupport {
         guard ok else { return nil }
         return (buffer, (st.st_dev, st.st_ino))
     }
+
+    static func readRegularFilePrefix(
+        dirFD: Int32,
+        name: String,
+        maxBytes: Int = 4096
+    ) -> Data? {
+        let cap = min(max(maxBytes, 1), 4096)
+        let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else {
+            return nil
+        }
+        let toRead = min(Int(st.st_size), cap)
+        guard toRead >= 0 else { return nil }
+        if toRead == 0 { return Data() }
+        guard lseek(fd, 0, SEEK_SET) == 0 else { return nil }
+        var buffer = Data(count: toRead)
+        var totalRead = 0
+        let ok = buffer.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            while totalRead < toRead {
+                let n = Darwin.read(fd, base.advanced(by: totalRead), toRead - totalRead)
+                if n > 0 {
+                    totalRead += n
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return totalRead > 0
+        }
+        guard ok else { return nil }
+        buffer.count = totalRead
+        return buffer
+    }
+
+    static func isTurnLogArchiveHeader(_ data: Data) -> Bool {
+        guard let text = String(data: data, encoding: .utf8) else { return false }
+        let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        guard line.contains("] turnId="), line.contains(" obsSeq=0 begin") else { return false }
+        guard let open = line.firstIndex(of: "["),
+              let close = line.firstIndex(of: "]"),
+              open < close else {
+            return false
+        }
+        let layer = line[line.index(after: open)..<close]
+        return !layer.isEmpty
+    }
+
+    static func isTurnTraceArchiveHeader(_ data: Data) -> Bool {
+        guard let text = String(data: data, encoding: .utf8) else { return false }
+        let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        guard let lineData = line.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+              let type = object["type"] as? String,
+              let version = object["v"] as? Int else {
+            return false
+        }
+        return version == 1 && type == "turn_begin"
+    }
 }

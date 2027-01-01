@@ -142,6 +142,7 @@ struct CachedDecodedRow {
     var plainBytes: Int
     var thoughtLines: [String]
     var completionSignal: DBCompletionSignal
+    var rawCompletionSignal: DBCompletionSignal = .unknown
     var completenessLabel: String
     var segmentLabel: String
     var wasStopped: Bool
