@@ -391,7 +391,8 @@ final class LiveGeminiAXDriver: AgentDriver {
         eventMonitor.signal()
         let baseline = sync { lastSubmittedBaselineByChat[chatUUID] }
         let turnBaseline = sync { baselines[chatUUID] }
-        let confirmBudget = min(3.0, RuntimeConfig.axLockTimeout())
+        let confirmBudget = min(8.0, RuntimeConfig.axLockTimeout())
+        let stopStarted = CFAbsoluteTimeGetCurrent()
         var axAttempt: StopAXPressAttempt?
         let result = StopConversationCoordinator.stopTurn(
             chatUUID: chatUUID,
@@ -467,6 +468,8 @@ final class LiveGeminiAXDriver: AgentDriver {
             evidence = result.evidence
         }
         sync { lastStopEvidenceValue = evidence }
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - stopStarted) * 1000).rounded())
+        StderrLog.write("stop_turn outcome=\(evidence.outcome.rawValue) confirmed=\(evidence.stopConfirmed ? 1 : 0) axPressed=\(evidence.axPressed ? 1 : 0) elapsedMs=\(elapsedMs) budgetMs=\(Int(confirmBudget * 1000))")
         return evidence.stopConfirmed
             || evidence.outcome == .skippedAlreadyTerminal
     }

@@ -29,6 +29,7 @@ struct SubmitInputAttachmentContext: Equatable {
     var composer: AXUIElement
     var postAttachClipboardChangeCount: Int?
     var pinnedRoots: [AXUIElement] = []
+    var pinnedComposerScroll: AXUIElement? = nil
 
     var expectedChipCount: Int {
         addedRecords.count

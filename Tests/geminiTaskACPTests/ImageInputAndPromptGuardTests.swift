@@ -16,6 +16,7 @@ final class ImageInputAndPromptGuardTests {
         testInputAttachmentChipEvidenceAndSendValidation()
         testInputAttachmentRollbackRespectsOwnership()
         try testWrappedTimelineAndPostPasteChildFaultRollback()
+        try testNewChatScrollContainerAllowsOrdinaryControlsAndFailsClosedOnNestedStrip()
         testComposerAttachmentHopSelectionAndSendGate()
         try testServerRejectsUnknownOnlyAndRunsImageOnlyAndMixedPrompts()
         try testServerRejectsMixedPromptWithInvalidImage()
@@ -907,6 +908,99 @@ final class ImageInputAndPromptGuardTests {
             XCTAssertFalse(logText.contains(Self.pngBytes.base64EncodedString()), logText)
             let unhandledLines = logText.split(separator: "\n").filter { $0.contains("unhandled_prompt_blocks") }
             XCTAssertEqual(unhandledLines.count, 1, logText)
+        }
+    }
+
+    func testNewChatScrollContainerAllowsOrdinaryControlsAndFailsClosedOnNestedStrip() throws {
+        // Live Gemini.app 1.159.5.1849 New Task layout:
+        // hop3 AXHostingView -> hop2 AXScrollArea [AXStaticText, AXScrollArea->AXTextArea, ordinary buttons, AXGroup(mode toggle), optional strip AXScrollArea]
+        let host = AXUIElementCreateApplication(7301)
+        let hop2Scroll = AXUIElementCreateApplication(7302)
+        let label = AXUIElementCreateApplication(7303)
+        let composerScroll = AXUIElementCreateApplication(7304)
+        let composerText = AXUIElementCreateApplication(7305)
+        let modelButton = AXUIElementCreateApplication(7306)
+        let toggleGroup = AXUIElementCreateApplication(7307)
+        let toggleAssign = AXUIElementCreateApplication(7308)
+        let strip = AXUIElementCreateApplication(7309)
+        let chip = AXUIElementCreateApplication(7310)
+        let stray = AXUIElementCreateApplication(7311)
+        let removeBtn = AXUIElementCreateApplication(7312)
+        let busy = AXUIElementCreateApplication(7313)
+
+        enum Mode { case clean, withoutPin, nestedChip, nestedStray, nestedChildFault, directRemove, directBusy }
+        for mode in [Mode.clean, .withoutPin, .nestedChip, .nestedStray, .nestedChildFault, .directRemove, .directBusy] {
+            let scanner = ComposerAttachmentScanner(
+                read: { element, attribute in
+                    if attribute == kAXRoleAttribute {
+                        if axSame(element, host) { return .ok("AXHostingView") }
+                        if axSame(element, hop2Scroll) || axSame(element, composerScroll) || axSame(element, strip) { return .ok("AXScrollArea") }
+                        if axSame(element, label) { return .ok("AXStaticText") }
+                        if axSame(element, composerText) { return .ok("AXTextArea") }
+                        if axSame(element, toggleGroup) { return .ok("AXGroup") }
+                        if axSame(element, busy) { return .ok("AXBusyIndicator") }
+                        return .ok("AXButton")
+                    }
+                    if attribute == kAXDescriptionAttribute {
+                        if axSame(element, chip) { return .ok("Preview attachment") }
+                        if axSame(element, removeBtn) { return .ok("Remove") }
+                        if axSame(element, modelButton) { return .ok("Model") }
+                        if axSame(element, toggleAssign) { return .ok("Assign a task") }
+                        if axSame(element, stray) { return .ok("Unknown control") }
+                    }
+                    if attribute == kAXHelpAttribute {
+                        if axSame(element, chip) { return .ok("a.png") }
+                    }
+                    return .missing
+                },
+                actions: { _ in ([], []) },
+                children: { element in
+                    if axSame(element, host) { return [hop2Scroll] }
+                    if axSame(element, composerScroll) { return [composerText] }
+                    if axSame(element, toggleGroup) { return [toggleAssign] }
+                    if axSame(element, hop2Scroll) {
+                        var items = [label, composerScroll, modelButton, toggleGroup]
+                        switch mode {
+                        case .clean, .withoutPin: break
+                        case .nestedChip, .nestedStray, .nestedChildFault: items.append(strip)
+                        case .directRemove: items.append(removeBtn)
+                        case .directBusy: items.append(busy)
+                        }
+                        return items
+                    }
+                    if axSame(element, strip) {
+                        switch mode {
+                        case .nestedChip, .nestedChildFault: return [chip]
+                        case .nestedStray: return [stray]
+                        default: return []
+                        }
+                    }
+                    if axSame(element, chip), mode == .nestedChildFault {
+                        throw DriverError(message: "child read fault", stage: .imageAttachFailed)
+                    }
+                    return []
+                },
+                composerContainerScroll: mode == .withoutPin ? nil : hop2Scroll
+            )
+            switch mode {
+            case .clean:
+                let result = try scanner.scan([host])
+                XCTAssertTrue(result.chips.isEmpty)
+                XCTAssertFalse(result.hasBusy)
+            case .nestedChip:
+                let result = try scanner.scan([host])
+                XCTAssertEqual(result.chips.count, 1)
+                XCTAssertEqual(result.chips[0].help, "a.png")
+                XCTAssertFalse(result.hasBusy)
+            case .directBusy:
+                let result = try scanner.scan([host])
+                XCTAssertTrue(result.chips.isEmpty)
+                XCTAssertTrue(result.hasBusy)
+            case .withoutPin, .nestedStray, .nestedChildFault, .directRemove:
+                var threw = false
+                do { _ = try scanner.scan([host]) } catch { threw = true }
+                XCTAssertTrue(threw, "mode=\(mode) must fail closed")
+            }
         }
     }
 }

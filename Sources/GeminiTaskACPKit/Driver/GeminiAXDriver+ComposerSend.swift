@@ -61,17 +61,21 @@ extension LiveGeminiAXDriver {
         attachmentRoots: [AXUIElement],
         composer: AXUIElement
     ) throws {
-        guard let scope = composerAttachmentRootsWithHop(from: composer) else {
+        guard let scope = composerAttachmentScanTarget(from: composer) else {
             throw DriverError(message: "Cannot verify attachment container", stage: .imageAttachFailed)
         }
+        let scrollMatches = attachmentContext?.pinnedComposerScroll == nil
+            ? scope.composerScroll == nil
+            : axSame(attachmentContext?.pinnedComposerScroll, scope.composerScroll)
         guard let attachmentContext, scope.hopLevel == attachmentContext.rootsHopLevel,
               scope.roots.count == 1, attachmentRoots.count == 1,
-              axSame(scope.roots.first, attachmentRoots.first) else {
+              axSame(scope.roots.first, attachmentRoots.first),
+              scrollMatches else {
             throw DriverError(message: "Cannot verify attachment container", stage: .imageAttachFailed)
         }
         let scan: ComposerAttachmentScanResult
         do {
-            scan = try scanComposerAttachments(in: attachmentRoots)
+            scan = try scanComposerAttachments(in: attachmentRoots, composerScroll: scope.composerScroll)
         } catch {
             throw DriverError(message: attachmentGuardFailureMessage(.attachmentScanIncomplete), stage: .imageAttachFailed)
         }
@@ -417,10 +421,11 @@ extension LiveGeminiAXDriver {
 
             var attachmentChipsDropped = false
             if hasAttachments, let attachmentContext,
-               let scope = self.composerAttachmentRootsWithHop(from: attachmentContext.composer),
+               let scope = self.composerAttachmentScanTarget(from: attachmentContext.composer),
                axSame(scope.roots.first, attachmentRoots.first),
+               (attachmentContext.pinnedComposerScroll == nil ? scope.composerScroll == nil : axSame(attachmentContext.pinnedComposerScroll, scope.composerScroll)),
                axHasAncestor(attachmentContext.composer, matching: currentContent),
-               let scan = try? self.scanComposerAttachments(in: attachmentRoots) {
+               let scan = try? self.scanComposerAttachments(in: attachmentRoots, composerScroll: scope.composerScroll) {
                 attachmentChipsDropped = InputAttachmentSendGuard.consumed(attachmentContext, scan: scan)
             }
 

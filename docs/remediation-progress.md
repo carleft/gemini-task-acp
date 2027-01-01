@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前状态：P0.1–P0.8 已全部完成并通过 P0 跨批次总审（总审 `CONDITIONAL GO`，唯一新发现 P1 已修复验证）；暂停等待确认再进入 P1.1。** 整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` 的 `0a46743`）。下方历史交接仅反映当时状态。
+**当前状态：P0.1–P0.8 已全部完成并通过 P0 跨批次总审；已完成 CI 与实机 T1–T6 回归修复，待提交复审并推送 PR（进入 P1.1 前继续等待确认）。** 整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` 的 `0a46743`）。下方历史交接仅反映当时状态。
 
 ## 接手说明
 
@@ -48,6 +48,8 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **CI 与实机 T1–T6 首轮验证修复 · 2027-01-01**　① `bash scripts/ci.sh` 捕获 `SetupConfigAndDoctorTests` 在 `/private/var/...` 下受 Foundation `deletingLastPathComponent()` 剥离 `/private` 影响（4 项断言失败），已改用 `PathCanonicalizer.canonical(_:)` 修复并提交 `09e23d8`，`bash scripts/ci.sh` 全量通过（43/43 套件、打包自检、78/78 Node 测试、离线 npm 安装校验）。② 实机 `scripts/test_acp_live.py --cases all` 首轮 0/6 在发送前失败于 `-32603 Attachment chip scan incomplete`；根因为 `Gemini.app` `1.159.5.1849` New Task 树 `hop3 AXHostingView → hop2 AXScrollArea` 被 `ComposerAttachmentScanner` 误判为附件条（`inScroll=true`）。已由 `composerAttachmentScanTarget` 在 `hopLevel == 3` 时精确绑定 `hop2` 为 `composerContainerScroll`（限定 `depth == 1` 且 `CFEqual` 匹配），并固定到 `SubmitInputAttachmentContext.pinnedComposerScroll` 复核；嵌套附件条、`Remove`、`AXBusyIndicator` 与读故障仍严格 fail-closed，补充 `testNewChatScrollContainerAllowsOrdinaryControlsAndFailsClosedOnNestedStrip`。③ 实机 T6 连续 3 次返回 `STOP_UNCONFIRMED`（诊断日志确认 `axPressed=1 state=active elapsedMs=3447 budgetMs=3000`，且 `probe-db` 核实对话已落盘为 `wasStopped=true / abortReason=user_stopped / completionSignal=stopped`）；已将 `confirmBudget` 由 `3.0s` 调整为 `min(8.0, RuntimeConfig.axLockTimeout())`（不持 `ax-ui.lock`，超时仍严格隔离）并保留无正文 `stop_turn` 元数据日志。修复后实机结果：T1 PASS、T2 重跑 PASS（首轮 `1089==1089` exact match，模型多输出 1 个围栏）、T3 PASS、T4 PASS、T5 PASS、T6 PASS（`confirmedTerminal` 430ms）。未实机专项覆盖：真实授权卡与二次弹窗、真实删除弹窗、折叠侧栏展开、附件图片输入与并发剪贴板、真实宿主断连。
 
 - **P0 跨批次总审与收口 · 2027-01-01**　经 `gemini/Neon` 对 `0a46743..287db88`（10 个提交）做只读总审（`P0-overall-review.md`）：**CONDITIONAL GO（0 P0 / 1 P1 / 2 P2）**。十条设计红线、8 层 DAG、P0.3×P0.4×P0.8（阻断危险授权）与 P0.6×P0.7×P0.8（按后不回滚附件且保留 `MAYBE_SENT`）及 P0.5×P0.6（GC 保护与 `resume` 无死锁）均已闭环。唯一新发现跨批次 P1（`P1-CROSS-1`：`finishResultEvidenceTurn` 与 `ended` 报 `GEMINI_TURN_OUTCOME_UNKNOWN` 时未尝试 Stop 且未登记 `unsettledTurn`）已在 `TurnExecutor.swift` 与 `TurnIsolationCoordinator.swift` 修复并补齐回归断言（`.unknown` 调用 `stopIfNeeded`、附带 `stopConfirmed: false` 且登记 `.stopUnconfirmed`）。离线 `make test` 43/43 套件、三项静态守卫、ACP mock、`git diff --check` 全部通过（16.22s）；固定签名 `make restart` 返回 ACP probe Success（5156ms）。2 项新发现跨批次 P2 留待后续批次（`SessionStore` 统一接入 `SecureFileSupport` → P1.3；`TurnEngine.markFailed` 对齐抑制陈旧追问/富媒体 → P1.1/P1.2）。所有 P0.4–P0.8 真实 `Gemini.app` 实机 E2E 均尚未执行。
 

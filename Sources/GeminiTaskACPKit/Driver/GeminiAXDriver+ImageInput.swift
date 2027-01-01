@@ -52,7 +52,7 @@ enum ImageInputSupport {
 }
 
 extension LiveGeminiAXDriver {
-    func composerAttachmentRootsWithHop(from composer: AXUIElement) -> (roots: [AXUIElement], hopLevel: Int)? {
+    func composerAttachmentScanTarget(from composer: AXUIElement) -> (roots: [AXUIElement], hopLevel: Int, composerScroll: AXUIElement?)? {
         var current: AXUIElement? = composer
         var hop2: AXUIElement?
         var hop2Role: String?
@@ -82,13 +82,18 @@ extension LiveGeminiAXDriver {
             }
             current = parent
         }
-        return ComposerAttachmentScope.selectAttachmentRoot(
+        guard let selected = ComposerAttachmentScope.selectAttachmentRoot(
             hop2Role: hop2Role,
             hop2: hop2,
             hop3Role: hop3Role,
             hop3: hop3,
             composer: composer
-        )
+        ) else { return nil }
+        return (selected.roots, selected.hopLevel, selected.hopLevel == 3 ? hop2 : nil)
+    }
+
+    func composerAttachmentRootsWithHop(from composer: AXUIElement) -> (roots: [AXUIElement], hopLevel: Int)? {
+        composerAttachmentScanTarget(from: composer).map { ($0.roots, $0.hopLevel) }
     }
 
     /// Prefer composer's direct container (`hop 2`) before `hop 3` so unrelated timeline nodes are never scanned.
@@ -96,12 +101,21 @@ extension LiveGeminiAXDriver {
         composerAttachmentRootsWithHop(from: composer)?.roots ?? []
     }
 
-    func scanComposerAttachments(in roots: [AXUIElement]) throws -> ComposerAttachmentScanResult {
-        try ComposerAttachmentScanner(children: attachmentChipChildren).scan(roots)
+    func scanComposerAttachments(
+        in roots: [AXUIElement],
+        composerScroll: AXUIElement? = nil
+    ) throws -> ComposerAttachmentScanResult {
+        try ComposerAttachmentScanner(
+            children: attachmentChipChildren,
+            composerContainerScroll: composerScroll
+        ).scan(roots)
     }
 
-    func checkedAttachmentChips(in roots: [AXUIElement]) throws -> [AttachmentChipSnapshot] {
-        try scanComposerAttachments(in: roots).chips
+    func checkedAttachmentChips(
+        in roots: [AXUIElement],
+        composerScroll: AXUIElement? = nil
+    ) throws -> [AttachmentChipSnapshot] {
+        try scanComposerAttachments(in: roots, composerScroll: composerScroll).chips
     }
 
     func captureSubmitInputAttachmentContext(
@@ -116,10 +130,10 @@ extension LiveGeminiAXDriver {
         guard let composer = cachedComposer(in: window) else {
             throw DriverError(message: "Task input box not found while preparing input attachments", stage: .composerNotFound)
         }
-        guard let (roots, hopLevel) = composerAttachmentRootsWithHop(from: composer), hopLevel >= 2 else {
+        guard let (roots, hopLevel, composerScroll) = composerAttachmentScanTarget(from: composer), hopLevel >= 2 else {
             throw attachmentChipScanFault()
         }
-        let baseline = try scanComposerAttachments(in: roots)
+        let baseline = try scanComposerAttachments(in: roots, composerScroll: composerScroll)
         guard baseline.chips.isEmpty, !baseline.hasBusy else {
             throw DriverError(
                 message: "Input box already contains attachment chips; aborted to avoid sending foreign attachments",
@@ -133,7 +147,9 @@ extension LiveGeminiAXDriver {
             addedRecords: [],
             rootsHopLevel: hopLevel,
             composer: composer,
-            postAttachClipboardChangeCount: nil, pinnedRoots: roots
+            postAttachClipboardChangeCount: nil,
+            pinnedRoots: roots,
+            pinnedComposerScroll: composerScroll
         )
         return (context, roots)
     }
@@ -227,15 +243,18 @@ extension LiveGeminiAXDriver {
             guard let (_, window) = cachedWindow(for: app),
                   let current = cachedComposer(in: window), axSame(current, context.composer)
             else { throw failure }
-            guard let area = composerAttachmentRootsWithHop(from: current),
+            guard let area = composerAttachmentScanTarget(from: current),
                   area.hopLevel == context.rootsHopLevel, area.roots.count == 1,
-                  roots.isEmpty || axSame(roots.first, area.roots.first) else { throw failure }
+                  roots.isEmpty || axSame(roots.first, area.roots.first),
+                  (context.pinnedComposerScroll == nil ? area.composerScroll == nil : axSame(context.pinnedComposerScroll, area.composerScroll))
+            else { throw failure }
             roots = area.roots
         }
 
         for attachment in attachments {
             try verifyComposer()
-            let before = try checkedAttachmentChips(in: roots)
+            let composerScroll = context.pinnedComposerScroll
+            let before = try checkedAttachmentChips(in: roots, composerScroll: composerScroll)
             guard before == context.addedRecords.map(\.chip),
                   clipboard.stage(attachment.fileURL) else { throw failure }
             let pasteDeadline = Date().addingTimeInterval(
@@ -251,7 +270,7 @@ extension LiveGeminiAXDriver {
                 commit: { clipboard.ownsContents() },
                 validateTarget: {
                     try verifyComposer()
-                    let final = try self.scanComposerAttachments(in: roots)
+                    let final = try self.scanComposerAttachments(in: roots, composerScroll: composerScroll)
                     guard final.chips == before, !final.hasBusy else { return false }
                     try selectionGuard.validateUI()
                     return clipboard.generationMatches
@@ -261,7 +280,7 @@ extension LiveGeminiAXDriver {
                 }
             ) {
                 try verifyComposer()
-                guard try self.checkedAttachmentChips(in: roots) == before,
+                guard try self.checkedAttachmentChips(in: roots, composerScroll: composerScroll) == before,
                       shouldCancel?() != true, clipboard.ownsContents() else { throw failure }
             }
             guard clipboard.ownsContents() else { throw failure }
@@ -269,7 +288,7 @@ extension LiveGeminiAXDriver {
             while true {
                 try verifyComposer()
                 guard shouldCancel?() != true, Date() < pasteDeadline else { throw failure }
-                let scan = try scanComposerAttachments(in: roots)
+                let scan = try scanComposerAttachments(in: roots, composerScroll: composerScroll)
                 let current = scan.chips
                 guard clipboard.ownsContents() else { throw failure }
                 guard InputAttachmentSendGuard.registerFirstChangeIfPending(
@@ -289,10 +308,10 @@ extension LiveGeminiAXDriver {
             }
         }
         guard waitUntil(ImageInputSupport.uploadSettleTimeoutSeconds, intervalUs: 50_000, {
-            shouldCancel?() == true || (try? self.scanComposerAttachments(in: roots).hasBusy) == false
+            shouldCancel?() == true || (try? self.scanComposerAttachments(in: roots, composerScroll: context.pinnedComposerScroll).hasBusy) == false
         }) else { throw failure }
         try verifyComposer()
-        guard try checkedAttachmentChips(in: roots) == context.addedRecords.map(\.chip),
+        guard try checkedAttachmentChips(in: roots, composerScroll: context.pinnedComposerScroll) == context.addedRecords.map(\.chip),
               let restored = clipboard.restore() else { throw failure }
         context.postAttachClipboardChangeCount = restored
         completed = true
@@ -419,9 +438,11 @@ extension LiveGeminiAXDriver {
         context: SubmitInputAttachmentContext,
         selectionGuard: SendSelectionGuard
     ) {
-        guard let area = composerAttachmentRootsWithHop(from: context.composer),
-              axSame(area.roots.first, roots.first), (try? selectionGuard.validate()) != nil,
-              let current = try? checkedAttachmentChips(in: roots),
+        guard let area = composerAttachmentScanTarget(from: context.composer),
+              axSame(area.roots.first, roots.first),
+              (context.pinnedComposerScroll == nil ? area.composerScroll == nil : axSame(context.pinnedComposerScroll, area.composerScroll)),
+              (try? selectionGuard.validate()) != nil,
+              let current = try? checkedAttachmentChips(in: roots, composerScroll: area.composerScroll),
               let target = current.first(where: { axSame($0.element, chip.element) }),
               target.help == chip.help, !target.help.isEmpty,
               current.filter({ $0.help == target.help }).count == 1 else {
@@ -464,7 +485,7 @@ extension LiveGeminiAXDriver {
             context: context,
             sendPressAttempted: false,
             scan: {
-                guard let current = try? self.checkedAttachmentChips(in: roots) else {
+                guard let current = try? self.checkedAttachmentChips(in: roots, composerScroll: context.pinnedComposerScroll) else {
                     scanFailed = true
                     return nil
                 }

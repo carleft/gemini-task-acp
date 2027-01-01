@@ -19,6 +19,9 @@ struct ComposerAttachmentScanner {
         return (names, descriptions)
     }
     let children: (AXUIElement) throws -> [AXUIElement]
+    /// Exact hop-2 composer container `AXScrollArea` in New Task mode (`hopLevel == 3`).
+    /// Only matched at `depth == 1` so nested attachment-strip scroll areas remain strictly fail-closed.
+    var composerContainerScroll: AXUIElement? = nil
 
     private func attachmentChipScanFault() -> DriverError {
         DriverError(message: "Attachment chip scan incomplete", stage: .imageAttachFailed)
@@ -95,7 +98,11 @@ struct ComposerAttachmentScanner {
         }
         if !inScroll && ["AXStaticText", "AXImage", "AXTextField", "AXPopUpButton"].contains(role) { return }
         let children = try children(element)
-        if role == "AXScrollArea", !inScroll {
+        let isComposerContainerScroll = role == "AXScrollArea"
+            && !inScroll
+            && depth == 1
+            && composerContainerScroll.map { CFEqual(element, $0) } == true
+        if role == "AXScrollArea", !inScroll, !isComposerContainerScroll {
             // The message timeline shares the hosting view with the composer.
             // Only the documented content column and turn rows (directly or inside one AXGroup) identify it.
             let timelineChildren: [AXUIElement]
@@ -107,8 +114,9 @@ struct ComposerAttachmentScanner {
             }
             if isDocumentedMessageTimeline(timelineChildren) { return }
         }
+        let nextInScroll = inScroll || (role == "AXScrollArea" && !isComposerContainerScroll)
         for child in children {
-            try walkAttachmentChips(child, depth: depth + 1, maxDepth: maxDepth, into: &output, busy: &busy, inScroll: inScroll || role == "AXScrollArea")
+            try walkAttachmentChips(child, depth: depth + 1, maxDepth: maxDepth, into: &output, busy: &busy, inScroll: nextInScroll)
         }
     }
 
