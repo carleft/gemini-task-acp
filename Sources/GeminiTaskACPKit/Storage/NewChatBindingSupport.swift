@@ -6,12 +6,14 @@ struct NewChatStoreSnapshot: Equatable {
     var allChatUUIDs: Set<String>
     var maxMessagePK: Int64
     var emptyChatUUIDs: Set<String>
+    var zeroMessageChatUUIDs: Set<String> = []
 
     static let empty = NewChatStoreSnapshot(
         maxChatRowID: 0,
         allChatUUIDs: [],
         maxMessagePK: 0,
-        emptyChatUUIDs: []
+        emptyChatUUIDs: [],
+        zeroMessageChatUUIDs: []
     )
 }
 
@@ -180,6 +182,19 @@ enum NewChatBindingSupport {
     ) -> [NewUserMessageCandidate] {
         messages.filter {
             isEligibleMessageChat($0, before: before, prewarmedPlaceholderUUID: prewarmedPlaceholderUUID)
+        }
+    }
+
+    /// True when an unpinned send sees a fresh or provisional user row on a high-`Z_OPT` zero-message chat.
+    static func hasConflictingZeroMessageUserRow(
+        _ rawNewUserMessages: [NewUserMessageCandidate],
+        before: NewChatStoreSnapshot,
+        minCreatedTimestamp: Double
+    ) -> Bool {
+        rawNewUserMessages.contains { candidate in
+            guard before.zeroMessageChatUUIDs.contains(candidate.chatUUID),
+                  !before.emptyChatUUIDs.contains(candidate.chatUUID) else { return false }
+            return candidate.createdTimestamp <= 0 || candidate.createdTimestamp >= minCreatedTimestamp
         }
     }
 

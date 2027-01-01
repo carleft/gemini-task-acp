@@ -38,6 +38,7 @@ extension LiveGeminiAXDriver {
                     latestUserMetaValid: userMetaValid,
                     maxMessagePK: captured.maxMessagePK,
                     emptyChatUUIDs: captured.emptyChatUUIDs,
+                    zeroMessageChatUUIDs: captured.zeroMessageChatUUIDs,
                     storePath: reader.path
                 )
             }
@@ -253,6 +254,12 @@ extension LiveGeminiAXDriver {
                 let raw = try reader.newUserMessageChats(
                     afterMessagePK: before.maxMessagePK, minCreatedTimestamp: nil, requireCiphertext: false
                 )
+                if verifiedTargetUUID == nil,
+                   NewChatBindingSupport.hasConflictingZeroMessageUserRow(
+                       raw, before: before, minCreatedTimestamp: minCreatedTimestamp
+                   ) {
+                    throw BindingError.ambiguous
+                }
                 let candidates = NewChatBindingSupport.eligibleNewUserMessages(
                     raw, before: before, prewarmedPlaceholderUUID: verifiedTargetUUID
                 ).filter { verifiedTargetUUID == nil || $0.chatUUID == verifiedTargetUUID }

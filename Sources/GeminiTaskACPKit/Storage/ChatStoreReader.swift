@@ -87,6 +87,11 @@ final class ChatStoreReader {
         try bindingQuery.emptyChatUUIDs()
     }
 
+    /// Every chat UUID with no message rows, regardless of `Z_OPT`.
+    func zeroMessageChatUUIDs() throws -> Set<String> {
+        try bindingQuery.zeroMessageChatUUIDs()
+    }
+
     func chatRowID(for chatUUID: String) throws -> Int64? {
         try bindingQuery.chatRowID(for: chatUUID)
     }

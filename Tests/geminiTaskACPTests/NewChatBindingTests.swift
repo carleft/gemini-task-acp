@@ -32,6 +32,11 @@ final class NewChatBindingTests {
         testFailedTurnEmptyBindingSuppressedAfterRetry()
         try testCaptureChatUUIDHasUserRowFastReturnSkipsRetry()
         try testSelectNewChatUUIDFailClosedWhenAmbiguous()
+        try testUnpinnedHighZOptReusedChatConflictsWithBrandNewFreshRow()
+        try testUnpinnedHighZOptReusedChatConflictsWithBrandNewProvisionalRow()
+        try testHistoricalBackfillOnHighZOptZeroRowDoesNotBlockBrandNewBind()
+        try testPinnedHighZOptEmptyChatBindsDespiteConcurrentBrandNew()
+        try testPriority1PlaceholderStillBindsUnpinned()
     }
 
     func testProvisionalSiblingPreventsNewChatBinding() throws {
@@ -471,6 +476,137 @@ final class NewChatBindingTests {
         let reader = try ChatStoreReader(path: fixture.path)
         let empty = try reader.emptyChatUUIDs()
         XCTAssertFalse(empty.contains("c_old_empty"))
+        XCTAssertTrue(try reader.zeroMessageChatUUIDs().contains("c_old_empty"))
+    }
+
+    func testUnpinnedHighZOptReusedChatConflictsWithBrandNewFreshRow() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        try fixture.insertChat(pk: 300, uuid: "c_reused_high", zOpt: 4)
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        let turnStartedAt = Date()
+        let created = turnStartedAt.timeIntervalSinceReferenceDate
+        try fixture.insertChat(pk: 301, uuid: "c_brand_new_b", zOpt: 2)
+        try fixture.insertMessage(pk: before.maxMessagePK + 1, chatUUID: "c_reused_high", isUser: true, createdTime: created)
+        try fixture.insertMessage(pk: before.maxMessagePK + 2, chatUUID: "c_brand_new_b", isUser: true, createdTime: created)
+        let driver = LiveGeminiAXDriver(chatStore: PersistentChatStore(pathProvider: { fixture.path }))
+        do {
+            _ = try driver.captureChatUUID(
+                before: before, turnStartedAt: turnStartedAt, shouldCancel: { false }, initialDeadlineSeconds: 0.001
+            )
+            XCTFail("expected maybeSent")
+        } catch let error as DriverError {
+            XCTAssertTrue(error.maybeSent)
+        }
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
+        XCTAssertFalse(driver.hasNewEligibleUserRow(before: before, minCreatedTimestamp: minCreated))
+    }
+
+    func testUnpinnedHighZOptReusedChatConflictsWithBrandNewProvisionalRow() throws {
+        for createdTime in [0.0, Date().timeIntervalSinceReferenceDate] {
+            let fixture = try makeFixture(includePrewarmPlaceholder: false)
+            defer { fixture.cleanup() }
+            try fixture.insertChat(pk: 300, uuid: "c_reused_high", zOpt: 4)
+            let reader = try ChatStoreReader(path: fixture.path)
+            let before = try reader.newChatStoreSnapshot()
+            let turnStartedAt = Date()
+            try fixture.insertChat(pk: 301, uuid: "c_brand_new_b", zOpt: 2)
+            try fixture.insertMessage(
+                pk: before.maxMessagePK + 1, chatUUID: "c_reused_high", isUser: true, createdTime: createdTime
+            )
+            try fixture.exec(
+                "UPDATE ZCHATMESSAGESTOREDMODEL SET ZENCRYPTEDPROTOBYTES=NULL WHERE ZCHATUUID='c_reused_high'"
+            )
+            try fixture.insertMessage(
+                pk: before.maxMessagePK + 2,
+                chatUUID: "c_brand_new_b",
+                isUser: true,
+                createdTime: turnStartedAt.timeIntervalSinceReferenceDate
+            )
+            let driver = LiveGeminiAXDriver(chatStore: PersistentChatStore(pathProvider: { fixture.path }))
+            do {
+                _ = try driver.captureChatUUID(
+                    before: before, turnStartedAt: turnStartedAt, shouldCancel: { false }, initialDeadlineSeconds: 0.001
+                )
+                XCTFail("expected maybeSent")
+            } catch let error as DriverError {
+                XCTAssertTrue(error.maybeSent)
+            }
+        }
+    }
+
+    func testHistoricalBackfillOnHighZOptZeroRowDoesNotBlockBrandNewBind() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        try fixture.insertChat(pk: 300, uuid: "c_reused_high", zOpt: 4)
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        let turnStartedAt = Date()
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
+        let backfill = turnStartedAt.timeIntervalSinceReferenceDate - 7_200
+        try fixture.insertChat(pk: 301, uuid: "c_brand_new_b", zOpt: 2)
+        try fixture.insertMessage(pk: before.maxMessagePK + 1, chatUUID: "c_reused_high", isUser: true, createdTime: backfill)
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 2,
+            chatUUID: "c_brand_new_b",
+            isUser: true,
+            createdTime: turnStartedAt.timeIntervalSinceReferenceDate
+        )
+        let driver = LiveGeminiAXDriver(chatStore: PersistentChatStore(pathProvider: { fixture.path }))
+        let bound = try driver.captureChatUUID(
+            before: before, turnStartedAt: turnStartedAt, shouldCancel: { true }
+        )
+        XCTAssertEqual(bound.chatUUID, "c_brand_new_b")
+        XCTAssertTrue(
+            driver.hasNewEligibleUserRow(before: before, minCreatedTimestamp: minCreated, verifiedTargetUUID: "c_brand_new_b")
+        )
+    }
+
+    func testPinnedHighZOptEmptyChatBindsDespiteConcurrentBrandNew() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: false)
+        defer { fixture.cleanup() }
+        try fixture.insertChat(pk: 300, uuid: "c_pinned_high", zOpt: 4)
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        let turnStartedAt = Date()
+        let created = turnStartedAt.timeIntervalSinceReferenceDate
+        let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: turnStartedAt)
+        let store = PersistentChatStore(pathProvider: { fixture.path })
+        let driver = LiveGeminiAXDriver(chatStore: store)
+        _ = driver.armBaseline(chatUUID: "c_pinned_high")
+        _ = try driver.prepareNewChatPress(before: before, target: "c_pinned_high", minCreated: minCreated)
+        try fixture.insertChat(pk: 301, uuid: "c_brand_b", zOpt: 2)
+        try fixture.insertMessage(pk: before.maxMessagePK + 1, chatUUID: "c_pinned_high", isUser: true, createdTime: created)
+        try fixture.insertMessage(pk: before.maxMessagePK + 2, chatUUID: "c_brand_b", isUser: true, createdTime: created)
+        let bound = try driver.captureChatUUID(
+            before: before,
+            turnStartedAt: turnStartedAt,
+            shouldCancel: { true },
+            verifiedTargetUUID: "c_pinned_high"
+        )
+        XCTAssertEqual(bound.chatUUID, "c_pinned_high")
+    }
+
+    func testPriority1PlaceholderStillBindsUnpinned() throws {
+        let fixture = try makeFixture(includePrewarmPlaceholder: true)
+        defer { fixture.cleanup() }
+        let reader = try ChatStoreReader(path: fixture.path)
+        let before = try reader.newChatStoreSnapshot()
+        XCTAssertTrue(before.emptyChatUUIDs.contains("c_prewarm_placeholder"))
+        XCTAssertTrue(before.zeroMessageChatUUIDs.contains("c_prewarm_placeholder"))
+        let turnStartedAt = Date()
+        try fixture.insertMessage(
+            pk: before.maxMessagePK + 1,
+            chatUUID: "c_prewarm_placeholder",
+            isUser: true,
+            createdTime: turnStartedAt.timeIntervalSinceReferenceDate
+        )
+        let driver = LiveGeminiAXDriver(chatStore: PersistentChatStore(pathProvider: { fixture.path }))
+        let bound = try driver.captureChatUUID(
+            before: before, turnStartedAt: turnStartedAt, shouldCancel: { true }
+        )
+        XCTAssertEqual(bound.chatUUID, "c_prewarm_placeholder")
     }
 
     func testStage1ClockIgnoresSlowSendTurnStartedAt() {
