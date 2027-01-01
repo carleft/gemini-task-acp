@@ -1888,7 +1888,8 @@ final class TimeoutDiagnosticsTests {
             target: "A",
             identity: "folder:A"
         )
-        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(observedBareMatch, expected: expectedA))
+        // P0-2: bare basename without parent path must not auto-match an absolute folder target.
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedBareMatch, expected: expectedA))
 
         let observedTrailingSlash = ToolConfirmation.parseApproval("Allow access to /tmp/A/")!
         XCTAssertTrue(ToolCardMatching.requestMatchesExpected(observedTrailingSlash, expected: expectedA))
@@ -1900,7 +1901,15 @@ final class TimeoutDiagnosticsTests {
             identity: "folder:folders"
         )
         XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedPlaceholder, expected: expectedA))
-        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(observedPlaceholder, expected: observedPlaceholder))
+        // P0-2: placeholder folder/command targets must never match via kind/title/prompt fallbacks.
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(observedPlaceholder, expected: observedPlaceholder))
+        XCTAssertFalse(ToolCardMatching.folderSecondarySheetMatches(sheetText: "Allow access to /tmp/A?", expected: observedPlaceholder))
+        let literalCommandPlaceholder = ApprovalRequest(kind: "command", title: "Run Command", target: "command", identity: "cmd:placeholder")
+        let emptyCommandTarget = ApprovalRequest(kind: "command", title: "Run Command", target: "", identity: "cmd:empty")
+        let concretePwd = ApprovalRequest(kind: "command", title: "Run Command", target: "pwd", identity: "cmd:pwd")
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(concretePwd, expected: literalCommandPlaceholder))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(concretePwd, expected: emptyCommandTarget))
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(literalCommandPlaceholder, expected: literalCommandPlaceholder))
 
         // Same dedupKey and same title with different concrete targets must fail closed.
         let cardBSameKey = makeFolderCard("/tmp/B")
@@ -1992,7 +2001,8 @@ final class TimeoutDiagnosticsTests {
 
         let parsedContainsFolder = ToolConfirmation.parseApproval("Allow access to TestFolder?")!
         XCTAssertEqual(parsedContainsFolder.target, "TestFolder")
-        XCTAssertTrue(ToolCardMatching.requestMatchesExpected(parsedContainsFolder, expected: makeFolderCard("/tmp/TestFolder")))
+        // P0-2: bare folder name without parent directory must not match absolute path.
+        XCTAssertFalse(ToolCardMatching.requestMatchesExpected(parsedContainsFolder, expected: makeFolderCard("/tmp/TestFolder")))
 
         let expectedCmd = ApprovalRequest.fromDBActionCard(
             DecodedActionCard(title: "Run Command", detailLabel: "Command", detailText: "echo alpha", actionKindCode: 2),

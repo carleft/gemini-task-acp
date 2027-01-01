@@ -32,9 +32,9 @@ enum SecureFileSupport {
             return false
         }
         let idPart = parts.dropFirst(3).joined(separator: "-")
-        guard !idPart.isEmpty, idPart.count <= 32 else { return false }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
-        return idPart.unicodeScalars.allSatisfy { allowed.contains($0) }
+        guard idPart.count == 8 else { return false }
+        let hex = CharacterSet(charactersIn: "0123456789abcdef")
+        return idPart.unicodeScalars.allSatisfy { hex.contains($0) }
     }
 
     static func openSingleLinkRegularFile(

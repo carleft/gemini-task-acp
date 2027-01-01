@@ -116,6 +116,7 @@ enum DBReplySnapshotCombiner {
         }
         let combinedTopLevelFields = topLevelFieldSet.sorted()
         let combinedUnknownTopLevelFields = ChatMessageProto.unknownTopLevelFields(from: combinedTopLevelFields)
+        let inheritedCards = Self.inheritedActionCardsWithSourceRowPK(rows: rows, latest: latest)
         return DBReplySnapshot(
             markdown: markdown,
             pk: latest.pk,
@@ -155,7 +156,8 @@ enum DBReplySnapshotCombiner {
             remyTaskComplete: latest.remyTaskComplete,
             chatUUID: latest.chatUUID,
             messageUUID: latest.messageUUID,
-            actionCards: Self.inheritedActionCards(rows: rows, latest: latest),
+            actionCards: inheritedCards.cards,
+            actionCardSourceRowPK: inheritedCards.sourceRowPK,
             followUpSuggestions: followUpSuggestions ?? latest.followUpSuggestions,
             documentArtifacts: documentArtifacts,
             webSources: webSources,
@@ -173,15 +175,15 @@ enum DBReplySnapshotCombiner {
         )
     }
 
-    private static func inheritedActionCards(
+    private static func inheritedActionCardsWithSourceRowPK(
         rows: [CachedDecodedRow],
         latest: CachedDecodedRow
-    ) -> [DecodedActionCard] {
+    ) -> (cards: [DecodedActionCard], sourceRowPK: Int64?) {
         guard let cardRowIdx = rows.lastIndex(where: { !$0.actionCards.isEmpty }) else {
-            return latest.actionCards
+            return (latest.actionCards, latest.actionCards.isEmpty ? nil : latest.pk)
         }
         if cardRowIdx == rows.count - 1 {
-            return rows[cardRowIdx].actionCards
+            return (rows[cardRowIdx].actionCards, rows[cardRowIdx].pk)
         }
         let cardRowHasF13 = rows[cardRowIdx].actionCards.contains { $0.source == .toolConsentF13 }
         let trailing = rows[(cardRowIdx + 1)...]
@@ -197,7 +199,10 @@ enum DBReplySnapshotCombiner {
                     && row.completenessLabel == "complete"
                     && row.goalStatus != .blocked)
         }
-        return progressedPastCard ? latest.actionCards : rows[cardRowIdx].actionCards
+        if progressedPastCard {
+            return (latest.actionCards, latest.actionCards.isEmpty ? nil : latest.pk)
+        }
+        return (rows[cardRowIdx].actionCards, rows[cardRowIdx].pk)
     }
 
     static func deliveryStatusCode(_ status: ChatMessageDeliveryStatus) -> Int? {

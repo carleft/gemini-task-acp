@@ -194,10 +194,11 @@ struct TurnPermissionFlow {
     ) -> TurnPermissionStepResult {
         let pollNow = Date().timeIntervalSince1970
         var skipDriverPollWait = false
+        let approvalRowPK = sample.approvalSourceRowPK ?? sample.latestRowPK
         if approvalClick.convergence?.matches(approval) != true,
            approvalClick.resumeAttemptedConvergenceIfFlicker(
             approval: approval,
-            rowPK: sample.latestRowPK,
+            rowPK: approvalRowPK,
             now: pollNow,
             sample: sample,
             locale: locale
@@ -208,7 +209,7 @@ struct TurnPermissionFlow {
                 turnId: turnId,
                 obsSeq: obsSeq,
                 event: "permission_flicker_reattached",
-                fields: "kind=\(approval.acpKind) rowPK=\(sample.latestRowPK.map(String.init) ?? "-")"
+                fields: "kind=\(approval.acpKind) rowPK=\(approvalRowPK.map(String.init) ?? "-")"
             )
         }
         if permissions.claim(approval) {
@@ -572,7 +573,7 @@ struct TurnPermissionFlow {
                     )
                     approvalClick.recordAttemptedApproval(
                         approval,
-                        rowPK: sample.latestRowPK,
+                        rowPK: sample.approvalSourceRowPK ?? sample.latestRowPK,
                         pressAttempted: true,
                         convergence: approvalClick.convergence
                     )
@@ -601,7 +602,7 @@ struct TurnPermissionFlow {
                     )
                     approvalClick.recordAttemptedApproval(
                         approval,
-                        rowPK: sample.latestRowPK,
+                        rowPK: sample.approvalSourceRowPK ?? sample.latestRowPK,
                         pressAttempted: true,
                         convergence: approvalClick.convergence
                     )
@@ -866,7 +867,7 @@ struct TurnPermissionFlow {
             )
             approvalClick.recordAttemptedApproval(
                 approval,
-                rowPK: sample.latestRowPK,
+                rowPK: sample.approvalSourceRowPK ?? sample.latestRowPK,
                 pressAttempted: true,
                 convergence: approvalClick.convergence
             )
@@ -893,7 +894,7 @@ struct TurnPermissionFlow {
             )
             approvalClick.recordAttemptedApproval(
                 approval,
-                rowPK: sample.latestRowPK,
+                rowPK: sample.approvalSourceRowPK ?? sample.latestRowPK,
                 pressAttempted: true,
                 convergence: approvalClick.convergence
             )

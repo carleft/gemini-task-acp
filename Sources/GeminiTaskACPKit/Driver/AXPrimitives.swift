@@ -506,7 +506,8 @@ enum GeminiAX {
     /// independent visible windows (e.g. `NSPanel` like `BundledMcpConsentWindow`).
     static func secondaryDialogCandidates(
         in application: AXUIElement,
-        mainWindow: AXUIElement?
+        mainWindow: AXUIElement?,
+        requireWindowOwnership: Bool = false
     ) -> [SecondaryDialogCandidate] {
         var candidates: [SecondaryDialogCandidate] = []
         if let mainWindow,
@@ -516,6 +517,13 @@ enum GeminiAX {
         let windows = axAttr(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
         for window in windows {
             if let mainWindow, axSame(window, mainWindow) { continue }
+            if requireWindowOwnership {
+                guard let mainWindow,
+                      let parent = axParent(window),
+                      axSame(parent, mainWindow) else {
+                    continue
+                }
+            }
             let identifier = axString(window, "AXIdentifier")
             if identifier == "open-panel" || identifier == sidebarSearchSheetID { continue }
             if axString(window, kAXSubroleAttribute) == "AXStandardWindow" { continue }

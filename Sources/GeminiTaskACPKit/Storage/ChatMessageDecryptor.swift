@@ -38,6 +38,8 @@ final class ChatMessageDecryptor {
         rowCache.count()
     }
 
+    static let ambiguousUserRowError = TurnDBDiagnostics.ambiguousUserRow
+
     func readLatestReply(
         chatUUID: String,
         afterIndex: Int?,
@@ -49,8 +51,39 @@ final class ChatMessageDecryptor {
         strictBackfillWithoutTurnClock: Bool = false,
         expectedStorePath: String? = nil,
         expectedStorePin: TurnStoreReadPin? = nil,
-        requiredUser: MessageMeta? = nil
+        requiredUser: MessageMeta? = nil,
+        enforceUniqueNewUser: Bool = false
     ) -> DBReplyReadResult {
+        readLatestReplyWithClaim(
+            chatUUID: chatUUID,
+            afterIndex: afterIndex,
+            excludingPK: excludingPK,
+            afterUserIndex: afterUserIndex,
+            excludingUserPK: excludingUserPK,
+            requireNewUserRow: requireNewUserRow,
+            turnStartedAt: turnStartedAt,
+            strictBackfillWithoutTurnClock: strictBackfillWithoutTurnClock,
+            expectedStorePath: expectedStorePath,
+            expectedStorePin: expectedStorePin,
+            requiredUser: requiredUser,
+            enforceUniqueNewUser: enforceUniqueNewUser
+        ).result
+    }
+
+    func readLatestReplyWithClaim(
+        chatUUID: String,
+        afterIndex: Int?,
+        excludingPK: Int64?,
+        afterUserIndex: Int? = nil,
+        excludingUserPK: Int64? = nil,
+        requireNewUserRow: Bool = false,
+        turnStartedAt: TimeInterval? = nil,
+        strictBackfillWithoutTurnClock: Bool = false,
+        expectedStorePath: String? = nil,
+        expectedStorePin: TurnStoreReadPin? = nil,
+        requiredUser: MessageMeta? = nil,
+        enforceUniqueNewUser: Bool = false
+    ) -> (result: DBReplyReadResult, claimedUser: MessageMeta?) {
         do {
             struct ReadBatch {
                 var userMetas: [MessageMeta]
@@ -71,11 +104,33 @@ final class ChatMessageDecryptor {
                             afterIndex: afterUserIndex,
                             excludingPK: excludingUserPK
                         )
-                        // A Stop decision is about exactly the user already verified
-                        // by the caller. Never substitute an earlier, fresher timestamp.
+                        // A Stop decision or pinned turn observation is about exactly the user
+                        // row already verified. Reject competing raw user rows (including rows
+                        // whose ciphertext has not landed yet).
                         if let requiredUser {
-                            guard candidates.last == requiredUser else { throw BindingError.ambiguous }
-                            userMetas = [requiredUser]
+                            let rawPKs = try reader.rawUserPKs(chatUUID: chatUUID, afterPK: excludingUserPK ?? 0)
+                            guard rawPKs.count == 1, rawPKs[0] == requiredUser.pk,
+                                  candidates.count == 1, candidates[0].pk == requiredUser.pk,
+                                  (requiredUser.messageUUID.isEmpty || candidates[0].messageUUID.isEmpty
+                                   || candidates[0].messageUUID == requiredUser.messageUUID) else {
+                                throw BindingError.ambiguous
+                            }
+                            userMetas = [candidates[0]]
+                        } else if enforceUniqueNewUser {
+                            let rawPKs = try reader.rawUserPKs(chatUUID: chatUUID, afterPK: excludingUserPK ?? 0)
+                            if rawPKs.isEmpty {
+                                return ReadBatch(userMetas: [], userRows: [:], assistantMetas: [], assistantRows: [:])
+                            }
+                            guard rawPKs.count == 1 else {
+                                throw BindingError.ambiguous
+                            }
+                            if candidates.isEmpty {
+                                return ReadBatch(userMetas: [], userRows: [:], assistantMetas: [], assistantRows: [:])
+                            }
+                            guard candidates.count == 1, candidates[0].pk == rawPKs[0] else {
+                                throw BindingError.ambiguous
+                            }
+                            userMetas = [candidates[0]]
                         } else {
                             userMetas = candidates
                         }
@@ -125,11 +180,11 @@ final class ChatMessageDecryptor {
                     )
                 }
             }) else {
-                return .hardFailure("chat store unavailable")
+                return (.hardFailure("chat store unavailable"), nil)
             }
             let generation = fetched.generation
             if chatStore.generation != generation {
-                return .transientError("chat store generation changed during read")
+                return (.transientError("chat store generation changed during read"), nil)
             }
             if let expectedStorePin,
                !expectedStorePin.accepts(
@@ -137,7 +192,7 @@ final class ChatMessageDecryptor {
                 device: fetched.device,
                 inode: fetched.inode
                ) {
-                return .hardFailure(TurnDBDiagnostics.storeIdentityMismatch)
+                return (.hardFailure(TurnDBDiagnostics.storeIdentityMismatch), nil)
             }
             rowCache.invalidateIfStoreChanged(generation: generation)
             let batch = fetched.value
@@ -152,7 +207,7 @@ final class ChatMessageDecryptor {
             var matchedUserUUID: String?
             if requireNewUserRow {
                 guard !userMetas.isEmpty else {
-                    return .noNewRow()
+                    return (.noNewRow(), nil)
                 }
                 for meta in userMetas.reversed() {
                     let decoded: CachedDecodedRow
@@ -162,7 +217,7 @@ final class ChatMessageDecryptor {
                         decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
                         rowCache.store(decoded, generation: generation)
                     } else {
-                        return .transientError("user row not yet readable")
+                        return (.transientError("user row not yet readable"), nil)
                     }
                     if Self.isStaleBackfill(
                         protoTimestamp: decoded.protoTimestamp,
@@ -176,9 +231,18 @@ final class ChatMessageDecryptor {
                     matchedUserUUID = candidateUUID.isEmpty ? nil : candidateUUID
                     break
                 }
-                guard matchedUserMeta != nil else {
-                    return .noNewRow()
+                guard let claimed = matchedUserMeta else {
+                    return (.noNewRow(), nil)
                 }
+                if let requiredUser, !requiredUser.messageUUID.isEmpty,
+                   let matchedUserUUID, matchedUserUUID != requiredUser.messageUUID {
+                    return (.hardFailure(Self.ambiguousUserRowError), nil)
+                }
+                var updated = claimed
+                if updated.messageUUID.isEmpty, let matchedUserUUID {
+                    updated.messageUUID = matchedUserUUID
+                }
+                matchedUserMeta = updated
             }
 
             let metas: [AssistantMessageMeta]
@@ -191,7 +255,7 @@ final class ChatMessageDecryptor {
                 metas = allAssistantMetas
             }
             if metas.isEmpty {
-                return .noNewRow(userRowConfirmed: matchedUserMeta != nil)
+                return (.noNewRow(userRowConfirmed: matchedUserMeta != nil), matchedUserMeta)
             }
 
             var decodedRows: [CachedDecodedRow] = []
@@ -202,7 +266,7 @@ final class ChatMessageDecryptor {
                     decoded = cached
                 } else {
                     guard let encrypted = encryptedRows[meta.pk] else {
-                        return .transientError("assistant row not yet readable")
+                        return (.transientError("assistant row not yet readable"), nil)
                     }
                     decoded = try decryptAndDecode(encrypted, chatUUID: chatUUID)
                     rowCache.store(decoded, generation: generation)
@@ -223,18 +287,20 @@ final class ChatMessageDecryptor {
                 decodedRows.append(decoded)
             }
             if decodedRows.isEmpty {
-                return .noNewRow(userRowConfirmed: matchedUserMeta != nil)
+                return (.noNewRow(userRowConfirmed: matchedUserMeta != nil), matchedUserMeta)
             }
             let combined = Self.combine(decodedRows)
             if let pin = expectedStorePin {
                 guard let (_, current) = try? chatStore.verifiedSnapshot({ _ in () }),
                       current.path == fetched.path, current.generation == generation,
                       pin.accepts(actualGeneration: current.generation, device: current.device, inode: current.inode)
-                else { return .hardFailure(TurnDBDiagnostics.storeIdentityMismatch) }
+                else { return (.hardFailure(TurnDBDiagnostics.storeIdentityMismatch), nil) }
             }
-            return .decrypted(combined)
+            return (.decrypted(combined), matchedUserMeta)
+        } catch BindingError.ambiguous {
+            return (.hardFailure(Self.ambiguousUserRowError), nil)
         } catch {
-            return classify(error)
+            return (classify(error), nil)
         }
     }
 

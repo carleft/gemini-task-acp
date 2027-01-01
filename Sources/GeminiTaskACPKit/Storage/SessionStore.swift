@@ -529,30 +529,53 @@ final class SessionStore {
     }
 
     private func acquireFileLock() -> Int32? {
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        } catch {
-            StderrLog.write("failed to create session directory \(error)")
+        let dirPath = directory.path
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(
+            dirPath,
+            enforceLeafMode0700: false,
+            createMissing: true,
+            fchmodIfNeeded: false
+        ) else {
+            StderrLog.write("failed to open session directory securely errno=\(errno)")
             return nil
         }
-        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
-        guard fd >= 0 else {
-            StderrLog.write("failed to open sessions.lock errno=\(errno)")
+        let fd = openat(
+            dirFD,
+            "sessions.lock",
+            O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+            0o600
+        )
+        if fd < 0 {
+            let err = errno
+            close(dirFD)
+            StderrLog.write("failed to open sessions.lock errno=\(err)")
             return nil
         }
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            StderrLog.write("sessions.lock is not a regular file")
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1 else {
+            StderrLog.write("sessions.lock ownership or link check failed")
             close(fd)
+            close(dirFD)
             return nil
         }
-        _ = fchmod(fd, 0o600)
+        guard fchmod(fd, 0o600) == 0 else {
+            let err = errno
+            close(fd)
+            close(dirFD)
+            StderrLog.write("failed to chmod sessions.lock errno=\(err)")
+            return nil
+        }
         while flock(fd, LOCK_EX) != 0 {
             if errno == EINTR { continue }
             StderrLog.write("failed to lock sessions.lock errno=\(errno)")
             close(fd)
+            close(dirFD)
             return nil
         }
+        close(dirFD)
         return fd
     }
 

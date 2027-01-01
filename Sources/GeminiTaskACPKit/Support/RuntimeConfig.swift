@@ -35,6 +35,13 @@ enum RuntimeConfig {
         return seconds
     }
 
+    /// Max duration to remain in `resultEvidence == .retrying` before failing the turn (bounded queue hold).
+    static func resultRetryTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
+        guard let raw = cleaned(environment["GEMINI_TASK_ACP_RESULT_RETRY_TIMEOUT"]),
+              let seconds = TimeInterval(raw), seconds > 0 else { return 90 }
+        return min(seconds, 90)
+    }
+
     /// `GEMINI_TASK_ACP_ERROR_GRACE` in seconds before a persistent observation error ends the turn.
     /// `0` fails on the first error sample; unset, negative, or invalid uses 15s.
     static func errorGrace(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {

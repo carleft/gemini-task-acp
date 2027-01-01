@@ -823,6 +823,7 @@ final class DBReplySourceTests {
         try testResultEvidenceRetryableAndRecoveryRules()
         try testMissingGeneratedImageF21ErrorVsPending()
         try testResultEvidenceTruncationAndSecretSentinel()
+        try testReadLatestReplyWithClaimRejectsCompetingUserRow()
     }
 
     func testPhase2RuntimeConfig() {
@@ -2647,6 +2648,10 @@ final class DBReplySourceTests {
             try? FileManager.default.removeItem(at: dir)
         }
 
+        func deleteRow(pk: Int64) throws {
+            try exec("DELETE FROM ZCHATMESSAGESTOREDMODEL WHERE Z_PK = \(pk);")
+        }
+
         func insertUser(
             pk: Int64,
             chatUUID: String,
@@ -4331,6 +4336,101 @@ final class DBReplySourceTests {
         XCTAssertNotNil(to.error)
         XCTAssertNil(to.approval)
         XCTAssertTrue(to.blocksFinish)
+    }
+
+    func testReadLatestReplyWithClaimRejectsCompetingUserRow() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let chat = "c_p01_claim_user"
+        let nowSec = UInt64(Date().timeIntervalSince1970)
+        // Baseline before turn A: user 1, assistant 2.
+        try fixture.insertUser(pk: 1, chatUUID: chat, index: 1, messageUUID: "u1", text: "old", timestamp: nowSec - 120)
+        try fixture.insertAssistant(pk: 2, opt: 1, chatUUID: chat, index: 2, text: "old-reply", turnPairUserUUID: "u1")
+
+        // First read with both A (pk=3) and competing B (pk=4) already present must fail ambiguous.
+        try fixture.insertUser(pk: 3, chatUUID: chat, index: 3, messageUUID: "uA", text: "prompt-A", timestamp: nowSec)
+        try fixture.insertAssistant(pk: 4, opt: 1, chatUUID: chat, index: 4, text: "reply-A", turnPairUserUUID: "uA")
+        let firstClaim = fixture.decryptor.readLatestReplyWithClaim(
+            chatUUID: chat,
+            afterIndex: 2,
+            excludingPK: 2,
+            afterUserIndex: 1,
+            excludingUserPK: 1,
+            requireNewUserRow: true,
+            turnStartedAt: Double(nowSec - 1),
+            enforceUniqueNewUser: true
+        )
+        guard case .decrypted(let snapA) = firstClaim.result,
+              let claimedA = firstClaim.claimedUser else {
+            TestLog.fail("expected unique claim of user A, got \(firstClaim.result)")
+            return
+        }
+        XCTAssertEqual(claimedA.pk, 3)
+        XCTAssertEqual(claimedA.messageUUID, "uA")
+        XCTAssertEqual(snapA.markdown, "reply-A")
+
+        // Insert competing user B with NULL ciphertext (not yet flushed): must still reject as ambiguous!
+        try fixture.insertUser(pk: 5, chatUUID: chat, index: 5, messageUUID: "uB", text: nil)
+        let withNullB = fixture.decryptor.readLatestReplyWithClaim(
+            chatUUID: chat,
+            afterIndex: 2,
+            excludingPK: 2,
+            afterUserIndex: 1,
+            excludingUserPK: 1,
+            requireNewUserRow: true,
+            turnStartedAt: Double(nowSec - 1),
+            requiredUser: claimedA,
+            enforceUniqueNewUser: true
+        )
+        guard case .hardFailure(let errNullB) = withNullB.result else {
+            TestLog.fail("expected ambiguous hardFailure when null-ciphertext user B arrives, got \(withNullB.result)")
+            return
+        }
+        XCTAssertEqual(errNullB, TurnDBDiagnostics.ambiguousUserRow)
+
+        // Replace with encrypted user B + matching assistant B: must still fail ambiguous (never leak reply-B).
+        try fixture.deleteRow(pk: 5)
+        try fixture.insertUser(pk: 6, chatUUID: chat, index: 5, messageUUID: "uB2", text: "prompt-B", timestamp: nowSec + 1)
+        try fixture.insertAssistant(pk: 7, opt: 1, chatUUID: chat, index: 6, text: "reply-B", turnPairUserUUID: "uB2")
+        let withEncB = fixture.decryptor.readLatestReplyWithClaim(
+            chatUUID: chat,
+            afterIndex: 2,
+            excludingPK: 2,
+            afterUserIndex: 1,
+            excludingUserPK: 1,
+            requireNewUserRow: true,
+            turnStartedAt: Double(nowSec - 1),
+            requiredUser: claimedA,
+            enforceUniqueNewUser: true
+        )
+        guard case .hardFailure(let errEncB) = withEncB.result else {
+            TestLog.fail("expected ambiguous hardFailure when encrypted user B arrives, got \(withEncB.result)")
+            return
+        }
+        XCTAssertEqual(errEncB, TurnDBDiagnostics.ambiguousUserRow)
+
+        // Initial unclaimed read seeing both A and B must also fail ambiguous instead of picking B.
+        let unclaimedDual = fixture.decryptor.readLatestReplyWithClaim(
+            chatUUID: chat,
+            afterIndex: 2,
+            excludingPK: 2,
+            afterUserIndex: 1,
+            excludingUserPK: 1,
+            requireNewUserRow: true,
+            turnStartedAt: Double(nowSec - 1),
+            enforceUniqueNewUser: true
+        )
+        guard case .hardFailure(let errDual) = unclaimedDual.result else {
+            TestLog.fail("expected ambiguous hardFailure on unclaimed A+B read, got \(unclaimedDual.result)")
+            return
+        }
+        XCTAssertEqual(errDual, TurnDBDiagnostics.ambiguousUserRow)
+
+        // Error grace tracker must bypass grace and refuse to Stop B on ambiguousUserRow.
+        var grace = TurnErrorGraceTracker(graceInterval: 15)
+        let eval = grace.evaluate(diagnostic: TurnDBDiagnostics.ambiguousUserRow)
+        XCTAssertTrue(eval.shouldFail)
+        XCTAssertFalse(eval.shouldStopConversation)
     }
 
     private func makeCachedRow(

@@ -45,6 +45,9 @@ struct TurnReplyState: Equatable {
     var userRowConfirmed = false
     /// Stage-2 clock: when the user row was first confirmed.
     var userRowConfirmedAt: TimeInterval?
+    /// Unique post-baseline user row claimed for this turn (P0-1: rejects competing rows).
+    var claimedUserMeta: MessageMeta? = nil
+    var claimedUserUUID: String? = nil
 }
 
 /// Pure-DB turn observation. Streaming, thoughts, waiting, and completion all
@@ -136,7 +139,7 @@ enum DBTurnCoordinator {
                    let card = snapshot.pendingActionCard {
                     resolvedApproval = ApprovalRequest.fromDBActionCard(
                         card,
-                        pk: snapshot.pk,
+                        pk: snapshot.actionCardSourceRowPK ?? snapshot.pk,
                         toolCalls: snapshot.remyToolCalls
                     )
                 }
@@ -254,10 +257,18 @@ enum DBTurnCoordinator {
             )
 
         case .hardFailure(let reason):
-            let diagnostic = reason == TurnDBDiagnostics.storeIdentityMismatch ? reason : "hard-failure"
-            let surfacedError = reason == TurnDBDiagnostics.storeIdentityMismatch
-                ? "Pinned chat store identity changed; refusing DB reply delivery"
-                : "DB reply read failed: \(reason)"
+            let diagnostic: String
+            let surfacedError: String
+            if reason == TurnDBDiagnostics.storeIdentityMismatch {
+                diagnostic = reason
+                surfacedError = "Pinned chat store identity changed; refusing DB reply delivery"
+            } else if reason == TurnDBDiagnostics.ambiguousUserRow {
+                diagnostic = reason
+                surfacedError = "Competing user message detected in Gemini DB; cannot safely attribute reply"
+            } else {
+                diagnostic = "hard-failure"
+                surfacedError = "DB reply read failed: \(reason)"
+            }
             return heldOrPending(
                 snapshot: state.lastDBSnapshot,
                 approval: approval,
@@ -277,7 +288,7 @@ enum DBTurnCoordinator {
         guard let card = snapshot.pendingActionCard else { return nil }
         return ApprovalRequest.fromDBActionCard(
             card,
-            pk: snapshot.pk,
+            pk: snapshot.actionCardSourceRowPK ?? snapshot.pk,
             toolCalls: snapshot.remyToolCalls
         )
     }
@@ -323,6 +334,7 @@ enum DBTurnCoordinator {
             hasTaskArtifacts: snapshot.hasTaskArtifacts,
             rowCount: snapshot.rowCount,
             latestRowPK: snapshot.pk,
+            approvalSourceRowPK: snapshot.actionCardSourceRowPK,
             unknownVarints: ChatMessageDecryptor.unknownVarintsSummary(snapshot.topLevelVarints),
             thoughtField21Count: snapshot.thoughtField21Count,
             remyStatusLines: snapshot.remyStatusLines,

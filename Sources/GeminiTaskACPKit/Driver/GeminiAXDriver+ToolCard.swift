@@ -349,18 +349,16 @@ enum ToolCardMatching {
     static func folderSecondarySheetMatches(sheetText: String, expected: ApprovalRequest) -> Bool {
         let normalized = GeminiUICatalog.stripUnicodeBidiFormatting(sheetText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return false }
-        if !isPlaceholderTarget(expected.target, kind: expected.kind) {
-            let parsed = ToolConfirmation.parseApproval(normalized)?.target
-            let sheetTarget = parsed ?? GeminiUICatalog.folderTarget(normalized)
-            guard let sheetTarget, !isPlaceholderTarget(sheetTarget, kind: "folder") else { return false }
-            return targetsAreCompatible(
-                requestTarget: sheetTarget,
-                requestKind: "folder",
-                expectedTarget: expected.target,
-                expectedKind: "folder"
-            )
-        }
-        return GeminiUICatalog.isFolderPrompt(normalized)
+        guard !isPlaceholderTarget(expected.target, kind: expected.kind) else { return false }
+        let parsed = ToolConfirmation.parseApproval(normalized)?.target
+        let sheetTarget = parsed ?? GeminiUICatalog.folderTarget(normalized)
+        guard let sheetTarget, !isPlaceholderTarget(sheetTarget, kind: "folder") else { return false }
+        return targetsAreCompatible(
+            requestTarget: sheetTarget,
+            requestKind: "folder",
+            expectedTarget: expected.target,
+            expectedKind: "folder"
+        )
     }
 
     private static func normalizeCardText(_ text: String) -> String {
@@ -403,23 +401,9 @@ enum ToolCardMatching {
         if isFolderKind(expectedKind) || isFolderKind(requestKind) {
             let normReq = normalizePathForComparison(requestTarget)
             let normExp = normalizePathForComparison(expectedTarget)
-            if normReq == normExp { return true }
-            let reqIsAbs = normReq.hasPrefix("/")
-            let expIsAbs = normExp.hasPrefix("/")
-            // Both absolute: require exact normalized path equality (reject /tmp/a/b vs /tmp/c/b and /tmp/A vs /tmp/B).
-            if reqIsAbs && expIsAbs {
-                return false
-            }
-            // One absolute, one bare folder name (no '/'): allow basename match when UI omits parent directories.
-            if expIsAbs && !reqIsAbs && !normReq.contains("/") {
-                let base = (normExp as NSString).lastPathComponent
-                return !base.isEmpty && base == normReq
-            }
-            if reqIsAbs && !expIsAbs && !normExp.contains("/") {
-                let base = (normReq as NSString).lastPathComponent
-                return !base.isEmpty && base == normExp
-            }
-            return false
+            guard !normReq.isEmpty, !normExp.isEmpty else { return false }
+            // Require exact normalized target equality (no basename-only match across different parents).
+            return normReq == normExp
         }
         if isCommandKind(expectedKind) || isCommandKind(requestKind) {
             return requestTarget == expectedTarget
@@ -462,16 +446,16 @@ enum ToolCardMatching {
             return kindsCompatible
         }
 
-        if !expectedTitle.isEmpty, requestTitle.contains(expectedTitle) || expectedTitle.contains(requestTitle) {
+        // P0-2: Commands and folders without a concrete, non-placeholder target must never
+        // match another card via kind/title/prompt fallbacks (e.g. literal "command" vs "pwd").
+        if isCommandKind(expected.kind) || isFolderKind(expected.kind) {
+            return false
+        }
+        guard expected.kind == request.kind else { return false }
+        if !expectedTitle.isEmpty, requestTitle == expectedTitle {
             return true
         }
-        if isFolderKind(expected.kind), ToolConfirmation.isFolderPrompt(request.title) {
-            return true
-        }
-        if isCommandKind(expected.kind), isCommandKind(request.kind) {
-            return true
-        }
-        return request.dedupKey == expected.dedupKey
+        return false
     }
 }
 
@@ -855,7 +839,7 @@ extension LiveGeminiAXDriver {
 
             let ops = ToolCardResolveOps<AXUIElement, ScrollSearch>(
                 isChatMatched: { targetUUID in
-                    self.activeChatMatchesForExport(targetUUID, in: window)
+                    self.strictChatMatchesForApproval(targetUUID, in: window)
                 },
                 invalidateSidebarCache: {
                     self.cache.clearSelectedChat(clearLastKnown: false)
@@ -880,7 +864,7 @@ extension LiveGeminiAXDriver {
                     guard let current = GeminiAX.mainWindow(in: application) else { return false }
                     self.updateCachedWindow(current)
                     window = current
-                    return self.activeChatMatchesForExport(targetUUID, in: current)
+                    return self.strictChatMatchesForApproval(targetUUID, in: current)
                 },
                 refreshWindowAfterMatch: {
                     if let current = GeminiAX.mainWindow(in: application) {
@@ -911,12 +895,17 @@ extension LiveGeminiAXDriver {
                 },
                 pressDecisionSheet: {},
                 captureSecondaryDialogSnapshot: {
-                    preClickDialogs = GeminiAX.secondaryDialogCandidates(in: application, mainWindow: window).map(\.element)
+                    preClickDialogs = GeminiAX.secondaryDialogCandidates(
+                        in: application,
+                        mainWindow: window,
+                        requireWindowOwnership: true
+                    ).map(\.element)
                     self.setPreClickDialogs(preClickDialogs, for: chatUUID ?? "")
                 },
                 pressDecisionSheetWithOutcome: {
                     self.pressDecisionSheetImpl(
                         application: application,
+                        originalWindow: window,
                         allow: allow,
                         expected: expected,
                         preClickDialogs: preClickDialogs,
@@ -928,7 +917,7 @@ extension LiveGeminiAXDriver {
                         return "chat-mismatch-before-press"
                     }
                     if let chatUUID, !chatUUID.isEmpty,
-                       !self.activeChatMatchesForExport(chatUUID, in: currentWin) {
+                       !self.strictChatMatchesForApproval(chatUUID, in: currentWin) {
                         return "chat-mismatch-before-press"
                     }
                     let snap = self.buttonSnapshot(button)
@@ -974,15 +963,30 @@ extension LiveGeminiAXDriver {
         }
     }
 
+    private func strictChatMatchesForApproval(_ chatUUID: String, in window: AXUIElement) -> Bool {
+        guard case .selected(let selectedID) = readSelectedSidebarChatUUIDForAction(in: window) else {
+            return false
+        }
+        return ChatIDNormalizer.idsMatch(selectedID, chatUUID)
+    }
+
     /// A folder Allow can open a second AXSheet. Apply the same decision when that sheet shows up.
     func pressDecisionSheet(application: AXUIElement, allow: Bool, expected: ApprovalRequest? = nil) {
         preservingFocus("pressDecisionSheet", settleMs: 40) {
-            _ = pressDecisionSheetImpl(application: application, allow: allow, expected: expected, preClickDialogs: [])
+            let mainWin = GeminiAX.mainWindow(in: application)
+            _ = pressDecisionSheetImpl(
+                application: application,
+                originalWindow: mainWin,
+                allow: allow,
+                expected: expected,
+                preClickDialogs: []
+            )
         }
     }
 
     private func pressDecisionSheetImpl(
         application: AXUIElement,
+        originalWindow: AXUIElement?,
         allow: Bool,
         expected: ApprovalRequest?,
         preClickDialogs: [AXUIElement],
@@ -991,9 +995,17 @@ extension LiveGeminiAXDriver {
         SecondaryDialogRunner.run(
             allow: allow,
             expected: expected,
-            listNewDialogs: {
-                let currentMain = GeminiAX.mainWindow(in: application)
-                let candidates = GeminiAX.secondaryDialogCandidates(in: application, mainWindow: currentMain)
+            listNewDialogs: { () -> [GeminiAX.SecondaryDialogCandidate] in
+                guard let originalWindow,
+                      let currentMain = GeminiAX.mainWindow(in: application),
+                      axSame(currentMain, originalWindow) else {
+                    return []
+                }
+                let candidates = GeminiAX.secondaryDialogCandidates(
+                    in: application,
+                    mainWindow: originalWindow,
+                    requireWindowOwnership: true
+                )
                 return candidates.filter { candidate in
                     !preClickDialogs.contains(where: { axSame($0, candidate.element) })
                 }

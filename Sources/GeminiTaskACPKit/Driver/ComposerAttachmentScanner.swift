@@ -22,6 +22,9 @@ struct ComposerAttachmentScanner {
     /// Exact hop-2 composer container `AXScrollArea` in New Task mode (`hopLevel == 3`).
     /// Only matched at `depth == 1` so nested attachment-strip scroll areas remain strictly fail-closed.
     var composerContainerScroll: AXUIElement? = nil
+    /// Expected composer `AXTextArea` element; when `composerContainerScroll` is pinned,
+    /// the downward walk must visit both the container scroll area (exactly once) and this composer.
+    var expectedComposer: AXUIElement? = nil
 
     private func attachmentChipScanFault() -> DriverError {
         DriverError(message: "Attachment chip scan incomplete", stage: .imageAttachFailed)
@@ -31,7 +34,23 @@ struct ComposerAttachmentScanner {
         guard roots.count == 1 else { throw attachmentChipScanFault() }
         var chips: [AttachmentChipSnapshot] = []
         var busy = false
-        try walkAttachmentChips(roots[0], depth: 0, maxDepth: 10, into: &chips, busy: &busy)
+        var sawContainerScroll = false
+        var sawExpectedComposer = false
+        try walkAttachmentChips(
+            roots[0],
+            depth: 0,
+            maxDepth: 10,
+            into: &chips,
+            busy: &busy,
+            sawContainerScroll: &sawContainerScroll,
+            sawExpectedComposer: &sawExpectedComposer
+        )
+        if composerContainerScroll != nil {
+            guard sawContainerScroll else { throw attachmentChipScanFault() }
+            if expectedComposer != nil {
+                guard sawExpectedComposer else { throw attachmentChipScanFault() }
+            }
+        }
         return ComposerAttachmentScanResult(chips: chips, hasBusy: busy)
     }
 
@@ -40,7 +59,10 @@ struct ComposerAttachmentScanner {
         depth: Int,
         maxDepth: Int,
         into output: inout [AttachmentChipSnapshot],
-        busy: inout Bool, inScroll: Bool = false
+        busy: inout Bool,
+        inScroll: Bool = false,
+        sawContainerScroll: inout Bool,
+        sawExpectedComposer: inout Bool
     ) throws {
         guard depth <= maxDepth else { throw attachmentChipScanFault() }
         guard case let .ok(role) = read(element, kAXRoleAttribute), !role.isEmpty
@@ -83,8 +105,16 @@ struct ComposerAttachmentScanner {
             ) {
                 output.append(AttachmentChipSnapshot(element: element, help: help, description: description))
                 for child in try children(element) {
-                    try walkAttachmentChips(child, depth: depth + 1, maxDepth: maxDepth,
-                                            into: &output, busy: &busy, inScroll: true)
+                    try walkAttachmentChips(
+                        child,
+                        depth: depth + 1,
+                        maxDepth: maxDepth,
+                        into: &output,
+                        busy: &busy,
+                        inScroll: true,
+                        sawContainerScroll: &sawContainerScroll,
+                        sawExpectedComposer: &sawExpectedComposer
+                    )
                 }
                 return
             }
@@ -92,7 +122,13 @@ struct ComposerAttachmentScanner {
             guard !inScroll else { throw attachmentChipScanFault() }
             return
         }
-        if role == "AXTextArea" || role == "AXScrollBar" { return }
+        if role == "AXTextArea" {
+            if let expectedComposer, CFEqual(element, expectedComposer) {
+                sawExpectedComposer = true
+            }
+            return
+        }
+        if role == "AXScrollBar" { return }
         if inScroll && !["AXGroup", "AXScrollArea", "AXHostingView"].contains(role) {
             throw attachmentChipScanFault()
         }
@@ -102,21 +138,50 @@ struct ComposerAttachmentScanner {
             && !inScroll
             && depth == 1
             && composerContainerScroll.map { CFEqual(element, $0) } == true
+        if isComposerContainerScroll {
+            if sawContainerScroll { throw attachmentChipScanFault() }
+            sawContainerScroll = true
+        }
         if role == "AXScrollArea", !inScroll, !isComposerContainerScroll {
             // The message timeline shares the hosting view with the composer.
-            // Only the documented content column and turn rows (directly or inside one AXGroup) identify it.
+            // Filter inert AXScrollBar siblings (throwing on role faults) before matching
+            // the documented content column and turn rows (directly or inside one AXGroup).
+            var nonBarChildren: [AXUIElement] = []
+            nonBarChildren.reserveCapacity(children.count)
+            for child in children {
+                let roleRead = read(child, kAXRoleAttribute)
+                if roleRead == .fault { throw attachmentChipScanFault() }
+                if roleRead == .ok("AXScrollBar") { continue }
+                nonBarChildren.append(child)
+            }
             let timelineChildren: [AXUIElement]
-            if children.count == 1, read(children[0], kAXRoleAttribute) == .ok("AXGroup") {
+            if nonBarChildren.count == 1, read(nonBarChildren[0], kAXRoleAttribute) == .ok("AXGroup") {
                 guard depth + 1 <= maxDepth else { throw attachmentChipScanFault() }
-                timelineChildren = try self.children(children[0])
+                var innerChildren: [AXUIElement] = []
+                for child in try self.children(nonBarChildren[0]) {
+                    let roleRead = read(child, kAXRoleAttribute)
+                    if roleRead == .fault { throw attachmentChipScanFault() }
+                    if roleRead == .ok("AXScrollBar") { continue }
+                    innerChildren.append(child)
+                }
+                timelineChildren = innerChildren
             } else {
-                timelineChildren = children
+                timelineChildren = nonBarChildren
             }
             if isDocumentedMessageTimeline(timelineChildren) { return }
         }
         let nextInScroll = inScroll || (role == "AXScrollArea" && !isComposerContainerScroll)
         for child in children {
-            try walkAttachmentChips(child, depth: depth + 1, maxDepth: maxDepth, into: &output, busy: &busy, inScroll: nextInScroll)
+            try walkAttachmentChips(
+                child,
+                depth: depth + 1,
+                maxDepth: maxDepth,
+                into: &output,
+                busy: &busy,
+                inScroll: nextInScroll,
+                sawContainerScroll: &sawContainerScroll,
+                sawExpectedComposer: &sawExpectedComposer
+            )
         }
     }
 

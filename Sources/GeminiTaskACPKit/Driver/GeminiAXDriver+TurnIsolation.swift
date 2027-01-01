@@ -68,7 +68,7 @@ extension LiveGeminiAXDriver {
             registeredAt: marker.registeredAt
         )
         return sync {
-            StopConversationCoordinator.shouldSkipAXStop(
+            StopConversationCoordinator.confirmUnsettledCleared(
                 chatUUID: trimmed,
                 chatStore: chatStore,
                 decryptor: decryptor,

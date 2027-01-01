@@ -185,14 +185,15 @@ final class ImageInputAndPromptGuardTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: attachments[0].fileURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: localFile.path))
 
-        // Sweep removes only stale input-* files.
-        let stalePath = tempDir.appendingPathComponent("input-12345678-abcdef0123456789.png")
+        // Sweep removes only stale input-* files whose content matches the filename hash.
+        let pngHash = DecodedMediaSupport.sha256Hex16(Self.pngBytes)
+        let stalePath = tempDir.appendingPathComponent("input-12345678-\(pngHash).png")
         try Self.pngBytes.write(to: stalePath)
         try FileManager.default.setAttributes(
             [.modificationDate: Date().addingTimeInterval(-7200)],
             ofItemAtPath: stalePath.path
         )
-        let freshPath = tempDir.appendingPathComponent("input-87654321-abcdef0123456789.png")
+        let freshPath = tempDir.appendingPathComponent("input-87654321-\(pngHash).png")
         try Self.pngBytes.write(to: freshPath)
         store.sweepStaleTempFiles(olderThan: 3600)
         XCTAssertFalse(FileManager.default.fileExists(atPath: stalePath.path))
@@ -928,8 +929,8 @@ final class ImageInputAndPromptGuardTests {
         let removeBtn = AXUIElementCreateApplication(7312)
         let busy = AXUIElementCreateApplication(7313)
 
-        enum Mode { case clean, withoutPin, nestedChip, nestedStray, nestedChildFault, directRemove, directBusy }
-        for mode in [Mode.clean, .withoutPin, .nestedChip, .nestedStray, .nestedChildFault, .directRemove, .directBusy] {
+        enum Mode { case clean, withoutPin, nestedChip, nestedStray, nestedChildFault, directRemove, directBusy, missingPinChild, missingExpectedComposer, duplicatePinChild }
+        for mode in [Mode.clean, .withoutPin, .nestedChip, .nestedStray, .nestedChildFault, .directRemove, .directBusy, .missingPinChild, .missingExpectedComposer, .duplicatePinChild] {
             let scanner = ComposerAttachmentScanner(
                 read: { element, attribute in
                     if attribute == kAXRoleAttribute {
@@ -955,13 +956,17 @@ final class ImageInputAndPromptGuardTests {
                 },
                 actions: { _ in ([], []) },
                 children: { element in
-                    if axSame(element, host) { return [hop2Scroll] }
-                    if axSame(element, composerScroll) { return [composerText] }
+                    if axSame(element, host) {
+                        if mode == .missingPinChild { return [] }
+                        if mode == .duplicatePinChild { return [hop2Scroll, hop2Scroll] }
+                        return [hop2Scroll]
+                    }
+                    if axSame(element, composerScroll) { return mode == .missingExpectedComposer ? [] : [composerText] }
                     if axSame(element, toggleGroup) { return [toggleAssign] }
                     if axSame(element, hop2Scroll) {
                         var items = [label, composerScroll, modelButton, toggleGroup]
                         switch mode {
-                        case .clean, .withoutPin: break
+                        case .clean, .withoutPin, .missingPinChild, .missingExpectedComposer, .duplicatePinChild: break
                         case .nestedChip, .nestedStray, .nestedChildFault: items.append(strip)
                         case .directRemove: items.append(removeBtn)
                         case .directBusy: items.append(busy)
@@ -980,7 +985,8 @@ final class ImageInputAndPromptGuardTests {
                     }
                     return []
                 },
-                composerContainerScroll: mode == .withoutPin ? nil : hop2Scroll
+                composerContainerScroll: mode == .withoutPin ? nil : hop2Scroll,
+                expectedComposer: mode == .withoutPin ? nil : composerText
             )
             switch mode {
             case .clean:
@@ -996,10 +1002,67 @@ final class ImageInputAndPromptGuardTests {
                 let result = try scanner.scan([host])
                 XCTAssertTrue(result.chips.isEmpty)
                 XCTAssertTrue(result.hasBusy)
-            case .withoutPin, .nestedStray, .nestedChildFault, .directRemove:
+            case .withoutPin, .nestedStray, .nestedChildFault, .directRemove, .missingPinChild, .missingExpectedComposer, .duplicatePinChild:
                 var threw = false
                 do { _ = try scanner.scan([host]) } catch { threw = true }
                 XCTAssertTrue(threw, "mode=\(mode) must fail closed")
+            }
+        }
+
+        // P1-3: Message timeline with inert AXScrollBar sibling (direct or wrapped AXGroup) still skips cleanly,
+        // while mixing an unknown button fails closed.
+        let timeline = AXUIElementCreateApplication(7320)
+        let tlGroup = AXUIElementCreateApplication(7321)
+        let tlRow = AXUIElementCreateApplication(7322)
+        let tlCol = AXUIElementCreateApplication(7323)
+        let tlBar = AXUIElementCreateApplication(7324)
+        enum TLMode { case directWithBar, wrappedWithBar, wrappedInnerBar, directWithBarAndStray }
+        for mode in [TLMode.directWithBar, .wrappedWithBar, .wrappedInnerBar, .directWithBarAndStray] {
+            let scanner = ComposerAttachmentScanner(
+                read: { element, attribute in
+                    if axSame(element, host) { return attribute == kAXRoleAttribute ? .ok("AXHostingView") : .missing }
+                    if axSame(element, timeline) { return attribute == kAXRoleAttribute ? .ok("AXScrollArea") : .missing }
+                    if axSame(element, tlGroup) { return attribute == kAXRoleAttribute ? .ok("AXGroup") : .missing }
+                    if axSame(element, tlBar) { return attribute == kAXRoleAttribute ? .ok("AXScrollBar") : .missing }
+                    if axSame(element, tlRow) {
+                        if attribute == kAXRoleAttribute { return .ok("AXRow") }
+                        if attribute == kAXSubroleAttribute { return .ok("AXTableRow") }
+                    }
+                    if axSame(element, tlCol) {
+                        if attribute == kAXRoleAttribute { return .ok("AXColumn") }
+                        if attribute == "AXIdentifier" { return .ok("content") }
+                    }
+                    if axSame(element, stray) {
+                        if attribute == kAXRoleAttribute { return .ok("AXButton") }
+                        if attribute == kAXDescriptionAttribute { return .ok("Unknown control") }
+                    }
+                    return .missing
+                },
+                actions: { _ in ([], []) },
+                children: { element in
+                    if axSame(element, host) { return [timeline] }
+                    if axSame(element, timeline) {
+                        switch mode {
+                        case .directWithBar: return [tlRow, tlCol, tlBar]
+                        case .wrappedWithBar: return [tlGroup, tlBar]
+                        case .wrappedInnerBar: return [tlGroup]
+                        case .directWithBarAndStray: return [tlRow, tlCol, tlBar, stray]
+                        }
+                    }
+                    if axSame(element, tlGroup) {
+                        return mode == .wrappedInnerBar ? [tlRow, tlCol, tlBar] : [tlRow, tlCol]
+                    }
+                    return []
+                }
+            )
+            if mode == .directWithBarAndStray {
+                var threw = false
+                do { _ = try scanner.scan([host]) } catch { threw = true }
+                XCTAssertTrue(threw, "mode=\(mode) must fail closed")
+            } else {
+                let res = try scanner.scan([host])
+                XCTAssertTrue(res.chips.isEmpty)
+                XCTAssertFalse(res.hasBusy)
             }
         }
     }

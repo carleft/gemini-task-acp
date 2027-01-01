@@ -33,6 +33,7 @@ final class TurnPipelineTests {
         testControlPlaneTruncatedBlocksReadyToFinish()
         testStickyConsentBlockWithRunningGoalDoesNotConverge()
         testConfirmReadMaterialChangePreventsPrematureConsentFinish()
+        testApprovalFlickerWithTrailingRowPKChangeReattachesLedger()
         testFallbackToolCallFailurePreservesIDTitleAndShowsFailureReason()
         testMixedOpenAndCompletedToolsIdempotentFinishAndTimeout()
         testHostLevelConsentSkipsPermissionRequestAndPassesThroughReply()
@@ -522,6 +523,92 @@ final class TurnPipelineTests {
         } else {
             XCTFail("expected convergence recovery end_turn")
         }
+    }
+
+    func testApprovalFlickerWithTrailingRowPKChangeReattachesLedger() {
+        let approval = ApprovalRequest(
+            kind: "command",
+            title: "Run Command",
+            target: "echo once",
+            identity: "db-action-card:p14",
+            stableIdentity: "db-action-card:p14",
+            allowLabel: "Allow once",
+            denyLabel: "Cancel"
+        )
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("p14-ledger-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let trace = TurnTrace(logDir: logDir, traceDir: logDir, env: [:])
+        let driver = ScriptPermissionDriver(approval: approval, approvalPolls: 5)
+        driver.observationApproval = approval
+        driver.resolveScript = { _ in
+            ToolCardResolveResult(ok: false, reason: "axErr=-25204", pressAttempted: true)
+        }
+        let transport = RecordingPermissionTransport()
+        let flow = TurnPermissionFlow(
+            driver: driver,
+            transport: transport,
+            turnLog: log,
+            recorder: TurnTraceRecorder(turnLog: log)
+        )
+        var permissions = PermissionGate()
+        var click = ApprovalClickCoordinator(policy: .instant)
+        let control = TurnControl()
+
+        // Poll 1: card originates from row PK 10; click returns .uncertain.
+        let s1 = TurnObservation(
+            markdown: "",
+            stopVisible: true,
+            byteSize: 10,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            origin: .assistant,
+            dbCompletion: .streaming,
+            activityBlockCount: 2,
+            latestRowPK: 10,
+            approvalSourceRowPK: 10
+        )
+        _ = flow.handleApprovalPoll(
+            approval: approval, sample: s1, sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 1,
+            turnDeadline: nil, trace: trace, control: control, permissions: &permissions, approvalClick: &click,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+
+        // Flicker: card temporarily hidden.
+        click.noteCardHidden()
+        permissions.cardHidden()
+
+        // Poll 2: card inherited from row PK 10 while aggregate latestRowPK advanced to 11.
+        // Ledger must reattach and neither re-prompt nor re-click.
+        let s2 = TurnObservation(
+            markdown: "",
+            stopVisible: true,
+            byteSize: 12,
+            approval: approval,
+            blocksFinish: true,
+            replyFromDB: true,
+            origin: .assistant,
+            dbCompletion: .streaming,
+            activityBlockCount: 2,
+            latestRowPK: 11,
+            approvalSourceRowPK: 10
+        )
+        _ = flow.handleApprovalPoll(
+            approval: approval, sample: s2, sessionId: "s", chatUUID: "c", turnId: "t", obsSeq: 2,
+            turnDeadline: nil, trace: trace, control: control, permissions: &permissions, approvalClick: &click,
+            finishClientCancel: { .stop("cancelled") },
+            finishPermissionCancel: { .stop("cancelled") },
+            failPermissionClick: { .failure($0) }
+        )
+        XCTAssertEqual(transport.permissionRequestCount, 1)
+        XCTAssertEqual(driver.resolveCallCount, 1)
+        XCTAssertEqual(click.convergence?.dedupKey, approval.dedupKey)
     }
 
     func testNormalStreamingPhases() {

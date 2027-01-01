@@ -109,7 +109,7 @@ final class TurnTraceTests {
             sessionId: "sess-perm",
             chatUUID: "c_perm",
             prompt: "perm",
-            turnId: "permturn",
+            turnId: "abcd1234",
         )
         tracer.recordTurnEnd(stopReason: "end_turn", because: "settled", sample: nil)
         let lastTrace = root.appendingPathComponent("last-trace.jsonl").path

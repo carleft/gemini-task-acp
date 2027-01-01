@@ -56,7 +56,7 @@ extension LiveGeminiAXDriver {
         let pinActive = baseline.storeGeneration != nil
             || baseline.storeDevice != 0
             || baseline.storeInode != 0
-        let result = decryptor.readLatestReply(
+        let read = decryptor.readLatestReplyWithClaim(
             chatUUID: chatUUID,
             afterIndex: baseline.dbAssistantIndex,
             excludingPK: baseline.dbAssistantPK,
@@ -66,17 +66,38 @@ extension LiveGeminiAXDriver {
             turnStartedAt: baseline.turnStartedAt,
             strictBackfillWithoutTurnClock: baseline.turnStartedAt == nil,
             expectedStorePath: baseline.storePath,
-            expectedStorePin: pinActive ? storePin : nil
+            expectedStorePin: pinActive ? storePin : nil,
+            requiredUser: state.claimedUserMeta,
+            enforceUniqueNewUser: baseline.requireNewUserRow
         )
+        let result = read.result
+        if let claimed = read.claimedUser {
+            if state.claimedUserMeta == nil {
+                state.claimedUserMeta = claimed
+                if !claimed.messageUUID.isEmpty {
+                    state.claimedUserUUID = claimed.messageUUID
+                }
+            } else if state.claimedUserMeta?.pk == claimed.pk,
+                      state.claimedUserUUID == nil,
+                      !claimed.messageUUID.isEmpty {
+                state.claimedUserMeta = claimed
+                state.claimedUserUUID = claimed.messageUUID
+            }
+        }
         let readUserRowConfirmed: Bool
         if case .noNewRow(let confirmed) = result {
             readUserRowConfirmed = confirmed
         } else {
             readUserRowConfirmed = false
         }
-        let userRowConfirmed = state.userRowConfirmed
-            || readUserRowConfirmed
-            || confirmedUserRow(chatUUID: chatUUID, baseline: baseline)
+        let userRowConfirmed: Bool
+        if case .hardFailure(let message) = result, message == ChatMessageDecryptor.ambiguousUserRowError {
+            userRowConfirmed = false
+        } else {
+            userRowConfirmed = state.userRowConfirmed
+                || readUserRowConfirmed
+                || confirmedUserRow(chatUUID: chatUUID, baseline: baseline)
+        }
         let turnStartedAtAbsolute = baseline.turnStartedAt.map {
             $0 - Date.timeIntervalBetween1970AndReferenceDate
         }

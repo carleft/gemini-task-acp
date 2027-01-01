@@ -16,6 +16,48 @@ final class P06StopTests {
         try testReplacementStoreCannotAdoptUnconfirmedSend()
         try testCommittedBaselineObservationRejectsStoreSwap()
         testBuildMarkerPinsTurnStartedAtFromBaseline()
+        testUnknownSettledClearanceVersusStopTerminal()
+    }
+
+    private func testUnknownSettledClearanceVersusStopTerminal() {
+        let user = MessageMeta(
+            pk: 12, opt: 0, isUser: true, messageIndex: 3, byteSize: 1, messageUUID: "u2", hasTaskArtifacts: false
+        )
+        let assistant = AssistantMessageMeta(
+            pk: 13, opt: 1, messageIndex: 4, byteSize: 10, messageUUID: "a2", hasTaskArtifacts: false
+        )
+        let baseline = StopTurnBaseline(userPK: 10, assistantPK: 11)
+        var snapshot = DBReplySnapshot(
+            markdown: "done",
+            pk: 13,
+            opt: 1,
+            messageIndex: 4,
+            byteSize: 10,
+            rowCount: 1,
+            hasTaskArtifacts: false,
+            activityBlockCount: 0,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 1,
+            plainBytes: 1
+        )
+        snapshot.resultEvidence = .unknown
+        snapshot.completionSignal = .complete
+        let result = DBReplyReadResult.decrypted(snapshot)
+        XCTAssertFalse(StopConversationCoordinator.isDBTerminal(
+            latestUserMeta: user,
+            latestAssistantMeta: assistant,
+            latestAssistantResult: result,
+            baseline: baseline
+        ))
+        XCTAssertTrue(StopConversationCoordinator.isDBSettledForClearance(
+            latestUserMeta: user,
+            latestAssistantMeta: assistant,
+            latestAssistantResult: result,
+            baseline: baseline
+        ))
     }
 
     private func testReplacementStoreCannotAdoptUnconfirmedSend() throws {

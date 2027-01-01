@@ -6,6 +6,9 @@ import Foundation
 final class PromptInputImageStore {
     static let shared = PromptInputImageStore()
 
+    private let identityLock = NSLock()
+    private var materializedIdentities: [String: (dev: dev_t, ino: ino_t)] = [:]
+
     static var defaultDirectory: String {
         defaultDirectory(environment: ProcessInfo.processInfo.environment)
     }
@@ -58,6 +61,7 @@ final class PromptInputImageStore {
                     let sha16 = DecodedMediaSupport.sha256Hex16(data)
                     let filename = "input-\(uuid8)-\(sha16).\(ext)"
                     try writeSecureNewFile(data: data, dirFD: dirFD, filename: filename)
+                    recordMaterializedIdentity(dirFD: dirFD, filename: filename)
                     let path = (baseDirectory as NSString).appendingPathComponent(filename)
                     created.append(
                         PromptAttachment(
@@ -92,7 +96,14 @@ final class PromptInputImageStore {
             guard let pattern else { continue }
             let range = NSRange(name.startIndex..<name.endIndex, in: name)
             guard pattern.firstMatch(in: name, range: range) != nil else { continue }
-            _ = SecureFileSupport.unlinkSingleLinkRegularFile(dirFD: dirFD, name: name)
+            let expectedIdentity = materializedIdentity(for: name)
+            guard verifyNamedTempFile(dirFD: dirFD, name: name, expectedIdentity: expectedIdentity) else {
+                continue
+            }
+            _ = SecureFileSupport.unlinkSingleLinkRegularFile(
+                dirFD: dirFD, name: name, expectedIdentity: expectedIdentity
+            )
+            forgetMaterializedIdentity(name)
         }
     }
 
@@ -132,7 +143,13 @@ final class PromptInputImageStore {
                   st.st_nlink == 1 else { continue }
             let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
             if mtime < cutoff {
-                _ = SecureFileSupport.unlinkSingleLinkRegularFile(dirFD: dirFD, name: name)
+                let identity = (st.st_dev, st.st_ino)
+                guard verifyNamedTempFile(dirFD: dirFD, name: name, expectedIdentity: identity) else {
+                    continue
+                }
+                _ = SecureFileSupport.unlinkSingleLinkRegularFile(
+                    dirFD: dirFD, name: name, expectedIdentity: identity
+                )
             }
         }
     }
@@ -149,6 +166,52 @@ final class PromptInputImageStore {
         }
         let joined = types.joined(separator: ", ")
         return "[Note: client sent currently unsupported content blocks (type: \(joined)); not passed to Gemini]"
+    }
+
+    private func recordMaterializedIdentity(dirFD: Int32, filename: String) {
+        var st = stat()
+        guard fstatat(dirFD, filename, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return }
+        identityLock.lock()
+        materializedIdentities[filename] = (st.st_dev, st.st_ino)
+        identityLock.unlock()
+    }
+
+    private func materializedIdentity(for filename: String) -> (dev: dev_t, ino: ino_t)? {
+        identityLock.lock()
+        defer { identityLock.unlock() }
+        return materializedIdentities[filename]
+    }
+
+    private func forgetMaterializedIdentity(_ filename: String) {
+        identityLock.lock()
+        materializedIdentities.removeValue(forKey: filename)
+        identityLock.unlock()
+    }
+
+    private func sha256PrefixFromFilename(_ name: String) -> String? {
+        guard let pattern = try? NSRegularExpression(pattern: "^input-[0-9a-f]{8}-([0-9a-f]{16})\\.(png|jpg|webp|gif)$") else {
+            return nil
+        }
+        let nsRange = NSRange(name.startIndex..<name.endIndex, in: name)
+        guard let match = pattern.firstMatch(in: name, range: nsRange), match.numberOfRanges >= 2,
+              let hashRange = Range(match.range(at: 1), in: name) else { return nil }
+        return String(name[hashRange])
+    }
+
+    private func verifyNamedTempFile(
+        dirFD: Int32,
+        name: String,
+        expectedIdentity: (dev: dev_t, ino: ino_t)?
+    ) -> Bool {
+        guard let expectedHash = sha256PrefixFromFilename(name) else { return false }
+        guard let (data, identity) = SecureFileSupport.readBoundedRegularFile(
+            dirFD: dirFD,
+            name: name,
+            maxBytes: DecodedMediaSupport.maxImageBytes,
+            requireSingleLink: true
+        ) else { return false }
+        if let expectedIdentity, identity != expectedIdentity { return false }
+        return DecodedMediaSupport.sha256Hex16(data) == expectedHash
     }
 
     private func openSecureBaseDirFD(createMissing: Bool) throws -> Int32 {

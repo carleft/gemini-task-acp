@@ -45,6 +45,7 @@ enum RemyGoalStatus: Equatable {
 /// Metadata-only DB observation labels surfaced to ACP isolation wiring (never includes body text).
 enum TurnDBDiagnostics {
     static let storeIdentityMismatch = "store-identity-mismatch"
+    static let ambiguousUserRow = "ambiguous-user-row"
 }
 
 /// Pinned `ChatInfo2.store` identity for a single turn read batch (P0.6§3 / R4).
@@ -128,6 +129,9 @@ struct TurnObservation: Equatable {
     var hasTaskArtifacts: Bool = false
     var rowCount: Int = 0
     var latestRowPK: Int64? = nil
+    /// Source row PK that originated `pendingActionCard` / `approval`, kept distinct from
+    /// `latestRowPK` when an incomplete trailing row inherits an older card (P1-4).
+    var approvalSourceRowPK: Int64? = nil
     /// Compact `field:value` list of top-level protobuf varints. Never includes reply text.
     var unknownVarints: String? = nil
     /// Count of thought `f21` blocks from the decrypted chat row.

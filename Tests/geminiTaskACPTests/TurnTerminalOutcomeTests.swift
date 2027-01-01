@@ -26,6 +26,8 @@ final class TurnTerminalOutcomeTests {
         try testEmitPresentedStopsAndSkipsCountersOnPartialWrite()
         try testTurnExecutorResultEvidenceAndTransportClosed()
         try testP08ReviewRegressions()
+        testStallWatchdogRetryingIgnoresBrowserWait()
+        try testTurnExecutorRetryingExhaustedWithBrowserWait()
     }
 
     func testMappingTable() {
@@ -1318,6 +1320,75 @@ final class TurnTerminalOutcomeTests {
         } else {
             XCTFail("expected .finish from screen-lock delivery closed")
         }
+    }
+
+    func testStallWatchdogRetryingIgnoresBrowserWait() {
+        var now = 0.0
+        var watchdog = TurnStallWatchdog(timeout: 5, clock: { now })
+        var row = TurnObservation(markdown: "", stopVisible: true, byteSize: 0, origin: .assistant)
+        row.resultEvidence = .retrying
+        row.browserWaitingForUser = true
+        row.waitingForInput = true
+        XCTAssertNil(watchdog.observe(row))
+        now = 6
+        XCTAssertNotNil(watchdog.observe(row))
+    }
+
+    func testTurnExecutorRetryingExhaustedWithBrowserWait() throws {
+        final class RetryingDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.001
+            let fastPollInterval: TimeInterval = 0.001
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                var sample = TurnObservation(
+                    markdown: "",
+                    stopVisible: false,
+                    byteSize: 0,
+                    replyFromDB: true,
+                    origin: .assistant,
+                    dbDiagnostic: "res=retrying",
+                    resultEvidence: .retrying
+                )
+                sample.browserWaitingForUser = true
+                sample.waitingForInput = true
+                return sample
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                .failure("skip")
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func stopSelectedConversation(chatUUID: String) -> Bool { true }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-exhaust-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let transport = RecordingTransport()
+        let sessions = SessionStore(directory: dir, environment: [:])
+        let env: [String: String] = [
+            "GEMINI_TASK_ACP_STATE_DIR": dir.path,
+            "GEMINI_TASK_ACP_LOG_DIR": dir.path,
+            "GEMINI_TASK_ACP_RESULT_RETRY_TIMEOUT": "0.05",
+        ]
+        let server = AcpSessionServer(
+            driver: RetryingDriver(),
+            sessions: sessions,
+            mock: false,
+            transport: transport,
+            environment: env
+        )
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "zed"]]])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": dir.path, "mcpServers": []]])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        let started = Date()
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": ["sessionId": sid, "prompt": [["type": "text", "text": "go"]]]])
+        let resp = transport.waitForResponse(id: 3, timeout: 4.0)
+        XCTAssertTrue(Date().timeIntervalSince(started) < 2.0)
+        let data = (resp?["error"] as? [String: Any])?["data"] as? [String: Any]
+        XCTAssertEqual(data?["reason"] as? String, "db-retry-exhausted")
     }
 
     private func terminalObs(markdown: String, completion: DBCompletionSignal) -> TurnObservation {

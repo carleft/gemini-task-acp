@@ -75,7 +75,7 @@ extension LiveGeminiAXDriver {
         }
         let scan: ComposerAttachmentScanResult
         do {
-            scan = try scanComposerAttachments(in: attachmentRoots, composerScroll: scope.composerScroll)
+            scan = try scanComposerAttachments(in: attachmentRoots, composerScroll: scope.composerScroll, expectedComposer: composer)
         } catch {
             throw DriverError(message: attachmentGuardFailureMessage(.attachmentScanIncomplete), stage: .imageAttachFailed)
         }
@@ -425,7 +425,7 @@ extension LiveGeminiAXDriver {
                axSame(scope.roots.first, attachmentRoots.first),
                (attachmentContext.pinnedComposerScroll == nil ? scope.composerScroll == nil : axSame(attachmentContext.pinnedComposerScroll, scope.composerScroll)),
                axHasAncestor(attachmentContext.composer, matching: currentContent),
-               let scan = try? self.scanComposerAttachments(in: attachmentRoots, composerScroll: scope.composerScroll) {
+               let scan = try? self.scanComposerAttachments(in: attachmentRoots, composerScroll: scope.composerScroll, expectedComposer: attachmentContext.composer) {
                 attachmentChipsDropped = InputAttachmentSendGuard.consumed(attachmentContext, scan: scan)
             }
 

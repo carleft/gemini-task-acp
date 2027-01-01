@@ -25,6 +25,9 @@ final class P0FileOwnershipRegressionTests {
         try testPromptInputCleanupNormalizedPath()
         try testPromptInputCleanupDefaultBaseWithTmpStateDir()
         try testBugreportSingleFileLogInSharedDir()
+        testTimestampedArchiveNameRequiresEightHexTurnId()
+        try testPromptInputStoreRejectsReplacedAndMismatchedStaleFiles()
+        try testSessionStoreRejectsHardlinkedLockWithoutChmodVictim()
     }
 
     private func makeTempDir(_ name: String) throws -> URL {
@@ -78,7 +81,7 @@ final class P0FileOwnershipRegressionTests {
         let legacy = "20240101-120000-000-abcd1234.log"
         try "legacy\n".write(to: turns.appendingPathComponent(legacy), atomically: true, encoding: .utf8)
         for i in 0..<35 {
-            let name = String(format: "20260102-120000-%03d-id%05d.log", i, i)
+            let name = String(format: "20260102-120000-%03d-%08x.log", i, i)
             try "a\n".write(to: turns.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
         let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG_DIR": root.path])
@@ -195,7 +198,7 @@ final class P0FileOwnershipRegressionTests {
         let turns = root.appendingPathComponent("turns")
         try FileManager.default.createDirectory(at: turns, withIntermediateDirectories: true)
         try "SECRET_TOKEN".write(to: turns.appendingPathComponent("other-app.log"), atomically: true, encoding: .utf8)
-        let stamp = "20260103-120000-000-turn01"
+        let stamp = "20260103-120000-000-00000001"
         try "ok\n".write(to: turns.appendingPathComponent("\(stamp).log"), atomically: true, encoding: .utf8)
         let outDir = root.appendingPathComponent("bundle")
         let env: [String: String] = [
@@ -356,7 +359,7 @@ final class P0FileOwnershipRegressionTests {
         let turns = root.appendingPathComponent("turns")
         try FileManager.default.createDirectory(at: turns, withIntermediateDirectories: true)
         try "LEAK".write(to: turns.appendingPathComponent("foreign.log"), atomically: true, encoding: .utf8)
-        let managed = "20260104-120000-000-only.log"
+        let managed = "20260104-120000-000-deadbeef.log"
         try "managed\n".write(to: turns.appendingPathComponent(managed), atomically: true, encoding: .utf8)
         let logPath = root.appendingPathComponent("shared-last-turn.log").path
         let outDir = root.appendingPathComponent("bundle2")
@@ -505,5 +508,60 @@ final class P0FileOwnershipRegressionTests {
         XCTAssertFalse(mediaNames.contains(DecodedMediaSupport.sha256Hex16(Data("blob0".utf8)) + ".png"))
         XCTAssertFalse(artifactNames.contains(DecodedMediaSupport.sha256Hex16(Data("blob0".utf8)) + ".txt"))
         XCTAssertTrue(mediaNames.contains(DecodedMediaSupport.sha256Hex16(Data("blob54".utf8)) + ".png"))
+    }
+
+    func testTimestampedArchiveNameRequiresEightHexTurnId() {
+        XCTAssertFalse(
+            SecureFileSupport.isTimestampedArchiveName("20260105-120000-000-family-backup.log", suffix: ".log")
+        )
+        XCTAssertTrue(
+            SecureFileSupport.isTimestampedArchiveName("20260105-120000-000-a1b2c3d4.log", suffix: ".log")
+        )
+    }
+
+    func testPromptInputStoreRejectsReplacedAndMismatchedStaleFiles() throws {
+        let base = try makeTempDir("p02-input-identity")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = PromptInputImageStore(baseDirectory: base.path)
+        let data = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let attachments = try store.materialize([.inline(data: data, mimeType: "image/png", byteCount: data.count)])
+        let path = attachments[0].fileURL.path
+        try Data("replaced".utf8).write(to: URL(fileURLWithPath: path))
+        store.cleanup(attachments)
+        XCTAssertEqual(try String(contentsOf: URL(fileURLWithPath: path), encoding: .utf8), "replaced")
+
+        let wrongHashName = "input-12345678-0000000000000000.png"
+        let wrongPath = base.appendingPathComponent(wrongHashName)
+        try data.write(to: wrongPath)
+        let old = Date().addingTimeInterval(-7200)
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: wrongPath.path)
+        store.sweepStaleTempFiles(olderThan: 3600)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wrongPath.path), "hash mismatch must block stale unlink")
+    }
+
+    func testSessionStoreRejectsHardlinkedLockWithoutChmodVictim() throws {
+        let root = try makeTempDir("p02-session-lock-hard")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let victim = root.appendingPathComponent("victim-lock.txt")
+        try "safe".write(to: victim, atomically: true, encoding: .utf8)
+        chmod(victim.path, 0o644)
+        let lockPath = root.appendingPathComponent("sessions.lock")
+        link(victim.path, lockPath.path)
+        XCTAssertEqual(mode(victim.path), 0o644)
+        let store = SessionStore(directory: root, environment: [:])
+        let now = Date().timeIntervalSince1970
+        let result = store.upsert(SessionRecord(
+            sessionId: "sess_lock",
+            chatUUID: "c_lock",
+            cwd: "/tmp",
+            model: "Neon",
+            title: "t",
+            createdAt: now,
+            updatedAt: now,
+            turnCount: 0
+        ))
+        XCTAssertEqual(result, .failed(.lockUnavailable))
+        XCTAssertEqual(mode(victim.path), 0o644)
+        XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "safe")
     }
 }

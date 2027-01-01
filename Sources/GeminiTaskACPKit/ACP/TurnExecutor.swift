@@ -319,7 +319,10 @@ final class TurnExecutor {
         imageExport.deadline = deadline
         var lastSample = TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
         let stallTimeout = RuntimeConfig.stallTimeout(environment: environment)
+        let maxResultRetryDuration = RuntimeConfig.resultRetryTimeout(environment: environment)
         var watchdog = TurnStallWatchdog(timeout: stallTimeout)
+        var retryingSince: Date?
+        var retryExhausted = false
         // Successful primary reads reset Storage's transient timer even when every
         // confirmation is busy. Keep a separate grace across unchanged primaries.
         var confirmationErrors = TurnErrorGraceTracker(
@@ -548,12 +551,20 @@ final class TurnExecutor {
                sample.dbDiagnostic != "transient-timeout",
                sample.dbDiagnostic != "hard-failure",
                sample.resultEvidence == .retrying {
+                if retryingSince == nil {
+                    retryingSince = Date()
+                } else if Date().timeIntervalSince(retryingSince!) >= maxResultRetryDuration {
+                    retryExhausted = true
+                    break
+                }
                 approvalClick.noteCardHidden()
                 permissions.cardHidden()
                 _ = observeProgress(sample, now: now)
                 if stall != nil { break }
                 driver.waitForNextPoll(timeout: pollTimeout(for: sample))
                 continue
+            } else {
+                retryingSince = nil
             }
             if sample.error != nil {
                 let errorEval = errorGraceTracker.evaluate(diagnostic: sample.dbDiagnostic)
@@ -973,6 +984,12 @@ final class TurnExecutor {
                    finalSample.dbDiagnostic != "transient-timeout",
                    finalSample.dbDiagnostic != "hard-failure",
                    finalSample.resultEvidence == .retrying {
+                    if retryingSince == nil {
+                        retryingSince = Date()
+                    } else if Date().timeIntervalSince(retryingSince!) >= maxResultRetryDuration {
+                        retryExhausted = true
+                        break
+                    }
                     _ = observeProgress(finalSample, now: Date().timeIntervalSince1970)
                     if stall != nil { break }
                     driver.waitForNextPoll(timeout: pollTimeout(for: finalSample))
@@ -1087,7 +1104,9 @@ final class TurnExecutor {
                 control: control,
                 selectedOnly: true
             )
-        let reason = stall == nil ? "timeout" : "post_assistant_stall"
+        let reason = retryExhausted
+            ? "db-retry-exhausted"
+            : (stall == nil ? "timeout" : "post_assistant_stall")
         var fields = "because=\(reason)"
         if let stall {
             fields += " window=\(Self.timeoutLabel(stall.window)) elapsed=\(Self.timeoutLabel(stall.elapsed))"
@@ -1109,14 +1128,21 @@ final class TurnExecutor {
         trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: reason)
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: reason)
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: fields)
-        var timeoutData: [String: Any]? = stall == nil ? nil : ["reason": reason]
+        var timeoutData: [String: Any]? = (stall != nil || retryExhausted) ? ["reason": reason] : nil
         timeoutData = TurnIsolationCoordinator.attachStopUnconfirmedData(
             to: timeoutData,
             evidence: control.lastStopEvidence()
         )
+        let failureMessage: String
+        if retryExhausted {
+            failureMessage = L10n.acpTurnFailed(locale: locale)
+        } else if let stall {
+            failureMessage = L10n.acpPostAssistantStall(seconds: Self.timeoutLabel(stall.window), locale: locale)
+        } else {
+            failureMessage = L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale)
+        }
         let outcome = failureAnnotator.annotate(
-            message: stall.map { L10n.acpPostAssistantStall(seconds: Self.timeoutLabel($0.window), locale: locale) }
-                ?? L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale),
+            message: failureMessage,
             errorData: timeoutData,
             plausible: true,
             reason: reason,

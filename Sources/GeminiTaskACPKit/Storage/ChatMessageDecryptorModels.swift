@@ -44,6 +44,8 @@ struct DBReplySnapshot: Equatable {
     var chatUUID: String = ""
     var messageUUID: String = ""
     var actionCards: [DecodedActionCard] = []
+    /// Source row PK that originated `actionCards` when inherited past a trailing incomplete row.
+    var actionCardSourceRowPK: Int64? = nil
     var followUpSuggestions: DecodedFollowUpSuggestions? = nil
     var documentArtifacts: [DecodedDocumentArtifact] = []
     var webSources: [DecodedWebSource] = []

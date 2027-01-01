@@ -83,6 +83,112 @@ enum StopConversationCoordinator {
             && !snapshot.hasToolConsentBlock
     }
 
+    /// Clearance for persisted `unsettledTurn` markers. Unlike `isDBTerminal`, finished rows with
+    /// `.unknown` evidence (or truncated control data showing a settled stop/complete/abort) may clear.
+    static func isDBSettledForClearance(
+        latestUserMeta: MessageMeta?,
+        latestAssistantMeta: AssistantMessageMeta?,
+        latestAssistantResult: DBReplyReadResult,
+        baseline: StopTurnBaseline? = nil
+    ) -> Bool {
+        guard let assistant = latestAssistantMeta else { return false }
+        if let baseline {
+            guard baseline.valid else { return false }
+            guard let user = latestUserMeta, user.pk > baseline.userPK else { return false }
+            guard assistant.pk > baseline.assistantPK, assistant.pk > user.pk else { return false }
+        }
+        if let user = latestUserMeta {
+            if user.messageIndex > assistant.messageIndex
+                || (user.messageIndex == assistant.messageIndex && user.pk > assistant.pk) {
+                return false
+            }
+        }
+        guard case .decrypted(let snapshot) = latestAssistantResult else { return false }
+        guard snapshot.pk == assistant.pk, snapshot.opt == assistant.opt else { return false }
+        return showsSettledFinish(snapshot)
+    }
+
+    private static func showsSettledFinish(_ snapshot: DBReplySnapshot) -> Bool {
+        let settledSignal = snapshot.resultEvidence == .failed
+            || snapshot.completionSignal == .complete
+            || snapshot.completionSignal == .stopped
+            || snapshot.wasStopped
+        guard settledSignal else { return false }
+        return snapshot.pendingActionCard == nil
+            && !snapshot.waitingForUser
+            && !snapshot.hasToolConsentBlock
+    }
+
+    /// Read-only DB check for clearing an `unsettledTurn` marker (double-read stability included).
+    static func confirmUnsettledCleared(
+        chatUUID: String,
+        chatStore: PersistentChatStore,
+        decryptor: ChatMessageDecryptor,
+        baseline: StopTurnBaseline?
+    ) -> Bool {
+        guard !chatUUID.isEmpty else { return false }
+        typealias Pair = (assistant: AssistantMessageMeta?, user: MessageMeta?)
+        func read() throws -> (value: Pair, generation: UInt64, path: String, device: UInt64, inode: UInt64)? {
+            try chatStore.withReaderWithGeneration(expectedPath: baseline?.storePath) { reader in
+                try reader.withReadSnapshot {
+                    if let baseline {
+                        let rows = try reader.userRowsMeta(chatUUID: chatUUID, afterIndex: nil, limit: 2)
+                        guard uniqueUser(rows, baseline: baseline) else { throw BindingError.ambiguous }
+                        guard try userProgressIsVerifiable(reader: reader, chatUUID: chatUUID, baseline: baseline) else {
+                            throw BindingError.ambiguous
+                        }
+                    }
+                    return (try reader.latestAssistantMeta(chatUUID: chatUUID), try reader.latestUserMeta(chatUUID: chatUUID))
+                }
+            }
+        }
+        guard let pair = try? read(),
+              matchesPinnedStore(
+                baseline: baseline,
+                generation: pair.generation,
+                path: pair.path,
+                device: pair.device,
+                inode: pair.inode
+              ) else { return false }
+        guard let user = pair.value.user else { return false }
+        let turnStarted = baseline?.effectiveTurnStartedAt()
+        let strictBackfill = baseline?.strictLegacyWithoutSendClock == true
+        let storePin = baseline.map {
+            TurnStoreReadPin(generation: $0.generation, device: $0.storeDevice, inode: $0.storeInode)
+        }
+        let result = decryptor.readLatestReply(
+            chatUUID: chatUUID,
+            afterIndex: nil,
+            excludingPK: baseline?.assistantPK,
+            afterUserIndex: nil,
+            excludingUserPK: baseline?.userPK,
+            requireNewUserRow: baseline != nil,
+            turnStartedAt: turnStarted,
+            strictBackfillWithoutTurnClock: strictBackfill,
+            expectedStorePath: pair.path,
+            expectedStorePin: storePin,
+            requiredUser: user
+        )
+        guard let fresh = try? read(), fresh.generation == pair.generation,
+              fresh.value.user == user, fresh.value.assistant == pair.value.assistant else { return false }
+        if pair.value.assistant == nil || (pair.value.assistant?.pk ?? 0) <= (baseline?.assistantPK ?? 0) {
+            return false
+        }
+        guard let assistant = pair.value.assistant, assistant.pk > user.pk,
+              assistant.messageIndex >= user.messageIndex,
+              case .decrypted(let snapshot) = result, snapshot.pk == assistant.pk,
+              snapshot.opt == assistant.opt else { return false }
+        if snapshot.controlPlaneTruncated {
+            guard showsSettledFinish(snapshot) else { return false }
+        }
+        return isDBSettledForClearance(
+            latestUserMeta: user,
+            latestAssistantMeta: assistant,
+            latestAssistantResult: result,
+            baseline: baseline
+        )
+    }
+
     static func shouldSkipAXStop(
         chatUUID: String,
         chatStore: PersistentChatStore,
