@@ -727,3 +727,37 @@ test("file mode uninstall rejects concurrent external settings edits", async (t)
   );
   assert.ok(readJson(sp).providerInstances.external);
 });
+
+const t3Rpc = require(path.join(REPO_ROOT, "packaging", "npm", "bin", "t3-rpc.js"));
+
+test("whitespace-only T3CODE_HOME is rejected at CLI parse", (t) => {
+  const home = makeTmp(t);
+  const res = runNode(UNINSTALL_SCRIPT, [], minimalEnv(home, null, { T3CODE_HOME: "   " }));
+  assert.notEqual(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stderr, /T3CODE_HOME must not be empty/);
+});
+
+test("waitForSettingsRemoved override cleanup verification", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uninstall-override-verify-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sp = path.join(dir, "settings.json");
+
+  fs.writeFileSync(sp, JSON.stringify({ providerInstances: {} }), "utf8");
+  const noOverrides = await t3Rpc.waitForSettingsRemoved(sp, "gemini");
+  assert.equal(noOverrides.overrideCleanupUnverified, false);
+
+  fs.writeFileSync(
+    sp,
+    JSON.stringify({
+      providerInstances: {},
+      projectSettingsOverrides: {
+        "/other-project": {
+          providerInstances: { gemini: { enabled: false } },
+        },
+      },
+    }),
+    "utf8",
+  );
+  const stillReferenced = await t3Rpc.waitForSettingsRemoved(sp, "gemini");
+  assert.equal(stillReferenced.overrideCleanupUnverified, true);
+});

@@ -3989,6 +3989,57 @@ test("resolveDefaultBaseDir honors injected HOME and T3CODE_HOME", () => {
     setupModule.resolveDefaultBaseDir({ HOME: home, T3CODE_HOME: "/tmp/custom-t3" }),
     "/tmp/custom-t3",
   );
+  assert.equal(setupModule.resolveDefaultBaseDir({ HOME: home, T3CODE_HOME: "   " }), "");
+});
+
+test("whitespace-only T3CODE_HOME is rejected at CLI parse", (t) => {
+  const home = makeTmp(t);
+  const res = runNode(SETUP_SCRIPT, [], minimalEnv(home, null, { T3CODE_HOME: "   " }));
+  assert.notEqual(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stderr, /--base-dir must not be empty/);
+});
+
+test("readSettingsFile refuses hardlinked settings.json", (t) => {
+  const dir = makeTmp(t);
+  const primary = path.join(dir, "settings-primary.json");
+  const settingsPath = path.join(dir, "settings.json");
+  fs.writeFileSync(primary, '{"providerInstances":{}}\n', { mode: 0o600 });
+  fs.linkSync(primary, settingsPath);
+  assert.throws(
+    () => settingsFileModule.readSettingsFile(settingsPath),
+    /refusing hardlinked settings file/,
+  );
+});
+
+test("readSettingsFile accepts paths under /tmp on macOS", (t) => {
+  if (process.platform !== "darwin") return;
+  const dir = path.join(
+    "/tmp",
+    `gemini-task-acp-p14-${process.pid}-${Date.now()}`,
+  );
+  fs.mkdirSync(dir, { recursive: true });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, "settings.json");
+  fs.writeFileSync(settingsPath, '{"providerInstances":{}}\n', { mode: 0o600 });
+  const read = settingsFileModule.readSettingsFile(settingsPath);
+  assert.equal(read.existed, true);
+});
+
+test("atomicWriteSettingsText refuses concurrent settings.json creation", (t) => {
+  const dir = makeTmp(t);
+  const settingsPath = path.join(dir, "settings.json");
+  fs.mkdirSync(dir, { recursive: true });
+  const readMeta = { existed: false, settings: {} };
+  fs.writeFileSync(settingsPath, '{"providerInstances":{"other":{}}}\n', { mode: 0o600 });
+  assert.throws(
+    () =>
+      settingsFileModule.atomicWriteSettingsText(
+        settingsPath,
+        '{"providerInstances":{}}\n',
+        readMeta,
+      ),
+    /created concurrently/,
+  );
 });
 
 test("resolveCommandPath uses injected PATH", () => {

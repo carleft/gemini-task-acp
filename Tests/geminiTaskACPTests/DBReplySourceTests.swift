@@ -2165,6 +2165,13 @@ final class DBReplySourceTests {
             XCTAssertEqual(error.description, L10n.probeDBErrorPKValue(locale: .en))
         }
 
+        switch ProbeDBCommand.parseArguments(["--chat", "--json"]) {
+        case .success:
+            TestLog.fail("--chat --json must be rejected")
+        case .failure(let error):
+            XCTAssertEqual(error.description, L10n.probeDBErrorChatID(locale: .en))
+        }
+
         XCTAssertEqual(GCChatsCommand.run(["--bogus"]), 2)
     }
 

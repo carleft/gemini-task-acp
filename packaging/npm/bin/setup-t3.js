@@ -133,7 +133,7 @@ function resolveHomeDir(env) {
 }
 
 function resolveDefaultBaseDir(env) {
-  if (typeof env.T3CODE_HOME === "string" && env.T3CODE_HOME.trim()) {
+  if (typeof env.T3CODE_HOME === "string" && env.T3CODE_HOME.length > 0) {
     return env.T3CODE_HOME.trim();
   }
   return path.join(resolveHomeDir(env), ".t3");
@@ -252,6 +252,7 @@ function resolveCommandPath(flagValue, env = process.env) {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
         env: whichEnv,
+        timeout: 5000,
       }).trim();
       if (found) return { commandPath: found, warning: null };
     } catch {}
@@ -903,7 +904,7 @@ async function execute(opts, env, addCleanup) {
 
   const portOpen = await checkPortOpen(opts.port);
   const hasWebSocket = typeof WebSocket === "function";
-  const t3 = resolveT3(opts.baseDir);
+  const t3 = resolveT3(opts.baseDir, env);
   const mode = chooseMode(opts, { portOpen, hasWebSocket, t3 });
 
   const wasEnabled = hasExisting && isPlainObject(existing) && existing.enabled === true;
@@ -1037,7 +1038,7 @@ async function execute(opts, env, addCleanup) {
   const revokeOnce = () => {
     if (revoked || !token?.revokeKey) return;
     revoked = true;
-    revokeSessions(t3.bin, token.revokeKey);
+    revokeSessions(t3.bin, token.revokeKey, { env });
   };
 
   let pendingRequest = null;
@@ -1078,7 +1079,7 @@ async function execute(opts, env, addCleanup) {
 
   let ackResult = null;
   try {
-    token = issueToken(t3.bin, AUTH_LABEL);
+    token = issueToken(t3.bin, AUTH_LABEL, env);
     const rpcToken = token.token;
     await applyRpcUpserts({
       port: opts.port,

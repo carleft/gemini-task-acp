@@ -40,6 +40,16 @@ function identitiesMatch(a, b) {
   );
 }
 
+const MACOS_SYSTEM_ROOT_SYMLINKS = new Set(["/tmp", "/var", "/etc"]);
+
+function isMacOSSystemRootSymlink(resolvedPath, st) {
+  return (
+    process.platform === "darwin" &&
+    st.isSymbolicLink() &&
+    MACOS_SYSTEM_ROOT_SYMLINKS.has(resolvedPath)
+  );
+}
+
 function assertAncestorSymlinkSafety(targetPath, maxAncestors = 6) {
   const absolute = path.resolve(targetPath);
   let cursor = path.dirname(absolute);
@@ -51,8 +61,11 @@ function assertAncestorSymlinkSafety(targetPath, maxAncestors = 6) {
       if (err && err.code === "ENOENT") return;
       throw err;
     }
+    const resolvedCursor = path.resolve(cursor);
     if (st.isSymbolicLink()) {
-      throw new Error(`refusing symlink ancestor directory: ${cursor}`);
+      if (!isMacOSSystemRootSymlink(resolvedCursor, st)) {
+        throw new Error(`refusing symlink ancestor directory: ${cursor}`);
+      }
     }
     const parent = path.dirname(cursor);
     if (parent === cursor) return;
@@ -74,6 +87,10 @@ function openReadonlyRegularFile(filePath) {
   if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
     fs.closeSync(fd);
     throw new Error(`refusing foreign-owned settings file: ${filePath}`);
+  }
+  if (st.nlink !== 1) {
+    fs.closeSync(fd);
+    throw new Error(`refusing hardlinked settings file: ${filePath}`);
   }
   if (st.size > SETTINGS_MAX_BYTES) {
     fs.closeSync(fd);
@@ -105,6 +122,9 @@ function readSettingsFile(settingsPath) {
     }
     if (typeof process.getuid === "function" && lst.uid !== process.getuid()) {
       throw new Error(`refusing foreign-owned settings file: ${settingsPath}`);
+    }
+    if (lst.nlink !== 1) {
+      throw new Error(`refusing hardlinked settings file: ${settingsPath}`);
     }
     const opened = openReadonlyRegularFile(settingsPath);
     try {
@@ -189,7 +209,27 @@ function revalidateUnchanged(settingsPath, readMeta) {
   }
 }
 
-function acquireSettingsLock(settingsDir) {
+function readExistingLockPayload(lockPath) {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(lockPath, flags);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`refusing non-regular settings lock file: ${lockPath}`);
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new Error(`refusing foreign-owned settings lock file: ${lockPath}`);
+    }
+    if (st.nlink !== 1) {
+      throw new Error(`refusing hardlinked settings lock file: ${lockPath}`);
+    }
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function acquireSettingsLock(settingsDir, staleRetry = 0) {
   const lockPath = path.join(settingsDir, LOCK_BASENAME);
   const payload = JSON.stringify({
     pid: process.pid,
@@ -218,25 +258,39 @@ function acquireSettingsLock(settingsDir) {
     };
   } catch (err) {
     if (!err || err.code !== "EEXIST") throw err;
+    let raw;
     try {
-      const st = fs.lstatSync(lockPath);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        throw new Error(`refusing non-regular settings lock file: ${lockPath}`);
+      raw = readExistingLockPayload(lockPath);
+    } catch (inspectErr) {
+      if (inspectErr instanceof Error && inspectErr.message.startsWith("refusing")) {
+        throw inspectErr;
       }
-      const raw = fs.readFileSync(lockPath, "utf8");
-      const meta = JSON.parse(raw);
-      const stale =
-        !isPlainObject(meta) ||
-        typeof meta.startedAt !== "number" ||
-        Date.now() - meta.startedAt > LOCK_STALE_MS;
-      if (stale) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {}
-        return acquireSettingsLock(settingsDir);
+      throw new Error(
+        `settings lock is held at ${lockPath}; concurrent setup/uninstall in progress`
+      );
+    }
+    let meta;
+    try {
+      meta = JSON.parse(raw);
+    } catch {
+      throw new Error(
+        `settings lock is held at ${lockPath}; concurrent setup/uninstall in progress`
+      );
+    }
+    const stale =
+      !isPlainObject(meta) ||
+      typeof meta.startedAt !== "number" ||
+      Date.now() - meta.startedAt > LOCK_STALE_MS;
+    if (stale) {
+      if (staleRetry >= 1) {
+        throw new Error(
+          `settings lock is held at ${lockPath}; concurrent setup/uninstall in progress`
+        );
       }
-    } catch (parseErr) {
-      throw new Error(`settings lock is held at ${lockPath}; concurrent setup/uninstall in progress`);
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {}
+      return acquireSettingsLock(settingsDir, staleRetry + 1);
     }
     throw new Error(`settings lock is held at ${lockPath}; concurrent setup/uninstall in progress`);
   }
@@ -332,6 +386,13 @@ function atomicWriteSettingsText(settingsPath, text, readMeta = {}) {
     if (hasExisting) {
       revalidateUnchanged(settingsPath, readMeta);
       backupPath = createSecureBackup(settingsPath, readMeta.rawText);
+    } else if (readMeta.existed === false) {
+      const concurrent = captureLiveIdentity(settingsPath);
+      if (concurrent) {
+        throw new Error(
+          `settings file ${settingsPath} was created concurrently; refusing to overwrite`
+        );
+      }
     }
 
     const tmpPath = path.join(

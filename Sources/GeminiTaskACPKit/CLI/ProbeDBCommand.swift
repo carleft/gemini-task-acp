@@ -538,7 +538,11 @@ enum ProbeDBCommand {
                 guard index + 1 < arguments.count else {
                     return .failure(ProbeDBParseError(L10n.probeDBErrorChatID(locale: locale)))
                 }
-                options.chatUUID = arguments[index + 1]
+                let chatArg = arguments[index + 1]
+                if chatArg.hasPrefix("-") {
+                    return .failure(ProbeDBParseError(L10n.probeDBErrorChatID(locale: locale)))
+                }
+                options.chatUUID = chatArg
                 index += 1
             case "--pk":
                 guard index + 1 < arguments.count else {

@@ -26,6 +26,7 @@ const SETTINGS_PERSIST_TIMEOUT_MS = 5000;
 const SETTINGS_PERSIST_POLL_MS = 250;
 const PROBE_POLL_MS = 500;
 const T3_CLI_TIMEOUT_MS = 15000;
+const WHICH_TIMEOUT_MS = 5000;
 const SESSION_ID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -109,7 +110,20 @@ function isExecutableFile(filePath) {
   }
 }
 
-function resolveT3(baseDir) {
+function resolveHomeFromEnv(env) {
+  if (env && typeof env.HOME === "string" && env.HOME.trim()) return env.HOME.trim();
+  return os.homedir();
+}
+
+function mergeCliEnv(env = process.env) {
+  return {
+    ...process.env,
+    ...env,
+    PATH: typeof env.PATH === "string" ? env.PATH : process.env.PATH || "",
+  };
+}
+
+function resolveT3(baseDir, env = process.env) {
   const stateFile = path.join(baseDir, "runtime", "service-state.json");
   try {
     const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
@@ -118,16 +132,19 @@ function resolveT3(baseDir) {
       if (isExecutableFile(bin)) return { bin, version: state.activeVersion };
     }
   } catch {}
+  const whichEnv = mergeCliEnv(env);
   try {
     const found = execFileSync("which", ["t3"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      env: whichEnv,
+      timeout: WHICH_TIMEOUT_MS,
     }).trim();
     if (found && isExecutableFile(found)) {
       return { bin: found, version: T3_CLIENT_APP_VERSION_FALLBACK };
     }
   } catch {}
-  const local = path.join(os.homedir(), ".local", "bin", "t3");
+  const local = path.join(resolveHomeFromEnv(env), ".local", "bin", "t3");
   if (isExecutableFile(local)) return { bin: local, version: T3_CLIENT_APP_VERSION_FALLBACK };
   return null;
 }
@@ -171,10 +188,13 @@ function buildWsUrl(port, t3Version) {
   );
 }
 
-function findSessionIdForLabel(t3Bin, label) {
+function findSessionIdForLabel(t3Bin, label, env = process.env) {
   let out;
   try {
-    out = execT3Cli(t3Bin, ["auth", "session", "list"], { stdio: ["ignore", "pipe", "ignore"] });
+    out = execT3Cli(t3Bin, ["auth", "session", "list"], {
+      stdio: ["ignore", "pipe", "ignore"],
+      env: mergeCliEnv(env),
+    });
   } catch {
     return null;
   }
@@ -195,7 +215,8 @@ function findSessionIdForLabel(t3Bin, label) {
   return null;
 }
 
-function issueToken(t3Bin, label) {
+function issueToken(t3Bin, label, env = process.env) {
+  const cliEnv = mergeCliEnv(env);
   const revokeLabel =
     typeof label === "string" && label.trim()
       ? `${label}:${process.pid}:${crypto.randomBytes(4).toString("hex")}`
@@ -211,7 +232,7 @@ function issueToken(t3Bin, label) {
       "--token-only",
       "--label",
       revokeLabel,
-    ]);
+    ], { env: cliEnv });
   } catch (err) {
     if (err && err.code === "T3_CLI_TIMEOUT") throw err;
     const detail = err && err.stderr ? String(err.stderr).trim() : "";
@@ -227,24 +248,28 @@ function issueToken(t3Bin, label) {
   if (!lines.length) throw new Error("t3 auth session issue produced no token");
   const token = lines[lines.length - 1];
   let sessionId = lines.find((line) => SESSION_ID_RE.test(line)) || null;
-  if (!sessionId) sessionId = findSessionIdForLabel(t3Bin, revokeLabel);
+  if (!sessionId) sessionId = findSessionIdForLabel(t3Bin, revokeLabel, env);
   const revokeKey = sessionId || revokeLabel;
   return { token, sessionId, revokeLabel, revokeKey };
 }
 
 function revokeSessions(t3Bin, revokeKey, options = {}) {
   const logPrefix = options.logPrefix || "Revoked temporary T3 auth session";
+  const cliEnv = mergeCliEnv(options.env || process.env);
   if (!revokeKey) return;
   if (SESSION_ID_RE.test(revokeKey)) {
     try {
-      execT3Cli(t3Bin, ["auth", "session", "revoke", revokeKey], { stdio: "ignore" });
+      execT3Cli(t3Bin, ["auth", "session", "revoke", revokeKey], { stdio: "ignore", env: cliEnv });
       console.log(`${logPrefix} ${revokeKey}`);
     } catch {}
     return;
   }
   let out;
   try {
-    out = execT3Cli(t3Bin, ["auth", "session", "list"], { stdio: ["ignore", "pipe", "ignore"] });
+    out = execT3Cli(t3Bin, ["auth", "session", "list"], {
+      stdio: ["ignore", "pipe", "ignore"],
+      env: cliEnv,
+    });
   } catch {
     return;
   }
@@ -257,7 +282,7 @@ function revokeSessions(t3Bin, revokeKey, options = {}) {
     }
     if (sessionId && line.includes("client:") && line.includes(revokeKey)) {
       try {
-        execT3Cli(t3Bin, ["auth", "session", "revoke", sessionId], { stdio: "ignore" });
+        execT3Cli(t3Bin, ["auth", "session", "revoke", sessionId], { stdio: "ignore", env: cliEnv });
         console.log(`${logPrefix} ${sessionId}`);
       } catch {}
       sessionId = null;
@@ -538,11 +563,9 @@ async function waitForSettings(settingsPath, instanceId, expectedCommandPath) {
   );
 }
 
-function projectOverridesStillReference(settings, instanceId, projectKeys) {
-  if (!Array.isArray(projectKeys) || projectKeys.length === 0) return false;
+function projectOverridesStillReferenceInstance(settings, instanceId) {
   if (!isPlainObject(settings.projectSettingsOverrides)) return false;
-  for (const key of projectKeys) {
-    const override = settings.projectSettingsOverrides[key];
+  for (const override of Object.values(settings.projectSettingsOverrides)) {
     if (
       isPlainObject(override) &&
       isPlainObject(override.providerInstances) &&
@@ -555,7 +578,6 @@ function projectOverridesStillReference(settings, instanceId, projectKeys) {
 }
 
 async function waitForSettingsRemoved(settingsPath, instanceId, options = {}) {
-  const expectedOverrideCleanup = options.expectedOverrideCleanup || [];
   const deadline = Date.now() + SETTINGS_PERSIST_TIMEOUT_MS;
   while (Date.now() < deadline) {
     let raw;
@@ -575,15 +597,13 @@ async function waitForSettingsRemoved(settingsPath, instanceId, options = {}) {
           isPlainObject(parsed.providerInstances) &&
           Object.prototype.hasOwnProperty.call(parsed.providerInstances, instanceId);
         if (!hasInstance) {
-          if (expectedOverrideCleanup.length === 0) {
-            return { removed: true, overrideCleanupUnverified: true };
+          let overrideCleanupUnverified = false;
+          try {
+            overrideCleanupUnverified = projectOverridesStillReferenceInstance(parsed, instanceId);
+          } catch {
+            overrideCleanupUnverified = true;
           }
-          const stillReferenced = projectOverridesStillReference(
-            parsed,
-            instanceId,
-            expectedOverrideCleanup
-          );
-          return { removed: true, overrideCleanupUnverified: stillReferenced };
+          return { removed: true, overrideCleanupUnverified };
         }
       }
     } catch {}

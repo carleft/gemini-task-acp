@@ -74,7 +74,7 @@ function resolveHomeDir(env) {
 }
 
 function resolveDefaultBaseDir(env) {
-  if (typeof env.T3CODE_HOME === "string" && env.T3CODE_HOME.trim()) {
+  if (typeof env.T3CODE_HOME === "string" && env.T3CODE_HOME.length > 0) {
     return env.T3CODE_HOME.trim();
   }
   return path.join(resolveHomeDir(env), ".t3");
@@ -194,7 +194,7 @@ function printPreservedNote() {
   console.log("  - existing chats");
 }
 
-async function execute(opts, addCleanup) {
+async function execute(opts, env, addCleanup) {
   const settingsPath = path.join(opts.baseDir, "userdata", "settings.json");
   const read = readSettingsFile(settingsPath);
   const settings = read.settings;
@@ -240,7 +240,7 @@ async function execute(opts, addCleanup) {
   const overrideKeys = findMatchingProjectOverrides(settings, opts.instanceId);
   const portOpen = await checkPortOpen(opts.port);
   const hasWebSocket = typeof WebSocket === "function";
-  const t3 = resolveT3(opts.baseDir);
+  const t3 = resolveT3(opts.baseDir, env);
   const mode = chooseMode(opts, { portOpen, hasWebSocket, t3 });
 
   if (opts.dryRun) {
@@ -280,7 +280,7 @@ async function execute(opts, addCleanup) {
   const revokeOnce = () => {
     if (revoked || !token?.revokeKey) return;
     revoked = true;
-    revokeSessions(t3.bin, token.revokeKey);
+    revokeSessions(t3.bin, token.revokeKey, { env });
   };
   const removeRpcCleanup = addCleanup(() => {
     closeActiveWebSocket();
@@ -288,7 +288,7 @@ async function execute(opts, addCleanup) {
   });
 
   try {
-    token = issueToken(t3.bin, AUTH_LABEL);
+    token = issueToken(t3.bin, AUTH_LABEL, env);
     await applyRpcRemove({
       port: opts.port,
       token: token.token,
@@ -345,7 +345,7 @@ async function runUninstallT3(argv = process.argv.slice(2), env = process.env, l
   };
   process.once("SIGINT", onSigint);
   try {
-    return await execute(opts, addCleanup);
+    return await execute(opts, env, addCleanup);
   } catch (err) {
     console.error(`error: ${err && err.message ? err.message : String(err)}`);
     return 1;

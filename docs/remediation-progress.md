@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前状态：P0.1–P0.8 已全部完成并通过 P0 跨批次总审；已完成 CI 与实机 T1–T6 回归修复，待提交复审并推送 PR（进入 P1.1 前继续等待确认）。** 整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` 的 `0a46743`）。下方历史交接仅反映当时状态。
+**当前状态：P0.1–P0.8 已通过 PR #62（`35e5b75`）合入 `main`；P1.1–P1.4 已在分支 `fix/p1-remediation` 完成实施与审查修复，待终验（`make restart`、`bash scripts/ci.sh`）并等待确认推送/提 PR 或进入 P2。** 下方历史交接仅反映当时状态。
 
 ## 接手说明
 
@@ -26,10 +26,10 @@
 | P0.6 | 发送、取消与停止 | L8.4–5 | 已完成（Pro 第四轮复核通过） |
 | P0.7 | 附件与剪贴板 | L8.4–6 | 已完成（Pro 第五轮复核通过：0 P0 / 0 P1 / 3 P2） |
 | P0.8 | 失败与部分结果 | L8.2–5 | 已完成（Pro 终验通过：0 P0 / 0 P1 / 0 P2） |
-| P1.1 | 恢复与交付 | L5、L8.3–5 | 待开始 |
-| P1.2 | 输入输出保真 | L8.2–6 | 待开始 |
-| P1.3 | 配置与资源 | L8.2、L8.4–5、L8.9 | 待开始 |
-| P1.4 | 安装与发布可靠性 | L8.7–8 | 待开始 |
+| P1.1 | 恢复与交付 | L5、L8.3–5 | 已完成（`987d3cc`，含 `Backup can’t be completed` 修复；Opus 复审后关闭剩余 P1，待实机验证） |
+| P1.2 | 输入输出保真 | L8.2–6 | 已完成（`d7d6cb9`；Neon 复审后关闭 `P1-5`/`P1-8`） |
+| P1.3 | 配置与资源 | L8.2、L8.4–5、L8.9 | 已完成（`212ed59`、`bb48b90`；Neon 审查的 1 P0 / 4 P1 / 4 P2 已修复） |
+| P1.4 | 安装与发布可靠性 | L8.7–8 | 已完成（`83955fa` + 本提交；Neon 审查的 3 P1 / 3 P2 已修复） |
 | P2.1 | 合并重复判断，拆分编排职责 | L8.4–6、L8.9 | 待开始 |
 | P2.2 | 客户端分层与失效路径清理 | L8.6、L8.9 | 待开始 |
 | P2.3 | 复用测试夹具，缩短等待 | L8.8–9 | 待开始 |
@@ -48,6 +48,13 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **P1.1–P1.4 实施与审查收口 · 2027-01-02**　在 `main`（`35e5b75`，已合入 PR #62；PR #61 已说明并关闭）上切出 `fix/p1-remediation` 分支，按批完成 P1：
+  - **P1.1（`987d3cc`，含并行会话的 `Backup can’t be completed` 修复）**：原子 `PendingTurnIsolationStore` sidecar（`flock`、排序 SHA-256 摘要、`fstatat`+`renameat` 无 `unlink` 替换、空清理校验、启动/准入重放与解除）、显式 `recover-turn` CAS CLI、`TurnEngine.markFailed` 抑制陈旧富输出、决策 §14 看门狗暂停计时（含阻塞 `session/request_permission` 期间暂停）、决策 §18 结果矩阵（区分用户取消与 `permission-deadline`）、stdin EOF 有界等待且 `onOutputClosed` 不自等、`JsonRpcTransport` `EINTR`/64 MiB/缺 `method` 加固、`session/set_mode` 初始化守卫。经 Opus 5.6 High 两轮审查（首审 2 P0 / 7 P1 → 复审 0 P0 / 1 P1），剩余 P1 及 `run_stall_recovery` mock 已全部修复，44/44 单测与 mock 通过，固定签名 `make restart` 成功（5157ms）。
+  - **P1.2（`d7d6cb9`）**：`T3CodeAdapter` 前置/后置未知段落与 `runtime_info` 保真及前向 `</user_request>` 歧义拒压、`ClientAdapter` 弱推断会话级隔离（不改进程全局）与注入环境透传、决策 §19（`>= 5` 完整短前缀提升、持久化修订提示与尾锚前实质改写检测、思考步骤顺序与历史一致）、`DecodedArtifactMerger` 同名完整文档分离与去围栏惩罚、`DecodedToolCallMerger` 边界化分类与截断透传、运行时 `GEMINI_TASK_ACP_STATE_DIR` 与活跃回合防淘汰、`BaseTurnPresenter`/`T3CodeTurnPresenter` 重复标题思考/未交付图片/代码围栏/统一 URL 转义、`AcpCodec` `resource` 保留 text/URI 并上报未处理 blob。经 Opus 首审与 Neon 复审（7/9 P1 关闭），剩余 `P1-5`/`P1-8` 已修复，45/45 单测与 mock 通过。
+  - **P1.3（`212ed59`、`bb48b90`）**：统一配置来源/无效输入/生效值解析、`UserConfig` 64 KiB 写前校验、`BoundedTime` 覆盖超时与时间戳边界（修复小数 `Date()` 与 `Double(Int.max)`）、`TurnLog` 跨实例/跨进程 `last-turn.log` `(st_dev, st_ino)` 隔离、`AXProcessLock` 锁后截止/取消复核、`PathCanonicalizer` 严格 `.ambiguous` 并接入调用点、`GCChatsCommand` 注册表五态分类、`SessionStore` 全链路 `SecureFileSupport` 与 `mtime` 指纹/加载状态修复。经 Neon 审查（1 P0 / 4 P1 / 4 P2），已全部修复，46/46 单测与 mock 通过。
+  - **P1.4（`83955fa` + 本提交）**：共享 `packaging/npm/bin/settings-file.js`（并入 `render-packaging.py` 校验）实现读写 hash/stat 并发冲突检测、硬链接与 macOS 系统软链边界处理、有界锁重试、`0600` 备份、目录 `fsync` 与回滚；`t3-rpc.js`/`setup-t3.js`/`uninstall-t3.js`/`restart-gemini-task-acp.mjs` 实现探针归属诚实报告、精确 session ID 撤销、`execFileSync` 超时、注入 `env` 透传、纯空格 `T3CODE_HOME` 拒错与 `projectSettingsOverrides` 清理检查；Swift CLI 统一先验参后初始化（`--mock --acp`、`probe-db --help`/`--pk`/`--chat`、`gc-chats`）。经 Neon 审查（0 P0 / 3 P1 / 3 P2），已全部修复（46/46 Swift 单测 + 88/88 Node 测试通过）。
+  - **验证与局限**：本批最终提交待跑 `make restart` 与 `bash scripts/ci.sh`；`P1.1`–`P1.4` 的最终修复批未再开第 3 轮独立复审；P1 变更均未复跑真实 `Gemini.app` Live E2E。
 
 - **CI 与实机 T1–T6 首轮验证修复 · 2027-01-01**　① `bash scripts/ci.sh` 捕获 `SetupConfigAndDoctorTests` 在 `/private/var/...` 下受 Foundation `deletingLastPathComponent()` 剥离 `/private` 影响（4 项断言失败），已改用 `PathCanonicalizer.canonical(_:)` 修复并提交 `09e23d8`，`bash scripts/ci.sh` 全量通过（43/43 套件、打包自检、78/78 Node 测试、离线 npm 安装校验）。② 实机 `scripts/test_acp_live.py --cases all` 首轮 0/6 在发送前失败于 `-32603 Attachment chip scan incomplete`；根因为 `Gemini.app` `1.159.5.1849` New Task 树 `hop3 AXHostingView → hop2 AXScrollArea` 被 `ComposerAttachmentScanner` 误判为附件条（`inScroll=true`）。已由 `composerAttachmentScanTarget` 在 `hopLevel == 3` 时精确绑定 `hop2` 为 `composerContainerScroll`（限定 `depth == 1` 且 `CFEqual` 匹配），并固定到 `SubmitInputAttachmentContext.pinnedComposerScroll` 复核；嵌套附件条、`Remove`、`AXBusyIndicator` 与读故障仍严格 fail-closed，补充 `testNewChatScrollContainerAllowsOrdinaryControlsAndFailsClosedOnNestedStrip`。③ 实机 T6 连续 3 次返回 `STOP_UNCONFIRMED`（诊断日志确认 `axPressed=1 state=active elapsedMs=3447 budgetMs=3000`，且 `probe-db` 核实对话已落盘为 `wasStopped=true / abortReason=user_stopped / completionSignal=stopped`）；已将 `confirmBudget` 由 `3.0s` 调整为 `min(8.0, RuntimeConfig.axLockTimeout())`（不持 `ax-ui.lock`，超时仍严格隔离）并保留无正文 `stop_turn` 元数据日志。修复后实机结果：T1 PASS、T2 重跑 PASS（首轮 `1089==1089` exact match，模型多输出 1 个围栏）、T3 PASS、T4 PASS、T5 PASS、T6 PASS（`confirmedTerminal` 430ms）。未实机专项覆盖：真实授权卡与二次弹窗、真实删除弹窗、折叠侧栏展开、附件图片输入与并发剪贴板、真实宿主断连。
 
