@@ -37,7 +37,7 @@ final class ToolCallImageTests {
         try testTurnExecutorMaterializesURLOnlyImageForT3AndGeneric()
         try testTurnExecutorFallsBackToMarkdownURLWhenExportMisses()
         try testTurnExecutorPassesExcludedCardIdentifiersAcrossImages()
-        testShouldRestorePasteboardDecisionMatrix()
+        testInputClipboardOwnership()
         testDisambiguateCardIdentifierKeepsStableRawIDs()
         testWithMaterializedDataPrefersExportedDimensions()
         testNormalizedFromTIFFRepresentationsFallbacks()
@@ -48,28 +48,24 @@ final class ToolCallImageTests {
         try testOutOfOrderMultiImageCompletionKeepsItemIndex()
         try testDistinctImagesEmitWhenBytesDiffer()
         try testContentHashDedupDropsDuplicateImageContent()
-        try testMidTurnAXMissRetriesOnCompleteAndMaterializes()
+        try testPossibleCopyNeverRepressesOnComplete()
         try testMidTurnAXMissFallsBackOnceAtFinish()
         try testMidTurnAXMissCancelledEmitsNoImages()
-        testMergeImagesPrefersGenerationBlockAndKeepsAlt()
+        testMergeImagesRespectsStructuralIdentity()
         try testSlotShortKeysStayUntruncatedAndPresenterEmitsImageKey()
-        testCrossPollSameURLEmitsOnlyOnceInEngine()
+        testUnscopedURLDoesNotSuppressVerifiedSlot()
         try testRepeatedF19TreesGetDistinctBlockOrdinals()
-        try testMidTurnAXMissDeferredAndRetryLogTokens()
+        try testSharedURLSlotsAndRecoveredAddress()
+        try testRowCacheRefreshesIncompleteInlineImageAcrossOptUpdates()
+        try testDeferredFallbackReportsAttemptOnce()
         try testTerminalFailureFlushesDeferredImageOnce()
         testT3DuplicateImageDropDoesNotMarkAnswerStarted()
-        testPureBackgroundCopyWaitsFullDeadlineForSlowFirstTimeRPC()
-        testPureBackgroundCopyRetriesFailedActionOnceInPureBackground()
-        testPureBackgroundCopyGivesUpAtDeadlineWithoutExtraPerform()
-        testPureBackgroundCopyCancelsBeforePerformAndDuringPoll()
-        try testImageExportSourceKeepsPureBackgroundCopyPath()
+        testSelectCardByDBAddressRejectsConversationIndexFallback()
+        try testImageExportSourceDisablesUnverifiedClipboardCopy()
         try testImageExportSourceDropsFrameAndFuzzyGuesses()
         testSelectCardByDBAddressFailsOnConversationIndexMismatch()
         testCopyResponseLabelsRecognizeChineseAndIdentifier()
         testDisambiguateCardIdentifierAcrossRows()
-        testPureBackgroundCopySkipsSecondPerformWhenFirstFailsButPasteboardAlreadyHasImage()
-        testPureBackgroundCopyCancelsDuringRetrySleepWithoutSecondPerform()
-        testPureBackgroundCopyNeverRetriesWhenFirstPerformSucceeds()
         testMergeToolCallsPreservesDistinctCallIDsWithSharedExecutionID()
         testTurnEngineDistinctToolCallsWithSharedExecutionID()
         testToolCallProvisionalUpgradeThenSiblingWithSharedExecutionID()
@@ -163,8 +159,39 @@ final class ToolCallImageTests {
             minConversationImageIndex: 0
         )
         XCTAssertEqual(picked?.card.identifier, "tab_stop_rich_image_card_1")
-        XCTAssertTrue(picked?.selection == "db_row" || picked?.selection == "db_conv_idx")
+        XCTAssertEqual(picked?.selection, "db_row")
         XCTAssertFalse(picked?.card.identifier == "tab_stop_rich_image_card_0")
+    }
+
+    func testSelectCardByDBAddressRejectsConversationIndexFallback() {
+        let card0 = ImageExportSupport.ImageCardCandidate(
+            identifier: "tab_stop_rich_image_card_0",
+            description: "only card",
+            parentHeader: "turn1",
+            frame: nil,
+            hasCopyImageAction: true,
+            conversationIndex: 0
+        )
+        let address = DBImageAddress(
+            chatUUID: "c_img",
+            messagePK: 20,
+            messageUUID: "m20",
+            messageIndex: 2,
+            assistantTurnOrdinal: 1,
+            totalAssistantTurnsInChat: 2,
+            imageIndexInMessage: 0,
+            messageImageCount: 1,
+            conversationImageIndex: 0,
+            totalConversationImages: 1
+        )
+        XCTAssertNil(
+            ImageExportSupport.selectCardByDBAddress(
+                address: address,
+                assistantRows: [ImageExportSupport.AssistantImageRow(cards: [card0])],
+                allCardsInChat: [card0],
+                minConversationImageIndex: 0
+            )
+        )
     }
 
     func testSelectCardByDBAddressFailsClosedWhenAXCardsLag() {
@@ -336,6 +363,20 @@ final class ToolCallImageTests {
         )
         XCTAssertEqual(decryptor.conversationImageCount(chatUUID: chatUUID, upToInclusivePK: nil), 4)
         XCTAssertEqual(decryptor.conversationImageCount(chatUUID: chatUUID, upToInclusivePK: 50), 1)
+        XCTAssertNil(decryptor.conversationImageCount(chatUUID: chatUUID, upToInclusivePK: 49))
+        func address(_ slot: String, after pk: Int64, pin: TurnStoreReadPin? = nil) -> DBImageAddress? {
+            decryptor.computeImageAddress(
+                chatUUID: chatUUID, messagePK: 55, imageSlotKey: slot,
+                expectedStorePin: pin, afterAssistantPK: pk
+            )
+        }
+        let slot = "slot:pk55:f19.f21:0:1"
+        XCTAssertEqual(address(slot, after: 50)?.conversationImageIndex, 2)
+        XCTAssertNil(address(slot, after: 49))
+        XCTAssertNil(address(slot, after: 55))
+        XCTAssertNil(address("f19.f21:0:1", after: 50))
+        XCTAssertNil(address("slot:pk60:f19.f21:0:1", after: 50))
+        XCTAssertNil(address(slot, after: 50, pin: TurnStoreReadPin(generation: .max, device: 1, inode: 1)))
 
         guard let first = decryptor.computeImageAddress(
             chatUUID: chatUUID,
@@ -484,20 +525,62 @@ final class ToolCallImageTests {
         XCTAssertFalse(result.log.contains(secretURL), result.log)
     }
 
-    func testShouldRestorePasteboardDecisionMatrix() {
-        let complete = ImageExportSupport.PasteboardSnapshot(
-            items: [[NSPasteboard.PasteboardType.string: Data("a".utf8)]],
-            isComplete: true
-        )
-        let incomplete = ImageExportSupport.PasteboardSnapshot(items: [], isComplete: false)
-        XCTAssertTrue(ImageExportSupport.shouldRestorePasteboard(
-            snapshot: complete, mutatedByCopyChangeCount: 5, currentChangeCount: 5))
-        XCTAssertFalse(ImageExportSupport.shouldRestorePasteboard(
-            snapshot: incomplete, mutatedByCopyChangeCount: 5, currentChangeCount: 5))
-        XCTAssertFalse(ImageExportSupport.shouldRestorePasteboard(
-            snapshot: complete, mutatedByCopyChangeCount: nil, currentChangeCount: 5))
-        XCTAssertFalse(ImageExportSupport.shouldRestorePasteboard(
-            snapshot: complete, mutatedByCopyChangeCount: 5, currentChangeCount: 6))
+    func testInputClipboardOwnership() {
+        typealias Snapshot = InputClipboard.Snapshot
+        let original = Snapshot(items: [[.string: Data("saved".utf8)]], isComplete: true)
+        let foreign = Snapshot(items: [[.png: Self.tinyPNG()]], isComplete: true)
+        let empty = Snapshot(items: [], isComplete: true)
+        let url = URL(fileURLWithPath: "/tmp/example.png")
+        enum Change: CaseIterable { case none, unchanged, extraItem, jump, incomplete, duringRead, afterClear, failedWrite, afterWrite, beforeRestore, duringRestore }
+        for change in Change.allCases {
+            var current = original
+            var generation = 10
+            var clears = 0
+            var writes = 0
+            let clip = InputClipboard(.init(count: { generation }, read: {
+                if change == .duringRead { generation += 1 }
+                if change == .incomplete { return Snapshot(items: [], isComplete: false) }
+                return current
+            }, clear: {
+                clears += 1
+                generation += 1
+                let cleared = generation
+                current = empty
+                if change == .afterClear || (change == .duringRestore && clears == 2) {
+                    generation += 1
+                    current = foreign
+                }
+                return cleared
+            }, write: { snapshot, expected in
+                XCTAssertEqual(expected, generation)
+                writes += 1
+                if change == .failedWrite && writes == 1 { return false }
+                if change != .unchanged { generation += change == .jump ? 2 : 1 }
+                current = change == .afterWrite ? foreign : snapshot
+                if change == .extraItem { current.items += foreign.items }
+                return true
+            }))
+            if change == .duringRead || change == .incomplete {
+                XCTAssertNil(clip)
+                XCTAssertEqual(clears, 0)
+                continue
+            }
+            guard let clip else { XCTFail("expected valid snapshot"); continue }
+            let staged = clip.stage(url)
+            XCTAssertEqual(staged, [.none, .unchanged, .beforeRestore, .duringRestore].contains(change))
+            if change == .beforeRestore { generation += 1; current = foreign }
+            let beforeRestore = current
+            let restored = clip.restore()
+            if change == .none || change == .unchanged || change == .failedWrite {
+                XCTAssertEqual(restored, generation)
+                XCTAssertEqual(current, original)
+            } else {
+                XCTAssertNil(restored)
+                XCTAssertEqual(current, change == .duringRestore ? foreign : beforeRestore)
+                XCTAssertEqual(writes, change == .afterClear ? 0 : 1)
+            }
+            XCTAssertNil(clip.restore())
+        }
     }
 
     func testDisambiguateCardIdentifierKeepsStableRawIDs() {
@@ -653,6 +736,7 @@ final class ToolCallImageTests {
         let result = try runImageTurn(root: root, prompt: "draw-two", driver: driver, t3: true)
         XCTAssertTrue(result.finished, result.log)
         XCTAssertEqual(driver.exportCalls.count, 2)
+        guard driver.exportCalls.count == 2 else { return }
         XCTAssertTrue(driver.exportCalls[0].excluded.isEmpty)
         XCTAssertEqual(driver.exportCalls[1].excluded, ["tab_stop_rich_image_card_0"])
         XCTAssertEqual(driver.exportCalls[1].cardReturned, "tab_stop_rich_image_card_1")
@@ -2382,7 +2466,7 @@ final class ToolCallImageTests {
         })
     }
 
-    func testMidTurnAXMissRetriesOnCompleteAndMaterializes() throws {
+    func testPossibleCopyNeverRepressesOnComplete() throws {
         let png = Self.tinyPNG()
         let image = DecodedGeneratedImage(
             dedupKey: "slot:pk418:f19.f21:0:0",
@@ -2404,12 +2488,12 @@ final class ToolCallImageTests {
         XCTAssertTrue(result.finished, result.log)
         XCTAssertTrue(result.log.contains("image_export result=miss"), result.log)
         XCTAssertTrue(result.log.contains("deferred=true"), result.log)
-        XCTAssertTrue(result.log.contains("image_export result=ok"), result.log)
-        XCTAssertTrue(result.log.contains("retry=true"), result.log)
-        XCTAssertTrue(result.log.contains("renderMode=markdown_file"), result.log)
-        XCTAssertFalse(result.log.contains("renderMode=markdown_url"), result.log)
-        XCTAssertFalse(result.emitted.contains("https://img.example/retry.png"), result.emitted)
-        XCTAssertGreaterThan(driver.exportCalls, 1)
+        XCTAssertFalse(result.log.contains("image_export result=ok"), result.log)
+        XCTAssertTrue(result.log.contains("result=already_attempted"), result.log)
+        XCTAssertFalse(result.log.contains("renderMode=markdown_file"), result.log)
+        XCTAssertTrue(result.log.contains("renderMode=markdown_url"), result.log)
+        XCTAssertTrue(result.emitted.contains("https://img.example/retry.png"), result.emitted)
+        XCTAssertEqual(driver.exportCalls, 1)
     }
 
     func testMidTurnAXMissFallsBackOnceAtFinish() throws {
@@ -2432,7 +2516,7 @@ final class ToolCallImageTests {
         XCTAssertEqual(result.log.components(separatedBy: "renderMode=markdown_url").count - 1, 1, result.log)
         XCTAssertFalse(result.log.contains("renderMode=markdown_file"), result.log)
         XCTAssertTrue(result.emitted.contains("https://img.example/fallback-once.png"), result.emitted)
-        XCTAssertGreaterThan(driver.exportCalls, 1)
+        XCTAssertEqual(driver.exportCalls, 1)
     }
 
     func testMidTurnAXMissCancelledEmitsNoImages() throws {
@@ -2559,7 +2643,7 @@ final class ToolCallImageTests {
         XCTAssertTrue(traceText.contains("slot:pk418:f19.f21:0:0"), traceText)
     }
 
-    func testCrossPollSameURLEmitsOnlyOnceInEngine() {
+    func testUnscopedURLDoesNotSuppressVerifiedSlot() {
         let url = "https://img.example/cross-poll.png"
         let urlKey = DecodedMediaSupport.urlDedupKey(url)
         let referenced = DecodedGeneratedImage(
@@ -2579,13 +2663,52 @@ final class ToolCallImageTests {
         )
         let engine = TurnEngine(thoughtPrefix: "thought-cross", dbSettle: 0, dbCompleteSettle: 0)
         var sample = TurnObservation(markdown: "", stopVisible: true, byteSize: 1, replyFromDB: true, dbCompletion: .streaming)
+        var other = generation
+        other.slotKey = "slot:pk419:f19.f21:0:0"
+        other.dedupKey = other.slotKey!
+        XCTAssertEqual(DecodedMediaSupport.mergeImages([generation], [other]).count, 2)
+        let distinct = TurnEngine(thoughtPrefix: "distinct", dbSettle: 0, dbCompleteSettle: 0)
+        sample.generatedImages = [generation, other]
+        let pair = distinct.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
+        XCTAssertEqual(pair.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 2)
         sample.generatedImages = [referenced]
         let first = engine.process(TurnEngineInput(observation: sample, obsSeq: 1, now: 1))
         XCTAssertEqual(first.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 1)
         sample.generatedImages = [generation]
         sample.dbCompletion = .complete
         let second = engine.process(TurnEngineInput(observation: sample, obsSeq: 2, now: 2))
-        XCTAssertEqual(second.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 0)
+        XCTAssertEqual(second.events.filter { if case .imageGenerated = $0 { return true }; return false }.count, 1)
+    }
+
+    func testSharedURLSlotsAndRecoveredAddress() throws {
+        let url = "https://img.example/shared.png"
+        let tree = ChatMessageProto.encodeImageGenerationBlockForTesting(images: [
+            (imageURL: url, downloadURL: nil, hasError: false, isPending: false, prompt: "one", widthPx: nil, heightPx: nil, inlineBytes: Self.tinyPNG()),
+            (imageURL: url, downloadURL: nil, hasError: false, isPending: false, prompt: "two", widthPx: nil, heightPx: nil, inlineBytes: Self.tinyJPEG()),
+        ])
+        let decoded = try ChatMessageProto.decode(ChatMessageProto.encodeForTesting(
+            messageUUID: "m", text: "", chatUUID: "c", messageTree: tree
+        ))
+        XCTAssertEqual(decoded.generatedImages.map(\.localSlotKey), ["f19.f21:0:0", "f19.f21:0:1"])
+        XCTAssertEqual(decoded.generatedImages.map(\.data), [Self.tinyPNG(), Self.tinyJPEG()])
+        for t3 in [false, true] {
+            let root = try makeImageTurnTempDir("shared-url")
+            defer { try? FileManager.default.removeItem(at: root) }
+            GeneratedImageMediaStore.directoryOverride = root.appendingPathComponent("media").path
+            defer { GeneratedImageMediaStore.directoryOverride = nil }
+            let driver = ImageExportTurnDriver(images: decoded.generatedImages, export: .miss)
+            driver.supportsAXImageExport = false
+            driver.missFirstAddress = true
+            let result = try runImageTurn(root: root, prompt: "two", driver: driver, t3: t3)
+            XCTAssertTrue(result.finished, result.log)
+            XCTAssertTrue(driver.exportCalls.isEmpty)
+            XCTAssertTrue(result.log.contains("result=no_address"))
+            if t3 {
+                XCTAssertEqual(result.log.components(separatedBy: "renderMode=markdown_file").count - 1, 2)
+            } else {
+                XCTAssertEqual(result.imageBlocks.count, 2)
+            }
+        }
     }
 
     func testRepeatedF19TreesGetDistinctBlockOrdinals() throws {
@@ -2622,7 +2745,7 @@ final class ToolCallImageTests {
         XCTAssertEqual(Set(keys), Set(stamped.map(\.dedupKey)))
     }
 
-    func testMidTurnAXMissDeferredAndRetryLogTokens() throws {
+    func testDeferredFallbackReportsAttemptOnce() throws {
         let png = Self.tinyPNG()
         let image = DecodedGeneratedImage(
             dedupKey: "slot:pk418:f19.f21:0:0",
@@ -2643,8 +2766,8 @@ final class ToolCallImageTests {
         let result = try runImageTurn(root: root, prompt: "draw-deferred-retry", driver: driver, t3: true)
         XCTAssertTrue(result.log.contains("image_export result=miss"), result.log)
         XCTAssertTrue(result.log.contains("deferred=true"), result.log)
-        XCTAssertTrue(result.log.contains("image_export result=ok"), result.log)
-        XCTAssertTrue(result.log.contains("retry=true"), result.log)
+        XCTAssertFalse(result.log.contains("image_export result=ok"), result.log)
+        XCTAssertTrue(result.log.contains("result=already_attempted"), result.log)
         XCTAssertTrue(result.log.contains("imageKey=slot:pk418:f19.f21:0:0"), result.log)
     }
 
@@ -2666,8 +2789,7 @@ final class ToolCallImageTests {
             t3: true,
             environmentOverrides: ["GEMINI_TASK_ACP_ERROR_GRACE": "0"]
         )
-        XCTAssertTrue(result.log.contains("deferred=true"), result.log)
-        XCTAssertTrue(result.log.contains("retry=true"), result.log)
+        XCTAssertFalse(result.log.contains("image_export result=ok"), result.log)
         XCTAssertEqual(result.log.components(separatedBy: "renderMode=markdown_url").count - 1, 1, result.log)
         XCTAssertTrue(result.emitted.contains("https://img.example/failed-flush.png"), result.emitted)
         XCTAssertTrue(result.log.contains("phase_change from=streaming to=failed"), result.log)
@@ -2703,194 +2825,7 @@ final class ToolCallImageTests {
         XCTAssertTrue(late.events.contains { if case .thought = $0 { return true }; return false })
     }
 
-    func testPureBackgroundCopyWaitsFullDeadlineForSlowFirstTimeRPC() {
-        var clock = Date(timeIntervalSinceReferenceDate: 1_000)
-        let start = clock
-        var performs = 0
-        let result = ImageExportSupport.copyImageInPureBackground(
-            deadline: start.addingTimeInterval(15),
-            now: { clock },
-            sleep: { clock = clock.addingTimeInterval($0) },
-            shouldCancel: { false },
-            performCopy: {
-                performs += 1
-                return true
-            },
-            readResult: { () -> String? in
-                clock.timeIntervalSince(start) >= 6.5 ? "public.tiff" : nil
-            }
-        )
-        XCTAssertEqual(result, "public.tiff")
-        XCTAssertEqual(performs, 1)
-        XCTAssertTrue(
-            clock.timeIntervalSince(start) >= 6.5,
-            "poll must outlast a first-time DownloadGeneratedImage RPC instead of the old 2.5 s window"
-        )
-    }
-
-    func testPureBackgroundCopyRetriesFailedActionOnceInPureBackground() {
-        var clock = Date(timeIntervalSinceReferenceDate: 2_000)
-        let start = clock
-        var performs = 0
-        var sleeps: [TimeInterval] = []
-        var performTimes: [TimeInterval] = []
-        let result = ImageExportSupport.copyImageInPureBackground(
-            deadline: start.addingTimeInterval(15),
-            now: { clock },
-            sleep: { interval in
-                sleeps.append(interval)
-                clock = clock.addingTimeInterval(interval)
-            },
-            shouldCancel: { false },
-            performCopy: {
-                performs += 1
-                performTimes.append(clock.timeIntervalSince(start))
-                return performs > 1
-            },
-            readResult: { () -> String? in
-                performs >= 2 ? "public.tiff" : nil
-            }
-        )
-        XCTAssertEqual(result, "public.tiff")
-        XCTAssertEqual(performs, 2)
-        XCTAssertEqual(ImageExportSupport.copyRetryDelaySeconds, 0.20)
-        XCTAssertTrue(
-            abs(sleeps.reduce(0, +) - ImageExportSupport.copyRetryDelaySeconds) < 1e-6,
-            "retry delay is sliced by poll interval without blocking cancellation checks"
-        )
-        XCTAssertEqual(performTimes.count, 2)
-        if performTimes.count == 2 {
-            let gap = performTimes[1] - performTimes[0]
-            XCTAssertTrue(
-                abs(gap - ImageExportSupport.copyRetryDelaySeconds) < 1e-6,
-                "retry must wait a short delay, not activate anything"
-            )
-        }
-    }
-
-    func testPureBackgroundCopyGivesUpAtDeadlineWithoutExtraPerform() {
-        var clock = Date(timeIntervalSinceReferenceDate: 3_000)
-        let start = clock
-        var performs = 0
-        let result = ImageExportSupport.copyImageInPureBackground(
-            deadline: start.addingTimeInterval(15),
-            now: { clock },
-            sleep: { clock = clock.addingTimeInterval($0) },
-            shouldCancel: { false },
-            performCopy: {
-                performs += 1
-                return true
-            },
-            readResult: { () -> String? in nil }
-        )
-        XCTAssertNil(result)
-        XCTAssertEqual(performs, 1)
-        let elapsed = clock.timeIntervalSince(start)
-        XCTAssertTrue(abs(elapsed - 15.0) < 1e-6, "poll should consume the full deadline")
-    }
-
-    func testPureBackgroundCopySkipsSecondPerformWhenFirstFailsButPasteboardAlreadyHasImage() {
-        var clock = Date(timeIntervalSinceReferenceDate: 3_100)
-        let start = clock
-        var performs = 0
-        let result = ImageExportSupport.copyImageInPureBackground(
-            deadline: start.addingTimeInterval(15),
-            now: { clock },
-            sleep: { clock = clock.addingTimeInterval($0) },
-            shouldCancel: { false },
-            performCopy: {
-                performs += 1
-                return false
-            },
-            readResult: { () -> String? in
-                performs >= 1 ? "public.tiff" : nil
-            }
-        )
-        XCTAssertEqual(result, "public.tiff")
-        XCTAssertEqual(performs, 1)
-    }
-
-    func testPureBackgroundCopyCancelsDuringRetrySleepWithoutSecondPerform() {
-        var clock = Date(timeIntervalSinceReferenceDate: 3_200)
-        let start = clock
-        var performs = 0
-        let result = ImageExportSupport.copyImageInPureBackground(
-            deadline: start.addingTimeInterval(15),
-            retryDelay: 0.20,
-            now: { clock },
-            sleep: { clock = clock.addingTimeInterval($0) },
-            shouldCancel: { clock.timeIntervalSince(start) >= 0.05 },
-            performCopy: {
-                performs += 1
-                return false
-            },
-            readResult: { () -> String? in nil }
-        )
-        XCTAssertNil(result)
-        XCTAssertEqual(performs, 1)
-        XCTAssertTrue(clock.timeIntervalSince(start) < ImageExportSupport.copyRetryDelaySeconds)
-    }
-
-    func testPureBackgroundCopyNeverRetriesWhenFirstPerformSucceeds() {
-        var clock = Date(timeIntervalSinceReferenceDate: 3_300)
-        let start = clock
-        var performs = 0
-        let result = ImageExportSupport.copyImageInPureBackground(
-            deadline: start.addingTimeInterval(15),
-            now: { clock },
-            sleep: { clock = clock.addingTimeInterval($0) },
-            shouldCancel: { false },
-            performCopy: {
-                performs += 1
-                return true
-            },
-            readResult: { () -> String? in
-                clock.timeIntervalSince(start) >= 0.30 ? "public.tiff" : nil
-            }
-        )
-        XCTAssertEqual(result, "public.tiff")
-        XCTAssertEqual(performs, 1)
-    }
-
-    func testPureBackgroundCopyCancelsBeforePerformAndDuringPoll() {
-        var clock = Date(timeIntervalSinceReferenceDate: 4_000)
-        let start = clock
-        var performs = 0
-        let neverStarted = ImageExportSupport.copyImageInPureBackground(
-            deadline: start.addingTimeInterval(15),
-            now: { clock },
-            sleep: { clock = clock.addingTimeInterval($0) },
-            shouldCancel: { true },
-            performCopy: {
-                performs += 1
-                return true
-            },
-            readResult: { () -> String? in "public.tiff" }
-        )
-        XCTAssertNil(neverStarted)
-        XCTAssertEqual(performs, 0)
-
-        var laterClock = Date(timeIntervalSinceReferenceDate: 5_000)
-        let laterStart = laterClock
-        var laterPerforms = 0
-        let stoppedMidPoll = ImageExportSupport.copyImageInPureBackground(
-            deadline: laterStart.addingTimeInterval(15),
-            now: { laterClock },
-            sleep: { laterClock = laterClock.addingTimeInterval($0) },
-            shouldCancel: { laterClock.timeIntervalSince(laterStart) >= 1.0 },
-            performCopy: {
-                laterPerforms += 1
-                return true
-            },
-            readResult: { () -> String? in nil }
-        )
-        XCTAssertNil(stoppedMidPoll)
-        XCTAssertEqual(laterPerforms, 1)
-        XCTAssertTrue(laterClock.timeIntervalSince(laterStart) >= 1.0)
-        XCTAssertTrue(laterClock.timeIntervalSince(laterStart) < 15)
-    }
-
-    func testImageExportSourceKeepsPureBackgroundCopyPath() throws {
+    func testImageExportSourceDisablesUnverifiedClipboardCopy() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -2908,12 +2843,16 @@ final class ToolCallImageTests {
             "geminiWasActive",
             "inactivePasteboardWaitSeconds",
             "postActivatePasteboardWaitSeconds",
+            "copyImageInPureBackground",
+            "copyImageFromCard",
+            "AXUIElementPerformAction",
+            "db_conv_idx",
         ]
         for token in forbidden {
             XCTAssertFalse(source.contains(token), "ImageExport contains \(token)")
         }
-        XCTAssertTrue(source.contains("preservingFocus(\"exportGeneratedImage\")"), "perform call keeps the focus net")
-        XCTAssertTrue(source.contains("copyImageInPureBackground"), "pure-background copy loop is used")
+        XCTAssertFalse(source.contains("exportGeneratedImageImpl"))
+        XCTAssertTrue(source.contains("selectCardByDBAddress"), source)
     }
 
     func testImageExportSourceDropsFrameAndFuzzyGuesses() throws {
@@ -2975,7 +2914,7 @@ final class ToolCallImageTests {
         XCTAssertTrue(first != second)
     }
 
-    func testMergeImagesPrefersGenerationBlockAndKeepsAlt() {
+    func testMergeImagesRespectsStructuralIdentity() {
         let generation = DecodedGeneratedImage(
             dedupKey: "url:shared",
             url: "https://img.example/shared.png",
@@ -2994,10 +2933,9 @@ final class ToolCallImageTests {
             localSlotKey: "f19.f2:0:0"
         )
         let merged = DecodedMediaSupport.mergeImages([referenced], [generation])
-        XCTAssertEqual(merged.count, 1)
-        XCTAssertEqual(merged[0].blockSource, "f19.f21")
-        XCTAssertEqual(merged[0].altText, "prompt alt")
-        XCTAssertEqual(merged[0].widthPx, 640)
+        XCTAssertEqual(merged.map(\.localSlotKey), ["f19.f2:0:0", "f19.f21:0:0"])
+        XCTAssertEqual(merged.last?.altText, "prompt alt")
+        XCTAssertNil(merged.last?.widthPx)
 
         let later = DecodedGeneratedImage(
             dedupKey: "slot:pk1:f19.f21:0:0",
@@ -3015,11 +2953,127 @@ final class ToolCallImageTests {
         XCTAssertEqual(kept[0].url, "https://img.example/shared.png")
     }
 
+    func testRowCacheRefreshesIncompleteInlineImageAcrossOptUpdates() throws {
+        let partial = Data(Self.tinyPNG().prefix(12))
+        let complete = Self.tinyPNG()
+        let slot = "slot:pk418:f19.f21:0:0"
+        let safeURL = "https://img.example/recovered.png"
+
+        func makeRow(opt: Int, image: DecodedGeneratedImage) -> CachedDecodedRow {
+            CachedDecodedRow(
+                chatUUID: "c_imgexport",
+                pk: 418,
+                opt: opt,
+                messageIndex: 1,
+                byteSize: 7,
+                hasTaskArtifacts: false,
+                text: "caption",
+                normalizedText: "caption",
+                activityBlockCount: 0,
+                thoughtField19Count: 0,
+                thoughtField21Count: 0,
+                topLevelVarints: [:],
+                keyVersion: 1,
+                cipherBytes: 0,
+                plainBytes: 0,
+                thoughtLines: [],
+                completionSignal: .complete,
+                completenessLabel: "complete",
+                segmentLabel: "text",
+                wasStopped: false,
+                abortReasonLabel: "none",
+                deliveryStatusLabel: "ok",
+                deliveryStatusCode: nil,
+                hasDeliveryFailure: false,
+                deliveryFailureRetryable: false,
+                hasNonUserAbort: false,
+                waitingForUser: false,
+                hasToolConsentBlock: false,
+                hasElicitationsBlock: false,
+                goalStatusLabel: "unspecified",
+                modelName: "Neon",
+                generatedImages: [image]
+            )
+        }
+
+        enum Outcome { case completePNG, urlFallback, stillIncomplete }
+        for outcome in [Outcome.completePNG, .urlFallback, .stillIncomplete] {
+            let cache = ChatDecryptRowCache(maxCachedRows: 8)
+            cache.invalidateIfStoreChanged(generation: 1)
+            let frame1Image = DecodedGeneratedImage(
+                dedupKey: slot, url: nil, mimeType: "image/png", data: partial,
+                altText: "alt", blockSource: "f19.f21", localSlotKey: "f19.f21:0:0", slotKey: slot
+            )
+            let frame1 = makeRow(opt: 1, image: cache.preserveFirstSeenImageMetadata(pk: 418, images: [frame1Image])[0])
+            cache.store(frame1, generation: 1)
+            XCTAssertNotNil(cache.row(pk: 418, opt: 1, expectedGeneration: 1))
+            XCTAssertNil(cache.row(pk: 418, opt: 2, expectedGeneration: 1))
+
+            let incoming2: DecodedGeneratedImage = {
+                switch outcome {
+                case .completePNG:
+                    return DecodedGeneratedImage(
+                        dedupKey: slot, url: nil, mimeType: "image/png", data: complete,
+                        altText: nil, blockSource: "f19.f21", localSlotKey: "f19.f21:0:0", slotKey: slot
+                    )
+                case .urlFallback:
+                    return DecodedGeneratedImage(
+                        dedupKey: slot, url: safeURL, mimeType: nil, data: nil,
+                        altText: nil, blockSource: "f19.f21", urlKey: "url:recovered",
+                        localSlotKey: "f19.f21:0:0", slotKey: slot
+                    )
+                case .stillIncomplete:
+                    return frame1Image
+                }
+            }()
+            let mergedImages = cache.preserveFirstSeenImageMetadata(pk: 418, images: [incoming2])
+            let frame2 = makeRow(opt: 2, image: mergedImages[0])
+            cache.store(frame2, generation: 1)
+            let cached2 = cache.row(pk: 418, opt: 2, expectedGeneration: 1)
+            XCTAssertEqual(cached2?.generatedImages.count, 1)
+            if outcome == .completePNG {
+                XCTAssertEqual(cached2?.generatedImages[0].data, complete)
+                XCTAssertEqual(cached2?.generatedImages[0].altText, "alt")
+            } else if outcome == .urlFallback {
+                XCTAssertEqual(cached2?.generatedImages[0].url, safeURL)
+            } else {
+                XCTAssertEqual(cached2?.generatedImages[0].data, partial)
+            }
+
+            let root = try makeImageTurnTempDir("rowcache-e2e")
+            defer { try? FileManager.default.removeItem(at: root) }
+            GeneratedImageMediaStore.directoryOverride = root.appendingPathComponent("media").path
+            defer { GeneratedImageMediaStore.directoryOverride = nil }
+            let driver = ImageExportTurnDriver(images: frame1.generatedImages, export: .miss)
+            driver.supportsAXImageExport = false
+            driver.bodyText = "caption"
+            driver.imageFrames = [frame1.generatedImages, cached2?.generatedImages ?? []]
+            let result = try runImageTurn(root: root, prompt: "make image", driver: driver, t3: false)
+            XCTAssertTrue(driver.exportCalls.isEmpty)
+            switch outcome {
+            case .completePNG:
+                XCTAssertTrue(result.finished, result.log)
+                XCTAssertEqual(result.imageBlocks.count, 1)
+                XCTAssertNil(result.errorCode)
+            case .urlFallback:
+                XCTAssertTrue(result.finished, result.log)
+                XCTAssertEqual(result.imageBlocks.count, 0)
+                XCTAssertTrue(result.emitted.contains(safeURL), result.emitted)
+                XCTAssertNil(result.errorCode)
+            case .stillIncomplete:
+                XCTAssertFalse(result.finished)
+                XCTAssertEqual(result.errorCode, "IMAGE_UNAVAILABLE", result.log)
+                XCTAssertEqual(result.imageBlocks.count, 0)
+            }
+        }
+    }
+
     private struct ImageTurnResult {
         var finished: Bool
         var emitted: String
         var log: String
         var imageBlocks: [[String: Any]]
+        var errorCode: String? = nil
     }
 
     private func runImageTurn(
@@ -3071,6 +3125,7 @@ final class ToolCallImageTests {
             ])
             let finished = transport.waitForResponse(id: 3, timeout: 8)
             result.finished = finished != nil && finished?["error"] == nil
+            result.errorCode = ((finished?["error"] as? [String: Any])?["data"] as? [String: Any])?["code"] as? String
             result.emitted = transport.recordedMessageText()
             result.log = (try? String(contentsOfFile: root.appendingPathComponent("last-turn.log").path, encoding: .utf8)) ?? ""
             result.imageBlocks = transport.recordedUpdates().compactMap { item in
@@ -3088,7 +3143,7 @@ final class ToolCallImageTests {
         return root
     }
 
-    private static func tinyPNG() -> Data {
+    static func tinyPNG() -> Data {
         Data([
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
             0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -3148,6 +3203,37 @@ final class ToolCallImageTests {
     }
 }
 
+private enum SyntheticImageExportSupport {
+
+    static func stubAddress(
+        chatUUID: String,
+        messagePK: Int64,
+        imageSlotKey: String,
+        totalConversationImages: Int = 1
+    ) -> DBImageAddress? {
+        _ = imageSlotKey
+        let pk = messagePK
+        let convIndex = conversationImageIndex(from: imageSlotKey)
+        return DBImageAddress(
+            chatUUID: chatUUID,
+            messagePK: pk,
+            messageUUID: "m\(pk)",
+            messageIndex: 1,
+            assistantTurnOrdinal: 0,
+            totalAssistantTurnsInChat: 1,
+            imageIndexInMessage: convIndex,
+            messageImageCount: max(totalConversationImages, convIndex + 1),
+            conversationImageIndex: convIndex,
+            totalConversationImages: totalConversationImages
+        )
+    }
+
+    private static func conversationImageIndex(from imageSlotKey: String) -> Int {
+        let tail = imageSlotKey.split(separator: ":").last
+        return tail.flatMap { Int($0) } ?? 0
+    }
+}
+
 private final class ImageExportTurnDriver: AgentDriver {
     enum ExportMode {
         case png(Data, card: String)
@@ -3161,6 +3247,10 @@ private final class ImageExportTurnDriver: AgentDriver {
 
     let pollInterval: TimeInterval = 0.04
     let fastPollInterval: TimeInterval = 0.04
+    var supportsAXImageExport = true
+    var missFirstAddress = false
+    var bodyText = ""
+    var imageFrames: [[DecodedGeneratedImage]]? = nil
     private let lock = NSLock()
     private var startedAt = Date()
     private let images: [DecodedGeneratedImage]
@@ -3168,7 +3258,11 @@ private final class ImageExportTurnDriver: AgentDriver {
     private(set) var exportCalls: [ExportCall] = []
 
     init(images: [DecodedGeneratedImage], export: ExportMode) {
-        self.images = images
+        self.images = images.enumerated().map { index, raw in
+            var image = raw
+            image.localSlotKey = "f19.f21:0:\(index)"
+            return DecodedMediaSupport.stampSlotKeys([image], pk: 418)[0]
+        }
         self.export = export
     }
 
@@ -3188,15 +3282,37 @@ private final class ImageExportTurnDriver: AgentDriver {
         lock.lock()
         let elapsed = Date().timeIntervalSince(startedAt)
         lock.unlock()
+        let streaming = elapsed < 0.12
         var sample = TurnObservation(
-            markdown: "",
-            stopVisible: elapsed < 0.12,
-            byteSize: 1,
+            markdown: bodyText,
+            stopVisible: streaming,
+            byteSize: max(1, bodyText.utf8.count),
             replyFromDB: true,
-            dbCompletion: elapsed < 0.12 ? .streaming : .complete
+            dbCompletion: streaming ? .streaming : .complete
         )
-        sample.generatedImages = images
+        if let imageFrames, !imageFrames.isEmpty {
+            sample.generatedImages = streaming ? imageFrames[0] : (imageFrames.last ?? [])
+        } else {
+            sample.generatedImages = images
+        }
         return sample
+    }
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        .verifiedEmpty
+    }
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        _ = chatUUID
+        _ = upToInclusivePK
+        return 0
+    }
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        if missFirstAddress { missFirstAddress = false; return nil }
+        return SyntheticImageExportSupport.stubAddress(
+            chatUUID: chatUUID,
+            messagePK: messagePK,
+            imageSlotKey: imageSlotKey,
+            totalConversationImages: max(images.count, 1)
+        )
     }
     func exportGeneratedImage(
         chatUUID: String,
@@ -3204,8 +3320,27 @@ private final class ImageExportTurnDriver: AgentDriver {
         excludedCardIdentifiers: Set<String>,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
+        exportGeneratedImage(
+            chatUUID: chatUUID,
+            image: image,
+            excludedCardIdentifiers: excludedCardIdentifiers,
+            address: nil,
+            minConversationImageIndex: 0,
+            shouldCancel: shouldCancel
+        )
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
         _ = chatUUID
         _ = image
+        _ = address
+        _ = minConversationImageIndex
         if shouldCancel() { return nil }
         switch export {
         case .miss:
@@ -3248,6 +3383,7 @@ private final class ImageExportTurnDriver: AgentDriver {
 private final class SlowCancelImageExportDriver: AgentDriver {
     let pollInterval: TimeInterval = 0.04
     let fastPollInterval: TimeInterval = 0.04
+    var supportsAXImageExport: Bool { true }
     private let lock = NSLock()
     private var startedAt = Date()
     private let images: [DecodedGeneratedImage]
@@ -3255,7 +3391,11 @@ private final class SlowCancelImageExportDriver: AgentDriver {
     private(set) var exportStarted = false
 
     init(images: [DecodedGeneratedImage], payload: Data) {
-        self.images = images
+        self.images = images.enumerated().map { index, raw in
+            var image = raw
+            image.localSlotKey = "f19.f21:0:\(index)"
+            return DecodedMediaSupport.stampSlotKeys([image], pk: 418)[0]
+        }
         self.payload = payload
     }
 
@@ -3285,15 +3425,45 @@ private final class SlowCancelImageExportDriver: AgentDriver {
         sample.generatedImages = images
         return sample
     }
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        .verifiedEmpty
+    }
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        _ = chatUUID
+        _ = upToInclusivePK
+        return 0
+    }
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        SyntheticImageExportSupport.stubAddress(chatUUID: chatUUID, messagePK: messagePK, imageSlotKey: imageSlotKey)
+    }
     func exportGeneratedImage(
         chatUUID: String,
         image: DecodedGeneratedImage,
         excludedCardIdentifiers: Set<String>,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
+        exportGeneratedImage(
+            chatUUID: chatUUID,
+            image: image,
+            excludedCardIdentifiers: excludedCardIdentifiers,
+            address: nil,
+            minConversationImageIndex: 0,
+            shouldCancel: shouldCancel
+        )
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
         _ = chatUUID
         _ = image
         _ = excludedCardIdentifiers
+        _ = address
+        _ = minConversationImageIndex
         lock.lock()
         exportStarted = true
         lock.unlock()
@@ -3363,15 +3533,45 @@ private final class RotatingURLImageDriver: AgentDriver {
         sample.generatedImages = images
         return sample
     }
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        .verifiedEmpty
+    }
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        _ = chatUUID
+        _ = upToInclusivePK
+        return 0
+    }
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        SyntheticImageExportSupport.stubAddress(chatUUID: chatUUID, messagePK: messagePK, imageSlotKey: imageSlotKey)
+    }
     func exportGeneratedImage(
         chatUUID: String,
         image: DecodedGeneratedImage,
         excludedCardIdentifiers: Set<String>,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
+        exportGeneratedImage(
+            chatUUID: chatUUID,
+            image: image,
+            excludedCardIdentifiers: excludedCardIdentifiers,
+            address: nil,
+            minConversationImageIndex: 0,
+            shouldCancel: shouldCancel
+        )
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
         _ = chatUUID
         _ = image
         _ = excludedCardIdentifiers
+        _ = address
+        _ = minConversationImageIndex
         if shouldCancel() { return nil }
         lock.lock()
         exportCalls += 1
@@ -3440,15 +3640,45 @@ private final class FailedThenFallbackImageDriver: AgentDriver {
         sample.generatedImages = [image]
         return sample
     }
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        .verifiedEmpty
+    }
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        _ = chatUUID
+        _ = upToInclusivePK
+        return 0
+    }
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        SyntheticImageExportSupport.stubAddress(chatUUID: chatUUID, messagePK: messagePK, imageSlotKey: imageSlotKey)
+    }
     func exportGeneratedImage(
         chatUUID: String,
         image: DecodedGeneratedImage,
         excludedCardIdentifiers: Set<String>,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
+        exportGeneratedImage(
+            chatUUID: chatUUID,
+            image: image,
+            excludedCardIdentifiers: excludedCardIdentifiers,
+            address: nil,
+            minConversationImageIndex: 0,
+            shouldCancel: shouldCancel
+        )
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
         _ = chatUUID
         _ = image
         _ = excludedCardIdentifiers
+        _ = address
+        _ = minConversationImageIndex
         if shouldCancel() { return nil }
         exportCalls += 1
         return nil
@@ -3519,15 +3749,45 @@ private final class PhasedImageExportDriver: AgentDriver {
         sample.generatedImages = [image]
         return sample
     }
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        .verifiedEmpty
+    }
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        _ = chatUUID
+        _ = upToInclusivePK
+        return 0
+    }
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        SyntheticImageExportSupport.stubAddress(chatUUID: chatUUID, messagePK: messagePK, imageSlotKey: imageSlotKey)
+    }
     func exportGeneratedImage(
         chatUUID: String,
         image: DecodedGeneratedImage,
         excludedCardIdentifiers: Set<String>,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
+        exportGeneratedImage(
+            chatUUID: chatUUID,
+            image: image,
+            excludedCardIdentifiers: excludedCardIdentifiers,
+            address: nil,
+            minConversationImageIndex: 0,
+            shouldCancel: shouldCancel
+        )
+    }
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
         _ = chatUUID
         _ = image
         _ = excludedCardIdentifiers
+        _ = address
+        _ = minConversationImageIndex
         if shouldCancel() { return nil }
         lock.lock()
         let index = min(exportCalls, max(phases.count - 1, 0))
@@ -3630,8 +3890,8 @@ private func insertImageAddressAssistant(
 ) throws {
     let images = (0..<imageCount).map { idx in
         (
-            imageURL: "https://img.example/\(pk)-\(idx).png",
-            downloadURL: "https://img.example/\(pk)-\(idx).png",
+            imageURL: "https://img.example/\(pk).png",
+            downloadURL: "https://img.example/\(pk).png",
             hasError: false,
             isPending: false,
             prompt: "img \(pk)-\(idx)",

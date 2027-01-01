@@ -476,13 +476,17 @@ final class ChatMessageDecryptor {
         chatUUID: String,
         messagePK: Int64,
         imageSlotKey: String,
-        expectedStorePath: String? = nil
+        expectedStorePath: String? = nil,
+        expectedStorePin: TurnStoreReadPin? = nil,
+        afterAssistantPK: Int64? = nil
     ) -> DBImageAddress? {
         imageIndex.computeImageAddress(
             chatUUID: chatUUID,
             messagePK: messagePK,
             imageSlotKey: imageSlotKey,
             expectedStorePath: expectedStorePath,
+            expectedStorePin: expectedStorePin,
+            afterAssistantPK: afterAssistantPK,
             onBeforeDecode: { generation in self.rowCache.invalidateIfStoreChanged(generation: generation) },
             decodeRow: { meta, uuid, encrypted, generation in
                 self.decodedAssistantRow(meta: meta, chatUUID: uuid, encrypted: encrypted, generation: generation)
@@ -491,17 +495,19 @@ final class ChatMessageDecryptor {
     }
 
     /// Counts generated images on assistant rows in `chatUUID`.
-    /// When `upToInclusivePK` is set, only rows with `Z_PK <= upToInclusivePK` are counted.
+    /// When `upToInclusivePK` is set, count through that exact row in conversation order.
     /// Fails closed when any required assistant row cannot be decrypted.
     func conversationImageCount(
         chatUUID: String,
         upToInclusivePK: Int64?,
-        expectedStorePath: String? = nil
+        expectedStorePath: String? = nil,
+        expectedStorePin: TurnStoreReadPin? = nil
     ) -> Int? {
         imageIndex.conversationImageCount(
             chatUUID: chatUUID,
             upToInclusivePK: upToInclusivePK,
             expectedStorePath: expectedStorePath,
+            expectedStorePin: expectedStorePin,
             onBeforeDecode: { generation in self.rowCache.invalidateIfStoreChanged(generation: generation) },
             decodeRow: { meta, uuid, encrypted, generation in
                 self.decodedAssistantRow(meta: meta, chatUUID: uuid, encrypted: encrypted, generation: generation)

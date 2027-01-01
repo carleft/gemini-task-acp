@@ -67,6 +67,7 @@ This is a local integration, not an API proxy: `Gemini.app` still manages its ow
 - **`Gemini.app` UI language:** AX matching covers **English** and **Simplified Chinese (`zh-Hans`)**. For another UI language, switch `Gemini.app` alone to English (`defaults write com.google.GeminiMacOS AppleLanguages -array en`), then restart it.
 - **Ad-hoc signed releases:** Updating to a new release (or changing the `npx` cache) requires one Keychain reauthorization; daily use and reboots do not re-prompt after choosing **Always Allow**.
 - **One foreground turn at a time:** Concurrent processes queue safely, but only one active prompt occupies `Gemini.app`'s foreground window. Changes to `Gemini.app`'s private DB or AX labels may break the bridge.
+- **Image attachments and generated images:** Input images are verified against the target composer and clipboard ownership before sending; macOS `NSPasteboard` has no cross-app atomic lock, so an external clipboard change can abort a send. Live original-image copying (`Copy image`) is currently disabled before copy because `ChatInfo2.store` provides no independent digest or ownership proof tying clipboard bytes to the requested image; only verified inline DB images and safe `https://` links are delivered (links may require a signed-in client, and missing outputs are reported explicitly). Historical v0.3.1 demo footage predates this restriction; these P0.7 input/export checks are unverified on a live host.
 
 <a id="privacy-and-safety"></a>
 ## How it works and privacy

@@ -63,6 +63,16 @@ final class TurnPipelineTests {
         testP04UncertainCannotCompleteClickSingleResolveWithProductionPolicy()
         testPermissionClickFailureOutcomeRegistersStopUnconfirmedKind()
         testP04DirectCardFlickerABAAndLedgerMatrix()
+        testP07UnknownBaselineDefersWithoutAXExport()
+        testP07MissingSlotKeySkipsAXExport()
+        testP07SupportsAXFalseNeverCallsExport()
+        testP07InlineBytesBypassExportDriver()
+        testP07IncompleteImageSettlesOnlyAfterConfirmation()
+        testP07FailurePhaseFlushesPendingWithoutExportRetry()
+        testP07ExportDeadlineSkipsDriverCall()
+        testP07AddressChatMismatchSkipsExport()
+        testP07BelowBaselineSkipsExport()
+        testP07SettledRetrySkipsAlreadyAttemptedExport()
     }
 
     func testPermissionClickFailureOutcomeRegistersStopUnconfirmedKind() {
@@ -3820,5 +3830,422 @@ private extension TurnPipelineTests {
         let out = engine.process(TurnEngineInput(observation: obs, obsSeq: 1, now: 1))
         XCTAssertFalse(out.readyToFinish)
         XCTAssertFalse(engine.isUnresolvedConsentBlocked(obs))
+    }
+
+    func testP07UnknownBaselineDefersWithoutAXExport() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .unknown,
+            supportsAX: true,
+            address: sampleDBAddress()
+        )
+        let (events, log) = runP07Materialize(
+            driver: driver,
+            image: urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0"),
+            finishing: false,
+            allowNewAX: true
+        )
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=deferred_baseline"), log)
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testP07MissingSlotKeySkipsAXExport() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: sampleDBAddress()
+        )
+        let image = DecodedGeneratedImage(
+            dedupKey: "url:no-slot",
+            url: "https://img.example/a.png",
+            blockSource: "f19.f21"
+        )
+        let (_, log) = runP07Materialize(driver: driver, image: image, finishing: true, allowNewAX: true)
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=no_address"), log)
+    }
+
+    func testP07SupportsAXFalseNeverCallsExport() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: false,
+            address: sampleDBAddress()
+        )
+        let (events, log) = runP07Materialize(
+            driver: driver,
+            image: urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0"),
+            finishing: true,
+            allowNewAX: true
+        )
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=capability_off"), log)
+        XCTAssertEqual(events.count, 1)
+        XCTAssertNil(events.first.flatMap { event -> Data? in
+            if case .imageGenerated(let img, _) = event { return img.data }
+            return nil
+        })
+    }
+
+    func testP07IncompleteImageSettlesOnlyAfterConfirmation() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for recovered in [true, false] {
+            let driver = P07ImageExportTestDriver(baseline: .verifiedEmpty, supportsAX: false, address: sampleDBAddress())
+            let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: TurnLog(environment: [:], directory: dir.path))
+            let state = coordinator.makeInitialState(chatUUID: "chat")
+            var image = urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0")
+            image.url = nil
+            image.data = Data(ToolCallImageTests.tinyPNG().prefix(12))
+            var sample = TurnObservation(markdown: "caption", stopVisible: false, byteSize: 7, dbCompletion: .complete)
+            func observe(_ final: Bool) -> [TurnEvent] {
+                sample.generatedImages = [image]
+                return coordinator.materializeGeneratedImages(
+                    events: final ? [] : [.imageGenerated(image: image, obsSeq: 1)], chatUUID: "chat",
+                    turnId: "t", obsSeq: final ? 2 : 1, sample: sample, finishing: final,
+                    allowNewAXImageExport: true, exportDeadline: nil, imageExport: state, control: TurnControl())
+            }
+            XCTAssertTrue(observe(false).isEmpty)
+            XCTAssertFalse(state.missingImage)
+            if recovered { image.data = ToolCallImageTests.tinyPNG() }
+            XCTAssertEqual(observe(true).count, recovered ? 1 : 0)
+            XCTAssertEqual(state.missingImage, !recovered)
+            XCTAssertEqual(driver.exportCallCount, 0)
+        }
+    }
+
+    func testP07InlineBytesBypassExportDriver() {
+        let png = ToolCallImageTests.tinyPNG()
+        XCTAssertNil(ImageExportSupport.verifiedImageMIME(Data(png.prefix(12))))
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: sampleDBAddress()
+        )
+        var image = urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0")
+        image.data = png
+        let (events, log) = runP07Materialize(driver: driver, image: image, finishing: true, allowNewAX: true)
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertFalse(log.contains("image_export"), log)
+        XCTAssertEqual(events.count, 1)
+        if case .imageGenerated(let out, _) = events[0] {
+            XCTAssertEqual(out.data, png)
+        } else {
+            XCTFail("expected imageGenerated")
+        }
+    }
+
+    func testP07FailurePhaseFlushesPendingWithoutExportRetry() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: sampleDBAddress(),
+            missExport: true
+        )
+        let image = urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0")
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("p07-fail-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: log)
+        let sample = TurnObservation(markdown: "x", stopVisible: false, byteSize: 1, dbCompletion: .streaming)
+        let control = TurnControl()
+        let pendingState = coordinator.makeInitialState(chatUUID: "chat")
+        _ = coordinator.materializeGeneratedImages(
+            events: [.imageGenerated(image: image, obsSeq: 1)],
+            chatUUID: "chat",
+            turnId: "t",
+            obsSeq: 1,
+            sample: sample,
+            finishing: false,
+            allowNewAXImageExport: true,
+            exportDeadline: nil,
+            imageExport: pendingState,
+            control: control
+        )
+        XCTAssertEqual(driver.exportCallCount, 1)
+        XCTAssertFalse(pendingState.pending.isEmpty)
+        let failedSample = sample
+        let flushed = coordinator.materializeGeneratedImages(
+            events: [],
+            chatUUID: "chat",
+            turnId: "t",
+            obsSeq: 2,
+            sample: failedSample,
+            finishing: false,
+            allowNewAXImageExport: false,
+            exportDeadline: nil,
+            imageExport: pendingState,
+            control: control
+        )
+        XCTAssertEqual(driver.exportCallCount, 1)
+        XCTAssertTrue(pendingState.pending.isEmpty)
+        XCTAssertEqual(flushed.count, 1)
+        if case .imageGenerated(let out, _) = flushed[0] {
+            XCTAssertEqual(out.url, image.url)
+            XCTAssertNil(out.data)
+        } else {
+            XCTFail("expected url fallback image")
+        }
+        let logText = (try? String(contentsOfFile: log.path, encoding: .utf8)) ?? ""
+        XCTAssertFalse(logText.contains("retry=true"), logText)
+    }
+
+    func testP07AddressChatMismatchSkipsExport() {
+        var address = sampleDBAddress()
+        address.chatUUID = "other-chat"
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: address
+        )
+        let (_, log) = runP07Materialize(
+            driver: driver,
+            image: urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0"),
+            finishing: true,
+            allowNewAX: true
+        )
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=address_chat_mismatch"), log)
+        XCTAssertFalse(log.contains("slot:"), log)
+    }
+
+    func testP07BelowBaselineSkipsExport() {
+        var address = sampleDBAddress()
+        address.conversationImageIndex = 0
+        let driver = P07ImageExportTestDriver(
+            baseline: .assistantPK(100),
+            supportsAX: true,
+            address: address,
+            baselineImageCount: 2
+        )
+        let (_, log) = runP07Materialize(
+            driver: driver,
+            image: urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0"),
+            finishing: true,
+            allowNewAX: true
+        )
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=below_baseline"), log)
+        XCTAssertTrue(log.contains("minIdx=2"), log)
+    }
+
+    func testP07SettledRetrySkipsAlreadyAttemptedExport() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: sampleDBAddress(),
+            missExport: true
+        )
+        let image = urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0")
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("p07-retry-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: log)
+        let state = coordinator.makeInitialState(chatUUID: "chat")
+        var sample = TurnObservation(markdown: "x", stopVisible: false, byteSize: 1, dbCompletion: .streaming)
+        let control = TurnControl()
+        _ = coordinator.materializeGeneratedImages(
+            events: [.imageGenerated(image: image, obsSeq: 1)],
+            chatUUID: "chat",
+            turnId: "t",
+            obsSeq: 1,
+            sample: sample,
+            finishing: false,
+            allowNewAXImageExport: true,
+            exportDeadline: nil,
+            imageExport: state,
+            control: control
+        )
+        XCTAssertEqual(driver.exportCallCount, 1)
+        XCTAssertFalse(state.pending.isEmpty)
+        sample.dbCompletion = .complete
+        _ = coordinator.materializeGeneratedImages(
+            events: [],
+            chatUUID: "chat",
+            turnId: "t",
+            obsSeq: 2,
+            sample: sample,
+            finishing: true,
+            allowNewAXImageExport: true,
+            exportDeadline: nil,
+            imageExport: state,
+            control: control
+        )
+        XCTAssertEqual(driver.exportCallCount, 1)
+        let logText = (try? String(contentsOfFile: log.path, encoding: .utf8)) ?? ""
+        XCTAssertTrue(logText.contains("result=already_attempted"), logText)
+    }
+
+    func testP07ExportDeadlineSkipsDriverCall() {
+        let driver = P07ImageExportTestDriver(
+            baseline: .verifiedEmpty,
+            supportsAX: true,
+            address: sampleDBAddress()
+        )
+        let past = Date().addingTimeInterval(-1)
+        let (_, log) = runP07Materialize(
+            driver: driver,
+            image: urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0"),
+            finishing: true,
+            allowNewAX: true,
+            exportDeadline: past
+        )
+        XCTAssertEqual(driver.exportCallCount, 0)
+        XCTAssertTrue(log.contains("result=deadline"), log)
+    }
+
+    func runP07Materialize(
+        driver: P07ImageExportTestDriver,
+        image: DecodedGeneratedImage,
+        finishing: Bool,
+        allowNewAX: Bool,
+        exportDeadline: Date? = nil
+    ) -> ([TurnEvent], String) {
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("p07-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let log = TurnLog(environment: [:], directory: logDir)
+        let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: log)
+        let imageExport = coordinator.makeInitialState(chatUUID: "chat")
+        let sample = TurnObservation(
+            markdown: "x",
+            stopVisible: false,
+            byteSize: 1,
+            dbCompletion: finishing ? .complete : .streaming
+        )
+        let events = coordinator.materializeGeneratedImages(
+            events: [.imageGenerated(image: image, obsSeq: 1)],
+            chatUUID: "chat",
+            turnId: "t",
+            obsSeq: 1,
+            sample: sample,
+            finishing: finishing,
+            allowNewAXImageExport: allowNewAX,
+            exportDeadline: exportDeadline,
+            imageExport: imageExport,
+            control: TurnControl()
+        )
+        let logText = (try? String(contentsOfFile: log.path, encoding: .utf8)) ?? ""
+        return (events, logText)
+    }
+
+    func urlOnlyImage(slotKey: String) -> DecodedGeneratedImage {
+        DecodedGeneratedImage(
+            dedupKey: slotKey,
+            url: "https://img.example/p07.png",
+            altText: "cube",
+            blockSource: "f19.f21",
+            slotKey: slotKey
+        )
+    }
+
+    func sampleDBAddress() -> DBImageAddress {
+        DBImageAddress(
+            chatUUID: "chat",
+            messagePK: 418,
+            messageUUID: "m",
+            messageIndex: 0,
+            assistantTurnOrdinal: 0,
+            totalAssistantTurnsInChat: 1,
+            imageIndexInMessage: 0,
+            messageImageCount: 1,
+            conversationImageIndex: 0,
+            totalConversationImages: 1
+        )
+    }
+}
+
+private final class P07ImageExportTestDriver: AgentDriver {
+    let pollInterval: TimeInterval = 0.01
+    private let baseline: ImageExportBaseline
+    private let supportsAX: Bool
+    private let address: DBImageAddress?
+    private let baselineImageCount: Int?
+    private let missExport: Bool
+    private let exportPayload: ExportedGeneratedImage
+    private(set) var exportCallCount = 0
+
+    init(
+        baseline: ImageExportBaseline,
+        supportsAX: Bool,
+        address: DBImageAddress?,
+        missExport: Bool = false,
+        baselineImageCount: Int? = 0
+    ) {
+        self.baseline = baseline
+        self.supportsAX = supportsAX
+        self.address = address
+        self.baselineImageCount = baselineImageCount
+        self.missExport = missExport
+        self.exportPayload = ExportedGeneratedImage(
+            data: Data([0x01]),
+            mimeType: "image/png",
+            cardIdentifier: "card0",
+            widthPx: 1,
+            heightPx: 1,
+            elapsedMs: 1
+        )
+    }
+
+    var supportsAXImageExport: Bool { supportsAX }
+
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        _ = chatUUID
+        return baseline
+    }
+
+    func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
+        _ = chatUUID
+        _ = messagePK
+        _ = imageSlotKey
+        return address
+    }
+
+    func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
+        _ = chatUUID
+        _ = upToInclusivePK
+        return baselineImageCount
+    }
+
+    func exportGeneratedImage(
+        chatUUID: String,
+        image: DecodedGeneratedImage,
+        excludedCardIdentifiers: Set<String>,
+        address: DBImageAddress?,
+        minConversationImageIndex: Int,
+        shouldCancel: @escaping () -> Bool
+    ) -> ExportedGeneratedImage? {
+        _ = chatUUID
+        _ = image
+        _ = excludedCardIdentifiers
+        _ = address
+        _ = minConversationImageIndex
+        if shouldCancel() { return nil }
+        exportCallCount += 1
+        return missExport ? nil : exportPayload
+    }
+
+    func health() -> EnvironmentReport { EnvironmentReport() }
+    func currentModelName() -> String? { nil }
+    func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+        _ = mountDir
+        _ = model
+        _ = prompt
+        return existingChatUUID
+    }
+    func observation(chatUUID: String) -> TurnObservation {
+        _ = chatUUID
+        return TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
+    }
+    func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+        _ = chatUUID
+        _ = expected
+        _ = allow
+        return .success
+    }
+    func stopConversation(chatUUID: String) -> Bool {
+        _ = chatUUID
+        return true
     }
 }

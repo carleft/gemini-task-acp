@@ -9,7 +9,6 @@ enum ImageExportSupport {
     static let pngSoftLimit = 12 * 1024 * 1024
     static let jpegQuality = 0.90
     static let cardPollSeconds: TimeInterval = 4
-    static let copyRetryDelaySeconds: TimeInterval = 0.20
     static let defaultTimeoutMs = 15_000
     static let pollIntervalSeconds: TimeInterval = 0.10
     static let maxImageDimensionPx = 16_384
@@ -70,7 +69,7 @@ enum ImageExportSupport {
         return false
     }
 
-    /// Returns the exact raw `AXActionNames` entry to pass to `AXUIElementPerformAction`.
+    /// Recognizes historical Copy labels without invoking the action.
     static func findCopyImageAction(actionNames: [String], descriptions: [String] = []) -> String? {
         for (index, raw) in actionNames.enumerated() {
             if index < descriptions.count, isCopyImageLabel(descriptions[index]) {
@@ -103,8 +102,9 @@ enum ImageExportSupport {
         allCardsInChat: [ImageCardCandidate],
         minConversationImageIndex: Int
     ) -> ImageCardSelection? {
-        if address.conversationImageIndex < minConversationImageIndex
-            || allCardsInChat.count < address.totalConversationImages
+        if minConversationImageIndex < 0 || address.conversationImageIndex < minConversationImageIndex
+            || allCardsInChat.count != address.totalConversationImages
+            || assistantRows.flatMap({ $0.cards }) != allCardsInChat
             || address.conversationImageIndex >= allCardsInChat.count {
             return nil
         }
@@ -116,18 +116,15 @@ enum ImageExportSupport {
                address.imageIndexInMessage >= 0,
                address.imageIndexInMessage < row.cards.count {
                 let card = row.cards[address.imageIndexInMessage]
-                guard card.conversationIndex == address.conversationImageIndex,
+                guard card.hasCopyImageAction, !card.identifier.isEmpty,
+                      allCardsInChat.filter({ $0.identifier == card.identifier }).count == 1,
+                      allCardsInChat[address.conversationImageIndex] == card,
+                      card.conversationIndex == address.conversationImageIndex,
                       card.conversationIndex >= minConversationImageIndex else {
                     return nil
                 }
                 return ImageCardSelection(card: card, selection: "db_row")
             }
-        }
-        if allCardsInChat.count == address.totalConversationImages {
-            return ImageCardSelection(
-                card: allCardsInChat[address.conversationImageIndex],
-                selection: "db_conv_idx"
-            )
         }
         return nil
     }
@@ -215,47 +212,6 @@ enum ImageExportSupport {
         return nil
     }
 
-    static func pasteboardHasImage(_ pasteboard: NSPasteboard) -> Bool {
-        let types: [NSPasteboard.PasteboardType] = [
-            .png,
-            NSPasteboard.PasteboardType("public.jpeg"),
-            NSPasteboard.PasteboardType("public.tiff"),
-            NSPasteboard.PasteboardType("org.webmproject.webp"),
-            .tiff,
-        ]
-        if pasteboard.availableType(from: types) != nil { return true }
-        if let items = pasteboard.pasteboardItems {
-            for item in items {
-                if item.availableType(from: types) != nil { return true }
-            }
-        }
-        return false
-    }
-
-    static func readPasteboardRepresentations(_ pasteboard: NSPasteboard) -> [(type: String, data: Data)] {
-        var output: [(type: String, data: Data)] = []
-        let wanted = ["public.png", "public.jpeg", "org.webmproject.webp", "public.tiff"]
-        if let items = pasteboard.pasteboardItems {
-            for item in items {
-                for type in wanted {
-                    let pbType = NSPasteboard.PasteboardType(type)
-                    if let data = item.data(forType: pbType), !data.isEmpty {
-                        output.append((type, data))
-                    }
-                }
-            }
-        }
-        if output.isEmpty {
-            for type in wanted {
-                let pbType = NSPasteboard.PasteboardType(type)
-                if let data = pasteboard.data(forType: pbType), !data.isEmpty {
-                    output.append((type, data))
-                }
-            }
-        }
-        return output
-    }
-
     static func snapshotPasteboard(_ pasteboard: NSPasteboard) -> PasteboardSnapshot {
         guard let items = pasteboard.pasteboardItems else {
             return PasteboardSnapshot(items: [], isComplete: false)
@@ -276,148 +232,27 @@ enum ImageExportSupport {
         return PasteboardSnapshot(items: storedItems, isComplete: complete)
     }
 
-    static func shouldRestorePasteboard(
-        snapshot: PasteboardSnapshot,
-        mutatedByCopyChangeCount: Int?,
-        currentChangeCount: Int
-    ) -> Bool {
-        snapshot.isComplete
-            && mutatedByCopyChangeCount != nil
-            && currentChangeCount == mutatedByCopyChangeCount
+    static func verifiedImageMIME(_ data: Data) -> String? {
+        guard data.count <= DecodedMediaSupport.maxImageBytes,
+              let mime = DecodedMediaSupport.sniffMIME(data),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              CGImageSourceGetCount(source) > 0,
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              (1...maxImageDimensionPx).contains(width), (1...maxImageDimensionPx).contains(height),
+              CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 16
+              ] as CFDictionary) != nil,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
+        return mime
     }
 
-    static func restorePasteboard(_ pasteboard: NSPasteboard, snapshot: PasteboardSnapshot) {
-        restorePasteboard(pasteboard, snapshot: snapshot.items)
-    }
-
-    static func restorePasteboard(_ pasteboard: NSPasteboard, snapshot: [[NSPasteboard.PasteboardType: Data]]) {
-        pasteboard.clearContents()
-        guard !snapshot.isEmpty else { return }
-        var objects: [NSPasteboardItem] = []
-        for item in snapshot {
-            let restored = NSPasteboardItem()
-            for (type, data) in item {
-                restored.setData(data, forType: type)
-            }
-            objects.append(restored)
-        }
-        pasteboard.writeObjects(objects)
-    }
-
-    /// Runs the copy action in pure background and polls for the pasted result until `deadline`.
-    ///
-    /// There is no activation path in here. The action is performed as-is (once, or twice after a
-    /// short delay when the first `AXUIElementPerformAction` fails), then the pasteboard is polled
-    /// for the whole remaining budget so Gemini's first uncached `DownloadGeneratedImage` RPC
-    /// (observed 6–13 s) can land while another app stays frontmost. The caller wraps only the
-    /// short action call in `preservingFocus` as a defensive net.
-    static func copyImageInPureBackground<T>(
-        deadline: Date,
-        pollInterval: TimeInterval = pollIntervalSeconds,
-        retryDelay: TimeInterval = copyRetryDelaySeconds,
-        now: () -> Date = { Date() },
-        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
-        shouldCancel: () -> Bool,
-        performCopy: () -> Bool,
-        readResult: () -> T?
-    ) -> T? {
-        guard !shouldCancel(), now() < deadline else { return nil }
-        if !performCopy() {
-            if shouldCancel() { return nil }
-            if let result = readResult() { return result }
-            var remainingRetry = min(retryDelay, deadline.timeIntervalSince(now()))
-            while remainingRetry > 0 {
-                if shouldCancel() { return nil }
-                if let result = readResult() { return result }
-                let step = min(pollInterval, remainingRetry)
-                sleep(step)
-                remainingRetry -= step
-            }
-            guard !shouldCancel(), now() < deadline else { return nil }
-            if let result = readResult() { return result }
-            _ = performCopy()
-        }
-        while now() < deadline {
-            if shouldCancel() { return nil }
-            if let result = readResult() { return result }
-            let remaining = deadline.timeIntervalSince(now())
-            if remaining <= 0 { break }
-            sleep(min(pollInterval, remaining))
-        }
-        if shouldCancel() { return nil }
-        return readResult()
-    }
 }
 
 extension LiveGeminiAXDriver {
-    func exportGeneratedImageImpl(
-        chatUUID: String,
-        image: DecodedGeneratedImage,
-        excludedCardIdentifiers: Set<String>,
-        address: DBImageAddress?,
-        minConversationImageIndex: Int,
-        shouldCancel: @escaping () -> Bool
-    ) -> ExportedGeneratedImage? {
-        let started = Date()
-        let globalDeadline = started.addingTimeInterval(TimeInterval(ImageExportSupport.exportTimeoutMs()) / 1000.0)
-        lastImageExportDiagnostics = imageExportLogFields(
-            selection: address == nil ? "no_address" : "miss",
-            cards: 0,
-            dbTotal: address?.totalConversationImages ?? 0,
-            targetIdx: address?.conversationImageIndex ?? -1,
-            minIdx: minConversationImageIndex
-        )
-        guard ImageExportSupport.axExportEnabled() else { return nil }
-        guard let address else { return nil }
-
-        do {
-            let context = try requireApp()
-            if shouldCancel() { return nil }
-            if !chatUUID.isEmpty, !activeChatMatchesForExport(chatUUID, in: context.window) {
-                lastImageExportDiagnostics = imageExportLogFields(
-                    selection: "chat_mismatch",
-                    cards: 0,
-                    dbTotal: address.totalConversationImages,
-                    targetIdx: address.conversationImageIndex,
-                    minIdx: minConversationImageIndex
-                )
-                return nil
-            }
-            if shouldCancel() { return nil }
-            let window = try refreshedWindow(context.app, context.application)
-            guard let selected = waitForImageCard(
-                window: window,
-                address: address,
-                minConversationImageIndex: minConversationImageIndex,
-                excludedCardIdentifiers: excludedCardIdentifiers,
-                shouldCancel: shouldCancel,
-                globalDeadline: globalDeadline
-            ) else {
-                return nil
-            }
-            if shouldCancel() { return nil }
-            return copyImageFromCard(
-                selected.element,
-                cardIdentifier: selected.candidate.identifier,
-                started: started,
-                globalDeadline: globalDeadline,
-                shouldCancel: shouldCancel
-            )
-        } catch {
-            return nil
-        }
-    }
-
-    private func imageExportLogFields(
-        selection: String,
-        cards: Int,
-        dbTotal: Int,
-        targetIdx: Int,
-        minIdx: Int
-    ) -> String {
-        "selection=\(selection) cards=\(cards) dbTotal=\(dbTotal) targetIdx=\(targetIdx) minIdx=\(minIdx)"
-    }
-
     /// Sidebar `AXSelected` is authoritative. Window title stays stale on the Agent view.
     func activeChatMatchesForExport(_ chatUUID: String, in window: AXUIElement) -> Bool {
         if agentViewIsActive(in: window) { return false }
@@ -430,373 +265,5 @@ extension LiveGeminiAXDriver {
             let identifier = axString(element, "AXIdentifier")
             return role == "AXOpaqueProviderList" || identifier == "AXOpaqueProviderList"
         }) != nil
-    }
-
-    private func waitForImageCard(
-        window: AXUIElement,
-        address: DBImageAddress,
-        minConversationImageIndex: Int,
-        excludedCardIdentifiers: Set<String>,
-        shouldCancel: @escaping () -> Bool,
-        globalDeadline: Date
-    ) -> (candidate: ImageExportSupport.ImageCardCandidate, element: AXUIElement)? {
-        let cardWait = min(ImageExportSupport.cardPollSeconds, max(0, globalDeadline.timeIntervalSinceNow))
-        let deadline = Date().addingTimeInterval(cardWait)
-        while Date() < deadline {
-            if shouldCancel() { return nil }
-            if let match = pickImageCard(
-                in: window,
-                address: address,
-                minConversationImageIndex: minConversationImageIndex,
-                excludedCardIdentifiers: excludedCardIdentifiers
-            ) {
-                return match
-            }
-            Thread.sleep(forTimeInterval: ImageExportSupport.pollIntervalSeconds)
-        }
-        return pickImageCard(
-            in: window,
-            address: address,
-            minConversationImageIndex: minConversationImageIndex,
-            excludedCardIdentifiers: excludedCardIdentifiers
-        )
-    }
-
-    private func pickImageCard(
-        in window: AXUIElement,
-        address: DBImageAddress,
-        minConversationImageIndex: Int,
-        excludedCardIdentifiers: Set<String>
-    ) -> (candidate: ImageExportSupport.ImageCardCandidate, element: AXUIElement)? {
-        let collected = collectImageCards(in: window)
-        let assistantRows = collected.assistantRows.map { row in
-            ImageExportSupport.AssistantImageRow(cards: row.cards.map(\.candidate))
-        }
-        let allCards = collected.allCards.map(\.candidate)
-        guard let picked = ImageExportSupport.selectCardByDBAddress(
-            address: address,
-            assistantRows: assistantRows,
-            allCardsInChat: allCards,
-            minConversationImageIndex: minConversationImageIndex
-        ) else {
-            return nil
-        }
-        let index = picked.card.conversationIndex
-        guard index >= 0, index < collected.allCards.count else { return nil }
-        let item = collected.allCards[index]
-        if excludedCardIdentifiers.contains(item.candidate.identifier) {
-            lastImageExportDiagnostics = imageExportLogFields(
-                selection: "excluded",
-                cards: collected.allCards.count,
-                dbTotal: address.totalConversationImages,
-                targetIdx: address.conversationImageIndex,
-                minIdx: minConversationImageIndex
-            )
-            return nil
-        }
-        lastImageExportDiagnostics = imageExportLogFields(
-            selection: picked.selection,
-            cards: collected.allCards.count,
-            dbTotal: address.totalConversationImages,
-            targetIdx: address.conversationImageIndex,
-            minIdx: minConversationImageIndex
-        )
-        return (candidate: item.candidate, element: item.element)
-    }
-
-    private struct CollectedImageCard {
-        var candidate: ImageExportSupport.ImageCardCandidate
-        var element: AXUIElement
-    }
-
-    private struct CollectedAssistantRow {
-        var cards: [CollectedImageCard]
-    }
-
-    private struct CollectedImageCards {
-        var allCards: [CollectedImageCard]
-        var assistantRows: [CollectedAssistantRow]
-    }
-
-    /// Collect generated-image cards from the chat message scroll area in AX tree order.
-    private func collectImageCards(in window: AXUIElement) -> CollectedImageCards {
-        let content = cachedContentContainer(in: window)
-        guard let scrollArea = cachedScrollBar(in: window, content: content).area else {
-            return CollectedImageCards(allCards: [], assistantRows: [])
-        }
-        var allCards: [CollectedImageCard] = []
-        var assistantRows: [CollectedAssistantRow] = []
-        var nextConversationIndex = 0
-        var seenCardIDs: Set<String> = []
-        walkChatRows(
-            scrollArea,
-            depth: 0,
-            allCards: &allCards,
-            assistantRows: &assistantRows,
-            nextConversationIndex: &nextConversationIndex,
-            seenCardIDs: &seenCardIDs
-        )
-        return CollectedImageCards(allCards: allCards, assistantRows: assistantRows)
-    }
-
-    private func walkChatRows(
-        _ element: AXUIElement,
-        depth: Int,
-        allCards: inout [CollectedImageCard],
-        assistantRows: inout [CollectedAssistantRow],
-        nextConversationIndex: inout Int,
-        seenCardIDs: inout Set<String>
-    ) {
-        if depth > 40 { return }
-        let role = axString(element, kAXRoleAttribute)
-        if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return }
-        if role == "AXRow" {
-            var rowCards: [CollectedImageCard] = []
-            collectCardsInTreeOrder(
-                element,
-                depth: 0,
-                nextConversationIndex: &nextConversationIndex,
-                seenCardIDs: &seenCardIDs,
-                into: &rowCards
-            )
-            let assistant = isAssistantTurnRow(element, cards: rowCards)
-            if assistant {
-                assistantRows.append(CollectedAssistantRow(cards: rowCards))
-            }
-            allCards.append(contentsOf: rowCards)
-            return
-        }
-        if isGeneratedImageCard(element) {
-            appendImageCard(
-                element,
-                nextConversationIndex: &nextConversationIndex,
-                seenCardIDs: &seenCardIDs,
-                into: &allCards
-            )
-            return
-        }
-        for child in axChildren(element) {
-            walkChatRows(
-                child,
-                depth: depth + 1,
-                allCards: &allCards,
-                assistantRows: &assistantRows,
-                nextConversationIndex: &nextConversationIndex,
-                seenCardIDs: &seenCardIDs
-            )
-        }
-    }
-
-    private func collectCardsInTreeOrder(
-        _ element: AXUIElement,
-        depth: Int,
-        nextConversationIndex: inout Int,
-        seenCardIDs: inout Set<String>,
-        into output: inout [CollectedImageCard]
-    ) {
-        if depth > 40 { return }
-        if isGeneratedImageCard(element) {
-            appendImageCard(
-                element,
-                nextConversationIndex: &nextConversationIndex,
-                seenCardIDs: &seenCardIDs,
-                into: &output
-            )
-            return
-        }
-        for child in axChildren(element) {
-            collectCardsInTreeOrder(
-                child,
-                depth: depth + 1,
-                nextConversationIndex: &nextConversationIndex,
-                seenCardIDs: &seenCardIDs,
-                into: &output
-            )
-        }
-    }
-
-    private func isGeneratedImageCard(_ element: AXUIElement) -> Bool {
-        let rawIdentifier = axString(element, "AXIdentifier")
-        if ImageExportSupport.isGeneratedImageCardIdentifier(rawIdentifier) { return true }
-        let names = axActionNames(element)
-        let descriptions = names.map { axActionDescription(element, $0) }
-        return ImageExportSupport.findCopyImageAction(actionNames: names, descriptions: descriptions) != nil
-            && axString(element, kAXRoleAttribute) == "AXButton"
-    }
-
-    private func appendImageCard(
-        _ element: AXUIElement,
-        nextConversationIndex: inout Int,
-        seenCardIDs: inout Set<String>,
-        into output: inout [CollectedImageCard]
-    ) {
-        let names = axActionNames(element)
-        let descriptions = names.map { axActionDescription(element, $0) }
-        let rawIdentifier = axString(element, "AXIdentifier")
-        let identifier = ImageExportSupport.disambiguateCardIdentifier(
-            rawIdentifier,
-            index: nextConversationIndex,
-            seen: &seenCardIDs
-        )
-        let hasCopy = ImageExportSupport.findCopyImageAction(actionNames: names, descriptions: descriptions) != nil
-        let conversationIndex = nextConversationIndex
-        nextConversationIndex += 1
-        output.append(
-            CollectedImageCard(
-                candidate: ImageExportSupport.ImageCardCandidate(
-                    identifier: identifier,
-                    description: axString(element, kAXDescriptionAttribute),
-                    parentHeader: parentHeader(of: element),
-                    frame: axFrame(element),
-                    hasCopyImageAction: hasCopy,
-                    conversationIndex: conversationIndex
-                ),
-                element: element
-            )
-        )
-    }
-
-    /// Assistant turns carry generated-image cards or reply chrome; user/footer rows do not.
-    private func isAssistantTurnRow(
-        _ row: AXUIElement,
-        cards: [CollectedImageCard]
-    ) -> Bool {
-        if !cards.isEmpty { return true }
-        var buttons: [AXUIElement] = []
-        axFindAll(row, maxDepth: 12, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
-        var hasThumb = false
-        var hasStandaloneCopy = false
-        for button in buttons {
-            let identifier = axString(button, "AXIdentifier")
-            let title = axString(button, kAXTitleAttribute)
-            let description = axString(button, kAXDescriptionAttribute)
-            if identifier == "copy-button"
-                || GeminiUICatalog.isCopyResponseLabel(title)
-                || GeminiUICatalog.isCopyResponseLabel(description) {
-                return true
-            }
-            let folded = (title + " " + description).lowercased()
-            if GeminiUICatalog.isAssistantThumbButton(
-                identifier: identifier,
-                title: title,
-                description: description
-            ) {
-                hasThumb = true
-            }
-            if GeminiUICatalog.isAuxiliaryCopyLabel(title) || GeminiUICatalog.isAuxiliaryCopyLabel(description) {
-                hasStandaloneCopy = true
-            }
-            if folded.contains("regenerate") || title.contains("重新生成") || description.contains("重新生成") {
-                return true
-            }
-        }
-        return hasThumb && hasStandaloneCopy
-    }
-
-    private func parentHeader(of element: AXUIElement) -> String {
-        var current = axParent(element)
-        var hops = 0
-        while let node = current, hops < 8 {
-            let role = axString(node, kAXRoleAttribute)
-            if role == "AXHeading" || role == "AXRow" || role == "AXGroup" {
-                let description = axString(node, kAXDescriptionAttribute)
-                if !description.isEmpty { return description }
-                let title = axString(node, kAXTitleAttribute)
-                if !title.isEmpty { return title }
-            }
-            current = axParent(node)
-            hops += 1
-        }
-        return ""
-    }
-
-    private func copyImageFromCard(
-        _ card: AXUIElement,
-        cardIdentifier: String,
-        started: Date,
-        globalDeadline: Date,
-        shouldCancel: @escaping () -> Bool
-    ) -> ExportedGeneratedImage? {
-        let names = axActionNames(card)
-        let descriptions = names.map { axActionDescription(card, $0) }
-        guard let rawAction = ImageExportSupport.findCopyImageAction(actionNames: names, descriptions: descriptions) else {
-            return nil
-        }
-
-        let pasteboard = NSPasteboard.general
-        ImageExportSupport.clipboardLock.lock()
-        let snapshot = ImageExportSupport.snapshotPasteboard(pasteboard)
-        let snapshotChangeCount = pasteboard.changeCount
-        ImageExportSupport.clipboardLock.unlock()
-
-        var mutatedByCopyChangeCount: Int?
-        defer {
-            ImageExportSupport.clipboardLock.lock()
-            defer { ImageExportSupport.clipboardLock.unlock() }
-            if ImageExportSupport.shouldRestorePasteboard(
-                snapshot: snapshot,
-                mutatedByCopyChangeCount: mutatedByCopyChangeCount,
-                currentChangeCount: pasteboard.changeCount
-            ) {
-                ImageExportSupport.restorePasteboard(pasteboard, snapshot: snapshot)
-            }
-        }
-
-        func markMutationIfOurCopy() {
-            let current = pasteboard.changeCount
-            if current == snapshotChangeCount + 1, ImageExportSupport.pasteboardHasImage(pasteboard) {
-                mutatedByCopyChangeCount = current
-            }
-        }
-
-        func tryReadCopiedImage() -> ExportedGeneratedImage? {
-            ImageExportSupport.clipboardLock.lock()
-            defer { ImageExportSupport.clipboardLock.unlock() }
-            let current = pasteboard.changeCount
-            if current < snapshotChangeCount || current == snapshotChangeCount {
-                return nil
-            }
-            if current > snapshotChangeCount + 1 {
-                mutatedByCopyChangeCount = nil
-                return nil
-            }
-            if ImageExportSupport.pasteboardHasImage(pasteboard) {
-                markMutationIfOurCopy()
-            }
-            guard let normalized = ImageExportSupport.normalizePasteboardImage(
-                representations: ImageExportSupport.readPasteboardRepresentations(pasteboard)
-            ) else {
-                return nil
-            }
-            let elapsed = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
-            return ExportedGeneratedImage(
-                data: normalized.data,
-                mimeType: normalized.mimeType,
-                cardIdentifier: cardIdentifier,
-                widthPx: normalized.widthPx,
-                heightPx: normalized.heightPx,
-                elapsedMs: elapsed
-            )
-        }
-
-        return ImageExportSupport.copyImageInPureBackground(
-            deadline: globalDeadline,
-            // A foreign pasteboard write (or user copy) beyond our single mutation ends the wait early.
-            shouldCancel: {
-                if shouldCancel() { return true }
-                ImageExportSupport.clipboardLock.lock()
-                let foreign = pasteboard.changeCount > snapshotChangeCount + 1
-                ImageExportSupport.clipboardLock.unlock()
-                return foreign
-            },
-            performCopy: {
-                preservingFocus("exportGeneratedImage") {
-                    AXUIElementPerformAction(card, rawAction as CFString) == .success
-                }
-            },
-            readResult: {
-                tryReadCopiedImage()
-            }
-        )
     }
 }

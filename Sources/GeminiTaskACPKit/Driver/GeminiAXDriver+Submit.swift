@@ -29,22 +29,26 @@ extension LiveGeminiAXDriver {
         }
         ensureWALWatch()
 
+        func uiSelection() -> SidebarSelectionReadResult {
+            guard !isScreenLocked(), let window = GeminiAX.mainWindow(in: context.application), axSame(window, context.window) else { return .unreadable }
+            return readSelectedSidebarChatUUIDForAction(in: window)
+        }
+
         func liveSelection() -> SidebarSelectionReadResult {
-            guard let window = GeminiAX.mainWindow(in: context.application), axSame(window, context.window) else { return .unreadable }
-            let selection = readSelectedSidebarChatUUIDForAction(in: window)
+            let selection = uiSelection()
             if armedBaseline != nil && !verifyArmedStore() { return .unreadable }
             if let baseline = armedBaseline, case .selected(let id) = selection,
                !verifySubmitTarget(id, creating: existingChatUUID.isEmpty, expectedPath: baseline.storePath) {
                 return .unreadable
             }
-            return selection
+            return uiSelection() == selection ? selection : .unreadable
         }
 
         func selectionGuard(_ target: SendSelectionGuard.Target) -> SendSelectionGuard {
             SendSelectionGuard(
                 target: target,
                 clearCachedSelection: { self.cache.clearSelectedChat(clearLastKnown: false) },
-                readSelection: liveSelection
+                readSelection: liveSelection, readUI: uiSelection
             )
         }
 
@@ -110,19 +114,39 @@ extension LiveGeminiAXDriver {
             guard verifyArmedStore() else { throw BindingError.unavailable }
 
             let tSendStart = CFAbsoluteTimeGetCurrent()
-            var attachedRoots: [AXUIElement] = []
-            var attachedBaseline = 0
-            var attachmentChipBaseline = 0
-            if !attachments.isEmpty {
-                if let (_, window) = cachedWindow(for: context.app),
-                   let composer = cachedComposer(in: window) {
-                    attachedRoots = composerAttachmentRoots(from: composer)
-                    attachedBaseline = countAttachmentChips(in: attachedRoots)
+            let sendSelectionGuard = selectionGuard(.newTask(initial: initialSelection))
+            var inputAttachmentContext: SubmitInputAttachmentContext?
+            var attachmentRoots: [AXUIElement] = []
+            defer {
+                if !submitSendPressAttempted, let ctx = inputAttachmentContext {
+                    let roots = attachmentRoots.isEmpty
+                        ? composerAttachmentRoots(from: ctx.composer)
+                        : attachmentRoots
+                    if !roots.isEmpty {
+                        bestEffortRemoveAddedChips(
+                            in: roots, context: ctx, selectionGuard: sendSelectionGuard, sendPressAttempted: false
+                        )
+                    }
                 }
-                try attachImages(app: context.app, application: context.application, attachments: attachments)
-                if !attachedRoots.isEmpty {
-                    attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
+            }
+            do {
+                let prepared = try prepareInputAttachmentsForSend(
+                    app: context.app,
+                    application: context.application,
+                    attachments: attachments,
+                    selectionGuard: sendSelectionGuard,
+                    shouldCancel: shouldCancel
+                )
+                inputAttachmentContext = prepared.context
+                attachmentRoots = prepared.roots
+            } catch {
+                if shouldCancel?() == true {
+                    throw DriverError(
+                        message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                        kind: .axLockCancelled
+                    )
                 }
+                throw error
             }
             let sendStartedAt = Date()
             let minCreated = NewChatBindingSupport.minCreatedTimestamp(turnStartedAt: sendStartedAt)
@@ -142,8 +166,8 @@ extension LiveGeminiAXDriver {
                     application: context.application,
                     prompt: prompt,
                     hasAttachments: !attachments.isEmpty,
-                    attachmentRoots: attachedRoots,
-                    attachmentChipBaseline: attachmentChipBaseline,
+                    attachmentContext: inputAttachmentContext,
+                    attachmentRoots: attachmentRoots,
                     beforePress: {
                         beforeStore.maxMessagePK = try self.prepareNewChatPress(
                             before: beforeStore.bindingSnapshot, target: verifiedTargetUUID, minCreated: minCreated
@@ -157,18 +181,11 @@ extension LiveGeminiAXDriver {
                             verifiedTargetUUID: verifiedTargetUUID
                         )
                     },
-                    selectionGuard: selectionGuard(.newTask(initial: initialSelection)),
+                    selectionGuard: sendSelectionGuard,
                     shouldCancel: shouldCancel
                 )
             } catch {
                 clearInFlightSubmittedBaselineUnlessSendPressed()
-                if !submitSendPressAttempted, !attachments.isEmpty, !attachedRoots.isEmpty {
-                    bestEffortRemoveAddedChips(
-                        in: attachedRoots,
-                        baselineAtStart: attachedBaseline,
-                        count: attachments.count
-                    )
-                }
                 throw error
             }
             let newChatOutcome = try FollowupSendConfirmCoordinator.evaluate(
@@ -309,19 +326,40 @@ extension LiveGeminiAXDriver {
         inFlightSubmittedBaselineChat = existingChatUUID
         let baseMs = Int(((CFAbsoluteTimeGetCurrent() - tBaseStart) * 1000).rounded())
         let tSendStart = CFAbsoluteTimeGetCurrent()
-        var attachedRoots: [AXUIElement] = []
-        var attachedBaseline = 0
-        var attachmentChipBaseline = 0
-        if !attachments.isEmpty {
-            if let (_, window) = cachedWindow(for: context.app),
-               let composer = cachedComposer(in: window) {
-                attachedRoots = composerAttachmentRoots(from: composer)
-                attachedBaseline = countAttachmentChips(in: attachedRoots)
+        let sendSelectionGuard = selectionGuard(.followup(exactChatUUID: existingChatUUID))
+        var inputAttachmentContext: SubmitInputAttachmentContext?
+        var attachmentRoots: [AXUIElement] = []
+        defer {
+            if !submitSendPressAttempted, let ctx = inputAttachmentContext {
+                let roots = attachmentRoots.isEmpty
+                    ? composerAttachmentRoots(from: ctx.composer)
+                    : attachmentRoots
+                if !roots.isEmpty {
+                    bestEffortRemoveAddedChips(
+                        in: roots, context: ctx, selectionGuard: sendSelectionGuard, sendPressAttempted: false
+                    )
+                }
             }
-            try attachImages(app: context.app, application: context.application, attachments: attachments)
-            if !attachedRoots.isEmpty {
-                attachmentChipBaseline = countAttachmentChips(in: attachedRoots)
+        }
+        do {
+            let prepared = try prepareInputAttachmentsForSend(
+                app: context.app,
+                application: context.application,
+                attachments: attachments,
+                selectionGuard: sendSelectionGuard,
+                shouldCancel: shouldCancel
+            )
+            inputAttachmentContext = prepared.context
+            attachmentRoots = prepared.roots
+        } catch {
+            clearInFlightSubmittedBaselineUnlessSendPressed()
+            if shouldCancel?() == true {
+                throw DriverError(
+                    message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                    kind: .axLockCancelled
+                )
             }
+            throw error
         }
         let armed = armedBaseline ?? .empty
         if shouldCancel?() == true {
@@ -337,24 +375,17 @@ extension LiveGeminiAXDriver {
                 application: context.application,
                 prompt: prompt,
                 hasAttachments: !attachments.isEmpty,
-                attachmentRoots: attachedRoots,
-                attachmentChipBaseline: attachmentChipBaseline,
+                attachmentContext: inputAttachmentContext,
+                attachmentRoots: attachmentRoots,
                 beforePress: { try self.verifyFollowupPress(chatUUID: existingChatUUID, baseline: armed) },
                 dbNewUserRowCheck: {
                     self.confirmedUserRow(chatUUID: existingChatUUID, baseline: armed)
                 },
-                selectionGuard: selectionGuard(.followup(exactChatUUID: existingChatUUID)),
+                selectionGuard: sendSelectionGuard,
                 shouldCancel: shouldCancel
             )
         } catch {
             clearInFlightSubmittedBaselineUnlessSendPressed()
-            if !submitSendPressAttempted, !attachments.isEmpty, !attachedRoots.isEmpty {
-                bestEffortRemoveAddedChips(
-                    in: attachedRoots,
-                    baselineAtStart: attachedBaseline,
-                    count: attachments.count
-                )
-            }
             throw error
         }
         let followupOutcome = try FollowupSendConfirmCoordinator.evaluate(

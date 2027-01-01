@@ -1,6 +1,11 @@
 import Foundation
 
 extension L10n {
+    static func acpImageUnavailable(locale: AppLocale) -> String {
+        pick(locale, en: "A generated image could not be verified or delivered.",
+             zh: "有生成的图片无法核实或交付。")
+    }
+
     // MARK: - ACP JSON-RPC & Server Messages
 
     static func acpListSeparator(locale: AppLocale = L10n.current) -> String {

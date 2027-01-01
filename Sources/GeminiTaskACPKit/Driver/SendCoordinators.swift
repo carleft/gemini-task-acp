@@ -396,16 +396,36 @@ final class SendSelectionGuard {
     private let target: Target
     private let clearCachedSelection: () -> Void
     private let readSelection: () -> SidebarSelectionReadResult
+    private let readUI: () -> SidebarSelectionReadResult
 
-    init(target: Target, clearCachedSelection: @escaping () -> Void, readSelection: @escaping () -> SidebarSelectionReadResult) {
+    init(target: Target, clearCachedSelection: @escaping () -> Void, readSelection: @escaping () -> SidebarSelectionReadResult, readUI: (() -> SidebarSelectionReadResult)? = nil) {
         self.target = target
         self.clearCachedSelection = clearCachedSelection
         self.readSelection = readSelection
+        self.readUI = readUI ?? readSelection
     }
 
     func validate() throws {
         clearCachedSelection()
-        let current = readSelection()
+        try requireTarget(readSelection())
+    }
+
+    func validateUI() throws {
+        clearCachedSelection()
+        try requireTarget(readUI())
+    }
+
+    func performValidatedAction<T>(
+        prepare: () throws -> Void, verifyAttachments: () throws -> Void, action: () throws -> T
+    ) throws -> T {
+        try validate()
+        try prepare()
+        try verifyAttachments()
+        try validateUI()
+        return try action()
+    }
+
+    private func requireTarget(_ current: SidebarSelectionReadResult) throws {
         let matches: Bool
         switch (target, current) {
         case (.followup(let exact), .selected(let id)):

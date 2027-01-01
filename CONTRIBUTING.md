@@ -173,7 +173,7 @@ Public configuration keys and the 2 public env vars live in [`docs/configuration
 | `GEMINI_TASK_ACP_DB_SETTLE` | `2.0` | How long DB content must stay stable before flush (seconds). |
 | `GEMINI_TASK_ACP_DB_COMPLETE_SETTLE` | `0.15` | Settle time (seconds) after proto reports complete/stopped. |
 | `GEMINI_TASK_ACP_DELETE_ON_CLOSE_TIMEOUT` | `12` | Timeout in seconds for `session/close` AX deletion and DB confirmation (`1...30`). |
-| `GEMINI_TASK_ACP_IMAGE_AX_EXPORT` | on | Internal toggle used by tests for AX original image export. |
+| `GEMINI_TASK_ACP_IMAGE_AX_EXPORT` | on | Internal toggle used by tests for verifiable image-export coordination. Live `Gemini.app` original-image `Copy image` is disabled before `Copy` due to lack of independent byte-source proof ([`docs/decisions.md` §16](docs/decisions.md)); this toggle does not re-enable unverified Live clipboard copying (and P0.7 live host behavior remains unverified). |
 | `GEMINI_TASK_ACP_DECODE_F13_CONSENT` | on | Internal toggle used by tests for `f13` consent decoding. |
 | `GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE` | `4.0` | Internal grace timeout (seconds) used by tests for unresolved consent cards. |
 | `GEMINI_TASK_ACP_PERMISSION_CONVERGENCE_TIMEOUT` | `12.0` | Timeout (seconds) for post-click convergence on host-level denies and unexpected secondary dialogs (non-negative finite values). |

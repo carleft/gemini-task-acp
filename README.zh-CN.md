@@ -67,6 +67,7 @@ gemini-task-acp setup
 - **`Gemini.app` 界面语言：** 内置 AX 词表覆盖**英文**与**简体中文（`zh-Hans`）**。若使用其他界面语言，可仅对 `Gemini.app` 切换为英文：`defaults write com.google.GeminiMacOS AppleLanguages -array en`，随后重启。
 - **ad-hoc 签名发布包：** 升级到新版本（或 `npx` 缓存变化）后需重新确认一次钥匙串授权；选择 **「始终允许」** 后日常使用与重启电脑不会重复弹窗。
 - **同时仅一个前台回合：** 多进程可安全排队，但同一时刻只能有一个活跃提示词占用 `Gemini.app` 前台窗口。`Gemini.app` 私有数据库结构或 AX 标签变化可能导致桥接失效。
+- **输入附件与生成图片限制：** 输入图片在发送前会核对目标输入框与剪贴板归属；macOS `NSPasteboard` 无跨应用原子锁，外部剪贴板改动可能中止发送。由于 `ChatInfo2.store` 无法提供将剪贴板字节独立绑定到目标图片的摘要或所有权凭证，Live 原图复制（`Copy image`）已在发起复制前禁用；仅保留可核实的本轮 DB 内联图片与安全 `https://` 链接（链接可能需要已登录客户端才能打开，缺失结果会明确报告）。上方的 v0.3.1 演示录像早于该限制；P0.7 输入/导出约束目前尚未在实机 `Gemini.app` 上验证。
 
 <a id="privacy-and-safety"></a>
 ## 工作原理与隐私

@@ -9,7 +9,8 @@ final class LiveGeminiAXDriver: AgentDriver {
 
     let pollInterval: TimeInterval = 0.20
     let fastPollInterval: TimeInterval = 0.10
-    var supportsAXImageExport: Bool { true }
+    // No independent byte provenance for native Copy. Both export overloads default to nil.
+    var supportsAXImageExport: Bool { false }
     static let signInMessage = "Gemini.app is not signed in. Open Gemini, sign in, and try again."
     let queue = DispatchQueue(label: "gemini-task-acp.ax")
     let marker = DispatchSpecificKey<Bool>()
@@ -41,7 +42,6 @@ final class LiveGeminiAXDriver: AgentDriver {
     var lastObservedGeneration: UInt64 = 0
     var cache = AXCache()
     var healthTracker = AXHealthTracker()
-    var lastImageExportDiagnostics = ""
     var lastSubmitDiagnosticsValue: SubmitDiagnostics?
     var lastSubmitTimeoutSnapshotValue: SubmitTimeoutSnapshot?
     var lastStopEvidenceValue: StopTurnEvidence = .notAttempted
@@ -513,73 +513,46 @@ final class LiveGeminiAXDriver: AgentDriver {
         inFlightSubmittedBaselineChat = nil
     }
 
-    func exportGeneratedImage(
-        chatUUID: String,
-        image: DecodedGeneratedImage,
-        excludedCardIdentifiers: Set<String>,
-        shouldCancel: @escaping () -> Bool
-    ) -> ExportedGeneratedImage? {
-        exportGeneratedImage(
-            chatUUID: chatUUID,
-            image: image,
-            excludedCardIdentifiers: excludedCardIdentifiers,
-            address: nil,
-            minConversationImageIndex: 0,
-            shouldCancel: shouldCancel
-        )
+    private func imageBaseline(_ chatUUID: String) -> (TurnBaseline, TurnStoreReadPin)? {
+        guard let baseline = baselines[chatUUID], baseline.dbBaselineValid,
+              baseline.requireNewUserRow, baseline.storePath?.isEmpty == false,
+              let generation = baseline.storeGeneration,
+              baseline.storeDevice != 0, baseline.storeInode != 0,
+              (baseline.dbAssistantPK == nil) == (baseline.dbAssistantIndex == nil)
+        else { return nil }
+        return (baseline, TurnStoreReadPin(
+            generation: generation, device: baseline.storeDevice, inode: baseline.storeInode
+        ))
     }
 
-    func exportGeneratedImage(
-        chatUUID: String,
-        image: DecodedGeneratedImage,
-        excludedCardIdentifiers: Set<String>,
-        address: DBImageAddress?,
-        minConversationImageIndex: Int,
-        shouldCancel: @escaping () -> Bool
-    ) -> ExportedGeneratedImage? {
-        tryWithAXLock(
-            op: "exportGeneratedImage",
-            timeout: RuntimeConfig.axLockTimeout(),
-            shouldCancel: shouldCancel
-        ) {
-            exportGeneratedImageImpl(
-                chatUUID: chatUUID,
-                image: image,
-                excludedCardIdentifiers: excludedCardIdentifiers,
-                address: address,
-                minConversationImageIndex: minConversationImageIndex,
-                shouldCancel: shouldCancel
-            )
-        } ?? nil
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        sync {
+            guard let (baseline, _) = imageBaseline(chatUUID) else { return .unknown }
+            guard let pk = baseline.dbAssistantPK else { return .verifiedEmpty }
+            return pk > 0 ? .assistantPK(pk) : .unknown
+        }
     }
 
     func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
         sync {
-            decryptor.computeImageAddress(
-                chatUUID: chatUUID,
-                messagePK: messagePK,
-                imageSlotKey: imageSlotKey,
-                expectedStorePath: baselines[chatUUID]?.storePath
+            guard let (baseline, pin) = imageBaseline(chatUUID) else { return nil }
+            return decryptor.computeImageAddress(
+                chatUUID: chatUUID, messagePK: messagePK, imageSlotKey: imageSlotKey,
+                expectedStorePath: baseline.storePath, expectedStorePin: pin,
+                afterAssistantPK: baseline.dbAssistantPK
             )
         }
     }
 
     func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
         sync {
-            decryptor.conversationImageCount(
-                chatUUID: chatUUID,
-                upToInclusivePK: upToInclusivePK,
-                expectedStorePath: baselines[chatUUID]?.storePath
+            guard let (baseline, pin) = imageBaseline(chatUUID),
+                  let pk = upToInclusivePK, pk == baseline.dbAssistantPK else { return nil }
+            return decryptor.conversationImageCount(
+                chatUUID: chatUUID, upToInclusivePK: pk,
+                expectedStorePath: baseline.storePath, expectedStorePin: pin
             )
         }
-    }
-
-    func turnBaselineAssistantPK(chatUUID: String) -> Int64? {
-        sync { baselines[chatUUID]?.dbAssistantPK }
-    }
-
-    func lastImageExportLogFields() -> String {
-        sync { lastImageExportDiagnostics }
     }
 
     func releaseSession(chatUUID: String) {

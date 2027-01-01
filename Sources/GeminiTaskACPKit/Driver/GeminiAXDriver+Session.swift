@@ -702,16 +702,8 @@ extension LiveGeminiAXDriver {
         cache.clearConversationRefs()
         cache.contentContainer = nil
         cache.clearSelectedChat(clearLastKnown: true)
-        // Lightweight cleanup: clear any residual folder chip left on a new chat composer.
-        if let current = cache.window ?? GeminiAX.mainWindow(in: application),
-           let remove = removeFolderButton(current) {
-            _ = axPress(remove)
-            _ = waitUntil(1.5, intervalUs: 20_000) {
-                guard let win = GeminiAX.mainWindow(in: application) else { return false }
-                return self.removeFolderButton(win) == nil || self.folderButton(win) != nil
-            }
-            cache.clearConversationRefs()
-        }
+        // A residual folder selection has no ownership proof. The attachment
+        // scan rejects it before sending, leaving the user's selection intact.
     }
     func nextModelMenuItem(application: AXUIElement) -> AXUIElement? {
         axFindTopLevelMenuItem(in: application, matching: { info in

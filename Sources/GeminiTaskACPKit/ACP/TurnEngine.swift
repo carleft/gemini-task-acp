@@ -757,7 +757,9 @@ final class TurnEngine {
     private func emitImages(_ sample: TurnObservation, obsSeq: Int, into events: inout [TurnEvent]) {
         for image in sample.generatedImages {
             if emittedImageKeys.contains(image.dedupKey) { continue }
-            if let urlKey = image.urlKey, emittedImageURLKeys.contains(urlKey) { continue }
+            if let urlKey = image.urlKey {
+                if image.slotKey == nil && emittedImageURLKeys.contains(urlKey) { continue }
+            }
             emittedImageKeys.insert(image.dedupKey)
             if let urlKey = image.urlKey {
                 emittedImageURLKeys.insert(urlKey)

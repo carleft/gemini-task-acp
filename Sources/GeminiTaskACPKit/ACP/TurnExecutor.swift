@@ -250,7 +250,6 @@ final class TurnExecutor {
         var stored = submitted.stored
         let selected = submitted.selected
         let chatUUID = submitted.chatUUID
-        let firstTurn = submitted.firstTurn
         let turnId = submitted.turnId
         let trace = submitted.trace
         var obsSeq = 0
@@ -267,7 +266,7 @@ final class TurnExecutor {
             locale: locale
         )
         let presenter = selected.makeTurnPresenter(turnTag: turnTag, locale: locale)
-        let imageExport = imageExportCoordinator.makeInitialState(chatUUID: chatUUID, firstTurn: firstTurn)
+        let imageExport = imageExportCoordinator.makeInitialState(chatUUID: chatUUID)
         var permissions = PermissionGate()
         let clickRetryPolicy = approvalClickRetryPolicy ?? ApprovalClickRetryPolicy.from(environment: environment)
         let convergenceTimeout = RuntimeConfig.permissionConvergenceTimeout(environment: environment)
@@ -278,6 +277,7 @@ final class TurnExecutor {
         let errorGrace = RuntimeConfig.errorGrace(environment: environment)
         var errorGraceTracker = TurnErrorGraceTracker(graceInterval: errorGrace)
         let deadline = turnTimeout.map { Date().addingTimeInterval($0) }
+        imageExport.deadline = deadline
         var lastSample = TurnObservation(markdown: "", stopVisible: false, byteSize: 0)
         let stallTimeout = RuntimeConfig.stallTimeout(environment: environment)
         var watchdog = TurnStallWatchdog(timeout: stallTimeout)
@@ -968,6 +968,14 @@ final class TurnExecutor {
                 "turn end persistence skipped missing sessionId=\(stored.sessionId); not recreating from stale snapshot"
             )
         }
+        if counters.missingImage {
+            recorder.logEnd(
+                trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "image-unavailable",
+                sample: sample, engine: engine, polls: polls, counters: counters
+            )
+            return .failure(L10n.acpImageUnavailable(locale: L10n.resolve(environment: runtimeEnvironment)),
+                            data: ["code": "IMAGE_UNAVAILABLE"])
+        }
         let terminal = TurnTerminalOutcome.fromFinishBecause(because)
         recorder.logEnd(
             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: terminal.acpStopReason, because: because,
@@ -1162,19 +1170,23 @@ final class TurnExecutor {
         counters: inout TurnDispatchCounters
     ) {
         var output = output
+        let failurePhase = output.phase == .stopped || output.phase == .failed
+            || sample.dbCompletion == .stopped || sample.wasStopped || sample.error != nil
+        let pastDeadline = imageExport.deadline.map { Date() >= $0 } ?? false
+        let allowNewAXImageExport = !control.isCancelled() && !failurePhase && !pastDeadline
         output.events = imageExportCoordinator.materializeGeneratedImages(
             events: output.events,
             chatUUID: chatUUID,
             turnId: turnId,
             obsSeq: obsSeq,
             sample: sample,
-            finishing: output.canFinish
-                || output.phase == .complete
-                || output.phase == .stopped
-                || output.phase == .failed,
+            finishing: output.canFinish || output.terminal != nil,
+            allowNewAXImageExport: allowNewAXImageExport,
+            exportDeadline: imageExport.deadline,
             imageExport: imageExport,
             control: control
         )
+        counters.missingImage = imageExport.missingImage
         turnLog.performBatch {
             self.recorder.recordEngineEvents(
                 output.events,

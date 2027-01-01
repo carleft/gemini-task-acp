@@ -1,3 +1,4 @@
+import ApplicationServices
 import Darwin
 import Foundation
 
@@ -10,6 +11,12 @@ final class ImageInputAndPromptGuardTests {
         testUnknownContentBlocksAndBinaryResourceGuard()
         try testPromptInputImageStoreMaterializeCleanupAndSweep()
         testImageInputSupportAndCatalogMatching()
+        try testAttachmentScanFailures()
+        testInputAttachmentPasteboardAndMenuGuards()
+        testInputAttachmentChipEvidenceAndSendValidation()
+        testInputAttachmentRollbackRespectsOwnership()
+        try testWrappedTimelineAndPostPasteChildFaultRollback()
+        testComposerAttachmentHopSelectionAndSendGate()
         try testServerRejectsUnknownOnlyAndRunsImageOnlyAndMixedPrompts()
         try testServerRejectsMixedPromptWithInvalidImage()
     }
@@ -189,6 +196,551 @@ final class ImageInputAndPromptGuardTests {
         store.sweepStaleTempFiles(olderThan: 3600)
         XCTAssertFalse(FileManager.default.fileExists(atPath: stalePath.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: freshPath.path))
+    }
+
+    private func sampleAttachment(name: String, path: String) -> PromptAttachment {
+        PromptAttachment(
+            fileURL: URL(fileURLWithPath: path),
+            mimeType: "image/png",
+            displayName: name,
+            byteCount: 64,
+            isTemporary: true
+        )
+    }
+
+    private func chipStub(pid: pid_t, help: String = "", description: String = "") -> AttachmentChipSnapshot {
+        AttachmentChipSnapshot(element: AXUIElementCreateApplication(pid), help: help, description: description)
+    }
+
+    func testAttachmentScanFailures() throws {
+        let root = AXUIElementCreateApplication(7001)
+        let strip = AXUIElementCreateApplication(7002)
+        let chip = AXUIElementCreateApplication(7003)
+        let busy = AXUIElementCreateApplication(7004)
+        let timeline = AXUIElementCreateApplication(7005)
+        let row = AXUIElementCreateApplication(7006)
+        let column = AXUIElementCreateApplication(7007)
+        enum State: CaseIterable { case empty, inserted, uploading, unreadable, unknown, badAction, childFault, removeEN, removeZH, drift }
+        for state in State.allCases {
+            let scanner = ComposerAttachmentScanner(read: { element, attribute in
+                if axSame(element, row) { return .ok(attribute == kAXRoleAttribute ? "AXRow" : "AXTableRow") }
+                if axSame(element, column) { return .ok(attribute == kAXRoleAttribute ? "AXColumn" : "content") }
+                if axSame(element, timeline) { return .ok("AXScrollArea") }
+                if attribute == kAXRoleAttribute {
+                    if axSame(element, root) { return .ok("AXHostingView") }
+                    if axSame(element, strip) { return .ok("AXScrollArea") }
+                    if axSame(element, busy) { return .ok("AXBusyIndicator") }
+                    return .ok("AXButton")
+                }
+                if attribute == kAXDescriptionAttribute && state == .removeEN { return .ok(" Remove ") }
+                if attribute == kAXDescriptionAttribute && state == .removeZH { return .ok("移除\n") }
+                if attribute == kAXDescriptionAttribute && state != .unknown { return .ok("Preview attachment") }
+                return .missing
+            }, actions: { _ in
+                if state == .badAction { throw DriverError(message: "action fault") }
+                return ([], [])
+            }, children: { element in
+                if axSame(element, root) { return [.removeEN, .removeZH].contains(state) ? [timeline, chip] : [timeline, strip] }
+                if axSame(element, timeline) { return [row, column] }
+                if axSame(element, chip), state == .childFault { throw DriverError(message: "partial read") }
+                if axSame(element, chip) { return state == .uploading ? [busy] : [] }
+                if state == .unreadable { throw DriverError(message: "read fault") }
+                if state == .empty || state == .drift { return [] }
+                return [chip]
+            })
+            var sends = 0
+            var selected = "A"
+            let selection = SendSelectionGuard(target: .followup(exactChatUUID: "A"),
+                clearCachedSelection: {}, readSelection: {
+                    let previous = selected
+                    if state == .drift { selected = "B" }
+                    return .selected(previous)
+                }, readUI: { .selected(selected) })
+            try? selection.performValidatedAction(prepare: {}, verifyAttachments: {
+                let scan = try scanner.scan([root])
+                guard !scan.hasBusy, scan.chips.isEmpty else { throw DriverError(message: "unexpected chip") }
+            }, action: { sends += 1 })
+            XCTAssertEqual(sends, state == .empty ? 1 : 0)
+            if state == .inserted || state == .uploading {
+                let scan = try scanner.scan([root])
+                XCTAssertEqual(scan.hasBusy, state == .uploading)
+                XCTAssertEqual(scan.chips.count, 1)
+            }
+        }
+    }
+
+    func testInputAttachmentPasteboardAndMenuGuards() {
+        var attempts = 0
+        for scenario in 0...5 {
+            var active = true
+            var chat = "A"
+            let selection = SendSelectionGuard(target: .followup(exactChatUUID: "A"),
+                clearCachedSelection: {}, readSelection: { .selected(chat) })
+            if scenario == 0 { chat = "B" }
+            _ = try? InputAttachmentSendGuard.pressPaste(
+                prepare: { try selection.validate() }, validateItem: { scenario != 1 },
+                active: { active && scenario != 2 },
+                commit: { active = scenario != 3; if scenario == 4 { chat = "B" }; return true },
+                validateTarget: { try selection.validate(); return true },
+                press: { attempts += 1; return .success }
+            )
+            XCTAssertEqual(attempts, scenario == 5 ? 1 : 0)
+        }
+
+        let url = URL(fileURLWithPath: "/tmp/gtacp-evidence/photo.png")
+        let attachment = sampleAttachment(name: "photo.png", path: url.path)
+        XCTAssertEqual(InputAttachmentSendGuard.canonicalPasteboardFileURL(for: attachment).path, url.standardizedFileURL.path)
+
+        let menu = AXUIElementCreateApplication(8100)
+        let other = AXUIElementCreateApplication(8101)
+        for candidates in [[menu], [other], [menu, other]] {
+            var reads = 0
+            var cancels = 0
+            InputAttachmentSendGuard.cleanupMenu(
+                registered: nil, observe: { reads += 1; return reads == 1 ? [] : candidates },
+                owned: { axSame($0, menu) }, retry: { reads < 3 },
+                cancel: { XCTAssertTrue(axSame($0, menu)); cancels += 1 }
+            )
+            XCTAssertEqual(cancels, candidates.count == 1 && axSame(candidates.first, menu) ? 1 : 0)
+        }
+        let uniquePaste = [
+            (identifier: "_NS:29", title: "", description: "", enabled: true),
+            (identifier: "_NS:30", title: "Cut", description: "", enabled: true),
+        ]
+        XCTAssertEqual(InputAttachmentSendGuard.selectUniquePasteMenuIndex(candidates: uniquePaste), 0)
+
+        let ambiguous = [
+            (identifier: "_NS:29", title: "Paste", description: "", enabled: true),
+            (identifier: "", title: "粘贴", description: "", enabled: true),
+        ]
+        XCTAssertNil(InputAttachmentSendGuard.selectUniquePasteMenuIndex(candidates: ambiguous))
+    }
+
+    func testInputAttachmentChipEvidenceAndSendValidation() {
+        let path = "/var/tmp/clip.png"
+        let attachment = sampleAttachment(name: "clip.png", path: path)
+        XCTAssertTrue(InputAttachmentSendGuard.attachmentFilenameEvidence(
+            help: "clip.png",
+            description: "Preview attachment",
+            attachment: attachment
+        ))
+        XCTAssertFalse(InputAttachmentSendGuard.attachmentFilenameEvidence(
+            help: "not-clip.png",
+            description: "Preview attachment",
+            attachment: attachment
+        ))
+        XCTAssertFalse(InputAttachmentSendGuard.attachmentFilenameEvidence(
+            help: "xclip.png",
+            description: "Preview attachment",
+            attachment: attachment
+        ))
+
+        let localPath = "/Users/me/photos/vacation.jpg"
+        let localAttachment = PromptAttachment(
+            fileURL: URL(fileURLWithPath: localPath),
+            mimeType: "image/jpeg",
+            displayName: "vacation.jpg",
+            byteCount: 64,
+            isTemporary: false
+        )
+        XCTAssertTrue(InputAttachmentSendGuard.attachmentFilenameEvidence(
+            help: localPath,
+            description: "",
+            attachment: localAttachment
+        ))
+        XCTAssertFalse(InputAttachmentSendGuard.attachmentFilenameEvidence(
+            help: "vacation.jpg",
+            description: "",
+            attachment: localAttachment
+        ))
+
+        let before: [AttachmentChipSnapshot] = []
+        let chipNew = chipStub(pid: 8801, help: "clip.png", description: "Preview attachment")
+        let afterGood = [chipNew]
+        let record = InputAttachmentSendGuard.identifySingleNewChip(
+            before: before,
+            after: afterGood,
+            attachment: attachment
+        )
+        XCTAssertTrue(axSame(record?.chip.element, chipNew.element))
+
+        let afterTwo = [
+            chipStub(pid: 8802, help: "user.png", description: "Preview attachment"),
+            chipStub(pid: 8803, help: "clip.png", description: "Preview attachment"),
+        ]
+        XCTAssertNil(InputAttachmentSendGuard.identifySingleNewChip(before: before, after: afterTwo, attachment: attachment))
+
+        let composer = AXUIElementCreateApplication(8700)
+        var context = SubmitInputAttachmentContext(
+            requestedCount: 1,
+            textOnly: false,
+            baselineChips: [],
+            addedRecords: [record!],
+            rootsHopLevel: 2,
+            composer: composer,
+            postAttachClipboardChangeCount: 9
+        )
+        XCTAssertNil(InputAttachmentSendGuard.validateForSend(
+            context: context,
+            currentChips: afterGood,
+            hasBusy: false,
+            clipboardChangeCount: 9,
+            composer: composer
+        ))
+
+        XCTAssertEqual(
+            InputAttachmentSendGuard.validateForSend(
+                context: context,
+                currentChips: afterGood,
+                hasBusy: false,
+                clipboardChangeCount: 10,
+                composer: composer
+            ),
+            .foreignClipboard
+        )
+
+        context.postAttachClipboardChangeCount = nil
+        context.textOnly = true
+        context.addedRecords = []
+        context.requestedCount = 0
+        XCTAssertEqual(
+            InputAttachmentSendGuard.validateForSend(
+                context: context,
+                currentChips: afterGood,
+                hasBusy: false,
+                clipboardChangeCount: nil,
+                composer: composer
+            ),
+            .unexpectedPreexistingChip
+        )
+        XCTAssertNil(InputAttachmentSendGuard.validateForSend(
+            context: context,
+            currentChips: [],
+            hasBusy: false,
+            clipboardChangeCount: nil,
+            composer: composer
+        ))
+    }
+
+    func testComposerAttachmentHopSelectionAndSendGate() {
+        let composer = AXUIElementCreateApplication(9000)
+        let hop2Scroll = AXUIElementCreateApplication(9001)
+        let hop3Host = AXUIElementCreateApplication(9002)
+        let hop2Host = AXUIElementCreateApplication(9003)
+
+        let newChat = ComposerAttachmentScope.selectAttachmentRoot(
+            hop2Role: "AXScrollArea",
+            hop2: hop2Scroll,
+            hop3Role: "AXHostingView",
+            hop3: hop3Host,
+            composer: composer
+        )
+        XCTAssertEqual(newChat?.hopLevel, 3)
+        XCTAssertTrue(axSame(newChat?.roots[0], hop3Host))
+
+        let activeChat = ComposerAttachmentScope.selectAttachmentRoot(
+            hop2Role: "AXHostingView",
+            hop2: hop2Host,
+            hop3Role: "AXGroup",
+            hop3: hop3Host,
+            composer: composer
+        )
+        XCTAssertEqual(activeChat?.hopLevel, 2)
+        XCTAssertTrue(axSame(activeChat?.roots[0], hop2Host))
+
+        XCTAssertNil(ComposerAttachmentScope.selectAttachmentRoot(
+            hop2Role: nil,
+            hop2: nil,
+            hop3Role: "AXHostingView",
+            hop3: hop3Host,
+            composer: composer
+        ))
+        XCTAssertNil(ComposerAttachmentScope.selectAttachmentRoot(
+            hop2Role: nil,
+            hop2: nil,
+            hop3Role: nil,
+            hop3: nil,
+            composer: composer
+        ))
+        XCTAssertNil(ComposerAttachmentScope.selectAttachmentRoot(
+            hop2Role: "AXScrollArea",
+            hop2: hop2Scroll,
+            hop3Role: nil,
+            hop3: nil,
+            composer: composer
+        ))
+        XCTAssertNil(ComposerAttachmentScope.selectAttachmentRoot(
+            hop2Role: "AXScrollArea",
+            hop2: hop2Scroll,
+            hop3Role: "AXGroup",
+            hop3: hop3Host,
+            composer: composer
+        ))
+        XCTAssertNil(ComposerAttachmentScope.selectAttachmentRoot(
+            hop2Role: "AXGroup",
+            hop2: hop2Host,
+            hop3Role: "AXHostingView",
+            hop3: hop3Host,
+            composer: composer
+        ))
+
+        let unknownChip = chipStub(pid: 9010, help: "foreign.png", description: "Preview attachment")
+        let staged = chipStub(pid: 9011, help: "ours.png", description: "Preview attachment")
+        let attachment = sampleAttachment(name: "ours.png", path: "/tmp/ours.png")
+        let record = InputAttachmentPasteRecord(attachment: attachment, chip: staged)
+        var context = SubmitInputAttachmentContext(
+            requestedCount: 1,
+            textOnly: false,
+            baselineChips: [],
+            addedRecords: [record],
+            rootsHopLevel: 2,
+            composer: composer,
+            postAttachClipboardChangeCount: nil
+        )
+        XCTAssertEqual(
+            InputAttachmentSendGuard.validateForSend(
+                context: context,
+                currentChips: [unknownChip],
+                hasBusy: false,
+                clipboardChangeCount: nil,
+                composer: composer
+            ),
+            .missingRequestedChip
+        )
+        XCTAssertEqual(
+            InputAttachmentSendGuard.validateForSend(
+                context: context,
+                currentChips: [staged, unknownChip],
+                hasBusy: false,
+                clipboardChangeCount: nil,
+                composer: composer
+            ),
+            .extraChip
+        )
+        XCTAssertNil(
+            InputAttachmentSendGuard.validateForSend(
+                context: context,
+                currentChips: [staged],
+                hasBusy: false,
+                clipboardChangeCount: nil,
+                composer: composer
+            )
+        )
+        context.postAttachClipboardChangeCount = nil
+        context.textOnly = true
+        context.addedRecords = []
+        context.requestedCount = 0
+        XCTAssertEqual(
+            InputAttachmentSendGuard.validateForSend(
+                context: context,
+                currentChips: [unknownChip],
+                hasBusy: false,
+                clipboardChangeCount: nil,
+                composer: composer
+            ),
+            .unexpectedPreexistingChip
+        )
+    }
+
+    func testInputAttachmentRollbackRespectsOwnership() {
+        let userChip = chipStub(pid: 8901, help: "user.jpg", description: "Preview attachment")
+        let bridgeChip = chipStub(pid: 8902, help: "a.png", description: "Preview attachment")
+        let ours = InputAttachmentPasteRecord(
+            attachment: sampleAttachment(name: "a.png", path: "/tmp/a.png"),
+            chip: bridgeChip
+        )
+        let context = SubmitInputAttachmentContext(
+            requestedCount: 1,
+            textOnly: false,
+            baselineChips: [],
+            addedRecords: [ours],
+            rootsHopLevel: 2,
+            composer: AXUIElementCreateApplication(8900),
+            postAttachClipboardChangeCount: nil
+        )
+        let current = [
+            userChip,
+            bridgeChip,
+            chipStub(pid: 8903, help: "extra.png", description: "Preview attachment"),
+        ]
+        XCTAssertFalse(InputAttachmentSendGuard.consumed(context, scan: .init(chips: current, hasBusy: false)))
+        XCTAssertTrue(InputAttachmentSendGuard.consumed(context, scan: .init(chips: [], hasBusy: false)))
+        let replacement = chipStub(pid: 8905, help: bridgeChip.help, description: bridgeChip.description)
+        XCTAssertTrue(InputAttachmentSendGuard.rollbackChipElements(
+            context: context, currentChips: [replacement], sendPressAttempted: false
+        ).isEmpty)
+        XCTAssertNotNil(InputAttachmentSendGuard.validateForSend(
+            context: context, currentChips: [replacement], hasBusy: false, clipboardChangeCount: nil,
+            composer: context.composer
+        ))
+        let rollback = InputAttachmentSendGuard.rollbackChipElements(
+            context: context,
+            currentChips: current,
+            sendPressAttempted: false
+        )
+        XCTAssertEqual(rollback.count, 1)
+        XCTAssertTrue(axSame(rollback[0], bridgeChip.element))
+        XCTAssertTrue(InputAttachmentSendGuard.rollbackChipElements(
+            context: context,
+            currentChips: current,
+            sendPressAttempted: true
+        ).isEmpty)
+        XCTAssertTrue(InputAttachmentSendGuard.rollbackChipElements(
+            context: context,
+            currentChips: [userChip],
+            sendPressAttempted: false
+        ).isEmpty)
+    }
+
+    func testWrappedTimelineAndPostPasteChildFaultRollback() throws {
+        // Documented §5.2 wrapped timeline: AXScrollArea -> AXGroup -> [AXRow(AXTableRow), AXRow(footer), AXColumn(content)]
+        let root = AXUIElementCreateApplication(7101)
+        let timeline = AXUIElementCreateApplication(7102)
+        let group = AXUIElementCreateApplication(7103)
+        let turnRow = AXUIElementCreateApplication(7104)
+        let footerRow = AXUIElementCreateApplication(7105)
+        let column = AXUIElementCreateApplication(7106)
+        let strip = AXUIElementCreateApplication(7107)
+        let stray = AXUIElementCreateApplication(7108)
+        let busy = AXUIElementCreateApplication(7109)
+
+        enum TimelineMode { case wrappedEmpty, wrappedWithFooter, wrappedWithStray, wrappedWithBusy, adjacentStray, adjacentBusy }
+        for mode in [TimelineMode.wrappedEmpty, .wrappedWithFooter, .wrappedWithStray, .wrappedWithBusy, .adjacentStray, .adjacentBusy] {
+            let scanner = ComposerAttachmentScanner(read: { element, attribute in
+                if axSame(element, root) { return attribute == kAXRoleAttribute ? .ok("AXHostingView") : .missing }
+                if axSame(element, timeline) || axSame(element, strip) { return attribute == kAXRoleAttribute ? .ok("AXScrollArea") : .missing }
+                if axSame(element, group) { return attribute == kAXRoleAttribute ? .ok("AXGroup") : .missing }
+                if axSame(element, turnRow) {
+                    if attribute == kAXRoleAttribute { return .ok("AXRow") }
+                    if attribute == kAXSubroleAttribute { return .ok("AXTableRow") }
+                    return .missing
+                }
+                if axSame(element, footerRow) {
+                    return attribute == kAXRoleAttribute ? .ok("AXRow") : .missing
+                }
+                if axSame(element, column) {
+                    if attribute == kAXRoleAttribute { return .ok("AXColumn") }
+                    if attribute == "AXIdentifier" { return .ok("content") }
+                    return .missing
+                }
+                if axSame(element, busy) { return attribute == kAXRoleAttribute ? .ok("AXBusyIndicator") : .missing }
+                if axSame(element, stray) {
+                    if attribute == kAXRoleAttribute { return .ok("AXButton") }
+                    if attribute == kAXDescriptionAttribute { return .ok("Unknown control") }
+                    return .missing
+                }
+                return .missing
+            }, actions: { _ in ([], []) }, children: { element in
+                if axSame(element, root) {
+                    return [.adjacentStray, .adjacentBusy].contains(mode) ? [timeline, strip] : [timeline]
+                }
+                if axSame(element, timeline) { return [group] }
+                if axSame(element, group) {
+                    switch mode {
+                    case .wrappedEmpty, .adjacentStray, .adjacentBusy: return [turnRow, column]
+                    case .wrappedWithFooter: return [turnRow, footerRow, column]
+                    case .wrappedWithStray: return [turnRow, column, stray]
+                    case .wrappedWithBusy: return [turnRow, column, busy]
+                    }
+                }
+                if axSame(element, strip) {
+                    return mode == .adjacentBusy ? [busy] : [stray]
+                }
+                return []
+            })
+            var sends = 0
+            let selection = SendSelectionGuard(
+                target: .followup(exactChatUUID: "A"),
+                clearCachedSelection: {},
+                readSelection: { .selected("A") },
+                readUI: { .selected("A") }
+            )
+            try? selection.performValidatedAction(prepare: {}, verifyAttachments: {
+                let scan = try scanner.scan([root])
+                guard !scan.hasBusy, scan.chips.isEmpty else { throw DriverError(message: "blocked") }
+            }, action: { sends += 1 })
+            let shouldPass = (mode == .wrappedEmpty || mode == .wrappedWithFooter)
+            XCTAssertEqual(sends, shouldPass ? 1 : 0, "mode=\(mode)")
+            if mode == .adjacentBusy {
+                let scan = try scanner.scan([root])
+                XCTAssertTrue(scan.hasBusy, "mode=\(mode)")
+            } else if mode == .wrappedWithBusy {
+                var threw = false
+                do { _ = try scanner.scan([root]) } catch { threw = true }
+                XCTAssertTrue(threw, "wrapped busy timeline must fail closed")
+            }
+        }
+
+        // Production post-paste registration + rollback helper under child read fault:
+        // Case 1: only replacement B appears after A's first scan throws -> zero Remove(B), zero Send.
+        // Case 2: previously registered item prev + failed child scan on A, later sees [prev, B] -> Remove(prev) once, zero Remove(B), zero Send.
+        let prevChip = chipStub(pid: 7201, help: "prev.png", description: "Preview attachment")
+        let chipA = chipStub(pid: 7202, help: "a.png", description: "Preview attachment")
+        let chipB = chipStub(pid: 7203, help: "a.png", description: "Preview attachment")
+        let composer = AXUIElementCreateApplication(7200)
+        let prevAtt = sampleAttachment(name: "prev.png", path: "/tmp/prev.png")
+        let attA = sampleAttachment(name: "a.png", path: "/tmp/a.png")
+
+        for withPrev in [false, true] {
+            var context = SubmitInputAttachmentContext(
+                requestedCount: withPrev ? 2 : 1,
+                textOnly: false,
+                baselineChips: [],
+                addedRecords: withPrev ? [InputAttachmentPasteRecord(attachment: prevAtt, chip: prevChip)] : [],
+                rootsHopLevel: 2,
+                composer: composer,
+                postAttachClipboardChangeCount: nil
+            )
+            let before = context.addedRecords.map(\.chip)
+            var pendingPaste = true
+            var sends = 0
+            let failingScanner = ComposerAttachmentScanner(read: { element, attribute in
+                if attribute == kAXRoleAttribute {
+                    if axSame(element, composer) { return .ok("AXHostingView") }
+                    return .ok("AXButton")
+                }
+                if attribute == kAXDescriptionAttribute { return .ok("Preview attachment") }
+                if attribute == kAXHelpAttribute {
+                    if axSame(element, prevChip.element) { return .ok("prev.png") }
+                    if axSame(element, chipA.element) { return .ok("a.png") }
+                }
+                return .missing
+            }, actions: { _ in ([], []) }, children: { element in
+                if axSame(element, composer) {
+                    return withPrev ? [prevChip.element, chipA.element] : [chipA.element]
+                }
+                if axSame(element, chipA.element) {
+                    throw DriverError(message: "child read fault", stage: .imageAttachFailed)
+                }
+                return []
+            })
+            var removed: [AXUIElement] = []
+            do {
+                let firstScan = try failingScanner.scan([composer])
+                guard InputAttachmentSendGuard.registerFirstChangeIfPending(
+                    pendingPaste: &pendingPaste, before: before, current: firstScan.chips,
+                    attachment: attA, context: &context
+                ) else {
+                    throw DriverError(message: "conflict", stage: .imageAttachFailed)
+                }
+                sends += 1
+            } catch {
+                XCTAssertTrue(pendingPaste)
+                let laterSnapshot = withPrev ? [prevChip, chipB] : [chipB]
+                InputAttachmentSendGuard.performVerifiedRollback(
+                    context: context,
+                    sendPressAttempted: false,
+                    scan: { laterSnapshot },
+                    remove: { removed.append($0.element) }
+                )
+            }
+            XCTAssertEqual(sends, 0)
+            XCTAssertEqual(removed.count, withPrev ? 1 : 0)
+            XCTAssertFalse(removed.contains(where: { axSame($0, chipB.element) }))
+            if withPrev {
+                XCTAssertTrue(axSame(removed[0], prevChip.element))
+            }
+        }
     }
 
     func testImageInputSupportAndCatalogMatching() {

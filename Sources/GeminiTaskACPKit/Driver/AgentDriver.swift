@@ -17,6 +17,12 @@ enum DeleteConversationOutcome: Equatable {
     }
 }
 
+enum ImageExportBaseline: Equatable {
+    case unknown
+    case verifiedEmpty
+    case assistantPK(Int64)
+}
+
 protocol AgentDriver: AnyObject {
     var pollInterval: TimeInterval { get }
     var fastPollInterval: TimeInterval { get }
@@ -73,14 +79,13 @@ protocol AgentDriver: AnyObject {
         minConversationImageIndex: Int,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage?
-    /// Live Gemini AX can materialize URL-only generated images. Mocks default to false.
+    /// Only drivers with independent proof of image provenance may opt in.
     var supportsAXImageExport: Bool { get }
     /// DB address of one generated image. Mocks default to `nil`.
     func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress?
-    /// Generated-image count across assistant rows. Mocks default to `0`.
+    /// Generated-image count across assistant rows. An unavailable count is unknown.
     func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int?
-    /// Latest assistant `Z_PK` recorded as this turn's baseline. Mocks default to `nil`.
-    func turnBaselineAssistantPK(chatUUID: String) -> Int64?
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline
     /// Last AX image-export selection diagnostics for `image_export` logs.
     func lastImageExportLogFields() -> String
     /// Submit confirmation provenance from the most recent successful `submit`.
@@ -219,14 +224,8 @@ extension AgentDriver {
         minConversationImageIndex: Int,
         shouldCancel: @escaping () -> Bool
     ) -> ExportedGeneratedImage? {
-        _ = address
-        _ = minConversationImageIndex
-        return exportGeneratedImage(
-            chatUUID: chatUUID,
-            image: image,
-            excludedCardIdentifiers: excludedCardIdentifiers,
-            shouldCancel: shouldCancel
-        )
+        // Never discard the address by delegating to the unscoped overload.
+        nil
     }
     func computeImageAddress(chatUUID: String, messagePK: Int64, imageSlotKey: String) -> DBImageAddress? {
         _ = chatUUID
@@ -237,11 +236,10 @@ extension AgentDriver {
     func conversationImageCount(chatUUID: String, upToInclusivePK: Int64?) -> Int? {
         _ = chatUUID
         _ = upToInclusivePK
-        return 0
-    }
-    func turnBaselineAssistantPK(chatUUID: String) -> Int64? {
-        _ = chatUUID
         return nil
+    }
+    func imageExportBaseline(chatUUID: String) -> ImageExportBaseline {
+        .unknown
     }
     func lastImageExportLogFields() -> String { "" }
     func lastSubmitDiagnostics() -> SubmitDiagnostics? { nil }

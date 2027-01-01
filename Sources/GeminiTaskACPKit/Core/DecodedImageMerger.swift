@@ -75,61 +75,16 @@ extension DecodedMediaSupport {
         var merged: [DecodedGeneratedImage] = []
         var indexByKey: [String: Int] = [:]
 
-        func validatedURL(_ image: DecodedGeneratedImage) -> String? {
-            guard let url = image.url, !url.isEmpty else { return nil }
-            return url
-        }
-
-        func upsert(_ image: DecodedGeneratedImage) {
-            if let idx = indexByKey[image.dedupKey] {
-                if merged[idx].blockSource == "f19.f2", image.blockSource == "f19.f21" {
-                    var preferred = mergeImageMetadata(image, merged[idx])
-                    preferred.blockSource = "f19.f21"
-                    merged[idx] = preferred
-                    indexByKey[preferred.dedupKey] = idx
-                } else {
-                    merged[idx] = mergeImageMetadata(merged[idx], image)
-                }
-                return
-            }
-            if let urlKey = image.urlKey,
-               let idx = merged.firstIndex(where: { $0.urlKey == urlKey }) {
-                if merged[idx].blockSource == "f19.f2", image.blockSource == "f19.f21" {
-                    let previousKey = merged[idx].dedupKey
-                    var preferred = mergeImageMetadata(image, merged[idx])
-                    preferred.blockSource = "f19.f21"
-                    indexByKey.removeValue(forKey: previousKey)
-                    merged[idx] = preferred
-                    indexByKey[preferred.dedupKey] = idx
-                } else {
-                    merged[idx] = mergeImageMetadata(merged[idx], image)
-                }
-                return
-            }
-            if let url = validatedURL(image) {
-                if image.blockSource == "f19.f2",
-                   let idx = merged.firstIndex(where: { $0.blockSource == "f19.f21" && $0.url == url }) {
-                    merged[idx] = mergeImageMetadata(merged[idx], image)
-                    return
-                }
-                if image.blockSource == "f19.f21",
-                   let idx = merged.firstIndex(where: { $0.blockSource == "f19.f2" && $0.url == url }) {
-                    let previousKey = merged[idx].dedupKey
-                    var preferred = mergeImageMetadata(image, merged[idx])
-                    preferred.blockSource = "f19.f21"
-                    indexByKey.removeValue(forKey: previousKey)
-                    merged[idx] = preferred
-                    indexByKey[preferred.dedupKey] = idx
-                    return
-                }
-            }
-            guard merged.count < cap else { return }
-            indexByKey[image.dedupKey] = merged.count
-            merged.append(image)
-        }
-
         for image in existing + incoming {
-            upsert(image)
+            // A local slot exists before the decryptor stamps the row PK.
+            // Signed URLs may rotate or be shared by distinct images.
+            let key = image.slotKey ?? image.localSlotKey.map { "local:" + $0 } ?? image.dedupKey
+            if let index = indexByKey[key] {
+                merged[index] = mergeImageMetadata(merged[index], image)
+            } else if merged.count < cap {
+                indexByKey[key] = merged.count
+                merged.append(image)
+            }
         }
         return merged
     }

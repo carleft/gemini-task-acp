@@ -1,6 +1,7 @@
 import Foundation
 
 struct TurnDispatchCounters {
+    var missingImage = false
     var answerChunks = 0
     var thoughtChunks = 0
     var statusChunks = 0

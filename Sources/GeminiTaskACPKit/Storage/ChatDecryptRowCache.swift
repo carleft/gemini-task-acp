@@ -66,7 +66,8 @@ final class ChatDecryptRowCache {
         return entry.row
     }
 
-    /// Keep the first non-empty alt / inline bytes / dimensions for a slot across row re-flushes.
+    /// Keep first-seen non-empty alt/dimensions across row re-flushes, while allowing newer non-empty
+    /// inline bytes (e.g. a later Z_OPT completing a truncated header) to replace stale bytes.
     func preserveFirstSeenImageMetadata(
         pk: Int64,
         images: [DecodedGeneratedImage]
@@ -84,6 +85,10 @@ final class ChatDecryptRowCache {
         return images.map { image in
             guard let slot = image.slotKey, let earlier = previousBySlot[slot] else { return image }
             var merged = DecodedMediaSupport.mergeImageMetadata(earlier, image)
+            if let incomingData = image.data, !incomingData.isEmpty {
+                merged.data = incomingData
+                merged.mimeType = image.mimeType ?? merged.mimeType
+            }
             merged.url = image.url ?? merged.url
             merged.urlKey = image.urlKey ?? merged.urlKey
             merged.dedupKey = image.dedupKey

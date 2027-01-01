@@ -10,8 +10,8 @@ extension LiveGeminiAXDriver {
         application: AXUIElement,
         prompt: String,
         hasAttachments: Bool = false,
+        attachmentContext: SubmitInputAttachmentContext? = nil,
         attachmentRoots: [AXUIElement] = [],
-        attachmentChipBaseline: Int = 0,
         beforePress: () throws -> Void,
         dbNewUserRowCheck: (() -> Bool)? = nil,
         selectionGuard: SendSelectionGuard,
@@ -23,13 +23,69 @@ extension LiveGeminiAXDriver {
                 application: application,
                 prompt: prompt,
                 hasAttachments: hasAttachments,
+                attachmentContext: attachmentContext,
                 attachmentRoots: attachmentRoots,
-                attachmentChipBaseline: attachmentChipBaseline,
                 beforePress: beforePress,
                 dbNewUserRowCheck: dbNewUserRowCheck,
                 selectionGuard: selectionGuard,
                 shouldCancel: shouldCancel
             )
+        }
+    }
+
+    private func attachmentGuardFailureMessage(_ failure: InputAttachmentSendGuard.Failure) -> String {
+        switch failure {
+        case .foreignClipboard:
+            return "Clipboard changed after attachments were prepared; aborted send"
+        case .uploadBusy:
+            return "Attachment upload still in progress; send aborted"
+        case .unexpectedPreexistingChip:
+            return "Unexpected attachment chip in input box; send aborted"
+        case .missingRequestedChip:
+            return "Requested attachment chip missing before send; send aborted"
+        case .extraChip:
+            return "Unexpected extra attachment chip before send; send aborted"
+        case .orderMismatch:
+            return "Attachment chip order changed before send; send aborted"
+        case .filenameEvidenceMissing:
+            return "Attachment chip could not be matched to staged file; send aborted"
+        case .composerChanged:
+            return "Composer changed before send; send aborted"
+        case .attachmentScanIncomplete:
+            return "Attachment chip scan incomplete before send; send aborted"
+        }
+    }
+
+    private func verifyInputAttachmentsBeforeSend(
+        attachmentContext: SubmitInputAttachmentContext?,
+        attachmentRoots: [AXUIElement],
+        composer: AXUIElement
+    ) throws {
+        guard let scope = composerAttachmentRootsWithHop(from: composer) else {
+            throw DriverError(message: "Cannot verify attachment container", stage: .imageAttachFailed)
+        }
+        guard let attachmentContext, scope.hopLevel == attachmentContext.rootsHopLevel,
+              scope.roots.count == 1, attachmentRoots.count == 1,
+              axSame(scope.roots.first, attachmentRoots.first) else {
+            throw DriverError(message: "Cannot verify attachment container", stage: .imageAttachFailed)
+        }
+        let scan: ComposerAttachmentScanResult
+        do {
+            scan = try scanComposerAttachments(in: attachmentRoots)
+        } catch {
+            throw DriverError(message: attachmentGuardFailureMessage(.attachmentScanIncomplete), stage: .imageAttachFailed)
+        }
+        let clipboardCount = attachmentContext.postAttachClipboardChangeCount == nil
+            ? nil
+            : NSPasteboard.general.changeCount
+        if let failure = InputAttachmentSendGuard.validateForSend(
+            context: attachmentContext,
+            currentChips: scan.chips,
+            hasBusy: scan.hasBusy,
+            clipboardChangeCount: clipboardCount,
+            composer: composer
+        ) {
+            throw DriverError(message: attachmentGuardFailureMessage(failure), stage: .imageAttachFailed)
         }
     }
 
@@ -39,8 +95,8 @@ extension LiveGeminiAXDriver {
         application: AXUIElement,
         prompt: String,
         hasAttachments: Bool = false,
+        attachmentContext: SubmitInputAttachmentContext? = nil,
         attachmentRoots: [AXUIElement] = [],
-        attachmentChipBaseline: Int = 0,
         beforePress: () throws -> Void,
         dbNewUserRowCheck: (() -> Bool)? = nil,
         selectionGuard: SendSelectionGuard,
@@ -215,9 +271,16 @@ extension LiveGeminiAXDriver {
             }
         }
 
-        guard activeComposer != nil else {
+        guard let composerForSend = activeComposer else {
             throw DriverError(message: "Task input box not found", stage: .composerNotFound)
         }
+        try verifyInputAttachmentsBeforeSend(
+            attachmentContext: attachmentContext,
+            attachmentRoots: attachmentRoots.isEmpty
+                ? composerAttachmentRoots(from: composerForSend)
+                : attachmentRoots,
+            composer: composerForSend
+        )
         var sendButton: AXUIElement?
         let content = cachedContentContainer(in: activeWindow)
         let sendWaitTimeout: TimeInterval = hasAttachments ? ImageInputSupport.sendEnableTimeoutSeconds : 3
@@ -252,6 +315,13 @@ extension LiveGeminiAXDriver {
         }
 
         try throwIfCancelled(afterPress: false)
+        try verifyInputAttachmentsBeforeSend(
+            attachmentContext: attachmentContext,
+            attachmentRoots: attachmentRoots.isEmpty
+                ? composerAttachmentRoots(from: composerForSend)
+                : attachmentRoots,
+            composer: composerForSend
+        )
         var refreshedButton: AXUIElement?
         let pressOutcome = try SendButtonPressCoordinator.pressOnce(
             initial: send,
@@ -287,16 +357,25 @@ extension LiveGeminiAXDriver {
                     throw DriverError(message: "Send target could not be verified.", stage: .sendButtonUnavailable)
                 }
                 try throwIfCancelled(afterPress: false)
-                try beforePress()
-                try throwIfCancelled(afterPress: false)
-                guard !isScreenLocked(), CFAbsoluteTimeGetCurrent() < sendDeadline else {
-                    throw DriverError(message: "Send deadline or lock changed.", stage: .sendButtonUnavailable)
+                return try selectionGuard.performValidatedAction(prepare: beforePress, verifyAttachments: {
+                    try self.verifyInputAttachmentsBeforeSend(
+                        attachmentContext: attachmentContext, attachmentRoots: attachmentRoots, composer: composer
+                    )
+                }) {
+                    if let expected = attachmentContext?.postAttachClipboardChangeCount,
+                       NSPasteboard.general.changeCount != expected {
+                        throw DriverError(message: "Clipboard changed before Send", stage: .imageAttachFailed)
+                    }
+                    try throwIfCancelled(afterPress: false)
+                    guard !isScreenLocked(), CFAbsoluteTimeGetCurrent() < sendDeadline else {
+                        throw DriverError(message: "Send deadline or lock changed.", stage: .sendButtonUnavailable)
+                    }
+                    self.submitSendPressAttempted = true
+                    self.armedSendPressedAt = Date().timeIntervalSince1970
+                    let err = axPress(button)
+                    if axIsTimeoutError(err) { sawTimeout = true }
+                    return err.rawValue
                 }
-                self.submitSendPressAttempted = true
-                self.armedSendPressedAt = Date().timeIntervalSince1970
-                let err = axPress(button)
-                if axIsTimeoutError(err) { sawTimeout = true }
-                return err.rawValue
             }
         )
         if case .failed(let rawErr) = pressOutcome {
@@ -337,11 +416,12 @@ extension LiveGeminiAXDriver {
             }
 
             var attachmentChipsDropped = false
-            if hasAttachments, !attachmentRoots.isEmpty {
-                let chips = self.countAttachmentChips(in: attachmentRoots)
-                if chips == 0 || chips < attachmentChipBaseline {
-                    attachmentChipsDropped = true
-                }
+            if hasAttachments, let attachmentContext,
+               let scope = self.composerAttachmentRootsWithHop(from: attachmentContext.composer),
+               axSame(scope.roots.first, attachmentRoots.first),
+               axHasAncestor(attachmentContext.composer, matching: currentContent),
+               let scan = try? self.scanComposerAttachments(in: attachmentRoots) {
+                attachmentChipsDropped = InputAttachmentSendGuard.consumed(attachmentContext, scan: scan)
             }
 
             var composerStatus: SendConfirmSignalEvaluator.ComposerStatus = .unreadable
