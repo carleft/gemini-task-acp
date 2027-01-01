@@ -44,10 +44,9 @@ enum BoundedTime {
         guard value.isFinite,
               !value.isNaN,
               value >= 0,
-              value <= Double(Int.max),
-              value == value.rounded() else {
+              value < Double(Int.max) else {
             return nil
         }
-        return Int(value)
+        return Int(exactly: value.rounded(.towardZero))
     }
 }

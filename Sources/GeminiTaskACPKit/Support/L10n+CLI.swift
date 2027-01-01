@@ -478,6 +478,7 @@ extension L10n {
         skippedRecentCount: Int,
         skippedUntaggedCount: Int,
         skippedNonDelegatedCount: Int,
+        registryStatusLabel: String? = nil,
         locale: AppLocale = L10n.current
     ) -> String {
         let modeLabel = apply
@@ -510,6 +511,13 @@ extension L10n {
             en: "skipped: below --older-than \(skippedRecentCount)  untagged legacy \(skippedUntaggedCount)  non-delegated \(skippedNonDelegatedCount)",
             zh: "跳过: 未达 --older-than 阈值 \(skippedRecentCount)  未标记旧记录 \(skippedUntaggedCount)  非子任务 \(skippedNonDelegatedCount)"
         ))
+        if let registryStatusLabel, !registryStatusLabel.isEmpty {
+            lines.append(pick(
+                locale,
+                en: "registry: \(registryStatusLabel)",
+                zh: "注册表: \(registryStatusLabel)"
+            ))
+        }
         if !apply && (emptyShellCount > 0 || staleRegistryCount > 0 || liveChatCount > 0) {
             lines.append(pick(
                 locale,

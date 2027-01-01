@@ -280,7 +280,14 @@ final class SessionStore {
 
     init(directory: URL? = nil, environment: [String: String] = ProcessInfo.processInfo.environment) {
         self.directory = directory ?? RuntimeConfig.stateDirectory(environment: environment)
-        _ = reloadFromDisk()
+        _ = reloadFromDisk(createMissing: true)
+    }
+
+    /// Reloads `sessions.json` when possible so `registryLoadStatus()` reflects on-disk state.
+    func refreshRegistryFromDisk() {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = reloadFromDisk(createMissing: false)
     }
 
     func get(_ sessionId: String) -> SessionRecord? {
@@ -295,7 +302,7 @@ final class SessionStore {
     func getFresh(_ sessionId: String) throws -> SessionRecord? {
         lock.lock()
         defer { lock.unlock() }
-        guard reloadFromDisk() else {
+        guard reloadFromDisk(createMissing: false) else {
             throw SessionStoreReadError.unreadable
         }
         if conflictedSessionIDs.contains(sessionId) {
@@ -343,7 +350,7 @@ final class SessionStore {
     func allFresh() throws -> [SessionRecord] {
         lock.lock()
         defer { lock.unlock() }
-        guard reloadFromDisk() else {
+        guard reloadFromDisk(createMissing: false) else {
             throw SessionStoreReadError.unreadable
         }
         return sessions.values.sorted { lhs, rhs in
@@ -356,7 +363,7 @@ final class SessionStore {
     func allFreshStrict() throws -> [SessionRecord] {
         lock.lock()
         defer { lock.unlock() }
-        guard reloadFromDisk(),
+        guard reloadFromDisk(createMissing: false),
               lastRegistryStatus.allowsStrictRead(fileEverLoaded: registryFileEverLoaded),
               !lastReloadHadCorruptEntry else {
             throw SessionStoreReadError.unreadable
@@ -383,7 +390,7 @@ final class SessionStore {
         defer { lock.unlock() }
         guard let fileLock = acquireDirectoryLock() else { return .failed(.lockUnavailable) }
         defer { fileLock.release() }
-        guard reloadFromDisk() else { return .failed(.unreadable) }
+        guard reloadFromDisk(dirFD: fileLock.dirFD) else { return .failed(.unreadable) }
         if conflictedSessionIDs.contains(record.sessionId) {
             return .failed(.conflicted)
         }
@@ -430,7 +437,7 @@ final class SessionStore {
         defer { lock.unlock() }
         guard let fileLock = acquireDirectoryLock() else { return .failed(.lockUnavailable) }
         defer { fileLock.release() }
-        guard reloadFromDisk() else { return .failed(.unreadable) }
+        guard reloadFromDisk(dirFD: fileLock.dirFD) else { return .failed(.unreadable) }
         if conflictedSessionIDs.contains(sessionId) {
             return .failed(.conflicted)
         }
@@ -455,7 +462,7 @@ final class SessionStore {
         defer { lock.unlock() }
         guard let fileLock = acquireDirectoryLock() else { return false }
         defer { fileLock.release() }
-        guard reloadFromDisk(),
+        guard reloadFromDisk(dirFD: fileLock.dirFD),
               lastRegistryStatus.allowsStrictRead(fileEverLoaded: registryFileEverLoaded),
               !lastReloadHadCorruptEntry,
               !expected.isEmpty,
@@ -473,7 +480,7 @@ final class SessionStore {
         defer { lock.unlock() }
         guard let fileLock = acquireDirectoryLock() else { return .failed(.lockUnavailable) }
         defer { fileLock.release() }
-        guard reloadFromDisk() else { return .failed(.unreadable) }
+        guard reloadFromDisk(dirFD: fileLock.dirFD) else { return .failed(.unreadable) }
         if conflictedSessionIDs.contains(sessionId) {
             return .failed(.conflicted)
         }
@@ -509,12 +516,12 @@ final class SessionStore {
             return
         case .missing:
             if lastLoadedState == .missing { return }
-            _ = reloadFromDisk()
+            _ = reloadFromDisk(createMissing: false)
         case .present(let fp):
             if lastLoadedState == .present(fp) || lastParseFailureFingerprint == fp {
                 return
             }
-            _ = reloadFromDisk()
+            _ = reloadFromDisk(createMissing: false)
         }
     }
 
@@ -524,12 +531,21 @@ final class SessionStore {
     /// an unparseable top-level file or I/O error keeps the in-memory state and returns `false`
     /// so callers skip writing over it.
     @discardableResult
-    private func reloadFromDisk() -> Bool {
-        guard let dirFD = openOwnedStateDirectory(createMissing: true) else {
-            lastRegistryStatus = .unreadable
-            return false
+    private func reloadFromDisk(dirFD providedDirFD: Int32? = nil, createMissing: Bool = true) -> Bool {
+        let dirFD: Int32
+        let shouldCloseDir: Bool
+        if let providedDirFD {
+            dirFD = providedDirFD
+            shouldCloseDir = false
+        } else {
+            guard let opened = openOwnedStateDirectory(createMissing: createMissing) else {
+                lastRegistryStatus = .unreadable
+                return false
+            }
+            dirFD = opened
+            shouldCloseDir = true
         }
-        defer { close(dirFD) }
+        defer { if shouldCloseDir { close(dirFD) } }
 
         guard let loaded = SecureFileSupport.readBoundedRegularFile(
             dirFD: dirFD,
@@ -554,8 +570,13 @@ final class SessionStore {
         }
 
         sawRegistry = true
-        registryFileEverLoaded = true
-        let fp = FileFingerprint(dev: loaded.identity.dev, ino: loaded.identity.ino, size: off_t(loaded.data.count))
+        let fp = FileFingerprint(
+            dev: loaded.identity.dev,
+            ino: loaded.identity.ino,
+            size: off_t(loaded.data.count),
+            mtimeSec: loaded.mtimeSec,
+            mtimeNsec: loaded.mtimeNsec
+        )
 
         guard let raw = try? JSONSerialization.jsonObject(with: loaded.data),
               let array = raw as? [[String: Any]] else {
@@ -566,6 +587,7 @@ final class SessionStore {
             lastRegistryStatus = .corrupt
             return false
         }
+        registryFileEverLoaded = true
         var loadedSessions: [String: SessionRecord] = [:]
         var preservedRaw: [Any] = []
         var hadCorruptEntry = false
@@ -727,8 +749,11 @@ final class SessionStore {
         _ = fsync(dirFD)
         lastParseFailureFingerprint = nil
         sawRegistry = true
+        registryFileEverLoaded = true
         lastLoadedState = gotStat ? .present(FileFingerprint(stat: writtenStat)) : nil
-        if sessions.isEmpty {
+        if !preservedCorruptRawObjects.isEmpty {
+            lastRegistryStatus = .partial(loaded: sessions.count, skipped: preservedCorruptRawObjects.count)
+        } else if sessions.isEmpty {
             lastRegistryStatus = .empty
         } else {
             lastRegistryStatus = .ok(sessions.count)

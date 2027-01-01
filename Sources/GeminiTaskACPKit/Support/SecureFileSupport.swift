@@ -101,7 +101,7 @@ enum SecureFileSupport {
         name: String,
         maxBytes: Int,
         requireSingleLink: Bool = false
-    ) -> (data: Data, identity: (dev: dev_t, ino: ino_t))? {
+    ) -> (data: Data, identity: (dev: dev_t, ino: ino_t), mtimeSec: Int, mtimeNsec: Int)? {
         let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -116,7 +116,9 @@ enum SecureFileSupport {
         guard size >= 0, size <= off_t(maxBytes) else { return nil }
         let length = Int(size)
         guard length >= 0 else { return nil }
-        if length == 0 { return (Data(), (st.st_dev, st.st_ino)) }
+        if length == 0 {
+            return (Data(), (st.st_dev, st.st_ino), Int(st.st_mtimespec.tv_sec), Int(st.st_mtimespec.tv_nsec))
+        }
         guard lseek(fd, 0, SEEK_SET) == 0 else { return nil }
         var buffer = Data(count: length)
         var totalRead = 0
@@ -137,7 +139,7 @@ enum SecureFileSupport {
             return totalRead == length
         }
         guard ok else { return nil }
-        return (buffer, (st.st_dev, st.st_ino))
+        return (buffer, (st.st_dev, st.st_ino), Int(st.st_mtimespec.tv_sec), Int(st.st_mtimespec.tv_nsec))
     }
 
     static func readRegularFilePrefix(

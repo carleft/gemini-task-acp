@@ -99,11 +99,13 @@ final class GenericClientAdapter: ClientAdapter {
 
     static func matchesScratchDirs(_ cwd: String, environment: [String: String]) -> Bool {
         guard let raw = RuntimeConfig.cleaned(environment[scratchDirsKey]) else { return false }
-        let target = PathCanonicalizer.canonical(cwd)
-        guard !target.isEmpty else { return false }
+        guard case .resolved(let target) = PathCanonicalizer.canonicalResult(cwd), !target.isEmpty else {
+            return false
+        }
         for part in raw.split(separator: ":") {
-            let entry = PathCanonicalizer.canonical(String(part))
-            if entry.isEmpty { continue }
+            guard case .resolved(let entry) = PathCanonicalizer.canonicalResult(String(part)), !entry.isEmpty else {
+                continue
+            }
             if target == entry || target.hasPrefix(entry.hasSuffix("/") ? entry : entry + "/") {
                 return true
             }

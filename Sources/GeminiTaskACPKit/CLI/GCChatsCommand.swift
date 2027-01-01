@@ -77,6 +77,7 @@ struct GCChatsSummary: Equatable {
             skippedRecentCount: skippedRecentCount,
             skippedUntaggedCount: skippedUntaggedCount,
             skippedNonDelegatedCount: skippedNonDelegatedCount,
+            registryStatusLabel: registryStatus?.label,
             locale: locale
         )
     }
@@ -251,6 +252,7 @@ enum GCChatsCommand {
             }
         } else {
             summary.failedCount += 1
+            sessions.refreshRegistryFromDisk()
             summary.registryStatus = sessions.registryLoadStatus()
             StderrLog.write("gc-chats: registry or cleanup lock unavailable")
         }

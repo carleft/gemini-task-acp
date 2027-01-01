@@ -266,9 +266,26 @@ final class TurnLog {
     }
 
     private func rewriteLastTurn() {
+        guard mayRewriteLastTurn() else { return }
         let body = lastTurnLines.joined(separator: "\n") + (lastTurnLines.isEmpty ? "" : "\n")
         writeAtomicSecure(path: path, payload: Data(body.utf8), enforceDirMode0700: false)
         bindSharedLastTurnIdentity()
+    }
+
+    private func mayRewriteLastTurn() -> Bool {
+        guard mayWriteLastTurn() else { return false }
+        return onDiskLastTurnMatchesBoundIdentity()
+    }
+
+    private func onDiskLastTurnMatchesBoundIdentity() -> Bool {
+        guard let expected = lastTurnIdentity else { return true }
+        guard let onDisk = statLastTurnIdentity(path: path) else { return false }
+        return onDisk.dev == expected.dev && onDisk.ino == expected.ino
+    }
+
+    private func matchesBoundLastTurnIdentity(st: stat) -> Bool {
+        guard let expected = lastTurnIdentity else { return true }
+        return st.st_dev == expected.dev && st.st_ino == expected.ino
     }
 
     private func appendLastTurn(_ stamped: String) {
@@ -291,11 +308,12 @@ final class TurnLog {
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             return
         }
+        guard matchesBoundLastTurnIdentity(st: st) else { return }
         if needsLastTurnNewlineRepair(dirFD: dirFD, name: name) {
             rewriteLastTurn()
             return
         }
-        if !appendSecure(dirFD: dirFD, name: name, payload: payload) {
+        if !appendSecure(dirFD: dirFD, name: name, payload: payload, expectedIdentity: lastTurnIdentity) {
             rewriteLastTurn()
         }
     }
@@ -376,7 +394,12 @@ final class TurnLog {
         }
     }
 
-    private func appendSecure(dirFD: Int32, name: String, payload: Data) -> Bool {
+    private func appendSecure(
+        dirFD: Int32,
+        name: String,
+        payload: Data,
+        expectedIdentity: (dev: dev_t, ino: ino_t)? = nil
+    ) -> Bool {
         let fd = openat(dirFD, name, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard fd >= 0 else { return false }
         defer { close(fd) }
@@ -385,6 +408,7 @@ final class TurnLog {
               (st.st_mode & S_IFMT) == S_IFREG,
               st.st_uid == geteuid(),
               st.st_nlink == 1 else { return false }
+        if let expectedIdentity, (st.st_dev, st.st_ino) != expectedIdentity { return false }
         _ = fchmod(fd, 0o600)
         guard BridgeLogStore.writeAll(fd: fd, data: payload) else { return false }
         _ = fsync(fd)

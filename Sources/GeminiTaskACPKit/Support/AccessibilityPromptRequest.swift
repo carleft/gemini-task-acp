@@ -339,10 +339,11 @@ final class AccessibilityPromptRequestStore {
     }
 
     private func matchesAncestor(expectedExecutable: String) -> Bool {
-        let expected = PathCanonicalizer.canonical(expectedExecutable)
-        guard !expected.isEmpty else { return false }
+        guard case .resolved(let expected) = PathCanonicalizer.canonicalResult(expectedExecutable),
+              !expected.isEmpty else { return false }
         return ancestorProvider().contains { candidate in
-            PathCanonicalizer.canonical(candidate) == expected
+            guard case .resolved(let path) = PathCanonicalizer.canonicalResult(candidate) else { return false }
+            return path == expected
         }
     }
 

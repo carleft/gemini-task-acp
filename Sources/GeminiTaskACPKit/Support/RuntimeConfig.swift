@@ -30,7 +30,7 @@ enum RuntimeConfig {
 
     static func stallTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = cleaned(environment["GEMINI_TASK_ACP_STALL_TIMEOUT"]),
-              let seconds = TimeInterval(raw), seconds > 0, (3 * seconds).isFinite else { return 600 }
+              let seconds = BoundedTime.parseStrictlyPositiveSeconds(raw) else { return 600 }
         return seconds
     }
 
@@ -60,9 +60,7 @@ enum RuntimeConfig {
             ["GEMINI_TASK_ACP_UNRESOLVED_CONSENT_GRACE"],
             environment: environment
         )?.value,
-        let seconds = TimeInterval(raw),
-        seconds.isFinite,
-        seconds >= 0 else { return 4.0 }
+        let seconds = BoundedTime.parseNonNegativeSeconds(raw) else { return 4.0 }
         return seconds
     }
 
@@ -76,9 +74,9 @@ enum RuntimeConfig {
     /// Default is 12s; non-negative finite values are accepted.
     static func permissionConvergenceTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = first([permissionConvergenceTimeoutKey], environment: environment)?.value,
-              let seconds = TimeInterval(raw),
-              seconds.isFinite,
-              seconds >= 0 else { return defaultPermissionConvergenceTimeout }
+              let seconds = BoundedTime.parseNonNegativeSeconds(raw) else {
+            return defaultPermissionConvergenceTimeout
+        }
         return seconds
     }
 
@@ -90,9 +88,9 @@ enum RuntimeConfig {
     /// Default is 45s; non-negative finite values are accepted.
     static func allowPermissionConvergenceTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = first([allowPermissionConvergenceTimeoutKey], environment: environment)?.value,
-              let seconds = TimeInterval(raw),
-              seconds.isFinite,
-              seconds >= 0 else { return defaultAllowPermissionConvergenceTimeout }
+              let seconds = BoundedTime.parseNonNegativeSeconds(raw) else {
+            return defaultAllowPermissionConvergenceTimeout
+        }
         return seconds
     }
 
@@ -103,9 +101,9 @@ enum RuntimeConfig {
     /// Default is 45s; values must be finite and strictly positive.
     static func noUserRowTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = first([noUserRowTimeoutKey], environment: environment)?.value,
-              let seconds = TimeInterval(raw),
-              seconds.isFinite,
-              seconds > 0 else { return defaultNoUserRowTimeout }
+              let seconds = BoundedTime.parseStrictlyPositiveSeconds(raw) else {
+            return defaultNoUserRowTimeout
+        }
         return seconds
     }
 
@@ -172,9 +170,7 @@ enum RuntimeConfig {
     /// `GEMINI_TASK_ACP_AX_LOCK_TIMEOUT` in seconds (default `30.0`). Invalid, non-finite, or `<= 0` falls back to `30.0`.
     static func axLockTimeout(environment: [String: String] = ProcessInfo.processInfo.environment) -> TimeInterval {
         guard let raw = first([axLockTimeoutKey], environment: environment)?.value,
-              let seconds = TimeInterval(raw),
-              seconds.isFinite,
-              seconds > 0 else {
+              let seconds = BoundedTime.parseStrictlyPositiveSeconds(raw) else {
             return defaultAXLockTimeout
         }
         return seconds
@@ -209,7 +205,6 @@ enum RuntimeConfig {
         config: UserConfig? = nil,
         onUnknown: ((String) -> Void)? = nil
     ) -> DeleteOnClosePolicy {
-        let loaded = config ?? UserConfig.load(environment: environment)
         let configuredRaw: String?
         if let envValue = cleaned(environment[deleteOnCloseKey]) {
             configuredRaw = envValue
@@ -218,6 +213,7 @@ enum RuntimeConfig {
         } else {
             return .off
         }
+        let loaded = config ?? UserConfig.load(environment: environment)
         let detail = UserConfig.resolveDetail(key: .deleteOnClose, environment: environment, config: loaded)
         if !detail.isValid, let configuredRaw {
             onUnknown?(configuredRaw)
