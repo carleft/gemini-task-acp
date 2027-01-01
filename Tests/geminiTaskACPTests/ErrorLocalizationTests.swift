@@ -181,14 +181,17 @@ final class ErrorLocalizationTests {
 
     private func testTurnExecutorLocalizesObservationErrorFromEnvironment() {
         final class NoopTransport: AcpTransport {
+            var outputClosed: Bool { false }
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {}
-            func respondError(id: Any, code: Int, message: String) {}
-            func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {}
-            func notify(method: String, params: [String: Any]) {}
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { .complete }
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult { .complete }
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? { nil }
-        }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
         final class NoopHost: TurnExecutionHost {
             func currentAdapter() -> ClientAdapter { GenericClientAdapter() }
             func beginTurnLifecycle(sessionId: String) {}

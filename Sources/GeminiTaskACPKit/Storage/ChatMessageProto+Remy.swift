@@ -21,6 +21,7 @@ extension ChatMessageProto {
     ) -> ParsedRemyState? {
         var result = ParsedRemyState()
         var nestedTruncated = false
+        var goalOrChildTruncated = false
         let ok = ChatMessageProtoWire.parseNested(
             data,
             depth: depth,
@@ -46,12 +47,23 @@ extension ChatMessageProto {
                 }
             case 5:
                 guard case .bytes(let range) = value,
-                      let goal = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+                      let goal = ChatMessageProtoWire.nestedSlice(data, range: range) else {
+                    goalOrChildTruncated = true
+                    return
+                }
                 var status: RemyGoalStatus?
-                let parsed = ChatMessageProtoWire.parseNested(goal, depth: depth + 1) { field, value in
-                    if field == 1, case .varint(let raw) = value {
-                        status = RemyGoalStatus(raw: raw)
+                var goalTruncated = false
+                let parsed = ChatMessageProtoWire.parseNested(goal, depth: depth + 1, truncated: &goalTruncated) { field, value in
+                    if field == 1 {
+                        if case .varint(let raw) = value {
+                            status = RemyGoalStatus(raw: raw)
+                        } else {
+                            goalOrChildTruncated = true
+                        }
                     }
+                }
+                if goalTruncated || !parsed {
+                    goalOrChildTruncated = true
                 }
                 if parsed, let status {
                     result.goalStatus = status
@@ -127,14 +139,18 @@ extension ChatMessageProto {
                     result.browserActuationState = state
                 }
             case 14:
-                if case .varint(let raw) = value, raw != 0 {
-                    result.taskComplete = true
+                if case .varint(let raw) = value {
+                    if raw != 0 {
+                        result.taskComplete = true
+                    }
+                } else {
+                    goalOrChildTruncated = true
                 }
             default:
                 break
             }
         }
-        result.controlPlaneTruncated = nestedTruncated
+        result.controlPlaneTruncated = nestedTruncated || goalOrChildTruncated
         return ok ? result : nil
     }
 

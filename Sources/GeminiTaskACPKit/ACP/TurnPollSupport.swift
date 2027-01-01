@@ -38,6 +38,11 @@ enum TurnPollPolicy {
         current.markdown != previous.markdown
             || current.thoughtText != previous.thoughtText
             || current.dbCompletion != previous.dbCompletion
+            || current.resultEvidence != previous.resultEvidence
+            || current.missingGeneratedImage != previous.missingGeneratedImage
+            || current.controlPlaneTruncated != previous.controlPlaneTruncated
+            || current.wasStopped != previous.wasStopped
+            || current.abortReason != previous.abortReason
             || current.remyStatusLines != previous.remyStatusLines
             || current.remyToolCalls != previous.remyToolCalls
             || current.generatedImages != previous.generatedImages

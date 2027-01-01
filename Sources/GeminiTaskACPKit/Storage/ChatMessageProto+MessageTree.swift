@@ -23,6 +23,7 @@ extension ChatMessageProto {
         var controlPlaneTruncated = false
         var clearedPriorActionCards = false
         var unparsedConsentAfterLastCard = false
+        var missingGeneratedImage = false
     }
 
     static func decodeMessageTree(
@@ -130,7 +131,10 @@ extension ChatMessageProto {
                         blockOrdinal: generationBlockOrdinal
                     )
                     generationBlockOrdinal += 1
-                    blockFlags.images = DecodedMediaSupport.mergeImages(blockFlags.images, decoded)
+                    blockFlags.images = DecodedMediaSupport.mergeImages(blockFlags.images, decoded.images)
+                    if decoded.missingImage {
+                        blockFlags.missingGeneratedImage = true
+                    }
                 } else if blockField == 52 {
                     if let suggestions = decodeFollowUpSuggestions(nested, depth: depth + 2) {
                         blockFlags.followUpSuggestions = suggestions
@@ -184,6 +188,9 @@ extension ChatMessageProto {
                 }
                 if blockFlags.controlPlaneTruncated {
                     flags.controlPlaneTruncated = true
+                }
+                if blockFlags.missingGeneratedImage {
+                    flags.missingGeneratedImage = true
                 }
             }
         }
@@ -895,29 +902,43 @@ extension ChatMessageProto {
     /// `BlockNode.f21` ImageGenerationBlock: `f1[]` GeneratedImage.
     /// GeneratedImage (Robin/Hydrofoil): 1 image_url, 2 download_url, 4 has_error, 5 is_pending,
     /// 12 image_metadata, 14 image_size. GeneratedImageMetadata.f2 = prompt. ImageSize: 1 width, 2 height.
+    private enum GeneratedImageDecodeResult {
+        case image(DecodedGeneratedImage)
+        case pending
+        case error
+        case skipped
+    }
+
     private static func decodeImageGenerationBlock(
         _ data: Data,
         depth: Int,
         blockOrdinal: Int
-    ) -> [DecodedGeneratedImage] {
+    ) -> (images: [DecodedGeneratedImage], missingImage: Bool) {
         var images: [DecodedGeneratedImage] = []
+        var missingImage = false
         var itemIndex = 0
         _ = ChatMessageProtoWire.parseNested(data, depth: depth) { field, value in
             guard field == 1, case .bytes(let range) = value else { return }
             let currentIndex = itemIndex
             itemIndex += 1
-            guard images.count < maxImages,
-                  let imageData = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
-            if let image = decodeGeneratedImage(
+            guard let imageData = ChatMessageProtoWire.nestedSlice(data, range: range) else { return }
+            switch decodeGeneratedImage(
                 imageData,
                 depth: depth + 1,
                 blockOrdinal: blockOrdinal,
                 itemIndex: currentIndex
             ) {
-                images = DecodedMediaSupport.mergeImages(images, [image])
+            case .image(let image):
+                if images.count < maxImages {
+                    images = DecodedMediaSupport.mergeImages(images, [image])
+                }
+            case .error:
+                missingImage = true
+            case .pending, .skipped:
+                break
             }
         }
-        return images
+        return (images, missingImage)
     }
 
     private static func decodeGeneratedImage(
@@ -925,7 +946,7 @@ extension ChatMessageProto {
         depth: Int,
         blockOrdinal: Int,
         itemIndex: Int
-    ) -> DecodedGeneratedImage? {
+    ) -> GeneratedImageDecodeResult {
         var imageURL = ""
         var downloadURL = ""
         var hasError = false
@@ -974,11 +995,12 @@ extension ChatMessageProto {
                 }
             }
         }
-        guard parsed else { return nil }
-        if isPending || hasError { return nil }
+        guard parsed else { return .skipped }
+        if hasError { return .error }
+        if isPending { return .pending }
         let validatedURL = DecodedMediaSupport.validatedHTTPURL(downloadURL)
             ?? DecodedMediaSupport.validatedHTTPURL(imageURL)
-        return DecodedMediaSupport.makeImage(
+        guard let image = DecodedMediaSupport.makeImage(
             url: validatedURL,
             data: inlineBytes,
             mimeType: nil,
@@ -988,7 +1010,10 @@ extension ChatMessageProto {
             blockSource: "f19.f21",
             blockOrdinal: blockOrdinal,
             itemIndex: itemIndex
-        )
+        ) else {
+            return .skipped
+        }
+        return .image(image)
     }
 
     private static func decodeGeneratedImagePrompt(_ data: Data, depth: Int) -> String? {

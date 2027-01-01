@@ -27,6 +27,7 @@ struct TurnFinalizationCoordinator {
         recovering: Bool,
         dispatch: (TurnEngineOutput) -> Void,
         finishClientCancel: () -> TurnExecutor.TurnOutcome,
+        finishDeliveryClosed: (() -> TurnExecutor.TurnOutcome)? = nil,
         finishEnded: (String) -> TurnExecutor.TurnOutcome
     ) -> TurnFinalizationStep {
         let changed = TurnPollPolicy.hasMaterialChange(from: previousSample, to: finalSample)
@@ -60,6 +61,9 @@ struct TurnFinalizationCoordinator {
             dispatch(stepOutput)
             return .continuePolling
         }
+        if control.isOutputClosed(), let finishDeliveryClosed {
+            return .finish(finishDeliveryClosed())
+        }
         if control.isCancelled() {
             return .finish(finishClientCancel())
         }
@@ -70,6 +74,9 @@ struct TurnFinalizationCoordinator {
             commitFinal: true
         ))
         dispatch(finalOutput)
+        if control.isOutputClosed(), let finishDeliveryClosed {
+            return .finish(finishDeliveryClosed())
+        }
         if finalOutput.needsReconcile {
             if control.isCancelled() {
                 if engine.turnHasEnded {
@@ -86,6 +93,9 @@ struct TurnFinalizationCoordinator {
             ))
             dispatch(finalOutput)
         }
+        if control.isOutputClosed(), let finishDeliveryClosed {
+            return .finish(finishDeliveryClosed())
+        }
         if finalOutput.needsReconcile {
             turnLog.layer(
                 "engine",
@@ -99,12 +109,18 @@ struct TurnFinalizationCoordinator {
         if !finalOutput.canFinish && (changed || !finalOutput.readyToFinish) {
             return .continuePolling
         }
+        if !finalOutput.canFinish && !engine.turnHasEnded {
+            return .continuePolling
+        }
         if control.isCancelled() {
             if engine.turnHasEnded {
                 recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
                 return .finish(finishEnded(finalOutput.because))
             }
             return .finish(finishClientCancel())
+        }
+        guard engine.turnHasEnded else {
+            return .continuePolling
         }
         recorder.logConfirmRead(sample: finalSample, update: finalOutput.update, turnId: turnId, obsSeq: obsSeq, trace: trace)
         return .finish(finishEnded(finalOutput.because))

@@ -90,19 +90,24 @@ final class AcpLocalizationTests {
 
     private func testJsonRpcErrorCodesAndDataInvariance() {
         final class RecordingTransport: AcpTransport {
+            var outputClosed: Bool { false }
             var errors: [(code: Int, message: String, data: [String: Any]?)] = []
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {}
-            func respondError(id: Any, code: Int, message: String) {
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { .complete }
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult {
                 errors.append((code: code, message: message, data: nil))
+                return .complete
             }
-            func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult {
                 errors.append((code: code, message: message, data: data))
+                return .complete
             }
-            func notify(method: String, params: [String: Any]) {}
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? { nil }
-        }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         let transport = RecordingTransport()
         let sessions = SessionStore(
@@ -130,19 +135,24 @@ final class AcpLocalizationTests {
 
     private func testAcpServerHonorsEnvironmentOverrideLocale() {
         final class RecordingTransport: AcpTransport {
+            var outputClosed: Bool { false }
             var errors: [(code: Int, message: String)] = []
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {}
-            func respondError(id: Any, code: Int, message: String) {
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { .complete }
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult {
                 errors.append((code: code, message: message))
+                return .complete
             }
-            func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult {
                 errors.append((code: code, message: message))
+                return .complete
             }
-            func notify(method: String, params: [String: Any]) {}
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? { nil }
-        }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         let cases: [([String: String], String, String)] = [
             (["LC_ALL": "zh_CN.UTF-8"], "请先调用 initialize", "未知会话"),

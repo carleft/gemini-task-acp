@@ -454,7 +454,7 @@ Fields absent: `f6`–`f8`, `f11`, `f12`, `f14`–`f24`, `f27`–`f38`, `f40+`.
 | `f29` | 0 | 57 | `0` normally, `1` on stopped/aborted backfill (`pk=473`) | `wasStopped` flag |
 | `f31` | 2 | 632 (0–13/msg) | RemyProcessingState (§3.7), 30–679 bytes each; 810 blocks / 59 rows in the 71-assistant snapshot | Tool calls, goal status, progress, task-complete |
 | `f32` | 0 | 57 | always 2 | Completeness state (`2 = complete`) |
-| `f41` | 0 | 52 | `0` normally, `3` observed on stopped error backfill (`pk=473`) | Abort reason (`0 = unspecified`; absent in 5 rows) |
+| `f41` | 0 | 52 | `0` normally, `3` observed on stopped error backfill (`pk=473`) | Abort reason (`0 = unspecified`, `1 = user_stopped`, `2..5 = known failure abort`, `>= 6 = unknown`; absent in 5 rows). Unknown values are classified as `resultEvidence = .unknown` rather than folded into known failure aborts |
 | `f38` | 2 | 1 (96-assistant scan, `pk=508`) | Repeated Canvas artifact payload (`18,243 B`): `f1` metadata (`f1` artifact ID/filename, `f2=1`, `f13` language/extension hint), `f3.f1.f5` raw source (`f1` payload, `f2` lang), `f4`/`f15` fenced Markdown copies, `f6` title, `f7` Canvas URL, `f8` flags | Full Canvas / SVG / code artifact paired with `f19.f1.f62` stub |
 | `f46` | 2 | 51 | `{f1: 41, f2: 41, f3: 41}` | Constant metadata triple |
 | `f47` | 2 | 57 | text/token, 4–10 chars | Model display name (e.g. the UI label shown in the composer) |
@@ -689,6 +689,14 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 
 **`f28`** = model attribution name (15–21 chars); **`f47`** = model display name (4–10 chars); **`f46`** = `{f1: 41, f2: 41, f3: 41}` constant.
 
+**`resultEvidence` & `missingGeneratedImage` adjudication (content-independent):**
+`ChatMessageProto` → `CachedDecodedRow` → `DBReplySnapshotCombiner` (`DBTurnResultEvaluator`) → `DBReplySnapshot` → `DBTurnCoordinator` → `TurnObservation` carries a body-free `TurnResultEvidence` enum (`.none`, `.retrying`, `.failed`, `.unknown`) and `missingGeneratedImage: Bool` (set **only** when `f19.f1.f21` `GeneratedImage.f4` `has_error == true`; `f5` `is_pending == true` does **not** set it).
+- `f32 = 2` (complete) / `f16 = 2` (final) only prove content shape and `f9.f2` (delivered) only proves message delivery; neither can override an unresolved `f9.f3` non-retryable failure, `f41 = 2..5`, or latest `f31.f5.f1 = 3` (`failed`). Result adjudication is identical for empty text, short text, and image-only rows.
+- `f41 = 2..5` is not short-circuited by `f29 = 1` (`wasStopped`) or by a retryable `f9.f3`; pure user stop (`f41 = 1` and/or `f29 = 1` with no failure/unknown/contradiction) stays `.none` / `completionSignal = .stopped`.
+- Absent `f9` / `f41` remain `.none` (compatible with normal omitted fields). Present-but-unknown `f9` oneof branches, unknown `f41 >= 6`, wrong wire types, nested `f9`/`f31` decode failures or truncations, conflicting repeated `f9`/`f41`, and mutually exclusive terminal states without ordering/recovery proof (e.g., `user_stopped` + failure, explicit task success + failure on the same row or across mismatched turns) report `.unknown`.
+- Same-PK higher-`Z_OPT` updates replace the prior version and can clear failure or `missingGeneratedImage`. Across distinct rows in the same turn, only a strictly ordered same-turn successor with explicit task success (`remyTaskComplete` or `goalStatus == .done`, clean/untruncated/unblocked) clears a hard failure; retryable `f9.f3` can also clear on a clean same-turn `f9.f2` delivered successor. Appended text, empty trailing rows, cache holds, and other-turn successes never clear failure.
+- Raw `f9.f3.f1` error text never leaves the decoder layer (`CachedDecodedRow`, `DBReplySnapshot`, `diagnosticSummary`, `TurnObservation.error`, `probe-db`, and logs contain only redacted codes/flags).
+
 ### 3.9 Turn state machine quick reference
 
 | Phase | SQLite signals | Proto signals (assistant) | Proto signals (user) |
@@ -697,9 +705,11 @@ Present in 53/57 assistant messages (102–2,532 bytes).
 | Thinking | Assistant row inserted (`Z_OPT = 1`, small `ZBYTESIZE`) | `f21` present (`f7.f3` steps), `f32 = 1` (partial) while streaming, `f31` progress blocks | — |
 | Tool consent / waiting user | Assistant row keeps growing; `Z_OPT` increments | `f19.f1.f24` (`action_card_content`) or `f19.f1.f13` (`ROBINToolConsentBlock`, seen live in Git-blocked traces) present **AND** (`f31.f5.f1 = 2` (`blocked`) or `activeToolConsentBlock`, where `ToolConsentBlockState.isActive` requires `hasToolConsentBlock && !remyTaskComplete && !wasStopped && goalStatus != .running && goalStatus != .done`) **AND** `!remyTaskComplete` **AND** `!wasStopped` (note: `f154.f10=1` persists on completed rows like `pk=62`; `f52` is post-answer follow-up chips, not consent) | — |
 | Streaming | Repeated `0x90` updates on assistant row; `ZBYTESIZE`/`ZENCRYPTEDPROTOBYTES` grow; `Z_OPT` increments | `f32 = 1` (partial), `f21` updates, `f31` blocks accumulate; `f3` text grows | — |
-| Complete | Final `0x90` update; `Z_OPT` stops | `f32 = 2` (complete), `f31.f14 = 1` (taskComplete), `f31.f5.f1 = 1` (done), `f9` delivered | — |
-| Stopped | `Z_OPT` stops | `f29 = 1` (wasStopped) and/or `f41 = 1` (userStopped) | — |
-| Failed | `Z_OPT` stops | `f9.f3` failed `{message, retryable, isAuthError}`; `f41 = 2..5` | — |
+| Complete | Final `0x90` update; `Z_OPT` stops | `f32 = 2` (complete), `f31.f14 = 1` (taskComplete), `f31.f5.f1 = 1` (done), `f9` delivered, `resultEvidence = .none` | — |
+| Stopped | `Z_OPT` stops | `f29 = 1` (wasStopped) and/or `f41 = 1` (userStopped) with no failure/unknown/contradiction (`resultEvidence = .none`) | — |
+| Retrying | Waiting for update | `f9.f3` `{retryable: true}` without `f41 = 2..5` or contradiction (`resultEvidence = .retrying`, `completionSignal = .streaming`, approval suppressed) | — |
+| Failed | `Z_OPT` stops | `f9.f3` `{retryable: false}`, `f41 = 2..5` (even with `f29 = 1` or retryable `f9`), or latest `f31.f5.f1 = 3` (`failed`) without recovery (`resultEvidence = .failed`, `completionSignal = .unknown`, independent of text/image presence) | — |
+| Unknown | `Z_OPT` stops or truncated | Unknown `f41 >= 6`, unknown `f9` branch, corrupted/truncated `f9`/`f41`/`f31` control fields, or unresolved mutually exclusive terminal states (`resultEvidence = .unknown`, `completionSignal = .unknown`, approval suppressed) | — |
 
 Observed snapshot: all 57 assistant rows had `f32 = 2`, `f29 = 0`, `f9` delivered; 52 had `f41 = 0` and 5 omitted it; 8 rows had `f31.f5.f1 = 4` (running) or `2` (blocked) with `f31.f14` absent, showing that `f31` status lags the final completeness flag.
 

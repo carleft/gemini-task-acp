@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前批次为 P0.8 失败与部分结果。** P0.1–P0.7 已通过逐批审查。整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` 的 `0a46743`）。完成 P0.8 和 P0 整体审查后暂停。下方历史交接仅反映当时状态。
+**当前状态：P0.1–P0.8 已全部完成并逐批通过审查，正在执行 P0 整体审查。** 整改分支为 `fix/p0-remediation`（基于 `docs/remediation-plan` 的 `0a46743`）。完成 P0 整体审查后暂停，等待确认再推进 P1。下方历史交接仅反映当时状态。
 
 ## 接手说明
 
@@ -25,7 +25,7 @@
 | P0.5 | 删除与恢复竞争 | L8.3–5、L8.7 | 已完成（Pro 定向终验通过） |
 | P0.6 | 发送、取消与停止 | L8.4–5 | 已完成（Pro 第四轮复核通过） |
 | P0.7 | 附件与剪贴板 | L8.4–6 | 已完成（Pro 第五轮复核通过：0 P0 / 0 P1 / 3 P2） |
-| P0.8 | 失败与部分结果 | L8.2–5 | 待开始 |
+| P0.8 | 失败与部分结果 | L8.2–5 | 已完成（Pro 终验通过：0 P0 / 0 P1 / 0 P2） |
 | P1.1 | 恢复与交付 | L5、L8.3–5 | 待开始 |
 | P1.2 | 输入输出保真 | L8.2–6 | 待开始 |
 | P1.3 | 配置与资源 | L8.2、L8.4–5、L8.9 | 待开始 |
@@ -48,6 +48,9 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **P0.8 失败与部分结果 · 2027-01-01**　新增无正文 `TurnResultEvidence`（`.none`/`.retrying`/`.failed`/`.unknown`）与 `missingGeneratedImage`（仅 `f19.f1.f21` 明确错误，排除 `pending`），经 `DBTurnResultEvaluator` 贯穿解码/行缓存/合并/协调/观察；`f32`/`f9=delivered` 不能推翻 `f9.f3` 不可重试失败、`f41=2..5` 或失败目标，`f41=3+f29=1` 与可重试 `f9+f41=3` 均为 `.failed`，未知/损坏/截断/无恢复依据冲突报 `.unknown`，原始 `f9` 错误消息不出解码层，`StopConversationCoordinator.isDBTerminal` 拒绝 `.unknown`/`.retrying` 误解隔离。`TurnEngine.finishFailure` 强制刷新未发尾部（空失败帧回落 `answer.authoritative`、不重播前缀）、屏蔽追问/文档/来源与新授权、将未闭合工具闭合为 `failed`、发唯一 `turnEnded` 并以 `hasEnded` 防重入；`nextPhase` 保持 `.settling`；`TurnTerminalOutcome.fromFinishBecause` 收紧成功白名单并保留受控分支兼容，未知原因映射 `GEMINI_TURN_OUTCOME_UNKNOWN`。`AcpTransport`/`JsonRpcTransport` 返回逐帧 `FrameWriteResult`、首写前忽略 `SIGPIPE`、处理 `EINTR`/短写、失败后永久关闭并在锁外唤醒全部反向请求与 `onOutputClosed`，`onWritten` 仅在 `.complete` 后触发；`TurnEventEmitter`/`TurnTraceRecorder`/`TurnPermissionFlow` 仅在完整写出后更新计数（含 `imageChunks`/`toolCallChunks`/`richMediaChunks`）/reflows/`acp_send`，移除 `permission_response` 误记。详见[决策 17](decisions.md#17-separate-turn-result-evidence-from-content-enforce-strict-terminal-outcomes-and-count-only-complete-wire-writes-p08)。
+- **验证与审查**　首审（`P0.8-review.md`）发现 3 项 P0、2 项 P1、2 项 P2；修复点击前复读结果证据透传、`TurnControl.markOutputClosed()` 优先于 `control.isCancelled()`、严格按 `.complete` 计数计算 `hasPartialOutput`、断连准入竞态、`f52` 快捷结束顺序及 2 项 P2-1 边界项。复审（`P0.8-rereview.md`）确认 0 P0，余 2 项 P1 遗漏断连出口（`TurnSubmissionCoordinator` 提交成功后、`TurnPermissionFlow` 锁屏等待/重试路径）及 1 项 P2 单测建议。已全部修复并补齐 3 项回归测试，经 `gemini/Neon` 终验 **PASS（0 P0 / 0 P1 / 0 P2）**（`P0.8-final-check.md`）。离线 `make test` 43/43 套件、三项静态守卫（DAG 146 文件、设计 147 文件、测试 43 套件）、ACP mock、`git diff --check` 全部通过（15.87s）；固定签名 `make restart` 返回 ACP probe Success（5153ms）。尚未实测真实宿主断连与客户端部分结果呈现。
 
 - **P0.7 附件与剪贴板 · 2027-01-01**　输入区检查覆盖纯文本、附件顺序、剪贴板代次和发送前的元素身份。未确认归属的目录选择保持原样，中止提交。剪贴板不支持跨应用原子比较交换。Live 已移除原图 Copy，按同库地址交付可核实的内联图片和 HTTPS 链接，链接可能要求登录。详见[决策 16](decisions.md#16-verify-attachment-ownership-and-disable-unverified-original-image-copying)。
 - **验证与审查**　首轮完整复核发现 3 项 P0、5 项 P1；第二、三轮修复选根、同链接多图、菜单退出、纯图确认、未登记附件误删及持久化后会话复核。第四轮确认三个 P0 原例已阻断，余 3 项 P1（单层 `AXGroup` 包裹时间线、行缓存跨 `Z_OPT` 丢弃新版完整内联图、失败退出与缓存端到端回归）。第五轮复修已补齐单层 `AXGroup` + 页脚行校验、行缓存非空字节刷新、共用登记/回滚逻辑及端到端三态回归，经 `gemini/Neon` 独立复审 **PASS（0 P0 / 0 P1 / 3 P2）**。3 项非阻塞 P2 记于 `P0.7-review5.md`（直接子 `AXScrollBar` 保守拦截、新版非空字节无条件覆盖、用例未串联加密 SQLite `UPDATE Z_OPT`）。离线 `make test` 42/42、三项静态守卫、ACP mock、`git diff --check` 通过，固定签名 `make restart` 返回 ACP probe Success（5145ms）。尚未实测宿主菜单归属、附件控件、并发剪贴板和链接显示。P0.8 需覆盖解码时已缺失的生成图片及部分交付结果。

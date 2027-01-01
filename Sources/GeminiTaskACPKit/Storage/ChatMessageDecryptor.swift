@@ -565,7 +565,7 @@ final class ChatMessageDecryptor {
             deliveryStatusCode: Self.deliveryStatusCode(decoded.deliveryStatus),
             hasDeliveryFailure: decoded.hasDeliveryFailure,
             deliveryFailureRetryable: decoded.deliveryFailureRetryable,
-            hasNonUserAbort: decoded.hasNonUserAbort,
+            hasNonUserAbort: decoded.hasKnownNonUserAbort,
             waitingForUser: decoded.waitingForUserFromDB,
             hasToolConsentBlock: decoded.hasToolConsentBlock,
             hasElicitationsBlock: decoded.hasElicitationsBlock,
@@ -594,7 +594,13 @@ final class ChatMessageDecryptor {
             toolCallsDisplayTruncated: decoded.toolCallsDisplayTruncated,
             topLevelFieldsTruncated: decoded.topLevelFieldsTruncated,
             controlPlaneTruncated: decoded.controlPlaneTruncated,
-            unparsedConsentAfterLastCard: decoded.unparsedConsentAfterLastCard
+            unparsedConsentAfterLastCard: decoded.unparsedConsentAfterLastCard,
+            deliveryStatusCorrupt: decoded.deliveryStatusCorrupt,
+            deliveryStatusUnknownBranch: decoded.deliveryStatusUnknownBranch,
+            hasUnknownAbortReason: decoded.hasUnknownAbortReason,
+            abortReasonCorrupt: decoded.abortReasonCorrupt,
+            missingGeneratedImage: decoded.missingGeneratedImage,
+            resultEvidence: decoded.resultEvidence
         )
     }
 

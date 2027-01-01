@@ -475,6 +475,7 @@ private final class TailRewriteGrowDBDriver: AgentDriver {
 }
 
 private final class PermissionRecordingTransport: AcpTransport {
+    var outputClosed: Bool { false }
     private let lock = NSLock()
     private var responses: [String: [String: Any]] = [:]
     private var updates: [[String: Any]] = []
@@ -484,18 +485,19 @@ private final class PermissionRecordingTransport: AcpTransport {
     func readMessage() -> [String: Any]? { nil }
     func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
 
-    func respond(id: Any, result: Any) {
+    @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult {
         lock.lock()
         responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
         lock.unlock()
         signal.signal()
+        return .complete
     }
 
-    func respondError(id: Any, code: Int, message: String) {
-        respondError(id: id, code: code, message: message, data: nil)
+    @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult {
+        return respondError(id: id, code: code, message: message, data: nil)
     }
 
-    func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {
+    @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult {
         var errorObj: [String: Any] = ["code": code, "message": message]
         if let data, !data.isEmpty {
             errorObj["data"] = data
@@ -504,12 +506,14 @@ private final class PermissionRecordingTransport: AcpTransport {
         responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": errorObj]
         lock.unlock()
         signal.signal()
+        return .complete
     }
 
-    func notify(method: String, params: [String: Any]) {
+    @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult {
         lock.lock()
         updates.append(["method": method, "params": params])
         lock.unlock()
+        return .complete
     }
 
     func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
@@ -562,6 +566,8 @@ private final class PermissionRecordingTransport: AcpTransport {
         }
         return response(id: id)
     }
+
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
 }
 
 private final class ToolPermissionGapDriver: AgentDriver {
@@ -811,6 +817,12 @@ final class DBReplySourceTests {
         testEmittedFromDBSemanticsUnchanged()
         try testSQLiteToolRowThenNewUserRowNoNewRowHoldsSnapshotUntilFinalReply()
         try testProtocolToolPermissionGapDoesNotTimeoutOrReprompt()
+        try testResultEvidenceF32CompleteWithNonRetryableF9FailureIndependentOfContent()
+        try testResultEvidenceAbortWithDeliveredWasStoppedAndRetryableF9()
+        try testResultEvidenceUnknownAndCorruptFailureFields()
+        try testResultEvidenceRetryableAndRecoveryRules()
+        try testMissingGeneratedImageF21ErrorVsPending()
+        try testResultEvidenceTruncationAndSecretSentinel()
     }
 
     func testPhase2RuntimeConfig() {
@@ -2758,6 +2770,38 @@ final class DBReplySourceTests {
             _ = index
         }
 
+        func insertRawAssistantProto(
+            pk: Int64,
+            opt: Int,
+            chatUUID: String,
+            index: Int,
+            messageUUID: String,
+            proto: Data,
+            updateExisting: Bool = false
+        ) throws {
+            var nonce = Data(repeating: 0, count: 12)
+            nonce[0] = UInt8(truncatingIfNeeded: pk + Int64(opt) * 31)
+            nonce[1] = UInt8(truncatingIfNeeded: (pk + Int64(opt) * 31) >> 8)
+            let blob = try ArgoCrypt.encryptForTesting(plaintext: proto, key: key, nonce: nonce)
+            if updateExisting {
+                try exec("""
+                UPDATE ZCHATMESSAGESTOREDMODEL
+                SET Z_OPT = \(opt), ZBYTESIZE = \(blob.count), ZENCRYPTEDPROTOBYTES = \(hexLiteral(blob))
+                WHERE Z_PK = \(pk);
+                """)
+            } else {
+                try exec("""
+                INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID)
+                SELECT '\(chatUUID)', '' WHERE NOT EXISTS (SELECT 1 FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID = '\(chatUUID)');
+                """)
+                try exec("""
+                INSERT INTO ZCHATMESSAGESTOREDMODEL
+                  (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+                VALUES (\(pk), \(opt), '\(chatUUID)', 0, \(index), \(blob.count), '\(messageUUID)', 0, \(hexLiteral(blob)));
+                """)
+            }
+        }
+
         private func encrypt(
             text: String,
             chatUUID: String,
@@ -3345,6 +3389,948 @@ final class DBReplySourceTests {
             XCTAssertEqual(driver.stopCalls, 0)
             XCTAssertTrue(transport.recordedMessageText().contains("Tool completed successfully."))
         }
+    }
+
+    func testResultEvidenceF32CompleteWithNonRetryableF9FailureIndependentOfContent() throws {
+        let secret = "SENTINEL_F9_NON_RETRYABLE_SECRET"
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let imageTree = ChatMessageProto.encodeImageGenerationBlockForTesting(images: [
+            (
+                imageURL: "https://img.example/ok.png",
+                downloadURL: nil,
+                hasError: false,
+                isPending: false,
+                prompt: "ok",
+                widthPx: 256,
+                heightPx: 256,
+                inlineBytes: nil
+            ),
+        ])
+
+        let cases: [(name: String, pk: Int64, chat: String, text: String, tree: Data?)] = [
+            ("empty", 1101, "c_p08_empty", "", nil),
+            ("four-char", 1102, "c_p08_4ch", "abcd", nil),
+            ("image-only", 1103, "c_p08_img", "", imageTree),
+        ]
+
+        for entry in cases {
+            let proto = ChatMessageProto.encodeForTesting(
+                messageUUID: "m\(entry.pk)",
+                text: entry.text,
+                chatUUID: entry.chat,
+                completenessState: .complete,
+                deliveryStatus: .failed(message: secret, retryable: false, isAuthError: false),
+                messageTree: entry.tree
+            )
+            try fixture.insertRawAssistantProto(
+                pk: entry.pk,
+                opt: 1,
+                chatUUID: entry.chat,
+                index: 1,
+                messageUUID: "m\(entry.pk)",
+                proto: proto
+            )
+            let read = fixture.decryptor.readLatestReply(chatUUID: entry.chat, afterIndex: nil, excludingPK: nil)
+            guard case .decrypted(let snap) = read else {
+                TestLog.fail("\(entry.name): expected decrypted snapshot, got \(read)")
+                return
+            }
+            XCTAssertEqual(snap.resultEvidence, .failed, entry.name)
+            XCTAssertEqual(snap.completionSignal, .unknown, entry.name)
+            XCTAssertFalse(snap.diagnosticSummary.contains(secret), entry.name)
+            XCTAssertTrue(snap.diagnosticSummary.contains("res=failed"), entry.name)
+
+            var state = TurnReplyState()
+            let obs = DBTurnCoordinator.observation(state: &state, result: read, log: { _ in })
+            XCTAssertEqual(obs.resultEvidence, .failed, entry.name)
+            XCTAssertEqual(obs.error, DBTurnCoordinator.deliveryFailureError, entry.name)
+            XCTAssertFalse((obs.error ?? "").contains(secret), entry.name)
+            XCTAssertFalse((obs.dbDiagnostic ?? "").contains(secret), entry.name)
+            XCTAssertNil(obs.approval, entry.name)
+            XCTAssertTrue(obs.blocksFinish, entry.name)
+            XCTAssertFalse(obs.stopVisible, entry.name)
+        }
+
+        // Prior row has body text; trailing row is empty with f32=2 and non-retryable f9.f3 failure.
+        let chatMulti = "c_p08_multi_fail"
+        try fixture.insertRawAssistantProto(
+            pk: 1104,
+            opt: 1,
+            chatUUID: chatMulti,
+            index: 1,
+            messageUUID: "m1104",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1104",
+                text: "Previous partial answer text",
+                chatUUID: chatMulti,
+                completenessState: .partial
+            )
+        )
+        try fixture.insertRawAssistantProto(
+            pk: 1105,
+            opt: 1,
+            chatUUID: chatMulti,
+            index: 2,
+            messageUUID: "m1105",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1105",
+                text: "",
+                chatUUID: chatMulti,
+                completenessState: .complete,
+                deliveryStatus: .failed(message: secret, retryable: false, isAuthError: false)
+            )
+        )
+        let multiRead = fixture.decryptor.readLatestReply(chatUUID: chatMulti, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let multiSnap) = multiRead else {
+            TestLog.fail("expected multi-row decrypted snapshot, got \(multiRead)")
+            return
+        }
+        XCTAssertEqual(multiSnap.resultEvidence, .failed)
+        XCTAssertEqual(multiSnap.completionSignal, .unknown)
+        XCTAssertEqual(multiSnap.markdown, "Previous partial answer text")
+        XCTAssertFalse(multiSnap.diagnosticSummary.contains(secret))
+        var multiState = TurnReplyState()
+        let multiObs = DBTurnCoordinator.observation(state: &multiState, result: multiRead, log: { _ in })
+        XCTAssertEqual(multiObs.resultEvidence, .failed)
+        XCTAssertEqual(multiObs.error, DBTurnCoordinator.deliveryFailureError)
+        XCTAssertFalse((multiObs.error ?? "").contains(secret))
+    }
+
+    func testResultEvidenceAbortWithDeliveredWasStoppedAndRetryableF9() throws {
+        let secret = "SENTINEL_RETRYABLE_WITH_ABORT"
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+
+        // f41=3 + f9 delivered + f32=2 + f16=2
+        let chatDeliveredAbort = "c_p08_abort_deliv"
+        try fixture.insertRawAssistantProto(
+            pk: 1110,
+            opt: 1,
+            chatUUID: chatDeliveredAbort,
+            index: 1,
+            messageUUID: "m1110",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1110",
+                text: "Some reply body",
+                chatUUID: chatDeliveredAbort,
+                segmentType: .final,
+                completenessState: .complete,
+                abortReason: .responseFailed,
+                deliveryStatus: .delivered(messageIndex: 1)
+            )
+        )
+        let deliveredRead = fixture.decryptor.readLatestReply(chatUUID: chatDeliveredAbort, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let deliveredSnap) = deliveredRead else {
+            TestLog.fail("expected decrypt for f41=3 + delivered")
+            return
+        }
+        XCTAssertEqual(deliveredSnap.resultEvidence, .failed)
+        XCTAssertEqual(deliveredSnap.completionSignal, .unknown)
+        XCTAssertTrue(deliveredSnap.hasNonUserAbort)
+        var s1 = TurnReplyState()
+        let o1 = DBTurnCoordinator.observation(state: &s1, result: deliveredRead, log: { _ in })
+        XCTAssertEqual(o1.resultEvidence, .failed)
+        XCTAssertEqual(o1.error, DBTurnCoordinator.deliveryFailureError)
+
+        // f41=3 + f29=1 (wasStopped must NOT short-circuit to cancelled/stopped)
+        let chatStoppedAbort = "c_p08_abort_stopped"
+        try fixture.insertRawAssistantProto(
+            pk: 1111,
+            opt: 1,
+            chatUUID: chatStoppedAbort,
+            index: 1,
+            messageUUID: "m1111",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1111",
+                text: "Partial",
+                chatUUID: chatStoppedAbort,
+                completenessState: .complete,
+                abortReason: .responseFailed,
+                wasStopped: true
+            )
+        )
+        let stoppedAbortRead = fixture.decryptor.readLatestReply(chatUUID: chatStoppedAbort, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let stoppedAbortSnap) = stoppedAbortRead else {
+            TestLog.fail("expected decrypt for f41=3 + f29=1")
+            return
+        }
+        XCTAssertEqual(stoppedAbortSnap.resultEvidence, .failed)
+        XCTAssertEqual(stoppedAbortSnap.completionSignal, .unknown)
+        var s2 = TurnReplyState()
+        let o2 = DBTurnCoordinator.observation(state: &s2, result: stoppedAbortRead, log: { _ in })
+        XCTAssertEqual(o2.resultEvidence, .failed)
+        XCTAssertEqual(o2.error, DBTurnCoordinator.deliveryFailureError)
+
+        // Retryable f9 + non-user abort f41=3 (retryable must NOT short-circuit abort)
+        let chatRetryAbort = "c_p08_retry_abort"
+        try fixture.insertRawAssistantProto(
+            pk: 1112,
+            opt: 1,
+            chatUUID: chatRetryAbort,
+            index: 1,
+            messageUUID: "m1112",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1112",
+                text: "",
+                chatUUID: chatRetryAbort,
+                completenessState: .partial,
+                abortReason: .responseFailed,
+                deliveryStatus: .failed(message: secret, retryable: true, isAuthError: false)
+            )
+        )
+        let retryAbortRead = fixture.decryptor.readLatestReply(chatUUID: chatRetryAbort, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let retryAbortSnap) = retryAbortRead else {
+            TestLog.fail("expected decrypt for retryable f9 + f41=3")
+            return
+        }
+        XCTAssertEqual(retryAbortSnap.resultEvidence, .failed)
+        XCTAssertEqual(retryAbortSnap.completionSignal, .unknown)
+        XCTAssertFalse(retryAbortSnap.diagnosticSummary.contains(secret))
+        var s3 = TurnReplyState()
+        let o3 = DBTurnCoordinator.observation(state: &s3, result: retryAbortRead, log: { _ in })
+        XCTAssertEqual(o3.resultEvidence, .failed)
+        XCTAssertEqual(o3.error, DBTurnCoordinator.deliveryFailureError)
+        XCTAssertFalse((o3.error ?? "").contains(secret))
+
+        // Pure user stop remains cancelled (.none + .stopped + no error)
+        let chatUserStop = "c_p08_user_stop"
+        try fixture.insertRawAssistantProto(
+            pk: 1113,
+            opt: 1,
+            chatUUID: chatUserStop,
+            index: 1,
+            messageUUID: "m1113",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1113",
+                text: "Stopped partway",
+                chatUUID: chatUserStop,
+                completenessState: .complete,
+                abortReason: .userStopped,
+                wasStopped: true
+            )
+        )
+        let userStopRead = fixture.decryptor.readLatestReply(chatUUID: chatUserStop, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let userStopSnap) = userStopRead else {
+            TestLog.fail("expected decrypt for pure user stop")
+            return
+        }
+        XCTAssertEqual(userStopSnap.resultEvidence, .none)
+        XCTAssertEqual(userStopSnap.completionSignal, .stopped)
+        XCTAssertTrue(userStopSnap.wasStopped)
+        XCTAssertFalse(userStopSnap.hasNonUserAbort)
+        var s4 = TurnReplyState()
+        let o4 = DBTurnCoordinator.observation(state: &s4, result: userStopRead, log: { _ in })
+        XCTAssertEqual(o4.resultEvidence, .none)
+        XCTAssertEqual(o4.dbCompletion, .stopped)
+        XCTAssertTrue(o4.wasStopped)
+        XCTAssertNil(o4.error)
+    }
+
+    func testResultEvidenceUnknownAndCorruptFailureFields() throws {
+        let secret = "SENTINEL_CORRUPT_F9_MSG"
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+
+        // Unknown f41 must NOT fold into hasNonUserAbort; must report .unknown
+        let chatUnknownF41 = "c_p08_unk_f41"
+        try fixture.insertRawAssistantProto(
+            pk: 1120,
+            opt: 1,
+            chatUUID: chatUnknownF41,
+            index: 1,
+            messageUUID: "m1120",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1120",
+                text: "Body",
+                chatUUID: chatUnknownF41,
+                completenessState: .complete,
+                abortReason: .unknown(42)
+            )
+        )
+        let unkF41Read = fixture.decryptor.readLatestReply(chatUUID: chatUnknownF41, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let unkF41Snap) = unkF41Read else {
+            TestLog.fail("expected decrypt for unknown f41")
+            return
+        }
+        XCTAssertEqual(unkF41Snap.resultEvidence, .unknown)
+        XCTAssertFalse(unkF41Snap.hasNonUserAbort, "unknown f41 must not fold into snapshot.hasNonUserAbort")
+        XCTAssertEqual(unkF41Snap.completionSignal, .unknown)
+        var su1 = TurnReplyState()
+        let ou1 = DBTurnCoordinator.observation(state: &su1, result: unkF41Read, log: { _ in })
+        XCTAssertEqual(ou1.resultEvidence, .unknown)
+        XCTAssertEqual(ou1.error, DBTurnCoordinator.unknownOutcomeError)
+        XCTAssertNil(ou1.approval)
+        XCTAssertTrue(ou1.blocksFinish)
+
+        // Absent f9 / f41 remain compatible (.none)
+        let chatOmitted = "c_p08_omitted"
+        try fixture.insertRawAssistantProto(
+            pk: 1121,
+            opt: 1,
+            chatUUID: chatOmitted,
+            index: 1,
+            messageUUID: "m1121",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1121",
+                text: "Normal answer",
+                chatUUID: chatOmitted,
+                completenessState: .complete
+            )
+        )
+        let omittedRead = fixture.decryptor.readLatestReply(chatUUID: chatOmitted, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let omittedSnap) = omittedRead else {
+            TestLog.fail("expected decrypt for omitted fields")
+            return
+        }
+        XCTAssertEqual(omittedSnap.resultEvidence, .none)
+        XCTAssertEqual(omittedSnap.completionSignal, .complete)
+
+        // Corrupted f9.f3 (invalid retryable bool varint = 2) with secret message sentinel
+        var corruptFailed = Data()
+        ProtobufWireWriter.appendString(1, secret, to: &corruptFailed)
+        ProtobufWireWriter.appendVarintField(2, 2, to: &corruptFailed)
+        var corruptF9 = Data()
+        ProtobufWireWriter.appendBytes(3, corruptFailed, to: &corruptF9)
+        var corruptProto = ChatMessageProto.encodeForTesting(
+            messageUUID: "m1122",
+            text: "Body",
+            chatUUID: "c_p08_corrupt_f9",
+            completenessState: .complete
+        )
+        ProtobufWireWriter.appendBytes(9, corruptF9, to: &corruptProto)
+        try fixture.insertRawAssistantProto(
+            pk: 1122,
+            opt: 1,
+            chatUUID: "c_p08_corrupt_f9",
+            index: 1,
+            messageUUID: "m1122",
+            proto: corruptProto
+        )
+        let corruptF9Read = fixture.decryptor.readLatestReply(chatUUID: "c_p08_corrupt_f9", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let corruptF9Snap) = corruptF9Read else {
+            TestLog.fail("expected decrypt for corrupt f9")
+            return
+        }
+        XCTAssertEqual(corruptF9Snap.resultEvidence, .unknown)
+        XCTAssertTrue(corruptF9Snap.controlPlaneTruncated)
+        XCTAssertFalse(corruptF9Snap.diagnosticSummary.contains(secret))
+        var su2 = TurnReplyState()
+        let ou2 = DBTurnCoordinator.observation(state: &su2, result: corruptF9Read, log: { _ in })
+        XCTAssertEqual(ou2.resultEvidence, .unknown)
+        XCTAssertNotNil(ou2.error)
+        XCTAssertFalse((ou2.error ?? "").contains(secret))
+
+        // Unknown f9 branch (field 4)
+        var unknownBranchF9 = Data()
+        ProtobufWireWriter.appendBytes(4, Data([0x08, 0x01]), to: &unknownBranchF9)
+        var unkBranchProto = ChatMessageProto.encodeForTesting(
+            messageUUID: "m1123",
+            text: "Body",
+            chatUUID: "c_p08_unk_f9_branch",
+            completenessState: .complete
+        )
+        ProtobufWireWriter.appendBytes(9, unknownBranchF9, to: &unkBranchProto)
+        try fixture.insertRawAssistantProto(
+            pk: 1123,
+            opt: 1,
+            chatUUID: "c_p08_unk_f9_branch",
+            index: 1,
+            messageUUID: "m1123",
+            proto: unkBranchProto
+        )
+        let unkBranchRead = fixture.decryptor.readLatestReply(chatUUID: "c_p08_unk_f9_branch", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let unkBranchSnap) = unkBranchRead else {
+            TestLog.fail("expected decrypt for unknown f9 branch")
+            return
+        }
+        XCTAssertEqual(unkBranchSnap.resultEvidence, .unknown)
+
+        // Mutually exclusive terminal states on same row (explicit task success + non-retryable f9 failure)
+        let chatConflict = "c_p08_conflict"
+        try fixture.insertRawAssistantProto(
+            pk: 1124,
+            opt: 1,
+            chatUUID: chatConflict,
+            index: 1,
+            messageUUID: "m1124",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1124",
+                text: "Answer",
+                chatUUID: chatConflict,
+                completenessState: .complete,
+                deliveryStatus: .failed(message: secret, retryable: false, isAuthError: false),
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .done, isTaskComplete: true),
+                ]
+            )
+        )
+        let conflictRead = fixture.decryptor.readLatestReply(chatUUID: chatConflict, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let conflictSnap) = conflictRead else {
+            TestLog.fail("expected decrypt for conflicting terminal states")
+            return
+        }
+        XCTAssertEqual(conflictSnap.resultEvidence, .unknown)
+        XCTAssertFalse(conflictSnap.diagnosticSummary.contains(secret))
+
+        // Conflicting repeated f41 (userStopped + responseFailed) in same row -> .unknown
+        var dupAbortProto = ChatMessageProto.encodeForTesting(
+            messageUUID: "m1125",
+            text: "",
+            chatUUID: "c_p08_dup_abort",
+            completenessState: .complete,
+            abortReason: .userStopped
+        )
+        ProtobufWireWriter.appendVarintField(41, ChatMessageAbortReason.responseFailed.rawValue, to: &dupAbortProto)
+        try fixture.insertRawAssistantProto(
+            pk: 1125,
+            opt: 1,
+            chatUUID: "c_p08_dup_abort",
+            index: 1,
+            messageUUID: "m1125",
+            proto: dupAbortProto
+        )
+        let dupAbortRead = fixture.decryptor.readLatestReply(chatUUID: "c_p08_dup_abort", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let dupAbortSnap) = dupAbortRead else {
+            TestLog.fail("expected decrypt for duplicate f41")
+            return
+        }
+        XCTAssertEqual(dupAbortSnap.resultEvidence, .unknown)
+
+        // Latest goal failed (f31.f5 = 3) with f32=2 + f9 delivered -> .failed
+        let chatGoalFail = "c_p08_goal_fail"
+        try fixture.insertRawAssistantProto(
+            pk: 1126,
+            opt: 1,
+            chatUUID: chatGoalFail,
+            index: 1,
+            messageUUID: "m1126",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1126",
+                text: "Partial text",
+                chatUUID: chatGoalFail,
+                completenessState: .complete,
+                deliveryStatus: .delivered(messageIndex: 1),
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .failed),
+                ]
+            )
+        )
+        let goalFailRead = fixture.decryptor.readLatestReply(chatUUID: chatGoalFail, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let goalFailSnap) = goalFailRead else {
+            TestLog.fail("expected decrypt for goal failed")
+            return
+        }
+        XCTAssertEqual(goalFailSnap.resultEvidence, .failed)
+        XCTAssertEqual(goalFailSnap.completionSignal, .unknown)
+
+        // Direct combine: same (pk, opt) conflicting states -> .unknown
+        let conflictA = makeCachedRow(pk: 90)
+        var conflictB = makeCachedRow(pk: 90)
+        conflictB.hasDeliveryFailure = true
+        conflictB.resultEvidence = .failed
+        let samePKConflict = DBReplySnapshotCombiner.combine([conflictA, conflictB])
+        XCTAssertEqual(samePKConflict.resultEvidence, .unknown)
+    }
+
+    func testResultEvidenceRetryableAndRecoveryRules() throws {
+        let secret = "SENTINEL_RETRY_MSG"
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+
+        // Retryable unrecovered -> .retrying (even with f32=2 and trailing empty row)
+        let chatRetry = "c_p08_retrying"
+        try fixture.insertRawAssistantProto(
+            pk: 1130,
+            opt: 1,
+            chatUUID: chatRetry,
+            index: 1,
+            messageUUID: "m1130",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1130",
+                text: "Working",
+                chatUUID: chatRetry,
+                completenessState: .complete,
+                deliveryStatus: .failed(message: secret, retryable: true, isAuthError: false),
+                messageTree: ChatMessageProto.encodeActionCardBlockForTesting(
+                    cardID: "http://googleusercontent.com/action_card_content/retry_card",
+                    title: "Allow",
+                    body: "Body",
+                    allowLabel: "Allow",
+                    denyLabel: "Deny"
+                ),
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .blocked),
+                ]
+            )
+        )
+        try fixture.insertRawAssistantProto(
+            pk: 1131,
+            opt: 1,
+            chatUUID: chatRetry,
+            index: 2,
+            messageUUID: "m1131",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1131",
+                text: "",
+                chatUUID: chatRetry,
+                completenessState: .complete
+            )
+        )
+        let retryRead = fixture.decryptor.readLatestReply(chatUUID: chatRetry, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let retrySnap) = retryRead else {
+            TestLog.fail("expected decrypt for retrying")
+            return
+        }
+        XCTAssertEqual(retrySnap.resultEvidence, .retrying)
+        XCTAssertEqual(retrySnap.completionSignal, .streaming)
+        XCTAssertNil(retrySnap.pendingActionCard)
+        XCTAssertFalse(retrySnap.diagnosticSummary.contains(secret))
+        var retryState = TurnReplyState()
+        let retryObs = DBTurnCoordinator.observation(state: &retryState, result: retryRead, log: { _ in })
+        XCTAssertEqual(retryObs.resultEvidence, .retrying)
+        XCTAssertNil(retryObs.error)
+        XCTAssertNil(retryObs.approval)
+        XCTAssertTrue(retryObs.blocksFinish)
+        XCTAssertTrue(retryObs.stopVisible)
+
+        // Held observation after failure keeps .failed and suppresses approval.
+        let heldFail = DBTurnCoordinator.observation(state: &retryState, result: .noNewRow(), log: { _ in })
+        XCTAssertEqual(heldFail.origin, .heldAfterAssistant)
+        XCTAssertEqual(heldFail.resultEvidence, .retrying)
+        XCTAssertNil(heldFail.approval)
+
+        // Same PK increasing opt recovers failure cleanly in SQLite fixture.
+        let chatOptRecover = "c_p08_opt_recover"
+        try fixture.insertRawAssistantProto(
+            pk: 1132,
+            opt: 1,
+            chatUUID: chatOptRecover,
+            index: 1,
+            messageUUID: "m1132",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1132",
+                text: "",
+                chatUUID: chatOptRecover,
+                completenessState: .complete,
+                deliveryStatus: .failed(message: secret, retryable: false, isAuthError: false)
+            )
+        )
+        let beforeRecover = fixture.decryptor.readLatestReply(chatUUID: chatOptRecover, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let beforeSnap) = beforeRecover else {
+            TestLog.fail("expected beforeRecover decrypt")
+            return
+        }
+        XCTAssertEqual(beforeSnap.resultEvidence, .failed)
+
+        try fixture.insertRawAssistantProto(
+            pk: 1132,
+            opt: 2,
+            chatUUID: chatOptRecover,
+            index: 1,
+            messageUUID: "m1132",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1132",
+                text: "Recovered reply",
+                chatUUID: chatOptRecover,
+                completenessState: .complete,
+                deliveryStatus: .delivered(messageIndex: 1),
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .done, isTaskComplete: true),
+                ]
+            ),
+            updateExisting: true
+        )
+        let afterRecover = fixture.decryptor.readLatestReply(chatUUID: chatOptRecover, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let afterSnap) = afterRecover else {
+            TestLog.fail("expected afterRecover decrypt")
+            return
+        }
+        XCTAssertEqual(afterSnap.resultEvidence, .none)
+        XCTAssertEqual(afterSnap.completionSignal, .complete)
+        XCTAssertFalse(afterSnap.hasDeliveryFailure)
+        var recState = TurnReplyState()
+        let recObs = DBTurnCoordinator.observation(state: &recState, result: afterRecover, log: { _ in })
+        XCTAssertEqual(recObs.resultEvidence, .none)
+        XCTAssertNil(recObs.error)
+
+        // Same-turn successor explicit task success clears prior hard failure.
+        let chatSuccRecover = "c_p08_succ_recover"
+        try fixture.insertRawAssistantProto(
+            pk: 1133,
+            opt: 1,
+            chatUUID: chatSuccRecover,
+            index: 1,
+            messageUUID: "m1133",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1133",
+                text: "",
+                chatUUID: chatSuccRecover,
+                completenessState: .complete,
+                deliveryStatus: .failed(message: secret, retryable: false, isAuthError: false),
+                turnPairUserUUID: "u_p08_turn"
+            )
+        )
+        try fixture.insertRawAssistantProto(
+            pk: 1134,
+            opt: 1,
+            chatUUID: chatSuccRecover,
+            index: 2,
+            messageUUID: "m1134",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1134",
+                text: "Recovered on successor row",
+                chatUUID: chatSuccRecover,
+                completenessState: .complete,
+                deliveryStatus: .delivered(messageIndex: 2),
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .done, isTaskComplete: true),
+                ],
+                turnPairUserUUID: "u_p08_turn"
+            )
+        )
+        let succRead = fixture.decryptor.readLatestReply(chatUUID: chatSuccRecover, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let succSnap) = succRead else {
+            TestLog.fail("expected succRead decrypt")
+            return
+        }
+        XCTAssertEqual(succSnap.resultEvidence, .none)
+        XCTAssertFalse(succSnap.hasDeliveryFailure)
+        XCTAssertEqual(succSnap.completionSignal, .complete)
+
+        // Content-only / f9 delivered successor without task success does NOT clear hard failure.
+        let chatNoClear = "c_p08_no_clear"
+        try fixture.insertRawAssistantProto(
+            pk: 1135,
+            opt: 1,
+            chatUUID: chatNoClear,
+            index: 1,
+            messageUUID: "m1135",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1135",
+                text: "",
+                chatUUID: chatNoClear,
+                completenessState: .complete,
+                deliveryStatus: .failed(message: secret, retryable: false, isAuthError: false),
+                turnPairUserUUID: "u_p08_turn2"
+            )
+        )
+        try fixture.insertRawAssistantProto(
+            pk: 1136,
+            opt: 1,
+            chatUUID: chatNoClear,
+            index: 2,
+            messageUUID: "m1136",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1136",
+                text: "Appended text only",
+                chatUUID: chatNoClear,
+                completenessState: .complete,
+                deliveryStatus: .delivered(messageIndex: 2),
+                turnPairUserUUID: "u_p08_turn2"
+            )
+        )
+        let noClearRead = fixture.decryptor.readLatestReply(chatUUID: chatNoClear, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let noClearSnap) = noClearRead else {
+            TestLog.fail("expected noClearRead decrypt")
+            return
+        }
+        XCTAssertEqual(noClearSnap.resultEvidence, .failed)
+        XCTAssertEqual(noClearSnap.completionSignal, .unknown)
+
+        // Cross-turn success (mismatched turnPairUserUUID) must NOT clear failure -> .unknown.
+        var wrongTurnFail = makeCachedRow(pk: 91)
+        wrongTurnFail.turnPairUserUUID = "u_turn_a"
+        wrongTurnFail.hasDeliveryFailure = true
+        wrongTurnFail.deliveryFailureRetryable = false
+        wrongTurnFail.resultEvidence = .failed
+        var wrongTurnSuccess = makeCachedRow(pk: 92)
+        wrongTurnSuccess.turnPairUserUUID = "u_turn_b"
+        wrongTurnSuccess.goalStatus = .done
+        wrongTurnSuccess.remyTaskComplete = true
+        let wrongTurnCombined = DBReplySnapshotCombiner.combine([wrongTurnFail, wrongTurnSuccess])
+        XCTAssertEqual(wrongTurnCombined.resultEvidence, .unknown)
+    }
+
+    func testMissingGeneratedImageF21ErrorVsPending() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+
+        // Pending image does NOT set missingGeneratedImage.
+        let pendingTree = ChatMessageProto.encodeImageGenerationBlockForTesting(images: [
+            (
+                imageURL: "https://img.example/pending.png",
+                downloadURL: nil,
+                hasError: false,
+                isPending: true,
+                prompt: "pending",
+                widthPx: nil,
+                heightPx: nil,
+                inlineBytes: nil
+            ),
+        ])
+        let chatPending = "c_p08_img_pending"
+        try fixture.insertRawAssistantProto(
+            pk: 1140,
+            opt: 1,
+            chatUUID: chatPending,
+            index: 1,
+            messageUUID: "m1140",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1140",
+                text: "Generating...",
+                chatUUID: chatPending,
+                completenessState: .partial,
+                messageTree: pendingTree
+            )
+        )
+        let pendingRead = fixture.decryptor.readLatestReply(chatUUID: chatPending, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let pendingSnap) = pendingRead else {
+            TestLog.fail("expected pending image decrypt")
+            return
+        }
+        XCTAssertFalse(pendingSnap.missingGeneratedImage)
+        XCTAssertTrue(pendingSnap.diagnosticSummary.contains("missImg=0"))
+        var ps = TurnReplyState()
+        let po = DBTurnCoordinator.observation(state: &ps, result: pendingRead, log: { _ in })
+        XCTAssertFalse(po.missingGeneratedImage)
+
+        // Explicit f21 has_error sets missingGeneratedImage = true.
+        let errorTree = ChatMessageProto.encodeImageGenerationBlockForTesting(images: [
+            (
+                imageURL: "https://img.example/err.png",
+                downloadURL: nil,
+                hasError: true,
+                isPending: false,
+                prompt: "err",
+                widthPx: nil,
+                heightPx: nil,
+                inlineBytes: nil
+            ),
+        ])
+        let chatErr = "c_p08_img_err"
+        try fixture.insertRawAssistantProto(
+            pk: 1141,
+            opt: 1,
+            chatUUID: chatErr,
+            index: 1,
+            messageUUID: "m1141",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1141",
+                text: "Done",
+                chatUUID: chatErr,
+                completenessState: .complete,
+                messageTree: errorTree
+            )
+        )
+        let errRead = fixture.decryptor.readLatestReply(chatUUID: chatErr, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let errSnap) = errRead else {
+            TestLog.fail("expected error image decrypt")
+            return
+        }
+        XCTAssertTrue(errSnap.missingGeneratedImage)
+        XCTAssertEqual(errSnap.resultEvidence, .none)
+        XCTAssertTrue(errSnap.diagnosticSummary.contains("missImg=1"))
+        var es = TurnReplyState()
+        let eo = DBTurnCoordinator.observation(state: &es, result: errRead, log: { _ in })
+        XCTAssertTrue(eo.missingGeneratedImage)
+
+        // Multi-row: trailing text-only row preserves missingGeneratedImage.
+        try fixture.insertRawAssistantProto(
+            pk: 1142,
+            opt: 1,
+            chatUUID: chatErr,
+            index: 2,
+            messageUUID: "m1142",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1142",
+                text: "More text",
+                chatUUID: chatErr,
+                completenessState: .complete
+            )
+        )
+        let multiImgRead = fixture.decryptor.readLatestReply(chatUUID: chatErr, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let multiImgSnap) = multiImgRead else {
+            TestLog.fail("expected multiImgRead decrypt")
+            return
+        }
+        XCTAssertTrue(multiImgSnap.missingGeneratedImage)
+
+        // Same PK opt bump with valid image clears missingGeneratedImage (both multi-row and single-row).
+        let okTree = ChatMessageProto.encodeImageGenerationBlockForTesting(images: [
+            (
+                imageURL: "https://img.example/final.png",
+                downloadURL: nil,
+                hasError: false,
+                isPending: false,
+                prompt: "final",
+                widthPx: 512,
+                heightPx: 512,
+                inlineBytes: nil
+            ),
+        ])
+        try fixture.insertRawAssistantProto(
+            pk: 1141,
+            opt: 2,
+            chatUUID: chatErr,
+            index: 1,
+            messageUUID: "m1141",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1141",
+                text: "Done",
+                chatUUID: chatErr,
+                completenessState: .complete,
+                messageTree: okTree
+            ),
+            updateExisting: true
+        )
+        let clearedMultiImgRead = fixture.decryptor.readLatestReply(chatUUID: chatErr, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let clearedMultiImgSnap) = clearedMultiImgRead else {
+            TestLog.fail("expected clearedMultiImgRead decrypt")
+            return
+        }
+        XCTAssertFalse(clearedMultiImgSnap.missingGeneratedImage)
+        XCTAssertEqual(clearedMultiImgSnap.generatedImages.count, 1)
+        let chatErrOptClear = "c_p08_img_opt_clear"
+        try fixture.insertRawAssistantProto(
+            pk: 1143,
+            opt: 1,
+            chatUUID: chatErrOptClear,
+            index: 1,
+            messageUUID: "m1143",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1143",
+                text: "",
+                chatUUID: chatErrOptClear,
+                completenessState: .partial,
+                messageTree: errorTree
+            )
+        )
+        try fixture.insertRawAssistantProto(
+            pk: 1143,
+            opt: 2,
+            chatUUID: chatErrOptClear,
+            index: 1,
+            messageUUID: "m1143",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1143",
+                text: "Now ready",
+                chatUUID: chatErrOptClear,
+                completenessState: .complete,
+                messageTree: okTree
+            ),
+            updateExisting: true
+        )
+        let clearedImgRead = fixture.decryptor.readLatestReply(chatUUID: chatErrOptClear, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let clearedImgSnap) = clearedImgRead else {
+            TestLog.fail("expected clearedImgRead decrypt")
+            return
+        }
+        XCTAssertFalse(clearedImgSnap.missingGeneratedImage)
+        XCTAssertEqual(clearedImgSnap.generatedImages.count, 1)
+    }
+
+    func testResultEvidenceTruncationAndSecretSentinel() throws {
+        let secret = "SENTINEL_PRIVATE_F9_NEVER_LEAK_12345"
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+
+        // Malformed/truncated nested f9 payload paired with private sentinel string.
+        var badF9 = Data()
+        var failedMsg = Data()
+        ProtobufWireWriter.appendString(1, secret, to: &failedMsg)
+        failedMsg.append(0x0B) // invalid wire type inside f9.f3 -> decode failure
+        ProtobufWireWriter.appendBytes(3, failedMsg, to: &badF9)
+        var proto = ChatMessageProto.encodeForTesting(
+            messageUUID: "m1150",
+            text: "Reply text",
+            chatUUID: "c_p08_trunc_secret",
+            completenessState: .complete,
+            messageTree: ChatMessageProto.encodeActionCardBlockForTesting(
+                cardID: "http://googleusercontent.com/action_card_content/trunc_card",
+                title: "Allow",
+                body: "Body",
+                allowLabel: "Allow",
+                denyLabel: "Deny"
+            ),
+            remyProcessingStates: [
+                ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .blocked),
+            ]
+        )
+        ProtobufWireWriter.appendBytes(9, badF9, to: &proto)
+        try fixture.insertRawAssistantProto(
+            pk: 1150,
+            opt: 1,
+            chatUUID: "c_p08_trunc_secret",
+            index: 1,
+            messageUUID: "m1150",
+            proto: proto
+        )
+
+        var logged: [String] = []
+        let read = fixture.decryptor.readLatestReply(chatUUID: "c_p08_trunc_secret", afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let snap) = read else {
+            TestLog.fail("expected decrypt for truncated f9")
+            return
+        }
+        XCTAssertEqual(snap.resultEvidence, .unknown)
+        XCTAssertTrue(snap.controlPlaneTruncated)
+        XCTAssertNil(snap.pendingActionCard)
+        XCTAssertFalse(snap.diagnosticSummary.contains(secret))
+
+        var state = TurnReplyState()
+        let obs = DBTurnCoordinator.observation(state: &state, result: read, log: { logged.append($0) })
+        XCTAssertEqual(obs.resultEvidence, .unknown)
+        XCTAssertTrue(obs.controlPlaneTruncated)
+        XCTAssertNil(obs.approval)
+        XCTAssertNotNil(obs.error)
+        XCTAssertFalse((obs.error ?? "").contains(secret))
+        XCTAssertFalse((obs.dbDiagnostic ?? "").contains(secret))
+        XCTAssertFalse(logged.joined(separator: "\n").contains(secret))
+
+        let report = fixture.decryptor.checkDecrypt(chatUUID: "c_p08_trunc_secret", allowInteraction: false)
+        XCTAssertTrue(report.ok)
+        let reportJSON = String(data: try JSONSerialization.data(withJSONObject: report.jsonObject()), encoding: .utf8) ?? ""
+        XCTAssertFalse(report.text().contains(secret))
+        XCTAssertFalse(reportJSON.contains(secret))
+
+        // Tree truncation with f32=2 + remyTaskComplete=true -> .unknown and blocks approval.
+        var bigTree = Data()
+        let dummyBlock = Data([0x0A, 0x00])
+        for _ in 0..<(ChatMessageDecodeLimits.default.maxBlocksPerTree + 2) {
+            ProtobufWireWriter.appendBytes(1, dummyBlock, to: &bigTree)
+        }
+        let chatTreeTrunc = "c_p08_tree_trunc"
+        try fixture.insertRawAssistantProto(
+            pk: 1151,
+            opt: 1,
+            chatUUID: chatTreeTrunc,
+            index: 1,
+            messageUUID: "m1151",
+            proto: ChatMessageProto.encodeForTesting(
+                messageUUID: "m1151",
+                text: "Truncated",
+                chatUUID: chatTreeTrunc,
+                completenessState: .complete,
+                messageTree: bigTree,
+                remyProcessingStates: [
+                    ChatMessageProto.encodeRemyProcessingStateForTesting(goalStatus: .done, isTaskComplete: true),
+                ]
+            )
+        )
+        let treeTruncRead = fixture.decryptor.readLatestReply(chatUUID: chatTreeTrunc, afterIndex: nil, excludingPK: nil)
+        guard case .decrypted(let treeTruncSnap) = treeTruncRead else {
+            TestLog.fail("expected treeTrunc decrypt")
+            return
+        }
+        XCTAssertTrue(treeTruncSnap.controlPlaneTruncated)
+        XCTAssertEqual(treeTruncSnap.resultEvidence, .unknown)
+        var ts = TurnReplyState()
+        let to = DBTurnCoordinator.observation(state: &ts, result: treeTruncRead, log: { _ in })
+        XCTAssertEqual(to.resultEvidence, .unknown)
+        XCTAssertNotNil(to.error)
+        XCTAssertNil(to.approval)
+        XCTAssertTrue(to.blocksFinish)
     }
 
     private func makeCachedRow(

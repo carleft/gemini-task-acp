@@ -71,6 +71,23 @@ enum DBCompletionSignal: String, Equatable {
     var label: String { rawValue }
 }
 
+/// Content-independent turn execution result evidence derived from decrypted DB rows.
+enum TurnResultEvidence: Equatable, Sendable {
+    case none
+    case retrying
+    case failed
+    case unknown
+
+    var label: String {
+        switch self {
+        case .none: return "none"
+        case .retrying: return "retrying"
+        case .failed: return "failed"
+        case .unknown: return "unknown"
+        }
+    }
+}
+
 enum KeychainInteractionPhase: Equatable {
     case waitingForUser
     case authorized
@@ -133,6 +150,11 @@ struct TurnObservation: Equatable {
     var webSources: [DecodedWebSource] = []
     var unhandledMessageTreeFields: [UnhandledMessageTreeField] = []
     var controlPlaneTruncated: Bool = false
+    /// Content-independent execution result evidence (`none`, `retrying`, `failed`, `unknown`).
+    var resultEvidence: TurnResultEvidence = .none
+    /// True when `f19.f1.f21` explicitly reports an errored/missing generated image (`has_error == true`).
+    /// Pending generation (`is_pending == true`) does not set this flag.
+    var missingGeneratedImage: Bool = false
 
     /// True only when this sample comes from a fresh decrypted assistant DB row
     /// rather than a held snapshot, transient error, or hard failure.

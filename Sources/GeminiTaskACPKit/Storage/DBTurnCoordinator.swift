@@ -54,6 +54,9 @@ enum DBTurnCoordinator {
     static let defaultNoUserRowTimeout: TimeInterval = RuntimeConfig.defaultNoUserRowTimeout
     static let defaultNoAssistantRowTimeout: TimeInterval = 120.0
     static let deliveryFailureError = "Gemini message send/response failed"
+    static let unknownOutcomeError = "Gemini turn outcome is unknown or contradictory"
+    static let truncatedControlError =
+        "DB reply control metadata truncated; cannot verify approval or completion state"
     static let noUserRowTimeoutError =
         "Timed out waiting for new user message in Gemini DB (no-user-row-timeout; chat may be misbound or send failed)"
     static let noAssistantRowTimeoutError =
@@ -102,41 +105,52 @@ enum DBTurnCoordinator {
                 state.emittedFromDB = true
             }
             state.lastDBSnapshot = snapshot
-            let stopVisible = snapshot.completionSignal == .streaming
-            let surfacedError: String?
-            if snapshot.hasDeliveryFailure && snapshot.deliveryFailureRetryable {
-                surfacedError = nil
-            } else if ((snapshot.hasDeliveryFailure && !snapshot.deliveryFailureRetryable) || snapshot.hasNonUserAbort)
-                && markdownEmpty
-                && snapshot.generatedImages.isEmpty
-                && !stopVisible {
-                surfacedError = deliveryFailureError
-            } else {
-                surfacedError = nil
-            }
             var resolvedApproval = approval
-            if !snapshot.controlPlaneTruncated,
-               resolvedApproval == nil,
-               let card = snapshot.pendingActionCard {
-                resolvedApproval = ApprovalRequest.fromDBActionCard(
-                    card,
-                    pk: snapshot.pk,
-                    toolCalls: snapshot.remyToolCalls
-                )
-            }
-            var blocksFinish = resolvedApproval != nil
-            var resolvedStopVisible = stopVisible
-            var observationError = surfacedError
-            if snapshot.controlPlaneTruncated {
-                let userStopped = snapshot.wasStopped || snapshot.completionSignal == .stopped
-                if !userStopped {
-                    blocksFinish = true
-                    resolvedStopVisible = true
-                    resolvedApproval = nil
+            var blocksFinish = false
+            var resolvedStopVisible = snapshot.completionSignal == .streaming
+            var observationError: String? = nil
+
+            switch snapshot.resultEvidence {
+            case .failed:
+                // Content-independent: markdown, images, stopVisible, and wasStopped cannot suppress explicit failure.
+                observationError = deliveryFailureError
+                resolvedApproval = nil
+                blocksFinish = true
+                resolvedStopVisible = false
+            case .unknown:
+                observationError = snapshot.controlPlaneTruncated
+                    ? truncatedControlError
+                    : unknownOutcomeError
+                resolvedApproval = nil
+                blocksFinish = true
+                resolvedStopVisible = false
+            case .retrying:
+                // Wait for update on this turn; never authorize or settle as success while retrying.
+                observationError = nil
+                resolvedApproval = nil
+                blocksFinish = true
+                resolvedStopVisible = true
+            case .none:
+                if !snapshot.controlPlaneTruncated,
+                   resolvedApproval == nil,
+                   let card = snapshot.pendingActionCard {
+                    resolvedApproval = ApprovalRequest.fromDBActionCard(
+                        card,
+                        pk: snapshot.pk,
+                        toolCalls: snapshot.remyToolCalls
+                    )
                 }
-                if snapshot.completenessLabel == "complete" || snapshot.remyTaskComplete {
-                    observationError =
-                        "DB reply control metadata truncated; cannot verify approval or completion state"
+                blocksFinish = resolvedApproval != nil
+                if snapshot.controlPlaneTruncated {
+                    let userStopped = snapshot.wasStopped || snapshot.completionSignal == .stopped
+                    if !userStopped {
+                        blocksFinish = true
+                        resolvedStopVisible = true
+                        resolvedApproval = nil
+                    }
+                    if snapshot.completenessLabel == "complete" || snapshot.remyTaskComplete {
+                        observationError = truncatedControlError
+                    }
                 }
             }
             return dbObservation(
@@ -258,6 +272,7 @@ enum DBTurnCoordinator {
         _ approval: ApprovalRequest?,
         snapshot: DBReplySnapshot
     ) -> ApprovalRequest? {
+        guard snapshot.resultEvidence == .none, !snapshot.controlPlaneTruncated else { return nil }
         if let approval { return approval }
         guard let card = snapshot.pendingActionCard else { return nil }
         return ApprovalRequest.fromDBActionCard(
@@ -323,7 +338,9 @@ enum DBTurnCoordinator {
             documentArtifacts: snapshot.documentArtifacts,
             webSources: snapshot.webSources,
             unhandledMessageTreeFields: snapshot.unhandledMessageTreeFields,
-            controlPlaneTruncated: controlPlaneTruncated
+            controlPlaneTruncated: controlPlaneTruncated,
+            resultEvidence: snapshot.resultEvidence,
+            missingGeneratedImage: snapshot.missingGeneratedImage
         )
     }
 

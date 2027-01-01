@@ -70,7 +70,11 @@ enum StopConversationCoordinator {
             return false
         }
         guard snapshot.pk == assistant.pk, snapshot.opt == assistant.opt, !snapshot.controlPlaneTruncated else { return false }
-        let terminalSignal = snapshot.completionSignal == .complete
+        if snapshot.resultEvidence == .unknown || snapshot.resultEvidence == .retrying {
+            return false
+        }
+        let terminalSignal = snapshot.resultEvidence == .failed
+            || snapshot.completionSignal == .complete
             || snapshot.completionSignal == .stopped
             || snapshot.wasStopped
         return terminalSignal

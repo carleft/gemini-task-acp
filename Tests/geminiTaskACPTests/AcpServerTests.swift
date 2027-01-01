@@ -2185,6 +2185,7 @@ final class AcpServerTests {
         }
 
         final class SpyPermissionTransport: AcpTransport {
+            var outputClosed: Bool { false }
             private let lock = NSLock()
             private var responses: [String: [String: Any]] = [:]
             private var updates: [[String: Any]] = []
@@ -2193,22 +2194,25 @@ final class AcpServerTests {
 
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func respondError(id: Any, code: Int, message: String) {
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func notify(method: String, params: [String: Any]) {
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult {
                 lock.lock()
                 updates.append(["method": method, "params": params])
                 lock.unlock()
+                return .complete
             }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
                 if method == "session/request_permission" {
@@ -2241,7 +2245,11 @@ final class AcpServerTests {
                 }
                 return response(id: id)
             }
-        }
+
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         withEnvironment([
             "T3CODE_HOME": t3Home.path,
@@ -2386,6 +2394,7 @@ final class AcpServerTests {
         }
 
         final class PermissionDecisionTransport: AcpTransport {
+            var outputClosed: Bool { false }
             private let lock = NSLock()
             private var responses: [String: [String: Any]] = [:]
             private var updates: [[String: Any]] = []
@@ -2399,22 +2408,25 @@ final class AcpServerTests {
 
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func respondError(id: Any, code: Int, message: String) {
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func notify(method: String, params: [String: Any]) {
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult {
                 lock.lock()
                 updates.append(["method": method, "params": params])
                 lock.unlock()
+                return .complete
             }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
                 _ = timeout
@@ -2447,7 +2459,11 @@ final class AcpServerTests {
                 }
                 return response(id: id)
             }
-        }
+
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         let approval = ApprovalRequest(
             kind: "tool",
@@ -2569,24 +2585,27 @@ final class AcpServerTests {
         }
 
         final class AllowOnceTransport: AcpTransport {
+            var outputClosed: Bool { false }
             private let lock = NSLock()
             private var responses: [String: [String: Any]] = [:]
             private let signal = DispatchSemaphore(value: 0)
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func respondError(id: Any, code: Int, message: String) {
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": ["code": code, "message": message]]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func notify(method: String, params: [String: Any]) {}
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
                 _ = timeout
                 guard method == "session/request_permission" else { return nil }
@@ -2605,7 +2624,11 @@ final class AcpServerTests {
                 }
                 return response(id: id)
             }
-        }
+
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         withEnvironment([
             "T3CODE_HOME": t3Home.path,

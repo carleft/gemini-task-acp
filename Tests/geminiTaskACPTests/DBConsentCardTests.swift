@@ -2367,15 +2367,20 @@ private final class P04NoopPermissionDriver: AgentDriver {
 }
 
 private final class P04CapturingPermissionTransport: AcpTransport {
+    var outputClosed: Bool { false }
   var lastPermissionParams: [String: Any]?
   func readMessage() -> [String: Any]? { nil }
   func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-  func respond(id: Any, result: Any) {}
-  func respondError(id: Any, code: Int, message: String) {}
-  func notify(method: String, params: [String: Any]) {}
+  @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { .complete }
+  @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult { .complete }
+  @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
   func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
     guard method == "session/request_permission" else { return nil }
     lastPermissionParams = params
     return ["result": ["outcome": ["outcome": "selected", "optionId": "allow-once"]]]
   }
+
+    @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
 }

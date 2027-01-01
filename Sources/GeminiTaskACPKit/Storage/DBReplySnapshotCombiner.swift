@@ -88,10 +88,16 @@ enum DBReplySnapshotCombiner {
             activeConsent: activeConsent
         )
         let controlPlaneTruncated = rows.contains(where: \.controlPlaneTruncated)
+        let missingGeneratedImage = rows.contains(where: \.missingGeneratedImage)
+        let evaluation = DBTurnResultEvaluator.evaluate(rows)
         let completionSignal: DBCompletionSignal
-        if controlPlaneTruncated && !latest.wasStopped && latest.completionSignal != .stopped {
+        if evaluation.evidence == .failed || evaluation.evidence == .unknown {
+            completionSignal = .unknown
+        } else if evaluation.evidence == .retrying {
             completionSignal = .streaming
-        } else if latest.wasStopped || latest.completionSignal == .stopped {
+        } else if controlPlaneTruncated && !latest.wasStopped && latest.completionSignal != .stopped {
+            completionSignal = .streaming
+        } else if evaluation.hasUserStopped || latest.wasStopped || latest.completionSignal == .stopped {
             completionSignal = .stopped
         } else if latest.remyTaskComplete
             && !latest.browserWaitingForUser
@@ -133,9 +139,9 @@ enum DBReplySnapshotCombiner {
             abortReasonLabel: latest.abortReasonLabel,
             deliveryStatusLabel: latest.deliveryStatusLabel,
             deliveryStatusCode: latest.deliveryStatusCode,
-            hasDeliveryFailure: rows.contains(where: \.hasDeliveryFailure),
-            deliveryFailureRetryable: rows.last(where: \.hasDeliveryFailure)?.deliveryFailureRetryable ?? false,
-            hasNonUserAbort: rows.contains(where: \.hasNonUserAbort),
+            hasDeliveryFailure: evaluation.hasDeliveryFailure,
+            deliveryFailureRetryable: evaluation.deliveryFailureRetryable,
+            hasNonUserAbort: evaluation.hasNonUserAbort,
             waitingForUser: combinedWaiting,
             hasToolConsentBlock: effectiveConsentFlag,
             hasElicitationsBlock: rows.contains(where: \.hasElicitationsBlock),
@@ -161,7 +167,9 @@ enum DBReplySnapshotCombiner {
             remyDisplayTruncated: rows.contains(where: \.remyDisplayTruncated),
             toolCallsDisplayTruncated: rows.contains(where: \.toolCallsDisplayTruncated),
             topLevelFieldsTruncated: rows.contains(where: \.topLevelFieldsTruncated),
-            controlPlaneTruncated: controlPlaneTruncated
+            controlPlaneTruncated: controlPlaneTruncated,
+            resultEvidence: evaluation.evidence,
+            missingGeneratedImage: missingGeneratedImage
         )
     }
 

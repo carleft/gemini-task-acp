@@ -103,6 +103,9 @@ final class AcpSessionServer {
         driver.setKeychainInteractionHandler { [weak self] phase in
             self?.handleKeychainInteraction(phase)
         }
+        (transport as? JsonRpcTransport)?.setOutputClosedHandler { [weak self] in
+            self?.teardownTurnsOnEOF(deliveryClosed: true)
+        }
     }
 
     var runtimeEnvironment: [String: String] {
@@ -132,7 +135,7 @@ final class AcpSessionServer {
         return 0
     }
 
-    private func teardownTurnsOnEOF() {
+    private func teardownTurnsOnEOF(deliveryClosed: Bool = false) {
         lock.lock()
         var runningControls: [TurnControl] = []
         var detachedQueuedKeys: [String] = []
@@ -157,7 +160,11 @@ final class AcpSessionServer {
             }
         }
         for control in runningControls {
-            control.cancel()
+            if deliveryClosed {
+                control.markOutputClosed()
+            } else {
+                control.cancel()
+            }
         }
         transport.cancelPendingReverseRequests()
     }
@@ -890,6 +897,10 @@ final class AcpSessionServer {
             )
             return
         }
+        if transport.outputClosed {
+            StderrLog.write("session/prompt rejected reason=transport_closed sessionId=\(sessionId)")
+            return
+        }
 
         lock.lock()
         let locallyBusy = active[sessionId] != nil || pendingCloseSessions.contains(sessionId)
@@ -1066,6 +1077,11 @@ final class AcpSessionServer {
         acquiredLease = nil
 
         lock.lock()
+        if transport.outputClosed {
+            lock.unlock()
+            StderrLog.write("session/prompt rejected reason=transport_closed sessionId=\(sessionId)")
+            return
+        }
         if active[sessionId] != nil || pendingCloseSessions.contains(sessionId) {
             lock.unlock()
             respondTurnAlreadyInProgress(method: "session/prompt", id: id, sessionId: sessionId)
@@ -1223,15 +1239,20 @@ final class AcpSessionServer {
             active[sessionId] = nil
         }
         lock.unlock()
+        let writeResult: FrameWriteResult
         if let reason = outcome.stopReason {
-            transport.respond(id: id, result: ["stopReason": reason])
+            writeResult = transport.respond(id: id, result: ["stopReason": reason])
         } else {
-            transport.respondError(
+            writeResult = transport.respondError(
                 id: id,
                 code: -32603,
                 message: outcome.failure ?? L10n.acpTurnFailed(locale: locale),
                 data: outcome.errorData
             )
+        }
+        if writeResult != .complete {
+            StderrLog.write("response_write_failed sessionId=\(sessionId) result=\(writeResult)")
+            turnLog.layer("acp", turnId: "-", obsSeq: 0, event: "response_write_failed", fields: "sessionId=\(sessionId) result=\(writeResult)")
         }
         if shouldFinalizeCloseInline {
             defer {

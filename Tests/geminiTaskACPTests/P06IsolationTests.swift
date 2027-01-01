@@ -997,30 +997,33 @@ final class P06IsolationTests {
     // STOP_UNCONFIRMED with the concrete failure text, persist isolation, block aliases/GC, and clear on late terminal DB proof.
     private func testPermissionClickFailureIsolationBlocksSiblingAndClearsOnLateTerminal() throws {
         final class AllowPermissionRecordingTransport: AcpTransport {
+            var outputClosed: Bool { false }
             private let lock = NSLock()
             private var responses: [String: [String: Any]] = [:]
             private let signal = DispatchSemaphore(value: 0)
 
             func readMessage() -> [String: Any]? { nil }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func respondError(id: Any, code: Int, message: String) {
-                respondError(id: id, code: code, message: message, data: nil)
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult {
+                return respondError(id: id, code: code, message: message, data: nil)
             }
-            func respondError(id: Any, code: Int, message: String, data: [String: Any]?) {
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult {
                 var error: [String: Any] = ["code": code, "message": message]
                 error["data"] = data
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "error": error]
                 lock.unlock()
                 signal.signal()
+                return .complete
             }
-            func notify(method: String, params: [String: Any]) {}
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
                 _ = params
                 _ = timeout
@@ -1047,7 +1050,9 @@ final class P06IsolationTests {
                 defer { lock.unlock() }
                 return responses[JsonRpcTransport.idKey(id)]
             }
-        }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         let approval = ApprovalRequest(
             kind: "tool",

@@ -1396,6 +1396,7 @@ final class ChatHistoryCleanupTests {
     // 8. serve() drains pending session/close cleanup on stdin EOF
     func testServeDrainsPendingCloseSessionOnEOF() throws {
         final class ScriptedTransport: AcpTransport {
+            var outputClosed: Bool { false }
             private var messages: [[String: Any]]
             private let lock = NSLock()
             private var responses: [String: [String: Any]] = [:]
@@ -1409,20 +1410,25 @@ final class ChatHistoryCleanupTests {
                 return messages.removeFirst()
             }
             func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-            func respond(id: Any, result: Any) {
+            @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult {
                 lock.lock()
                 responses[JsonRpcTransport.idKey(id)] = ["id": id, "result": result]
                 lock.unlock()
+                return .complete
             }
-            func respondError(id: Any, code: Int, message: String) {}
-            func notify(method: String, params: [String: Any]) {}
+            @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult { .complete }
+            @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult { .complete }
             func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? { nil }
             func response(id: Any) -> [String: Any]? {
                 lock.lock()
                 defer { lock.unlock() }
                 return responses[JsonRpcTransport.idKey(id)]
             }
-        }
+
+            @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+            func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
+}
 
         final class DelayedDeleteDriver: AgentDriver {
             let pollInterval: TimeInterval = 0.02

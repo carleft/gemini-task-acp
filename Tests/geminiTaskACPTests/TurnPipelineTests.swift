@@ -3554,19 +3554,21 @@ private final class HostConsentScriptDriver: AgentDriver {
 }
 
 private final class RecordingPermissionTransport: AcpTransport {
+    var outputClosed: Bool { false }
     private let lock = NSLock()
     private var updates: [[String: Any]] = []
     var permissionRequestCount = 0
 
     func readMessage() -> [String: Any]? { nil }
     func deliverIfResponse(_ message: [String: Any]) -> Bool { false }
-    func respond(id: Any, result: Any) {}
-    func respondError(id: Any, code: Int, message: String) {}
+    @discardableResult func respond(id: Any, result: Any) -> FrameWriteResult { .complete }
+    @discardableResult func respondError(id: Any, code: Int, message: String) -> FrameWriteResult { .complete }
 
-    func notify(method: String, params: [String: Any]) {
+    @discardableResult func notify(method: String, params: [String: Any]) -> FrameWriteResult {
         lock.lock()
         updates.append(["method": method, "params": params])
         lock.unlock()
+        return .complete
     }
 
     func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval) -> [String: Any]? {
@@ -3627,6 +3629,10 @@ private final class RecordingPermissionTransport: AcpTransport {
             return false
         }
     }
+
+    @discardableResult func respondError(id: Any, code: Int, message: String, data: [String: Any]?) -> FrameWriteResult { respondError(id: id, code: code, message: message) }
+
+    func sendReverseRequest(method: String, params: [String: Any], timeout: TimeInterval, control: TurnControl?, onWritten: (() -> Void)?) -> [String: Any]? { onWritten?(); return sendReverseRequest(method: method, params: params, timeout: timeout) }
 }
 
 private extension TurnPipelineTests {
@@ -3737,7 +3743,7 @@ private extension TurnPipelineTests {
         let complete = obs(markdown: "done", stop: false, completion: .complete)
         _ = engine.process(TurnEngineInput(observation: complete, obsSeq: 1, now: now))
         let ready = engine.process(TurnEngineInput(observation: complete, obsSeq: 2, now: now + 1))
-        XCTAssertEqual(ready.phase, .complete)
+        XCTAssertEqual(ready.phase, .settling)
         XCTAssertTrue(ready.readyToFinish)
         XCTAssertEqual(engine.markFailed(reason: "post_assistant_stall").phase, .failed)
         var uncached = TurnStallWatchdog(timeout: 10, clock: { now })

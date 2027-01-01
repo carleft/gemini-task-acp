@@ -47,8 +47,8 @@ struct TurnTraceRecorder {
                     phase: phase.rawValue,
                     reason: reason
                 )
-            case .answerDelta(_, let reflowed, _):
-                if reflowed { counters.reflows += 1 }
+            case .answerDelta:
+                break
             case .toolCall(let call, let isUpdate, let status, _, _):
                 turnLog.layer(
                     "engine",
@@ -140,6 +140,10 @@ struct TurnTraceRecorder {
         fingerprintParts.append(String(sample.activityBlockCount))
         fingerprintParts.append(sample.stopVisible ? "1" : "0")
         fingerprintParts.append(sample.dbCompletion.label)
+        fingerprintParts.append(String(describing: sample.resultEvidence))
+        fingerprintParts.append(sample.missingGeneratedImage ? "1" : "0")
+        fingerprintParts.append(sample.controlPlaneTruncated ? "1" : "0")
+        fingerprintParts.append(sample.wasStopped ? "1" : "0")
         fingerprintParts.append(deliv)
         fingerprintParts.append(sample.goalStatus.label)
         fingerprintParts.append(String(sample.markdown.count))
@@ -180,7 +184,7 @@ struct TurnTraceRecorder {
             turnId: turnId,
             obsSeq: obsSeq,
             event: "db_change",
-            fields: "changed=\(changed || first ? 1 : 0) src=\(source) diag=\(diagToken) pk=\(pk) opt=\(opt) idx=\(idx) rows=\(rows) act=\(sample.activityBlockCount) stop=\(sample.stopVisible ? 1 : 0) comp=\(sample.dbCompletion.label) signal=\(TurnTrace.completionSignal(sample)) deliv=\(deliv) goal=\(sample.goalStatus.label) answerLen=\(sample.markdown.count) thLen=\(sample.thoughtText.count) remyLines=\(sample.remyStatusLines.count) remyChars=\(remyChars) tools=\(sample.remyToolCalls.count) images=\(sample.generatedImages.count) actionCards=\(sample.actionCards.count) pendingCard=\(sample.pendingActionCard == nil ? 0 : 1) consent=\(sample.hasToolConsentBlock ? 1 : 0) elicit=\(sample.hasElicitationsBlock ? 1 : 0) wait=\(sample.waitingForInput ? 1 : 0) err=\(sample.error == nil ? 0 : 1) f52=\(sample.followUpSuggestions?.items.count ?? 0) f61=\(sample.documentArtifacts.count) sources=\(sample.webSources.count) unkF19=\(DecodedMediaSupport.unhandledFieldToken(sample.unhandledMessageTreeFields))"
+            fields: "changed=\(changed || first ? 1 : 0) src=\(source) diag=\(diagToken) pk=\(pk) opt=\(opt) idx=\(idx) rows=\(rows) act=\(sample.activityBlockCount) stop=\(sample.stopVisible ? 1 : 0) comp=\(sample.dbCompletion.label) res=\(sample.resultEvidence) missImg=\(sample.missingGeneratedImage ? 1 : 0) trunc=\(sample.controlPlaneTruncated ? 1 : 0) wasStopped=\(sample.wasStopped ? 1 : 0) signal=\(TurnTrace.completionSignal(sample)) deliv=\(deliv) goal=\(sample.goalStatus.label) answerLen=\(sample.markdown.count) thLen=\(sample.thoughtText.count) remyLines=\(sample.remyStatusLines.count) remyChars=\(remyChars) tools=\(sample.remyToolCalls.count) images=\(sample.generatedImages.count) actionCards=\(sample.actionCards.count) pendingCard=\(sample.pendingActionCard == nil ? 0 : 1) consent=\(sample.hasToolConsentBlock ? 1 : 0) elicit=\(sample.hasElicitationsBlock ? 1 : 0) wait=\(sample.waitingForInput ? 1 : 0) err=\(sample.error == nil ? 0 : 1) f52=\(sample.followUpSuggestions?.items.count ?? 0) f61=\(sample.documentArtifacts.count) sources=\(sample.webSources.count) unkF19=\(DecodedMediaSupport.unhandledFieldToken(sample.unhandledMessageTreeFields))"
         )
     }
 

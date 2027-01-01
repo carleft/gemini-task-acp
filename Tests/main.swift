@@ -96,6 +96,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("P06Send", { try P06SendTests().runAll() }),
     ("P06Stop", { try P06StopTests().runAll() }),
     ("P06Isolation", { try P06IsolationTests().runAll() }),
+    ("TransportWrite", { try TransportWriteTests().runAll() }),
 ]
 
 private func writeStderr(_ text: String) {
