@@ -114,8 +114,20 @@ struct ProbeDBSample: Equatable {
 }
 
 enum ProbeDBCommand {
+    static func helpText(locale: AppLocale = L10n.current) -> String {
+        L10n.probeDBHelpText(productName: Product.name, locale: locale)
+    }
+
+    static var helpText: String {
+        helpText(locale: L10n.current)
+    }
+
     static func run(_ arguments: [String]) -> Int32 {
         let locale = L10n.current
+        if arguments.contains("--help") || arguments.contains("-h") {
+            FileHandle.standardOutput.write(Data((helpText(locale: locale) + "\n").utf8))
+            return 0
+        }
         switch parse(arguments, locale: locale) {
         case .failure(let error):
             StderrLog.write(error.description, prefixed: false)
@@ -529,7 +541,14 @@ enum ProbeDBCommand {
                 options.chatUUID = arguments[index + 1]
                 index += 1
             case "--pk":
-                guard index + 1 < arguments.count, let value = Int64(arguments[index + 1]), value > 0 else {
+                guard index + 1 < arguments.count else {
+                    return .failure(ProbeDBParseError(L10n.probeDBErrorPKValue(locale: locale)))
+                }
+                let pkArg = arguments[index + 1]
+                if pkArg.hasPrefix("-") {
+                    return .failure(ProbeDBParseError(L10n.probeDBErrorPKValue(locale: locale)))
+                }
+                guard let value = Int64(pkArg), value > 0 else {
                     return .failure(ProbeDBParseError(L10n.probeDBErrorPKInt(locale: locale)))
                 }
                 options.pk = value

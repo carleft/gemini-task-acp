@@ -565,7 +565,7 @@ def run_cli_help_check(binary):
         expected_cmds = ("gemini-task-acp", "config", "doctor", "help", "--version", "--help")
 
     # Use the exact launch arguments in isolated state directories. Only initialize, never open a session.
-    for args in ([], ["--acp"]):
+    for args in ([], ["--acp"], ["--mock", "--acp"], ["--acp", "--mock"]):
         run_with_server(binary, None, lambda server: initialize(server, 1, 1), args=args)
         if use_wrapper:
             run_with_server("node", help_env, lambda server: initialize(server, 1, 1), args=[wrapper, *args])
@@ -585,7 +585,7 @@ def run_cli_help_check(binary):
     check(help_sub.stdout == help_run.stdout, f"help != --help: {help_sub.stdout!r} vs {help_run.stdout!r}")
     for rejected in (
         ["help", "doctor"], ["help", "setup"], ["help", "gc-chats"], ["version"], ["acp"], ["bogus-command"],
-        ["--unknown"], ["--acp", "extra"], ["--acp", "--acp"], ["--acp", "--mock"], ["--acp", "--version"],
+        ["--unknown"], ["--acp", "extra"], ["--acp", "--acp"], ["--acp", "--version"],
     ):
         run_res = run_cli(binary, rejected)
         check(run_res.returncode == 2 and not run_res.stdout, f"{rejected} exit={run_res.returncode}, stdout={run_res.stdout!r}")

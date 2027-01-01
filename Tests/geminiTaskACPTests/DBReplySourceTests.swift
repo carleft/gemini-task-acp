@@ -790,6 +790,7 @@ final class DBReplySourceTests {
         try testLateTailWithTwoSecondSettle()
         try testDoctorCLIExitCodes()
         testProbeDBCLIExitCodes()
+        testCLIArgumentValidationOrdering()
         testProbeDBFlagParsing()
         testPhase2RuntimeConfig()
         try testFastDBCompleteSettle()
@@ -2148,6 +2149,23 @@ final class DBReplySourceTests {
 
     func testProbeDBCLIExitCodes() {
         XCTAssertEqual(ProbeDBCommand.run(["--bogus"]), 2)
+        XCTAssertEqual(ProbeDBCommand.run(["--help"]), 0)
+        XCTAssertEqual(ProbeDBCommand.run(["-h"]), 0)
+    }
+
+    func testCLIArgumentValidationOrdering() {
+        XCTAssertTrue(GeminiTaskACPCLI.isAcpEntryArguments(["--mock", "--acp"]))
+        XCTAssertTrue(GeminiTaskACPCLI.isAcpEntryArguments(["--acp"]))
+        XCTAssertFalse(GeminiTaskACPCLI.isAcpEntryArguments(["--mock", "doctor"]))
+
+        switch ProbeDBCommand.parseArguments(["--pk", "--json"]) {
+        case .success:
+            TestLog.fail("--pk --json must be rejected")
+        case .failure(let error):
+            XCTAssertEqual(error.description, L10n.probeDBErrorPKValue(locale: .en))
+        }
+
+        XCTAssertEqual(GCChatsCommand.run(["--bogus"]), 2)
     }
 
     func testProbeDBFlagParsing() {

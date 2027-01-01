@@ -32,6 +32,7 @@ const {
   applyRpcUpserts,
   waitForSettings,
   waitForProbeSuccess,
+  describeBinaryIdentity,
 } = t3Rpc;
 
 const LEGACY_INSTANCE_ID = 'acpRegistry_acp';
@@ -158,9 +159,9 @@ if (!t3) {
 let token = null;
 let revoked = false;
 const revokeOnce = () => {
-  if (revoked || !token) return;
+  if (revoked || !token?.revokeKey) return;
   revoked = true;
-  revokeSessions(t3.bin, opts.label, { logPrefix: 'Revoked temp session' });
+  revokeSessions(t3.bin, token.revokeKey, { logPrefix: 'Revoked temp session' });
 };
 
 const onSigint = () => {
@@ -196,10 +197,17 @@ try {
   refreshTraceOffset();
 
   token = issueToken(t3.bin, opts.label);
+  const binaryIdentity = describeBinaryIdentity(origCommandPath);
   console.log(`Restarting Gemini Task ACP (${instanceId})...`);
+  if (binaryIdentity.commandPath) {
+    const parts = [`binary ${binaryIdentity.commandPath}`];
+    if (binaryIdentity.versionLine) parts.push(binaryIdentity.versionLine);
+    if (binaryIdentity.sha256Prefix) parts.push(`sha256:${binaryIdentity.sha256Prefix}`);
+    console.log(`  expected: ${parts.join(", ")}`);
+  }
   await applyRpcUpserts({
     port: opts.port,
-    token,
+    token: token.token,
     t3Version: t3.version,
     instanceId,
     instance: base,
@@ -212,9 +220,17 @@ try {
 
   await waitForSettings(settingsPath, instanceId, origCommandPath);
 
-  const probe = await waitForProbeSuccess(tracePath, traceOffset, opts.timeout);
+  const probe = await waitForProbeSuccess(tracePath, traceOffset, opts.timeout, {
+    expectedInstanceId: instanceId,
+    expectedCommandPath: origCommandPath,
+  });
+  const probeNote = probe.verified
+    ? ''
+    : ' (corroborating only; trace did not confirm instance/binary identity)';
   console.log(
-    `Gemini Task ACP restarted (${instanceId}): enabled=true, probe Success (${probe.durationMs ? Math.round(probe.durationMs) + 'ms' : 'ok'})`
+    `Gemini Task ACP restarted (${instanceId}): enabled=true, probe Success (${
+      probe.durationMs ? Math.round(probe.durationMs) + 'ms' : 'ok'
+    })${probeNote}`
   );
 } catch (e) {
   console.error('ERROR: ' + (e?.message || e));

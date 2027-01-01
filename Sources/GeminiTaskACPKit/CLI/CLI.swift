@@ -1,10 +1,15 @@
 import Foundation
 
 public enum GeminiTaskACPCLI {
+    public static func isAcpEntryArguments(_ arguments: [String]) -> Bool {
+        let args = arguments.filter { $0 != "--mock" }
+        return args.isEmpty || args == ["--acp"]
+    }
+
     public static func run(arguments: [String]) -> Int32 {
         let mock = arguments.contains("--mock")
         let args = arguments.filter { $0 != "--mock" }
-        if args.isEmpty || arguments == ["--acp"] {
+        if isAcpEntryArguments(arguments) {
             return AcpServer.run(mock: mock)
         }
         switch args[0] {

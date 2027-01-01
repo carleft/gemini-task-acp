@@ -522,6 +522,52 @@ extension L10n {
 
     // MARK: - probe-db
 
+    static func probeDBHelpText(productName: String, locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: """
+            Usage: \(productName) probe-db [--json] [--watch] [--samples <n>] [--interval-ms <ms>] [--chat <uuid>] [--pk <rowid>] [--dump-proto] [--no-interaction]
+
+            Read-only inspection of ChatInfo2.store decryption samples for debugging.
+
+            Options:
+              --json             Output JSON
+              --watch            Poll repeatedly
+              --samples <n>      Number of samples in watch mode (default: 8, range 1..60)
+              --interval-ms <ms> Poll interval in milliseconds (default: 250, range 50..5000)
+              --chat <uuid>      Target chat UUID
+              --pk <rowid>       Inspect a specific SQLite row id
+              --dump-proto       Dump protobuf for --pk
+              --no-interaction   Do not prompt for Keychain access
+              -h, --help         Show this help message
+
+            Exit codes: 0 success (including --help), 1 probe failure, 2 invalid arguments.
+            """,
+            zh: """
+            用法: \(productName) probe-db [--json] [--watch] [--samples <n>] [--interval-ms <ms>] [--chat <uuid>] [--pk <rowid>] [--dump-proto] [--no-interaction]
+
+            以只读方式检查 ChatInfo2.store 的解密样本，用于调试。
+
+            选项:
+              --json             输出 JSON
+              --watch            持续轮询
+              --samples <n>      watch 模式采样次数（默认 8，范围 1..60）
+              --interval-ms <ms> 轮询间隔毫秒（默认 250，范围 50..5000）
+              --chat <uuid>      目标 chat UUID
+              --pk <rowid>       检查指定 SQLite row id
+              --dump-proto       为 --pk 导出 protobuf
+              --no-interaction   不提示 Keychain 访问
+              -h, --help         显示此帮助信息
+
+            退出码: 0 成功（含 --help）, 1 探测失败, 2 参数无效。
+            """
+        )
+    }
+
+    static func probeDBErrorPKValue(locale: AppLocale = L10n.current) -> String {
+        pick(locale, en: "--pk requires a value", zh: "--pk 需要一个值")
+    }
+
     static func probeDBErrorSamplesInt(locale: AppLocale = L10n.current) -> String {
         pick(locale, en: "--samples requires a positive integer", zh: "--samples 需要一个正整数")
     }

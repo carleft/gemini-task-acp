@@ -155,23 +155,63 @@ enum GCChatsCommand {
             FileHandle.standardOutput.write(Data((helpText(locale: locale) + "\n").utf8))
             return 0
         }
-        let sessions = SessionStore()
-        let chatStore = PersistentChatStore()
-        let driver = LiveGeminiAXDriver(chatStore: chatStore, sessions: sessions)
-        let timeout = RuntimeConfig.deleteOnCloseTimeout()
-        let delete: Delete = { id, deferred, gate in
-            driver.deleteConversationDetailed(chatUUID: id, timeout: timeout, deferRestore: deferred, gate: gate)
+        let environment = ProcessInfo.processInfo.environment
+        switch parseArguments(arguments, environment: environment, locale: locale) {
+        case .failure(let error):
+            StderrLog.write(error.description, prefixed: false)
+            return 2
+        case .success(let options):
+            if options.help {
+                FileHandle.standardOutput.write(Data((helpText(locale: locale) + "\n").utf8))
+                return 0
+            }
+            if options.drainPending {
+                guard arguments == ["--drain-pending"] else { return 2 }
+                let sessions = SessionStore()
+                let chatStore = PersistentChatStore()
+                let driver = LiveGeminiAXDriver(chatStore: chatStore, sessions: sessions)
+                let timeout = RuntimeConfig.deleteOnCloseTimeout()
+                let delete: Delete = { id, deferred, gate in
+                    driver.deleteConversationDetailed(
+                        chatUUID: id,
+                        timeout: timeout,
+                        deferRestore: deferred,
+                        gate: gate
+                    )
+                }
+                return drainPending(
+                    sessions: sessions,
+                    lookup: chatStore.binding,
+                    deleteChatDetailed: delete,
+                    finishBatch: driver.finishDeleteBatch,
+                    hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
+                    coalesceDelay: defaultDrainCoalesceDelay,
+                    lockTimeout: timeout
+                )
+            }
+            let sessions = SessionStore()
+            let chatStore = PersistentChatStore()
+            let driver = LiveGeminiAXDriver(chatStore: chatStore, sessions: sessions)
+            let timeout = RuntimeConfig.deleteOnCloseTimeout()
+            let delete: Delete = { id, deferred, gate in
+                driver.deleteConversationDetailed(
+                    chatUUID: id,
+                    timeout: timeout,
+                    deferRestore: deferred,
+                    gate: gate
+                )
+            }
+            return runManualApplyWithLock(
+                arguments: arguments,
+                sessions: sessions,
+                lockTimeout: timeout,
+                lookup: chatStore.binding,
+                deleteChatDetailed: delete,
+                finishBatch: driver.finishDeleteBatch,
+                hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
+                writeStdout: { FileHandle.standardOutput.write($0) }
+            )
         }
-        if arguments.contains("--drain-pending") {
-            guard arguments == ["--drain-pending"] else { return 2 }
-            return drainPending(sessions: sessions, lookup: chatStore.binding, deleteChatDetailed: delete,
-                finishBatch: driver.finishDeleteBatch, hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
-                coalesceDelay: defaultDrainCoalesceDelay, lockTimeout: timeout)
-        }
-        return runManualApplyWithLock(arguments: arguments, sessions: sessions, lockTimeout: timeout,
-            lookup: chatStore.binding, deleteChatDetailed: delete, finishBatch: driver.finishDeleteBatch,
-            hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
-            writeStdout: { FileHandle.standardOutput.write($0) })
     }
 
     static func runManualApplyWithLock(
