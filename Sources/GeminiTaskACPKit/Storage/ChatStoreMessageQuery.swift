@@ -55,6 +55,25 @@ struct ChatStoreMessageQuery {
         return (assistant, user)
     }
 
+    /// Include provisional rows even before their encrypted payload arrives.
+    func rawUserPKs(chatUUID: String, afterPK: Int64) throws -> [Int64] {
+        let statement = try prepare("""
+        SELECT Z_PK FROM ZCHATMESSAGESTOREDMODEL
+        WHERE ZCHATUUID = ?1 AND ZISUSERTURN = 1 AND Z_PK > ?2 LIMIT 2
+        """)
+        defer { sqlite3_finalize(statement) }
+        sqlite.bind(chatUUID, to: statement, at: 1)
+        sqlite.bindInt64(afterPK, to: statement, at: 2)
+        var rows: [Int64] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_DONE: return rows
+            case SQLITE_ROW: rows.append(sqlite.columnInt64(statement, 0))
+            default: throw StoreError.query(sqlite.errorMessage, code: sqlite.lastErrorCode)
+            }
+        }
+    }
+
     func latestUserMeta(chatUUID: String) throws -> MessageMeta? {
         let sql = """
         SELECT Z_PK, IFNULL(Z_OPT, 0), IFNULL(ZISUSERTURN, 1), IFNULL(ZMESSAGEINDEX, 0),

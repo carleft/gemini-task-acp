@@ -2273,7 +2273,8 @@ final class AcpServerTests {
             ])
             let finished = transport.waitForResponse(id: 3, timeout: 5.0)
             XCTAssertNotNil(finished, "cardless blocked turn must finish instead of hanging")
-            XCTAssertEqual((finished?["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
+            XCTAssertEqual((finished?["error"] as? [String: Any])?["code"] as? Int, -32603)
+            XCTAssertEqual(store.get(sessionId)?.unsettledTurn?.kind, .stopUnconfirmed)
             XCTAssertEqual(transport.permissionRequestCount(), 0)
             XCTAssertEqual(driver.resolveCallCount(), 0)
 
@@ -2848,6 +2849,10 @@ private extension AcpServerTests {
             Thread.sleep(forTimeInterval: timeout)
         }
         func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult { .success }
+        var lateTerminal = false
+        func confirmUnsettledTurnTerminal(chatUUID: String, marker: UnsettledTurnMarker) -> Bool {
+            lateTerminal && chatUUID == "chat-1" && marker.chatUUID == chatUUID
+        }
         func stopSelectedConversation(chatUUID: String) -> Bool {
             selectedStops.append(chatUUID)
             return stopConversation(chatUUID: chatUUID)
@@ -2888,7 +2893,11 @@ private extension AcpServerTests {
             } else {
                 XCTAssertEqual(outcome.failure, L10n.acpTurnTimeout(seconds: "0.15", locale: .en))
             }
-            XCTAssertNil(outcome.errorData)
+            if cancel {
+                XCTAssertNil(outcome.errorData)
+            } else {
+                XCTAssertEqual(outcome.errorData?["code"] as? String, "STOP_UNCONFIRMED")
+            }
             XCTAssertEqual(driver.stops, ["chat-1"])
         }
     }
@@ -2937,12 +2946,14 @@ private extension AcpServerTests {
             return
         }
         let error = response["error"] as? [String: Any]
-        let succeeds = [.consentReady, .completeAtExpiry, .shortSettle, .confirmationBusyOnce, .busyThenProgress].contains(freeze)
+        let succeeds = [.completeAtExpiry, .shortSettle, .confirmationBusyOnce, .busyThenProgress].contains(freeze)
         if succeeds {
             XCTAssertEqual((response["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
         } else {
             XCTAssertEqual(error?["code"] as? Int, -32603)
             switch freeze {
+            case .consentReady:
+                XCTAssertEqual((error?["data"] as? [String: Any])?["code"] as? String, "STOP_UNCONFIRMED")
             case .confirmationHardFailure:
                 XCTAssertEqual(error?["message"] as? String, "DB reply read failed: fixture")
             case .confirmationBusy:
@@ -2957,7 +2968,15 @@ private extension AcpServerTests {
         }
         expectSuccess(6)
         prompt(7, a)
-        expectSuccess(7)
+        if succeeds {
+            expectSuccess(7)
+        } else {
+            let blocked = harness.waitForResponse(id: 7, timeout: 2)?["error"] as? [String: Any]
+            XCTAssertEqual((blocked?["data"] as? [String: Any])?["code"] as? String, "UNSETTLED_TURN")
+            driver.lateTerminal = true
+            prompt(8, a)
+            expectSuccess(8)
+        }
         switch freeze {
         case .permanentHold, .confirmationHold, .consentHold, .consentConfirmationHold:
             XCTAssertGreaterThan(driver.holds, 1)
@@ -2972,7 +2991,7 @@ private extension AcpServerTests {
         default:
             XCTAssertEqual(driver.confirmations, 0)
         }
-        XCTAssertEqual(driver.stops, succeeds ? [] : ["chat-1"])
+        XCTAssertEqual(driver.stops, succeeds || freeze == .consentReady ? [] : ["chat-1"])
         XCTAssertEqual(driver.selectedStops, driver.stops)
         XCTAssertEqual(harness.responseCount(id: 4), 1)
         if freeze == .consentHold {

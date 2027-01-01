@@ -3,7 +3,51 @@ import Foundation
 import SQLite3
 
 final class ChatHistoryCleanupTests {
+    private func testUnsettledGroupSurvivesManualAndPendingGC() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SessionStore(directory: root, environment: [:])
+        for (id, chat) in [("owner", ""), ("alias", "c_A"), ("unrelated", "B")] {
+            var row = SessionRecord(sessionId: id, chatUUID: chat, cwd: "/tmp", model: "Neon",
+                                    title: "", createdAt: 1, updatedAt: 1, turnCount: 1,
+                                    closedAt: 2, pendingDeleteAt: 2)
+            if id == "owner" {
+                row.unsettledTurn = UnsettledTurnMarker(
+                    chatUUID: "A", storeDevice: 1, storeInode: 2, userPK: 3, assistantPK: 4,
+                    registeredAt: 5, kind: .stopUnconfirmed
+                )
+            }
+            XCTAssertEqual(store.upsert(row), .written)
+        }
+        guard var stale = store.get("owner") else { XCTFail("missing owner"); return }
+        stale.unsettledTurn = nil
+        _ = store.upsert(stale)
+        XCTAssertNotNil(store.get("owner")?.unsettledTurn)
+        var calls: [String] = []
+        let delete: GCChatsCommand.Delete = { chat, _, gate in
+            guard gate.check() else { return .skipped }
+            calls.append(chat)
+            return .deleted
+        }
+        let manual = GCChatsCommand.runManualApplyWithLock(
+            arguments: ["--apply", "--all", "--older-than", "0"], sessions: store,
+            now: 10000, lockTimeout: 2, lookup: { .synthetic($0) },
+            deleteChatDetailed: delete, writeStdout: { _ in }
+        )
+        XCTAssertEqual(manual, 0)
+        XCTAssertEqual(calls, ["B"])
+        let pending = GCChatsCommand.drainPending(
+            sessions: store, lookup: { .synthetic($0) }, deleteChatDetailed: delete
+        )
+        XCTAssertEqual(pending, 0)
+        XCTAssertEqual(calls, ["B"])
+        XCTAssertEqual(store.get("owner")?.unsettledTurn?.chatUUID, "A")
+        XCTAssertEqual(store.get("alias")?.chatUUID, "c_A")
+    }
+
     func runAll() throws {
+        try testUnsettledGroupSurvivesManualAndPendingGC()
         try testExplicitAgeAndStrictState()
         try testDeletionOwnershipAndRestart()
         testOwnedDeleteControls()

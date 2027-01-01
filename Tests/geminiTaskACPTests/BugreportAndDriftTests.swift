@@ -1085,7 +1085,9 @@ final class BugreportAndDriftTests {
             )
             XCTAssertTrue(outcome.failure?.contains("failed to click the allow button") == true, outcome.failure ?? "nil")
             XCTAssertFalse(outcome.failure?.contains("verified baseline") == true, outcome.failure ?? "nil")
-            XCTAssertNil(outcome.errorData)
+            XCTAssertEqual(outcome.errorData?["code"] as? String, "STOP_UNCONFIRMED")
+            XCTAssertEqual(outcome.errorData?["stopConfirmed"] as? Bool, false)
+            XCTAssertNil(outcome.errorData?["geminiVersionDrift"])
         }
 
         // 8. Observation error caused by Keychain denial + newer Gemini.app -> NO drift hint.

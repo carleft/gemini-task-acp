@@ -65,14 +65,32 @@ extension LiveGeminiAXDriver {
         kAXChildrenAttribute,
     ] as CFArray
 
-    func dismissBackupFast(in root: AXUIElement) -> Bool {
-        guard let button = findBackupContinueFast(in: root, depth: 0) else { return false }
-        return preservingFocus("dismissBackupFast") {
-            axPress(button) == .success
-        }
+    func dismissBackupFast(in root: AXUIElement, shouldCancel: (() -> Bool)? = nil) -> Bool {
+        Self.dismissBackupIfActive(
+            shouldCancel: shouldCancel,
+            find: { self.findBackupContinueFast(in: root, depth: 0, shouldCancel: shouldCancel) },
+            press: { button in
+                self.preservingFocus("dismissBackupFast") {
+                    guard shouldCancel?() != true else { return false }
+                    return axPress(button) == .success
+                }
+            }
+        )
     }
 
-    func findBackupContinueFast(in element: AXUIElement, depth: Int) -> AXUIElement? {
+    static func dismissBackupIfActive<Button>(
+        shouldCancel: (() -> Bool)?, find: () -> Button?, press: (Button) -> Bool
+    ) -> Bool {
+        guard shouldCancel?() != true, let button = find(), shouldCancel?() != true else { return false }
+        return press(button)
+    }
+
+    func findBackupContinueFast(
+        in element: AXUIElement,
+        depth: Int,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> AXUIElement? {
+        if shouldCancel?() == true { return nil }
         if depth > 12 { return nil }
         guard let values = axCopyMultiple(element, attributes: Self.backupScanAttributes), values.count == 4 else { return nil }
         let role = values[0] as? String ?? ""
@@ -90,7 +108,10 @@ extension LiveGeminiAXDriver {
         }
         let children = values[3] as? [AXUIElement] ?? []
         for child in children {
-            if let found = findBackupContinueFast(in: child, depth: depth + 1) { return found }
+            if shouldCancel?() == true { return nil }
+            if let found = findBackupContinueFast(in: child, depth: depth + 1, shouldCancel: shouldCancel) {
+                return found
+            }
         }
         return nil
     }

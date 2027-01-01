@@ -27,7 +27,10 @@ struct SessionRecord: Codable, Equatable {
     var pendingDeleteAll: Bool?
 
     var deleteAttempt: DeleteAttempt?
+    /// Blocks further submits on this session and alias-linked siblings until read-only DB clears it.
+    var unsettledTurn: UnsettledTurnMarker? = nil
     var deletionBlocked: Bool { pendingDeleteAt != nil || deleteAttempt != nil }
+    var hasUnsettledTurn: Bool { unsettledTurn != nil }
 
     init(
         sessionId: String,
@@ -86,6 +89,7 @@ struct SessionRecord: Codable, Equatable {
         pendingDeleteAt = try container.decodeIfPresent(Double.self, forKey: .pendingDeleteAt)
         pendingDeleteAll = try container.decodeIfPresent(Bool.self, forKey: .pendingDeleteAll)
         deleteAttempt = try container.decodeIfPresent(DeleteAttempt.self, forKey: .deleteAttempt)
+        unsettledTurn = try container.decodeIfPresent(UnsettledTurnMarker.self, forKey: .unsettledTurn)
         var decodedTitle = try container.decode(String.self, forKey: .title)
         if decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let legacy = try container.decodeIfPresent(String.self, forKey: .lastSyncedTitle) {
@@ -115,6 +119,7 @@ struct SessionRecord: Codable, Equatable {
         try container.encodeIfPresent(deleteAttempt, forKey: .deleteAttempt)
         try container.encodeIfPresent(pendingDeleteAt, forKey: .pendingDeleteAt)
         try container.encodeIfPresent(pendingDeleteAll, forKey: .pendingDeleteAll)
+        try container.encodeIfPresent(unsettledTurn, forKey: .unsettledTurn)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -133,6 +138,7 @@ struct SessionRecord: Codable, Equatable {
         case clientKind
         case closedAt
         case pendingDeleteAt, pendingDeleteAll, deleteAttempt
+        case unsettledTurn
     }
 }
 
@@ -305,6 +311,14 @@ final class SessionStore {
         incoming.threadId = RuntimeConfig.cleaned(incoming.threadId)
         if let existing = sessions[record.sessionId] {
             guard existing.deleteAttempt == nil else { return .failed(.conflicted) }
+            // Only conditional mutation may clear or replace unsettled evidence.
+            if let marker = existing.unsettledTurn {
+                guard incoming.chatUUID == existing.chatUUID,
+                      incoming.unsettledTurn == nil || incoming.unsettledTurn == marker else {
+                    return .failed(.conflicted)
+                }
+                incoming.unsettledTurn = marker
+            }
             let storedTitle = existing.title.trimmingCharacters(in: .whitespacesAndNewlines)
             if !storedTitle.isEmpty {
                 incoming.title = existing.title
@@ -617,6 +631,7 @@ extension SessionRecord {
     static func group(_ rows: [SessionRecord], id: String, aliases: Set<String>) -> [SessionRecord] {
         rows.filter {
             $0.sessionId == id || ChatIDNormalizer.matchesAny($0.chatUUID, candidateIDs: aliases)
+                || ChatIDNormalizer.matchesAny($0.unsettledTurn?.chatUUID ?? "", candidateIDs: aliases)
                 || $0.deleteAttempt?.aliases.isDisjoint(with: aliases) == false
         }.sorted { $0.sessionId < $1.sessionId }
     }

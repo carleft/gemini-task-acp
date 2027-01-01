@@ -104,11 +104,13 @@ final class ChatStoreReader {
     /// `ZCREATEDTIME > 0` older than `minCreatedTimestamp` are excluded.
     func newUserMessageChats(
         afterMessagePK: Int64,
-        minCreatedTimestamp: Double?
+        minCreatedTimestamp: Double?,
+        requireCiphertext: Bool = true
     ) throws -> [NewUserMessageCandidate] {
         try bindingQuery.newUserMessageChats(
             afterMessagePK: afterMessagePK,
-            minCreatedTimestamp: minCreatedTimestamp
+            minCreatedTimestamp: minCreatedTimestamp,
+            requireCiphertext: requireCiphertext
         )
     }
 
@@ -158,6 +160,10 @@ final class ChatStoreReader {
             excludingPK: excludingPK,
             limit: limit
         )
+    }
+
+    func rawUserPKs(chatUUID: String, afterPK: Int64) throws -> [Int64] {
+        try messageQuery.rawUserPKs(chatUUID: chatUUID, afterPK: afterPK)
     }
 
     func latestAssistantMeta(chatUUID: String) throws -> AssistantMessageMeta? {

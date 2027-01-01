@@ -98,6 +98,8 @@ struct GeminiStoreSnapshot {
     var emptyChatUUIDs: Set<String> = []
     var storePath: String? = nil
 
+    var database: ChatDatabase? = nil
+
     var bindingSnapshot: NewChatStoreSnapshot {
         NewChatStoreSnapshot(
             maxChatRowID: maxRowID,

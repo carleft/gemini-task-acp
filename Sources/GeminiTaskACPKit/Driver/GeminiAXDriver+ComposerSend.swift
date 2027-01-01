@@ -12,8 +12,10 @@ extension LiveGeminiAXDriver {
         hasAttachments: Bool = false,
         attachmentRoots: [AXUIElement] = [],
         attachmentChipBaseline: Int = 0,
+        beforePress: () throws -> Void,
         dbNewUserRowCheck: (() -> Bool)? = nil,
-        selectionGuard: SendSelectionGuard
+        selectionGuard: SendSelectionGuard,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> WriteSendReport {
         try preservingFocus("writeAndSend", settleMs: 40) {
             try writeAndSendImpl(
@@ -23,8 +25,10 @@ extension LiveGeminiAXDriver {
                 hasAttachments: hasAttachments,
                 attachmentRoots: attachmentRoots,
                 attachmentChipBaseline: attachmentChipBaseline,
+                beforePress: beforePress,
                 dbNewUserRowCheck: dbNewUserRowCheck,
-                selectionGuard: selectionGuard
+                selectionGuard: selectionGuard,
+                shouldCancel: shouldCancel
             )
         }
     }
@@ -37,11 +41,28 @@ extension LiveGeminiAXDriver {
         hasAttachments: Bool = false,
         attachmentRoots: [AXUIElement] = [],
         attachmentChipBaseline: Int = 0,
+        beforePress: () throws -> Void,
         dbNewUserRowCheck: (() -> Bool)? = nil,
-        selectionGuard: SendSelectionGuard
+        selectionGuard: SendSelectionGuard,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> WriteSendReport {
         armedSendPressedAt = nil
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        func throwIfCancelled(afterPress: Bool) throws {
+            guard shouldCancel?() == true else { return }
+            if afterPress || submitSendPressAttempted {
+                throw DriverError(
+                    message: "MAYBE_SENT: Send was cancelled after the button was pressed; delivery could not be confirmed.",
+                    maybeSent: true,
+                    kind: .maybeSent
+                )
+            }
+            throw DriverError(
+                message: L10n.Errors.renderKind(.axLockCancelled, locale: .en),
+                kind: .axLockCancelled
+            )
+        }
+        try throwIfCancelled(afterPress: false)
         guard hasText || hasAttachments else {
             throw DriverError(message: "Both prompt and image attachments are empty", stage: .composerWriteFailed)
         }
@@ -52,6 +73,16 @@ extension LiveGeminiAXDriver {
             throw DriverError(message: Self.signInMessage, kind: .notSignedIn)
         }
 
+        func checkComposer(_ composer: AXUIElement) throws {
+            try throwIfCancelled(afterPress: false)
+            try selectionGuard.validate()
+            guard !isScreenLocked(), axSame(initialWindow, GeminiAX.mainWindow(in: application)),
+                  axHasAncestor(composer, matching: initialWindow),
+                  axIsLiveElement(composer, requireVisibleFrame: true) else {
+                throw DriverError(message: "Composer or window changed before sending.", stage: .selectionDrifted)
+            }
+            try throwIfCancelled(afterPress: false)
+        }
         var activeWindow = initialWindow
         var activeComposer: AXUIElement?
         var totalLocateMs = 0
@@ -61,6 +92,7 @@ extension LiveGeminiAXDriver {
         var sawTimeout = false
 
         if hasText {
+            var validationFailure: Error?
             let writeResult = ComposerWriteCoordinator.writeWithRetry(
                 maxAttempts: 3,
                 sleep: { seconds in
@@ -72,8 +104,15 @@ extension LiveGeminiAXDriver {
                     self.cache.contentContainer = nil
                 },
                 attemptWrite: { attempt in
+                    if validationFailure != nil || shouldCancel?() == true {
+                        return ComposerWriteCoordinator.AttemptOutcome(
+                            succeeded: false,
+                            axErrorRaw: AXError.cannotComplete.rawValue,
+                            readBackLen: 0
+                        )
+                    }
                     let tLocate = CFAbsoluteTimeGetCurrent()
-                    guard let (_, refreshedWin) = self.cachedWindow(for: app) else {
+                    guard let (_, refreshedWin) = self.cachedWindow(for: app), axSame(initialWindow, refreshedWin) else {
                         totalLocateMs += Int(((CFAbsoluteTimeGetCurrent() - tLocate) * 1000).rounded())
                         StderrLog.write("writeComposer attempt=\(attempt + 1) no_window")
                         return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: AXError.invalidUIElement.rawValue, readBackLen: 0, windowFound: false, composerFound: false, composerEnabled: false)
@@ -101,6 +140,10 @@ extension LiveGeminiAXDriver {
                             return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: AXError.cannotComplete.rawValue, readBackLen: 0, composerFound: true, composerEnabled: false)
                         }
                     }
+                    do { try checkComposer(foundComposer) } catch {
+                        validationFailure = error
+                        return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: AXError.invalidUIElement.rawValue, readBackLen: 0)
+                    }
                     let error = axSet(foundComposer, kAXValueAttribute, prompt as CFTypeRef)
                     if axIsTimeoutError(error) {
                         sawTimeout = true
@@ -124,6 +167,7 @@ extension LiveGeminiAXDriver {
                     return ComposerWriteCoordinator.AttemptOutcome(succeeded: false, axErrorRaw: error.rawValue, readBackLen: readBackLen)
                 }
             )
+            if let validationFailure { throw validationFailure }
             lastWriteErr = writeResult.lastErrorRaw
             writeAttempts = writeResult.attempts
             guard writeResult.succeeded else {
@@ -150,6 +194,7 @@ extension LiveGeminiAXDriver {
             totalLocateMs = Int(((CFAbsoluteTimeGetCurrent() - tLocate) * 1000).rounded())
             activeComposer = foundComposer
             let tWrite = CFAbsoluteTimeGetCurrent()
+            try checkComposer(foundComposer)
             let clearErr = axSet(foundComposer, kAXValueAttribute, "" as CFTypeRef)
             if axIsTimeoutError(clearErr) {
                 sawTimeout = true
@@ -176,7 +221,9 @@ extension LiveGeminiAXDriver {
         var sendButton: AXUIElement?
         let content = cachedContentContainer(in: activeWindow)
         let sendWaitTimeout: TimeInterval = hasAttachments ? ImageInputSupport.sendEnableTimeoutSeconds : 3
+        let sendDeadline = CFAbsoluteTimeGetCurrent() + sendWaitTimeout
         guard waitUntil(sendWaitTimeout, intervalUs: 20_000, {
+            if shouldCancel?() == true { return true }
             guard let button = CachedAXValidation.resolveSendButton(
                 cached: sendButton,
                 isCachedValidInContent: {
@@ -197,29 +244,56 @@ extension LiveGeminiAXDriver {
                 return false
             }
             return axBool(button, kAXEnabledAttribute) ?? false
-        }), let send = sendButton else {
+        }), let send = sendButton, shouldCancel?() != true else {
+            if shouldCancel?() == true {
+                try throwIfCancelled(afterPress: false)
+            }
             throw DriverError(message: "Send button is unavailable", stage: .sendButtonUnavailable)
         }
 
-        let pressOutcome = try SendButtonPressCoordinator.pressOnceOrRefreshOnError(
+        try throwIfCancelled(afterPress: false)
+        var refreshedButton: AXUIElement?
+        let pressOutcome = try SendButtonPressCoordinator.pressOnce(
             initial: send,
             refresh: {
-                guard let freshWin = GeminiAX.mainWindow(in: application) else { return nil }
+                guard let freshWin = GeminiAX.mainWindow(in: application), axSame(initialWindow, freshWin) else { return nil }
                 self.updateCachedWindow(freshWin)
                 activeWindow = freshWin
                 self.cache.composer = nil
                 self.cache.composerContainer = nil
-                activeComposer = self.cachedComposer(in: freshWin)
+                guard axSame(activeComposer, self.cachedComposer(in: freshWin)) else { return nil }
                 let freshContent = self.cachedContentContainer(in: freshWin)
                 guard let freshSend = self.findSendButton(in: freshContent, maxDepth: 18),
                       (axBool(freshSend, kAXEnabledAttribute) ?? false) else { return nil }
+                refreshedButton = freshSend
                 return freshSend
             },
             validate: selectionGuard.validate,
-            onBeforeFirstPress: {
-                self.armedSendPressedAt = Date().timeIntervalSince1970
-            },
             press: { button in
+                guard axSame(button, refreshedButton), let composer = activeComposer,
+                      axHasAncestor(composer, matching: initialWindow),
+                      case let .ok(actual) = axStringRead(composer, kAXValueAttribute),
+                      ComposerWriteCoordinator.readBackMatches(expected: prompt, actual: actual),
+                      axHasAncestor(button, matching: initialWindow),
+                      axString(button, kAXRoleAttribute) == "AXButton",
+                      let id = axStringReadValue(axStringRead(button, "AXIdentifier")),
+                      let title = axStringReadValue(axStringRead(button, kAXTitleAttribute)),
+                      let desc = axStringReadValue(axStringRead(button, kAXDescriptionAttribute)),
+                      GeminiUICatalog.isSendButton(identifier: id, title: title, description: desc),
+                      !GeminiUICatalog.isStopButton(identifier: "", title: title, description: desc),
+                      axBool(button, kAXEnabledAttribute) == true, !isScreenLocked(),
+                      axSame(initialWindow, GeminiAX.mainWindow(in: application)),
+                      CFAbsoluteTimeGetCurrent() < sendDeadline else {
+                    throw DriverError(message: "Send target could not be verified.", stage: .sendButtonUnavailable)
+                }
+                try throwIfCancelled(afterPress: false)
+                try beforePress()
+                try throwIfCancelled(afterPress: false)
+                guard !isScreenLocked(), CFAbsoluteTimeGetCurrent() < sendDeadline else {
+                    throw DriverError(message: "Send deadline or lock changed.", stage: .sendButtonUnavailable)
+                }
+                self.submitSendPressAttempted = true
+                self.armedSendPressedAt = Date().timeIntervalSince1970
                 let err = axPress(button)
                 if axIsTimeoutError(err) { sawTimeout = true }
                 return err.rawValue
@@ -228,6 +302,25 @@ extension LiveGeminiAXDriver {
         if case .failed(let rawErr) = pressOutcome {
             if sawTimeout {
                 recordAXOperationHealth(op: "press_send", elapsedMs: totalLocateMs + totalWriteMs, timedOut: true)
+            }
+            if let dbNewUserRowCheck, dbNewUserRowCheck() {
+                return WriteSendReport(
+                    confirmed: true,
+                    locateComposerMs: totalLocateMs,
+                    writeMs: totalWriteMs,
+                    axErr: rawErr,
+                    writeAttempts: writeAttempts,
+                    timedOut: sawTimeout,
+                    confirmReason: .dbUser
+                )
+            }
+            try throwIfCancelled(afterPress: submitSendPressAttempted)
+            if submitSendPressAttempted {
+                throw DriverError(
+                    message: "MAYBE_SENT: Send button press returned an error and could not be confirmed in the database.",
+                    maybeSent: true,
+                    kind: .maybeSent
+                )
             }
             throw DriverError(message: "Failed to click send (axErr=\(rawErr))", stage: .sendClickFailed)
         }
@@ -346,10 +439,31 @@ extension LiveGeminiAXDriver {
             return reason != nil
         }
         let confirmed = SendConfirmCoordinator.confirmSend(
-            waitPrimary: { self.waitUntil(4, intervalUs: 20_000, isSendConfirmed) },
-            dismissBackup: { self.dismissBackupFast(in: self.cachedContentContainer(in: activeWindow)) },
-            waitAfterDismiss: { self.waitUntil(1.5, intervalUs: 20_000, isSendConfirmed) }
+            waitPrimary: {
+                let ok = self.waitUntil(4, intervalUs: 20_000) {
+                    if shouldCancel?() == true { return true }
+                    return isSendConfirmed()
+                }
+                if shouldCancel?() == true { return false }
+                return ok
+            },
+            dismissBackup: {
+                self.dismissBackupFast(
+                    in: self.cachedContentContainer(in: activeWindow),
+                    shouldCancel: shouldCancel
+                )
+            },
+            waitAfterDismiss: {
+                self.waitUntil(1.5, intervalUs: 20_000) {
+                    if shouldCancel?() == true { return true }
+                    return isSendConfirmed()
+                } && shouldCancel?() != true
+            },
+            isCancelled: { shouldCancel?() == true }
         )
+        if shouldCancel?() == true {
+            try throwIfCancelled(afterPress: true)
+        }
         if !confirmed {
             StderrLog.write("send not confirmed hasText=\(hasText) hasAttachments=\(hasAttachments) locateComposerMs=\(totalLocateMs) writeMs=\(totalWriteMs)")
         }

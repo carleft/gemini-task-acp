@@ -42,6 +42,26 @@ enum RemyGoalStatus: Equatable {
     }
 }
 
+/// Metadata-only DB observation labels surfaced to ACP isolation wiring (never includes body text).
+enum TurnDBDiagnostics {
+    static let storeIdentityMismatch = "store-identity-mismatch"
+}
+
+/// Pinned `ChatInfo2.store` identity for a single turn read batch (P0.6§3 / R4).
+struct TurnStoreReadPin: Equatable {
+    var generation: UInt64?
+    var device: UInt64 = 0
+    var inode: UInt64 = 0
+
+    func accepts(actualGeneration: UInt64, device: UInt64, inode: UInt64) -> Bool {
+        if let generation, generation != actualGeneration { return false }
+        if self.device != 0 || self.inode != 0 {
+            guard self.device == device, self.inode == inode else { return false }
+        }
+        return true
+    }
+}
+
 enum DBCompletionSignal: String, Equatable {
     case unknown
     case streaming
@@ -183,8 +203,37 @@ public struct ExportedGeneratedImage: Equatable, Sendable {
     }
 }
 
+/// Result of one AX stop attempt for the current turn (for logs and P0.6§6 isolation).
+enum StopConversationOutcome: String, Equatable, Sendable {
+    case confirmedTerminal
+    case skippedAlreadyTerminal
+    case skippedNoEligibleUserRow
+    case skippedNotSelected
+    case skippedNoStopButton
+    case skippedNewTurnStarted
+    case axPressedUnconfirmed
+    case axPressFailed
+    case notAttempted
+}
+
+struct StopTurnEvidence: Equatable, Sendable {
+    var outcome: StopConversationOutcome
+    /// DB shows this turn reached a terminal assistant row (not merely AX success).
+    var stopConfirmed: Bool
+    var axPressed: Bool
+
+    init(outcome: StopConversationOutcome, stopConfirmed: Bool, axPressed: Bool) {
+        self.outcome = outcome
+        self.stopConfirmed = stopConfirmed
+        self.axPressed = axPressed
+    }
+
+    static let notAttempted = StopTurnEvidence(outcome: .notAttempted, stopConfirmed: false, axPressed: false)
+}
+
 enum SubmitFailureStage: String, Equatable, Sendable {
     case axLockFailed
+    case dbBaselineArmFailed
     case dbSnapshotFailed
     case newChatTransitionFailed
     case sidebarChatNotFound

@@ -21,6 +21,10 @@ struct TurnBaseline: Equatable {
     var dbBaselineValid: Bool = true
     /// `ChatInfo2.store` path pinned when this baseline was armed (mid-turn DB switch detection).
     var storePath: String? = nil
+    /// Store open generation pinned with the baseline snapshot (P0.6§3).
+    var storeGeneration: UInt64? = nil
+    var storeDevice: UInt64 = 0
+    var storeInode: UInt64 = 0
 
     static let empty = TurnBaseline(
         assistantByteSize: 0
@@ -236,12 +240,16 @@ enum DBTurnCoordinator {
             )
 
         case .hardFailure(let reason):
+            let diagnostic = reason == TurnDBDiagnostics.storeIdentityMismatch ? reason : "hard-failure"
+            let surfacedError = reason == TurnDBDiagnostics.storeIdentityMismatch
+                ? "Pinned chat store identity changed; refusing DB reply delivery"
+                : "DB reply read failed: \(reason)"
             return heldOrPending(
                 snapshot: state.lastDBSnapshot,
                 approval: approval,
                 fallbackByteSize: state.lastDBSnapshot?.byteSize ?? baselineByteSize,
-                error: "DB reply read failed: \(reason)",
-                diagnostic: "hard-failure"
+                error: surfacedError,
+                diagnostic: diagnostic
             )
         }
     }

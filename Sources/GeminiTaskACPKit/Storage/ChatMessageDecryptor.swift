@@ -46,7 +46,10 @@ final class ChatMessageDecryptor {
         excludingUserPK: Int64? = nil,
         requireNewUserRow: Bool = false,
         turnStartedAt: TimeInterval? = nil,
-        expectedStorePath: String? = nil
+        strictBackfillWithoutTurnClock: Bool = false,
+        expectedStorePath: String? = nil,
+        expectedStorePin: TurnStoreReadPin? = nil,
+        requiredUser: MessageMeta? = nil
     ) -> DBReplyReadResult {
         do {
             struct ReadBatch {
@@ -55,16 +58,27 @@ final class ChatMessageDecryptor {
                 var assistantMetas: [AssistantMessageMeta]
                 var assistantRows: [Int64: EncryptedAssistantRow]
             }
-            guard let fetched = try chatStore.withReaderWithGeneration(expectedPath: expectedStorePath, { reader in
+            guard let fetched = try chatStore.withReaderWithGeneration(
+                expectedPath: expectedStorePath,
+                expectedStorePin: expectedStorePin,
+                { reader in
                 try reader.withReadSnapshot {
                     let userMetas: [MessageMeta]
                     var userRows: [Int64: EncryptedAssistantRow] = [:]
                     if requireNewUserRow {
-                        userMetas = try reader.userRowsMeta(
+                        let candidates = try reader.userRowsMeta(
                             chatUUID: chatUUID,
                             afterIndex: afterUserIndex,
                             excludingPK: excludingUserPK
                         )
+                        // A Stop decision is about exactly the user already verified
+                        // by the caller. Never substitute an earlier, fresher timestamp.
+                        if let requiredUser {
+                            guard candidates.last == requiredUser else { throw BindingError.ambiguous }
+                            userMetas = [requiredUser]
+                        } else {
+                            userMetas = candidates
+                        }
                         if userMetas.isEmpty {
                             return ReadBatch(userMetas: [], userRows: [:], assistantMetas: [], assistantRows: [:])
                         }
@@ -117,6 +131,14 @@ final class ChatMessageDecryptor {
             if chatStore.generation != generation {
                 return .transientError("chat store generation changed during read")
             }
+            if let expectedStorePin,
+               !expectedStorePin.accepts(
+                actualGeneration: generation,
+                device: fetched.device,
+                inode: fetched.inode
+               ) {
+                return .hardFailure(TurnDBDiagnostics.storeIdentityMismatch)
+            }
             rowCache.invalidateIfStoreChanged(generation: generation)
             let batch = fetched.value
             let (userMetas, userRows, allAssistantMetas, encryptedRows) = (
@@ -142,7 +164,11 @@ final class ChatMessageDecryptor {
                     } else {
                         return .transientError("user row not yet readable")
                     }
-                    if Self.isStaleBackfill(protoTimestamp: decoded.protoTimestamp, turnStartedAt: turnStartedAt) {
+                    if Self.isStaleBackfill(
+                        protoTimestamp: decoded.protoTimestamp,
+                        turnStartedAt: turnStartedAt,
+                        strictWithoutTurnClock: strictBackfillWithoutTurnClock
+                    ) {
                         continue
                     }
                     matchedUserMeta = meta
@@ -187,7 +213,11 @@ final class ChatMessageDecryptor {
                    decoded.turnPairUserUUID != expectedUserUUID {
                     continue
                 }
-                if Self.isStaleBackfill(protoTimestamp: decoded.protoTimestamp, turnStartedAt: turnStartedAt) {
+                if Self.isStaleBackfill(
+                    protoTimestamp: decoded.protoTimestamp,
+                    turnStartedAt: turnStartedAt,
+                    strictWithoutTurnClock: strictBackfillWithoutTurnClock
+                ) {
                     continue
                 }
                 decodedRows.append(decoded)
@@ -195,15 +225,27 @@ final class ChatMessageDecryptor {
             if decodedRows.isEmpty {
                 return .noNewRow(userRowConfirmed: matchedUserMeta != nil)
             }
-            return .decrypted(Self.combine(decodedRows))
+            let combined = Self.combine(decodedRows)
+            if let pin = expectedStorePin {
+                guard let (_, current) = try? chatStore.verifiedSnapshot({ _ in () }),
+                      current.path == fetched.path, current.generation == generation,
+                      pin.accepts(actualGeneration: current.generation, device: current.device, inode: current.inode)
+                else { return .hardFailure(TurnDBDiagnostics.storeIdentityMismatch) }
+            }
+            return .decrypted(combined)
         } catch {
             return classify(error)
         }
     }
 
-    static func isStaleBackfill(protoTimestamp: UInt64?, turnStartedAt: TimeInterval?) -> Bool {
-        guard let turnStartedAt, let ts = protoTimestamp, ts > 0 else {
-            return false
+    static func isStaleBackfill(
+        protoTimestamp: UInt64?,
+        turnStartedAt: TimeInterval?,
+        strictWithoutTurnClock: Bool = false
+    ) -> Bool {
+        guard let ts = protoTimestamp, ts > 0 else { return false }
+        guard let turnStartedAt else {
+            return strictWithoutTurnClock
         }
         return TimeInterval(ts) < turnStartedAt - staleBackfillToleranceSeconds
     }
@@ -584,6 +626,10 @@ final class ChatMessageDecryptor {
         if let store = error as? StoreError {
             if case .query(let message, _) = store, message == "snapshot mismatch" {
                 return .transientError(store.description)
+            }
+            if case .storeChanged(let message) = store,
+               message == TurnDBDiagnostics.storeIdentityMismatch {
+                return .hardFailure(message)
             }
             return store.isTransient ? .transientError(store.description) : .hardFailure(store.description)
         }

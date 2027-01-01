@@ -2336,18 +2336,19 @@ final class TimeoutDiagnosticsTests {
     func testSendButtonPressCoordinatorRecordsFirstPressTimestampOnly() {
         var beforeCount = 0
         var pressCount = 0
-        let outcome = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
+        let outcome = SendButtonPressCoordinator.pressOnce(
             initial: "b1",
             refresh: { "b2" },
             validate: {},
             onBeforeFirstPress: { beforeCount += 1 },
-            press: { _ in
+            press: { button in
                 pressCount += 1
-                return pressCount == 1 ? -25200 : 0
+                XCTAssertEqual(button, "b2")
+                return 0
             }
         )
-        XCTAssertEqual(outcome, .pressedAfterRefresh)
-        XCTAssertEqual(pressCount, 2)
+        XCTAssertEqual(outcome, .pressedOnce)
+        XCTAssertEqual(pressCount, 1)
         XCTAssertEqual(beforeCount, 1)
     }
 
@@ -2548,6 +2549,19 @@ final class TimeoutDiagnosticsTests {
 
         seedStaleSubmitState()
         performCalls = 0
+        // Confirmation and UUID capture can throw cancellation after the physical press.
+        do {
+            _ = try driver.submit(existingChatUUID: "", mountDir: "", model: "", prompt: "hello",
+                attachments: [], shouldCancel: nil, performSubmit: {
+                    driver.submitSendPressAttempted = true
+                    throw DriverError(message: "cancel during capture", kind: .axLockCancelled)
+                })
+            XCTFail("expected MAYBE_SENT")
+        } catch let err as DriverError {
+            XCTAssertTrue(err.maybeSent)
+            XCTAssertEqual(err.kind, .maybeSent)
+        }
+        XCTAssertFalse(driver.sync { driver.submitSendPressAttempted })
         var stubThrown: DriverError?
         do {
             _ = try driver.submit(
@@ -2603,10 +2617,15 @@ final class TimeoutDiagnosticsTests {
         final class TimeoutSnapshotFailDriver: AgentDriver {
             let pollInterval: TimeInterval = 0.01
             let snapshot: SubmitTimeoutSnapshot
+            var cancelOnSubmit: TurnControl?
             init(snapshot: SubmitTimeoutSnapshot) { self.snapshot = snapshot }
             func health() -> EnvironmentReport { EnvironmentReport() }
             func currentModelName() -> String? { nil }
             func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                if let control = cancelOnSubmit {
+                    control.cancel()
+                    throw DriverError(message: "MAYBE_SENT", maybeSent: true, kind: .failedTurnError(retried: false))
+                }
                 throw DriverError(message: "MAYBE_SENT", maybeSent: true, kind: .maybeSent)
             }
             func observation(chatUUID: String) -> TurnObservation {
@@ -2624,8 +2643,9 @@ final class TimeoutDiagnosticsTests {
         let logFile = dir.appendingPathComponent("turn.log").path
         let turnLog = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: dir.path)
         let store = SessionStore(directory: dir, environment: [:])
+        let driver = TimeoutSnapshotFailDriver(snapshot: snapshot)
         let coordinator = TurnSubmissionCoordinator(
-            driver: TimeoutSnapshotFailDriver(snapshot: snapshot),
+            driver: driver,
             sessions: store,
             turnLog: turnLog,
             recorder: TurnTraceRecorder(turnLog: turnLog)
@@ -2656,6 +2676,19 @@ final class TimeoutDiagnosticsTests {
         let content = try String(contentsOfFile: logFile, encoding: .utf8)
         XCTAssertTrue(content.contains("submit_timeout_snapshot"), content)
         XCTAssertTrue(content.contains("phase=writeSendMaybeSent"), content)
+
+        let control = TurnControl()
+        driver.cancelOnSubmit = control
+        let result = coordinator.submit(
+            host: TimeoutDiagnosticsNoopHost(), record: record, text: "hello", control: control,
+            adapter: GenericClientAdapter(), attachments: [], unhandledPromptBlocks: [], environment: [:]
+        )
+        guard case .finished(let outcome) = result else { return XCTFail("expected uncertain submission") }
+        XCTAssertTrue(control.isCancelled())
+        XCTAssertTrue(outcome.failure?.contains("MAYBE_SENT") == true)
+        XCTAssertEqual(outcome.errorData?["code"] as? String, "MAYBE_SENT")
+        XCTAssertEqual(outcome.errorData?["maybeSent"] as? Bool, true)
+        XCTAssertEqual(outcome.errorData?["cancelled"] as? Bool, true)
     }
 
     func testFailedTurnRetryGuardPreconditions() {

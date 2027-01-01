@@ -257,7 +257,7 @@ final class AXSelfHealTests {
             ),
             .keepWaiting
         )
-        // Passes once previous composer is torn down / replaced.
+        // Composer replacement alone does NOT prove a new chat; sidebar must switch.
         XCTAssertEqual(
             NewTaskTransitionEvaluator.evaluate(
                 foundAssignButton: false,
@@ -271,7 +271,7 @@ final class AXSelfHealTests {
                 unknownSidebarElapsed: 0,
                 composerEmptyAndNoStop: false
             ),
-            .ready
+            .keepWaiting
         )
         // Passes once sidebar selection explicitly switches to a different confirmed chat.
         XCTAssertEqual(
@@ -652,28 +652,27 @@ final class AXSelfHealTests {
 
     func testSendButtonPressCoordinatorNeverDoubleClicksAfterSuccess() {
         var refreshCalls = 0
-        let ok = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
-            initial: 1, refresh: { refreshCalls += 1; return 2 }, validate: {}, press: { _ in 0 }
+        var pressCount = 0
+        let ok = SendButtonPressCoordinator.pressOnce(
+            initial: 1, refresh: { refreshCalls += 1; return 2 }, validate: {}, press: { _ in pressCount += 1; return 0 }
         )
-        XCTAssertEqual(ok, .pressedFirstTry)
-        XCTAssertEqual(refreshCalls, 0)
-
-        let recovered = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
-            initial: 1, refresh: { refreshCalls += 1; return 2 }, validate: {},
-            press: { $0 == 1 ? AXError.invalidUIElement.rawValue : 0 }
-        )
-        XCTAssertEqual(recovered, .pressedAfterRefresh)
+        XCTAssertEqual(ok, .pressedOnce)
         XCTAssertEqual(refreshCalls, 1)
+        XCTAssertEqual(pressCount, 1)
 
-        let failed = SendButtonPressCoordinator.pressOnceOrRefreshOnError(
-            initial: 1, refresh: { 2 }, validate: {},
-            press: { $0 == 1 ? AXError.invalidUIElement.rawValue : AXError.cannotComplete.rawValue }
+        pressCount = 0
+        refreshCalls = 0
+        let failed = SendButtonPressCoordinator.pressOnce(
+            initial: 1, refresh: { refreshCalls += 1; return 2 }, validate: {},
+            press: { _ in pressCount += 1; return AXError.cannotComplete.rawValue }
         )
         XCTAssertEqual(failed, .failed(AXError.cannotComplete.rawValue))
+        XCTAssertEqual(pressCount, 1)
+        XCTAssertEqual(refreshCalls, 1)
     }
 
     func testSendSelectionGuardBeforeEachPress() throws {
-        let followup = SendSelectionGuard.Target.followup(candidateIDs: ["c_target", "c_alias"])
+        let followup = SendSelectionGuard.Target.followup(exactChatUUID: "c_target")
         let known = SendSelectionGuard.Target.newTask(initial: .selected("c_target"))
         let blank = SendSelectionGuard.Target.newTask(initial: .noneSelected)
 
@@ -698,7 +697,7 @@ final class AXSelfHealTests {
                 }
             )
             do {
-                let result = try SendButtonPressCoordinator.pressOnceOrRefreshOnError(
+                let result = try SendButtonPressCoordinator.pressOnce(
                     initial: 1,
                     refresh: {
                         guard let afterRefresh else { return nil }
@@ -709,39 +708,43 @@ final class AXSelfHealTests {
                     validate: check.validate,
                     press: { button in
                         presses.append(button)
-                        return button == 1 && afterRefresh != nil ? AXError.invalidUIElement.rawValue : 0
+                        return 0
                     }
                 )
                 XCTAssertFalse(rejected)
-                XCTAssertEqual(result, afterRefresh == nil ? .pressedFirstTry : .pressedAfterRefresh)
+                XCTAssertEqual(result, .pressedOnce)
             } catch let error as DriverError {
                 XCTAssertTrue(rejected)
                 XCTAssertEqual(error.message, "Selected conversation changed before sending; aborted to avoid sending to the wrong chat.")
             }
-            XCTAssertEqual(reads, afterRefresh == nil ? 1 : 2)
+            if rejected && presses.isEmpty {
+                XCTAssertEqual(reads, afterRefresh == nil ? 1 : 2)
+            } else {
+                XCTAssertEqual(reads, 2)
+            }
             XCTAssertEqual(presses, expectedPresses)
         }
 
         for drift in [SidebarSelectionReadResult.selected("other"), .noneSelected, .unreadable] {
             try exercise(followup, current: drift, expectedPresses: [], rejected: true)
-            try exercise(followup, current: .selected("target"), afterRefresh: drift, expectedPresses: [1], rejected: true)
+            try exercise(followup, current: .selected("c_target"), afterRefresh: drift, expectedPresses: [], rejected: true)
         }
-        try exercise(followup, current: .selected("alias"), expectedPresses: [1], rejected: false)
-        try exercise(followup, current: .selected("target"), afterRefresh: .selected("c_target"), expectedPresses: [1, 2], rejected: false)
+        try exercise(followup, current: .selected("alias"), expectedPresses: [], rejected: true)
+        try exercise(followup, current: .selected("c_target"), expectedPresses: [1], rejected: false)
+        try exercise(followup, current: .selected("c_target"), afterRefresh: .selected("c_target"), expectedPresses: [2], rejected: false)
         try exercise(known, current: .selected("other"), expectedPresses: [], rejected: true)
         try exercise(known, current: .noneSelected, expectedPresses: [], rejected: true)
         try exercise(known, current: .selected("target"), expectedPresses: [1], rejected: false)
         try exercise(blank, current: .selected("other"), expectedPresses: [], rejected: true)
-        try exercise(blank, current: .noneSelected, afterRefresh: .selected("other"), expectedPresses: [1], rejected: true)
+        try exercise(blank, current: .noneSelected, afterRefresh: .selected("other"), expectedPresses: [], rejected: true)
         try exercise(blank, current: .noneSelected, expectedPresses: [1], rejected: false)
-        try exercise(known, current: .unreadable, expectedPresses: [1], rejected: false)
+        try exercise(known, current: .unreadable, expectedPresses: [], rejected: true)
         let unreadable = SendSelectionGuard.Target.newTask(initial: .unreadable)
-        try exercise(unreadable, current: .selected("target"), expectedPresses: [1], rejected: false)
-        for first in [SidebarSelectionReadResult.noneSelected, .selected("target")] {
-            try exercise(unreadable, current: first, afterRefresh: .selected("other"), expectedPresses: [1], rejected: true)
-            try exercise(unreadable, current: first, afterRefresh: first, expectedPresses: [1, 2], rejected: false)
+        for first in [SidebarSelectionReadResult.noneSelected, .selected("target"), .unreadable] {
+            try exercise(unreadable, current: first, expectedPresses: [], rejected: true)
         }
-        try exercise(unreadable, current: .unreadable, afterRefresh: .unreadable, expectedPresses: [1, 2], rejected: false)
+        try exercise(blank, current: .noneSelected, afterRefresh: .unreadable, expectedPresses: [], rejected: true)
+        try exercise(known, current: .selected("target"), afterRefresh: .unreadable, expectedPresses: [], rejected: true)
     }
 
     func testStopRequiresLiveSelection() {
@@ -1390,13 +1393,16 @@ final class AXSelfHealTests {
         XCTAssertEqual(dataObj["maybeSent"] as? Bool, true)
         XCTAssertEqual(dataObj["code"] as? String, "MAYBE_SENT")
 
+        server.handle(["id": 5, "method": "session/new", "params": ["cwd": tmpDir.path]])
+        guard let fresh = (transport.response(id: 5)?["result"] as? [String: Any])?["sessionId"] as? String
+        else { XCTFail("missing fresh session"); return }
         // A non-maybeSent error must NOT attach maybeSent data.
         driver.submitError = DriverError(message: "写入任务输入框失败 (axErr=-25204)", maybeSent: false)
         server.handle([
             "id": 4,
             "method": "session/prompt",
             "params": [
-                "sessionId": sessionId,
+                "sessionId": fresh,
                 "prompt": [["type": "text", "text": "hello again"]],
             ],
         ])
@@ -1750,7 +1756,7 @@ final class AXSelfHealTests {
         XCTAssertFalse(driver.confirmedUserRow(chatUUID: "c_existing", baseline: .empty))
 
         // 3. Valid baseline with dbUserPK == nil and only turnStartedAt MUST NOT treat a recent historical
-        //    user row (nowRef - 10) as new send evidence, and confirms once a row at/after turnStartedAt lands.
+        //    user row (nowRef - 10) as new send evidence. Two raw rows are ambiguous.
         let turnStartedOnlyBaseline = TurnBaseline(
             assistantByteSize: 0,
             dbAssistantIndex: nil,
@@ -1780,7 +1786,7 @@ final class AXSelfHealTests {
           (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZCREATEDTIME, ZENCRYPTEDPROTOBYTES)
           VALUES (11, 1, 'c_existing', 1, 1, 1, 'm11', 0, \(nowRef + 1), X'01');
         """)
-        XCTAssertTrue(driver.confirmedUserRow(chatUUID: "c_existing", baseline: turnStartedOnlyBaseline))
+        XCTAssertFalse(driver.confirmedUserRow(chatUUID: "c_existing", baseline: turnStartedOnlyBaseline))
         XCTAssertTrue(driver.confirmedUserRow(chatUUID: "c_existing", baseline: validBaseline))
         // Invalid baseline still rejects even after pk 11 exists.
         XCTAssertFalse(driver.confirmedUserRow(chatUUID: "c_existing", baseline: invalidBaseline))
@@ -1983,7 +1989,10 @@ final class AXSelfHealTests {
           (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZCREATEDTIME, ZENCRYPTEDPROTOBYTES)
           VALUES (12, 1, 'c_backfill', 1, 2, 1, 'm12', 0, \(nowRef - 30), X'01');
         """)
-        XCTAssertTrue(driver.confirmedUserRow(chatUUID: "c_backfill", baseline: anchoredBaseline))
+        XCTAssertFalse(driver.confirmedUserRow(chatUUID: "c_backfill", baseline: anchoredBaseline))
+        var latestAnchor = anchoredBaseline
+        latestAnchor.dbUserPK = 11
+        XCTAssertTrue(driver.confirmedUserRow(chatUUID: "c_backfill", baseline: latestAnchor))
         XCTAssertFalse(driver.confirmedUserRow(chatUUID: "c_backfill", baseline: unanchoredBaseline))
     }
 

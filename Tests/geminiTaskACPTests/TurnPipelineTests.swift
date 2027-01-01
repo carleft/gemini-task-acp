@@ -61,7 +61,22 @@ final class TurnPipelineTests {
         testBlockedGoalWithToolConsentBlockStillTriggersUnresolvedConsentBlock()
         testP04ApprovalNilFlickerRetainsSinglePromptAndClick()
         testP04UncertainCannotCompleteClickSingleResolveWithProductionPolicy()
+        testPermissionClickFailureOutcomeRegistersStopUnconfirmedKind()
         testP04DirectCardFlickerABAAndLedgerMatrix()
+    }
+
+    func testPermissionClickFailureOutcomeRegistersStopUnconfirmedKind() {
+        let evidence = StopTurnEvidence(outcome: .axPressedUnconfirmed, stopConfirmed: false, axPressed: true)
+        let detail =
+            "permission click failed (host-level-deny-blind-id-blocked); please handle it manually in Gemini.app"
+        let data = TurnIsolationCoordinator.attachStopUnconfirmedData(to: nil, evidence: evidence)
+        let outcome = TurnExecutor.TurnOutcome.failure(detail, data: data)
+        XCTAssertEqual(
+            TurnIsolationCoordinator.registrationKind(outcome: outcome, evidence: evidence, sendAttempted: true),
+            .stopUnconfirmed
+        )
+        XCTAssertTrue(outcome.failure?.contains("host-level-deny-blind-id-blocked") == true)
+        XCTAssertEqual(outcome.errorData?["code"] as? String, "STOP_UNCONFIRMED")
     }
 
     func testP04ApprovalNilFlickerRetainsSinglePromptAndClick() {

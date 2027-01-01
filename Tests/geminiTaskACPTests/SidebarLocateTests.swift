@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import SQLite3
 
@@ -15,6 +16,139 @@ final class SidebarLocateTests {
         testRequireVisibleRowRejectsCollapsedOrHiddenSelectedCache()
         try testSidebarBatchParityAndAliasCollisionFailClosed()
         try testResolveUniqueMatchStopsAtAmbiguousTier()
+        try testLatestTurnDBMetasVerifiedFailClosedOnAmbiguousAlias()
+        testSidebarActionScopeExcludesSurfaceSelector()
+        testSidebarActionReadMixedDualSelectViaInjectedNodes()
+        testSidebarActionReadRowProbeFailureAndTrustedEmpty()
+        testSidebarActionReadUnidentifiedSelectedButtonFromRawAttributes()
+        testDismissBackupFastHonoursCancelDuringContinueLookup()
+    }
+
+    func testSidebarActionScopeExcludesSurfaceSelector() {
+        func selection(_ rows: [String], outlines: [String] = ["list"]) -> SidebarSelectionReadResult {
+            let tree: [String: (String, [String])] = [
+                "pane": ("AXGroup", ["agent", "scroll"]), "agent": ("AXButton", []),
+                "scroll": ("AXScrollArea", outlines), "list": ("AXOutline", rows)
+            ]
+            guard let list = SidebarActionScope.outline(in: "pane", read: { tree[$0] }),
+                  let children = tree[list]?.1 else { return .unreadable }
+            let buttons = children.map { (identifier: $0 == "A" ? "sidebar.conversation.A" : "",
+                buttonSelected: true, valueSelected: false, rowSelected: Optional(false)) }
+            return SidebarSelectionActionRead.fromSnapshot(sidebarActionSnapshotFromRawAttributeReads(buttons))
+        }
+        XCTAssertEqual(selection(["A"]), .selected("A"))
+        XCTAssertEqual(selection([]), .noneSelected)
+        XCTAssertEqual(selection(["unknown"]), .unreadable)
+        XCTAssertEqual(selection([], outlines: []), .unreadable)
+        XCTAssertEqual(selection([], outlines: ["list", "list"]), .unreadable)
+    }
+
+    func testSidebarActionReadMixedDualSelectViaInjectedNodes() {
+        let orderAB = sidebarActionSnapshotFromNodeReads([
+            (identifier: "c_a", buttonSelected: true, valueSelected: false, rowSelected: false),
+            (identifier: "c_b", buttonSelected: false, valueSelected: false, rowSelected: true),
+        ])
+        XCTAssertEqual(SidebarSelectionActionRead.fromSnapshot(orderAB), .unreadable)
+
+        let orderBA = sidebarActionSnapshotFromNodeReads([
+            (identifier: "c_b", buttonSelected: false, valueSelected: false, rowSelected: true),
+            (identifier: "c_a", buttonSelected: true, valueSelected: false, rowSelected: false),
+        ])
+        XCTAssertEqual(SidebarSelectionActionRead.fromSnapshot(orderBA), .unreadable)
+
+        let observationStyle = SidebarButtonSnapshot(entries: [
+            (
+                element: AXUIElementCreateApplication(0),
+                identifier: "sidebar.conversation.c_a",
+                description: "",
+                isSelected: true
+            ),
+            (
+                element: AXUIElementCreateApplication(0),
+                identifier: "sidebar.conversation.c_b",
+                description: "",
+                isSelected: false
+            ),
+        ])
+        XCTAssertEqual(
+            SidebarSelectionActionRead.fromSnapshot(observationStyle),
+            .selected("c_a"),
+            "hand-built isSelected must not replace per-node merge in production scans"
+        )
+        XCTAssertEqual(
+            SidebarSelectionActionRead.fromSnapshot(orderAB),
+            .unreadable,
+            "production action merge must see button+row dual select"
+        )
+    }
+
+    func testSidebarActionReadUnidentifiedSelectedButtonFromRawAttributes() {
+        let mixed = sidebarActionSnapshotFromRawAttributeReads([
+            (identifier: "sidebar.conversation.c_a", buttonSelected: true, valueSelected: false, rowSelected: false),
+            (identifier: "", buttonSelected: true, valueSelected: false, rowSelected: nil),
+        ])
+        XCTAssertTrue(mixed.hasIndeterminateSelection)
+        XCTAssertEqual(SidebarSelectionActionRead.fromSnapshot(mixed), .unreadable)
+
+        let loneUnidentified = sidebarActionSnapshotFromRawAttributeReads([
+            (identifier: "", buttonSelected: true, valueSelected: false, rowSelected: true),
+        ])
+        XCTAssertTrue(loneUnidentified.hasIndeterminateSelection)
+        XCTAssertEqual(SidebarSelectionActionRead.fromSnapshot(loneUnidentified), .unreadable)
+
+        let missingRow = sidebarActionSnapshotFromRawAttributeReads([
+            (identifier: "", buttonSelected: false, valueSelected: false, rowSelected: true),
+        ])
+        XCTAssertEqual(SidebarSelectionActionRead.fromSnapshot(missingRow), .unreadable)
+        let toolbarOnly = sidebarActionSnapshotFromRawAttributeReads([
+            (identifier: "toolbar.settings", buttonSelected: false, valueSelected: false, rowSelected: nil),
+        ])
+        XCTAssertFalse(toolbarOnly.hasIndeterminateSelection)
+        XCTAssertEqual(SidebarSelectionActionRead.fromSnapshot(toolbarOnly), .noneSelected)
+    }
+
+    func testDismissBackupFastHonoursCancelDuringContinueLookup() {
+        var cancelled = false
+        var presses = 0
+        let dismissed = LiveGeminiAXDriver.dismissBackupIfActive(
+            shouldCancel: { cancelled },
+            find: { cancelled = true; return 1 },
+            press: { _ in presses += 1; return true }
+        )
+        XCTAssertFalse(dismissed)
+        XCTAssertEqual(presses, 0)
+    }
+
+    func testSidebarActionReadRowProbeFailureAndTrustedEmpty() {
+        let rowUnreadable = sidebarActionSnapshotFromNodeReads([
+            (identifier: "c_a", buttonSelected: false, valueSelected: false, rowSelected: nil),
+        ])
+        XCTAssertTrue(rowUnreadable.hasIndeterminateSelection)
+        XCTAssertEqual(SidebarSelectionActionRead.fromSnapshot(rowUnreadable), .unreadable)
+
+        let trustedEmpty = sidebarActionSnapshotFromNodeReads([], scanComplete: true)
+        XCTAssertEqual(SidebarSelectionActionRead.fromSnapshot(trustedEmpty), .noneSelected)
+
+        let missingSidebar = SidebarButtonSnapshot(entries: [], scanComplete: false)
+        XCTAssertEqual(SidebarSelectionActionRead.fromSnapshot(missingSidebar), .unreadable)
+    }
+
+    func testLatestTurnDBMetasVerifiedFailClosedOnAmbiguousAlias() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("latest-turn-ambiguous.store")
+        try createRankStore(at: url.path, rows: [
+            RankRow(pk: 10, opt: 4, updated: 1, chatUUID: "c_a", robin: "c_shared"),
+            RankRow(pk: 11, opt: 5, updated: 2, chatUUID: "c_b", robin: "c_shared"),
+        ])
+        let reader = try ChatStoreReader(path: url.path)
+        do {
+            _ = try reader.latestTurnDBMetasVerified(chatUUID: "c_shared")
+            XCTFail("expected ambiguous binding")
+        } catch is BindingError {
+        } catch {
+            XCTFail("unexpected error \(error)")
+        }
     }
 
     func testResolveUniqueMatchStopsAtAmbiguousTier() throws {

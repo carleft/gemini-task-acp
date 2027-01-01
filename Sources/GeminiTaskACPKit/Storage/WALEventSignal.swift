@@ -59,6 +59,14 @@ final class PersistentChatStore {
                             device: file.device, inode: file.inode)
     }
 
+    func verifiedSnapshot<T>(_ body: (ChatStoreReader) throws -> T) throws -> (T, ChatDatabase) {
+        guard let pair = try withReaderWithGeneration({ reader in
+            let value = try reader.withReadSnapshot { try body(reader) }
+            return (value, try checkedDatabase(reader))
+        }) else { throw BindingError.unavailable }
+        return pair.value
+    }
+
     func binding(_ id: String) throws -> ChatBinding {
         guard let result = try withReaderWithGeneration({ reader in
             let row = try reader.verifiedBinding(id)
@@ -83,10 +91,26 @@ final class PersistentChatStore {
         return result.value
     }
 
+    private func rejectUnlessPinned(
+        expectedStorePin: TurnStoreReadPin?,
+        generation: UInt64,
+        device: UInt64,
+        inode: UInt64
+    ) throws {
+        guard let expectedStorePin,
+              !expectedStorePin.accepts(
+                actualGeneration: generation,
+                device: device,
+                inode: inode
+              ) else { return }
+        throw StoreError.storeChanged(TurnDBDiagnostics.storeIdentityMismatch)
+    }
+
     func withReaderWithGeneration<T>(
         expectedPath: String? = nil,
+        expectedStorePin: TurnStoreReadPin? = nil,
         _ body: (ChatStoreReader) throws -> T
-    ) throws -> (value: T, generation: UInt64, path: String)? {
+    ) throws -> (value: T, generation: UInt64, path: String, device: UInt64, inode: UInt64)? {
         lock.lock()
         let location = resolveLocationLocked(forceRefresh: false)
         if location.isAmbiguous {
@@ -109,9 +133,17 @@ final class PersistentChatStore {
                 return nil
             }
             let generation = openGeneration
+            let device = storeDevice
+            let inode = storeInode
+            try rejectUnlessPinned(
+                expectedStorePin: expectedStorePin,
+                generation: generation,
+                device: device,
+                inode: inode
+            )
             let value = try body(active)
             lock.unlock()
-            return (value, generation, active.path)
+            return (value, generation, active.path, device, inode)
         } catch {
             let transient = (error as? StoreError)?.isTransient == true
                 || (error as? SQLiteFailure)?.isTransient == true
@@ -151,8 +183,14 @@ final class PersistentChatStore {
             guard let reopened = try openReaderLocked(location: reopenedLocation, forceReopen: true) else {
                 return nil
             }
+            try rejectUnlessPinned(
+                expectedStorePin: expectedStorePin,
+                generation: openGeneration,
+                device: storeDevice,
+                inode: storeInode
+            )
             let value = try body(reopened)
-            return (value, openGeneration, reopened.path)
+            return (value, openGeneration, reopened.path, storeDevice, storeInode)
         }
     }
 

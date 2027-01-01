@@ -3,25 +3,43 @@ import ApplicationServices
 import Darwin
 import Foundation
 
+enum StopAXPressAttempt: Equatable {
+    case pressed
+    case noStopButton
+    case notSelected
+    case pressFailed
+    case appUnavailable
+}
+
 extension LiveGeminiAXDriver {
-    func stopImpl(candidateIDs: Set<String>) -> Bool {
-        guard let app = GeminiAX.runningApplication() else { return false }
+    func stopImpl(chatUUID: String, verifyTurn: () -> Bool) -> StopAXPressAttempt {
+        guard let app = GeminiAX.runningApplication() else { return .appUnavailable }
         let application = GeminiAX.applicationElement(pid: app.processIdentifier)
-        guard let window = GeminiAX.mainWindow(in: application) else { return false }
+        guard let window = GeminiAX.mainWindow(in: application) else { return .appUnavailable }
         updateCachedWindow(window)
         let content = GeminiAX.contentContainer(in: window) ?? window
-        guard let button = findStopFast(in: window, content: content) else { return false }
-        guard StopConversationCoordinator.pressIfSelected(
-            candidateIDs: candidateIDs,
-            selection: readSelectedSidebarChatUUID(in: window),
-            press: { axPress(button) == .success }
-        ) else { return false }
-        cache.stopButton = nil
-        return waitUntil(3, intervalUs: 25_000) {
-            guard let (_, current) = cachedWindow(for: app) else { return false }
-            let pane = cachedContentContainer(in: current)
-            return findStopFast(in: current, content: pane) == nil
+        guard let button = findStopFast(in: window, content: content) else { return .noStopButton }
+        let selection = readSelectedSidebarChatUUIDForAction(in: window)
+        guard case .selected(let id) = selection,
+              ChatIDNormalizer.idsMatch(id, chatUUID) else {
+            return .notSelected
         }
+        guard verifyTurn(), !isScreenLocked(),
+              case .selected(let current) = readSelectedSidebarChatUUIDForAction(in: window),
+              ChatIDNormalizer.idsMatch(current, chatUUID),
+              axHasAncestor(button, matching: window),
+              axString(button, kAXRoleAttribute) == "AXButton",
+              let identifier = axStringReadValue(axStringRead(button, "AXIdentifier")),
+              let title = axStringReadValue(axStringRead(button, kAXTitleAttribute)),
+              let desc = axStringReadValue(axStringRead(button, kAXDescriptionAttribute)),
+              GeminiUICatalog.isStopButton(identifier: identifier, title: title, description: desc),
+              !GeminiUICatalog.isSendButton(identifier: "", title: title, description: desc),
+              axBool(button, kAXEnabledAttribute) == true,
+              axSame(window, GeminiAX.mainWindow(in: application)) else { return .pressFailed }
+        // An AX error can still have taken effect. Only the DB can confirm the outcome.
+        _ = axPress(button)
+        cache.stopButton = nil
+        return .pressed
     }
 
     func requireApp() throws -> AppContext {

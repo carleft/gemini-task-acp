@@ -145,7 +145,8 @@ struct ChatStoreBindingQuery {
     /// `ZCREATEDTIME > 0` older than `minCreatedTimestamp` are excluded.
     func newUserMessageChats(
         afterMessagePK: Int64,
-        minCreatedTimestamp: Double?
+        minCreatedTimestamp: Double?,
+        requireCiphertext: Bool = true
     ) throws -> [NewUserMessageCandidate] {
         let sql = """
         SELECT IFNULL(m.ZCHATUUID, ''), c.rowid, m.Z_PK, IFNULL(m.ZCREATEDTIME, 0)
@@ -153,13 +154,13 @@ struct ChatStoreBindingQuery {
         JOIN ZCHATINFOSTOREDMODEL c ON c.ZCHATUUID = m.ZCHATUUID
         WHERE m.ZISUSERTURN = 1
           AND m.Z_PK > ?1
-          AND m.ZENCRYPTEDPROTOBYTES IS NOT NULL
-          AND length(m.ZENCRYPTEDPROTOBYTES) > 0
+          AND (?2 = 0 OR length(m.ZENCRYPTEDPROTOBYTES) > 0)
         ORDER BY m.Z_PK DESC
         """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
         sqlite.bindInt64(afterMessagePK, to: statement, at: 1)
+        sqlite.bindInt(requireCiphertext ? 1 : 0, to: statement, at: 2)
         var rows: [NewUserMessageCandidate] = []
         while true {
             let step = sqlite3_step(statement)

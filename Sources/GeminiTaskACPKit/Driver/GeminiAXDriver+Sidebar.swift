@@ -421,6 +421,22 @@ extension LiveGeminiAXDriver {
         _ = collapseSidebar(application: application, window: window)
         cache.sidebarContainer = nil
     }
+
+    /// Collapse sidebar expanded only for new-task transition, after action selection review.
+    func restorePendingNewTaskSidebarCollapse(application: AXUIElement) {
+        guard pendingNewTaskSidebarCollapse else { return }
+        pendingNewTaskSidebarCollapse = false
+        guard let window = GeminiAX.mainWindow(in: application) else {
+            cache.sidebarContainer = nil
+            return
+        }
+        if isSidebarCollapsed(window) {
+            cache.sidebarContainer = nil
+            return
+        }
+        _ = collapseSidebar(application: application, window: window)
+        cache.sidebarContainer = nil
+    }
     func sidebarButton(_ window: AXUIElement, chatUUID: String) -> AXUIElement? {
         sidebarButton(window, candidateIDs: locateCandidateIDs(chatUUID))
     }

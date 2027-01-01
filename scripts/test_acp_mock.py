@@ -1204,9 +1204,10 @@ def run_stall_recovery(server, cwd):
     check(updates and all(m["params"]["sessionId"] == b for m in updates), "late A output")
     prompt(6, a, "hello")
     response, _ = collect_turn(server, 6)
-    check(response["result"]["stopReason"] == "end_turn", response)
+    check(response["error"]["data"]["code"] == "UNSETTLED_TURN", response)
     check(binding and load_session(server, a)["chatUUID"] == binding, "lost A binding")
 
+    a = server.request("session/new", {"cwd": cwd, "mcpServers": []}, 11)["result"]["sessionId"]
     prompt(7, a, "[mock-stall]")
     check(server.read(2).get("method") == "session/update", "missing pre-cancel update")
     started = time.monotonic()

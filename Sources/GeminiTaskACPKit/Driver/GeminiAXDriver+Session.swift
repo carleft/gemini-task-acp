@@ -124,7 +124,7 @@ enum NewTaskTransitionEvaluator {
         if foundAssignButton { return .ready }
         guard inTaskModeNow else { return .keepWaiting }
         if !wasInTaskModeBefore { return .ready }
-        if !previousComposerStillSameAndValid { return .ready }
+        _ = previousComposerStillSameAndValid
 
         switch previousChatState {
         case .known:
@@ -535,13 +535,8 @@ extension LiveGeminiAXDriver {
                 }
             }
         }
-        defer {
-            if expandedSidebarForTransition,
-               let current = GeminiAX.mainWindow(in: application),
-               !isSidebarCollapsed(current) {
-                _ = collapseSidebar(application: application, window: current)
-                cache.sidebarContainer = nil
-            }
+        if expandedSidebarForTransition {
+            pendingNewTaskSidebarCollapse = true
         }
 
         let previousComposer = cache.composer ?? GeminiAX.composer(in: cachedContentContainer(in: activeWindow))
@@ -571,20 +566,20 @@ extension LiveGeminiAXDriver {
         }()
 
         var triggered = false
-        if let button = axFind(activeWindow, maxDepth: 12, where: { element in
+        let newChatButton = axFind(activeWindow, maxDepth: 12, where: { element in
             guard axString(element, kAXRoleAttribute) == "AXButton" else { return false }
             return GeminiUICatalog.isNewChatLabel(axString(element, kAXDescriptionAttribute))
-        }), axPress(button) == .success {
-            triggered = true
-        }
-        if !triggered, let item = axFindTopLevelMenuItem(in: application, matching: { info in
+        })
+        if let button = newChatButton {
+            triggered = axPress(button) == .success
+        } else if let item = axFindTopLevelMenuItem(in: application, matching: { info in
             GeminiUICatalog.isNewChatMenuItem(
                 title: info.title,
                 cmdChar: info.cmdChar,
                 cmdModifiers: info.cmdModifiers
             )
-        }), axPress(item) == .success {
-            triggered = true
+        }) {
+            triggered = axPress(item) == .success
         }
         guard triggered else { throw DriverError(message: "Could not find \"New Chat\"", kind: .newChatNotFound) }
         cache.clearConversationRefs()
@@ -619,16 +614,13 @@ extension LiveGeminiAXDriver {
                 guard let live = liveComposer else { return true }
                 return axSame(prev, live)
             }()
-            if !previousStillSameAndValid {
-                return true
-            }
             let now = CFAbsoluteTimeGetCurrent()
             let elapsed = now - pressedAt
             let currentVisibility: SidebarVisibility = self.isSidebarCollapsed(current) ? .collapsed : .visible
             let sidebarSelection: SidebarSelectionRelation = {
                 guard previousChat.state == .known, currentVisibility == .visible else { return .unknown }
                 guard let sidebar = self.cachedSidebarContainer(in: current) else { return .unknown }
-                let selectionResult = readSelectedSidebarChatUUID(
+                let selectionResult = readSelectedSidebarChatUUIDForAction(
                     in: current,
                     sidebar: sidebar,
                     deadline: CFAbsoluteTimeGetCurrent() + 0.08
@@ -638,6 +630,9 @@ extension LiveGeminiAXDriver {
                     selectionResult: selectionResult
                 )
             }()
+            if !previousStillSameAndValid, sidebarSelection == .noneSelected,
+               let live = liveComposer, case .ok("") = axStringRead(live, kAXValueAttribute),
+               self.findStopFast(in: current, content: root) == nil { return true }
             let sidebarUnresolved = sidebarSelection == .unknown || sidebarSelection == .noneSelected
             if previousChat.state != .confirmedBlank && sidebarUnresolved {
                 if unknownSince == nil { unknownSince = now }

@@ -799,6 +799,9 @@ final class DBReplySourceTests {
         testPureImageCoordinatorObservation()
         try testBackfilledErrorBeforeUserRowIsIgnoredUntilRealTurnArrives()
         try testMismatchedPairUUIDAndStaleTimestampRejected()
+        try testStopCannotFallBackToHistoricalUser()
+        try testStopTurnStateRejectsWrongPairTerminal()
+        try testPinnedStoreIdentityMismatchOnRead()
         try testTurnExecutorFinishesLongRemyF31Completion()
         try testCombinePassthroughDisplayTruncationFlags()
         testPostAssistantObservationOrigins()
@@ -2290,6 +2293,155 @@ final class DBReplySourceTests {
         default:
             TestLog.fail("expected Turn 4 reply unaffected by idx=11 backfill, got \(r4)")
         }
+    }
+
+    func testStopCannotFallBackToHistoricalUser() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let chat = "c_delayed"
+        let start: UInt64 = 1_797_757_000
+        for (pk, index, offset) in [(8, 1, 30), (10, 3, 10), (20, 5, 3600)] {
+            try fixture.insertUser(pk: Int64(pk), chatUUID: chat, index: index,
+                messageUUID: "r_\(pk)", text: "user", timestamp: start - UInt64(offset))
+            try fixture.insertAssistant(pk: Int64(pk + 1), opt: 1, chatUUID: chat, index: index + 1,
+                text: "late reply", messageUUID: "rc_\(pk)", completenessState: .complete,
+                timestamp: start - 20, turnPairUserUUID: pk == 20 ? "r_8" : "r_\(pk)")
+        }
+        let baseline = StopTurnBaseline(userPK: 10, assistantPK: 11, turnStartedAt: Double(start))
+        XCTAssertEqual(StopConversationCoordinator.turnState(chatUUID: chat, chatStore: fixture.store,
+            decryptor: fixture.decryptor, baseline: baseline), .unknown)
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(chatUUID: chat, chatStore: fixture.store,
+            decryptor: fixture.decryptor, baseline: baseline))
+        let db = try fixture.store.binding(chat).database
+        var row = SessionRecord(sessionId: "s", chatUUID: chat, cwd: "/tmp", model: "Neon", title: "",
+                                createdAt: 1, updatedAt: 1, turnCount: 1)
+        row.unsettledTurn = UnsettledTurnMarker(chatUUID: chat, storeDevice: db.device, storeInode: db.inode,
+            userPK: 10, assistantPK: 11, registeredAt: Double(start + 5), kind: .stopUnconfirmed,
+            baselineValid: true, turnStartedAt: Double(start))
+        XCTAssertEqual(SessionStore(directory: fixture.dir, environment: [:]).upsert(row), .written)
+        let store = SessionStore(directory: fixture.dir, environment: [:])
+        let driver = LiveGeminiAXDriver(keystore: fixture.keystore, chatStore: fixture.store, sessions: store)
+        guard let fresh = try store.getFresh("s") else { XCTFail("missing row"); return }
+        TurnIsolationCoordinator.tryClearUnsettledIfTerminal(driver: driver, sessions: store,
+            sessionId: "s", record: fresh, fallback: nil, clearFallback: { _ in XCTFail("wrong user") })
+        XCTAssertEqual(store.get("s")?.unsettledTurn, row.unsettledTurn)
+    }
+
+    func testStopTurnStateRejectsWrongPairTerminal() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let chat = "c_stop_pair"
+        let turnStart: UInt64 = 1_797_757_000
+        try fixture.insertUser(
+            pk: 10,
+            chatUUID: chat,
+            index: 1,
+            messageUUID: "r_base",
+            text: "base",
+            timestamp: turnStart - 100
+        )
+        try fixture.insertAssistant(
+            pk: 11,
+            opt: 1,
+            chatUUID: chat,
+            index: 2,
+            text: "base reply",
+            messageUUID: "rc_base",
+            completenessState: .complete,
+            timestamp: turnStart - 100,
+            turnPairUserUUID: "r_base"
+        )
+        try fixture.insertUser(
+            pk: 20,
+            chatUUID: chat,
+            index: 3,
+            messageUUID: "r_fresh",
+            text: "new prompt",
+            timestamp: turnStart + 1
+        )
+        try fixture.insertAssistant(
+            pk: 21,
+            opt: 1,
+            chatUUID: chat,
+            index: 4,
+            text: "wrong pair",
+            messageUUID: "rc_wrong_pair",
+            completenessState: .complete,
+            timestamp: turnStart + 2,
+            turnPairUserUUID: "r_some_other_turn"
+        )
+        let baseline = StopTurnBaseline(
+            userPK: 10,
+            assistantPK: 11,
+            turnStartedAt: TimeInterval(turnStart)
+        )
+        XCTAssertEqual(
+            StopConversationCoordinator.turnState(
+                chatUUID: chat,
+                chatStore: fixture.store,
+                decryptor: fixture.decryptor,
+                baseline: baseline
+            ),
+            .unknown
+        )
+        XCTAssertFalse(StopConversationCoordinator.shouldSkipAXStop(
+            chatUUID: chat,
+            chatStore: fixture.store,
+            decryptor: fixture.decryptor,
+            baseline: baseline
+        ))
+        try fixture.insertAssistant(pk: 22, opt: 1, chatUUID: chat, index: 5,
+            text: "late history", messageUUID: "rc_old", completenessState: .complete,
+            timestamp: turnStart - 3600)
+        XCTAssertEqual(StopConversationCoordinator.turnState(chatUUID: chat, chatStore: fixture.store,
+            decryptor: fixture.decryptor, baseline: baseline), .unknown)
+        try fixture.insertAssistant(pk: 23, opt: 1, chatUUID: chat, index: 6,
+            text: "confirmed", messageUUID: "rc_right", completenessState: .complete,
+            timestamp: turnStart + 3, turnPairUserUUID: "r_fresh")
+        XCTAssertEqual(StopConversationCoordinator.turnState(chatUUID: chat, chatStore: fixture.store,
+            decryptor: fixture.decryptor, baseline: baseline), .terminal)
+    }
+
+    func testPinnedStoreIdentityMismatchOnRead() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try fixture.insertAssistant(
+            pk: 91,
+            opt: 1,
+            chatUUID: "c_pin",
+            index: 1,
+            text: "first-store"
+        )
+        let (_, first) = try fixture.store.verifiedSnapshot { _ in () }
+        let pin = TurnStoreReadPin(
+            generation: first.generation,
+            device: first.device,
+            inode: first.inode
+        )
+        let replacementPath = fixture.dir.appendingPathComponent("replacement-pin.store").path
+        try createEmptyStore(at: replacementPath)
+        try fixture.execOn(path: replacementPath, """
+        INSERT INTO ZCHATINFOSTOREDMODEL (ZCHATUUID, ZROBINCONVERSATIONID) VALUES ('c_pin', '');
+        """)
+        let blob = try fixture.encryptBlob(text: "swapped-store", chatUUID: "c_pin", pk: 91)
+        try fixture.execOn(path: replacementPath, """
+        INSERT INTO ZCHATMESSAGESTOREDMODEL
+          (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
+        VALUES (91, 1, 'c_pin', 0, 1, \(blob.count), 'm91', 0, \(hexLiteral(blob)));
+        """)
+        XCTAssertEqual(rename(replacementPath, fixture.path), 0)
+        let result = fixture.decryptor.readLatestReply(
+            chatUUID: "c_pin",
+            afterIndex: nil,
+            excludingPK: nil,
+            expectedStorePath: first.path,
+            expectedStorePin: pin
+        )
+        guard case .hardFailure(let reason) = result else {
+            TestLog.fail("expected identity mismatch, got \(result)")
+            return
+        }
+        XCTAssertEqual(reason, TurnDBDiagnostics.storeIdentityMismatch)
     }
 
     func testMismatchedPairUUIDAndStaleTimestampRejected() throws {

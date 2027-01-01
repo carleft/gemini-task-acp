@@ -739,6 +739,8 @@ When Gemini cannot continue an agent turn, the transcript shows a card on the la
 
 Automation matches **only** `AXButton` nodes with identifier `chat.failedTurnErrorView` and label `Try again` / `重试` (never `Go back` / `返回`). Positional button matching is forbidden.
 
+**P0.6 send contract:** `writeAndSend` performs at most one `AXPress` on `send_button` per submit (re-locate the button once immediately beforehand; no second press on `cannotComplete` / failure). The bridge never auto-clicks `Try again` / `重试` to recover an unconfirmed send; unconfirmed delivery surfaces `MAYBE_SENT` instead. `readSelectedSidebarChatUUIDForAction` (send/focus) locates the unique `AXOutline` under a sidebar `AXScrollArea` and combines button, value and parent selection for each row. The selected Agent surface button outside the outline does not participate. An empty, fully scanned sidebar can indicate a blank task. Missing containers, failed reads, truncated scans and multiple selections prevent the action. Expansion is retained through verification. Ordinary observation and new-task transition waits keep the early-return `readSelectedSidebarChatUUID` path. New Chat uses the toolbar button when present (no menu fallback after a toolbar press attempt).
+
 #### Unverified binary string candidates (`1.159.5`)
 
 | AXIdentifier | Notes |

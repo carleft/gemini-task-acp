@@ -6,6 +6,28 @@ struct StopTurnBaseline: Equatable {
     var userPK: Int64
     var assistantPK: Int64
     var valid: Bool = true
+    var generation: UInt64? = nil
+    var storePath: String? = nil
+    var storeDevice: UInt64 = 0
+    var storeInode: UInt64 = 0
+    /// Unix epoch seconds pinned when the prompt was armed (R2 backfill / pairing guards).
+    var turnStartedAt: TimeInterval? = nil
+    /// Marker registration epoch when replaying unsettled clearance without a pinned send clock.
+    var registeredAt: TimeInterval? = nil
+
+    var strictLegacyWithoutSendClock: Bool {
+        turnStartedAt == nil
+    }
+
+    func effectiveTurnStartedAt() -> TimeInterval? {
+        turnStartedAt ?? registeredAt
+    }
+}
+
+struct StopTurnExecutionResult: Equatable {
+    var evidence: StopTurnEvidence
+    /// Legacy `stopConversation` success: terminal confirmed or safe skip (already ended).
+    var legacySuccess: Bool
 }
 
 enum StopConversationCoordinator {
@@ -47,7 +69,7 @@ enum StopConversationCoordinator {
         guard case .decrypted(let snapshot) = latestAssistantResult else {
             return false
         }
-        guard snapshot.pk == assistant.pk else { return false }
+        guard snapshot.pk == assistant.pk, snapshot.opt == assistant.opt, !snapshot.controlPlaneTruncated else { return false }
         let terminalSignal = snapshot.completionSignal == .complete
             || snapshot.completionSignal == .stopped
             || snapshot.wasStopped
@@ -63,21 +85,121 @@ enum StopConversationCoordinator {
         decryptor: ChatMessageDecryptor,
         baseline: StopTurnBaseline? = nil
     ) -> Bool {
-        guard !chatUUID.isEmpty else { return false }
-        guard let pair = try? chatStore.withReader({ reader -> (assistant: AssistantMessageMeta?, user: MessageMeta?) in
-            let assistant = try reader.latestAssistantMeta(chatUUID: chatUUID)
-            let user = try reader.latestUserMeta(chatUUID: chatUUID)
-            return (assistant, user)
-        }) else {
-            return false
+        turnState(chatUUID: chatUUID, chatStore: chatStore, decryptor: decryptor, baseline: baseline) == .terminal
+    }
+
+    enum TurnState { case unknown, active, terminal }
+
+    static func uniqueUser(_ rows: [MessageMeta], baseline: StopTurnBaseline) -> Bool {
+        guard baseline.valid, let user = rows.last, user.pk > baseline.userPK else { return false }
+        // Message indices include assistant rows. Compare the predecessor, not index + 1.
+        return baseline.userPK == 0 ? rows.count == 1 :
+            rows.count == 2 && rows.first?.pk == baseline.userPK
+    }
+
+    /// Fails closed when a newer user row exists but filtered queries cannot verify it (null/empty ciphertext).
+    static func userProgressIsVerifiable(
+        reader: ChatStoreReader,
+        chatUUID: String,
+        baseline: StopTurnBaseline
+    ) throws -> Bool {
+        guard baseline.valid else { return false }
+        let raw = try reader.rawUserPKs(chatUUID: chatUUID, afterPK: baseline.userPK)
+        guard raw.count == 1, let filtered = try reader.latestUserMeta(chatUUID: chatUUID) else { return false }
+        return raw.first == filtered.pk
+    }
+
+    static func matchesPinnedStore(
+        baseline: StopTurnBaseline?,
+        generation: UInt64,
+        path: String,
+        device: UInt64,
+        inode: UInt64
+    ) -> Bool {
+        guard let baseline else { return true }
+        if let pinnedGen = baseline.generation, pinnedGen != generation { return false }
+        if let pinnedPath = baseline.storePath, !pinnedPath.isEmpty, pinnedPath != path { return false }
+        if baseline.storeDevice != 0 || baseline.storeInode != 0 {
+            guard baseline.storeDevice == device, baseline.storeInode == inode else { return false }
         }
-        guard let assistant = pair.assistant else { return false }
-        let result = decryptor.readLatestAssistantSnapshot(chatUUID: chatUUID)
-        return isDBTerminal(
-            latestUserMeta: pair.user,
-            latestAssistantMeta: assistant,
-            latestAssistantResult: result,
-            baseline: baseline
+        return true
+    }
+
+    static func turnState(chatUUID: String, chatStore: PersistentChatStore,
+                          decryptor: ChatMessageDecryptor, baseline: StopTurnBaseline?) -> TurnState {
+        guard !chatUUID.isEmpty else { return .unknown }
+        typealias Pair = (assistant: AssistantMessageMeta?, user: MessageMeta?)
+        func read() throws -> (value: Pair, generation: UInt64, path: String, device: UInt64, inode: UInt64)? {
+            try chatStore.withReaderWithGeneration(expectedPath: baseline?.storePath) { reader in
+                try reader.withReadSnapshot {
+                    if let baseline {
+                        let rows = try reader.userRowsMeta(chatUUID: chatUUID, afterIndex: nil, limit: 2)
+                        guard uniqueUser(rows, baseline: baseline) else { throw BindingError.ambiguous }
+                        guard try userProgressIsVerifiable(reader: reader, chatUUID: chatUUID, baseline: baseline) else {
+                            throw BindingError.ambiguous
+                        }
+                    }
+                    return (try reader.latestAssistantMeta(chatUUID: chatUUID), try reader.latestUserMeta(chatUUID: chatUUID))
+                }
+            }
+        }
+        guard let pair = try? read(),
+              matchesPinnedStore(
+                baseline: baseline,
+                generation: pair.generation,
+                path: pair.path,
+                device: pair.device,
+                inode: pair.inode
+              ) else { return .unknown }
+        guard let user = pair.value.user else { return .unknown }
+        let turnStarted = baseline?.effectiveTurnStartedAt()
+        let strictBackfill = baseline?.strictLegacyWithoutSendClock == true
+        let storePin = baseline.map {
+            TurnStoreReadPin(generation: $0.generation, device: $0.storeDevice, inode: $0.storeInode)
+        }
+        let result = decryptor.readLatestReply(
+            chatUUID: chatUUID,
+            afterIndex: nil,
+            excludingPK: baseline?.assistantPK,
+            afterUserIndex: nil,
+            excludingUserPK: baseline?.userPK,
+            requireNewUserRow: baseline != nil,
+            turnStartedAt: turnStarted,
+            strictBackfillWithoutTurnClock: strictBackfill,
+            expectedStorePath: pair.path,
+            expectedStorePin: storePin,
+            requiredUser: user
+        )
+        guard let fresh = try? read(), fresh.generation == pair.generation,
+              fresh.value.user == user, fresh.value.assistant == pair.value.assistant else { return .unknown }
+        if pair.value.assistant == nil || (pair.value.assistant?.pk ?? 0) <= (baseline?.assistantPK ?? 0) {
+            guard case .noNewRow(userRowConfirmed: true) = result else { return .unknown }
+            return .active
+        }
+        guard let assistant = pair.value.assistant, assistant.pk > user.pk,
+              assistant.messageIndex >= user.messageIndex,
+              case .decrypted(let snapshot) = result, snapshot.pk == assistant.pk,
+              snapshot.opt == assistant.opt, !snapshot.controlPlaneTruncated else { return .unknown }
+        return isDBTerminal(latestUserMeta: user, latestAssistantMeta: assistant,
+                            latestAssistantResult: result, baseline: baseline) ? .terminal : .active
+    }
+
+    /// True when the store shows a user row for this turn (after pre-submit baseline).
+    static func hasEligibleUserRow(latestUser: MessageMeta?, baseline: StopTurnBaseline?) -> Bool {
+        guard let user = latestUser else { return false }
+        guard let baseline, baseline.valid else { return false }
+        return user.pk > baseline.userPK
+    }
+
+    static func evidence(
+        for terminal: Bool,
+        outcome: StopConversationOutcome,
+        axPressed: Bool
+    ) -> StopTurnEvidence {
+        StopTurnEvidence(
+            outcome: outcome,
+            stopConfirmed: terminal,
+            axPressed: axPressed
         )
     }
 
@@ -90,5 +212,63 @@ enum StopConversationCoordinator {
             return true
         }
         return performAXStop()
+    }
+
+    /// Full stop path: optional pre-terminal skip, AX press, then bounded read-only DB confirmation.
+    static func stopTurn(
+        chatUUID: String,
+        preflight: () -> StopTurnEvidence?,
+        performAXStop: () -> Bool,
+        confirmAfterAX: () -> Bool,
+        postTerminalCheck: () -> Bool
+    ) -> StopTurnExecutionResult {
+        if let early = preflight() {
+            return StopTurnExecutionResult(evidence: early, legacySuccess: early.stopConfirmed)
+        }
+        let axPressed = performAXStop()
+        if !axPressed {
+            let evidence = evidence(for: false, outcome: .axPressFailed, axPressed: false)
+            return StopTurnExecutionResult(evidence: evidence, legacySuccess: false)
+        }
+        let confirmed = confirmAfterAX()
+        if confirmed {
+            let evidence = evidence(for: true, outcome: .confirmedTerminal, axPressed: true)
+            return StopTurnExecutionResult(evidence: evidence, legacySuccess: true)
+        }
+        if postTerminalCheck() {
+            let evidence = evidence(for: true, outcome: .skippedAlreadyTerminal, axPressed: true)
+            return StopTurnExecutionResult(evidence: evidence, legacySuccess: true)
+        }
+        let evidence = evidence(for: false, outcome: .axPressedUnconfirmed, axPressed: true)
+        return StopTurnExecutionResult(evidence: evidence, legacySuccess: false)
+    }
+
+    /// Polls read-only DB until `shouldSkipAXStop` or budget elapses.
+    static func waitForDBTerminalConfirmation(
+        chatUUID: String,
+        chatStore: PersistentChatStore,
+        decryptor: ChatMessageDecryptor,
+        baseline: StopTurnBaseline?,
+        timeout: TimeInterval,
+        interval: TimeInterval = 0.025
+    ) -> Bool {
+        let deadline = Date().timeIntervalSince1970 + timeout
+        while Date().timeIntervalSince1970 < deadline {
+            if shouldSkipAXStop(
+                chatUUID: chatUUID,
+                chatStore: chatStore,
+                decryptor: decryptor,
+                baseline: baseline
+            ) {
+                return true
+            }
+            Thread.sleep(forTimeInterval: interval)
+        }
+        return shouldSkipAXStop(
+            chatUUID: chatUUID,
+            chatStore: chatStore,
+            decryptor: decryptor,
+            baseline: baseline
+        )
     }
 }

@@ -724,7 +724,9 @@ final class BridgeLogTests {
         XCTAssertEqual(errData?["maybeSent"] as? Bool, true)
         XCTAssertEqual(driver.submitCount, 1)
         XCTAssertEqual(store.get("sess_maybe")?.chatUUID, "")
-        try waitUntilSessionTurnLeaseFree(directory: store.directory, sessionId: "sess_maybe", timeout: 5)
+        guard case .busy = SessionTurnLease.tryAcquire(directory: store.directory, sessionId: "sess_maybe") else {
+            XCTFail("memory-only isolation must hold lease"); return
+        }
 
         try restoreBrokenSessionsJSON(store: store, record: baseRecord)
         driver.breakPersistenceOnSubmit = false
@@ -777,33 +779,19 @@ final class BridgeLogTests {
         XCTAssertNotNil(close2)
         XCTAssertNil(close2?["error"])
 
-        let host = TrackingTurnHost()
-        let turnLog = TurnLog()
-        let coordinator = TurnSubmissionCoordinator(
-            driver: driver,
-            sessions: store,
-            turnLog: turnLog,
-            recorder: TurnTraceRecorder(turnLog: turnLog)
-        )
+        try waitUntilSessionTurnLeaseFree(directory: store.directory, sessionId: "sess_maybe", timeout: 5)
+        XCTAssertNotNil(store.get("sess_maybe")?.unsettledTurn)
+        driver.lateTerminal = true
+        server.handle(["id": 12, "method": "session/prompt",
+                       "params": ["sessionId": "sess_maybe", "prompt": [["type": "text", "text": "reuse-uuid"]]]])
+        let resumed = transport.waitForResponse(id: 12, timeout: 5)
+        XCTAssertNotNil(resumed?["result"])
+        XCTAssertNil(store.get("sess_maybe")?.unsettledTurn)
         guard let recovered = store.get("sess_maybe") else {
             XCTFail("expected session after close recovery")
             return
         }
-        let followUp = coordinator.submit(
-            host: host,
-            record: recovered,
-            text: "reuse-uuid",
-            control: TurnControl(),
-            adapter: GenericClientAdapter(),
-            attachments: [],
-            unhandledPromptBlocks: [],
-            environment: [:]
-        )
-        guard case .submitted(let submitted) = followUp else {
-            XCTFail("expected submit after close recovery, got \(followUp)")
-            return
-        }
-        XCTAssertEqual(submitted.chatUUID, driver.boundChatUUID)
+        XCTAssertEqual(recovered.chatUUID, driver.boundChatUUID)
         XCTAssertEqual(driver.submitCount, 2)
         XCTAssertEqual(driver.submittedExistingUUIDs.last, driver.boundChatUUID)
     }
@@ -885,6 +873,10 @@ private final class MaybeSentFullServerDriver: AgentDriver {
     let boundChatUUID = "chat-bound-after-send"
     var submitCount = 0
     var submittedExistingUUIDs: [String] = []
+    var lateTerminal = false
+    func confirmUnsettledTurnTerminal(chatUUID: String, marker: UnsettledTurnMarker) -> Bool {
+        lateTerminal && chatUUID == boundChatUUID && marker.chatUUID == boundChatUUID
+    }
     var breakPersistenceOnSubmit = true
     private var observationCalls = 0
 
@@ -920,10 +912,10 @@ private final class MaybeSentFullServerDriver: AgentDriver {
     }
     func observation(chatUUID: String) -> TurnObservation {
         observationCalls += 1
-        let text = "ok-\(observationCalls)"
+        let text = "ok"
         return TurnObservation(
             markdown: text,
-            stopVisible: true,
+            stopVisible: false,
             byteSize: text.utf8.count,
             replyFromDB: true,
             dbCompletion: .complete

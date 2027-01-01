@@ -87,6 +87,14 @@ protocol AgentDriver: AnyObject {
     func lastSubmitDiagnostics() -> SubmitDiagnostics?
     /// Metadata-only control-plane snapshot from the most recent submit failure path.
     func lastSubmitTimeoutSnapshot() -> SubmitTimeoutSnapshot?
+    /// Stop confirmation evidence from the most recent `stopConversation` call.
+    func lastStopEvidence() -> StopTurnEvidence?
+    /// DB user/assistant cursors after the latest submit on `chatUUID` (for unsettled-turn clearance).
+    func unsettledTurnBaseline(chatUUID: String) -> StopTurnBaseline?
+    /// Pinned ChatInfo2 store identity for isolation metadata.
+    func storeIdentity(forChatUUID: String) -> (UInt64, UInt64)?
+    /// Read-only: DB shows the turn described by `marker` reached a confirmed terminal state.
+    func confirmUnsettledTurnTerminal(chatUUID: String, marker: UnsettledTurnMarker) -> Bool
     /// Timeout-only read-only AX + DB snapshot for `no-user-row-timeout` diagnostics.
     func probeNoUserRowTimeoutState(chatUUID: String, shouldCancel: (() -> Bool)?) -> NoUserRowTimeoutSnapshot?
     /// Reports interactive Keychain access phases so the ACP client can tell the user why a turn is waiting.
@@ -97,6 +105,26 @@ extension AgentDriver {
     // Synthetic drivers have no foreground selection. The live driver checks AX under lock.
     func stopSelectedConversation(chatUUID: String) -> Bool {
         stopConversation(chatUUID: chatUUID)
+    }
+
+    func lastStopEvidence() -> StopTurnEvidence? {
+        nil
+    }
+
+    func unsettledTurnBaseline(chatUUID: String) -> StopTurnBaseline? {
+        _ = chatUUID
+        return nil
+    }
+
+    func storeIdentity(forChatUUID chatUUID: String) -> (UInt64, UInt64)? {
+        _ = chatUUID
+        return nil
+    }
+
+    func confirmUnsettledTurnTerminal(chatUUID: String, marker: UnsettledTurnMarker) -> Bool {
+        _ = chatUUID
+        _ = marker
+        return false
     }
 
     func geminiVersionInfo() -> GeminiAppVersionInfo? {

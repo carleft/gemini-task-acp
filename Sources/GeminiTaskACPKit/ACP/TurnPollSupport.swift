@@ -20,12 +20,13 @@ struct TurnErrorGraceTracker {
         let since = errorSince ?? now
         if errorSince == nil { errorSince = since }
         let diag = diagnostic ?? ""
-        let bypassErrorGrace = diag == "no-user-row-timeout"
+        let unsafeToStop = diag == "no-user-row-timeout" || diag == TurnDBDiagnostics.storeIdentityMismatch
+        let bypassErrorGrace = unsafeToStop
             || diag == "no-assistant-row-timeout"
             || diag == "transient-timeout"
             || diag == "hard-failure"
         let shouldFail = bypassErrorGrace || now - since >= graceInterval
-        return (shouldFail: shouldFail, shouldStopConversation: diag != "no-user-row-timeout")
+        return (shouldFail: shouldFail, shouldStopConversation: !unsafeToStop)
     }
 }
 

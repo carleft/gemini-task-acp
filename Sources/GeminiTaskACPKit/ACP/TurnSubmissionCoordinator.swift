@@ -56,6 +56,17 @@ struct TurnSubmissionCoordinator {
             let locale = L10n.resolve(environment: environment)
             return .finished(.failure(L10n.acpTurnFailed(locale: locale)))
         }
+        switch host.verifyTurnIsolationAdmission(record: stored) {
+        case .allowed:
+            break
+        case .blockedUnsettled:
+            return .finished(.failure(
+                L10n.acpTurnFailed(locale: L10n.resolve(environment: environment)),
+                data: ["code": "UNSETTLED_TURN", "stopConfirmed": false]
+            ))
+        case .groupLeaseBusy:
+            return .finished(.failure(L10n.acpTurnAlreadyInProgress(locale: L10n.resolve(environment: environment))))
+        }
         let firstTurn = stored.chatUUID.isEmpty
         let selected = adapter ?? host.currentAdapter()
         let scratchFirstTurn = firstTurn && selected.isFolderlessSession(
@@ -111,6 +122,18 @@ struct TurnSubmissionCoordinator {
                   current.chatUUID == stored.chatUUID else {
                 return .finished(.failure(L10n.acpTurnFailed(locale: L10n.resolve(environment: environment))))
             }
+            stored = current
+            switch host.verifyTurnIsolationAdmission(record: stored) {
+            case .allowed:
+                break
+            case .blockedUnsettled:
+                return .finished(.failure(
+                    L10n.acpTurnFailed(locale: L10n.resolve(environment: environment)),
+                    data: ["code": "UNSETTLED_TURN", "stopConfirmed": false]
+                ))
+            case .groupLeaseBusy:
+                return .finished(.failure(L10n.acpTurnAlreadyInProgress(locale: L10n.resolve(environment: environment))))
+            }
             chatUUID = try driver.submit(
                 existingChatUUID: stored.chatUUID,
                 mountDir: scratchFirstTurn ? "" : (firstTurn ? (stored.mountDir ?? "") : ""),
@@ -146,7 +169,10 @@ struct TurnSubmissionCoordinator {
         } catch {
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
             let driverError = error as? DriverError
-            if driverError?.kind == .axLockCancelled || control.isCancelled() {
+            // Cancellation cannot undo an attempted send. Preserve the no-retry signal.
+            let isMaybeSent = driverError?.maybeSent == true
+            let cancelled = driverError?.kind == .axLockCancelled || control.isCancelled()
+            if cancelled && !isMaybeSent {
                 turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=0 cancelled=1")
                 trace.begin(
                     sessionId: stored.sessionId,
@@ -178,8 +204,7 @@ struct TurnSubmissionCoordinator {
                 )
                 return .finished(.stop("cancelled"))
             }
-            let isMaybeSent = driverError?.maybeSent == true
-            let isUnavailableModel = driverError?.unavailableModel == true
+            let isUnavailableModel = !isMaybeSent && driverError?.unavailableModel == true
             if isUnavailableModel, let consumed = consumedRequestedModel {
                 let now = Date().timeIntervalSince1970
                 let resetResult = sessions.mutate(stored.sessionId, requireActive: true) { record in
@@ -199,10 +224,12 @@ struct TurnSubmissionCoordinator {
             }
             let maybeSent = isMaybeSent ? 1 : 0
             let errorData: [String: Any]?
-            if case .failedTurnError(let retried) = driverError?.kind {
+            if isMaybeSent {
+                var data: [String: Any] = ["code": "MAYBE_SENT", "maybeSent": true]
+                if cancelled { data["cancelled"] = true }
+                errorData = data
+            } else if case .failedTurnError(let retried) = driverError?.kind {
                 errorData = ["code": "GEMINI_FAILED_TURN", "maybeSent": false, "retried": retried]
-            } else if isMaybeSent {
-                errorData = ["code": "MAYBE_SENT", "maybeSent": true]
             } else if isUnavailableModel {
                 errorData = ["code": "MODEL_UNAVAILABLE"]
             } else {
@@ -245,8 +272,13 @@ struct TurnSubmissionCoordinator {
             }
             let locale = L10n.resolve(environment: environment)
             let annotator = TurnFailureAnnotator(driver: driver, turnLog: turnLog)
+            var message = L10n.Errors.render(error, locale: locale)
+            if isMaybeSent && !message.contains("MAYBE_SENT") {
+                let warning = L10n.Errors.renderKind(.maybeSent, locale: locale)
+                message = driverError?.kind == .maybeSent ? warning + " " + message : warning
+            }
             let outcome = annotator.annotate(
-                message: L10n.Errors.render(error, locale: locale),
+                message: message,
                 errorData: errorData,
                 plausible: GeminiRuntimeDriftHint.isDriftPlausible(error: error),
                 reason: "send_prompt",
@@ -289,8 +321,13 @@ struct TurnSubmissionCoordinator {
             let persistedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
             let now = Date().timeIntervalSince1970
             defer {
-                if !persistedChatUUID.isEmpty && control.claimStopConversation() {
-                    _ = driver.stopConversation(chatUUID: persistedChatUUID)
+                if !persistedChatUUID.isEmpty {
+                    _ = TurnStopCoordinator.stopIfNeeded(
+                        driver: driver,
+                        chatUUID: persistedChatUUID,
+                        control: control,
+                        selectedOnly: false
+                    )
                 }
             }
             if let persistError = Self.persistBindingAfterSend(

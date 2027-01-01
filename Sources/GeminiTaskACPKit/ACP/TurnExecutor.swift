@@ -4,6 +4,7 @@ final class TurnControl {
     private let lock = NSLock()
     private var cancelled = false
     private var stopClaimed = false
+    private var recordedStopEvidence: StopTurnEvidence?
     private var cancelHandlers: [UUID: () -> Void] = [:]
 
     /// Claims the single AX `stopConversation` call for this turn so concurrent `cancel(_:)`
@@ -14,6 +15,18 @@ final class TurnControl {
         if stopClaimed { return false }
         stopClaimed = true
         return true
+    }
+
+    func recordStopEvidence(_ evidence: StopTurnEvidence) {
+        lock.lock()
+        recordedStopEvidence = evidence
+        lock.unlock()
+    }
+
+    func lastStopEvidence() -> StopTurnEvidence? {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedStopEvidence
     }
 
     @discardableResult
@@ -60,6 +73,18 @@ protocol TurnExecutionHost: AnyObject {
     func beginTurnLifecycle(sessionId: String)
     func recordTurnChatUUID(sessionId: String, chatUUID: String)
     func completeTurnLifecycle(sessionId: String) -> (shouldRelease: Bool, trackedChatUUID: String)
+    func unsettledTurnFallbackMarkers() -> [String: UnsettledTurnMarker]
+    func verifyTurnIsolationAdmission(record: SessionRecord) -> TurnIsolationAdmission
+    func refreshUnsettledTurnClearance(sessionId: String, record: SessionRecord)
+}
+
+extension TurnExecutionHost {
+    func unsettledTurnFallbackMarkers() -> [String: UnsettledTurnMarker] { [:] }
+    func verifyTurnIsolationAdmission(record: SessionRecord) -> TurnIsolationAdmission { .allowed }
+    func refreshUnsettledTurnClearance(sessionId: String, record: SessionRecord) {
+        _ = sessionId
+        _ = record
+    }
 }
 
 final class TurnExecutor {
@@ -147,6 +172,31 @@ final class TurnExecutor {
         case cancelled
     }
 
+    private static func hasTerminalReply(_ sample: TurnObservation) -> Bool {
+        sample.replyFromDB && sample.origin == .assistant && !sample.blocksFinish
+            && sample.approval == nil && !sample.waitingForInput && !sample.hasToolConsentBlock
+            && (sample.dbCompletion == .complete || sample.dbCompletion == .stopped)
+    }
+
+    /// A missing or unverified approval target does not justify another UI action.
+    private func recordUnsettledPermissionStopIfNeeded(sample: TurnObservation, control: TurnControl) {
+        if !Self.hasTerminalReply(sample) && control.lastStopEvidence() == nil {
+            control.recordStopEvidence(.notAttempted)
+        }
+    }
+
+    private static func permissionFailureIsolationData(
+        sample: TurnObservation,
+        evidence: StopTurnEvidence?
+    ) -> [String: Any]? {
+        guard !hasTerminalReply(sample) else { return nil }
+        if let evidence, evidence.stopConfirmed { return nil }
+        if let merged = TurnIsolationCoordinator.attachStopUnconfirmedData(to: nil, evidence: evidence) {
+            return merged
+        }
+        return ["code": "STOP_UNCONFIRMED", "stopConfirmed": false]
+    }
+
     func runTurn(
         host: TurnExecutionHost,
         record: SessionRecord,
@@ -172,6 +222,15 @@ final class TurnExecutor {
         if control.isCancelled() { return .stop("cancelled") }
         let environment = runtimeEnvironment
         let locale = L10n.resolve(environment: environment)
+        host.refreshUnsettledTurnClearance(sessionId: record.sessionId, record: record)
+        switch host.verifyTurnIsolationAdmission(record: record) {
+        case .allowed:
+            break
+        case .blockedUnsettled:
+            return .failure(L10n.acpTurnFailed(locale: locale), data: ["code": "UNSETTLED_TURN", "stopConfirmed": false])
+        case .groupLeaseBusy:
+            return .failure(L10n.acpTurnAlreadyInProgress(locale: locale))
+        }
         let submitted: SubmittedTurn
         switch submissionCoordinator.submit(
             host: host,
@@ -253,8 +312,14 @@ final class TurnExecutor {
             preProbeWaitMs: Int? = nil
         ) -> TurnOutcome {
             if shouldStop {
-                _ = driver.stopSelectedConversation(chatUUID: chatUUID)
+                _ = TurnStopCoordinator.stopIfNeeded(
+                    driver: driver,
+                    chatUUID: chatUUID,
+                    control: control,
+                    selectedOnly: true
+                )
             }
+            if !shouldStop && control.lastStopEvidence() == nil { control.recordStopEvidence(.notAttempted) }
             if sample.dbDiagnostic == "no-user-row-timeout" {
                 let timeoutSec = DBTurnCoordinator.resolvedNoUserRowTimeout(environment: environment)
                 let waitAnchor = noUserRowWaitStartedAt ?? turnLoopStartedAt
@@ -467,9 +532,12 @@ final class TurnExecutor {
                         )
                     },
                     finishPermissionCancel: {
-                        if control.claimStopConversation() {
-                            _ = driver.stopConversation(chatUUID: chatUUID)
-                        }
+                        _ = TurnStopCoordinator.stopIfNeeded(
+                            driver: driver,
+                            chatUUID: chatUUID,
+                            control: control,
+                            selectedOnly: false
+                        )
                         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=permission")
                         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "permission")
                         dispatch(
@@ -526,12 +594,21 @@ final class TurnExecutor {
                         )
                         if convergence.hasObservedNewReply {
                             let stopRequested = sample.stopVisible && !convergence.fastSettled
-                            let stopResultToken: String
-                            if stopRequested {
-                                stopResultToken = driver.stopSelectedConversation(chatUUID: chatUUID) ? "1" : "0"
-                            } else {
-                                stopResultToken = "-"
+                            if !stopRequested && !Self.hasTerminalReply(sample) {
+                                control.recordStopEvidence(.notAttempted)
                             }
+                            if stopRequested {
+                                _ = TurnStopCoordinator.stopIfNeeded(
+                                    driver: driver,
+                                    chatUUID: chatUUID,
+                                    control: control,
+                                    selectedOnly: true
+                                )
+                            }
+                            let stopResultToken = TurnStopCoordinator.stopResultLogToken(
+                                control: control,
+                                requested: stopRequested
+                            )
                             turnLog.layer(
                                 "engine",
                                 turnId: turnId,
@@ -572,12 +649,21 @@ final class TurnExecutor {
                             )
                         }
                         let stopRequested = !convergence.fastSettled
-                        let stopResultToken: String
-                        if stopRequested {
-                            stopResultToken = driver.stopSelectedConversation(chatUUID: chatUUID) ? "1" : "0"
-                        } else {
-                            stopResultToken = "-"
+                        if !stopRequested && !Self.hasTerminalReply(sample) {
+                            control.recordStopEvidence(.notAttempted)
                         }
+                        if stopRequested {
+                            _ = TurnStopCoordinator.stopIfNeeded(
+                                driver: driver,
+                                chatUUID: chatUUID,
+                                control: control,
+                                selectedOnly: true
+                            )
+                        }
+                        let stopResultToken = TurnStopCoordinator.stopResultLogToken(
+                            control: control,
+                            requested: stopRequested
+                        )
                         turnLog.layer(
                             "engine",
                             turnId: turnId,
@@ -760,7 +846,12 @@ final class TurnExecutor {
                         )
                     },
                     finishEnded: { because in
-                        ended(
+                        if because == TurnEngine.unresolvedConsentBlockReason {
+                            recordUnsettledPermissionStopIfNeeded(sample: finalSample,
+                                control: control
+                            )
+                        }
+                        return ended(
                             &stored, because: because, sample: finalSample, engine: engine, trace: trace,
                             turnId: turnId, obsSeq: obsSeq, polls: polls, counters: counters
                         )
@@ -791,11 +882,15 @@ final class TurnExecutor {
         }
         if let deadline, Date() >= deadline { stall = nil }
         let skipStopForNoUserRow = stall == nil && inPendingUserRowPhase
+        if skipStopForNoUserRow { control.recordStopEvidence(.notAttempted) }
         let stopped = skipStopForNoUserRow
             ? false
-            : (!chatUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && control.claimStopConversation()
-                ? driver.stopSelectedConversation(chatUUID: chatUUID)
-                : false)
+            : TurnStopCoordinator.stopIfNeeded(
+                driver: driver,
+                chatUUID: chatUUID,
+                control: control,
+                selectedOnly: true
+            )
         let reason = stall == nil ? "timeout" : "post_assistant_stall"
         var fields = "because=\(reason)"
         if let stall {
@@ -818,10 +913,15 @@ final class TurnExecutor {
         trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: reason)
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: reason)
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: fields)
+        var timeoutData: [String: Any]? = stall == nil ? nil : ["reason": reason]
+        timeoutData = TurnIsolationCoordinator.attachStopUnconfirmedData(
+            to: timeoutData,
+            evidence: control.lastStopEvidence()
+        )
         let outcome = failureAnnotator.annotate(
             message: stall.map { L10n.acpPostAssistantStall(seconds: Self.timeoutLabel($0.window), locale: locale) }
                 ?? L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale),
-            errorData: stall == nil ? nil : ["reason": reason],
+            errorData: timeoutData,
             plausible: true,
             reason: reason,
             turnId: turnId,
@@ -948,9 +1048,12 @@ final class TurnExecutor {
         counters: inout TurnDispatchCounters,
         polls: Int
     ) -> TurnOutcome {
-        if control.claimStopConversation() {
-            _ = driver.stopConversation(chatUUID: chatUUID)
-        }
+        _ = TurnStopCoordinator.stopIfNeeded(
+            driver: driver,
+            chatUUID: chatUUID,
+            control: control,
+            selectedOnly: false
+        )
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=client")
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "client")
         dispatch(
@@ -966,6 +1069,23 @@ final class TurnExecutor {
             control: control,
             counters: &counters
         )
+        if let evidence = control.lastStopEvidence(), evidence.axPressed, !evidence.stopConfirmed {
+            let locale = L10n.resolve(environment: runtimeEnvironment)
+            let cancelData = TurnIsolationCoordinator.attachStopUnconfirmedData(to: nil, evidence: evidence)
+            recorder.logEnd(
+                trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "stop_unconfirmed",
+                sample: sample, engine: engine, polls: polls, counters: counters
+            )
+            return failureAnnotator.annotate(
+                message: L10n.acpTurnFailed(locale: locale),
+                errorData: cancelData,
+                plausible: false,
+                reason: "stop_unconfirmed",
+                turnId: turnId,
+                obsSeq: obsSeq,
+                locale: locale
+            )
+        }
         recorder.logEnd(
             trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "client",
             sample: sample, engine: engine, polls: polls, counters: counters
@@ -990,6 +1110,7 @@ final class TurnExecutor {
         polls: Int,
         locale: AppLocale
     ) -> TurnOutcome {
+        recordUnsettledPermissionStopIfNeeded(sample: sample, control: control)
         dispatch(
             output: engine.markFailed(reason: "permission-click"),
             presenter: presenter,
@@ -1007,8 +1128,13 @@ final class TurnExecutor {
         let plausible = GeminiRuntimeDriftHint.isDriftPlausible(kind: nil, invariantMessage: message)
             && GeminiRuntimeDriftHint.isDriftPlausiblePermissionClickReason(resolveReason)
         let renderedMessage = L10n.Errors.renderMessage(message, locale: locale)
+        let isolationData = Self.permissionFailureIsolationData(
+            sample: sample,
+            evidence: control.lastStopEvidence()
+        )
         let outcome = failureAnnotator.annotate(
             message: renderedMessage,
+            errorData: isolationData,
             plausible: plausible,
             reason: "permission_click",
             turnId: turnId,

@@ -97,6 +97,7 @@ enum GCChatsCommand {
 
     private enum Skip { case recent, untagged, protected }
     private static func skip(_ row: SessionRecord, _ options: GCChatsOptions, _ now: Double) -> Skip? {
+        if row.hasUnsettledTurn { return .protected }
         if options.drainPending {
             return row.pendingDeleteAt == nil || (row.conflictingIdentity && row.pendingDeleteAll != true) ? .protected : nil
         }

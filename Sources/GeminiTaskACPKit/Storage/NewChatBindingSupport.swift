@@ -88,17 +88,27 @@ enum NewChatBindingSupport {
             isEligibleMessageChat($0, before: before, prewarmedPlaceholderUUID: prewarmedPlaceholderUUID)
         }
         if !eligibleMessages.isEmpty {
-            if let prewarmedPlaceholderUUID, !prewarmedPlaceholderUUID.isEmpty,
-               eligibleMessages.contains(where: { $0.chatUUID == prewarmedPlaceholderUUID }) {
-                return prewarmedPlaceholderUUID
+            if let prewarmedPlaceholderUUID, !prewarmedPlaceholderUUID.isEmpty {
+                let targetRows = eligibleMessages.filter { $0.chatUUID == prewarmedPlaceholderUUID }
+                if targetRows.count > 1 { return nil }
+                if targetRows.count == 1 { return prewarmedPlaceholderUUID }
+                return nil
+            }
+            if eligibleMessages.filter({ $0.chatUUID == eligibleMessages[0].chatUUID }).count > 1,
+               Set(eligibleMessages.map(\.chatUUID)).count == 1 {
+                return nil
             }
             if let selectedSidebarUUID, !selectedSidebarUUID.isEmpty,
                eligibleMessages.contains(where: { $0.chatUUID == selectedSidebarUUID }) {
-                return selectedSidebarUUID
+                let forSelected = eligibleMessages.filter { $0.chatUUID == selectedSidebarUUID }
+                if forSelected.count == 1 { return selectedSidebarUUID }
+                return nil
             }
             let distinct = Set(eligibleMessages.map(\.chatUUID))
             if distinct.count == 1, let only = distinct.first {
-                return only
+                let rowsForOnly = eligibleMessages.filter { $0.chatUUID == only }
+                if rowsForOnly.count == 1 { return only }
+                return nil
             }
             return nil
         }
@@ -112,9 +122,11 @@ enum NewChatBindingSupport {
                 return allowPriority2WithoutMessages
             }
             if !ready.isEmpty {
-                if let prewarmedPlaceholderUUID, !prewarmedPlaceholderUUID.isEmpty,
-                   ready.contains(where: { $0.chatUUID == prewarmedPlaceholderUUID }) {
-                    return prewarmedPlaceholderUUID
+                if let prewarmedPlaceholderUUID, !prewarmedPlaceholderUUID.isEmpty {
+                    if ready.contains(where: { $0.chatUUID == prewarmedPlaceholderUUID }) {
+                        return prewarmedPlaceholderUUID
+                    }
+                    return nil
                 }
                 if let selectedSidebarUUID, !selectedSidebarUUID.isEmpty,
                    ready.contains(where: { $0.chatUUID == selectedSidebarUUID }) {
@@ -169,6 +181,27 @@ enum NewChatBindingSupport {
         messages.filter {
             isEligibleMessageChat($0, before: before, prewarmedPlaceholderUUID: prewarmedPlaceholderUUID)
         }
+    }
+
+    /// True only when there is exactly one eligible new user row, optionally pinned to `verifiedTargetUUID`.
+    static func hasUniqueEligibleNewUserRow(
+        _ messages: [NewUserMessageCandidate],
+        before: NewChatStoreSnapshot,
+        verifiedTargetUUID: String?,
+        prewarmedPlaceholderUUID: String?
+    ) -> Bool {
+        let pin = verifiedTargetUUID ?? prewarmedPlaceholderUUID
+        let eligible = eligibleNewUserMessages(
+            messages,
+            before: before,
+            prewarmedPlaceholderUUID: prewarmedPlaceholderUUID ?? verifiedTargetUUID
+        )
+        if let pin, !pin.isEmpty {
+            let forTarget = eligible.filter { $0.chatUUID == pin }
+            return forTarget.count == 1
+        }
+        guard eligible.count == 1 else { return false }
+        return true
     }
 
     static func requiresSelectedSidebarUUID(
