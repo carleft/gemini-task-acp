@@ -97,7 +97,7 @@ final class TurnTraceTests {
         try FileManager.default.createDirectory(at: traces, withIntermediateDirectories: true)
         chmod(traces.path, 0o755)
         for index in 0..<22 {
-            let name = String(format: "20200101-000000-%03d-old%05d.jsonl", index, index)
+            let name = String(format: "20200101-000000-%03d-%08x.jsonl", index, index + 0x1000)
             try "old\n".write(to: traces.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
         try "keep-me\n".write(to: traces.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
@@ -115,7 +115,8 @@ final class TurnTraceTests {
         let lastTrace = root.appendingPathComponent("last-trace.jsonl").path
         XCTAssertEqual(posixPermissions(lastTrace), 0o600)
         let archives = archiveNames(in: traces.path)
-        XCTAssertTrue(archives.count <= 20, "archive pruning must keep at most 20 jsonl files, got \(archives.count)")
+        XCTAssertEqual(archives.count, 20, "archive pruning must keep exactly 20 jsonl archives")
+        XCTAssertFalse(archives.contains(String(format: "20200101-000000-%03d-%08x.jsonl", 0, 0x1000)))
         XCTAssertTrue(FileManager.default.fileExists(atPath: traces.appendingPathComponent("notes.txt").path))
         if let newest = archives.last {
             XCTAssertEqual(posixPermissions(traces.appendingPathComponent(newest).path), 0o600)

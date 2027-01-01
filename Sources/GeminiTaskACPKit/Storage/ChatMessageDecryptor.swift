@@ -108,29 +108,34 @@ final class ChatMessageDecryptor {
                         // row already verified. Reject competing raw user rows (including rows
                         // whose ciphertext has not landed yet).
                         if let requiredUser {
-                            let rawPKs = try reader.rawUserPKs(chatUUID: chatUUID, afterPK: excludingUserPK ?? 0)
+                            let afterPK = excludingUserPK ?? 0
+                            let filtered = candidates.filter { $0.pk > afterPK }
+                            let rawPKs = try reader.rawUserPKs(chatUUID: chatUUID, afterPK: afterPK)
                             guard rawPKs.count == 1, rawPKs[0] == requiredUser.pk,
-                                  candidates.count == 1, candidates[0].pk == requiredUser.pk,
-                                  (requiredUser.messageUUID.isEmpty || candidates[0].messageUUID.isEmpty
-                                   || candidates[0].messageUUID == requiredUser.messageUUID) else {
+                                  filtered.count == 1, filtered[0].pk == requiredUser.pk,
+                                  filtered[0].messageUUID.isEmpty
+                                   || requiredUser.messageUUID.isEmpty
+                                   || filtered[0].messageUUID == requiredUser.messageUUID else {
                                 throw BindingError.ambiguous
                             }
-                            userMetas = [candidates[0]]
+                            userMetas = [filtered[0]]
                         } else if enforceUniqueNewUser {
-                            let rawPKs = try reader.rawUserPKs(chatUUID: chatUUID, afterPK: excludingUserPK ?? 0)
+                            let afterPK = excludingUserPK ?? 0
+                            let filtered = candidates.filter { $0.pk > afterPK }
+                            let rawPKs = try reader.rawUserPKs(chatUUID: chatUUID, afterPK: afterPK)
                             if rawPKs.isEmpty {
                                 return ReadBatch(userMetas: [], userRows: [:], assistantMetas: [], assistantRows: [:])
                             }
                             guard rawPKs.count == 1 else {
                                 throw BindingError.ambiguous
                             }
-                            if candidates.isEmpty {
+                            if filtered.isEmpty {
                                 return ReadBatch(userMetas: [], userRows: [:], assistantMetas: [], assistantRows: [:])
                             }
-                            guard candidates.count == 1, candidates[0].pk == rawPKs[0] else {
+                            guard filtered.count == 1, filtered[0].pk == rawPKs[0] else {
                                 throw BindingError.ambiguous
                             }
-                            userMetas = [candidates[0]]
+                            userMetas = [filtered[0]]
                         } else {
                             userMetas = candidates
                         }
@@ -228,18 +233,21 @@ final class ChatMessageDecryptor {
                     }
                     matchedUserMeta = meta
                     let candidateUUID = !decoded.messageUUID.isEmpty ? decoded.messageUUID : meta.messageUUID
-                    matchedUserUUID = candidateUUID.isEmpty ? nil : candidateUUID
+                    if let requiredUser, !requiredUser.messageUUID.isEmpty {
+                        if !candidateUUID.isEmpty, candidateUUID != requiredUser.messageUUID {
+                            return (.hardFailure(Self.ambiguousUserRowError), nil)
+                        }
+                        matchedUserUUID = requiredUser.messageUUID
+                    } else {
+                        matchedUserUUID = candidateUUID.isEmpty ? nil : candidateUUID
+                    }
                     break
                 }
                 guard let claimed = matchedUserMeta else {
                     return (.noNewRow(), nil)
                 }
-                if let requiredUser, !requiredUser.messageUUID.isEmpty,
-                   let matchedUserUUID, matchedUserUUID != requiredUser.messageUUID {
-                    return (.hardFailure(Self.ambiguousUserRowError), nil)
-                }
                 var updated = claimed
-                if updated.messageUUID.isEmpty, let matchedUserUUID {
+                if updated.messageUUID.isEmpty, let matchedUserUUID, !matchedUserUUID.isEmpty {
                     updated.messageUUID = matchedUserUUID
                 }
                 matchedUserMeta = updated

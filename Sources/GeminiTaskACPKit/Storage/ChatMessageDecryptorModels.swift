@@ -17,6 +17,8 @@ struct DBReplySnapshot: Equatable {
     var plainBytes: Int
     var thoughtText: String = ""
     var completionSignal: DBCompletionSignal = .unknown
+    /// Row-local completion before `DBReplySnapshotCombiner` evidence overrides.
+    var rawCompletionSignal: DBCompletionSignal = .unknown
     var completenessLabel: String = "unspecified"
     var segmentLabel: String = "unspecified"
     var wasStopped: Bool = false

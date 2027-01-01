@@ -350,8 +350,16 @@ enum ToolCardMatching {
         let normalized = GeminiUICatalog.stripUnicodeBidiFormatting(sheetText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return false }
         guard !isPlaceholderTarget(expected.target, kind: expected.kind) else { return false }
-        let parsed = ToolConfirmation.parseApproval(normalized)?.target
-        let sheetTarget = parsed ?? GeminiUICatalog.folderTarget(normalized)
+        let parsedApproval = ToolConfirmation.parseApproval(normalized)
+        let sheetTarget: String?
+        if let parsedApproval {
+            guard parsedApproval.kind == "folder" else { return false }
+            sheetTarget = parsedApproval.target
+        } else {
+            guard GeminiUICatalog.isFolderPrompt(normalized) else { return false }
+            guard let path = GeminiUICatalog.folderTarget(normalized), path.hasPrefix("/") else { return false }
+            sheetTarget = path
+        }
         guard let sheetTarget, !isPlaceholderTarget(sheetTarget, kind: "folder") else { return false }
         return targetsAreCompatible(
             requestTarget: sheetTarget,
@@ -402,7 +410,7 @@ enum ToolCardMatching {
             let normReq = normalizePathForComparison(requestTarget)
             let normExp = normalizePathForComparison(expectedTarget)
             guard !normReq.isEmpty, !normExp.isEmpty else { return false }
-            // Require exact normalized target equality (no basename-only match across different parents).
+            guard normReq.hasPrefix("/"), normExp.hasPrefix("/") else { return false }
             return normReq == normExp
         }
         if isCommandKind(expectedKind) || isCommandKind(requestKind) {
@@ -906,6 +914,7 @@ extension LiveGeminiAXDriver {
                     self.pressDecisionSheetImpl(
                         application: application,
                         originalWindow: window,
+                        chatUUID: chatUUID,
                         allow: allow,
                         expected: expected,
                         preClickDialogs: preClickDialogs,
@@ -926,6 +935,14 @@ extension LiveGeminiAXDriver {
                           axHasAncestor(button, matching: currentWin, maxHops: axDefaultAncestorMaxHops),
                           ToolCardMatching.matchPriority(button: snap, allow: allow, expected: expected) > 0 else {
                         return "button-changed-before-press"
+                    }
+                    if expected != nil {
+                        let rescan = scanCards(in: currentWin)
+                        guard rescan.hasCard else { return "card-not-found:rescan-before-press" }
+                        let matchedButton = allow ? rescan.allowButton : rescan.denyButton
+                        guard let matchedButton, axSame(matchedButton, button) else {
+                            return "button-changed-before-press"
+                        }
                     }
                     if let chatUUID, !chatUUID.isEmpty, let expected {
                         let obs = self.observationImpl(chatUUID: chatUUID)
@@ -987,6 +1004,7 @@ extension LiveGeminiAXDriver {
     private func pressDecisionSheetImpl(
         application: AXUIElement,
         originalWindow: AXUIElement?,
+        chatUUID: String? = nil,
         allow: Bool,
         expected: ApprovalRequest?,
         preClickDialogs: [AXUIElement],
@@ -999,6 +1017,10 @@ extension LiveGeminiAXDriver {
                 guard let originalWindow,
                       let currentMain = GeminiAX.mainWindow(in: application),
                       axSame(currentMain, originalWindow) else {
+                    return []
+                }
+                if let chatUUID, !chatUUID.isEmpty,
+                   !self.strictChatMatchesForApproval(chatUUID, in: currentMain) {
                     return []
                 }
                 let candidates = GeminiAX.secondaryDialogCandidates(
@@ -1173,12 +1195,16 @@ extension LiveGeminiAXDriver {
         let axApp = cached.application
         guard let window = GeminiAX.mainWindow(in: axApp) else { return nil }
         updateCachedWindow(window)
-        guard chatUUID.isEmpty || activeChatMatchesForExport(chatUUID, in: window) else {
+        guard chatUUID.isEmpty || strictChatMatchesForApproval(chatUUID, in: window) else {
             return nil
         }
         let baselineDialogs = preClickDialogs(for: chatUUID)
         var secondaryOutcome: SecondaryDialogOutcome = .none
-        let candidates = GeminiAX.secondaryDialogCandidates(in: axApp, mainWindow: window)
+        let candidates = GeminiAX.secondaryDialogCandidates(
+            in: axApp,
+            mainWindow: window,
+            requireWindowOwnership: true
+        )
         let newDialogs = candidates.filter { candidate in
             !baselineDialogs.contains(where: { axSame($0, candidate.element) })
         }

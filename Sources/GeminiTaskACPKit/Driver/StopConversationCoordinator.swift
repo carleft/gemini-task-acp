@@ -109,14 +109,21 @@ enum StopConversationCoordinator {
     }
 
     private static func showsSettledFinish(_ snapshot: DBReplySnapshot) -> Bool {
+        guard snapshot.resultEvidence != .retrying else { return false }
         let settledSignal = snapshot.resultEvidence == .failed
             || snapshot.completionSignal == .complete
             || snapshot.completionSignal == .stopped
+            || snapshot.rawCompletionSignal == .complete
+            || snapshot.rawCompletionSignal == .stopped
             || snapshot.wasStopped
+            || (snapshot.resultEvidence == .unknown
+                && snapshot.completenessLabel == "complete"
+                && !snapshot.controlPlaneTruncated)
         guard settledSignal else { return false }
+        let activeConsent = snapshot.wasStopped ? false : snapshot.activeToolConsentBlock
         return snapshot.pendingActionCard == nil
             && !snapshot.waitingForUser
-            && !snapshot.hasToolConsentBlock
+            && !activeConsent
     }
 
     /// Read-only DB check for clearing an `unsettledTurn` marker (double-read stability included).
@@ -180,6 +187,11 @@ enum StopConversationCoordinator {
               snapshot.opt == assistant.opt else { return false }
         if snapshot.controlPlaneTruncated {
             guard showsSettledFinish(snapshot) else { return false }
+            usleep(100_000)
+            guard let stable = try? read(),
+                  stable.generation == pair.generation,
+                  stable.value.assistant?.pk == assistant.pk,
+                  stable.value.assistant?.opt == assistant.opt else { return false }
         }
         return isDBSettledForClearance(
             latestUserMeta: user,

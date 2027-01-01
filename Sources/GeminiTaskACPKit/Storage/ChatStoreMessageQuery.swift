@@ -130,7 +130,7 @@ struct ChatStoreMessageQuery {
             afterIndexPosition = nextIndex
             nextIndex += 1
         } else if excludingPK != nil {
-            sql += "\n  AND Z_PK != ?\(nextIndex)"
+            sql += "\n  AND Z_PK > ?\(nextIndex)"
             excludingPKPosition = nextIndex
             nextIndex += 1
         }
@@ -221,7 +221,7 @@ struct ChatStoreMessageQuery {
             afterIndexPosition = nextIndex
             nextIndex += 1
         } else if excludingPK != nil {
-            sql += "\n  AND Z_PK != ?\(nextIndex)"
+            sql += "\n  AND Z_PK > ?\(nextIndex)"
             excludingPKPosition = nextIndex
             nextIndex += 1
         }

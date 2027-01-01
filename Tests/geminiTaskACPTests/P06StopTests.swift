@@ -27,37 +27,98 @@ final class P06StopTests {
             pk: 13, opt: 1, messageIndex: 4, byteSize: 10, messageUUID: "a2", hasTaskArtifacts: false
         )
         let baseline = StopTurnBaseline(userPK: 10, assistantPK: 11)
-        var snapshot = DBReplySnapshot(
-            markdown: "done",
-            pk: 13,
-            opt: 1,
-            messageIndex: 4,
-            byteSize: 10,
-            rowCount: 1,
-            hasTaskArtifacts: false,
-            activityBlockCount: 0,
-            thoughtField19Count: 0,
-            thoughtField21Count: 0,
-            topLevelVarints: [:],
-            keyVersion: 1,
-            cipherBytes: 1,
-            plainBytes: 1
-        )
-        snapshot.resultEvidence = .unknown
-        snapshot.completionSignal = .complete
-        let result = DBReplyReadResult.decrypted(snapshot)
+        let unknownDelivered = DBReplySnapshotCombiner.combine([
+            cachedRow(
+                pk: 13,
+                completenessLabel: "complete",
+                completionSignal: .complete,
+                remyTaskComplete: true,
+                deliveryStatusUnknownBranch: true
+            ),
+        ])
+        XCTAssertEqual(unknownDelivered.resultEvidence, .unknown)
+        XCTAssertEqual(unknownDelivered.completionSignal, .unknown)
+        XCTAssertEqual(unknownDelivered.rawCompletionSignal, .complete)
+        let unknownResult = DBReplyReadResult.decrypted(unknownDelivered)
         XCTAssertFalse(StopConversationCoordinator.isDBTerminal(
             latestUserMeta: user,
             latestAssistantMeta: assistant,
-            latestAssistantResult: result,
+            latestAssistantResult: unknownResult,
             baseline: baseline
         ))
         XCTAssertTrue(StopConversationCoordinator.isDBSettledForClearance(
             latestUserMeta: user,
             latestAssistantMeta: assistant,
-            latestAssistantResult: result,
+            latestAssistantResult: unknownResult,
             baseline: baseline
         ))
+        let stoppedResidualConsent = DBReplySnapshotCombiner.combine([
+            cachedRow(
+                pk: 14,
+                completenessLabel: "complete",
+                completionSignal: .stopped,
+                wasStopped: true,
+                hasToolConsentBlock: true,
+                goalStatus: .blocked
+            ),
+        ])
+        XCTAssertTrue(stoppedResidualConsent.wasStopped)
+        XCTAssertTrue(StopConversationCoordinator.isDBSettledForClearance(
+            latestUserMeta: user,
+            latestAssistantMeta: AssistantMessageMeta(
+                pk: 14, opt: 1, messageIndex: 5, byteSize: 10, messageUUID: "a3", hasTaskArtifacts: false
+            ),
+            latestAssistantResult: .decrypted(stoppedResidualConsent),
+            baseline: baseline
+        ))
+    }
+
+    private func cachedRow(
+        pk: Int64,
+        completenessLabel: String = "unspecified",
+        completionSignal: DBCompletionSignal = .unknown,
+        remyTaskComplete: Bool = false,
+        deliveryStatusUnknownBranch: Bool = false,
+        wasStopped: Bool = false,
+        hasToolConsentBlock: Bool = false,
+        goalStatus: RemyGoalStatus = .unspecified
+    ) -> CachedDecodedRow {
+        CachedDecodedRow(
+            chatUUID: "c_clear",
+            pk: pk,
+            opt: 1,
+            messageIndex: Int(pk),
+            byteSize: 10,
+            hasTaskArtifacts: false,
+            text: "body",
+            normalizedText: "body",
+            activityBlockCount: 0,
+            thoughtField19Count: 0,
+            thoughtField21Count: 0,
+            topLevelVarints: [:],
+            keyVersion: 1,
+            cipherBytes: 10,
+            plainBytes: 10,
+            thoughtLines: [],
+            completionSignal: completionSignal,
+            completenessLabel: completenessLabel,
+            segmentLabel: "final",
+            wasStopped: wasStopped,
+            abortReasonLabel: "unspecified",
+            deliveryStatusLabel: "unspecified",
+            deliveryStatusCode: remyTaskComplete ? 2 : nil,
+            hasDeliveryFailure: false,
+            deliveryFailureRetryable: false,
+            hasNonUserAbort: false,
+            waitingForUser: false,
+            hasToolConsentBlock: hasToolConsentBlock,
+            hasElicitationsBlock: false,
+            goalStatusLabel: goalStatus.label,
+            modelName: "Neon",
+            goalStatus: goalStatus,
+            remyTaskComplete: remyTaskComplete,
+            deliveryStatusUnknownBranch: deliveryStatusUnknownBranch
+        )
     }
 
     private func testReplacementStoreCannotAdoptUnconfirmedSend() throws {

@@ -439,11 +439,11 @@ final class P0FileOwnershipRegressionTests {
             withDestinationPath: victim.path
         )
         for i in 0..<25 {
-            let name = String(format: "20260106-120000-%03d-fill%02d.jsonl", i, i)
+            let name = String(format: "20260106-120000-%03d-%08x.jsonl", i, i + 0x2000)
             try "x\n".write(to: traces.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
         let tracer = TurnTrace(logDir: root.path, env: ["GEMINI_TASK_ACP_TRACE_CONTENT": "1"])
-        tracer.begin(sessionId: "s", chatUUID: "c", prompt: "p", turnId: "turn-trace-prune")
+        tracer.begin(sessionId: "s", chatUUID: "c", prompt: "p", turnId: "abcd1234")
         tracer.recordTurnEnd(stopReason: "end_turn", because: "x", sample: nil)
         let names = try FileManager.default.contentsOfDirectory(atPath: traces.path)
         let prunableArchives = names.filter { name in
@@ -456,7 +456,8 @@ final class P0FileOwnershipRegressionTests {
                   st.st_nlink == 1 else { return false }
             return true
         }
-        XCTAssertTrue(prunableArchives.count <= 20)
+        XCTAssertEqual(prunableArchives.count, 20)
+        XCTAssertFalse(prunableArchives.contains(String(format: "20260106-120000-%03d-%08x.jsonl", 0, 0x2000)))
         XCTAssertTrue(names.contains(where: { $0 == "00000000-aaaaaa-bbb-keep.jsonl" }))
         XCTAssertTrue(FileManager.default.fileExists(atPath: victim.path))
     }

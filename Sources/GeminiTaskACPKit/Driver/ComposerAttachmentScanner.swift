@@ -42,14 +42,15 @@ struct ComposerAttachmentScanner {
             maxDepth: 10,
             into: &chips,
             busy: &busy,
+            insidePinnedContainer: false,
             sawContainerScroll: &sawContainerScroll,
             sawExpectedComposer: &sawExpectedComposer
         )
         if composerContainerScroll != nil {
             guard sawContainerScroll else { throw attachmentChipScanFault() }
-            if expectedComposer != nil {
-                guard sawExpectedComposer else { throw attachmentChipScanFault() }
-            }
+        }
+        if expectedComposer != nil {
+            guard sawExpectedComposer else { throw attachmentChipScanFault() }
         }
         return ComposerAttachmentScanResult(chips: chips, hasBusy: busy)
     }
@@ -61,6 +62,7 @@ struct ComposerAttachmentScanner {
         into output: inout [AttachmentChipSnapshot],
         busy: inout Bool,
         inScroll: Bool = false,
+        insidePinnedContainer: Bool = false,
         sawContainerScroll: inout Bool,
         sawExpectedComposer: inout Bool
     ) throws {
@@ -112,6 +114,7 @@ struct ComposerAttachmentScanner {
                         into: &output,
                         busy: &busy,
                         inScroll: true,
+                        insidePinnedContainer: insidePinnedContainer,
                         sawContainerScroll: &sawContainerScroll,
                         sawExpectedComposer: &sawExpectedComposer
                     )
@@ -124,7 +127,9 @@ struct ComposerAttachmentScanner {
         }
         if role == "AXTextArea" {
             if let expectedComposer, CFEqual(element, expectedComposer) {
-                sawExpectedComposer = true
+                if composerContainerScroll == nil || insidePinnedContainer {
+                    sawExpectedComposer = true
+                }
             }
             return
         }
@@ -170,6 +175,7 @@ struct ComposerAttachmentScanner {
             }
             if isDocumentedMessageTimeline(timelineChildren) { return }
         }
+        let nextInsidePinned = insidePinnedContainer || isComposerContainerScroll
         let nextInScroll = inScroll || (role == "AXScrollArea" && !isComposerContainerScroll)
         for child in children {
             try walkAttachmentChips(
@@ -179,6 +185,7 @@ struct ComposerAttachmentScanner {
                 into: &output,
                 busy: &busy,
                 inScroll: nextInScroll,
+                insidePinnedContainer: nextInsidePinned,
                 sawContainerScroll: &sawContainerScroll,
                 sawExpectedComposer: &sawExpectedComposer
             )

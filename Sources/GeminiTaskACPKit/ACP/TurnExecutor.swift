@@ -549,6 +549,13 @@ final class TurnExecutor {
             if sample.origin == .assistant,
                sample.dbDiagnostic != "transient-error",
                sample.dbDiagnostic != "transient-timeout",
+               sample.dbDiagnostic != "hard-failure" {
+                inPendingUserRowPhase = false
+                noUserRowWaitStartedAt = nil
+            }
+            if sample.origin == .assistant,
+               sample.dbDiagnostic != "transient-error",
+               sample.dbDiagnostic != "transient-timeout",
                sample.dbDiagnostic != "hard-failure",
                sample.resultEvidence == .retrying {
                 if retryingSince == nil {
@@ -563,7 +570,12 @@ final class TurnExecutor {
                 if stall != nil { break }
                 driver.waitForNextPoll(timeout: pollTimeout(for: sample))
                 continue
-            } else {
+            } else if sample.origin == .assistant,
+                      sample.origin != .heldAfterAssistant,
+                      sample.dbDiagnostic != "transient-error",
+                      sample.dbDiagnostic != "transient-timeout",
+                      sample.dbDiagnostic != "hard-failure",
+                      sample.resultEvidence != .retrying {
                 retryingSince = nil
             }
             if sample.error != nil {

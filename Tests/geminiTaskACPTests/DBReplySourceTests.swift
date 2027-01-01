@@ -807,6 +807,8 @@ final class DBReplySourceTests {
         try testMismatchedPairUUIDAndStaleTimestampRejected()
         try testStopCannotFallBackToHistoricalUser()
         try testStopTurnStateRejectsWrongPairTerminal()
+        try testStopThirdTurnRequiredUserAfterBaselinePK()
+        try testClaimedUserUUIDDegradationRejectsConflictAssistant()
         try testPinnedStoreIdentityMismatchOnRead()
         try testTurnExecutorFinishesLongRemyF31Completion()
         try testCombinePassthroughDisplayTruncationFlags()
@@ -4336,6 +4338,75 @@ final class DBReplySourceTests {
         XCTAssertNotNil(to.error)
         XCTAssertNil(to.approval)
         XCTAssertTrue(to.blocksFinish)
+    }
+
+    func testStopThirdTurnRequiredUserAfterBaselinePK() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let chat = "c_stop_third_turn"
+        let start: UInt64 = 1_797_758_000
+        try fixture.insertUser(pk: 1, chatUUID: chat, index: 1, messageUUID: "u1", text: "t1", timestamp: start - 300)
+        try fixture.insertAssistant(pk: 2, opt: 1, chatUUID: chat, index: 2, text: "r1",
+                                    completenessState: .complete, timestamp: start - 300, turnPairUserUUID: "u1")
+        try fixture.insertUser(pk: 3, chatUUID: chat, index: 3, messageUUID: "u3", text: "t2", timestamp: start - 200)
+        try fixture.insertAssistant(pk: 4, opt: 1, chatUUID: chat, index: 4, text: "r2",
+                                    completenessState: .complete, timestamp: start - 200, turnPairUserUUID: "u3")
+        try fixture.insertUser(pk: 5, chatUUID: chat, index: 5, messageUUID: "u5", text: "t3", timestamp: start)
+        try fixture.insertAssistant(pk: 6, opt: 1, chatUUID: chat, index: 6, text: "streaming",
+                                    timestamp: start + 1, turnPairUserUUID: "u5")
+        let baseline = StopTurnBaseline(userPK: 3, assistantPK: 4, turnStartedAt: Double(start))
+        XCTAssertEqual(StopConversationCoordinator.turnState(
+            chatUUID: chat, chatStore: fixture.store, decryptor: fixture.decryptor, baseline: baseline), .active)
+        let user5 = MessageMeta(pk: 5, opt: 1, isUser: true, messageIndex: 5, byteSize: 1, messageUUID: "u5", hasTaskArtifacts: false)
+        let cleared = StopConversationCoordinator.confirmUnsettledCleared(
+            chatUUID: chat, chatStore: fixture.store, decryptor: fixture.decryptor, baseline: baseline)
+        XCTAssertFalse(cleared)
+        try fixture.deleteRow(pk: 6)
+        try fixture.insertAssistant(pk: 6, opt: 2, chatUUID: chat, index: 6, text: "done",
+                                    completenessState: .complete, timestamp: start + 2, turnPairUserUUID: "u5")
+        XCTAssertEqual(StopConversationCoordinator.turnState(
+            chatUUID: chat, chatStore: fixture.store, decryptor: fixture.decryptor, baseline: baseline), .terminal)
+        XCTAssertTrue(StopConversationCoordinator.confirmUnsettledCleared(
+            chatUUID: chat, chatStore: fixture.store, decryptor: fixture.decryptor, baseline: baseline))
+        try fixture.insertUser(pk: 7, chatUUID: chat, index: 7, messageUUID: "uComp", text: nil)
+        XCTAssertEqual(StopConversationCoordinator.turnState(
+            chatUUID: chat, chatStore: fixture.store, decryptor: fixture.decryptor, baseline: baseline), .unknown)
+        _ = user5
+    }
+
+    func testClaimedUserUUIDDegradationRejectsConflictAssistant() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let chat = "c_uuid_floor"
+        let nowSec = UInt64(Date().timeIntervalSince1970)
+        try fixture.insertUser(pk: 1, chatUUID: chat, index: 1, messageUUID: "u1", text: "old", timestamp: nowSec - 60)
+        try fixture.insertAssistant(pk: 2, opt: 1, chatUUID: chat, index: 2, text: "old-reply", turnPairUserUUID: "u1")
+        try fixture.insertUser(pk: 3, chatUUID: chat, index: 3, messageUUID: "uA", text: "prompt-A", timestamp: nowSec)
+        try fixture.insertAssistant(pk: 4, opt: 1, chatUUID: chat, index: 4, text: "reply-A", turnPairUserUUID: "uA")
+        let claimed = MessageMeta(pk: 3, opt: 1, isUser: true, messageIndex: 3, byteSize: 1, messageUUID: "uA", hasTaskArtifacts: false)
+        try fixture.deleteRow(pk: 3)
+        try fixture.insertUser(pk: 3, chatUUID: chat, index: 3, messageUUID: "", text: "prompt-A", timestamp: nowSec)
+        try fixture.execOn(path: fixture.path, "UPDATE ZCHATMESSAGESTOREDMODEL SET Z_OPT = 2, ZMESSAGEUUID = '' WHERE Z_PK = 3;")
+        try fixture.insertAssistant(pk: 5, opt: 1, chatUUID: chat, index: 5, text: "reply-B", turnPairUserUUID: "uB")
+        let result = fixture.decryptor.readLatestReply(
+            chatUUID: chat,
+            afterIndex: 2,
+            excludingPK: 2,
+            afterUserIndex: nil,
+            excludingUserPK: 1,
+            requireNewUserRow: true,
+            turnStartedAt: Double(nowSec - 1),
+            requiredUser: claimed
+        )
+        switch result {
+        case .decrypted(let snap):
+            XCTAssertEqual(snap.markdown, "reply-A", "must not deliver assistant paired to uB")
+            XCTAssertFalse(snap.markdown.contains("reply-B"))
+        case .noNewRow:
+            break
+        default:
+            TestLog.fail("expected no reply-B delivery, got \(result)")
+        }
     }
 
     func testReadLatestReplyWithClaimRejectsCompetingUserRow() throws {

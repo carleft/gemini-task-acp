@@ -60,8 +60,8 @@ final class PromptInputImageStore {
                     let uuid8 = String(UUID().uuidString.prefix(8)).lowercased()
                     let sha16 = DecodedMediaSupport.sha256Hex16(data)
                     let filename = "input-\(uuid8)-\(sha16).\(ext)"
-                    try writeSecureNewFile(data: data, dirFD: dirFD, filename: filename)
-                    recordMaterializedIdentity(dirFD: dirFD, filename: filename)
+                    let identity = try writeSecureNewFile(data: data, dirFD: dirFD, filename: filename)
+                    recordMaterializedIdentity(filename: filename, identity: identity)
                     let path = (baseDirectory as NSString).appendingPathComponent(filename)
                     created.append(
                         PromptAttachment(
@@ -96,14 +96,14 @@ final class PromptInputImageStore {
             guard let pattern else { continue }
             let range = NSRange(name.startIndex..<name.endIndex, in: name)
             guard pattern.firstMatch(in: name, range: range) != nil else { continue }
-            let expectedIdentity = materializedIdentity(for: name)
+            guard let expectedIdentity = materializedIdentity(for: name) else { continue }
+            defer { forgetMaterializedIdentity(name) }
             guard verifyNamedTempFile(dirFD: dirFD, name: name, expectedIdentity: expectedIdentity) else {
                 continue
             }
             _ = SecureFileSupport.unlinkSingleLinkRegularFile(
                 dirFD: dirFD, name: name, expectedIdentity: expectedIdentity
             )
-            forgetMaterializedIdentity(name)
         }
     }
 
@@ -168,11 +168,9 @@ final class PromptInputImageStore {
         return "[Note: client sent currently unsupported content blocks (type: \(joined)); not passed to Gemini]"
     }
 
-    private func recordMaterializedIdentity(dirFD: Int32, filename: String) {
-        var st = stat()
-        guard fstatat(dirFD, filename, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return }
+    private func recordMaterializedIdentity(filename: String, identity: (dev: dev_t, ino: ino_t)) {
         identityLock.lock()
-        materializedIdentities[filename] = (st.st_dev, st.st_ino)
+        materializedIdentities[filename] = identity
         identityLock.unlock()
     }
 
@@ -201,7 +199,7 @@ final class PromptInputImageStore {
     private func verifyNamedTempFile(
         dirFD: Int32,
         name: String,
-        expectedIdentity: (dev: dev_t, ino: ino_t)?
+        expectedIdentity: (dev: dev_t, ino: ino_t)
     ) -> Bool {
         guard let expectedHash = sha256PrefixFromFilename(name) else { return false }
         guard let (data, identity) = SecureFileSupport.readBoundedRegularFile(
@@ -210,7 +208,7 @@ final class PromptInputImageStore {
             maxBytes: DecodedMediaSupport.maxImageBytes,
             requireSingleLink: true
         ) else { return false }
-        if let expectedIdentity, identity != expectedIdentity { return false }
+        if identity != expectedIdentity { return false }
         return DecodedMediaSupport.sha256Hex16(data) == expectedHash
     }
 
@@ -234,7 +232,11 @@ final class PromptInputImageStore {
         return fd
     }
 
-    private func writeSecureNewFile(data: Data, dirFD: Int32, filename: String) throws {
+    private func writeSecureNewFile(
+        data: Data,
+        dirFD: Int32,
+        filename: String
+    ) throws -> (dev: dev_t, ino: ino_t) {
         let fd = openat(dirFD, filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             let detail = "Unable to create temporary image file"
@@ -244,14 +246,39 @@ final class PromptInputImageStore {
         defer {
             if !closed { close(fd) }
         }
+        var createdIdentity: (dev: dev_t, ino: ino_t)?
+        var st = stat()
+        if fstat(fd, &st) == 0 {
+            createdIdentity = (st.st_dev, st.st_ino)
+        }
         guard fchmod(fd, 0o600) == 0,
               BridgeLogStore.writeAll(fd: fd, data: data),
               fsync(fd) == 0 else {
-            _ = unlinkat(dirFD, filename, 0)
+            if let createdIdentity {
+                var onDisk = stat()
+                if fstatat(dirFD, filename, &onDisk, AT_SYMLINK_NOFOLLOW) == 0,
+                   onDisk.st_dev == createdIdentity.dev,
+                   onDisk.st_ino == createdIdentity.ino {
+                    _ = unlinkat(dirFD, filename, 0)
+                }
+            }
             let detail = "Failed to write temporary image file"
             throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
         }
+        if createdIdentity == nil {
+            var afterWrite = stat()
+            guard fstat(fd, &afterWrite) == 0 else {
+                let detail = "Failed to stat temporary image file"
+                throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
+            }
+            createdIdentity = (afterWrite.st_dev, afterWrite.st_ino)
+        }
         close(fd)
         closed = true
+        guard let createdIdentity else {
+            let detail = "Failed to record temporary image identity"
+            throw DriverError(message: detail, kind: .imageInputInvalid(detail: detail))
+        }
+        return createdIdentity
     }
 }

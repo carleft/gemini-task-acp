@@ -18,6 +18,7 @@ final class ImageInputAndPromptGuardTests {
         try testWrappedTimelineAndPostPasteChildFaultRollback()
         try testNewChatScrollContainerAllowsOrdinaryControlsAndFailsClosedOnNestedStrip()
         testComposerAttachmentHopSelectionAndSendGate()
+        testComposerAttachmentPinnedSubtreeAndFollowUpComposer()
         try testServerRejectsUnknownOnlyAndRunsImageOnlyAndMixedPrompts()
         try testServerRejectsMixedPromptWithInvalidImage()
     }
@@ -198,6 +199,16 @@ final class ImageInputAndPromptGuardTests {
         store.sweepStaleTempFiles(olderThan: 3600)
         XCTAssertFalse(FileManager.default.fileExists(atPath: stalePath.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: freshPath.path))
+
+        let first = try store.materialize([
+            .inline(data: Self.pngBytes, mimeType: "image/png", byteCount: Self.pngBytes.count),
+        ])
+        let path = first[0].fileURL.path
+        store.cleanup(first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        try Self.pngBytes.write(to: URL(fileURLWithPath: path))
+        store.cleanup(first)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path), "second cleanup must not delete same-path replacement")
     }
 
     private func sampleAttachment(name: String, path: String) -> PromptAttachment {
@@ -422,6 +433,50 @@ final class ImageInputAndPromptGuardTests {
             clipboardChangeCount: nil,
             composer: composer
         ))
+    }
+
+    func testComposerAttachmentPinnedSubtreeAndFollowUpComposer() {
+        let host = AXUIElementCreateApplication(7400)
+        let hop2Scroll = AXUIElementCreateApplication(7401)
+        let siblingComposer = AXUIElementCreateApplication(7402)
+        let composerText = AXUIElementCreateApplication(7403)
+        let siblingScanner = ComposerAttachmentScanner(
+            read: { element, attribute in
+                if axSame(element, host) { return .ok("AXHostingView") }
+                if axSame(element, hop2Scroll) || axSame(element, siblingComposer) { return .ok("AXScrollArea") }
+                if axSame(element, composerText) { return .ok("AXTextArea") }
+                return .missing
+            },
+            actions: { _ in ([], []) },
+            children: { element in
+                if axSame(element, host) { return [hop2Scroll, siblingComposer] }
+                if axSame(element, siblingComposer) { return [composerText] }
+                return []
+            },
+            composerContainerScroll: hop2Scroll,
+            expectedComposer: composerText
+        )
+        var siblingThrew = false
+        do { _ = try siblingScanner.scan([host]) } catch { siblingThrew = true }
+        XCTAssertTrue(siblingThrew, "composer in sibling scroll area must fail closed")
+
+        let followUpScanner = ComposerAttachmentScanner(
+            read: { element, attribute in
+                if axSame(element, host) { return .ok("AXHostingView") }
+                if axSame(element, composerText) { return .ok("AXTextArea") }
+                return .missing
+            },
+            actions: { _ in ([], []) },
+            children: { element in
+                if axSame(element, host) { return [] }
+                return []
+            },
+            composerContainerScroll: nil,
+            expectedComposer: composerText
+        )
+        var followUpThrew = false
+        do { _ = try followUpScanner.scan([host]) } catch { followUpThrew = true }
+        XCTAssertTrue(followUpThrew, "expected composer missing on empty follow-up root must fail closed")
     }
 
     func testComposerAttachmentHopSelectionAndSendGate() {

@@ -28,6 +28,7 @@ final class TurnTerminalOutcomeTests {
         try testP08ReviewRegressions()
         testStallWatchdogRetryingIgnoresBrowserWait()
         try testTurnExecutorRetryingExhaustedWithBrowserWait()
+        try testTurnExecutorNoUserRowThenRetryingExhaustedStopsOnce()
     }
 
     func testMappingTable() {
@@ -1332,6 +1333,71 @@ final class TurnTerminalOutcomeTests {
         XCTAssertNil(watchdog.observe(row))
         now = 6
         XCTAssertNotNil(watchdog.observe(row))
+    }
+
+    func testTurnExecutorNoUserRowThenRetryingExhaustedStopsOnce() throws {
+        final class NoUserThenRetryDriver: AgentDriver {
+            let pollInterval: TimeInterval = 0.001
+            let fastPollInterval: TimeInterval = 0.001
+            private var polls = 0
+            var stopSelectedCalls = 0
+            func health() -> EnvironmentReport { EnvironmentReport() }
+            func currentModelName() -> String? { "Neon" }
+            func submit(existingChatUUID: String, mountDir: String, model: String, prompt: String) throws -> String {
+                existingChatUUID.isEmpty ? "c-retry-nouser" : existingChatUUID
+            }
+            func observation(chatUUID: String) -> TurnObservation {
+                polls += 1
+                if polls == 1 {
+                    return TurnObservation(
+                        markdown: "",
+                        stopVisible: false,
+                        byteSize: 0,
+                        replyFromDB: true,
+                        dbDiagnostic: "no-user-row"
+                    )
+                }
+                return TurnObservation(
+                    markdown: "",
+                    stopVisible: false,
+                    byteSize: 0,
+                    replyFromDB: true,
+                    origin: .assistant,
+                    dbDiagnostic: "res=retrying",
+                    resultEvidence: .retrying
+                )
+            }
+            func resolveToolCard(chatUUID: String?, allow: Bool, expected: ApprovalRequest?) -> ToolCardResolveResult {
+                .failure("skip")
+            }
+            func stopConversation(chatUUID: String) -> Bool { true }
+            func stopSelectedConversation(chatUUID: String) -> Bool { stopSelectedCalls += 1; return true }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-nouser-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let driver = NoUserThenRetryDriver()
+        let transport = RecordingTransport()
+        let sessions = SessionStore(directory: dir, environment: [:])
+        let server = AcpSessionServer(
+            driver: driver,
+            sessions: sessions,
+            mock: false,
+            transport: transport,
+            environment: [
+                "GEMINI_TASK_ACP_STATE_DIR": dir.path,
+                "GEMINI_TASK_ACP_LOG_DIR": dir.path,
+                "GEMINI_TASK_ACP_RESULT_RETRY_TIMEOUT": "0.05",
+            ]
+        )
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientInfo": ["name": "zed"]]])
+        server.handle(["jsonrpc": "2.0", "id": 2, "method": "session/new", "params": ["cwd": dir.path, "mcpServers": []]])
+        let sid = ((transport.response(id: 2)?["result"] as? [String: Any])?["sessionId"] as? String) ?? ""
+        server.handle(["jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": ["sessionId": sid, "prompt": [["type": "text", "text": "go"]]]])
+        let resp = transport.waitForResponse(id: 3, timeout: 4.0)
+        let data = (resp?["error"] as? [String: Any])?["data"] as? [String: Any]
+        XCTAssertEqual(data?["reason"] as? String, "db-retry-exhausted")
+        XCTAssertEqual(driver.stopSelectedCalls, 1)
     }
 
     func testTurnExecutorRetryingExhaustedWithBrowserWait() throws {
