@@ -1917,8 +1917,13 @@ def run_self_test(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(summary, ensure_ascii=False, indent=2))
             return 1
+        artifacts_note = (
+            f"artifacts in {ctx.run_dir}"
+            if args.keep_sandbox
+            else "artifacts cleaned; pass --keep-sandbox to retain"
+        )
         ctx.progress(
-            f"SELFTEST PASS ({summary['passed']}/{len(summary['cases'])}) artifacts={ctx.run_dir}"
+            f"SELFTEST PASS ({summary['passed']}/{len(summary['cases'])}) {artifacts_note}"
         )
         if args.json:
             print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -1926,7 +1931,7 @@ def run_self_test(args: argparse.Namespace) -> int:
             print_human_summary(summary)
             print(
                 f"Self-test passed: {summary['passed']}/{len(summary['cases'])} cases; "
-                f"artifacts in {ctx.run_dir}"
+                f"{artifacts_note}"
             )
         return 0
     except Exception as exc:
@@ -1936,3 +1941,7 @@ def run_self_test(args: argparse.Namespace) -> int:
     finally:
         cleanup_sandbox(ctx)
         ctx.close()
+        if not failures and not args.keep_sandbox:
+            import shutil
+
+            shutil.rmtree(ctx.run_dir, ignore_errors=True)

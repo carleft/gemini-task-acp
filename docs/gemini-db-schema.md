@@ -775,7 +775,7 @@ Current decoding coverage in `ChatMessageProto.swift` and `ChatInfoProto.swift`:
 
 #### ACP / T3 Code rendering contract
 
-- **T3 Code v0.1.17:** flattens ACP `{"type": "image"}` blocks to `[ACP image (mimeType)]` and strips `data:` URIs.
+- **T3 Code v0.1.17 – v0.1.18+custom.3:** flattens ACP `{"type": "image"}` blocks to `[ACP image (mimeType)]` and strips `data:` URIs (re-verified against local `t3 v0.1.18+custom.3` `acpContentBlockDisplayText` on 2027-01-02; `T3CodeTurnPresenter` workaround remains required).
 - **`T3CodeTurnPresenter`:** renders URL images as Markdown `![alt](https://...)`; for inline binary, saves locally with `0600` under `~/.config/gemini-task-acp/media/` and emits `![alt](file:///...)`. Direct `https://` URLs shown in T3 Code `<img>` depend on URL accessibility without Gemini.app credentials.
 - **`GenericTurnPresenter`:** emits ACP v1 `image` content blocks for inline binary, and Markdown URLs for URL-only images (`mimeType` may be absent in trace when `renderMode=markdown_url`).
 
