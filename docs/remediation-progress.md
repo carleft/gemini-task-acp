@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前状态：P0.1–P0.8 已通过 PR #62（`35e5b75`）合入 `main`；P1.1–P1.4 及总审 B1–B9 已通过 PR #63（`440a338`）合入 `main`；P2.1–P2.3 已 rebase 至 `main` 并提交为 PR #64（`fix/p2-remediation`），已回退 `FrozenDriver.Freeze` 超时收紧以修复 CI 并发抖动。** 下方历史交接仅反映当时状态。
+**当前状态：P0.1–P0.8（PR #62，`35e5b75`）、P1.1–P1.4 及总审 B1–B9（PR #63，`440a338`）、P2.1–P2.3（PR #64，`3f1a335`）均已合入 `main`；当前分支 `fix/p3-remediation` 已完成 P3.1/P3.2 离线取证与优化，待修复本地撤销的签名证书后再补跑 `make restart` 与实机 Live E2E。** 下方历史交接仅反映当时状态。
 
 ## 接手说明
 
@@ -33,8 +33,8 @@
 | P2.1 | 合并重复判断，拆分编排职责 | L8.4–6、L8.9 | 已完成（`8057fcb`；Neon 审查 1 P1/1 P2 已修） |
 | P2.2 | 客户端分层与失效路径清理 | L8.6、L8.9 | 已完成（`e68f310`；Neon 审查 **PASS**，0 P0 / 0 P1） |
 | P2.3 | 复用测试夹具，缩短等待 | L8.8–9 | 已完成（本提交；Neon 审查 **PASS**，0 P0 / 0 P1 / 0 P2） |
-| P3.1 | 依据版本实测复审兼容逻辑 | L6、L8.6–9 | 待取证 |
-| P3.2 | 依据运行和构建测量决定优化 | L8.8–9 | 待取证 |
+| P3.1 | 依据版本实测复审兼容逻辑 | L6、L8.6–9 | 离线已完成（`t3 v0.1.18+custom.3` 确认仍须保留图片特例；已清理 `ProductVersionOverride` 并补齐 `release.yml` 门禁）；实机 E2E 待有效签名证书 |
+| P3.2 | 依据运行和构建测量决定优化 | L8.8–9 | 离线基线已完成（更新 `run_unit_shards.py` 权重、修复 `--self-test` 临时目录残留）；运行期长稳基线待实机 |
 
 ## P0.1 首批验收
 
@@ -48,6 +48,11 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **P3.1–P3.2 离线取证与优化 · 2027-01-02**　在 `main`（`3f1a335`，已合入 PR #64；已清理远端 `fix/p1-remediation` / `fix/p2-remediation`）上切出 `fix/p3-remediation`：
+  - **P3.1 兼容取证**：核实本机 `t3 v0.1.18+custom.3` 运行时 `acpContentBlockDisplayText` 仍将 `{"type": "image"}` 压平为 `[ACP image (mimeType)]` 并剥离 `data:` URI，因此继续保留 `T3CodeTurnPresenter` 图片特例（已同步 [gemini-db-schema.md](gemini-db-schema.md#L778)）；确认 `ProductVersionOverride` / `GEMINI_TASK_ACP_VERSION_OVERRIDE` 在 `Sources/` 零引用，已从 `scripts/build-release.sh` 与 `CONTRIBUTING.md` 移除（保留临时副本重写 `Product.version`）；`.github/workflows/release.yml` 补齐 Node wrapper 测试、离线 `npm install --offline` 版本烟测并将 `concurrency` 改为按规范化版本号互斥（`release-v<version>`）。`setup t3` / `uninstall t3` 过渡参数按决策 13 保留，待公告/迁移确认后再退出。
+  - **P3.2 离线基线与优化**：实测三项守卫（DAG `1.24s`、design `0.85s`、test `4.82s`）、`make test` `15.94s`（`workers=5`）、`test_acp_mock.py` `11.80s`、`render-packaging.py --self-test` `3.14s`、`test_acp_live.py --self-test` `3.02s`、`test_uninstall_t3.mjs` `4.51s`、`test_setup_t3.mjs` `131.35s`（产物 `4.2M / 8.5M / 17M`）。按实测更新 `scripts/run_unit_shards.py` `WEIGHTS`（补入 `P12Remediation`、`AXProcessLock`、`PermissionCancel`、`P14Remediation`、`P06Isolation`、`AXSelfHeal` 并修正 `AcpServer`/`ToolCallImage`）；修复 `scripts/live_e2e/self_test.py` 通过时残留 `/private/tmp/gemini-acp-e2e/*`（`before=6 after=6`）。
+  - **验证与阻塞**：`release.yml` YAML、`build-release.sh --dry-run`、`test_acp_live.py --self-test`（6/6 零残留）及 `make test`（47/47，15.86s，新权重首波启动全部重套件）通过。实机 `make restart` / Live E2E 被本机签名证书阻塞：`GEMINI_TASK_ACP_CODESIGN_IDENTITY` 指向的 `Apple Development: 8618911370232 (36LTC737XD)`（`C7A4A4ED...`）已撤销（`CSSMERR_TP_CERT_REVOKED`），`codesign` 替换签名失败并使 `.build/gemini-task-acp` 退出码 `137`，macOS Gatekeeper 亦会将被撤销证书签名的旧二进制弹出“已阻止恶意软件并移到废纸篓”。未擅自切换自签名身份（避免 `partition_id` 退化导致 Keychain 重复弹窗）。
 
 - **P2.1–P2.3 实施与 Pro 审查 · 2027-01-02**　在 `fix/p1-remediation`（`952d9b0`，PR #63）之上堆叠切出 `fix/p2-remediation`，经 Lite 盘点（`P2-inventory.md`）后按批完成：
   - **P2.1（`8057fcb`）**：统一 `AcpServer` 空闲/延迟关闭的 `closeDecision`（保留租约转移、响应时机、释放调度与 sweep 顺序分离）；抽取 `TurnSubmissionCoordinator.beginTraceAndRecordIngress` 消除 4 处重复 trace/ingress；将 `RecoverTurnCommand.swift:78` `var groupIDs` 改为 `let` 消除最后一条编译器警告。经 Neon 审查发现 `finalizeCloseSession` 中 `acquireCloseSiblingLeases` 早于 `closeRecoveryOutcome`/`.unreadable` 校验及未使用 `CloseTargetSnapshot.tracked`，已直接修正并通过 `make test`（47/47，16.23s）。注：`DecodedToolCallMerger` 与 `TurnEngine` 工具身份解析存在 4 处语义差异（`open` 门控、上限截断、ID 改写、`trackedToolCalls[execution] == nil`），按“功能与重构分离”原则暂不强行合并。

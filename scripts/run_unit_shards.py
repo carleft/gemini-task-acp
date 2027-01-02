@@ -22,18 +22,24 @@ MAX_WORKERS = 6
 DEFAULT_WEIGHT = 0.6
 
 WEIGHTS: dict[str, float] = {
-    "AcpServer": 8.9,
-    "ChatHistoryCleanup": 7.2,
-    "DBReplySource": 5.8,
+    "AcpServer": 15.9,
+    "ChatHistoryCleanup": 7.4,
+    "DBReplySource": 5.7,
+    "ToolCallImage": 4.7,
     "TurnPipeline": 4.2,
-    "FolderAuth": 3.8,
+    "P12Remediation": 3.9,
+    "FolderAuth": 3.9,
     "ClientAdapter": 3.7,
-    "ToolCallImage": 3.2,
+    "AXProcessLock": 2.9,
+    "PermissionCancel": 2.9,
     "ImageInputAndPromptGuard": 2.8,
-    "TurnLog": 2.2,
-    "ReduceAXOperations": 1.7,
-    "NewChatBinding": 1.6,
-    "TurnTrace": 1.5,
+    "P14Remediation": 2.4,
+    "TurnLog": 2.3,
+    "ReduceAXOperations": 1.6,
+    "P06Isolation": 1.5,
+    "TurnTrace": 1.4,
+    "AXSelfHeal": 1.3,
+    "NewChatBinding": 1.1,
 }
 
 _active_procs: list[subprocess.Popen] = []

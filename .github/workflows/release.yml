@@ -37,7 +37,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ startsWith(github.event.inputs.version || github.ref_name, 'v') && (github.event.inputs.version || github.ref_name) || format('v{0}', github.event.inputs.version || github.ref_name) }}
   cancel-in-progress: false
 
 jobs:
@@ -94,6 +94,9 @@ jobs:
 
       - name: Run tests
         run: make test
+
+      - name: Run Node wrapper tests
+        run: node --test scripts/test_setup_t3.mjs scripts/test_uninstall_t3.mjs
 
       - name: Import Apple signing certificate
         id: signing
@@ -289,6 +292,15 @@ jobs:
           }
           test -f dist/packaging/npm/LICENSE
           node -e 'const pkg = require("./dist/packaging/npm/package.json"); if (pkg.license !== "SEE LICENSE IN LICENSE") { console.error("Unexpected license:", pkg.license); process.exit(1); }'
+          npm pack --ignore-scripts --pack-destination "$SMOKE_DIR" ./dist/packaging/npm
+          npm install --offline --ignore-scripts --prefix "$SMOKE_DIR/install" --no-audit --no-fund \
+            "$SMOKE_DIR/gemini-task-acp-${VERSION}.tgz"
+          installed_ver="$("$SMOKE_DIR/install/node_modules/.bin/gemini-task-acp" --version)"
+          echo "Installed npm --version: ${installed_ver}"
+          [[ "$installed_ver" == "gemini-task-acp ${VERSION}" ]] || {
+            echo "Unexpected installed npm --version output: ${installed_ver}" >&2
+            exit 1
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

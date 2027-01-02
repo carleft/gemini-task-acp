@@ -182,7 +182,6 @@ Public configuration keys and the 2 public env vars live in [`docs/configuration
 | `GEMINI_TASK_ACP_BIN` | Bundled `vendor/gemini-task-acp` | Override the binary path launched by the npm wrapper script (for example, `.build/gemini-task-acp`). |
 | `GEMINI_TASK_ACP_OPEN_BIN` | `/usr/bin/open` | Test override for the macOS `open` binary used by `setup`. |
 | `GEMINI_TASK_ACP_TEST_BINARY` | `.build/gemini-task-acp` | Override binary path used by `scripts/test_acp_mock.py`. |
-| `GEMINI_TASK_ACP_VERSION_OVERRIDE` | empty | Build/test version override. |
 | `GEMINI_TASK_ACP_CODESIGN_IDENTITY` | empty | Signing identity name read by `scripts/codesign-local.sh`. |
 | `CODESIGN_IDENTITY` | empty | `Makefile` signing identity (takes precedence over `GEMINI_TASK_ACP_CODESIGN_IDENTITY`). |
 | `GEMINI_TASK_ACP_MACOS_TARGET` | `14.0` | Deployment target override in `scripts/build-release.sh`. |
