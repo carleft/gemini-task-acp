@@ -75,7 +75,7 @@ enum RecoverTurnCommand {
         }
         let aliases = ChatIDNormalizer.seedCandidateIDs(marker.chatUUID)
         let sidecarFallback = TurnIsolationCoordinator.fallbackMap(from: sidecarLoad) ?? [:]
-        var groupIDs = TurnIsolationCoordinator.groupSessionIDsIncludingSidecar(
+        let groupIDs = TurnIsolationCoordinator.groupSessionIDsIncludingSidecar(
             rows: rows, sessionId: sessionId, aliases: aliases, fallbackBySession: sidecarFallback
         )
 
