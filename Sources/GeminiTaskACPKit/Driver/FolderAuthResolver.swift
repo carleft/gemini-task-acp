@@ -97,10 +97,9 @@ enum FolderAuthResolver {
         }
         if customPlist, let extras = dict["test_connected_folders"] as? [String] {
             for raw in extras {
-                let folder = canonical(raw)
-                if isAllowedRoot(folder) {
-                    paths.insert(folder)
-                }
+                guard case .resolved(let folder) = PathCanonicalizer.canonicalResult(raw),
+                      isAllowedRoot(folder) else { continue }
+                paths.insert(folder)
             }
         }
         return paths.sorted()

@@ -11,8 +11,10 @@ struct TurnStallWatchdog {
     private let timeout: TimeInterval
     private let clock: () -> TimeInterval
     private(set) var didReset = false
-    private var progressAt: TimeInterval?
+    private var accumulatedActive: TimeInterval = 0
+    private var segmentStart: TimeInterval?
     private var firstRepeatAt: TimeInterval?
+    private var paused = false
     private var lastAssistant: TurnObservation?
     private var highestPK: Int64 = 0
     private var activities = 0
@@ -24,50 +26,86 @@ struct TurnStallWatchdog {
         self.clock = clock
     }
 
+    /// Flush any running active segment and stay paused while a permission reverse request blocks the turn loop.
+    mutating func suspendForPermissionReverseRequest(at now: TimeInterval) {
+        if let segmentStart {
+            accumulatedActive += max(0, now - segmentStart)
+            self.segmentStart = nil
+            firstRepeatAt = nil
+        }
+        paused = true
+        didReset = true
+    }
+
     mutating func observe(
         _ sample: TurnObservation, waiting: Bool = false, minimumWindow: TimeInterval = 0
     ) -> Expiry? {
         didReset = false
         guard sample.error == nil else { return nil }
+        var skipSettlingRepeatAnchor = false
         if sample.origin == .assistant {
             let advanced = recordHighs(sample)
             if advanced || (lastAssistant.map { Self.changed(from: $0, to: sample) } ?? true) {
-                progressAt = nil
+                resetActiveClock(at: clock())
+                skipSettlingRepeatAnchor = true
             }
             lastAssistant = sample
         }
-        // Approval includes the synchronous reverse request, click retries and convergence.
-        // Discard the clock, so the first eligible read after a wait starts a fresh window.
         let userWait = sample.waitingForInput && !TurnEngine.hasCardlessConsent(sample)
         let browserWait = sample.browserWaitingForUser
         let retrying = sample.resultEvidence == .retrying
-        let pauseProgress = waiting || sample.approval != nil
+        let shouldPause = waiting || sample.approval != nil
             || (!retrying && (userWait || browserWait))
-        if pauseProgress {
-            didReset = true
-            progressAt = nil
+        if shouldPause {
+            enterPause(at: clock())
             return nil
+        }
+        if paused {
+            leavePause(at: clock())
         }
         guard sample.origin != .none else { return nil }
         let now = clock()
-        guard let progressAt else {
+        if segmentStart == nil {
             didReset = true
-            self.progressAt = now
+            segmentStart = now
             firstRepeatAt = nil
             return nil
         }
-        // Expiry is provisional until the engine has tried to finish this read.
         var window = Self.isActive(lastAssistant ?? sample) ? timeout * 3 : timeout
-        if minimumWindow.isFinite && minimumWindow > 0 {
-            // StreamingDiff begins settling on the first unchanged read. Allow that
-            // delay once, even if a slow DB read already consumed a very short T.
+        if minimumWindow.isFinite && minimumWindow > 0, let segmentStart, !skipSettlingRepeatAnchor {
             if firstRepeatAt == nil { firstRepeatAt = now }
-            let delay = sample.dbCompletion == .streaming ? 0 : (firstRepeatAt ?? now) - progressAt
+            let delay = sample.dbCompletion == .streaming ? 0 : (firstRepeatAt ?? now) - segmentStart
             window = max(window, delay + minimumWindow)
         }
-        let elapsed = now - progressAt
+        let elapsed = accumulatedActive + (now - (segmentStart ?? now))
         guard elapsed >= window else { return nil }
         return Expiry(window: window, elapsed: elapsed, origin: sample.origin)
+    }
+
+    private mutating func enterPause(at now: TimeInterval) {
+        guard !paused else { return }
+        if let segmentStart {
+            accumulatedActive += max(0, now - segmentStart)
+        }
+        segmentStart = nil
+        firstRepeatAt = nil
+        paused = true
+        didReset = true
+    }
+
+    private mutating func leavePause(at now: TimeInterval) {
+        paused = false
+        segmentStart = now
+        firstRepeatAt = nil
+        didReset = true
+    }
+
+    private mutating func resetActiveClock(at now: TimeInterval) {
+        accumulatedActive = 0
+        segmentStart = now
+        firstRepeatAt = nil
+        paused = false
+        didReset = true
     }
 
     private mutating func recordHighs(_ sample: TurnObservation) -> Bool {

@@ -119,19 +119,22 @@ final class TurnExecutor {
     private let submissionCoordinator: TurnSubmissionCoordinator
     private let finalizationCoordinator: TurnFinalizationCoordinator
     private let failureAnnotator: TurnFailureAnnotator
+    private let promptInputImageStore: PromptInputImageStore
 
     init(
         driver: AgentDriver,
         sessions: SessionStore,
         transport: AcpTransport,
         turnLog: TurnLog,
-        environmentOverride: [String: String]? = nil
+        environmentOverride: [String: String]? = nil,
+        promptInputImageStore: PromptInputImageStore = .shared
     ) {
         self.driver = driver
         self.sessions = sessions
         self.transport = transport
         self.turnLog = turnLog
         self.environmentOverride = environmentOverride
+        self.promptInputImageStore = promptInputImageStore
         let recorder = TurnTraceRecorder(turnLog: turnLog)
         self.recorder = recorder
         self.emitter = TurnEventEmitter(transport: transport, turnLog: turnLog)
@@ -185,10 +188,18 @@ final class TurnExecutor {
         }
     }
 
+    enum PermissionCancelCause: Equatable {
+        case userCancelled
+        case deadline
+        case invalidResponse
+        case transportClosed
+        case noResponse
+    }
+
     enum PermissionChoice {
         case allow
         case reject
-        case cancelled
+        case cancelled(PermissionCancelCause)
     }
 
     private static func hasTerminalReply(_ sample: TurnObservation) -> Bool {
@@ -259,6 +270,11 @@ final class TurnExecutor {
             return .failure(L10n.acpTurnFailed(locale: locale), data: ["code": "UNSETTLED_TURN", "stopConfirmed": false])
         case .groupLeaseBusy:
             return .failure(L10n.acpTurnAlreadyInProgress(locale: locale))
+        case .sidecarUnreadable:
+            return .failure(
+                L10n.acpTurnFailed(locale: locale),
+                data: ["code": "RECOVERY_SIDECAR_UNREADABLE", "stopConfirmed": false]
+            )
         }
         if transport.outputClosed || control.isOutputClosed() {
             return .failure(
@@ -304,7 +320,19 @@ final class TurnExecutor {
             unresolvedConsentGrace: RuntimeConfig.unresolvedConsentGrace(environment: environment),
             locale: locale
         )
-        let presenter = selected.makeTurnPresenter(turnTag: turnTag, locale: locale)
+        let env = runtimeEnvironment
+        let mediaDirectory = GeneratedImageMediaStore.resolvedDirectory(environment: env)
+        let artifactDirectory = DocumentArtifactStore.resolvedDirectory(environment: env)
+        let presenter = selected.makeTurnPresenter(
+            turnTag: turnTag,
+            locale: locale,
+            mediaDirectory: mediaDirectory,
+            artifactDirectory: artifactDirectory
+        )
+        defer {
+            DocumentArtifactStore.clearTurnProtection()
+            GeneratedImageMediaStore.clearTurnProtection()
+        }
         let imageExport = imageExportCoordinator.makeInitialState(chatUUID: chatUUID)
         var permissions = PermissionGate()
         let clickRetryPolicy = approvalClickRetryPolicy ?? ApprovalClickRetryPolicy.from(environment: environment)
@@ -340,7 +368,7 @@ final class TurnExecutor {
                 answer: sample.markdown, byteSize: sample.byteSize, now: now
             )
             stall = watchdog.observe(
-                sample, waiting: recovering,
+                sample, waiting: recovering || sample.approval != nil,
                 minimumWindow: engine.minimumFinishWindow(for: sample)
             )
             if watchdog.didReset { confirmationErrors.reset() }
@@ -558,6 +586,7 @@ final class TurnExecutor {
                sample.dbDiagnostic != "transient-timeout",
                sample.dbDiagnostic != "hard-failure",
                sample.resultEvidence == .retrying {
+                engine.resetShorterPrefixEvidence()
                 if retryingSince == nil {
                     retryingSince = Date()
                 } else if Date().timeIntervalSince(retryingSince!) >= maxResultRetryDuration {
@@ -637,6 +666,7 @@ final class TurnExecutor {
                     }
                     return failObservation(sample, shouldStop: errorEval.shouldStopConversation)
                 }
+                engine.resetShorterPrefixEvidence()
                 driver.waitForNextPoll(timeout: driver.pollInterval)
                 continue
             }
@@ -714,32 +744,20 @@ final class TurnExecutor {
                         )
                     },
                     finishPermissionCancel: {
-                        _ = TurnStopCoordinator.stopIfNeeded(
-                            driver: driver,
+                        finishPermissionDeadlineTurn(
                             chatUUID: chatUUID,
-                            control: control,
-                            selectedOnly: false
-                        )
-                        turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: "because=permission")
-                        trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: "permission")
-                        dispatch(
-                            output: engine.markStopped(reason: "permission"),
+                            engine: engine,
                             presenter: presenter,
-                            sessionId: stored.sessionId,
+                            stored: stored,
                             turnId: turnId,
                             obsSeq: obsSeq,
                             sample: sample,
                             trace: trace,
-                            chatUUID: chatUUID,
                             imageExport: imageExport,
                             control: control,
-                            counters: &counters
+                            counters: &counters,
+                            polls: polls
                         )
-                        recorder.logEnd(
-                            trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "cancelled", because: "permission",
-                            sample: sample, engine: engine, polls: polls, counters: counters
-                        )
-                        return .stop("cancelled")
                     },
                     onClickFailureReason: { lastPermissionFailureReason = $0 },
                     failPermissionClick: { message in
@@ -893,6 +911,9 @@ final class TurnExecutor {
                             control: control,
                             chatUUID: chatUUID
                         )
+                    },
+                    onPermissionReverseWait: {
+                        watchdog.suspendForPermissionReverseRequest(at: Date().timeIntervalSince1970)
                     }
                 )
                 switch step {
@@ -996,6 +1017,7 @@ final class TurnExecutor {
                    finalSample.dbDiagnostic != "transient-timeout",
                    finalSample.dbDiagnostic != "hard-failure",
                    finalSample.resultEvidence == .retrying {
+                    engine.resetShorterPrefixEvidence()
                     if retryingSince == nil {
                         retryingSince = Date()
                     } else if Date().timeIntervalSince(retryingSince!) >= maxResultRetryDuration {
@@ -1016,6 +1038,7 @@ final class TurnExecutor {
                         }
                         return failObservation(failed, shouldStop: errorEval.shouldStopConversation)
                     }
+                    engine.resetShorterPrefixEvidence()
                     driver.waitForNextPoll(timeout: driver.pollInterval)
                     continue
                 }
@@ -1140,7 +1163,20 @@ final class TurnExecutor {
         trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: reason)
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: reason)
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: fields)
-        var timeoutData: [String: Any]? = (stall != nil || retryExhausted) ? ["reason": reason] : nil
+        var timeoutData: [String: Any]? = (stall != nil || retryExhausted)
+            ? ["code": TurnTerminalOutcome.outcomeFailedCode, "reason": reason]
+            : nil
+        if let deadline, Date() >= deadline, stall == nil {
+            timeoutData = [
+                "code": TurnTerminalOutcome.outcomeFailedCode,
+                "reason": retryExhausted ? "db-retry-exhausted" : "turn-timeout",
+            ]
+        }
+        if counters.hasPartialOutput {
+            if timeoutData != nil {
+                timeoutData?["partial"] = true
+            }
+        }
         timeoutData = TurnIsolationCoordinator.attachStopUnconfirmedData(
             to: timeoutData,
             evidence: control.lastStopEvidence()
@@ -1150,6 +1186,8 @@ final class TurnExecutor {
             failureMessage = L10n.acpTurnFailed(locale: locale)
         } else if let stall {
             failureMessage = L10n.acpPostAssistantStall(seconds: Self.timeoutLabel(stall.window), locale: locale)
+        } else if timeoutData?["reason"] as? String == "turn-timeout" {
+            failureMessage = L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale)
         } else {
             failureMessage = L10n.acpTurnTimeout(seconds: Self.timeoutLabel(turnTimeout ?? 0), locale: locale)
         }
@@ -1309,6 +1347,66 @@ final class TurnExecutor {
 
     func emitImageBlock(sessionId: String, dataBase64: String, mimeType: String, messageId: String?) {
         emitter.emitImageBlock(sessionId: sessionId, dataBase64: dataBase64, mimeType: mimeType, messageId: messageId)
+    }
+
+    private func finishPermissionDeadlineTurn(
+        chatUUID: String,
+        engine: TurnEngine,
+        presenter: TurnPresenter,
+        stored: SessionRecord,
+        turnId: String,
+        obsSeq: Int,
+        sample: TurnObservation,
+        trace: TurnTrace,
+        imageExport: ImageExportTurnState,
+        control: TurnControl,
+        counters: inout TurnDispatchCounters,
+        polls: Int
+    ) -> TurnOutcome {
+        let stopped = TurnStopCoordinator.stopIfNeeded(
+            driver: driver,
+            chatUUID: chatUUID,
+            control: control,
+            selectedOnly: false
+        )
+        let stopConfirmed = control.lastStopEvidence()?.stopConfirmed ?? stopped
+        let locale = L10n.resolve(environment: runtimeEnvironment)
+        let failureReason = "permission-deadline"
+        turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "fail", fields: "because=\(failureReason)")
+        trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: failureReason)
+        dispatch(
+            output: engine.markFailed(reason: failureReason),
+            presenter: presenter,
+            sessionId: stored.sessionId,
+            turnId: turnId,
+            obsSeq: obsSeq,
+            sample: sample,
+            trace: trace,
+            chatUUID: chatUUID,
+            imageExport: imageExport,
+            control: control,
+            counters: &counters
+        )
+        var data: [String: Any] = [
+            "code": TurnTerminalOutcome.outcomeFailedCode,
+            "reason": failureReason,
+            "stopConfirmed": stopConfirmed,
+        ]
+        if counters.hasPartialOutput { data["partial"] = true }
+        data = TurnIsolationCoordinator.attachStopUnconfirmedData(to: data, evidence: control.lastStopEvidence()) ?? data
+        recorder.logEnd(
+            trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: failureReason,
+            sample: sample, engine: engine, polls: polls, counters: counters
+        )
+        return failureAnnotator.annotate(
+            message: L10n.acpTurnFailed(locale: locale),
+            errorData: data,
+            plausible: true,
+            reason: failureReason,
+            turnId: turnId,
+            obsSeq: obsSeq,
+            locale: locale
+        )
     }
 
     private func finishClientCancelTurn(
@@ -1480,6 +1578,6 @@ final class TurnExecutor {
     }
 
     private func cleanupTemporaryAttachments(_ attachments: [PromptAttachment]) {
-        PromptInputImageStore.shared.cleanup(attachments)
+        promptInputImageStore.cleanup(attachments)
     }
 }

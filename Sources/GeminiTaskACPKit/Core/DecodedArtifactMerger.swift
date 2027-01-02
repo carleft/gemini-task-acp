@@ -35,6 +35,7 @@ extension DecodedMediaSupport {
         var order: [String] = []
         var byKey: [String: DecodedDocumentArtifact] = [:]
         var keyByTitleStub: [String: String] = [:]
+        var keyByUniqueTitle: [String: String] = [:]
 
         func canonicalKey(for artifact: DecodedDocumentArtifact) -> String {
             let trimmedID = artifact.artifactID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -67,6 +68,23 @@ extension DecodedMediaSupport {
                       let stubKey = keyByTitleStub[trimmedTitle],
                       byKey[stubKey] != nil {
                 matchedKey = stubKey
+            } else if !isEmptyStub && trimmedID.isEmpty && !trimmedTitle.isEmpty,
+                      let stubKey = keyByTitleStub[trimmedTitle],
+                      let stub = byKey[stubKey],
+                      stub.inlineContent.isEmpty {
+                matchedKey = stubKey
+            } else if !isEmptyStub && !trimmedID.isEmpty && !trimmedTitle.isEmpty,
+                      let stubKey = keyByTitleStub[trimmedTitle],
+                      let stub = byKey[stubKey],
+                      stub.inlineContent.isEmpty {
+                matchedKey = stubKey
+            } else if !isEmptyStub && trimmedID.isEmpty && !trimmedTitle.isEmpty,
+                      let titleKey = keyByUniqueTitle[trimmedTitle],
+                      let existingTitleArtifact = byKey[titleKey],
+                      !existingTitleArtifact.inlineContent.isEmpty,
+                      existingTitleArtifact.inlineContent != artifact.inlineContent {
+                keyByUniqueTitle.removeValue(forKey: trimmedTitle)
+                matchedKey = nil
             } else {
                 matchedKey = nil
             }
@@ -83,24 +101,22 @@ extension DecodedMediaSupport {
                 }
                 if !trimmedTitle.isEmpty {
                     keyByTitleStub.removeValue(forKey: trimmedTitle)
+                    if !artifact.inlineContent.isEmpty {
+                        keyByUniqueTitle[trimmedTitle] = newKey != targetKey ? newKey : targetKey
+                    }
                 }
             } else if order.count < maxDocumentArtifacts {
                 order.append(rawKey)
                 byKey[rawKey] = artifact
                 if isEmptyStub && trimmedID.isEmpty && !trimmedTitle.isEmpty {
                     keyByTitleStub[trimmedTitle] = rawKey
+                } else if !isEmptyStub && trimmedID.isEmpty && !trimmedTitle.isEmpty,
+                          keyByUniqueTitle[trimmedTitle] == nil {
+                    keyByUniqueTitle[trimmedTitle] = rawKey
                 }
             }
         }
         return order.compactMap { byKey[$0] }
-    }
-
-    private static func documentContentPreferenceScore(_ content: String) -> Int {
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return 0 }
-        var score = trimmed.utf8.count
-        if trimmed.contains("```") { score -= 100_000 }
-        return score
     }
 
     private static func mergeSingleDocumentArtifact(
@@ -109,11 +125,17 @@ extension DecodedMediaSupport {
     ) -> DecodedDocumentArtifact {
         let incomingHasContent = !incoming.inlineContent.isEmpty
         let existingHasContent = !existing.inlineContent.isEmpty
-        let incomingScore = documentContentPreferenceScore(incoming.inlineContent)
-        let existingScore = documentContentPreferenceScore(existing.inlineContent)
         let preferIncomingContent: Bool
         if incomingHasContent && existingHasContent {
-            preferIncomingContent = incomingScore > existingScore
+            if incoming.inlineContent == existing.inlineContent {
+                preferIncomingContent = incoming.contentByteCount >= existing.contentByteCount
+            } else if !existing.inlineContent.isEmpty && incoming.inlineContent.count > existing.inlineContent.count {
+                preferIncomingContent = true
+            } else if incoming.inlineContent.count < existing.inlineContent.count {
+                preferIncomingContent = false
+            } else {
+                preferIncomingContent = true
+            }
         } else {
             preferIncomingContent = incomingHasContent || !existingHasContent
         }

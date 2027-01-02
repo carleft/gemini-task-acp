@@ -258,7 +258,13 @@ final class PermissionCancelTests {
         let elapsed = Date().timeIntervalSince(started)
         XCTAssertNotNil(resp, "turnDeadline must bound permission wait")
         XCTAssertTrue(elapsed < 1.5, "turnDeadline permission wait took \(elapsed)s, expected < 1.5s")
-        XCTAssertEqual((resp?["result"] as? [String: Any])?["stopReason"] as? String, "cancelled")
+        XCTAssertNil((resp?["result"] as? [String: Any])?["stopReason"] as? String)
+        let error = resp?["error"] as? [String: Any]
+        XCTAssertEqual(error?["code"] as? Int, -32603)
+        let data = error?["data"] as? [String: Any]
+        XCTAssertEqual(data?["code"] as? String, "GEMINI_TURN_FAILED")
+        XCTAssertEqual(data?["reason"] as? String, "permission-deadline")
+        XCTAssertEqual(data?["stopConfirmed"] as? Bool, true)
     }
 
     private func testEOFUnblocksPendingPermissionWaitCleanly() throws {

@@ -318,10 +318,14 @@ struct AttemptedApprovalRecord: Equatable {
 
 /// Pure decision logic for permission-click retries and post-click convergence across poll cycles.
 struct ApprovalClickCoordinator {
+    static let maxBackupAlertDismissals = 3
+    static let backupAlertRetryDelay: TimeInterval = 0.8
+
     var retry: ApprovalClickRetryTracker?
     var convergence: PostClickConvergence?
     var lastFailureReason: String?
     var screenLockWaitedSeconds: TimeInterval = 0
+    var backupAlertDismissals: Int = 0
     var attemptedApprovals: [String: AttemptedApprovalRecord] = [:]
     let policy: ApprovalClickRetryPolicy
 
@@ -341,6 +345,7 @@ struct ApprovalClickCoordinator {
         retry = nil
         lastFailureReason = nil
         screenLockWaitedSeconds = 0
+        backupAlertDismissals = 0
     }
 
     mutating func clearConvergence() {
@@ -354,6 +359,7 @@ struct ApprovalClickCoordinator {
         retry = nil
         lastFailureReason = nil
         screenLockWaitedSeconds = 0
+        backupAlertDismissals = 0
         convergence = nil
     }
 
@@ -402,6 +408,7 @@ struct ApprovalClickCoordinator {
         retry = nil
         lastFailureReason = nil
         screenLockWaitedSeconds = 0
+        backupAlertDismissals = 0
         convergence = state
     }
 
@@ -409,6 +416,7 @@ struct ApprovalClickCoordinator {
         retry = nil
         lastFailureReason = nil
         screenLockWaitedSeconds = 0
+        backupAlertDismissals = 0
     }
 
     mutating func recordNonRetryableFailure(reason: String) {
@@ -416,6 +424,44 @@ struct ApprovalClickCoordinator {
         convergence = nil
         lastFailureReason = reason
         screenLockWaitedSeconds = 0
+        backupAlertDismissals = 0
+    }
+
+    /// Records a dismissed mid-turn backup-failure alert (`Continue` clicked).
+    /// Arms/preserves retry for the underlying approval without consuming `completedPollRounds`,
+    /// bounded by `maxBackupAlertDismissals` so a stuck alert cannot loop indefinitely.
+    mutating func recordBackupAlertDismissed(
+        approval: ApprovalRequest,
+        allow: Bool,
+        now: TimeInterval
+    ) -> ApprovalClickPollAction {
+        backupAlertDismissals += 1
+        if backupAlertDismissals > Self.maxBackupAlertDismissals {
+            lastFailureReason = "backup-alert-stuck"
+            retry = nil
+            return .failTurn(
+                message: "backup failure alert kept reappearing in Gemini.app after \(Self.maxBackupAlertDismissals) continue attempt(s); try handling it manually in Gemini.app"
+            )
+        }
+        let delay = policy.pollBackoff == 0 ? 0 : Self.backupAlertRetryDelay
+        let nextAt = now + delay
+        lastFailureReason = "backup-alert-dismissed"
+        if var active = retry, active.matches(approval), active.allow == allow, active.matchesDecisionContext(approval) {
+            active.nextAttemptAt = nextAt
+            retry = active
+        } else {
+            retry = ApprovalClickRetryTracker(
+                dedupKey: approval.dedupKey,
+                allow: allow,
+                completedPollRounds: 0,
+                nextAttemptAt: nextAt,
+                allowActionField: approval.allowActionField,
+                isHostLevelConsent: approval.isHostLevelConsent,
+                semantics: approval.actionSemantics.rawValue,
+                expectedApproval: approval
+            )
+        }
+        return .waitUntil(nextAt)
     }
 
     mutating func recordFirstClickFailure(

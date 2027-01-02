@@ -1,10 +1,15 @@
 import Foundation
 
 public enum GeminiTaskACPCLI {
+    public static func isAcpEntryArguments(_ arguments: [String]) -> Bool {
+        let args = arguments.filter { $0 != "--mock" }
+        return args.isEmpty || args == ["--acp"]
+    }
+
     public static func run(arguments: [String]) -> Int32 {
         let mock = arguments.contains("--mock")
         let args = arguments.filter { $0 != "--mock" }
-        if args.isEmpty || arguments == ["--acp"] {
+        if isAcpEntryArguments(arguments) {
             return AcpServer.run(mock: mock)
         }
         switch args[0] {
@@ -36,6 +41,8 @@ public enum GeminiTaskACPCLI {
             return ProbeDBCommand.run(Array(args.dropFirst()))
         case "gc-chats":
             return GCChatsCommand.run(Array(args.dropFirst()))
+        case "recover-turn":
+            return RecoverTurnCommand.run(Array(args.dropFirst()))
         default:
             StderrLog.write(
                 L10n.cliUnknownCommand(args[0], productName: Product.name),

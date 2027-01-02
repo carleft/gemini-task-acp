@@ -9,7 +9,10 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const crypto = require("crypto");
+const {
+  readSettingsFile,
+  atomicWriteSettingsText,
+} = require("./settings-file.js");
 const {
   DEFAULT_PORT,
   DEFAULT_INSTANCE_ID,
@@ -65,9 +68,21 @@ function parsePort(raw, source) {
   return value;
 }
 
+function resolveHomeDir(env) {
+  if (typeof env.HOME === "string" && env.HOME.trim()) return env.HOME.trim();
+  return os.homedir();
+}
+
+function resolveDefaultBaseDir(env) {
+  if (typeof env.T3CODE_HOME === "string" && env.T3CODE_HOME.length > 0) {
+    return env.T3CODE_HOME.trim();
+  }
+  return path.join(resolveHomeDir(env), ".t3");
+}
+
 function parseArgs(argv, env, legacy) {
   const opts = {
-    baseDir: env.T3CODE_HOME || path.join(os.homedir(), ".t3"),
+    baseDir: resolveDefaultBaseDir(env),
     port: DEFAULT_PORT,
     instanceId: DEFAULT_INSTANCE_ID,
     dryRun: false,
@@ -110,69 +125,6 @@ function parseArgs(argv, env, legacy) {
   return opts;
 }
 
-function readSettingsFile(settingsPath) {
-  const parent = path.dirname(settingsPath);
-  try {
-    const pst = fs.lstatSync(parent);
-    if (pst.isSymbolicLink()) {
-      throw new Error(`refusing symlink parent directory for settings: ${parent}`);
-    }
-  } catch (err) {
-    if (!err || err.code !== "ENOENT") throw err;
-  }
-  const settingsMaxBytes = 16 * 1024 * 1024;
-  let raw;
-  let fileMode = 0o600;
-  try {
-    const st = fs.lstatSync(settingsPath);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new Error(`refusing non-regular settings file: ${settingsPath}`);
-    }
-    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
-      throw new Error(`refusing foreign-owned settings file: ${settingsPath}`);
-    }
-    fileMode = st.mode & 0o777;
-    const flags =
-      fs.constants.O_RDONLY |
-      (fs.constants.O_NOFOLLOW || 0) |
-      (fs.constants.O_NONBLOCK || 0);
-    const fd = fs.openSync(settingsPath, flags);
-    try {
-      const fst = fs.fstatSync(fd);
-      if (!fst.isFile() || (typeof process.getuid === "function" && fst.uid !== process.getuid())) {
-        throw new Error(`refusing non-regular settings file: ${settingsPath}`);
-      }
-      if (fst.size > settingsMaxBytes) {
-        throw new Error(`refusing oversized settings file: ${settingsPath}`);
-      }
-      raw = fs.readFileSync(fd, "utf8");
-      fileMode = fst.mode & 0o777;
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch (err) {
-    if (err && err.code === "ENOENT") return { existed: false, settings: {} };
-    throw err instanceof Error && err.message.startsWith("refusing")
-      ? err
-      : new Error(`failed to read ${settingsPath}: ${err.message}`);
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    throw new Error(`existing ${settingsPath} is not valid JSON (${err.message}); refusing to modify it.`);
-  }
-  if (!isPlainObject(parsed)) {
-    throw new Error(`existing ${settingsPath} does not contain a JSON object; refusing to modify it.`);
-  }
-  if (parsed.providerInstances !== undefined && !isPlainObject(parsed.providerInstances)) {
-    throw new Error(
-      `existing ${settingsPath} has a non-object "providerInstances" value; refusing to modify it.`
-    );
-  }
-  return { existed: true, settings: parsed, rawText: raw, fileMode };
-}
-
 function findMatchingProjectOverrides(settings, instanceId) {
   const matched = [];
   if (!isPlainObject(settings.projectSettingsOverrides)) return matched;
@@ -204,40 +156,6 @@ function chooseMode(opts, { portOpen, hasWebSocket, t3 }) {
   );
 }
 
-function createSecureBackup(settingsPath, rawText) {
-  const stamp = new Date().toISOString().replace(/[-:.]/g, "");
-  const base = `${settingsPath}.bak-${stamp}`;
-  for (let n = 0; ; n++) {
-    const candidate = n === 0 ? base : `${base}-${n}`;
-    try {
-      const flags =
-        fs.constants.O_WRONLY |
-        fs.constants.O_CREAT |
-        fs.constants.O_EXCL |
-        (fs.constants.O_NOFOLLOW || 0);
-      const fd = fs.openSync(candidate, flags, 0o600);
-      try {
-        fs.fchmodSync(fd, 0o600);
-        fs.writeFileSync(fd, rawText, "utf8");
-        fs.fsyncSync(fd);
-      } catch (writeErr) {
-        try {
-          fs.unlinkSync(candidate);
-        } catch (_unlinkErr) {
-          // ignore cleanup errors
-        }
-        throw writeErr;
-      } finally {
-        fs.closeSync(fd);
-      }
-      return candidate;
-    } catch (err) {
-      if (err && err.code === "EEXIST") continue;
-      throw err;
-    }
-  }
-}
-
 function writeSettingsWithoutInstance(settingsPath, settings, instanceId, readMeta = {}) {
   const next = deepClone(settings);
   if (isPlainObject(next.providerInstances)) {
@@ -257,47 +175,12 @@ function writeSettingsWithoutInstance(settingsPath, settings, instanceId, readMe
     }
   }
 
-  const fileMode = readMeta.fileMode ?? 0o600;
   if (!readMeta.rawText) {
     throw new Error(`missing existing settings at ${settingsPath}`);
   }
 
-  const dir = path.dirname(settingsPath);
-  const backupPath = createSecureBackup(settingsPath, readMeta.rawText);
-
-  const tmpPath = path.join(
-    dir,
-    `settings.json.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`
-  );
   const text = JSON.stringify(next, null, 2) + "\n";
-  let fd;
-  try {
-    const flags =
-      fs.constants.O_WRONLY |
-      fs.constants.O_CREAT |
-      fs.constants.O_EXCL |
-      (fs.constants.O_NOFOLLOW || 0);
-    fd = fs.openSync(tmpPath, flags, fileMode);
-    fs.fchmodSync(fd, fileMode);
-    fs.writeFileSync(fd, text, "utf8");
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    fd = undefined;
-    fs.renameSync(tmpPath, settingsPath);
-  } catch (err) {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {}
-    try {
-      fs.unlinkSync(backupPath);
-    } catch {}
-    throw new Error(`failed to write ${settingsPath}: ${err.message}`);
-  }
+  const { backupPath } = atomicWriteSettingsText(settingsPath, text, readMeta);
   return { backupPath, removedOverrides };
 }
 
@@ -311,7 +194,7 @@ function printPreservedNote() {
   console.log("  - existing chats");
 }
 
-async function execute(opts, addCleanup) {
+async function execute(opts, env, addCleanup) {
   const settingsPath = path.join(opts.baseDir, "userdata", "settings.json");
   const read = readSettingsFile(settingsPath);
   const settings = read.settings;
@@ -357,7 +240,7 @@ async function execute(opts, addCleanup) {
   const overrideKeys = findMatchingProjectOverrides(settings, opts.instanceId);
   const portOpen = await checkPortOpen(opts.port);
   const hasWebSocket = typeof WebSocket === "function";
-  const t3 = resolveT3(opts.baseDir);
+  const t3 = resolveT3(opts.baseDir, env);
   const mode = chooseMode(opts, { portOpen, hasWebSocket, t3 });
 
   if (opts.dryRun) {
@@ -395,9 +278,9 @@ async function execute(opts, addCleanup) {
   let token = null;
   let revoked = false;
   const revokeOnce = () => {
-    if (revoked || !token) return;
+    if (revoked || !token?.revokeKey) return;
     revoked = true;
-    revokeSessions(t3.bin, AUTH_LABEL);
+    revokeSessions(t3.bin, token.revokeKey, { env });
   };
   const removeRpcCleanup = addCleanup(() => {
     closeActiveWebSocket();
@@ -405,16 +288,21 @@ async function execute(opts, addCleanup) {
   });
 
   try {
-    token = issueToken(t3.bin, AUTH_LABEL);
+    token = issueToken(t3.bin, AUTH_LABEL, env);
     await applyRpcRemove({
       port: opts.port,
-      token,
+      token: token.token,
       t3Version: t3.version,
       instanceId: opts.instanceId,
     });
-    await waitForSettingsRemoved(settingsPath, opts.instanceId);
+    const removal = await waitForSettingsRemoved(settingsPath, opts.instanceId, {
+      expectedOverrideCleanup: overrideKeys,
+    });
     console.log("mode: rpc");
     console.log(`removed provider instance "${opts.instanceId}" from T3 Code`);
+    if (removal.overrideCleanupUnverified) {
+      console.log("note: removal acknowledged, override cleanup unverified");
+    }
     printPreservedNote();
     return 0;
   } finally {
@@ -457,7 +345,7 @@ async function runUninstallT3(argv = process.argv.slice(2), env = process.env, l
   };
   process.once("SIGINT", onSigint);
   try {
-    return await execute(opts, addCleanup);
+    return await execute(opts, env, addCleanup);
   } catch (err) {
     console.error(`error: ${err && err.message ? err.message : String(err)}`);
     return 1;
@@ -466,7 +354,13 @@ async function runUninstallT3(argv = process.argv.slice(2), env = process.env, l
   }
 }
 
-module.exports = { runUninstallT3, USAGE };
+module.exports = {
+  runUninstallT3,
+  USAGE,
+  resolveDefaultBaseDir,
+  writeSettingsWithoutInstance,
+  readSettingsFile,
+};
 
 if (require.main === module) {
   runUninstallT3().then((code) => {

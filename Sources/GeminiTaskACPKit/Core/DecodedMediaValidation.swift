@@ -233,7 +233,32 @@ extension DecodedMediaSupport {
     }
 
     static func escapeMarkdownLinkURL(_ url: String) -> String {
-        url.replacingOccurrences(of: ")", with: "%29")
+        var output = ""
+        for scalar in url.unicodeScalars {
+            switch scalar {
+            case "(":
+                output += "%28"
+            case ")":
+                output += "%29"
+            case " ":
+                output += "%20"
+            case "\t":
+                output += "%09"
+            case "\n":
+                output += "%0A"
+            case "\r":
+                output += "%0D"
+            case "<":
+                output += "%3C"
+            case ">":
+                output += "%3E"
+            case "\"":
+                output += "%22"
+            default:
+                output.unicodeScalars.append(scalar)
+            }
+        }
+        return output
     }
 
     static func detectImageMagic(_ data: Data) -> String? {

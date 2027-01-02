@@ -202,12 +202,14 @@ final class PromptInputImageStore {
         expectedIdentity: (dev: dev_t, ino: ino_t)
     ) -> Bool {
         guard let expectedHash = sha256PrefixFromFilename(name) else { return false }
-        guard let (data, identity) = SecureFileSupport.readBoundedRegularFile(
+        guard let read = SecureFileSupport.readBoundedRegularFile(
             dirFD: dirFD,
             name: name,
             maxBytes: DecodedMediaSupport.maxImageBytes,
             requireSingleLink: true
         ) else { return false }
+        let data = read.data
+        let identity = read.identity
         if identity != expectedIdentity { return false }
         return DecodedMediaSupport.sha256Hex16(data) == expectedHash
     }

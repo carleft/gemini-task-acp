@@ -71,6 +71,7 @@ final class T3CodeTurnPresenter: BaseTurnPresenter {
             ))
             return
         }
+        commitActiveF21StepIfNeeded()
         let key = Self.canonicalStepKey(cleaned)
         if !key.isEmpty, seenF21Keys.contains(key) {
             activeThoughtMessageID = nil
@@ -106,13 +107,13 @@ final class T3CodeTurnPresenter: BaseTurnPresenter {
         if dropDuplicateImageContentIfNeeded(image: image, obsSeq: obsSeq, decisions: &decisions) {
             return
         }
-        answerStarted = true
         if let data = image.data, !data.isEmpty {
             if let path = GeneratedImageMediaStore.save(
                 data: data,
                 mimeType: image.mimeType,
                 directory: mediaDirectory
             ) {
+                answerStarted = true
                 rememberEmittedImageContent(image)
                 let fileURL = GeneratedImageMediaStore.fileURL(for: path)
                 let text = markdownImageText(image: image, url: fileURL)
@@ -130,6 +131,7 @@ final class T3CodeTurnPresenter: BaseTurnPresenter {
             }
         }
         if let url = image.url {
+            answerStarted = true
             let text = markdownImageText(image: image, url: url)
             recordImageEmit(
                 markdownText: text,

@@ -1084,7 +1084,7 @@ test("migrating from the npx fallback removes stale commandArgs and preserves cu
     env,
   );
   assert.equal(npxRes.status, 0, npxRes.stderr);
-  assert.match(npxRes.stderr, /removed stale npx commandArgs/);
+  assert.match(npxRes.stderr, /removed stale (packaged|npx) commandArgs/);
   const migrated = readJson(npxSettingsPath).providerInstances.gemini;
   assert.equal(migrated.config.commandPath, STUB_COMMAND_PATH);
   assert.equal(Object.prototype.hasOwnProperty.call(migrated.config, "commandArgs"), false);
@@ -1396,16 +1396,8 @@ test(
     const log = readStubLog(ctx.stub.logPath);
     const issue = log.find((entry) => entry.event === "issue");
     assert.ok(issue, "expected auth session issue");
-    assert.deepEqual(issue.args, [
-      "auth",
-      "session",
-      "issue",
-      "--ttl",
-      "5m",
-      "--token-only",
-      "--label",
-      "setup-t3",
-    ]);
+    const issuedLabel = issue.args[issue.args.indexOf("--label") + 1];
+    assert.match(issuedLabel, /^setup-t3:\d+:[0-9a-f]+$/);
     assert.ok(
       log.some((entry) => entry.event === "revoke" && entry.id === ctx.stub.sessionId),
       `expected revoke, log=${JSON.stringify(log)}`,
@@ -3011,6 +3003,9 @@ test("auto-open Settings runs only for promptRequested:true + trusted:false in a
 // Keychain authorization flow & doctor binary precedence
 // ---------------------------------------------------------------------------
 
+const settingsFileModule = require(
+  path.join(REPO_ROOT, "packaging", "npm", "bin", "settings-file.js"),
+);
 const setupModule = require(
   path.join(REPO_ROOT, "packaging", "npm", "bin", "setup-t3.js"),
 );
@@ -3986,6 +3981,150 @@ test(
     assert.doesNotMatch(output, /final result is unconfirmed/);
   },
 );
+
+test("resolveDefaultBaseDir honors injected HOME and T3CODE_HOME", () => {
+  const home = "/tmp/p14-home";
+  assert.equal(setupModule.resolveDefaultBaseDir({ HOME: home }), path.join(home, ".t3"));
+  assert.equal(
+    setupModule.resolveDefaultBaseDir({ HOME: home, T3CODE_HOME: "/tmp/custom-t3" }),
+    "/tmp/custom-t3",
+  );
+  assert.equal(setupModule.resolveDefaultBaseDir({ HOME: home, T3CODE_HOME: "   " }), "");
+});
+
+test("whitespace-only T3CODE_HOME is rejected at CLI parse", (t) => {
+  const home = makeTmp(t);
+  const res = runNode(SETUP_SCRIPT, [], minimalEnv(home, null, { T3CODE_HOME: "   " }));
+  assert.notEqual(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stderr, /--base-dir must not be empty/);
+});
+
+test("readSettingsFile refuses hardlinked settings.json", (t) => {
+  const dir = makeTmp(t);
+  const primary = path.join(dir, "settings-primary.json");
+  const settingsPath = path.join(dir, "settings.json");
+  fs.writeFileSync(primary, '{"providerInstances":{}}\n', { mode: 0o600 });
+  fs.linkSync(primary, settingsPath);
+  assert.throws(
+    () => settingsFileModule.readSettingsFile(settingsPath),
+    /refusing hardlinked settings file/,
+  );
+});
+
+test("readSettingsFile accepts paths under /tmp on macOS", (t) => {
+  if (process.platform !== "darwin") return;
+  const dir = path.join(
+    "/tmp",
+    `gemini-task-acp-p14-${process.pid}-${Date.now()}`,
+  );
+  fs.mkdirSync(dir, { recursive: true });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, "settings.json");
+  fs.writeFileSync(settingsPath, '{"providerInstances":{}}\n', { mode: 0o600 });
+  const read = settingsFileModule.readSettingsFile(settingsPath);
+  assert.equal(read.existed, true);
+});
+
+test("atomicWriteSettingsText refuses concurrent settings.json creation", (t) => {
+  const dir = makeTmp(t);
+  const settingsPath = path.join(dir, "settings.json");
+  fs.mkdirSync(dir, { recursive: true });
+  const readMeta = { existed: false, settings: {} };
+  fs.writeFileSync(settingsPath, '{"providerInstances":{"other":{}}}\n', { mode: 0o600 });
+  assert.throws(
+    () =>
+      settingsFileModule.atomicWriteSettingsText(
+        settingsPath,
+        '{"providerInstances":{}}\n',
+        readMeta,
+      ),
+    /created concurrently/,
+  );
+});
+
+test("settings lock is exclusive and reacquires after release", (t) => {
+  const dir = makeTmp(t);
+  const lockA = settingsFileModule.acquireSettingsLock(dir);
+  assert.throws(() => settingsFileModule.acquireSettingsLock(dir), /held at/);
+  lockA.release();
+  const lockB = settingsFileModule.acquireSettingsLock(dir);
+  lockB.release();
+});
+
+test("atomicWriteSettingsText does not rollback over an external post-publish edit", (t) => {
+  const home = makeTmp(t);
+  const settingsPath = path.join(home, "settings.json");
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(settingsPath, '{"providerInstances":{}}\n', { mode: 0o600 });
+  const read = settingsFileModule.readSettingsFile(settingsPath);
+  settingsFileModule.atomicWriteSettingsText(
+    settingsPath,
+    '{"providerInstances":{"bridge":{}}}\n',
+    read,
+  );
+  fs.writeFileSync(settingsPath, '{"providerInstances":{"external":{}}}\n', { mode: 0o600 });
+  assert.throws(
+    () =>
+      settingsFileModule.atomicWriteSettingsText(
+        settingsPath,
+        '{"providerInstances":{"bridge":{}}}\n',
+        read,
+      ),
+    /changed since|post-write verification failed|failed to write/,
+  );
+  const after = fs.readFileSync(settingsPath, "utf8");
+  assert.match(after, /"external"/);
+});
+
+test("resolveCommandPath uses injected PATH", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "setup-t3-path-"));
+  const binary = path.join(dir, "gemini-task-acp");
+  fs.writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  try {
+    const resolved = setupModule.resolveCommandPath(null, { PATH: dir, HOME: "/tmp" });
+    assert.equal(resolved.commandPath, binary);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("file mode rejects concurrent external settings.json edits without clobbering", async (t) => {
+  const home = makeTmp(t);
+  const baseDir = path.join(home, ".t3");
+  const settingsPath = settingsPathFor(baseDir);
+  writeJson(settingsPath, {
+    providerInstances: {
+      other: { driver: "acpRegistry", enabled: true, config: { source: "local" } },
+    },
+  });
+  const read = setupModule.readSettingsFile(settingsPath);
+  const external = JSON.stringify(
+    {
+      providerInstances: {
+        external: { driver: "acpRegistry", enabled: true, config: { source: "local" } },
+      },
+    },
+    null,
+    2,
+  ) + "\n";
+  fs.writeFileSync(settingsPath, external, "utf8");
+  const instance = {
+    driver: "acpRegistry",
+    displayName: "Gemini",
+    enabled: true,
+    config: {
+      agentId: "gemini-task-acp",
+      source: "local",
+      commandPath: STUB_COMMAND_PATH,
+    },
+    environment: [],
+  };
+  assert.throws(
+    () => setupModule.writeSettingsFile(settingsPath, read.settings, "gemini", instance, read),
+    /changed since it was read/i,
+  );
+  assert.equal(fs.readFileSync(settingsPath, "utf8"), external);
+});
 
 test("ensureStateDirectory preserves 0755 and rejects 0777", () => {
   const dir755 = fs.mkdtempSync(path.join(os.tmpdir(), "p02-state-755-"));

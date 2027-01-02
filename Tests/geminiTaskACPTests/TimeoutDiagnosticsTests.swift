@@ -569,6 +569,7 @@ final class TimeoutDiagnosticsTests {
             environment: ["GEMINI_TASK_ACP_LOG": unavailableLogDir.appendingPathComponent("turn.log").path],
             directory: unavailableLogDir.path
         )
+        unavailableLog.begin(sessionId: "s", chatUUID: "c", prompt: "p")
         let unavailableFlow = makeFlow(
             approval: approval,
             readOnlyProbe: { _, _ in nil },
@@ -1065,6 +1066,7 @@ final class TimeoutDiagnosticsTests {
             environment: ["GEMINI_TASK_ACP_LOG": logDir.appendingPathComponent("turn.log").path],
             directory: logDir.path
         )
+        log.begin(sessionId: "s", chatUUID: "c", prompt: "p")
         let flow = makeFlow(driver: driver, approval: approval, readOnlyProbe: { _, _ in nil }, turnLog: log)
         var permissions = PermissionGate()
         _ = permissions.claim(approval)

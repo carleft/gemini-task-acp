@@ -21,6 +21,19 @@ final class TurnLog {
     private var pendingLastTurnAppends: [String] = []
     private var pendingArchiveTruncate = false
     private var pendingArchiveLines: [String] = []
+    private var lastTurnGeneration: UInt64 = 0
+    private var lastTurnIdentity: (dev: dev_t, ino: ino_t)?
+    private var allowUnboundLastTurnWrite = false
+    private var lastTurnPublishDisabled = false
+    private var pendingFinalizeBeginPublication = false
+
+    private struct SharedLastTurnSlot {
+        var generation: UInt64
+        var identity: (dev: dev_t, ino: ino_t)?
+    }
+
+    private static let sharedLastTurnGate = NSLock()
+    private static var sharedLastTurnSlots: [String: SharedLastTurnSlot] = [:]
 
     init(
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -102,6 +115,10 @@ final class TurnLog {
         previous = ""
         lastTurnLines = []
         turnStartedAt = startedAt
+        lastTurnGeneration = Self.claimLastTurnGeneration(for: path)
+        lastTurnIdentity = nil
+        allowUnboundLastTurnWrite = true
+        lastTurnPublishDisabled = false
         let shortId = Self.shortTurnId(turnId)
         currentTurnId = shortId
         let stamp = Self.archiveStamp(turnStartedAt ?? Date())
@@ -126,8 +143,20 @@ final class TurnLog {
             fields: fields
         )
         write(line, truncate: true)
+        if batchDepth == 0 {
+            finalizeBeginPublicationState()
+        } else {
+            pendingFinalizeBeginPublication = true
+        }
         if !archivePath.isEmpty {
             pruneArchives()
+        }
+    }
+
+    private func finalizeBeginPublicationState() {
+        allowUnboundLastTurnWrite = false
+        if lastTurnIdentity == nil {
+            lastTurnPublishDisabled = true
         }
     }
 
@@ -243,6 +272,10 @@ final class TurnLog {
         }
         pendingLastTurnRewrite = false
         pendingLastTurnAppends.removeAll(keepingCapacity: false)
+        if pendingFinalizeBeginPublication {
+            finalizeBeginPublicationState()
+            pendingFinalizeBeginPublication = false
+        }
 
         if !archivePath.isEmpty, (pendingArchiveTruncate || !pendingArchiveLines.isEmpty) {
             let body = pendingArchiveLines.joined(separator: "\n") + (pendingArchiveLines.isEmpty ? "" : "\n")
@@ -252,12 +285,91 @@ final class TurnLog {
         pendingArchiveLines.removeAll(keepingCapacity: false)
     }
 
+    private static let lastTurnLockFileName = "last-turn.log.lock"
+
     private func rewriteLastTurn() {
+        guard mayRewriteLastTurn() else { return }
         let body = lastTurnLines.joined(separator: "\n") + (lastTurnLines.isEmpty ? "" : "\n")
-        writeAtomicSecure(path: path, payload: Data(body.utf8), enforceDirMode0700: false)
+        _ = withLastTurnPublishLock {
+            guard mayRewriteLastTurn() else { return }
+            if publishAtomicLastTurn(payload: Data(body.utf8)) {
+                bindSharedLastTurnIdentityFromPublished()
+            }
+        }
+    }
+
+    private func withLastTurnPublishLock<R>(_ body: () throws -> R) rethrows -> R? {
+        let dir = (path as NSString).deletingLastPathComponent
+        let logName = (path as NSString).lastPathComponent
+        guard !logName.isEmpty,
+              let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: false) else {
+            return nil
+        }
+        defer { close(dirFD) }
+        let opened = SecureFileSupport.openSingleLinkRegularFile(
+            dirFD: dirFD,
+            name: Self.lastTurnLockFileName,
+            flags: O_RDWR | O_CREAT,
+            mode: 0o600,
+            enforceMode0600: true
+        )
+        guard opened.fd >= 0 else { return nil }
+        let lockFD = opened.fd
+        defer {
+            _ = flock(lockFD, LOCK_UN)
+            close(lockFD)
+        }
+        while flock(lockFD, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            return nil
+        }
+        return try body()
+    }
+
+    @discardableResult
+    private func publishAtomicLastTurn(payload: Data) -> Bool {
+        let dir = (path as NSString).deletingLastPathComponent
+        let name = (path as NSString).lastPathComponent
+        guard !name.isEmpty,
+              let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: false) else {
+            return false
+        }
+        defer { close(dirFD) }
+        return publishAtomicRegularFile(dirFD: dirFD, name: name, payload: payload, capturePublishedIdentity: true)
+    }
+
+    private func bindSharedLastTurnIdentityFromPublished() {
+        guard let identity = lastTurnIdentity else { return }
+        Self.sharedLastTurnGate.lock()
+        if var slot = Self.sharedLastTurnSlots[path], slot.generation == lastTurnGeneration {
+            slot.identity = identity
+            Self.sharedLastTurnSlots[path] = slot
+        }
+        Self.sharedLastTurnGate.unlock()
+    }
+
+    private func mayRewriteLastTurn() -> Bool {
+        guard mayWriteLastTurn() else { return false }
+        return onDiskLastTurnMatchesBoundIdentity()
+    }
+
+    private func onDiskLastTurnMatchesBoundIdentity() -> Bool {
+        guard let expected = lastTurnIdentity else {
+            return allowUnboundLastTurnWrite
+        }
+        guard let onDisk = statLastTurnIdentity(path: path) else { return false }
+        return onDisk.dev == expected.dev && onDisk.ino == expected.ino
+    }
+
+    private func matchesBoundLastTurnIdentity(st: stat) -> Bool {
+        guard let expected = lastTurnIdentity else {
+            return allowUnboundLastTurnWrite
+        }
+        return st.st_dev == expected.dev && st.st_ino == expected.ino
     }
 
     private func appendLastTurn(_ stamped: String) {
+        guard mayWriteLastTurn() else { return }
         let payload = Data((stamped + "\n").utf8)
         let dir = (path as NSString).deletingLastPathComponent
         let name = (path as NSString).lastPathComponent
@@ -276,11 +388,12 @@ final class TurnLog {
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             return
         }
+        guard matchesBoundLastTurnIdentity(st: st) else { return }
         if needsLastTurnNewlineRepair(dirFD: dirFD, name: name) {
             rewriteLastTurn()
             return
         }
-        if !appendSecure(dirFD: dirFD, name: name, payload: payload) {
+        if !appendSecure(dirFD: dirFD, name: name, payload: payload, expectedIdentity: lastTurnIdentity) {
             rewriteLastTurn()
         }
     }
@@ -334,15 +447,25 @@ final class TurnLog {
     }
 
     private func writeAtomicSecure(dirFD: Int32, name: String, payload: Data) {
+        _ = publishAtomicRegularFile(dirFD: dirFD, name: name, payload: payload, capturePublishedIdentity: false)
+    }
+
+    @discardableResult
+    private func publishAtomicRegularFile(
+        dirFD: Int32,
+        name: String,
+        payload: Data,
+        capturePublishedIdentity: Bool
+    ) -> Bool {
         var existing = stat()
         if fstatat(dirFD, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
             if (existing.st_mode & S_IFMT) != S_IFREG || existing.st_uid != geteuid() {
-                return
+                return false
             }
         }
         let tempName = "\(name).tmp.\(getpid()).\(UUID().uuidString)"
         let fd = openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return false }
         var closed = false
         defer {
             if !closed { close(fd) }
@@ -351,17 +474,37 @@ final class TurnLog {
               BridgeLogStore.writeAll(fd: fd, data: payload),
               fsync(fd) == 0 else {
             _ = unlinkat(dirFD, tempName, 0)
-            return
+            return false
+        }
+        var publishedStat = stat()
+        let capturedIdentity: (dev: dev_t, ino: ino_t)?
+        if capturePublishedIdentity {
+            guard fstat(fd, &publishedStat) == 0 else {
+                _ = unlinkat(dirFD, tempName, 0)
+                return false
+            }
+            capturedIdentity = (publishedStat.st_dev, publishedStat.st_ino)
+        } else {
+            capturedIdentity = nil
         }
         close(fd)
         closed = true
         guard renameat(dirFD, tempName, dirFD, name) == 0 else {
             _ = unlinkat(dirFD, tempName, 0)
-            return
+            return false
         }
+        if let capturedIdentity {
+            lastTurnIdentity = capturedIdentity
+        }
+        return true
     }
 
-    private func appendSecure(dirFD: Int32, name: String, payload: Data) -> Bool {
+    private func appendSecure(
+        dirFD: Int32,
+        name: String,
+        payload: Data,
+        expectedIdentity: (dev: dev_t, ino: ino_t)? = nil
+    ) -> Bool {
         let fd = openat(dirFD, name, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard fd >= 0 else { return false }
         defer { close(fd) }
@@ -370,6 +513,7 @@ final class TurnLog {
               (st.st_mode & S_IFMT) == S_IFREG,
               st.st_uid == geteuid(),
               st.st_nlink == 1 else { return false }
+        if let expectedIdentity, (st.st_dev, st.st_ino) != expectedIdentity { return false }
         _ = fchmod(fd, 0o600)
         guard BridgeLogStore.writeAll(fd: fd, data: payload) else { return false }
         _ = fsync(fd)
@@ -505,8 +649,69 @@ final class TurnLog {
     }
 
     private static func seconds(_ value: TimeInterval) -> String {
-        if value == value.rounded() { return String(Int(value)) }
-        return String(format: "%g", value)
+        BoundedTime.logSeconds(value)
+    }
+
+    private static func claimLastTurnGeneration(for path: String) -> UInt64 {
+        sharedLastTurnGate.lock()
+        defer { sharedLastTurnGate.unlock() }
+        var slot = sharedLastTurnSlots[path] ?? SharedLastTurnSlot(generation: 0, identity: nil)
+        slot.generation &+= 1
+        slot.identity = nil
+        sharedLastTurnSlots[path] = slot
+        return slot.generation
+    }
+
+    private func bindSharedLastTurnIdentity() {
+        guard let identity = statLastTurnIdentity(path: path) else {
+            lastTurnIdentity = nil
+            Self.sharedLastTurnGate.lock()
+            if var slot = Self.sharedLastTurnSlots[path], slot.generation == lastTurnGeneration {
+                slot.identity = nil
+                Self.sharedLastTurnSlots[path] = slot
+            }
+            Self.sharedLastTurnGate.unlock()
+            return
+        }
+        lastTurnIdentity = identity
+        Self.sharedLastTurnGate.lock()
+        if var slot = Self.sharedLastTurnSlots[path], slot.generation == lastTurnGeneration {
+            slot.identity = identity
+            Self.sharedLastTurnSlots[path] = slot
+        }
+        Self.sharedLastTurnGate.unlock()
+    }
+
+    private func mayWriteLastTurn() -> Bool {
+        if lastTurnPublishDisabled { return false }
+        guard lastTurnGeneration > 0 else {
+            return allowUnboundLastTurnWrite
+        }
+        Self.sharedLastTurnGate.lock()
+        defer { Self.sharedLastTurnGate.unlock() }
+        guard let slot = Self.sharedLastTurnSlots[path], slot.generation == lastTurnGeneration else {
+            return false
+        }
+        guard let expected = lastTurnIdentity else {
+            return allowUnboundLastTurnWrite && slot.identity == nil
+        }
+        guard let current = slot.identity else { return false }
+        return current.dev == expected.dev && current.ino == expected.ino
+    }
+
+    private func statLastTurnIdentity(path: String) -> (dev: dev_t, ino: ino_t)? {
+        let dir = (path as NSString).deletingLastPathComponent
+        let name = (path as NSString).lastPathComponent
+        guard let dirFD = BridgeLogStore.openSecureDirectoryFD(dir, enforceLeafMode0700: false, createMissing: false) else {
+            return nil
+        }
+        defer { close(dirFD) }
+        var st = stat()
+        guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        return (st.st_dev, st.st_ino)
     }
 
     static func flat(_ text: String, _ limit: Int) -> String {

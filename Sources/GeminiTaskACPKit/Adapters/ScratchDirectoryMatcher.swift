@@ -12,8 +12,12 @@ enum ScratchDirectoryMatcher {
         guard !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         let t3Home = RuntimeConfig.cleaned(environment[t3HomeEnvironmentKey])
             ?? (home as NSString).appendingPathComponent(".t3")
-        let scratchRoot = PathCanonicalizer.canonical((t3Home as NSString).appendingPathComponent("scratch"))
-        let target = PathCanonicalizer.canonical(cwd)
+        guard case .resolved(let scratchRoot) = PathCanonicalizer.canonicalResult(
+            (t3Home as NSString).appendingPathComponent("scratch")
+        ),
+        case .resolved(let target) = PathCanonicalizer.canonicalResult(cwd) else {
+            return false
+        }
         return target == scratchRoot || target.hasPrefix(scratchRoot + "/")
     }
 }

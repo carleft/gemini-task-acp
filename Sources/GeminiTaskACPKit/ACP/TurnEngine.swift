@@ -91,7 +91,10 @@ final class TurnEngine {
         locale: AppLocale = L10n.current
     ) {
         thoughts = ThoughtStream(idPrefix: thoughtPrefix, dedupAcrossTurn: true)
-        answer = StreamingDiffEngine()
+        answer = StreamingDiffEngine(
+            revisionNotice: L10n.streamingEarlierTextRevisionNotice(locale: locale),
+            failureRevisionNotice: L10n.streamingEarlierTextFailureNotice(locale: locale)
+        )
         gate = TurnEndGate(emptyWait: emptyWait)
         self.dbSettle = dbSettle
         self.dbCompleteSettle = dbCompleteSettle
@@ -109,6 +112,10 @@ final class TurnEngine {
     var emittedAnswer: String { emittedConsentNotice ? lastUpdate.emitted : answer.emitted }
     var authoritativeAnswer: String { emittedConsentNotice ? lastUpdate.authoritative : answer.authoritative }
     var thoughtHistory: String { thoughts.history }
+
+    func resetShorterPrefixEvidence() {
+        answer.resetShorterPrefixEvidence()
+    }
 
     func process(_ input: TurnEngineInput) -> TurnEngineOutput {
         if hasEnded {
@@ -236,7 +243,13 @@ final class TurnEngine {
            !answer.authoritative.isEmpty {
             answerSample.markdown = answer.authoritative
         }
-        let update = pushAnswer(answerSample, now: input.now, commitFinal: true, forceFlush: true)
+        let update = pushAnswer(
+            answerSample,
+            now: input.now,
+            commitFinal: true,
+            forceFlush: true,
+            failedTurn: true
+        )
         lastUpdate = update
         emitDiff(update, into: &events)
         if !update.delta.isEmpty {
@@ -282,9 +295,33 @@ final class TurnEngine {
         if hasEnded {
             return frozenTerminalOutput()
         }
+        let terminal = TurnTerminalOutcome.failure(reason: reason)
+        lastFollowUp = nil
+        lastArtifacts = []
+        lastSources = []
+        lastApprovalIdentity = nil
+        var events: [TurnEvent] = []
+        completeOpenToolCalls(status: "failed", obsSeq: lastObsSeq, failureReason: reason, into: &events)
         let previousPhase = phase
-        phase = .failed
-        return terminalOutput(reason: reason, phase: .failed, previousPhase: previousPhase, toolStatus: "failed")
+        if previousPhase != terminal.phase {
+            events.append(.phaseChanged(from: previousPhase, to: terminal.phase, reason: reason))
+        }
+        phase = terminal.phase
+        if !hasEnded {
+            events.append(.turnEnded(reason: terminal.because))
+            hasEnded = true
+        }
+        return TurnEngineOutput(
+            phase: terminal.phase,
+            events: events,
+            update: lastUpdate,
+            readyToFinish: false,
+            needsReconcile: false,
+            needsConfirmRead: false,
+            canFinish: false,
+            because: terminal.because,
+            terminal: terminal
+        )
     }
 
     /// Controlled completion when post-click convergence times out (e.g. host-level deny or unexpected dialog).
@@ -855,7 +892,8 @@ final class TurnEngine {
         _ sample: TurnObservation,
         now: TimeInterval,
         commitFinal: Bool,
-        forceFlush: Bool
+        forceFlush: Bool,
+        failedTurn: Bool = false
     ) -> StreamUpdate {
         let answerEmpty = sample.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasMedia = !sample.generatedImages.isEmpty || hasEmittedImages
@@ -867,6 +905,13 @@ final class TurnEngine {
         } else {
             settle = dbSettle
         }
+        let dbReplyComplete = sample.dbCompletion == .complete || sample.dbCompletion == .stopped
+        let diagnostic = sample.dbDiagnostic ?? ""
+        let countsTowardShorterPrefix = sample.origin != .heldAfterAssistant
+            && sample.resultEvidence != .retrying
+            && diagnostic != "transient-error"
+            && diagnostic != "transient-timeout"
+            && diagnostic != "hard-failure"
         return answer.push(
             StreamSample(
                 text: sample.markdown,
@@ -876,10 +921,15 @@ final class TurnEngine {
                 isStreaming: (sample.stopVisible || sample.dbCompletion == .streaming)
                     && sample.approval == nil
                     && !sample.waitingForInput,
-                flushTail: forceFlush
+                flushTail: forceFlush,
+                dbReplyComplete: dbReplyComplete,
+                dbReplyStopped: sample.dbCompletion == .stopped,
+                countsTowardShorterPrefix: countsTowardShorterPrefix,
+                obsSeq: lastObsSeq
             ),
             settle: settle,
-            commitFinal: commitFinal
+            commitFinal: commitFinal,
+            failedTurn: failedTurn
         )
     }
 
@@ -890,7 +940,9 @@ final class TurnEngine {
     }
 
     private func needsReconcile(_ update: StreamUpdate) -> Bool {
-        !update.authoritative.isEmpty && update.emitted != update.authoritative
+        if update.substantiveRevision { return true }
+        if update.pendingShorterPrefix { return true }
+        return !update.authoritative.isEmpty && update.emitted != update.authoritative
     }
 
     private func readyToFinish(

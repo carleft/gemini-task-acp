@@ -47,14 +47,21 @@ enum ConfigCommand {
         writeStdout: @escaping (Data) -> Void
     ) -> Int32 {
         let loaded = UserConfig.load(environment: environment)
-        let entries = UserConfigKey.allCases.map { key -> (key: UserConfigKey, value: String, source: UserConfigSource) in
-            let resolved = UserConfig.resolve(key: key, environment: environment, config: loaded)
-            return (key, resolved.value, resolved.source)
+        let entries = UserConfigKey.allCases.map { key -> (key: UserConfigKey, resolution: UserConfigResolution) in
+            (key, UserConfig.resolveDetail(key: key, environment: environment, config: loaded))
         }
         let keyWidth = entries.map { $0.key.rawValue.count }.max() ?? 15
         let lines = entries.map { entry in
             let paddedKey = entry.key.rawValue.padding(toLength: keyWidth, withPad: " ", startingAt: 0)
-            return "\(paddedKey)  \(entry.value)  (\(entry.source.rawValue))"
+            var annotation = entry.resolution.source.rawValue
+            if let raw = entry.resolution.rawValue {
+                if !entry.resolution.isValid {
+                    annotation += "; raw=\(raw); invalid"
+                } else if raw != entry.resolution.effectiveValue {
+                    annotation += "; raw=\(raw)"
+                }
+            }
+            return "\(paddedKey)  \(entry.resolution.effectiveValue)  (\(annotation))"
         }
         writeStdout(Data((lines.joined(separator: "\n") + "\n").utf8))
         return 0
@@ -71,8 +78,8 @@ enum ConfigCommand {
             writeStderr(L10n.configUnknownKey(rawKey, locale: locale))
             return 2
         }
-        let resolved = UserConfig.resolve(key: key, environment: environment)
-        writeStdout(Data((resolved.value + "\n").utf8))
+        let resolved = UserConfig.resolveDetail(key: key, environment: environment)
+        writeStdout(Data((resolved.effectiveValue + "\n").utf8))
         return 0
     }
 

@@ -34,9 +34,10 @@ struct GCChatsSummary: Equatable {
     var skippedRecentCount: Int = 0
     var skippedUntaggedCount: Int = 0
     var skippedNonDelegatedCount: Int = 0
+    var registryStatus: SessionRegistryLoadStatus? = nil
 
     func jsonObject() -> [String: Any] {
-        [
+        var object: [String: Any] = [
             "ok": failedCount == 0,
             "mode": apply ? "apply" : "dry-run",
             "scope": scope,
@@ -53,6 +54,10 @@ struct GCChatsSummary: Equatable {
             "skippedUntaggedCount": skippedUntaggedCount,
             "skippedNonDelegatedCount": skippedNonDelegatedCount,
         ]
+        if let registryStatus {
+            object["registry"] = registryStatus.jsonObject()
+        }
+        return object
     }
 
     func text(locale: AppLocale = L10n.current) -> String {
@@ -72,6 +77,7 @@ struct GCChatsSummary: Equatable {
             skippedRecentCount: skippedRecentCount,
             skippedUntaggedCount: skippedUntaggedCount,
             skippedNonDelegatedCount: skippedNonDelegatedCount,
+            registryStatusLabel: registryStatus?.label,
             locale: locale
         )
     }
@@ -95,9 +101,23 @@ enum GCChatsCommand {
     typealias Lookup = (String) throws -> ChatBinding
     typealias Delete = (String, Bool, DeleteGate) -> DeleteConversationOutcome
 
-    private enum Skip { case recent, untagged, protected }
-    private static func skip(_ row: SessionRecord, _ options: GCChatsOptions, _ now: Double) -> Skip? {
+    private enum Skip { case recent, untagged, protected, sidecarUnreadable }
+    private static func skip(
+        _ row: SessionRecord,
+        _ options: GCChatsOptions,
+        _ now: Double,
+        sidecar: [String: UnsettledTurnMarker]?,
+        aliases: Set<String> = []
+    ) -> Skip? {
+        guard let sidecar else { return .sidecarUnreadable }
         if row.hasUnsettledTurn { return .protected }
+        if sidecar[row.sessionId] != nil { return .protected }
+        let rowAliases = aliases.isEmpty ? ChatIDNormalizer.seedCandidateIDs(row.chatUUID) : aliases
+        for marker in sidecar.values where !marker.chatUUID.isEmpty {
+            if ChatIDNormalizer.matchesAny(marker.chatUUID, candidateIDs: rowAliases) {
+                return .protected
+            }
+        }
         if options.drainPending {
             return row.pendingDeleteAt == nil || (row.conflictingIdentity && row.pendingDeleteAll != true) ? .protected : nil
         }
@@ -150,23 +170,63 @@ enum GCChatsCommand {
             FileHandle.standardOutput.write(Data((helpText(locale: locale) + "\n").utf8))
             return 0
         }
-        let sessions = SessionStore()
-        let chatStore = PersistentChatStore()
-        let driver = LiveGeminiAXDriver(chatStore: chatStore, sessions: sessions)
-        let timeout = RuntimeConfig.deleteOnCloseTimeout()
-        let delete: Delete = { id, deferred, gate in
-            driver.deleteConversationDetailed(chatUUID: id, timeout: timeout, deferRestore: deferred, gate: gate)
+        let environment = ProcessInfo.processInfo.environment
+        switch parseArguments(arguments, environment: environment, locale: locale) {
+        case .failure(let error):
+            StderrLog.write(error.description, prefixed: false)
+            return 2
+        case .success(let options):
+            if options.help {
+                FileHandle.standardOutput.write(Data((helpText(locale: locale) + "\n").utf8))
+                return 0
+            }
+            if options.drainPending {
+                guard arguments == ["--drain-pending"] else { return 2 }
+                let sessions = SessionStore()
+                let chatStore = PersistentChatStore()
+                let driver = LiveGeminiAXDriver(chatStore: chatStore, sessions: sessions)
+                let timeout = RuntimeConfig.deleteOnCloseTimeout()
+                let delete: Delete = { id, deferred, gate in
+                    driver.deleteConversationDetailed(
+                        chatUUID: id,
+                        timeout: timeout,
+                        deferRestore: deferred,
+                        gate: gate
+                    )
+                }
+                return drainPending(
+                    sessions: sessions,
+                    lookup: chatStore.binding,
+                    deleteChatDetailed: delete,
+                    finishBatch: driver.finishDeleteBatch,
+                    hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
+                    coalesceDelay: defaultDrainCoalesceDelay,
+                    lockTimeout: timeout
+                )
+            }
+            let sessions = SessionStore()
+            let chatStore = PersistentChatStore()
+            let driver = LiveGeminiAXDriver(chatStore: chatStore, sessions: sessions)
+            let timeout = RuntimeConfig.deleteOnCloseTimeout()
+            let delete: Delete = { id, deferred, gate in
+                driver.deleteConversationDetailed(
+                    chatUUID: id,
+                    timeout: timeout,
+                    deferRestore: deferred,
+                    gate: gate
+                )
+            }
+            return runManualApplyWithLock(
+                arguments: arguments,
+                sessions: sessions,
+                lockTimeout: timeout,
+                lookup: chatStore.binding,
+                deleteChatDetailed: delete,
+                finishBatch: driver.finishDeleteBatch,
+                hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
+                writeStdout: { FileHandle.standardOutput.write($0) }
+            )
         }
-        if arguments.contains("--drain-pending") {
-            guard arguments == ["--drain-pending"] else { return 2 }
-            return drainPending(sessions: sessions, lookup: chatStore.binding, deleteChatDetailed: delete,
-                finishBatch: driver.finishDeleteBatch, hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
-                coalesceDelay: defaultDrainCoalesceDelay, lockTimeout: timeout)
-        }
-        return runManualApplyWithLock(arguments: arguments, sessions: sessions, lockTimeout: timeout,
-            lookup: chatStore.binding, deleteChatDetailed: delete, finishBatch: driver.finishDeleteBatch,
-            hasPendingHighPriority: { driver.axProcessLock.hasPendingHighPriorityTicket() },
-            writeStdout: { FileHandle.standardOutput.write($0) })
     }
 
     static func runManualApplyWithLock(
@@ -191,12 +251,23 @@ enum GCChatsCommand {
         let fd = options.apply ? tryAcquireGCLock(directory: sessions.directory, timeout: lockTimeout) : nil
         var summary = initialSummary(options)
         var attempted = Set<PendingDeleteKey>()
-        if (!options.apply || fd != nil), let rows = try? sessions.allFreshStrict() {
-            attempted = Set(rows.compactMap(pendingKey))
-            summary = sweep(rows, options: options, sessions: sessions, now: now, lookup: lookup,
-                            delete: deleteChatDetailed, attempted: &attempted)
+        if !options.apply || fd != nil {
+            do {
+                let rows = try sessions.allFreshStrict()
+                attempted = Set(rows.compactMap(pendingKey))
+                summary = sweep(rows, options: options, sessions: sessions, now: now, lookup: lookup,
+                                delete: deleteChatDetailed, attempted: &attempted)
+                summary.registryStatus = sessions.registryLoadStatus()
+            } catch {
+                summary.failedCount += 1
+                summary.registryStatus = sessions.registryLoadStatus()
+                let detail = summary.registryStatus?.label ?? "unreadable"
+                StderrLog.write("gc-chats: registry unavailable (\(detail))")
+            }
         } else {
             summary.failedCount += 1
+            sessions.refreshRegistryFromDisk()
+            summary.registryStatus = sessions.registryLoadStatus()
             StderrLog.write("gc-chats: registry or cleanup lock unavailable")
         }
         if let fd {
@@ -312,6 +383,7 @@ enum GCChatsCommand {
         guard let rows = try? sessions.allFreshStrict() else {
             var summary = initialSummary(options)
             summary.failedCount = 1
+            summary.registryStatus = sessions.registryLoadStatus()
             return summary
         }
         return sweep(rows, options: options, sessions: sessions, now: now, lookup: lookup,
@@ -437,11 +509,13 @@ enum GCChatsCommand {
 
         for (index, row) in candidates.enumerated() {
             if deferred && highPriority() { finishBatch(); deferred = false }
-            if let reason = skip(row, options, now) {
+            let recoveryStore = PendingTurnIsolationStore(directory: sessions.directory)
+            let sidecarMap = TurnIsolationCoordinator.fallbackMap(from: recoveryStore.loadResult())
+            if let reason = skip(row, options, now, sidecar: sidecarMap) {
                 switch reason {
                 case .recent: summary.skippedRecentCount += 1
                 case .untagged: summary.skippedUntaggedCount += 1
-                case .protected: summary.skippedNonDelegatedCount += 1
+                case .protected, .sidecarUnreadable: summary.skippedNonDelegatedCount += 1
                 }
                 if let key = pendingKey(row) { attempted.insert(key) }
                 continue
@@ -467,7 +541,18 @@ enum GCChatsCommand {
             let alreadyAttempted = background && attempted.contains { groupIDs.contains($0.sessionId) }
             processed.formUnion(group.map(\.sessionId))
             attempted.formUnion(keys)
-            guard !alreadyAttempted, group.allSatisfy({ skip($0, options, now) == nil }) else { continue }
+            guard let sidecarMap else {
+                summary.skippedNonDelegatedCount += 1
+                continue
+            }
+            if TurnIsolationCoordinator.groupHasUnsettledMarker(
+                rows: rows, sessionId: row.sessionId, aliases: aliases, fallbackBySession: sidecarMap
+            ) {
+                summary.skippedNonDelegatedCount += 1
+                continue
+            }
+            guard !alreadyAttempted,
+                  group.allSatisfy({ skip($0, options, now, sidecar: sidecarMap, aliases: aliases) == nil }) else { continue }
             if let uuid = target.uuid, !group.allSatisfy({ ChatIDNormalizer.idsMatch($0.chatUUID, uuid) }) {
                 summary.failedCount += 1
                 continue
@@ -518,16 +603,33 @@ enum GCChatsCommand {
 
             var expected = group
             var readFailed = false
+            func sidecarAllowsDestructive() -> Bool {
+                let load = PendingTurnIsolationStore(directory: sessions.directory).loadResult()
+                guard let map = TurnIsolationCoordinator.fallbackMap(from: load) else { return false }
+                guard let fresh = try? sessions.allFreshStrict() else { readFailed = true; return false }
+                return !TurnIsolationCoordinator.groupHasUnsettledMarker(
+                    rows: fresh, sessionId: row.sessionId, aliases: aliases, fallbackBySession: map
+                )
+            }
             func unchanged() -> Bool {
                 guard let fresh = try? sessions.allFreshStrict() else { readFailed = true; return false }
-                return SessionRecord.group(fresh, id: row.sessionId, aliases: aliases) == expected
+                guard SessionRecord.group(fresh, id: row.sessionId, aliases: aliases) == expected else { return false }
+                return sidecarAllowsDestructive()
             }
             guard unchanged() else {
                 if readFailed { summary.failedCount += 1 }
                 continue
             }
             guard let uuid = target.uuid else {
-                guard (id.isEmpty || confirmedAbsent()), sessions.replaceGroup(group, aliases: aliases, with: []) else {
+                guard id.isEmpty || confirmedAbsent() else {
+                    summary.failedCount += 1
+                    continue
+                }
+                guard sidecarAllowsDestructive() else {
+                    if readFailed { summary.failedCount += 1 }
+                    continue
+                }
+                guard sessions.replaceGroup(group, aliases: aliases, with: []) else {
                     summary.failedCount += 1
                     continue
                 }
@@ -560,8 +662,15 @@ enum GCChatsCommand {
             let outcome = delete(uuid, batch, gate)
             deferred = deferred || batch
             if outcome.isSuccess {
-                guard (target.database.path.isEmpty || (expected != group && confirmedAbsent())),
-                      sessions.replaceGroup(expected, aliases: aliases, with: []) else {
+                guard target.database.path.isEmpty || (expected != group && confirmedAbsent()) else {
+                    summary.failedCount += 1
+                    continue
+                }
+                guard sidecarAllowsDestructive() else {
+                    summary.failedCount += 1
+                    continue
+                }
+                guard sessions.replaceGroup(expected, aliases: aliases, with: []) else {
                     summary.failedCount += 1
                     continue
                 }

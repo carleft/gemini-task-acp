@@ -52,6 +52,9 @@ final class AcpSessionServer {
     private var pendingCloseResponseIDs: [String: [Any]] = [:]
     /// Leases acquired for idle `session/close` and released after finalize.
     private var closeHeldLeases: [String: SessionTurnLease] = [:]
+    /// Sibling session leases held through close mutations for the alias group.
+    private var closeHeldSiblingLeases: [String: [SessionTurnLease]] = [:]
+    private var closeHeldGroupSnapshot: [String: [String]] = [:]
     /// Tracks queued and in-flight `session/close` cleanup work for bounded EOF draining.
     private let closeGroup = DispatchGroup()
     private var inFlightCloseCount = 0
@@ -72,7 +75,9 @@ final class AcpSessionServer {
     let turnLog: TurnLog
     private let turnExecutor: TurnExecutor
     private var adapter: ClientAdapter = GenericClientAdapter()
+    private let promptInputImageStore: PromptInputImageStore
     private let deleteSweepTrigger: (() -> Void)?
+    private let pendingIsolationRecovery: PendingTurnIsolationStore
 
     init(
         driver: AgentDriver,
@@ -93,13 +98,25 @@ final class AcpSessionServer {
             fallbackStateDirectory: sessions.directory.path
         )
         self.turnLog = turnLog
+        let runtimeEnv: [String: String] = {
+            guard var env = environment else { return ProcessInfo.processInfo.environment }
+            if RuntimeConfig.cleaned(env["GEMINI_TASK_ACP_STATE_DIR"]) == nil {
+                env["GEMINI_TASK_ACP_STATE_DIR"] = sessions.directory.path
+            }
+            return env
+        }()
+        self.promptInputImageStore = PromptInputImageStore(
+            baseDirectory: PromptInputImageStore.defaultDirectory(environment: runtimeEnv)
+        )
         self.turnExecutor = TurnExecutor(
             driver: driver,
             sessions: sessions,
             transport: transport,
             turnLog: turnLog,
-            environmentOverride: environment
+            environmentOverride: environment,
+            promptInputImageStore: promptInputImageStore
         )
+        self.pendingIsolationRecovery = PendingTurnIsolationStore(directory: sessions.directory)
         driver.setKeychainInteractionHandler { [weak self] phase in
             self?.handleKeychainInteraction(phase)
         }
@@ -124,7 +141,8 @@ final class AcpSessionServer {
 
     func serve() -> Int32 {
         SessionTurnLease.sweepStale(directory: sessions.directory)
-        PromptInputImageStore.shared.sweepStaleTempFiles()
+        promptInputImageStore.sweepStaleTempFiles()
+        replayPendingIsolationRecovery()
         let mode = mock ? " --mock" : ""
         StderrLog.write("\(Product.cliVersionLine) ACP v1\(mode)")
         while let message = transport.readMessage() {
@@ -138,6 +156,7 @@ final class AcpSessionServer {
     private func teardownTurnsOnEOF(deliveryClosed: Bool = false) {
         lock.lock()
         var runningControls: [TurnControl] = []
+        var runningSessionIDs: [String] = []
         var detachedQueuedKeys: [String] = []
         var detachedQueued: [(lease: SessionTurnLease, attachments: [PromptAttachment], closeOwnsLease: Bool)] = []
         for (sessionId, entry) in active {
@@ -147,6 +166,7 @@ final class AcpSessionServer {
                 detachedQueued.append((entry.lease, entry.promptAttachments, entry.closeOwnsLease))
             case .running:
                 runningControls.append(entry.control)
+                runningSessionIDs.append(sessionId)
             }
         }
         for key in detachedQueuedKeys {
@@ -154,7 +174,7 @@ final class AcpSessionServer {
         }
         lock.unlock()
         for item in detachedQueued {
-            PromptInputImageStore.shared.cleanup(item.attachments)
+            promptInputImageStore.cleanup(item.attachments)
             if !item.closeOwnsLease {
                 item.lease.release()
             }
@@ -167,6 +187,237 @@ final class AcpSessionServer {
             }
         }
         transport.cancelPendingReverseRequests()
+        if !deliveryClosed {
+            waitForTurnQueueDrainOnEOF(activeSessionIDs: runningSessionIDs)
+        }
+    }
+
+    private func waitForTurnQueueDrainOnEOF(activeSessionIDs: [String]) {
+        let base = mock ? 2.0 : min(RuntimeConfig.axLockTimeout(environment: runtimeEnvironment), 8.0) + 2.0
+        let timeout = DispatchTime.now() + base
+        let group = DispatchGroup()
+        group.enter()
+        turnQueue.async {
+            group.leave()
+        }
+        if group.wait(timeout: timeout) == .timedOut {
+            StderrLog.write(
+                "serve: EOF turn-queue drain timed out after \(String(format: "%.1f", base))s activeCount=\(activeSessionIDs.count)"
+            )
+            for sessionId in activeSessionIDs {
+                lock.lock()
+                var tracked = (turnChatUUIDs[sessionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let stored = sessions.get(sessionId)?.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                lock.unlock()
+                if tracked.isEmpty { tracked = stored }
+                guard !tracked.isEmpty else { continue }
+                let stopOutcome = TurnExecutor.TurnOutcome.failure(
+                    L10n.acpTurnFailed(locale: locale),
+                    data: ["code": "STOP_UNCONFIRMED", "stopConfirmed": false]
+                )
+                _ = registerTurnIsolationOutcome(sessionId: sessionId, outcome: stopOutcome, control: TurnControl())
+            }
+        }
+    }
+
+    private func replayPendingIsolationRecovery() {
+        switch pendingIsolationRecovery.loadResult() {
+        case .missing:
+            return
+        case .unreadable(let reason):
+            StderrLog.write("pending turn recovery sidecar unreadable reason=\(reason)")
+            return
+        case .loaded(let recovered):
+            guard !recovered.isEmpty else { return }
+            for entry in recovered {
+                if !promoteSidecarMarkerToRegistry(sessionId: entry.sessionId, marker: entry.marker, logReplay: true) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    let sessionId = entry.sessionId
+                    if let onDisk = sessions.get(sessionId)?.unsettledTurn, onDisk != entry.marker {
+                        StderrLog.write("pending turn recovery refused conflicting registry marker sessionId=\(sessionId)")
+                        continue
+                    }
+                    if let memory = unsettledTurnFallback[sessionId], memory != entry.marker {
+                        StderrLog.write("pending turn recovery refused conflicting memory marker sessionId=\(sessionId)")
+                        continue
+                    }
+                    if sessions.get(sessionId)?.unsettledTurn == nil {
+                        unsettledTurnFallback[sessionId] = entry.marker
+                        StderrLog.write(
+                            "pending turn recovery replayed sessionId=\(sessionId) kind=\(entry.marker.kind.rawValue) chatLen=\(entry.marker.chatUUID.count)"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func promoteSidecarMarkerToRegistry(
+        sessionId: String,
+        marker: UnsettledTurnMarker,
+        logReplay: Bool = false
+    ) -> Bool {
+        if let onDisk = sessions.get(sessionId)?.unsettledTurn, onDisk != marker {
+            return false
+        }
+        var matches = false
+        let result = sessions.mutate(sessionId, requireActive: true) { row in
+            guard row.chatUUID.isEmpty || row.chatUUID == marker.chatUUID,
+                  row.unsettledTurn == nil || row.unsettledTurn == marker else { return }
+            if row.chatUUID.isEmpty { row.chatUUID = marker.chatUUID }
+            row.unsettledTurn = marker
+            matches = true
+        }
+        guard matches, result == .written || result == .unchanged else { return false }
+        if pendingIsolationRecovery.clear(sessionId: sessionId, matching: marker) != true {
+            StderrLog.write("pending turn sidecar clearance failed after promote sessionId=\(sessionId)")
+        }
+        lock.lock()
+        unsettledTurnFallback.removeValue(forKey: sessionId)
+        isolationLeaseFallback.removeValue(forKey: sessionId)
+        lock.unlock()
+        if logReplay {
+            StderrLog.write(
+                "pending turn recovery promoted sessionId=\(sessionId) kind=\(marker.kind.rawValue) chatLen=\(marker.chatUUID.count)"
+            )
+        }
+        return true
+    }
+
+    private func sidecarFallbackBySession() -> [String: UnsettledTurnMarker] {
+        switch pendingIsolationRecovery.loadResult() {
+        case .missing, .unreadable:
+            return [:]
+        case .loaded(let entries):
+            var map: [String: UnsettledTurnMarker] = [:]
+            for entry in entries {
+                map[entry.sessionId] = entry.marker
+            }
+            return map
+        }
+    }
+
+    private func mergedIsolationFallback(
+        from sidecarLoad: PendingTurnIsolationStore.LoadResult
+    ) -> [String: UnsettledTurnMarker]? {
+        guard let disk = TurnIsolationCoordinator.fallbackMap(from: sidecarLoad) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        var merged = unsettledTurnFallback
+        for (sessionId, marker) in disk {
+            if let existing = merged[sessionId], existing != marker {
+                return nil
+            }
+            merged[sessionId] = marker
+        }
+        return merged
+    }
+
+    private func closeIsolationAliases(record: SessionRecord?, chatUUID: String) -> Set<String> {
+        var aliases: Set<String>
+        if let record {
+            aliases = TurnIsolationCoordinator.aliasSet(for: record, driver: driver)
+        } else {
+            aliases = ChatIDNormalizer.seedCandidateIDs(chatUUID)
+        }
+        let tracked = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tracked.isEmpty {
+            for id in ChatIDNormalizer.seedCandidateIDs(tracked) {
+                aliases.insert(id)
+            }
+        }
+        return aliases
+    }
+
+    private func destructiveCloseBlocked(
+        sessionId: String,
+        chatUUID: String,
+        sidecarLoad: PendingTurnIsolationStore.LoadResult
+    ) -> Bool {
+        guard let fallback = mergedIsolationFallback(from: sidecarLoad) else { return true }
+        guard let rows = try? sessions.allFreshStrict() else { return true }
+        let record = rows.first { $0.sessionId == sessionId } ?? sessions.get(sessionId)
+        let aliases = closeIsolationAliases(record: record, chatUUID: chatUUID)
+        return TurnIsolationCoordinator.groupHasUnsettledMarker(
+            rows: rows,
+            sessionId: sessionId,
+            aliases: aliases,
+            fallbackBySession: fallback
+        )
+    }
+
+    private func closeGroupSessionIDs(
+        sessionId: String,
+        chatUUID: String,
+        rows: [SessionRecord],
+        sidecarLoad: PendingTurnIsolationStore.LoadResult
+    ) -> [String]? {
+        guard let fallback = mergedIsolationFallback(from: sidecarLoad) else { return nil }
+        let record = rows.first { $0.sessionId == sessionId } ?? sessions.get(sessionId)
+        let aliases = closeIsolationAliases(record: record, chatUUID: chatUUID)
+        return TurnIsolationCoordinator.groupSessionIDsIncludingSidecar(
+            rows: rows,
+            sessionId: sessionId,
+            aliases: aliases,
+            fallbackBySession: fallback
+        )
+    }
+
+    private func acquireCloseSiblingLeases(
+        sessionId: String,
+        chatUUID: String,
+        sidecarLoad: PendingTurnIsolationStore.LoadResult
+    ) -> Bool {
+        guard let rows = try? sessions.allFreshStrict(),
+              let groupIDs = closeGroupSessionIDs(
+                  sessionId: sessionId,
+                  chatUUID: chatUUID,
+                  rows: rows,
+                  sidecarLoad: sidecarLoad
+              ) else {
+            return false
+        }
+        lock.lock()
+        let alreadyHeld = closeHeldSiblingLeases[sessionId] != nil
+        lock.unlock()
+        if alreadyHeld { return true }
+        let siblingIDs = groupIDs.filter { $0 != sessionId }
+        switch TurnIsolationCoordinator.acquireGroupLeases(
+            directory: sessions.directory,
+            sessionIDs: siblingIDs
+        ) {
+        case .acquired(let leases):
+            lock.lock()
+            closeHeldSiblingLeases[sessionId] = leases
+            closeHeldGroupSnapshot[sessionId] = groupIDs
+            lock.unlock()
+            return true
+        case .busy:
+            return false
+        }
+    }
+
+    private func closeGroupStillMatches(sessionId: String, chatUUID: String, sidecarLoad: PendingTurnIsolationStore.LoadResult) -> Bool {
+        lock.lock()
+        let expected = closeHeldGroupSnapshot[sessionId]
+        lock.unlock()
+        guard let expected else { return false }
+        guard let rows = try? sessions.allFreshStrict(),
+              let current = closeGroupSessionIDs(
+                  sessionId: sessionId,
+                  chatUUID: chatUUID,
+                  rows: rows,
+                  sidecarLoad: sidecarLoad
+              ) else {
+            return false
+        }
+        return current == expected
+    }
+
+    private func mergedIsolationFallback() -> [String: UnsettledTurnMarker]? {
+        mergedIsolationFallback(from: pendingIsolationRecovery.loadResult())
     }
 
     private func drainPendingCloseSessionsOnEOF() {
@@ -287,6 +538,7 @@ final class AcpSessionServer {
             guard requireInitialized(method: method, id: id) else { return }
             setSessionTitle(id: id, params: params)
         case "session/set_mode":
+            guard requireInitialized(method: method, id: id) else { return }
             StderrLog.write("Ignoring session/set_mode")
             var result: [String: Any] = [:]
             if let mode = params["mode"] { result["mode"] = mode }
@@ -389,9 +641,9 @@ final class AcpSessionServer {
             return
         }
         let cwd = FolderAuthResolver.canonical(raw)
-        maybeUpgradeAdapter(params: params, prompt: "")
         let threadId = RuntimeConfig.cleaned(ClientAdapterRegistry.threadID(environment: runtimeEnvironment, params: params))
-        let clientKind = SessionClientKind.classify(threadId: threadId, adapterId: currentAdapter().id)
+        let sessionAdapter = adapterForSession(params: params, prompt: "")
+        let clientKind = SessionClientKind.classify(threadId: threadId, adapterId: sessionAdapter.id)
         let explicitRaw = (params["model"] as? String) ?? (params["modelId"] as? String) ?? ""
         let explicit = ModelNameNormalizer.normalizeRaw(explicitRaw)
         let inputs = loadModelCatalogInputs()
@@ -419,7 +671,8 @@ final class AcpSessionServer {
             updatedAt: now,
             turnCount: 0,
             threadId: threadId,
-            clientKind: clientKind
+            clientKind: clientKind,
+            inferredAdapterId: ClientAdapterRegistry.persistedInferredAdapterId(for: sessionAdapter)
         )
         switch sessions.upsert(record) {
         case .written, .unchanged:
@@ -544,8 +797,7 @@ final class AcpSessionServer {
             return SessionRecord.group(rows, id: sessionId, aliases: aliases) == [original]
         }
         if binding != nil && !soleBinding() { return rejectResume("chat_binding_conflict") }
-        maybeUpgradeAdapter(params: params, prompt: "")
-        record = applyIdentityBackfill(record, params: params)
+        record = applyIdentityBackfill(record, params: params, promptText: "")
         record.requestedModel = nil
         let inputs = loadModelCatalogInputs()
         let resolved = resolveResumedObservedModel(
@@ -859,6 +1111,16 @@ final class AcpSessionServer {
                                data: ["code": "UNSETTLED_TURN", "stopConfirmed": false])
     }
 
+    private func respondTurnIsolationSidecarUnreadable(method: String, id: Any, sessionId: String) {
+        StderrLog.write("\(method) rejected reason=recovery_sidecar_unreadable sessionId=\(sessionId)")
+        transport.respondError(
+            id: id,
+            code: -32603,
+            message: L10n.acpTurnFailed(locale: locale),
+            data: ["code": "RECOVERY_SIDECAR_UNREADABLE", "stopConfirmed": false]
+        )
+    }
+
     private func respondTurnAlreadyInProgress(method: String, id: Any, sessionId: String) {
         respondOutOfTurnError(
             method: method,
@@ -910,11 +1172,6 @@ final class AcpSessionServer {
             return
         }
 
-        retryIsolationPersistence(sessionId)
-        if unsettledTurnFallbackMarkers()[sessionId] != nil {
-            respondTurnIsolationBlocked(method: "session/prompt", id: id, sessionId: sessionId)
-            return
-        }
         let leaseResult = SessionTurnLease.tryAcquire(directory: sessions.directory, sessionId: sessionId)
         var acquiredLease: SessionTurnLease?
         defer {
@@ -979,15 +1236,29 @@ final class AcpSessionServer {
             return
         }
 
+        let promptSidecarLoad = pendingIsolationRecovery.loadResult()
+        switch promptSidecarLoad {
+        case .unreadable:
+            respondTurnIsolationSidecarUnreadable(method: "session/prompt", id: id, sessionId: sessionId)
+            return
+        case .loaded(let sidecarEntries):
+            for entry in sidecarEntries {
+                _ = promoteSidecarMarkerToRegistry(sessionId: entry.sessionId, marker: entry.marker)
+            }
+        case .missing:
+            break
+        }
+
         var admissionGroupLeases: [(sessionId: String, lease: SessionTurnLease)] = []
         do {
             let rows = try sessions.allFreshStrict()
             let aliases = TurnIsolationCoordinator.aliasSet(for: record, driver: driver)
-            let groupIDs = TurnIsolationCoordinator.relatedGroupSessionIDs(
+            let sidecarFallback = mergedIsolationFallback(from: promptSidecarLoad) ?? [:]
+            let groupIDs = TurnIsolationCoordinator.groupSessionIDsIncludingSidecar(
                 rows: rows,
                 sessionId: sessionId,
-                chatUUID: record.chatUUID,
-                aliases: aliases
+                aliases: aliases,
+                fallbackBySession: sidecarFallback
             )
             let siblingIDs = groupIDs.filter { $0 != sessionId }
             switch TurnIsolationCoordinator.acquireGroupLeases(
@@ -1006,6 +1277,11 @@ final class AcpSessionServer {
             }
         } catch {
             respondSessionLeaseFailed(method: "session/prompt", id: id, sessionId: sessionId, errno: EIO)
+            return
+        }
+        retryIsolationPersistence(sessionId)
+        if unsettledTurnFallbackMarkers()[sessionId] != nil {
+            respondTurnIsolationBlocked(method: "session/prompt", id: id, sessionId: sessionId)
             return
         }
         // Local references release on early return. ActiveTurn owns them across queueing and delivery.
@@ -1045,10 +1321,13 @@ final class AcpSessionServer {
                 text = text.isEmpty ? placeholder : "\(text)\n\n\(placeholder)"
             }
         }
-        maybeUpgradeAdapter(params: params, prompt: text)
-        let turnAdapter = currentAdapter()
         let ready: SessionRecord
-        switch prepareSessionIdentityForPrompt(sessionId: sessionId, fallback: record, params: params) {
+        switch prepareSessionIdentityForPrompt(
+            sessionId: sessionId,
+            fallback: record,
+            params: params,
+            promptText: text
+        ) {
         case .ready(let readyRecord):
             ready = readyRecord
         case .persistenceFailed:
@@ -1071,6 +1350,7 @@ final class AcpSessionServer {
             )
             return
         }
+        let turnAdapter = adapterForSession(params: params, prompt: text, record: ready)
         let control = TurnControl()
         let admission = ActiveTurn(control: control, lease: acquiredLease!)
         admission.siblings = admissionGroupLeases
@@ -1094,7 +1374,7 @@ final class AcpSessionServer {
         var attachments: [PromptAttachment] = []
         defer {
             if !dispatched {
-                PromptInputImageStore.shared.cleanup(attachments)
+                promptInputImageStore.cleanup(attachments)
                 lock.lock()
                 if let entry = active[sessionId], entry.control === control {
                     if !entry.closeOwnsLease {
@@ -1107,7 +1387,7 @@ final class AcpSessionServer {
         }
         if !parsed.images.isEmpty {
             do {
-                attachments = try PromptInputImageStore.shared.materialize(parsed.images)
+                attachments = try promptInputImageStore.materialize(parsed.images)
             } catch {
                 respondOutOfTurnError(
                     method: "session/prompt",
@@ -1129,7 +1409,7 @@ final class AcpSessionServer {
         turnQueue.async { [weak self] in
             guard let self else { return }
             var stagedAttachments: [PromptAttachment] = []
-            defer { PromptInputImageStore.shared.cleanup(stagedAttachments) }
+            defer { promptInputImageStore.cleanup(stagedAttachments) }
             self.lock.lock()
             guard let entry = self.active[sessionId],
                   entry.control === control,
@@ -1232,6 +1512,11 @@ final class AcpSessionServer {
                 shouldFinalizeCloseInline = entry.closeFinalizeInDeliver
             } else if entry.closeOwnsLease {
                 closeHeldLeases[sessionId] = entry.lease
+                if !entry.siblings.isEmpty {
+                    closeHeldSiblingLeases[sessionId] = entry.siblings.map(\.lease)
+                    let groupIDs = ([sessionId] + entry.siblings.map(\.sessionId)).sorted()
+                    closeHeldGroupSnapshot[sessionId] = groupIDs
+                }
                 shouldFinalizeCloseInline = entry.closeFinalizeInDeliver
             } else {
                 entry.lease.release()
@@ -1414,27 +1699,45 @@ final class AcpSessionServer {
         lock.unlock()
     }
 
-    private func maybeUpgradeAdapter(params: [String: Any], prompt: String) {
+    private func adapterForSession(
+        params: [String: Any],
+        prompt: String,
+        record: SessionRecord? = nil
+    ) -> ClientAdapter {
         let environment = runtimeEnvironment
         lock.lock()
-        let currentID = adapter.id
+        let processAdapter = adapter
         let overrideLocked = adapterOverrideLocked
         let title = clientTitle
         let name = clientName
         lock.unlock()
-        guard let upgraded = ClientAdapterRegistry.upgradeIfNeeded(
-            currentID: currentID,
+        if let restored = ClientAdapterRegistry.adapterForStoredInference(
+            storedInferredId: record?.inferredAdapterId,
+            processAdapter: processAdapter,
+            overrideLocked: overrideLocked,
+            environment: environment
+        ) {
+            return restored
+        }
+        if let scoped = ClientAdapterRegistry.sessionScopedAdapter(
+            processAdapterID: processAdapter.id,
             environment: environment,
             params: params,
             prompt: prompt,
             overrideLocked: overrideLocked,
             clientTitle: title,
             clientName: name
-        ) else { return }
-        applyAdapter(upgraded)
+        ) {
+            return scoped
+        }
+        return processAdapter
     }
 
-    private func applyIdentityBackfill(_ record: SessionRecord, params: [String: Any]) -> SessionRecord {
+    private func applyIdentityBackfill(
+        _ record: SessionRecord,
+        params: [String: Any],
+        promptText: String
+    ) -> SessionRecord {
         var updated = record
         let detectedThreadId = RuntimeConfig.cleaned(
             ClientAdapterRegistry.threadID(environment: runtimeEnvironment, params: params)
@@ -1443,7 +1746,12 @@ final class AcpSessionServer {
               record.clientKind == nil || record.clientKind == .generic,
               let detectedThreadId else { return record }
         updated.threadId = detectedThreadId
-        updated.clientKind = SessionClientKind.classify(threadId: detectedThreadId, adapterId: currentAdapter().id)
+        let inferred = adapterForSession(params: params, prompt: promptText, record: nil)
+        updated.clientKind = SessionClientKind.classify(
+            threadId: detectedThreadId,
+            adapterId: inferred.id
+        )
+        updated.inferredAdapterId = inferred.id
         return updated
     }
 
@@ -1456,11 +1764,31 @@ final class AcpSessionServer {
     private func prepareSessionIdentityForPrompt(
         sessionId: String,
         fallback: SessionRecord,
-        params: [String: Any]
+        params: [String: Any],
+        promptText: String
     ) -> PromptIdentityReadiness {
         let current = sessions.get(sessionId) ?? fallback
-        let updated = applyIdentityBackfill(current, params: params)
-        guard updated.threadId != current.threadId || updated.clientKind != current.clientKind else {
+        var updated = applyIdentityBackfill(current, params: params, promptText: promptText)
+        lock.lock()
+        let scoped = ClientAdapterRegistry.sessionScopedAdapter(
+            processAdapterID: adapter.id,
+            environment: runtimeEnvironment,
+            params: params,
+            prompt: promptText,
+            overrideLocked: adapterOverrideLocked,
+            clientTitle: clientTitle,
+            clientName: clientName
+        )
+        lock.unlock()
+        if let promoted = ClientAdapterRegistry.promoteInferredAdapterId(
+            current: updated.inferredAdapterId,
+            scoped: scoped
+        ) {
+            updated.inferredAdapterId = promoted
+        }
+        guard updated.threadId != current.threadId
+            || updated.clientKind != current.clientKind
+            || updated.inferredAdapterId != current.inferredAdapterId else {
             return .ready(current)
         }
         switch sessions.mutate(sessionId, requireActive: true, { record in
@@ -1516,16 +1844,25 @@ final class AcpSessionServer {
         if let entry = active[sessionId], entry.phase == .queued {
             let promptRPCId = entry.promptRPCId
             let lease = entry.lease
+            let siblings = entry.siblings
             let attachments = entry.promptAttachments
             let closeOwnsLease = entry.closeOwnsLease
             let pendingClose = pendingCloseSessions.contains(sessionId)
             if closeOwnsLease {
                 closeHeldLeases[sessionId] = lease
+                if !siblings.isEmpty {
+                    closeHeldSiblingLeases[sessionId] = siblings.map(\.lease)
+                    let groupIDs = ([sessionId] + siblings.map(\.sessionId)).sorted()
+                    closeHeldGroupSnapshot[sessionId] = groupIDs
+                }
             }
             active.removeValue(forKey: sessionId)
             lock.unlock()
-            PromptInputImageStore.shared.cleanup(attachments)
+            promptInputImageStore.cleanup(attachments)
             if !closeOwnsLease {
+                for sibling in siblings.reversed() {
+                    sibling.lease.release()
+                }
                 lease.release()
             }
             if let promptRPCId {
@@ -1613,6 +1950,19 @@ final class AcpSessionServer {
             closeHeldLeases[sessionId] = lease
             pendingCloseSessions.insert(sessionId)
             lock.unlock()
+            let idleSidecarLoad = pendingIsolationRecovery.loadResult()
+            if case .unreadable = idleSidecarLoad {
+                finishCloseResponses(sessionId: sessionId, cleanupOutcome: .sessionReadFailed)
+                return
+            }
+            guard acquireCloseSiblingLeases(
+                sessionId: sessionId,
+                chatUUID: "",
+                sidecarLoad: idleSidecarLoad
+            ) else {
+                finishCloseResponses(sessionId: sessionId, cleanupOutcome: .success)
+                return
+            }
         }
 
         switch closeTarget(sessionId: sessionId) {
@@ -1646,8 +1996,23 @@ final class AcpSessionServer {
         lock.lock()
         let hasPending = pendingCloseSessions.contains(sessionId)
         let stillActive = active[sessionId] != nil
+        let tracked = closedTurnChatUUIDs[sessionId] ?? turnChatUUIDs[sessionId] ?? ""
         lock.unlock()
         guard hasPending, !stillActive else { return }
+
+        let idleSidecarLoad = pendingIsolationRecovery.loadResult()
+        if case .unreadable = idleSidecarLoad {
+            finishCloseResponses(sessionId: sessionId, cleanupOutcome: .sessionReadFailed)
+            return
+        }
+        guard acquireCloseSiblingLeases(
+            sessionId: sessionId,
+            chatUUID: tracked,
+            sidecarLoad: idleSidecarLoad
+        ) else {
+            finishCloseResponses(sessionId: sessionId, cleanupOutcome: .persistenceFailed)
+            return
+        }
 
         switch closeTarget(sessionId: sessionId) {
         case .failure(let outcome):
@@ -1723,13 +2088,27 @@ final class AcpSessionServer {
             finishCloseResponses(sessionId: sessionId, cleanupOutcome: blocked)
             return blocked
         }
-        if sessions.get(sessionId)?.hasUnsettledTurn == true || unsettledTurnFallbackMarkers()[sessionId] != nil {
+        let closeSidecarLoad = pendingIsolationRecovery.loadResult()
+        if case .unreadable = closeSidecarLoad {
+            finishCloseResponses(sessionId: sessionId, cleanupOutcome: .sessionReadFailed)
+            return .sessionReadFailed
+        }
+        let storedChat = sessions.get(sessionId)?.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trackedChat = target.tracked.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetChat = target.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var chatUUID = targetChat.isEmpty ? storedChat : targetChat
+        if chatUUID.isEmpty, !trackedChat.isEmpty {
+            chatUUID = trackedChat
+        }
+        let isolationChat = chatUUID
+        guard closeGroupStillMatches(sessionId: sessionId, chatUUID: isolationChat, sidecarLoad: closeSidecarLoad) else {
+            finishCloseResponses(sessionId: sessionId, cleanupOutcome: .persistenceFailed)
+            return .persistenceFailed
+        }
+        if destructiveCloseBlocked(sessionId: sessionId, chatUUID: isolationChat, sidecarLoad: closeSidecarLoad) {
             finishCloseResponses(sessionId: sessionId, cleanupOutcome: .success)
             return .success
         }
-        let storedChat = sessions.get(sessionId)?.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let targetChat = target.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let chatUUID = targetChat.isEmpty ? storedChat : targetChat
         var shouldTriggerSweep = false
         if chatUUID.isEmpty {
             switch sessions.remove(sessionId) {
@@ -1743,7 +2122,12 @@ final class AcpSessionServer {
         } else {
             if target.shouldDelete {
                 if target.record != nil {
-                    if case .persistenceFailed = markPendingDelete(sessionId: sessionId, chatUUID: chatUUID, policy: target.policy) {
+                    if case .persistenceFailed = markPendingDelete(
+                        sessionId: sessionId,
+                        chatUUID: chatUUID,
+                        policy: target.policy,
+                        sidecarLoad: closeSidecarLoad
+                    ) {
                         finishCloseResponses(sessionId: sessionId, cleanupOutcome: .persistenceFailed)
                         return .persistenceFailed
                     }
@@ -1795,9 +2179,12 @@ final class AcpSessionServer {
             unresolvedLocalChatBindings.removeValue(forKey: sessionId)
         }
         let lease = closeHeldLeases.removeValue(forKey: sessionId)
+        let siblings = closeHeldSiblingLeases.removeValue(forKey: sessionId) ?? []
+        closeHeldGroupSnapshot.removeValue(forKey: sessionId)
         let ids = pendingCloseResponseIDs.removeValue(forKey: sessionId) ?? []
         lease?.release()
         lock.unlock()
+        for siblingLease in siblings.reversed() { siblingLease.release() }
         for responseID in ids {
             switch cleanupOutcome {
             case .success:
@@ -1917,9 +2304,17 @@ final class AcpSessionServer {
         return .success
     }
 
-    private func markPendingDelete(sessionId: String, chatUUID: String?, policy: DeleteOnClosePolicy) -> CloseCleanupOutcome {
-        if let row = sessions.get(sessionId),
-           TurnIsolationCoordinator.effectiveMarker(on: row, fallback: unsettledTurnFallbackMarkers()[sessionId]) != nil {
+    private func markPendingDelete(
+        sessionId: String,
+        chatUUID: String?,
+        policy: DeleteOnClosePolicy,
+        sidecarLoad: PendingTurnIsolationStore.LoadResult
+    ) -> CloseCleanupOutcome {
+        let trimmedChat = chatUUID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard closeGroupStillMatches(sessionId: sessionId, chatUUID: trimmedChat, sidecarLoad: sidecarLoad) else {
+            return .persistenceFailed
+        }
+        if destructiveCloseBlocked(sessionId: sessionId, chatUUID: trimmedChat, sidecarLoad: sidecarLoad) {
             StderrLog.write("markPendingDelete blocked unsettled turn sessionId=\(sessionId)")
             return .persistenceFailed
         }
@@ -1959,17 +2354,39 @@ final class AcpSessionServer {
                 return (blocked, false)
             }
             let record = snapshot.record
-            if record?.hasUnsettledTurn == true || unsettledTurnFallbackMarkers()[sessionId] != nil {
+            let chatUUID = snapshot.chatUUID
+            let closeSidecarLoad = pendingIsolationRecovery.loadResult()
+            if case .unreadable = closeSidecarLoad {
+                return (.sessionReadFailed, false)
+            }
+            lock.lock()
+            let hasSiblingLeases = closeHeldSiblingLeases[sessionId] != nil
+            lock.unlock()
+            if !hasSiblingLeases {
+                guard acquireCloseSiblingLeases(
+                    sessionId: sessionId,
+                    chatUUID: chatUUID,
+                    sidecarLoad: closeSidecarLoad
+                ) else {
+                    return (.success, false)
+                }
+            }
+            guard closeGroupStillMatches(
+                sessionId: sessionId,
+                chatUUID: chatUUID,
+                sidecarLoad: closeSidecarLoad
+            ) else {
+                return (.persistenceFailed, false)
+            }
+            if destructiveCloseBlocked(sessionId: sessionId, chatUUID: chatUUID, sidecarLoad: closeSidecarLoad) {
                 return (.success, false)
             }
-            let chatUUID = snapshot.chatUUID
             let policy = snapshot.policy
             let shouldDelete = snapshot.shouldDelete
 
             // 1. Empty chatUUID shell: remove from sessions.json directly without touching Gemini AX.
             if chatUUID.isEmpty {
-                if let row = record,
-                   TurnIsolationCoordinator.effectiveMarker(on: row, fallback: unsettledTurnFallbackMarkers()[sessionId]) != nil {
+                if destructiveCloseBlocked(sessionId: sessionId, chatUUID: "", sidecarLoad: closeSidecarLoad) {
                     StderrLog.write("session/close remove blocked unsettled turn sessionId=\(sessionId)")
                     return (.persistenceFailed, false)
                 }
@@ -1987,7 +2404,12 @@ final class AcpSessionServer {
             // outside the host's RPC timeout.
             if shouldDelete {
                 if record != nil {
-                    let mark = markPendingDelete(sessionId: sessionId, chatUUID: chatUUID, policy: policy)
+                    let mark = markPendingDelete(
+                        sessionId: sessionId,
+                        chatUUID: chatUUID,
+                        policy: policy,
+                        sidecarLoad: closeSidecarLoad
+                    )
                     if mark == .persistenceFailed {
                         StderrLog.write(
                             "session/close: markPendingDelete persistence failed sessionId=\(sessionId) chatUUID=\(chatUUID)"
@@ -2077,21 +2499,42 @@ extension AcpSessionServer: TurnExecutionHost {
         let leased = Set((active[sessionId]?.siblings.map(\.sessionId) ?? []) + [sessionId])
         lock.unlock()
         guard let rows = try? sessions.allFreshStrict() else { return }
-        for member in rows where leased.contains(member.sessionId) && member.hasUnsettledTurn {
+        guard let fallback = mergedIsolationFallback() else { return }
+        for member in rows where leased.contains(member.sessionId) {
+            guard TurnIsolationCoordinator.effectiveMarker(on: member, fallback: fallback[member.sessionId]) != nil else {
+                continue
+            }
             let aliases = TurnIsolationCoordinator.aliasSet(for: member, driver: driver)
             let group = SessionRecord.group(rows, id: member.sessionId, aliases: aliases)
             guard group.allSatisfy({ leased.contains($0.sessionId) }) else { continue }
             TurnIsolationCoordinator.tryClearUnsettledIfTerminal(
-                driver: driver, sessions: sessions, sessionId: member.sessionId,
-                record: member, fallback: nil, clearFallback: { _ in }
+                driver: driver,
+                sessions: sessions,
+                sessionId: member.sessionId,
+                record: member,
+                fallback: fallback[member.sessionId],
+                recovery: pendingIsolationRecovery,
+                clearFallback: { [weak self] marker in
+                    self?.clearIsolationMemoryFallback(sessionId: member.sessionId, marker: marker)
+                }
             )
         }
     }
 
-    func verifyTurnIsolationAdmission(record: SessionRecord) -> TurnIsolationAdmission {
+    private func clearIsolationMemoryFallback(sessionId: String, marker: UnsettledTurnMarker) {
         lock.lock()
-        let fallback = unsettledTurnFallback
-        lock.unlock()
+        defer { lock.unlock() }
+        if unsettledTurnFallback[sessionId] == marker {
+            unsettledTurnFallback.removeValue(forKey: sessionId)
+            isolationLeaseFallback.removeValue(forKey: sessionId)
+        }
+    }
+
+    func verifyTurnIsolationAdmission(record: SessionRecord) -> TurnIsolationAdmission {
+        let sidecarLoad = pendingIsolationRecovery.loadResult()
+        guard let fallback = mergedIsolationFallback(from: sidecarLoad) else {
+            return .sidecarUnreadable
+        }
         let rows: [SessionRecord]
         do {
             rows = try sessions.allFreshStrict()
@@ -2103,14 +2546,20 @@ extension AcpSessionServer: TurnExecutionHost {
         let held = active[record.sessionId]?.siblings.map(\.sessionId)
         lock.unlock()
         if let held {
-            let fresh = SessionRecord.group(rows, id: record.sessionId, aliases: aliases)
-            guard Set(fresh.map(\.sessionId)) == Set(held + [record.sessionId]) else { return .groupLeaseBusy }
+            let expected = TurnIsolationCoordinator.groupSessionIDsIncludingSidecar(
+                rows: rows,
+                sessionId: record.sessionId,
+                aliases: aliases,
+                fallbackBySession: fallback
+            )
+            guard Set(expected) == Set(held + [record.sessionId]) else { return .groupLeaseBusy }
         }
         return TurnIsolationCoordinator.admissionStatus(
             sessionId: record.sessionId,
             record: record,
             rows: rows,
-            fallbackBySession: fallback, aliases: aliases
+            fallbackBySession: fallback,
+            aliases: aliases
         )
     }
 
@@ -2142,7 +2591,8 @@ extension AcpSessionServer: TurnExecutionHost {
             sessions: sessions,
             sessionId: sessionId,
             marker: marker,
-            memoryFallback: &fallback
+            memoryFallback: &fallback,
+            recovery: pendingIsolationRecovery
         )
         lock.lock()
         unsettledTurnFallback[sessionId] = fallback[sessionId]

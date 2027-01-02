@@ -162,12 +162,15 @@ final class AXProcessLock {
         if isQueueEmpty(), Self.tryClaimInProcessSlot(pathKey: pathKey) {
             if isQueueEmpty() {
                 if flock(fd, LOCK_EX | LOCK_NB) == 0 {
-                    writeDiagnosticPayload(fd: fd, op: op)
-                    let waitedMs = max(0, Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded()))
-                    if waitedMs > 0 {
-                        StderrLog.write("ax_lock_acquired op=\(op) prio=\(priority.rawValue) waitedMs=\(waitedMs)")
-                    }
-                    return .acquired(LockGuard(fd: fd, pathKey: pathKey), waitedMs: waitedMs)
+                    return finalizeAcquire(
+                        fd: fd,
+                        pathKey: pathKey,
+                        op: op,
+                        priority: priority,
+                        startedAt: startedAt,
+                        deadline: deadline,
+                        shouldCancel: shouldCancel
+                    )
                 }
                 let err = errno
                 Self.releaseInProcessSlot(pathKey: pathKey)
@@ -228,12 +231,15 @@ final class AXProcessLock {
                         removeTicket(activeTicket)
                         ticket = nil
                     }
-                    writeDiagnosticPayload(fd: fd, op: op)
-                    let waitedMs = max(0, Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000).rounded()))
-                    if waitedMs > 0 {
-                        StderrLog.write("ax_lock_acquired op=\(op) prio=\(priority.rawValue) waitedMs=\(waitedMs)")
-                    }
-                    return .acquired(LockGuard(fd: fd, pathKey: pathKey), waitedMs: waitedMs)
+                    return finalizeAcquire(
+                        fd: fd,
+                        pathKey: pathKey,
+                        op: op,
+                        priority: priority,
+                        startedAt: startedAt,
+                        deadline: deadline,
+                        shouldCancel: shouldCancel
+                    )
                 }
                 let err = errno
                 Self.releaseInProcessSlot(pathKey: pathKey)
@@ -263,6 +269,37 @@ final class AXProcessLock {
             usleep(remainingUs)
             backoffIndex = min(backoffIndex + 1, Self.backoffMicros.count - 1)
         }
+    }
+
+    private func finalizeAcquire(
+        fd: Int32,
+        pathKey: String,
+        op: String,
+        priority: AXLockPriority,
+        startedAt: CFAbsoluteTime,
+        deadline: CFAbsoluteTime,
+        shouldCancel: (() -> Bool)?
+    ) -> AcquireResult {
+        if shouldCancel?() == true {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+            Self.releaseInProcessSlot(pathKey: pathKey)
+            return .cancelled
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        if deadline > startedAt, now >= deadline {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+            Self.releaseInProcessSlot(pathKey: pathKey)
+            let waitedMs = max(0, Int(((now - startedAt) * 1000).rounded()))
+            return .timedOut(waitedMs: waitedMs)
+        }
+        writeDiagnosticPayload(fd: fd, op: op)
+        let waitedMs = max(0, Int(((now - startedAt) * 1000).rounded()))
+        if waitedMs > 0 {
+            StderrLog.write("ax_lock_acquired op=\(op) prio=\(priority.rawValue) waitedMs=\(waitedMs)")
+        }
+        return .acquired(LockGuard(fd: fd, pathKey: pathKey), waitedMs: waitedMs)
     }
 
     /// Non-blocking, side-effect-free check for whether any external live high-priority (`.high`)

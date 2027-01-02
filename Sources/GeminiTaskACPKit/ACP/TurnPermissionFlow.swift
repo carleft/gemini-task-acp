@@ -71,7 +71,8 @@ struct TurnPermissionFlow {
         obsSeq: Int,
         trace: TurnTrace? = nil,
         control: TurnControl? = nil,
-        turnDeadline: Date? = nil
+        turnDeadline: Date? = nil,
+        onPermissionReverseWait: (() -> Void)? = nil
     ) -> TurnExecutor.PermissionChoice {
         let callID = "call-" + String(UUID().uuidString.prefix(8)).lowercased()
         var rawInput = approval.rawInput
@@ -111,6 +112,7 @@ struct TurnPermissionFlow {
             effectiveTimeout = baseTimeout
         }
         let started = Date()
+        onPermissionReverseWait?()
         let response = transport.sendReverseRequest(
             method: "session/request_permission",
             params: params,
@@ -127,8 +129,14 @@ struct TurnPermissionFlow {
                 trace?.recordAcpSend(kind: "permission_request", text: "[\(approval.acpKind)]", obsSeq: obsSeq)
             }
         )
-        if transport.outputClosed || control?.isCancelled() == true || turnDeadline.map({ Date() >= $0 }) == true {
-            return .cancelled
+        if transport.outputClosed {
+            return .cancelled(.transportClosed)
+        }
+        if control?.isCancelled() == true {
+            return .cancelled(.userCancelled)
+        }
+        if turnDeadline.map({ Date() >= $0 }) == true {
+            return .cancelled(.deadline)
         }
         let elapsedMs = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
         let decision: String
@@ -137,7 +145,21 @@ struct TurnPermissionFlow {
         if response == nil {
             decision = "cancelled"
             outcome = "no_response_or_failed"
-            choice = .cancelled
+            if transport.outputClosed {
+                choice = .cancelled(.transportClosed)
+            } else if control?.isCancelled() == true {
+                choice = .cancelled(.userCancelled)
+            } else {
+                choice = .cancelled(.deadline)
+            }
+        } else if response?["error"] != nil {
+            decision = "cancelled"
+            outcome = "error_reply"
+            choice = .cancelled(.invalidResponse)
+        } else if Self.explicitPermissionUserCancel(response) {
+            decision = "cancelled"
+            outcome = "cancelled"
+            choice = .cancelled(.userCancelled)
         } else {
             let decoded = AcpCodec.permissionDecisionDetailed(
                 response,
@@ -154,8 +176,8 @@ struct TurnPermissionFlow {
                 choice = .reject
             case .none:
                 decision = "cancelled"
-                outcome = "cancelled"
-                choice = .cancelled
+                outcome = "invalid_response"
+                choice = .cancelled(.invalidResponse)
             }
         }
         turnLog.layer(
@@ -190,7 +212,8 @@ struct TurnPermissionFlow {
         failPermissionClick: (String) -> TurnExecutor.TurnOutcome,
         finishResultEvidence: ((TurnObservation) -> TurnExecutor.TurnOutcome)? = nil,
         finishDeliveryClosed: (() -> TurnExecutor.TurnOutcome)? = nil,
-        finishConvergenceTimeout: (PostClickConvergence) -> TurnExecutor.TurnOutcome = { _ in .stop("end_turn") }
+        finishConvergenceTimeout: (PostClickConvergence) -> TurnExecutor.TurnOutcome = { _ in .stop("end_turn") },
+        onPermissionReverseWait: (() -> Void)? = nil
     ) -> TurnPermissionStepResult {
         let pollNow = Date().timeIntervalSince1970
         var skipDriverPollWait = false
@@ -262,7 +285,8 @@ struct TurnPermissionFlow {
                 obsSeq: obsSeq,
                 trace: trace,
                 control: control,
-                turnDeadline: turnDeadline
+                turnDeadline: turnDeadline,
+                onPermissionReverseWait: onPermissionReverseWait
             ) {
             case .allow:
                 switch applyPermissionClick(
@@ -314,16 +338,28 @@ struct TurnPermissionFlow {
                 case .continueLoop(let skip):
                     skipDriverPollWait = skip
                 }
-            case .cancelled:
+            case .cancelled(let cause):
                 approvalClick.clearRetry()
                 approvalClick.clearConvergence()
-                if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
-                    return .finish(finishDeliveryClosed())
-                }
-                if control.isCancelled() {
+                switch cause {
+                case .transportClosed:
+                    if let finishDeliveryClosed {
+                        return .finish(finishDeliveryClosed())
+                    }
                     return .finish(finishClientCancel())
+                case .userCancelled:
+                    return .finish(finishClientCancel())
+                case .deadline:
+                    if control.isCancelled() {
+                        return .finish(finishClientCancel())
+                    }
+                    return .finish(finishPermissionCancel())
+                case .invalidResponse, .noResponse:
+                    if control.isCancelled() {
+                        return .finish(finishClientCancel())
+                    }
+                    return .finish(failPermissionClick(L10n.acpTurnFailed(locale: locale)))
                 }
-                return .finish(finishPermissionCancel())
             }
         } else {
             if var convergence = approvalClick.convergence, convergence.matches(approval) {
@@ -628,6 +664,25 @@ struct TurnPermissionFlow {
                         onClickFailureReason: onClickFailureReason,
                         failPermissionClick: failPermissionClick
                     )
+                } else if resolve.reason == "backup-alert-dismissed" {
+                    let action = approvalClick.recordBackupAlertDismissed(
+                        approval: approval,
+                        allow: allow,
+                        now: nowAfterClick
+                    )
+                    turnLog.layer(
+                        "ax",
+                        turnId: turnId,
+                        obsSeq: obsSeq,
+                        event: "backup_alert_dismissed",
+                        fields: "allow=\(allow ? 1 : 0) count=\(approvalClick.backupAlertDismissals) max=\(ApprovalClickCoordinator.maxBackupAlertDismissals)"
+                    )
+                    StderrLog.write("ax: backup_alert_dismissed count=\(approvalClick.backupAlertDismissals)/\(ApprovalClickCoordinator.maxBackupAlertDismissals) kind=\(approval.kind)")
+                    if case .failTurn(let message) = action {
+                        onClickFailureReason?(approvalClick.lastFailureReason)
+                        return .finish(failPermissionClick(message))
+                    }
+                    return .continueLoop(skipDriverPollWait: false)
                 } else if Self.isNonRetryableReason(resolve.reason) {
                     approvalClick.recordNonRetryableFailure(reason: resolve.reason)
                     let message = "permission click blocked (\(resolve.reason)); please handle it manually in Gemini.app"
@@ -923,6 +978,26 @@ struct TurnPermissionFlow {
                     failPermissionClick: failPermissionClick
                 )
             return mapScreenLockedStep(step)
+        }
+        if resolve.reason == "backup-alert-dismissed" {
+            let action = approvalClick.recordBackupAlertDismissed(
+                approval: approval,
+                allow: allow,
+                now: nowAfterClick
+            )
+            turnLog.layer(
+                "ax",
+                turnId: turnId,
+                obsSeq: obsSeq,
+                event: "backup_alert_dismissed",
+                fields: "allow=\(allow ? 1 : 0) count=\(approvalClick.backupAlertDismissals) max=\(ApprovalClickCoordinator.maxBackupAlertDismissals)"
+            )
+            StderrLog.write("ax: backup_alert_dismissed count=\(approvalClick.backupAlertDismissals)/\(ApprovalClickCoordinator.maxBackupAlertDismissals) kind=\(approval.kind)")
+            if case .failTurn(let message) = action {
+                onClickFailureReason?(approvalClick.lastFailureReason)
+                return .finish(failPermissionClick(message))
+            }
+            return .continueLoop(skipDriverPollWait: false)
         }
         if Self.isNonRetryableReason(resolve.reason) {
             approvalClick.recordNonRetryableFailure(reason: resolve.reason)
@@ -1276,7 +1351,8 @@ struct TurnPermissionFlow {
             if resolve.ok
                 || resolve.clickOutcome != .notAttempted
                 || Self.isNonRetryableReason(resolve.reason)
-                || resolve.reason == "screen-locked" {
+                || resolve.reason == "screen-locked"
+                || resolve.reason == "backup-alert-dismissed" {
                 return .resolved(resolve)
             }
             last = resolve
@@ -1294,5 +1370,16 @@ struct TurnPermissionFlow {
         }
         StderrLog.write("ax: resolveToolCard failed after \(attempts) intra-round attempts kind=\(approval.kind) reason=\(last.reason)")
         return .resolved(last)
+    }
+
+    private static func explicitPermissionUserCancel(_ message: [String: Any]?) -> Bool {
+        guard let message, message["error"] == nil,
+              let result = message["result"] as? [String: Any] else { return false }
+        if let text = result["outcome"] as? String {
+            return text == "cancelled"
+        }
+        guard let outcome = result["outcome"] as? [String: Any],
+              outcome["outcome"] as? String == "cancelled" else { return false }
+        return outcome["optionId"] == nil && !outcome.keys.contains("kind")
     }
 }

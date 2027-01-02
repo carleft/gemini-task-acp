@@ -14,6 +14,12 @@ protocol ClientAdapter: AnyObject {
     func preparePrompt(_ text: String) -> String
     func preparePromptDetailed(_ text: String) -> PromptPreparationResult
     func makeTurnPresenter(turnTag: String, locale: AppLocale) -> TurnPresenter
+    func makeTurnPresenter(
+        turnTag: String,
+        locale: AppLocale,
+        mediaDirectory: String?,
+        artifactDirectory: String?
+    ) -> TurnPresenter
 }
 
 extension ClientAdapter {
@@ -29,6 +35,17 @@ extension ClientAdapter {
 
     func makeTurnPresenter(turnTag: String) -> TurnPresenter {
         makeTurnPresenter(turnTag: turnTag, locale: L10n.current)
+    }
+
+    func makeTurnPresenter(
+        turnTag: String,
+        locale: AppLocale,
+        mediaDirectory: String?,
+        artifactDirectory: String?
+    ) -> TurnPresenter {
+        _ = mediaDirectory
+        _ = artifactDirectory
+        return makeTurnPresenter(turnTag: turnTag, locale: locale)
     }
 }
 
@@ -48,7 +65,21 @@ final class GenericClientAdapter: ClientAdapter {
     }
 
     func makeTurnPresenter(turnTag: String, locale: AppLocale) -> TurnPresenter {
-        GenericTurnPresenter(turnTag: turnTag, locale: locale)
+        makeTurnPresenter(turnTag: turnTag, locale: locale, mediaDirectory: nil, artifactDirectory: nil)
+    }
+
+    func makeTurnPresenter(
+        turnTag: String,
+        locale: AppLocale,
+        mediaDirectory: String?,
+        artifactDirectory: String?
+    ) -> TurnPresenter {
+        GenericTurnPresenter(
+            turnTag: turnTag,
+            mediaDirectory: mediaDirectory,
+            artifactDirectory: artifactDirectory,
+            locale: locale
+        )
     }
 
     static func promptSnippet(_ prompt: String, limit: Int = 24) -> String {
@@ -68,11 +99,13 @@ final class GenericClientAdapter: ClientAdapter {
 
     static func matchesScratchDirs(_ cwd: String, environment: [String: String]) -> Bool {
         guard let raw = RuntimeConfig.cleaned(environment[scratchDirsKey]) else { return false }
-        let target = PathCanonicalizer.canonical(cwd)
-        guard !target.isEmpty else { return false }
+        guard case .resolved(let target) = PathCanonicalizer.canonicalResult(cwd), !target.isEmpty else {
+            return false
+        }
         for part in raw.split(separator: ":") {
-            let entry = PathCanonicalizer.canonical(String(part))
-            if entry.isEmpty { continue }
+            guard case .resolved(let entry) = PathCanonicalizer.canonicalResult(String(part)), !entry.isEmpty else {
+                continue
+            }
             if target == entry || target.hasPrefix(entry.hasSuffix("/") ? entry : entry + "/") {
                 return true
             }
@@ -110,17 +143,17 @@ enum ClientAdapterRegistry {
     ) -> ClientAdapter {
         if let forced = explicitOverride(environment: environment) {
             if forced == "generic" { return GenericClientAdapter() }
-            if forced == "t3" { return T3CodeClientAdapter() }
+            if forced == "t3" { return T3CodeClientAdapter(environment: environment) }
         }
         if matchesT3(title: clientTitle, name: clientName) {
-            return T3CodeClientAdapter()
+            return T3CodeClientAdapter(environment: environment)
         }
         // An explicit editor name wins over inherited T3CODE_* variables.
         if isExplicitNonT3(title: clientTitle, name: clientName) {
             return GenericClientAdapter()
         }
         if hasT3Environment(environment) {
-            return T3CodeClientAdapter()
+            return T3CodeClientAdapter(environment: environment)
         }
         return GenericClientAdapter()
     }
@@ -155,16 +188,87 @@ enum ClientAdapterRegistry {
         "GEMINI_TASK_ACP_T3_PROMPT_MODE",
     ]
 
+    static func adapter(for id: String, environment: [String: String] = [:]) -> ClientAdapter {
+        switch id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "t3":
+            return T3CodeClientAdapter(environment: environment)
+        default:
+            return GenericClientAdapter()
+        }
+    }
+
     /// `generic` or `t3` when the process asked for a specific adapter. Anything else is ignored.
     static func explicitOverride(environment: [String: String]) -> String? {
         guard let raw = RuntimeConfig.cleaned(environment[overrideKey])?.lowercased() else { return nil }
-        if raw == "generic" || raw == "t3" { return raw }
+        if raw == "generic" || raw == t3AdapterID { return raw }
         return nil
     }
 
-    /// Moves an unknown client onto the T3 adapter when `session/new` or the prompt
-    /// identifies T3. A named non-T3 client stays pinned, even when the prompt quotes
-    /// T3 instructions or the process inherited `T3CODE_*`.
+    static let t3AdapterID = "t3"
+
+    static func persistedInferredAdapterId(for adapter: ClientAdapter) -> String? {
+        adapter.id == t3AdapterID ? t3AdapterID : nil
+    }
+
+    static func shouldRestoreStoredT3Adapter(
+        storedInferredId: String?,
+        processAdapterID: String,
+        overrideLocked: Bool
+    ) -> Bool {
+        guard let stored = RuntimeConfig.cleaned(storedInferredId)?.lowercased(),
+              stored == t3AdapterID else { return false }
+        return !overrideLocked && processAdapterID != t3AdapterID
+    }
+
+    static func adapterForStoredInference(
+        storedInferredId: String?,
+        processAdapter: ClientAdapter,
+        overrideLocked: Bool,
+        environment: [String: String]
+    ) -> ClientAdapter? {
+        guard shouldRestoreStoredT3Adapter(
+            storedInferredId: storedInferredId,
+            processAdapterID: processAdapter.id,
+            overrideLocked: overrideLocked
+        ) else { return nil }
+        return adapter(for: t3AdapterID, environment: environment)
+    }
+
+    static func inferredAdapterIdAfterPromotion(current: String?, scoped: ClientAdapter?) -> String? {
+        guard current != t3AdapterID, let scoped, scoped.id == t3AdapterID else { return nil }
+        return t3AdapterID
+    }
+
+    static func promoteInferredAdapterId(current: String?, scoped: ClientAdapter?) -> String? {
+        inferredAdapterIdAfterPromotion(current: current, scoped: scoped)
+    }
+
+    /// Returns a T3 adapter for weak per-session/turn evidence only. Does not upgrade the
+    /// process-wide adapter from `rememberClient` / explicit client identity.
+    static func sessionScopedAdapter(
+        processAdapterID: String,
+        environment: [String: String],
+        params: [String: Any],
+        prompt: String,
+        overrideLocked: Bool,
+        clientTitle: String = "",
+        clientName: String = ""
+    ) -> ClientAdapter? {
+        if overrideLocked || processAdapterID == "t3" { return nil }
+        if isExplicitNonT3(title: clientTitle, name: clientName) { return nil }
+        if select(clientTitle: "", clientName: "", environment: environment).id == "t3" {
+            return T3CodeClientAdapter(environment: environment)
+        }
+        if !threadID(environment: environment, params: params).isEmpty {
+            return T3CodeClientAdapter(environment: environment)
+        }
+        let folded = prompt.lowercased()
+        if folded.contains("<t3_code_instructions>") || folded.contains("running in t3 code") {
+            return T3CodeClientAdapter(environment: environment)
+        }
+        return nil
+    }
+
     static func upgradeIfNeeded(
         currentID: String,
         environment: [String: String],
@@ -174,19 +278,15 @@ enum ClientAdapterRegistry {
         clientTitle: String = "",
         clientName: String = ""
     ) -> ClientAdapter? {
-        if overrideLocked || currentID == "t3" { return nil }
-        if isExplicitNonT3(title: clientTitle, name: clientName) { return nil }
-        if select(clientTitle: "", clientName: "", environment: environment).id == "t3" {
-            return T3CodeClientAdapter()
-        }
-        if !threadID(environment: environment, params: params).isEmpty {
-            return T3CodeClientAdapter()
-        }
-        let folded = prompt.lowercased()
-        if folded.contains("<t3_code_instructions>") || folded.contains("running in t3 code") {
-            return T3CodeClientAdapter()
-        }
-        return nil
+        sessionScopedAdapter(
+            processAdapterID: currentID,
+            environment: environment,
+            params: params,
+            prompt: prompt,
+            overrideLocked: overrideLocked,
+            clientTitle: clientTitle,
+            clientName: clientName
+        )
     }
 
     /// `params` is a `session/new` payload. The process environment is the channel T3 actually fills.

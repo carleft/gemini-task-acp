@@ -534,6 +534,7 @@ struct ToolCardResolveOps<Button, FocusArtifact> {
     var verifyBeforePress: ((Button) -> String?)? = nil
     var restoreFocusArtifacts: (FocusArtifact) -> Void
     var recordHealth: (_ elapsedMs: Int, _ timedOut: Bool) -> Void
+    var dismissBackupAlert: (() -> Bool)? = nil
     var shouldCancel: () -> Bool = { false }
     var waitUntil: (_ timeout: TimeInterval, _ intervalUs: useconds_t, _ body: () -> Bool) -> Bool
 }
@@ -635,6 +636,13 @@ enum ToolCardResolveRunner {
             return fail("ax-lock-cancelled")
         }
         guard scan.hasCard else {
+            if allow,
+               ToolConsentActionSemantics(rawValue: actionSemantics)?.isHostLevelConsent != true,
+               scan.detail == "card-not-found:s0/c0/o0",
+               !ops.shouldCancel(),
+               ops.dismissBackupAlert?() == true {
+                return fail("backup-alert-dismissed")
+            }
             return fail(scan.detail)
         }
         if allow, scan.allowButton == nil, scan.hasExpandedScopeAllowOnly {
@@ -976,6 +984,49 @@ extension LiveGeminiAXDriver {
                 recordHealth: { elapsedMs, timedOut in
                     self.recordAXOperationHealth(op: "resolveTool", elapsedMs: elapsedMs, timedOut: timedOut)
                 },
+                dismissBackupAlert: {
+                    let sidebar = self.cachedSidebarContainer(in: window)
+                    let content = self.cachedContentContainer(in: window)
+                    return self.dismissBackupFailureAlert(
+                        in: window,
+                        content: content,
+                        sidebar: sidebar,
+                        shouldCancel: shouldCancel,
+                        verifyBeforePress: { button in
+                            guard let currentWin = GeminiAX.mainWindow(in: application), axSame(currentWin, window) else {
+                                return "chat-mismatch-before-press"
+                            }
+                            if let chatUUID, !chatUUID.isEmpty,
+                               !self.strictChatMatchesForApproval(chatUUID, in: currentWin) {
+                                return "chat-mismatch-before-press"
+                            }
+                            guard axHasAncestor(button, matching: currentWin, maxHops: axDefaultAncestorMaxHops) else {
+                                return "button-changed-before-press"
+                            }
+                            let snap = self.buttonSnapshot(button)
+                            guard GeminiUICatalog.isBackupFailureContinueButton(
+                                id: snap.identifier,
+                                title: snap.title,
+                                description: snap.description,
+                                help: snap.help
+                            ) else {
+                                return "button-changed-before-press"
+                            }
+                            if let chatUUID, !chatUUID.isEmpty, let expected {
+                                let obs = self.observationImpl(chatUUID: chatUUID)
+                                if !obs.isFreshAssistantObservation || obs.approval == nil {
+                                    return "card-not-found:db-stale-before-press"
+                                }
+                                if obs.approval != expected {
+                                    return obs.approval?.dedupKey == expected.dedupKey
+                                        ? "permission-context-changed"
+                                        : "card-not-found:db-replaced-before-press"
+                                }
+                            }
+                            return nil
+                        }
+                    )
+                },
                 shouldCancel: { shouldCancel?() == true },
                 waitUntil: { timeout, intervalUs, body in
                     self.waitUntil(timeout, intervalUs: intervalUs, body)
@@ -1170,7 +1221,7 @@ extension LiveGeminiAXDriver {
         )
     }
 
-    private func buttonSnapshot(_ button: AXUIElement) -> ToolCardMatching.ButtonSnapshot {
+    func buttonSnapshot(_ button: AXUIElement) -> ToolCardMatching.ButtonSnapshot {
         let base = ToolCardMatching.ButtonSnapshot(
             identifier: axString(button, "AXIdentifier"),
             title: axString(button, kAXTitleAttribute),

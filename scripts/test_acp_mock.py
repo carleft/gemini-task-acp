@@ -565,7 +565,7 @@ def run_cli_help_check(binary):
         expected_cmds = ("gemini-task-acp", "config", "doctor", "help", "--version", "--help")
 
     # Use the exact launch arguments in isolated state directories. Only initialize, never open a session.
-    for args in ([], ["--acp"]):
+    for args in ([], ["--acp"], ["--mock", "--acp"], ["--acp", "--mock"]):
         run_with_server(binary, None, lambda server: initialize(server, 1, 1), args=args)
         if use_wrapper:
             run_with_server("node", help_env, lambda server: initialize(server, 1, 1), args=[wrapper, *args])
@@ -585,7 +585,7 @@ def run_cli_help_check(binary):
     check(help_sub.stdout == help_run.stdout, f"help != --help: {help_sub.stdout!r} vs {help_run.stdout!r}")
     for rejected in (
         ["help", "doctor"], ["help", "setup"], ["help", "gc-chats"], ["version"], ["acp"], ["bogus-command"],
-        ["--unknown"], ["--acp", "extra"], ["--acp", "--acp"], ["--acp", "--mock"], ["--acp", "--version"],
+        ["--unknown"], ["--acp", "extra"], ["--acp", "--acp"], ["--acp", "--version"],
     ):
         run_res = run_cli(binary, rejected)
         check(run_res.returncode == 2 and not run_res.stdout, f"{rejected} exit={run_res.returncode}, stdout={run_res.stdout!r}")
@@ -1184,13 +1184,19 @@ def run_stall_recovery(server, cwd):
         server.send({"id": i, "method": "session/prompt",
                      "params": {"sessionId": session, "prompt": [{"type": "text", "text": text}]}})
 
-    def expect_stall(i, started):
+    def expect_stall(i, started, require_unconfirmed_stop=True):
         response, _ = collect_turn(server, i, timeout=timeout + 2)
         elapsed = time.monotonic() - started
         check(timeout <= elapsed <= timeout + 2, f"stall after {elapsed:.2f}s")
         error = response["error"]
         check(error["code"] == -32603 and error["data"]["reason"] == "post_assistant_stall", error)
+        check(error["data"].get("code") == "GEMINI_TURN_FAILED", error)
+        if require_unconfirmed_stop:
+            check(error["data"].get("stopConfirmed") is False, error)
+        else:
+            check(error["data"].get("stopConfirmed") is not False, error)
         check("1.1 seconds" in error["message"] and "retry" in error["message"], error)
+        return response
 
     started = time.monotonic()
     prompt(4, a, f"[mock-stall] [mock-stop-false] {marker}")
@@ -1229,7 +1235,10 @@ def run_stall_recovery(server, cwd):
             "outcome": "selected", "optionId": option["optionId"]}}})
         # collect_turn rejects any duplicate reverse request or late error.
         if i == 10:
-            expect_stall(i, started)
+            expect_stall(i, started, require_unconfirmed_stop=False)
+            prompt(11, a, "reuse-after-confirmed-stop")
+            response, _ = collect_turn(server, 11)
+            check(response["result"]["stopReason"] == "end_turn", response)
         else:
             response, updates = collect_turn(server, i)
             check(response["result"]["stopReason"] == "end_turn", response)

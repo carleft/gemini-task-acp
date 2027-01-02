@@ -118,4 +118,104 @@ extension LiveGeminiAXDriver {
         }
         return false
     }
+
+    /// Detects and presses `Continue` on Gemini.app's inline/sheet backup-failure alert card
+    /// (`CONFIRMATION_TYPE_BACKUP_FAILURE`, e.g. `"Backup can’t be completed"` with `Stop`/`Continue`).
+    /// Never clicks `Cancel`/`Allow`/`Not now`/TCC dialogs, and runs `verifyBeforePress` right before `axPress`.
+    func dismissBackupFailureAlert(
+        in window: AXUIElement,
+        content: AXUIElement,
+        sidebar: AXUIElement?,
+        shouldCancel: (() -> Bool)? = nil,
+        verifyBeforePress: ((AXUIElement) -> String?)? = nil
+    ) -> Bool {
+        guard shouldCancel?() != true else { return false }
+        let overlaySkip = ToolCardTraversal.overlayScanSkip(content: content, sidebar: sidebar)
+        let contentSkip = ToolCardTraversal.contentScanSkip(content: content, sidebar: sidebar)
+        var matches: [(anchor: AXUIElement, continueButton: AXUIElement)] = []
+        if let sheet = axFind(window, maxDepth: 4, where: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
+            collectBackupAlertCards(sheet, depth: 0, skip: overlaySkip, into: &matches)
+        }
+        if matches.isEmpty {
+            collectBackupAlertCards(content, depth: 0, skip: contentSkip, into: &matches)
+            if !axSame(content, window) {
+                for child in axChildren(window) {
+                    if overlaySkip.contains(where: { axSame(child, $0) }) { continue }
+                    let role = axString(child, kAXRoleAttribute)
+                    if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { continue }
+                    if role == "AXDialog" || role == "AXPopover" || role == "AXSheet" || role == "AXGroup" {
+                        collectBackupAlertCards(child, depth: 0, skip: overlaySkip, into: &matches)
+                    }
+                }
+            }
+        }
+        guard matches.count == 1, let match = matches.first else { return false }
+        let button = match.continueButton
+        guard shouldCancel?() != true,
+              axIsLiveElement(button, requireVisibleFrame: true),
+              axString(button, kAXRoleAttribute) == "AXButton",
+              axBool(button, kAXEnabledAttribute) != false else {
+            return false
+        }
+        if let abortReason = verifyBeforePress?(button) {
+            StderrLog.write("ax: dismissBackupFailureAlert aborted reason=\(abortReason)")
+            return false
+        }
+        guard shouldCancel?() != true else { return false }
+        let err = axPress(button)
+        StderrLog.write("ax: dismissBackupFailureAlert result=\(err == .success ? "ok" : "fail") axErr=\(err.rawValue)")
+        return err == .success
+    }
+
+    private func collectBackupAlertCards(
+        _ element: AXUIElement,
+        depth: Int,
+        skip: [AXUIElement],
+        into found: inout [(anchor: AXUIElement, continueButton: AXUIElement)]
+    ) {
+        if depth > 24 { return }
+        for skipped in skip where axSame(element, skipped) { return }
+        let role = axString(element, kAXRoleAttribute)
+        if role == "AXOutline" || role == "AXMenu" || role == "AXMenuBar" { return }
+        var nested = false
+        for child in axChildren(element) {
+            let before = found.count
+            collectBackupAlertCards(child, depth: depth + 1, skip: skip, into: &found)
+            if found.count > before { nested = true }
+        }
+        if nested { return }
+        guard let match = backupAlertCard(from: element) else { return }
+        found.append(match)
+    }
+
+    private func backupAlertCard(
+        from element: AXUIElement
+    ) -> (anchor: AXUIElement, continueButton: AXUIElement)? {
+        let role = axString(element, kAXRoleAttribute)
+        guard role == "AXGroup" || role == "AXSheet" || role == "AXDialog" || role == "AXPopover" else {
+            return nil
+        }
+        var buttons: [AXUIElement] = []
+        axFindAll(element, maxDepth: 6, where: { axString($0, kAXRoleAttribute) == "AXButton" }, into: &buttons)
+        guard buttons.count >= 2 else { return nil }
+        let snapshots = buttons.map(buttonSnapshot)
+        let text = GeminiUICatalog.stripUnicodeBidiFormatting(approvalText(element, depth: 0))
+        guard GeminiUICatalog.isBackupFailureAlertCard(text: text, buttons: snapshots) else {
+            return nil
+        }
+        var continueButton: AXUIElement?
+        for (index, snapshot) in snapshots.enumerated() {
+            if GeminiUICatalog.isBackupFailureContinueButton(
+                id: snapshot.identifier,
+                title: snapshot.title,
+                description: snapshot.description,
+                help: snapshot.help
+            ) {
+                guard continueButton == nil else { return nil }
+                continueButton = buttons[index]
+            }
+        }
+        guard let continueButton else { return nil }
+        return (anchor: element, continueButton: continueButton)
+    }
 }

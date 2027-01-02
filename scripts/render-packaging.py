@@ -254,6 +254,9 @@ def self_test() -> int:
         t3_rpc_script = npm_dir / "bin" / "t3-rpc.js"
         expect(t3_rpc_script.is_file(), "missing bin/t3-rpc.js")
         subprocess.run(["node", "--check", str(t3_rpc_script)], check=True)
+        settings_file_script = npm_dir / "bin" / "settings-file.js"
+        expect(settings_file_script.is_file(), "missing bin/settings-file.js")
+        subprocess.run(["node", "--check", str(settings_file_script)], check=True)
         setup_script = npm_dir / "bin" / "setup-t3.js"
         expect(setup_script.is_file(), "missing bin/setup-t3.js")
         subprocess.run(["node", "--check", str(setup_script)], check=True)
@@ -509,6 +512,7 @@ def self_test() -> int:
                 "bin/uninstall-t3.js",
                 "bin/setup-accessibility.js",
                 "bin/t3-rpc.js",
+                "bin/settings-file.js",
                 "vendor/gemini-task-acp",
                 "LICENSE",
                 "README.md",

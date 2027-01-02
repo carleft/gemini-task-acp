@@ -20,6 +20,7 @@ final class GenericTurnPresenter: BaseTurnPresenter {
         decisions: inout [PresenterDecision]
     ) {
         if !isAppend {
+            commitActiveF21StepIfNeeded()
             let cleaned = Self.cleanedNewStepText(line)
             if cleaned.isEmpty {
                 decisions.append(dropDecision(

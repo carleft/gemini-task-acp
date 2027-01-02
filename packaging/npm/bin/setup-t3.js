@@ -9,7 +9,6 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const crypto = require("crypto");
 const { execFileSync, execFile } = require("child_process");
 const {
   DEFAULT_PORT,
@@ -31,6 +30,10 @@ const {
   waitForSettings,
   waitForProbeSuccess,
 } = require("./t3-rpc.js");
+const {
+  readSettingsFile,
+  atomicWriteSettingsText,
+} = require("./settings-file.js");
 const {
   DEFAULT_ACK_TIMEOUT_MS,
   DEFAULT_TTL_SECONDS,
@@ -124,9 +127,21 @@ function parseTimeout(raw, source) {
   return value;
 }
 
+function resolveHomeDir(env) {
+  if (typeof env.HOME === "string" && env.HOME.trim()) return env.HOME.trim();
+  return os.homedir();
+}
+
+function resolveDefaultBaseDir(env) {
+  if (typeof env.T3CODE_HOME === "string" && env.T3CODE_HOME.length > 0) {
+    return env.T3CODE_HOME.trim();
+  }
+  return path.join(resolveHomeDir(env), ".t3");
+}
+
 function parseArgs(argv, env, legacy) {
   const opts = {
-    baseDir: env.T3CODE_HOME || path.join(os.homedir(), ".t3"),
+    baseDir: resolveDefaultBaseDir(env),
     port: DEFAULT_PORT,
     timeout: DEFAULT_TIMEOUT_SECONDS,
     instanceId: DEFAULT_INSTANCE_ID,
@@ -224,83 +239,29 @@ function parseArgs(argv, env, legacy) {
   return opts;
 }
 
-function resolveCommandPath(flagValue) {
+function resolveCommandPath(flagValue, env = process.env) {
   if (flagValue !== null) return { commandPath: flagValue, warning: null };
-  try {
-    const found = execFileSync("which", ["gemini-task-acp"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    if (found) return { commandPath: found, warning: null };
-  } catch {}
+  const whichEnv = {
+    ...process.env,
+    ...env,
+    PATH: typeof env.PATH === "string" ? env.PATH : process.env.PATH || "",
+  };
+  for (const whichBin of ["/usr/bin/which", "/bin/which", "which"]) {
+    try {
+      const found = execFileSync(whichBin, ["gemini-task-acp"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        env: whichEnv,
+        timeout: 5000,
+      }).trim();
+      if (found) return { commandPath: found, warning: null };
+    } catch {}
+  }
   return {
     commandPath: DEFAULT_AGENT_ID,
     warning:
       'warning: gemini-task-acp was not found on PATH; using "gemini-task-acp" as config.commandPath.',
   };
-}
-
-function readSettingsFile(settingsPath) {
-  const parent = path.dirname(settingsPath);
-  try {
-    const pst = fs.lstatSync(parent);
-    if (pst.isSymbolicLink()) {
-      throw new Error(`refusing symlink parent directory for settings: ${parent}`);
-    }
-  } catch (err) {
-    if (!err || err.code !== "ENOENT") throw err;
-  }
-  const settingsMaxBytes = 16 * 1024 * 1024;
-  let raw;
-  let fileMode = 0o600;
-  try {
-    const st = fs.lstatSync(settingsPath);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new Error(`refusing non-regular settings file: ${settingsPath}`);
-    }
-    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
-      throw new Error(`refusing foreign-owned settings file: ${settingsPath}`);
-    }
-    fileMode = st.mode & 0o777;
-    const flags =
-      fs.constants.O_RDONLY |
-      (fs.constants.O_NOFOLLOW || 0) |
-      (fs.constants.O_NONBLOCK || 0);
-    const fd = fs.openSync(settingsPath, flags);
-    try {
-      const fst = fs.fstatSync(fd);
-      if (!fst.isFile() || (typeof process.getuid === "function" && fst.uid !== process.getuid())) {
-        throw new Error(`refusing non-regular settings file: ${settingsPath}`);
-      }
-      if (fst.size > settingsMaxBytes) {
-        throw new Error(`refusing oversized settings file: ${settingsPath}`);
-      }
-      raw = fs.readFileSync(fd, "utf8");
-      fileMode = fst.mode & 0o777;
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch (err) {
-    if (err && err.code === "ENOENT") return { existed: false, settings: {} };
-    throw err instanceof Error && err.message.startsWith("refusing")
-      ? err
-      : new Error(`failed to read ${settingsPath}: ${err.message}`);
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    throw new Error(`existing ${settingsPath} is not valid JSON (${err.message}); refusing to modify it.`);
-  }
-  if (!isPlainObject(parsed)) {
-    throw new Error(`existing ${settingsPath} does not contain a JSON object; refusing to modify it.`);
-  }
-  if (parsed.providerInstances !== undefined && !isPlainObject(parsed.providerInstances)) {
-    throw new Error(
-      `existing ${settingsPath} has a non-object "providerInstances" value; refusing to modify it.`
-    );
-  }
-  return { existed: true, settings: parsed, rawText: raw, fileMode };
 }
 
 function buildInstance(existing, opts, commandPath) {
@@ -329,15 +290,10 @@ function buildInstance(existing, opts, commandPath) {
     merged.config = { ...merged.config };
     merged.config.agentId = merged.config.agentId || DEFAULT_AGENT_ID;
     merged.config.source = "local";
-    const previousCommandPath = merged.config.commandPath;
-    if (
-      isNpxCommandPath(previousCommandPath) &&
-      !isNpxCommandPath(commandPath) &&
-      isDocumentedNpxFallbackArgs(merged.config.commandArgs)
-    ) {
+    if (!isNpxCommandPath(commandPath) && isDocumentedNpxFallbackArgs(merged.config.commandArgs)) {
       delete merged.config.commandArgs;
       console.error(
-        `note: removed stale npx commandArgs from existing instance "${opts.instanceId}" ` +
+        `note: removed stale packaged commandArgs from existing instance "${opts.instanceId}" ` +
           `(commandPath is now ${JSON.stringify(commandPath)}).`
       );
     }
@@ -399,40 +355,6 @@ function chooseMode(opts, { portOpen, hasWebSocket, t3 }) {
   );
 }
 
-function createSecureBackup(settingsPath, rawText) {
-  const stamp = new Date().toISOString().replace(/[-:.]/g, "");
-  const base = `${settingsPath}.bak-${stamp}`;
-  for (let n = 0; ; n++) {
-    const candidate = n === 0 ? base : `${base}-${n}`;
-    try {
-      const flags =
-        fs.constants.O_WRONLY |
-        fs.constants.O_CREAT |
-        fs.constants.O_EXCL |
-        (fs.constants.O_NOFOLLOW || 0);
-      const fd = fs.openSync(candidate, flags, 0o600);
-      try {
-        fs.fchmodSync(fd, 0o600);
-        fs.writeFileSync(fd, rawText, "utf8");
-        fs.fsyncSync(fd);
-      } catch (writeErr) {
-        try {
-          fs.unlinkSync(candidate);
-        } catch (_unlinkErr) {
-          // ignore cleanup errors
-        }
-        throw writeErr;
-      } finally {
-        fs.closeSync(fd);
-      }
-      return candidate;
-    } catch (err) {
-      if (err && err.code === "EEXIST") continue;
-      throw err;
-    }
-  }
-}
-
 function writeSettingsFile(settingsPath, settings, instanceId, instance, readMeta = {}) {
   const next = deepClone(settings);
   next.providerInstances = {
@@ -440,53 +362,8 @@ function writeSettingsFile(settingsPath, settings, instanceId, instance, readMet
     [instanceId]: deepClone(instance),
   };
 
-  const fileMode = readMeta.fileMode ?? 0o600;
-  const hasExistingFile = Boolean(readMeta.rawText);
-
-  const dir = path.dirname(settingsPath);
-  fs.mkdirSync(dir, { recursive: true });
-
-  let backupPath = null;
-  if (hasExistingFile) {
-    backupPath = createSecureBackup(settingsPath, readMeta.rawText);
-  }
-
-  const tmpPath = path.join(
-    dir,
-    `settings.json.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`
-  );
   const text = JSON.stringify(next, null, 2) + "\n";
-  let fd;
-  try {
-    const flags =
-      fs.constants.O_WRONLY |
-      fs.constants.O_CREAT |
-      fs.constants.O_EXCL |
-      (fs.constants.O_NOFOLLOW || 0);
-    fd = fs.openSync(tmpPath, flags, fileMode);
-    fs.fchmodSync(fd, fileMode);
-    fs.writeFileSync(fd, text, "utf8");
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    fd = undefined;
-    fs.renameSync(tmpPath, settingsPath);
-  } catch (err) {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {}
-    if (backupPath) {
-      try {
-        fs.unlinkSync(backupPath);
-      } catch {}
-    }
-    throw new Error(`failed to write ${settingsPath}: ${err.message}`);
-  }
-  return { backupPath };
+  return atomicWriteSettingsText(settingsPath, text, readMeta);
 }
 
 function printFirstRunReminder() {
@@ -1003,7 +880,7 @@ async function printPostSetupCheck(opts, commandPath, env, addCleanup, options =
 async function execute(opts, env, addCleanup) {
   const interactive = isInteractiveTty() && !isCiEnvironment(env);
 
-  const { commandPath, warning } = resolveCommandPath(opts.commandPath);
+  const { commandPath, warning } = resolveCommandPath(opts.commandPath, env);
   if (warning) console.error(warning);
 
   const settingsPath = path.join(opts.baseDir, "userdata", "settings.json");
@@ -1027,7 +904,7 @@ async function execute(opts, env, addCleanup) {
 
   const portOpen = await checkPortOpen(opts.port);
   const hasWebSocket = typeof WebSocket === "function";
-  const t3 = resolveT3(opts.baseDir);
+  const t3 = resolveT3(opts.baseDir, env);
   const mode = chooseMode(opts, { portOpen, hasWebSocket, t3 });
 
   const wasEnabled = hasExisting && isPlainObject(existing) && existing.enabled === true;
@@ -1159,9 +1036,9 @@ async function execute(opts, env, addCleanup) {
   let token = null;
   let revoked = false;
   const revokeOnce = () => {
-    if (revoked || !token) return;
+    if (revoked || !token?.revokeKey) return;
     revoked = true;
-    revokeSessions(t3.bin, AUTH_LABEL);
+    revokeSessions(t3.bin, token.revokeKey, { env });
   };
 
   let pendingRequest = null;
@@ -1202,10 +1079,11 @@ async function execute(opts, env, addCleanup) {
 
   let ackResult = null;
   try {
-    token = issueToken(t3.bin, AUTH_LABEL);
+    token = issueToken(t3.bin, AUTH_LABEL, env);
+    const rpcToken = token.token;
     await applyRpcUpserts({
       port: opts.port,
-      token,
+      token: rpcToken,
       t3Version: t3.version,
       instanceId: opts.instanceId,
       instance,
@@ -1221,7 +1099,12 @@ async function execute(opts, env, addCleanup) {
 
     let probe = null;
     try {
-      if (willSpawnProvider) probe = await waitForProbeSuccess(tracePath, traceOffset, opts.timeout);
+      if (willSpawnProvider) {
+        probe = await waitForProbeSuccess(tracePath, traceOffset, opts.timeout, {
+          expectedInstanceId: opts.instanceId,
+          expectedCommandPath: commandPath,
+        });
+      }
     } catch (err) {
       if (pendingRequest) {
         // Print any already-available acknowledgement guidance before rethrowing the probe failure.
@@ -1283,16 +1166,24 @@ async function execute(opts, env, addCleanup) {
     }
 
     const duration =
-      probe && typeof probe.durationMs === "number" ? ` (${Math.round(probe.durationMs)}ms)` : "";
+      probe && typeof probe.probe?.durationMs === "number"
+        ? ` (${Math.round(probe.probe.durationMs)}ms)`
+        : probe && typeof probe.durationMs === "number"
+          ? ` (${Math.round(probe.durationMs)}ms)`
+          : "";
+    const probeNote =
+      probe && probe.verified === false
+        ? " (corroborating only; trace did not confirm instance/binary identity)"
+        : "";
     console.log("mode: rpc");
     if (!willSpawnProvider) {
       console.log(`updated provider instance "${opts.instanceId}" without restarting or probing it`);
     } else if (shouldRestart) {
       console.log(
-        `restarted provider instance "${opts.instanceId}" (off -> on); ACP probe Success${duration}`
+        `restarted provider instance "${opts.instanceId}" (off -> on); ACP probe Success${duration}${probeNote}`
       );
     } else {
-      console.log(`enabled provider instance "${opts.instanceId}"; ACP probe Success${duration}`);
+      console.log(`enabled provider instance "${opts.instanceId}"; ACP probe Success${duration}${probeNote}`);
     }
   } catch (err) {
     cleanupPendingRequest();
@@ -1370,6 +1261,11 @@ module.exports = {
   formatDoctorSummaryLines,
   resolveDoctorCandidates,
   runAuthorizeKeychain,
+  resolveDefaultBaseDir,
+  resolveHomeDir,
+  resolveCommandPath,
+  writeSettingsFile,
+  readSettingsFile,
 };
 
 if (require.main === module) {

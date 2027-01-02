@@ -73,6 +73,7 @@ enum TurnPollPolicy {
     }
 
     static func needsReconcile(_ update: StreamUpdate) -> Bool {
-        !update.authoritative.isEmpty && update.emitted != update.authoritative
+        update.pendingShorterPrefix
+            || (!update.authoritative.isEmpty && update.emitted != update.authoritative)
     }
 }

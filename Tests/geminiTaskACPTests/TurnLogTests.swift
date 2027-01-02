@@ -670,7 +670,7 @@ final class TurnLogTests {
             XCTAssertNil(finished?["error"])
             adapterID = server.currentAdapter().id
         }
-        XCTAssertEqual(adapterID, "t3")
+        XCTAssertEqual(adapterID, "generic")
 
         let canonicalWorkspace = FolderAuthResolver.canonical(workspace.path)
         let submitted = driver.lastSubmittedPrompt

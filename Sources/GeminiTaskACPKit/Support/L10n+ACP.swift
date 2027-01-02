@@ -1,6 +1,22 @@
 import Foundation
 
 extension L10n {
+    static func streamingEarlierTextRevisionNotice(locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "\n\n---\n**Note:** Earlier streamed text was corrected to match the final reply.\n\n",
+            zh: "\n\n---\n**注意：** 先前流式输出的正文已校正为与最终回复一致。\n\n"
+        )
+    }
+
+    static func streamingEarlierTextFailureNotice(locale: AppLocale = L10n.current) -> String {
+        pick(
+            locale,
+            en: "\n\n---\n**Note:** Earlier streamed text was revised before the turn ended.\n\n",
+            zh: "\n\n---\n**注意：** 本回合结束前，先前流式输出的正文曾被修订。\n\n"
+        )
+    }
+
     static func acpImageUnavailable(locale: AppLocale) -> String {
         pick(locale, en: "A generated image could not be verified or delivered.",
              zh: "有生成的图片无法核实或交付。")
