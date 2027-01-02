@@ -1748,8 +1748,8 @@ final class DBReplySourceTests {
           (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
         VALUES (70, 1, 'c_gen', 0, 1, \(blob.count), 'm70', 0, \(hexLiteral(blob)));
         """)
-        let storePath = fixture.path
-        XCTAssertEqual(rename(replacementPath, storePath), 0)
+        fixture.closeWriteHandles(for: replacementPath)
+        XCTAssertEqual(rename(replacementPath, fixture.path), 0)
 
         let second = fixture.decryptor.readLatestReply(chatUUID: "c_gen", afterIndex: nil, excludingPK: nil)
         guard case .decrypted(let snap) = second else {
@@ -2053,8 +2053,8 @@ final class DBReplySourceTests {
           (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
         VALUES (71, 2, 'c_snap', 0, 1, \(blob.count), 'm71', 0, \(hexLiteral(blob)));
         """)
-        let storePath = fixture.path
-        XCTAssertEqual(rename(replacementPath, storePath), 0)
+        fixture.closeWriteHandles(for: replacementPath)
+        XCTAssertEqual(rename(replacementPath, fixture.path), 0)
 
         let second = fixture.decryptor.readLatestAssistantSnapshot(chatUUID: "c_snap")
         guard case .decrypted(let snap2) = second else {
@@ -2469,6 +2469,7 @@ final class DBReplySourceTests {
           (Z_PK, Z_OPT, ZCHATUUID, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZMESSAGEUUID, ZHASTASKARTIFACTS, ZENCRYPTEDPROTOBYTES)
         VALUES (91, 1, 'c_pin', 0, 1, \(blob.count), 'm91', 0, \(hexLiteral(blob)));
         """)
+        fixture.closeWriteHandles(for: replacementPath)
         XCTAssertEqual(rename(replacementPath, fixture.path), 0)
         let result = fixture.decryptor.readLatestReply(
             chatUUID: "c_pin",
@@ -2663,6 +2664,48 @@ final class DBReplySourceTests {
         }
     }
 
+    private final class WritableSQLite {
+        private var connections: [String: OpaquePointer] = [:]
+
+        func exec(path: String, sql: String) throws {
+            let db = try connection(for: path)
+            let code = sqlite3_exec(db, sql, nil, nil, nil)
+            guard code == SQLITE_OK else {
+                throw NSError(
+                    domain: "DBReplySourceTests",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))]
+                )
+            }
+        }
+
+        func closeAll() {
+            for path in connections.keys {
+                closeConnection(path: path)
+            }
+        }
+
+        func closeConnection(path: String) {
+            guard let db = connections.removeValue(forKey: path) else { return }
+            sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
+            sqlite3_close(db)
+        }
+
+        private func connection(for path: String) throws -> OpaquePointer {
+            if let existing = connections[path] {
+                return existing
+            }
+            var db: OpaquePointer?
+            let openCode = sqlite3_open(path, &db)
+            guard openCode == SQLITE_OK, let db else {
+                if let db { sqlite3_close(db) }
+                throw NSError(domain: "DBReplySourceTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "sqlite3_open failed"])
+            }
+            connections[path] = db
+            return db
+        }
+    }
+
     private struct Fixture {
         var dir: URL
         var path: String
@@ -2670,9 +2713,16 @@ final class DBReplySourceTests {
         var keystore: CountingKeystore
         var decryptor: ChatMessageDecryptor
         var key: SymmetricKey
+        let writer: WritableSQLite
 
         func cleanup() {
+            writer.closeAll()
             try? FileManager.default.removeItem(at: dir)
+        }
+
+        func closeWriteHandles(for replacementPath: String) {
+            writer.closeConnection(path: path)
+            writer.closeConnection(path: replacementPath)
         }
 
         func deleteRow(pk: Int64) throws {
@@ -2768,21 +2818,7 @@ final class DBReplySourceTests {
         }
 
         func execOn(path: String, _ sql: String) throws {
-            var db: OpaquePointer?
-            let openCode = sqlite3_open(path, &db)
-            guard openCode == SQLITE_OK, let db else {
-                if let db { sqlite3_close(db) }
-                throw NSError(domain: "DBReplySourceTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "sqlite3_open failed"])
-            }
-            defer { sqlite3_close(db) }
-            let code = sqlite3_exec(db, sql, nil, nil, nil)
-            guard code == SQLITE_OK else {
-                throw NSError(
-                    domain: "DBReplySourceTests",
-                    code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))]
-                )
-            }
+            try writer.exec(path: path, sql: sql)
         }
 
         func updateAssistant(pk: Int64, opt: Int, chatUUID: String, index: Int, text: String) throws {
@@ -2877,21 +2913,7 @@ final class DBReplySourceTests {
         }
 
         private func exec(_ sql: String) throws {
-            var db: OpaquePointer?
-            let openCode = sqlite3_open(path, &db)
-            guard openCode == SQLITE_OK, let db else {
-                if let db { sqlite3_close(db) }
-                throw NSError(domain: "DBReplySourceTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "sqlite3_open failed"])
-            }
-            defer { sqlite3_close(db) }
-            let code = sqlite3_exec(db, sql, nil, nil, nil)
-            guard code == SQLITE_OK else {
-                throw NSError(
-                    domain: "DBReplySourceTests",
-                    code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))]
-                )
-            }
+            try writer.exec(path: path, sql: sql)
         }
     }
 
@@ -2907,7 +2929,10 @@ final class DBReplySourceTests {
             chatStore: store,
             keystore: keystore
         )
-        return Fixture(dir: dir, path: path, store: store, keystore: keystore, decryptor: decryptor, key: testKey)
+        return Fixture(
+            dir: dir, path: path, store: store, keystore: keystore, decryptor: decryptor, key: testKey,
+            writer: WritableSQLite()
+        )
     }
 
     func testCombinePassthroughDisplayTruncationFlags() throws {
