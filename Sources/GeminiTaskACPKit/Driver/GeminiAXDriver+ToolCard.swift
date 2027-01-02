@@ -739,7 +739,8 @@ extension LiveGeminiAXDriver {
         chatUUID: String?,
         allow: Bool,
         expected: ApprovalRequest?,
-        shouldCancel: (() -> Bool)? = nil
+        shouldCancel: (() -> Bool)? = nil,
+        allowBackupAlertDismiss: Bool = true
     ) -> ToolCardResolveResult {
         let actionField = expected?.allowActionField
         let semantics = expected?.actionSemantics.rawValue ?? ToolConsentActionSemantics.inTaskTool.rawValue
@@ -984,7 +985,7 @@ extension LiveGeminiAXDriver {
                 recordHealth: { elapsedMs, timedOut in
                     self.recordAXOperationHealth(op: "resolveTool", elapsedMs: elapsedMs, timedOut: timedOut)
                 },
-                dismissBackupAlert: {
+                dismissBackupAlert: allowBackupAlertDismiss ? {
                     let sidebar = self.cachedSidebarContainer(in: window)
                     let content = self.cachedContentContainer(in: window)
                     return self.dismissBackupFailureAlert(
@@ -1026,7 +1027,7 @@ extension LiveGeminiAXDriver {
                             return nil
                         }
                     )
-                },
+                } : nil,
                 shouldCancel: { shouldCancel?() == true },
                 waitUntil: { timeout, intervalUs, body in
                     self.waitUntil(timeout, intervalUs: intervalUs, body)

@@ -91,6 +91,7 @@ protocol TurnExecutionHost: AnyObject {
     func currentAdapter() -> ClientAdapter
     func beginTurnLifecycle(sessionId: String)
     func recordTurnChatUUID(sessionId: String, chatUUID: String)
+    func snapshotIsolationBaseline(sessionId: String, chatUUID: String)
     func completeTurnLifecycle(sessionId: String) -> (shouldRelease: Bool, trackedChatUUID: String)
     func unsettledTurnFallbackMarkers() -> [String: UnsettledTurnMarker]
     func verifyTurnIsolationAdmission(record: SessionRecord) -> TurnIsolationAdmission
@@ -103,6 +104,11 @@ extension TurnExecutionHost {
     func refreshUnsettledTurnClearance(sessionId: String, record: SessionRecord) {
         _ = sessionId
         _ = record
+    }
+
+    func snapshotIsolationBaseline(sessionId: String, chatUUID: String) {
+        _ = sessionId
+        _ = chatUUID
     }
 }
 
@@ -329,6 +335,8 @@ final class TurnExecutor {
             mediaDirectory: mediaDirectory,
             artifactDirectory: artifactDirectory
         )
+        DocumentArtifactStore.beginTurnProtection()
+        GeneratedImageMediaStore.beginTurnProtection()
         defer {
             DocumentArtifactStore.clearTurnProtection()
             GeneratedImageMediaStore.clearTurnProtection()
@@ -1242,7 +1250,7 @@ final class TurnExecutor {
                 "turn end persistence skipped missing sessionId=\(stored.sessionId); not recreating from stale snapshot"
             )
         }
-        if counters.missingImage || sample.missingGeneratedImage {
+        if counters.missingImage || counters.undeliverablePresenterImages || sample.missingGeneratedImage {
             recorder.logEnd(
                 trace: trace, turnId: turnId, obsSeq: obsSeq, stopReason: "failure", because: "image-unavailable",
                 sample: sample, engine: engine, polls: polls, counters: counters

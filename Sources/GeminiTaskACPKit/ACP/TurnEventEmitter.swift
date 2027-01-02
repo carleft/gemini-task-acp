@@ -2,6 +2,7 @@ import Foundation
 
 struct TurnDispatchCounters {
     var missingImage = false
+    var undeliverablePresenterImages = false
     var answerChunks = 0
     var thoughtChunks = 0
     var statusChunks = 0
@@ -169,6 +170,9 @@ struct TurnEventEmitter {
                     event: "presenter_drop",
                     fields: dropFields
                 )
+                if decision.stream == .image, decision.reason == "undeliverable_image" {
+                    counters.undeliverablePresenterImages = true
+                }
             }
         }
         for event in presented.events {

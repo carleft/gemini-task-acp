@@ -52,8 +52,7 @@ final class PendingTurnIsolationStore {
     @discardableResult
     func upsert(sessionId: String, marker: UnsettledTurnMarker, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
         let trimmedSession = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedChat = marker.chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedSession.isEmpty, !trimmedChat.isEmpty else { return false }
+        guard !trimmedSession.isEmpty else { return false }
         guard withSidecarFileLock({ upsertUnlocked(sessionId: trimmedSession, marker: marker, now: now) }) == true else {
             return false
         }
@@ -148,7 +147,7 @@ final class PendingTurnIsolationStore {
             StderrLog.write("pending-turn-isolation.json ignored (unsupported version)")
             return .unreadable("unsupported version")
         }
-        return .loaded(envelope.entries.filter { !$0.sessionId.isEmpty && !$0.marker.chatUUID.isEmpty })
+        return .loaded(envelope.entries.filter { !$0.sessionId.isEmpty })
     }
 
     private func persistEntriesUnlocked(_ entries: [PendingTurnRecoveryEntry]) -> Bool {

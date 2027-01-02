@@ -533,9 +533,34 @@ extension LiveGeminiAXDriver {
                 return ok
             },
             dismissBackup: {
-                self.dismissBackupFast(
-                    in: self.cachedContentContainer(in: activeWindow),
-                    shouldCancel: shouldCancel
+                let content = self.cachedContentContainer(in: activeWindow)
+                let sidebar = self.cachedSidebarContainer(in: activeWindow)
+                return self.dismissBackupFailureAlert(
+                    in: activeWindow,
+                    content: content,
+                    sidebar: sidebar,
+                    shouldCancel: shouldCancel,
+                    verifyBeforePress: { button in
+                        guard let currentWin = GeminiAX.mainWindow(in: application), axSame(currentWin, activeWindow) else {
+                            return "window-changed"
+                        }
+                        if (try? selectionGuard.validate()) == nil {
+                            return "chat-changed-before-press"
+                        }
+                        guard axHasAncestor(button, matching: currentWin, maxHops: axDefaultAncestorMaxHops) else {
+                            return "button-not-in-window"
+                        }
+                        let snap = self.buttonSnapshot(button)
+                        guard GeminiUICatalog.isBackupFailureContinueButton(
+                            id: snap.identifier,
+                            title: snap.title,
+                            description: snap.description,
+                            help: snap.help
+                        ) else {
+                            return "button-changed-before-press"
+                        }
+                        return nil
+                    }
                 )
             },
             waitAfterDismiss: {
