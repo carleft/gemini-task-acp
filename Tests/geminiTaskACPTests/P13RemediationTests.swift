@@ -9,6 +9,8 @@ final class P13RemediationTests {
         testBoundedUnixTimestampSeconds()
         testTurnLogSecondsNeverTraps()
         try testInterleavedTurnLogDoesNotPolluteLastTurn()
+        try testPreBeginTurnLogDoesNotOverwriteForeignLastTurn()
+        try testFailedBeginPublishDoesNotTouchLaterLastTurn()
         try testStaleTurnCompactionDoesNotOverwriteNewerLastTurn()
         try testSessionRegistryStatusTaxonomy()
         try testSessionStoreRegistryEverLoadedAndPartialSave()
@@ -146,6 +148,53 @@ final class P13RemediationTests {
     func testTurnLogSecondsNeverTraps() {
         XCTAssertEqual(BoundedTime.logSeconds(.infinity), "inf")
         XCTAssertEqual(BoundedTime.logSeconds(Double(Int.max) + 100), String(format: "%g", Double(Int.max) + 100))
+    }
+
+    func testFailedBeginPublishDoesNotTouchLaterLastTurn() throws {
+        let dir = try makeTempDir("p13-failed-begin")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        let logPath = dir.appendingPathComponent("last-turn.log").path
+        let turnA = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logPath])
+        turnA.begin(
+            sessionId: "a", chatUUID: "c1", prompt: "one", turnId: "turn-a",
+            replySource: "db", dbSettle: 2, dbCompleteSettle: 0.15
+        )
+        turnA.event("archive-only", dedupe: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        let turnB = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logPath])
+        turnB.begin(
+            sessionId: "b", chatUUID: "c2", prompt: "two", turnId: "turn-b",
+            replySource: "db", dbSettle: 2, dbCompleteSettle: 0.15
+        )
+        turnA.event("stale-after-b", dedupe: false)
+        let lastTurn = try String(contentsOfFile: logPath, encoding: .utf8)
+        XCTAssertFalse(lastTurn.contains("stale-after-b"))
+        XCTAssertTrue(lastTurn.contains("turn-b"))
+        let turnsDir = dir.appendingPathComponent("turns")
+        if FileManager.default.fileExists(atPath: turnsDir.path) {
+            let archives = try FileManager.default.contentsOfDirectory(at: turnsDir, includingPropertiesForKeys: nil)
+            let turnAArchive = try archives
+                .map { try String(contentsOf: $0, encoding: .utf8) }
+                .first { $0.contains("archive-only") } ?? ""
+            XCTAssertTrue(turnAArchive.contains("archive-only"))
+        }
+    }
+
+    func testPreBeginTurnLogDoesNotOverwriteForeignLastTurn() throws {
+        let dir = try makeTempDir("p13-turnlog-prebegin")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let established = TurnLog(environment: [:], directory: dir.path)
+        established.begin(
+            sessionId: "s1", chatUUID: "c1", prompt: "one", turnId: "turn-one",
+            replySource: "db", dbSettle: 2, dbCompleteSettle: 0.15
+        )
+        established.event("established-marker", dedupe: false)
+        let preBegin = TurnLog(environment: [:], directory: dir.path)
+        preBegin.event("pre-begin-leak", dedupe: false)
+        let lastTurn = try String(contentsOfFile: dir.appendingPathComponent("last-turn.log").path, encoding: .utf8)
+        XCTAssertFalse(lastTurn.contains("pre-begin-leak"))
+        XCTAssertTrue(lastTurn.contains("established-marker"))
     }
 
     func testInterleavedTurnLogDoesNotPolluteLastTurn() throws {

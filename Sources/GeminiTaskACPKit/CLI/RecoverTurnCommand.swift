@@ -74,12 +74,10 @@ enum RecoverTurnCommand {
             return 1
         }
         let aliases = ChatIDNormalizer.seedCandidateIDs(marker.chatUUID)
-        let group = SessionRecord.group(rows, id: sessionId, aliases: aliases)
-        var groupIDs = group.map(\.sessionId).sorted()
-        if !groupIDs.contains(sessionId) {
-            groupIDs.append(sessionId)
-            groupIDs.sort()
-        }
+        let sidecarFallback = TurnIsolationCoordinator.fallbackMap(from: sidecarLoad) ?? [:]
+        var groupIDs = TurnIsolationCoordinator.groupSessionIDsIncludingSidecar(
+            rows: rows, sessionId: sessionId, aliases: aliases, fallbackBySession: sidecarFallback
+        )
 
         switch TurnIsolationCoordinator.acquireGroupLeases(directory: stateDir, sessionIDs: groupIDs) {
         case .busy:
@@ -87,6 +85,11 @@ enum RecoverTurnCommand {
             return 1
         case .acquired(let leases):
             defer { for lease in leases.reversed() { lease.release() } }
+            let freshSidecarLoad = recovery.loadResult()
+            if case .unreadable = freshSidecarLoad {
+                StderrLog.write("recover-turn: recovery sidecar unreadable", prefixed: false)
+                return 1
+            }
             let freshRows: [SessionRecord]
             do {
                 freshRows = try sessions.allFreshStrict()
@@ -94,21 +97,15 @@ enum RecoverTurnCommand {
                 StderrLog.write("recover-turn: registry unreadable", prefixed: false)
                 return 1
             }
-            let freshSidecarLoad = recovery.loadResult()
-            if case .unreadable = freshSidecarLoad {
-                StderrLog.write("recover-turn: recovery sidecar unreadable", prefixed: false)
-                return 1
-            }
             let freshSidecar: [PendingTurnRecoveryEntry] = {
                 if case .loaded(let entries) = freshSidecarLoad { return entries }
                 return []
             }()
+            let freshSidecarFallback = TurnIsolationCoordinator.fallbackMap(from: freshSidecarLoad) ?? [:]
             let refreshedGroup = SessionRecord.group(freshRows, id: sessionId, aliases: aliases)
-            var refreshedIDs = refreshedGroup.map(\.sessionId).sorted()
-            if !refreshedIDs.contains(sessionId) {
-                refreshedIDs.append(sessionId)
-                refreshedIDs.sort()
-            }
+            let refreshedIDs = TurnIsolationCoordinator.groupSessionIDsIncludingSidecar(
+                rows: freshRows, sessionId: sessionId, aliases: aliases, fallbackBySession: freshSidecarFallback
+            )
             guard refreshedIDs == groupIDs else {
                 StderrLog.write("recover-turn: session group changed since preview", prefixed: false)
                 return 1
@@ -119,8 +116,13 @@ enum RecoverTurnCommand {
                     return 1
                 }
             }
+            let leasedGroupIDs = Set(refreshedIDs)
             for entry in freshSidecar where entry.sessionId != sessionId {
-                if refreshedGroup.contains(where: { $0.sessionId == entry.sessionId }) {
+                if leasedGroupIDs.contains(entry.sessionId) {
+                    StderrLog.write("recover-turn: sidecar sibling marker sessionId=\(entry.sessionId)", prefixed: false)
+                    return 1
+                }
+                if ChatIDNormalizer.matchesAny(entry.marker.chatUUID, candidateIDs: aliases) {
                     StderrLog.write("recover-turn: sidecar sibling marker sessionId=\(entry.sessionId)", prefixed: false)
                     return 1
                 }

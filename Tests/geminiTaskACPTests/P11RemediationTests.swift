@@ -323,14 +323,15 @@ final class P11RemediationTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("p11-sidecar-race-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let store = PendingTurnIsolationStore(directory: dir)
+        let writer = PendingTurnIsolationStore(directory: dir)
+        let readerStore = PendingTurnIsolationStore(directory: dir)
         let markerA = UnsettledTurnMarker(
             chatUUID: "chat-a", storeDevice: 1, storeInode: 2, userPK: 1, assistantPK: 2, registeredAt: 1, kind: .maybeSent
         )
         let markerB = UnsettledTurnMarker(
             chatUUID: "chat-b", storeDevice: 1, storeInode: 2, userPK: 3, assistantPK: 4, registeredAt: 2, kind: .stopUnconfirmed
         )
-        XCTAssertTrue(store.upsert(sessionId: "s-a", marker: markerA))
+        XCTAssertTrue(writer.upsert(sessionId: "s-a", marker: markerA))
         final class MissingFlag: @unchecked Sendable {
             var value = false
         }
@@ -338,7 +339,7 @@ final class P11RemediationTests {
         let sawMissing = MissingFlag()
         let reader = Thread {
             for _ in 0..<5_000 {
-                if case .missing = store.loadResult() {
+                if case .missing = readerStore.loadResult() {
                     sawMissing.value = true
                     break
                 }
@@ -348,11 +349,11 @@ final class P11RemediationTests {
         }
         reader.start()
         for round in 0..<200 {
-            XCTAssertTrue(store.upsert(sessionId: "s-a", marker: markerA))
-            XCTAssertTrue(store.upsert(sessionId: "s-b", marker: markerB))
-            XCTAssertTrue(store.clear(sessionId: "s-b", matching: markerB))
+            XCTAssertTrue(writer.upsert(sessionId: "s-a", marker: markerA))
+            XCTAssertTrue(writer.upsert(sessionId: "s-b", marker: markerB))
+            XCTAssertTrue(writer.clear(sessionId: "s-b", matching: markerB))
             if round.isMultiple(of: 17) {
-                XCTAssertTrue(store.upsert(sessionId: "s-a", marker: markerA))
+                XCTAssertTrue(writer.upsert(sessionId: "s-a", marker: markerA))
             }
         }
         XCTAssertEqual(done.wait(timeout: .now() + 5), .success)

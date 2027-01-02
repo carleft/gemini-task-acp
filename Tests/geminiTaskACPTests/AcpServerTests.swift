@@ -2979,7 +2979,13 @@ private extension AcpServerTests {
             return
         }
         let error = response["error"] as? [String: Any]
-        let succeeds = [.completeAtExpiry, .shortSettle, .confirmationBusyOnce, .busyThenProgress].contains(freeze)
+        let succeeds = [
+            .completeAtExpiry,
+            .shortSettle,
+            .confirmationBusyOnce,
+            .busyThenProgress,
+            .truncatedComplete,
+        ].contains(freeze)
         if succeeds {
             XCTAssertEqual((response["result"] as? [String: Any])?["stopReason"] as? String, "end_turn")
         } else {
@@ -3013,7 +3019,7 @@ private extension AcpServerTests {
         switch freeze {
         case .permanentHold, .confirmationHold, .consentHold, .consentConfirmationHold:
             XCTAssertGreaterThan(driver.holds, 1)
-        case .confirmationHardFailure, .completeAtExpiry, .shortSettle, .consentReady:
+        case .confirmationHardFailure, .completeAtExpiry, .shortSettle, .consentReady, .truncatedComplete:
             XCTAssertEqual(driver.confirmations, 1)
         case .confirmationBusy:
             XCTAssertGreaterThan(driver.confirmations, 1)

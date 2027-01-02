@@ -1184,13 +1184,19 @@ def run_stall_recovery(server, cwd):
         server.send({"id": i, "method": "session/prompt",
                      "params": {"sessionId": session, "prompt": [{"type": "text", "text": text}]}})
 
-    def expect_stall(i, started):
+    def expect_stall(i, started, require_unconfirmed_stop=True):
         response, _ = collect_turn(server, i, timeout=timeout + 2)
         elapsed = time.monotonic() - started
         check(timeout <= elapsed <= timeout + 2, f"stall after {elapsed:.2f}s")
         error = response["error"]
         check(error["code"] == -32603 and error["data"]["reason"] == "post_assistant_stall", error)
+        check(error["data"].get("code") == "GEMINI_TURN_FAILED", error)
+        if require_unconfirmed_stop:
+            check(error["data"].get("stopConfirmed") is False, error)
+        else:
+            check(error["data"].get("stopConfirmed") is not False, error)
         check("1.1 seconds" in error["message"] and "retry" in error["message"], error)
+        return response
 
     started = time.monotonic()
     prompt(4, a, f"[mock-stall] [mock-stop-false] {marker}")
@@ -1229,7 +1235,10 @@ def run_stall_recovery(server, cwd):
             "outcome": "selected", "optionId": option["optionId"]}}})
         # collect_turn rejects any duplicate reverse request or late error.
         if i == 10:
-            expect_stall(i, started)
+            expect_stall(i, started, require_unconfirmed_stop=False)
+            prompt(11, a, "reuse-after-confirmed-stop")
+            response, _ = collect_turn(server, 11)
+            check(response["result"]["stopReason"] == "end_turn", response)
         else:
             response, updates = collect_turn(server, i)
             check(response["result"]["stopReason"] == "end_turn", response)

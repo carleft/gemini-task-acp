@@ -62,6 +62,60 @@ enum TurnIsolationCoordinator {
         return .acquired(held)
     }
 
+    static func fallbackMap(from load: PendingTurnIsolationStore.LoadResult) -> [String: UnsettledTurnMarker]? {
+        switch load {
+        case .unreadable:
+            return nil
+        case .missing:
+            return [:]
+        case .loaded(let entries):
+            var map: [String: UnsettledTurnMarker] = [:]
+            for entry in entries where !entry.sessionId.isEmpty {
+                map[entry.sessionId] = entry.marker
+            }
+            return map
+        }
+    }
+
+    static func groupSessionIDsIncludingSidecar(
+        rows: [SessionRecord],
+        sessionId: String,
+        aliases: Set<String>,
+        fallbackBySession: [String: UnsettledTurnMarker]
+    ) -> [String] {
+        var ids = Set(SessionRecord.group(rows, id: sessionId, aliases: aliases).map(\.sessionId))
+        ids.insert(sessionId)
+        for (sid, marker) in fallbackBySession where !marker.chatUUID.isEmpty {
+            if ChatIDNormalizer.matchesAny(marker.chatUUID, candidateIDs: aliases) {
+                ids.insert(sid)
+            }
+        }
+        return ids.sorted()
+    }
+
+    static func groupHasUnsettledMarker(
+        rows: [SessionRecord],
+        sessionId: String,
+        aliases: Set<String>,
+        fallbackBySession: [String: UnsettledTurnMarker]
+    ) -> Bool {
+        switch admissionStatus(
+            sessionId: sessionId,
+            record: rows.first { $0.sessionId == sessionId } ?? SessionRecord(
+                sessionId: sessionId, chatUUID: "", cwd: "", model: "", title: "",
+                createdAt: 0, updatedAt: 0, turnCount: 0
+            ),
+            rows: rows,
+            fallbackBySession: fallbackBySession,
+            aliases: aliases
+        ) {
+        case .allowed:
+            return false
+        case .blockedUnsettled, .groupLeaseBusy, .sidecarUnreadable:
+            return true
+        }
+    }
+
     static func admissionStatus(
         sessionId: String,
         record: SessionRecord,
@@ -81,6 +135,11 @@ enum TurnIsolationCoordinator {
             if let marker = effectiveMarker(on: row, fallback: fallbackBySession[row.sessionId]),
                !marker.chatUUID.isEmpty, ChatIDNormalizer.matchesAny(marker.chatUUID, candidateIDs: aliases) {
                 return .blockedUnsettled(sessionId: row.sessionId)
+            }
+        }
+        for (sid, marker) in fallbackBySession where !group.contains(where: { $0.sessionId == sid }) {
+            if !marker.chatUUID.isEmpty, ChatIDNormalizer.matchesAny(marker.chatUUID, candidateIDs: aliases) {
+                return .blockedUnsettled(sessionId: sid)
             }
         }
         return .allowed

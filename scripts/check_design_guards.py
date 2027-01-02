@@ -35,6 +35,15 @@ T3_ALLOWED_FILES = {"Sources/GeminiTaskACPKit/Driver/MockAgentDriver.swift"}
 T3_IDENTIFIER_RE = re.compile(
     r"\b(?:T3CodeClientAdapter|T3CodeTurnPresenter|T3PromptMode|isT3ScratchDirectory)\b|T3CODE_"
 )
+T3_LITERAL_ACP_RE = re.compile(
+    r"""==\s*["']t3["']|!=\s*["']t3["']|=\s*["']t3["']|["']t3["']\s*==|["']t3["']\s*!="""
+)
+T3_ADAPTER_ID_ACP_RE = re.compile(r"\bt3AdapterID\b")
+T3_SWITCH_ACP_RE = re.compile(
+    r"""switch\s*\([^)]*\)\s*\{[^}]*\bcase\s+["']t3["']"""
+    r"""|case\s+["']t3["']\s*[:,]""",
+    re.MULTILINE,
+)
 
 DELETE_ON_CLOSE_EMPTY_DEFAULT_RE = re.compile(
     r"func\s+deleteOnClosePolicy\b[\s\S]{0,600}?"
@@ -214,6 +223,20 @@ def check_t3_isolation(no_comments_cache: dict[Path, str]) -> list[str]:
                     violations.append(
                         f"{rel}:{lineno}: [t3-isolation] forbidden T3 identifier `{match.group(0)}` in {layer}/"
                     )
+                if layer == "ACP":
+                    literal = T3_LITERAL_ACP_RE.search(line)
+                    if literal:
+                        violations.append(
+                            f"{rel}:{lineno}: [t3-isolation] forbidden client literal id branching `{literal.group(0)}` in ACP/"
+                        )
+                    if T3_ADAPTER_ID_ACP_RE.search(line):
+                        violations.append(
+                            f"{rel}:{lineno}: [t3-isolation] forbidden ClientAdapterRegistry.t3AdapterID reference in ACP/"
+                        )
+                    if T3_SWITCH_ACP_RE.search(line):
+                        violations.append(
+                            f"{rel}:{lineno}: [t3-isolation] forbidden switch/case client id branching in ACP/"
+                        )
     return violations
 
 

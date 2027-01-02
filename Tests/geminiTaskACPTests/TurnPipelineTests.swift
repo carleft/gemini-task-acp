@@ -2377,6 +2377,7 @@ final class TurnPipelineTests {
         defer { try? FileManager.default.removeItem(atPath: logDir) }
         let logFile = URL(fileURLWithPath: logDir).appendingPathComponent("turn.log").path
         let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: logDir)
+        log.begin(sessionId: "s-audit", chatUUID: "c-audit", prompt: "p")
         let recorder = TurnTraceRecorder(turnLog: log)
         let resolve = ToolCardResolveResult(
             ok: true,
@@ -2524,6 +2525,7 @@ final class TurnPipelineTests {
         defer { try? FileManager.default.removeItem(atPath: logDir) }
         let logFile = URL(fileURLWithPath: logDir).appendingPathComponent("turn.log").path
         let log = TurnLog(environment: ["GEMINI_TASK_ACP_LOG": logFile], directory: logDir)
+        log.begin(sessionId: "s-fast", chatUUID: "c-fast", prompt: "p")
         let transport = RecordingPermissionTransport()
         let recorder = TurnTraceRecorder(turnLog: log)
         let flow = TurnPermissionFlow(
@@ -4223,7 +4225,9 @@ private extension TurnPipelineTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         for recovered in [true, false] {
             let driver = P07ImageExportTestDriver(baseline: .verifiedEmpty, supportsAX: false, address: sampleDBAddress())
-            let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: TurnLog(environment: [:], directory: dir.path))
+            let turnLog = TurnLog(environment: [:], directory: dir.path)
+            turnLog.begin(sessionId: "p07-incomplete", chatUUID: "chat", prompt: "")
+            let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: turnLog)
             let state = coordinator.makeInitialState(chatUUID: "chat")
             var image = urlOnlyImage(slotKey: "slot:pk418:f19.f21:0:0")
             image.url = nil
@@ -4373,6 +4377,7 @@ private extension TurnPipelineTests {
             .appendingPathComponent("p07-retry-\(UUID().uuidString)").path
         defer { try? FileManager.default.removeItem(atPath: logDir) }
         let log = TurnLog(environment: [:], directory: logDir)
+        log.begin(sessionId: "p07-retry", chatUUID: "chat", prompt: "")
         let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: log)
         let state = coordinator.makeInitialState(chatUUID: "chat")
         var sample = TurnObservation(markdown: "x", stopVisible: false, byteSize: 1, dbCompletion: .streaming)
@@ -4438,6 +4443,7 @@ private extension TurnPipelineTests {
             .appendingPathComponent("p07-\(UUID().uuidString)").path
         defer { try? FileManager.default.removeItem(atPath: logDir) }
         let log = TurnLog(environment: [:], directory: logDir)
+        log.begin(sessionId: "p07", chatUUID: "chat", prompt: "")
         let coordinator = TurnImageExportCoordinator(driver: driver, turnLog: log)
         let imageExport = coordinator.makeInitialState(chatUUID: "chat")
         let sample = TurnObservation(

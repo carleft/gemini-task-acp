@@ -179,7 +179,7 @@ enum SessionRegistryLoadStatus: Equatable {
         switch self {
         case .missing: return "missing"
         case .empty: return "empty"
-        case .ok(let count): return "ok"
+        case .ok: return "ok"
         case .unreadable: return "unreadable"
         case .corrupt: return "corrupt"
         case .partial: return "partial"
@@ -700,6 +700,10 @@ final class SessionStore {
                 return false
             }
             data = merged
+        }
+        guard data.count <= Self.registryMaxBytes else {
+            StderrLog.write("sessions.json would exceed registry byte cap count=\(data.count)")
+            return false
         }
 
         var existing = stat()

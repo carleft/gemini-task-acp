@@ -99,6 +99,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("P11Remediation", { try P11RemediationTests().runAll() }),
     ("P12Remediation", { try P12RemediationTests().runAll() }),
     ("P13Remediation", { try P13RemediationTests().runAll() }),
+    ("P14Remediation", { try P14RemediationTests().runAll() }),
     ("TransportWrite", { try TransportWriteTests().runAll() }),
 ]
 

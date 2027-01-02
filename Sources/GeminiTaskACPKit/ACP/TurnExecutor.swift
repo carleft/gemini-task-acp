@@ -586,6 +586,7 @@ final class TurnExecutor {
                sample.dbDiagnostic != "transient-timeout",
                sample.dbDiagnostic != "hard-failure",
                sample.resultEvidence == .retrying {
+                engine.resetShorterPrefixEvidence()
                 if retryingSince == nil {
                     retryingSince = Date()
                 } else if Date().timeIntervalSince(retryingSince!) >= maxResultRetryDuration {
@@ -665,6 +666,7 @@ final class TurnExecutor {
                     }
                     return failObservation(sample, shouldStop: errorEval.shouldStopConversation)
                 }
+                engine.resetShorterPrefixEvidence()
                 driver.waitForNextPoll(timeout: driver.pollInterval)
                 continue
             }
@@ -1015,6 +1017,7 @@ final class TurnExecutor {
                    finalSample.dbDiagnostic != "transient-timeout",
                    finalSample.dbDiagnostic != "hard-failure",
                    finalSample.resultEvidence == .retrying {
+                    engine.resetShorterPrefixEvidence()
                     if retryingSince == nil {
                         retryingSince = Date()
                     } else if Date().timeIntervalSince(retryingSince!) >= maxResultRetryDuration {
@@ -1035,6 +1038,7 @@ final class TurnExecutor {
                         }
                         return failObservation(failed, shouldStop: errorEval.shouldStopConversation)
                     }
+                    engine.resetShorterPrefixEvidence()
                     driver.waitForNextPoll(timeout: driver.pollInterval)
                     continue
                 }
@@ -1159,7 +1163,9 @@ final class TurnExecutor {
         trace.recordEngineEvent(event: "fail", obsSeq: obsSeq, reason: reason)
         trace.recordEngineEvent(event: "cancel", obsSeq: obsSeq, reason: reason)
         turnLog.layer("engine", turnId: turnId, obsSeq: obsSeq, event: "cancel", fields: fields)
-        var timeoutData: [String: Any]? = (stall != nil || retryExhausted) ? ["reason": reason] : nil
+        var timeoutData: [String: Any]? = (stall != nil || retryExhausted)
+            ? ["code": TurnTerminalOutcome.outcomeFailedCode, "reason": reason]
+            : nil
         if let deadline, Date() >= deadline, stall == nil {
             timeoutData = [
                 "code": TurnTerminalOutcome.outcomeFailedCode,

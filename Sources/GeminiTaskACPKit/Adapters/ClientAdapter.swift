@@ -200,8 +200,47 @@ enum ClientAdapterRegistry {
     /// `generic` or `t3` when the process asked for a specific adapter. Anything else is ignored.
     static func explicitOverride(environment: [String: String]) -> String? {
         guard let raw = RuntimeConfig.cleaned(environment[overrideKey])?.lowercased() else { return nil }
-        if raw == "generic" || raw == "t3" { return raw }
+        if raw == "generic" || raw == t3AdapterID { return raw }
         return nil
+    }
+
+    static let t3AdapterID = "t3"
+
+    static func persistedInferredAdapterId(for adapter: ClientAdapter) -> String? {
+        adapter.id == t3AdapterID ? t3AdapterID : nil
+    }
+
+    static func shouldRestoreStoredT3Adapter(
+        storedInferredId: String?,
+        processAdapterID: String,
+        overrideLocked: Bool
+    ) -> Bool {
+        guard let stored = RuntimeConfig.cleaned(storedInferredId)?.lowercased(),
+              stored == t3AdapterID else { return false }
+        return !overrideLocked && processAdapterID != t3AdapterID
+    }
+
+    static func adapterForStoredInference(
+        storedInferredId: String?,
+        processAdapter: ClientAdapter,
+        overrideLocked: Bool,
+        environment: [String: String]
+    ) -> ClientAdapter? {
+        guard shouldRestoreStoredT3Adapter(
+            storedInferredId: storedInferredId,
+            processAdapterID: processAdapter.id,
+            overrideLocked: overrideLocked
+        ) else { return nil }
+        return adapter(for: t3AdapterID, environment: environment)
+    }
+
+    static func inferredAdapterIdAfterPromotion(current: String?, scoped: ClientAdapter?) -> String? {
+        guard current != t3AdapterID, let scoped, scoped.id == t3AdapterID else { return nil }
+        return t3AdapterID
+    }
+
+    static func promoteInferredAdapterId(current: String?, scoped: ClientAdapter?) -> String? {
+        inferredAdapterIdAfterPromotion(current: current, scoped: scoped)
     }
 
     /// Returns a T3 adapter for weak per-session/turn evidence only. Does not upgrade the

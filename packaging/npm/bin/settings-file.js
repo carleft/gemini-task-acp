@@ -229,12 +229,19 @@ function readExistingLockPayload(lockPath) {
   }
 }
 
-function acquireSettingsLock(settingsDir, staleRetry = 0) {
+function readLockToken(lockPath) {
+  const raw = readExistingLockPayload(lockPath);
+  const meta = JSON.parse(raw);
+  if (!isPlainObject(meta) || typeof meta.token !== "string" || meta.token.length < 8) {
+    throw new Error(`invalid settings lock payload at ${lockPath}`);
+  }
+  return meta.token;
+}
+
+function acquireSettingsLock(settingsDir) {
   const lockPath = path.join(settingsDir, LOCK_BASENAME);
-  const payload = JSON.stringify({
-    pid: process.pid,
-    startedAt: Date.now(),
-  });
+  const token = crypto.randomBytes(16).toString("hex");
+  const payload = JSON.stringify({ pid: process.pid, token, createdAt: Date.now() });
   try {
     const flags =
       fs.constants.O_WRONLY |
@@ -242,57 +249,55 @@ function acquireSettingsLock(settingsDir, staleRetry = 0) {
       fs.constants.O_EXCL |
       (fs.constants.O_NOFOLLOW || 0);
     const fd = fs.openSync(lockPath, flags, 0o600);
+    const lockIdentity = identityFromFstat(fs.fstatSync(fd));
     try {
       fs.writeFileSync(fd, payload, "utf8");
       fs.fsyncSync(fd);
+    } catch (writeErr) {
+      try {
+        const st = fs.lstatSync(lockPath);
+        const live = identityFromFstat(st);
+        if (
+          live.dev === lockIdentity.dev &&
+          live.ino === lockIdentity.ino &&
+          st.isFile() &&
+          st.nlink === 1 &&
+          (typeof process.getuid !== "function" || st.uid === process.getuid())
+        ) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {}
+      throw writeErr;
     } finally {
       fs.closeSync(fd);
     }
     return {
       lockPath,
+      token,
+      lockIdentity,
       release() {
         try {
+          const st = fs.statSync(lockPath);
+          const live = identityFromFstat(st);
+          if (live.dev !== lockIdentity.dev || live.ino !== lockIdentity.ino) return;
+          const liveToken = readLockToken(lockPath);
+          if (liveToken !== token) return;
           fs.unlinkSync(lockPath);
         } catch {}
       },
     };
   } catch (err) {
     if (!err || err.code !== "EEXIST") throw err;
-    let raw;
     try {
-      raw = readExistingLockPayload(lockPath);
+      readExistingLockPayload(lockPath);
     } catch (inspectErr) {
       if (inspectErr instanceof Error && inspectErr.message.startsWith("refusing")) {
         throw inspectErr;
       }
-      throw new Error(
-        `settings lock is held at ${lockPath}; concurrent setup/uninstall in progress`
-      );
     }
-    let meta;
-    try {
-      meta = JSON.parse(raw);
-    } catch {
-      throw new Error(
-        `settings lock is held at ${lockPath}; concurrent setup/uninstall in progress`
-      );
-    }
-    const stale =
-      !isPlainObject(meta) ||
-      typeof meta.startedAt !== "number" ||
-      Date.now() - meta.startedAt > LOCK_STALE_MS;
-    if (stale) {
-      if (staleRetry >= 1) {
-        throw new Error(
-          `settings lock is held at ${lockPath}; concurrent setup/uninstall in progress`
-        );
-      }
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {}
-      return acquireSettingsLock(settingsDir, staleRetry + 1);
-    }
-    throw new Error(`settings lock is held at ${lockPath}; concurrent setup/uninstall in progress`);
+    throw new Error(
+      `settings lock is held at ${lockPath}; concurrent setup/uninstall in progress or stale; remove manually if no writer is running`
+    );
   }
 }
 
@@ -338,7 +343,7 @@ function createSecureBackup(settingsPath, rawText) {
   }
 }
 
-function rollbackFromBytes(settingsPath, bytes, fileMode) {
+function rollbackFromBytes(settingsPath, bytes, fileMode, expectedLive = null) {
   const dir = path.dirname(settingsPath);
   const tmpPath = path.join(
     dir,
@@ -357,6 +362,37 @@ function rollbackFromBytes(settingsPath, bytes, fileMode) {
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
+    if (expectedLive) {
+      try {
+        const st = fs.lstatSync(settingsPath);
+        if (!st.isFile()) {
+          throw new Error(`rollback target ${settingsPath} is not a regular file`);
+        }
+        const opened = openReadonlyRegularFile(settingsPath);
+        try {
+          const raw = fs.readFileSync(opened.fd, "utf8");
+          const pathIdentity = identityFromFstat(st);
+          if (
+            !identitiesMatch(pathIdentity, opened.st) ||
+            !identitiesMatch(pathIdentity, expectedLive.identity) ||
+            contentHash(raw) !== expectedLive.contentHash
+          ) {
+            throw new Error(
+              `rollback target ${settingsPath} changed before rename; refusing to overwrite external edits`
+            );
+          }
+        } finally {
+          fs.closeSync(opened.fd);
+        }
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          throw new Error(
+            `rollback target ${settingsPath} disappeared before rename; refusing to recreate unknown content`
+          );
+        }
+        throw err;
+      }
+    }
     fs.renameSync(tmpPath, settingsPath);
     fsyncDirectory(dir);
   } catch (err) {
@@ -372,15 +408,65 @@ function rollbackFromBytes(settingsPath, bytes, fileMode) {
   }
 }
 
+function writeSettingsFirstCreate(settingsPath, text, fileMode) {
+  const dir = path.dirname(settingsPath);
+  const tmpPath = path.join(
+    dir,
+    `settings.json.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`
+  );
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(tmpPath, flags, fileMode);
+  try {
+    fs.fchmodSync(fd, fileMode);
+    fs.writeFileSync(fd, text, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.linkSync(tmpPath, settingsPath);
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+  } catch (linkErr) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+    if (linkErr && linkErr.code === "EEXIST") {
+      throw new Error(
+        `settings file ${settingsPath} was created concurrently; refusing to overwrite`
+      );
+    }
+    throw linkErr;
+  }
+  fsyncDirectory(dir);
+}
+
 function atomicWriteSettingsText(settingsPath, text, readMeta = {}) {
   assertAncestorSymlinkSafety(settingsPath);
   const dir = path.dirname(settingsPath);
   fs.mkdirSync(dir, { recursive: true });
   const lock = acquireSettingsLock(dir);
 
+  const outputBytes = Buffer.byteLength(text, "utf8");
+  if (outputBytes > SETTINGS_MAX_BYTES) {
+    lock.release();
+    throw new Error(
+      `refusing oversized settings output for ${settingsPath}: ${outputBytes} bytes (limit ${SETTINGS_MAX_BYTES})`
+    );
+  }
+
   const hasExisting = Boolean(readMeta.rawText);
   const fileMode = readMeta.fileMode ?? 0o600;
+  const expectedHash = contentHash(text);
   let backupPath = null;
+  let published = false;
+  let publishedIdentity = null;
+  let publishedHash = null;
 
   try {
     if (hasExisting) {
@@ -410,14 +496,45 @@ function atomicWriteSettingsText(settingsPath, text, readMeta = {}) {
       fs.fchmodSync(fd, fileMode);
       fs.writeFileSync(fd, text, "utf8");
       fs.fsyncSync(fd);
+      const stagedIdentity = identityFromFstat(fs.fstatSync(fd));
       fs.closeSync(fd);
       fd = undefined;
-      fs.renameSync(tmpPath, settingsPath);
-      fsyncDirectory(dir);
 
-      const expectedHash = contentHash(text);
+      if (hasExisting) {
+        revalidateUnchanged(settingsPath, readMeta);
+      }
+
+      if (!hasExisting && readMeta.existed === false) {
+        try {
+          fs.linkSync(tmpPath, settingsPath);
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {}
+        } catch (linkErr) {
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {}
+          if (linkErr && linkErr.code === "EEXIST") {
+            throw new Error(
+              `settings file ${settingsPath} was created concurrently; refusing to overwrite`
+            );
+          }
+          throw linkErr;
+        }
+      } else {
+        fs.renameSync(tmpPath, settingsPath);
+      }
+      published = true;
+      publishedIdentity = stagedIdentity;
+      publishedHash = expectedHash;
+
+      fsyncDirectory(dir);
       const live = captureLiveIdentity(settingsPath);
-      if (!live || live.contentHash !== expectedHash) {
+      if (
+        !live ||
+        !identitiesMatch(live.identity, publishedIdentity) ||
+        live.contentHash !== publishedHash
+      ) {
         throw new Error(`post-write verification failed for ${settingsPath}`);
       }
     } catch (err) {
@@ -429,13 +546,30 @@ function atomicWriteSettingsText(settingsPath, text, readMeta = {}) {
       try {
         fs.unlinkSync(tmpPath);
       } catch {}
-      if (hasExisting && readMeta.rawText) {
-        try {
-          rollbackFromBytes(settingsPath, readMeta.rawText, fileMode);
-        } catch (rollbackErr) {
-          throw new Error(
-            `${err.message}; rollback also failed: ${rollbackErr.message}`
-          );
+      if (published && publishedIdentity && publishedHash && hasExisting && readMeta.rawText) {
+        const live = captureLiveIdentity(settingsPath);
+        const stillOwned =
+          live &&
+          identitiesMatch(live.identity, publishedIdentity) &&
+          live.contentHash === publishedHash;
+        if (stillOwned) {
+          const beforeRollback = captureLiveIdentity(settingsPath);
+          if (
+            beforeRollback &&
+            identitiesMatch(beforeRollback.identity, publishedIdentity) &&
+            beforeRollback.contentHash === publishedHash
+          ) {
+            try {
+              rollbackFromBytes(settingsPath, readMeta.rawText, fileMode, {
+                identity: publishedIdentity,
+                contentHash: publishedHash,
+              });
+            } catch (rollbackErr) {
+              throw new Error(
+                `${err.message}; rollback also failed: ${rollbackErr.message}`
+              );
+            }
+          }
         }
       }
       throw err instanceof Error && err.message.includes("changed since")
@@ -454,6 +588,7 @@ module.exports = {
   readSettingsFile,
   createSecureBackup,
   atomicWriteSettingsText,
+  acquireSettingsLock,
   contentHash,
   captureLiveIdentity,
   revalidateUnchanged,

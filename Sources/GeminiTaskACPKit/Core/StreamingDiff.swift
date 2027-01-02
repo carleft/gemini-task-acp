@@ -12,6 +12,12 @@ struct StreamSample: Equatable {
     var flushTail: Bool = false
     /// True when the decrypted answer row reports completion (not mid-stream).
     var dbReplyComplete: Bool = false
+    /// True when completion is `.stopped` rather than `.complete`; used with `dbReplyComplete`.
+    var dbReplyStopped: Bool = false
+    /// False for held/replayed assistant samples and other non-fresh evidence.
+    var countsTowardShorterPrefix: Bool = true
+    /// Poll sequence for counting sustained shorter-prefix evidence at most once per observation.
+    var obsSeq: Int = 0
 }
 
 struct StreamUpdate: Equatable {
@@ -38,6 +44,8 @@ struct StreamUpdate: Equatable {
     var sharedPrefixCount: Int = 0
     /// Length of `emitted` before this push was applied.
     var previousEmittedCount: Int = 0
+    /// Shorter-prefix promotion evidence is accumulating but not yet promoted.
+    var pendingShorterPrefix: Bool = false
     /// Exact withheld suffix when `emitted` is a prefix of `authoritative`; otherwise empty.
     var heldTail: String {
         if emitted.count < authoritative.count && authoritative.hasPrefix(emitted) {
@@ -256,11 +264,21 @@ struct StreamingDiffEngine: Equatable {
     private var reflowCandidate = ""
     private var shorterPrefixCandidate = ""
     private var shorterPrefixStableCount = 0
+    private var shorterPrefixCompletionStopped: Bool?
     private let lineBuffered: Bool
     private let revisionNotice: String
     private let failureRevisionNotice: String
 
     static let shorterPrefixStableThreshold = 5
+
+    mutating func resetShorterPrefixEvidence() {
+        shorterPrefixCandidate = ""
+        shorterPrefixStableCount = 0
+        shorterPrefixCompletionStopped = nil
+        lastShorterPrefixCountedObsSeq = -1
+    }
+
+    private var lastShorterPrefixCountedObsSeq = -1
 
     init(
         lineBuffered: Bool = true,
@@ -336,7 +354,13 @@ struct StreamingDiffEngine: Equatable {
         let previousEmitted = emitted
         let previousAuthoritative = authoritative
         let previousHeld = max(0, authoritative.count - emitted.count)
+        if !sample.countsTowardShorterPrefix {
+            resetShorterPrefixEvidence()
+        }
         if text.isEmpty && (!emitted.isEmpty || !authoritative.isEmpty) {
+            shorterPrefixCandidate = ""
+            shorterPrefixStableCount = 0
+            shorterPrefixCompletionStopped = nil
             return StreamUpdate(
                 delta: "",
                 emitted: emitted,
@@ -365,6 +389,7 @@ struct StreamingDiffEngine: Equatable {
             reflowCandidate = ""
             shorterPrefixCandidate = ""
             shorterPrefixStableCount = 0
+            shorterPrefixCompletionStopped = nil
         } else if emitted.hasPrefix(target) {
             if text.hasPrefix(emitted) {
                 authoritative = text
@@ -372,24 +397,46 @@ struct StreamingDiffEngine: Equatable {
                 delta = ""
                 shorterPrefixCandidate = ""
                 shorterPrefixStableCount = 0
-            } else if target.count < emitted.count, sample.dbReplyComplete,
-                      Self.isTrueShorterPrefixRevision(emitted: emitted, shorter: target) {
-                if shorterPrefixCandidate == target {
-                    shorterPrefixStableCount += 1
+                shorterPrefixCompletionStopped = nil
+            } else if text.count < emitted.count, sample.dbReplyComplete,
+                      Self.isTrueShorterPrefixRevision(emitted: emitted, shorter: text),
+                      sample.countsTowardShorterPrefix {
+                let completionStopped = sample.dbReplyStopped
+                if shorterPrefixCandidate == text,
+                   shorterPrefixCompletionStopped == completionStopped {
+                    if sample.obsSeq == lastShorterPrefixCountedObsSeq {
+                        glitch = true
+                        if text.count >= authoritative.count {
+                            authoritative = text
+                        }
+                        delta = ""
+                    } else {
+                        shorterPrefixStableCount += 1
+                        lastShorterPrefixCountedObsSeq = sample.obsSeq
+                        if shorterPrefixStableCount >= Self.shorterPrefixStableThreshold {
+                            let notice = revisionNotice.isEmpty ? "" : noticeForRevision(failedTurn: failedTurn)
+                            let promoted = (lineBuffered && streamingActive) ? target : text
+                            delta = emitted.isEmpty ? notice + promoted : notice + "\n\n" + promoted
+                            substantiveRevision = !notice.isEmpty
+                            emitted = promoted
+                            authoritative = text
+                            reflowCandidate = ""
+                            shorterPrefixCandidate = ""
+                            shorterPrefixStableCount = 0
+                            shorterPrefixCompletionStopped = nil
+                        } else {
+                            glitch = true
+                            if text.count >= authoritative.count {
+                                authoritative = text
+                            }
+                            delta = ""
+                        }
+                    }
                 } else {
-                    shorterPrefixCandidate = target
+                    shorterPrefixCandidate = text
                     shorterPrefixStableCount = 1
-                }
-                if shorterPrefixStableCount >= Self.shorterPrefixStableThreshold {
-                    let notice = revisionNotice.isEmpty ? "" : noticeForRevision(failedTurn: failedTurn)
-                    delta = emitted.isEmpty ? notice + target : notice + "\n\n" + target
-                    substantiveRevision = !notice.isEmpty
-                    emitted = target
-                    authoritative = text
-                    reflowCandidate = ""
-                    shorterPrefixCandidate = ""
-                    shorterPrefixStableCount = 0
-                } else {
+                    shorterPrefixCompletionStopped = completionStopped
+                    lastShorterPrefixCountedObsSeq = sample.obsSeq
                     glitch = true
                     if text.count >= authoritative.count {
                         authoritative = text
@@ -400,6 +447,7 @@ struct StreamingDiffEngine: Equatable {
                 glitch = true
                 shorterPrefixCandidate = ""
                 shorterPrefixStableCount = 0
+                shorterPrefixCompletionStopped = nil
                 if text.count >= authoritative.count {
                     authoritative = text
                 }
@@ -408,6 +456,7 @@ struct StreamingDiffEngine: Equatable {
         } else {
             shorterPrefixCandidate = ""
             shorterPrefixStableCount = 0
+            shorterPrefixCompletionStopped = nil
             let persisted = !reflowCandidate.isEmpty && (target == reflowCandidate || target.hasPrefix(reflowCandidate))
             if commitFinal || persisted {
                 let normalizedFullResync = Self.normalizeSafetyURLSubstitution(emitted)
@@ -494,7 +543,11 @@ struct StreamingDiffEngine: Equatable {
         } else if calmSince < 0 {
             calmSince = sample.now
         }
+        let pendingShorter = !shorterPrefixCandidate.isEmpty
+            && shorterPrefixStableCount > 0
+            && shorterPrefixStableCount < Self.shorterPrefixStableThreshold
         let finished = !holding
+            && !pendingShorter
             && !sample.stopVisible
             && !authoritative.isEmpty
             && emitted == authoritative
@@ -514,7 +567,8 @@ struct StreamingDiffEngine: Equatable {
             holdbackFlushReason: holdbackFlushReason,
             substantiveRevision: substantiveRevision,
             sharedPrefixCount: sharedPrefixCount,
-            previousEmittedCount: previousEmitted.count
+            previousEmittedCount: previousEmitted.count,
+            pendingShorterPrefix: pendingShorter
         )
     }
 
@@ -531,10 +585,7 @@ struct StreamingDiffEngine: Equatable {
     }
 
     private static func isTrueShorterPrefixRevision(emitted: String, shorter: String) -> Bool {
-        guard shorter.count < emitted.count, emitted.hasPrefix(shorter) else { return false }
-        let rest = emitted.dropFirst(shorter.count)
-        guard let first = rest.first else { return true }
-        return first.isWhitespace || first.isNewline
+        shorter.count < emitted.count && emitted.hasPrefix(shorter)
     }
 
     private static func normalizeSafetyURLSubstitution(_ text: String) -> String {

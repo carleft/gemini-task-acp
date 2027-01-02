@@ -4042,6 +4042,40 @@ test("atomicWriteSettingsText refuses concurrent settings.json creation", (t) =>
   );
 });
 
+test("settings lock is exclusive and reacquires after release", (t) => {
+  const dir = makeTmp(t);
+  const lockA = settingsFileModule.acquireSettingsLock(dir);
+  assert.throws(() => settingsFileModule.acquireSettingsLock(dir), /held at/);
+  lockA.release();
+  const lockB = settingsFileModule.acquireSettingsLock(dir);
+  lockB.release();
+});
+
+test("atomicWriteSettingsText does not rollback over an external post-publish edit", (t) => {
+  const home = makeTmp(t);
+  const settingsPath = path.join(home, "settings.json");
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(settingsPath, '{"providerInstances":{}}\n', { mode: 0o600 });
+  const read = settingsFileModule.readSettingsFile(settingsPath);
+  settingsFileModule.atomicWriteSettingsText(
+    settingsPath,
+    '{"providerInstances":{"bridge":{}}}\n',
+    read,
+  );
+  fs.writeFileSync(settingsPath, '{"providerInstances":{"external":{}}}\n', { mode: 0o600 });
+  assert.throws(
+    () =>
+      settingsFileModule.atomicWriteSettingsText(
+        settingsPath,
+        '{"providerInstances":{"bridge":{}}}\n',
+        read,
+      ),
+    /changed since|post-write verification failed|failed to write/,
+  );
+  const after = fs.readFileSync(settingsPath, "utf8");
+  assert.match(after, /"external"/);
+});
+
 test("resolveCommandPath uses injected PATH", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "setup-t3-path-"));
   const binary = path.join(dir, "gemini-task-acp");

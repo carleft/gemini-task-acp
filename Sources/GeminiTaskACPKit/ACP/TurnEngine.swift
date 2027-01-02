@@ -113,6 +113,10 @@ final class TurnEngine {
     var authoritativeAnswer: String { emittedConsentNotice ? lastUpdate.authoritative : answer.authoritative }
     var thoughtHistory: String { thoughts.history }
 
+    func resetShorterPrefixEvidence() {
+        answer.resetShorterPrefixEvidence()
+    }
+
     func process(_ input: TurnEngineInput) -> TurnEngineOutput {
         if hasEnded {
             return frozenTerminalOutput()
@@ -902,6 +906,12 @@ final class TurnEngine {
             settle = dbSettle
         }
         let dbReplyComplete = sample.dbCompletion == .complete || sample.dbCompletion == .stopped
+        let diagnostic = sample.dbDiagnostic ?? ""
+        let countsTowardShorterPrefix = sample.origin != .heldAfterAssistant
+            && sample.resultEvidence != .retrying
+            && diagnostic != "transient-error"
+            && diagnostic != "transient-timeout"
+            && diagnostic != "hard-failure"
         return answer.push(
             StreamSample(
                 text: sample.markdown,
@@ -912,7 +922,10 @@ final class TurnEngine {
                     && sample.approval == nil
                     && !sample.waitingForInput,
                 flushTail: forceFlush,
-                dbReplyComplete: dbReplyComplete
+                dbReplyComplete: dbReplyComplete,
+                dbReplyStopped: sample.dbCompletion == .stopped,
+                countsTowardShorterPrefix: countsTowardShorterPrefix,
+                obsSeq: lastObsSeq
             ),
             settle: settle,
             commitFinal: commitFinal,
@@ -928,6 +941,7 @@ final class TurnEngine {
 
     private func needsReconcile(_ update: StreamUpdate) -> Bool {
         if update.substantiveRevision { return true }
+        if update.pendingShorterPrefix { return true }
         return !update.authoritative.isEmpty && update.emitted != update.authoritative
     }
 

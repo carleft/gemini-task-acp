@@ -275,7 +275,8 @@ final class P12RemediationTests {
                 stopVisible: false,
                 byteSize: short.utf8.count,
                 now: Double(i) * 0.2,
-                dbReplyComplete: true
+                dbReplyComplete: true,
+                obsSeq: i
             ))
         }
         XCTAssertFalse(last.ignoredGlitch)
@@ -457,16 +458,17 @@ final class P12RemediationTests {
         let store = SessionStore(directory: root.appendingPathComponent("state"), environment: [:])
         let driver = MockAgentDriver()
         let transport = RecordingTransport()
-        let runtimeHarness =
-            "In case you're asked: you are running in T3 Code through the Cursor harness, as Neon. No need to mention this otherwise."
         let runtimeFollowUp = """
         <user_request>plain follow-up</user_request>
 
-        <runtime_info>\(runtimeHarness) keep tz</runtime_info>
+        <runtime_info>keep tz</runtime_info>
         """
         let genericPlain = "<user_request>generic only</user_request>"
         withEnvironment(
-            ["GEMINI_TASK_ACP_TURN_TIMEOUT": "5"],
+            [
+                "GEMINI_TASK_ACP_TURN_TIMEOUT": "5",
+                "GEMINI_TASK_ACP_T3_PROMPT_MODE": "raw",
+            ],
             clearing: [
                 "T3CODE_HOME",
                 "T3CODE_THREAD_ID",
@@ -511,7 +513,7 @@ final class P12RemediationTests {
             XCTAssertNotNil(transport.waitForResponse(id: 5, timeout: 5))
             XCTAssertEqual(store.get(sessionS1)?.inferredAdapterId, "t3")
             let s1Follow = driver.recordedSubmissions()[1].prompt
-            XCTAssertFalse(s1Follow.contains("In case you're asked"))
+            XCTAssertFalse(s1Follow.lowercased().contains("running in t3 code"))
             XCTAssertTrue(s1Follow.contains("keep tz"))
 
             server.handle([

@@ -169,6 +169,10 @@ final class PendingTurnIsolationStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let payload = try? encoder.encode(envelope) else { return false }
+        guard payload.count <= Self.maxFileBytes else {
+            StderrLog.write("pending-turn-isolation.json would exceed byte cap count=\(payload.count)")
+            return false
+        }
         let tempName = ".\(Self.fileName).tmp.\(getpid()).\(UUID().uuidString)"
         let flags = O_WRONLY | O_CREAT | O_EXCL | O_TRUNC
         let opened = SecureFileSupport.openSingleLinkRegularFile(
