@@ -1,6 +1,6 @@
 # gemini-task-acp 整改进度
 
-**当前状态：P0.1–P0.8（PR #62，`35e5b75`）、P1.1–P1.4 及总审 B1–B9（PR #63，`440a338`）、P2.1–P2.3（PR #64，`3f1a335`）均已合入 `main`；当前分支 `fix/p3-remediation` 已完成 P3.1/P3.2 离线取证与优化，待修复本地撤销的签名证书后再补跑 `make restart` 与实机 Live E2E。** 下方历史交接仅反映当时状态。
+**当前状态：P0.1–P0.8（PR #62，`35e5b75`）、P1.1–P1.4 及总审 B1–B9（PR #63，`440a338`）、P2.1–P2.3（PR #64，`3f1a335`）、P3.1/P3.2 离线取证与优化（PR #65，`8f7e4b8`）均已合入 `main`；已完成 `main @ 8f7e4b8` 英文 UI 实机 T1–T6 回归（run `9ba4a9`：T1–T4/T6 PASS，T5 因未弹出授权卡记 `未测`）。** 下方历史交接仅反映当时状态。
 
 ## 接手说明
 
@@ -33,7 +33,7 @@
 | P2.1 | 合并重复判断，拆分编排职责 | L8.4–6、L8.9 | 已完成（`8057fcb`；Neon 审查 1 P1/1 P2 已修） |
 | P2.2 | 客户端分层与失效路径清理 | L8.6、L8.9 | 已完成（`e68f310`；Neon 审查 **PASS**，0 P0 / 0 P1） |
 | P2.3 | 复用测试夹具，缩短等待 | L8.8–9 | 已完成（本提交；Neon 审查 **PASS**，0 P0 / 0 P1 / 0 P2） |
-| P3.1 | 依据版本实测复审兼容逻辑 | L6、L8.6–9 | 离线已完成（`t3 v0.1.18+custom.3` 确认仍须保留图片特例；已清理 `ProductVersionOverride` 并补齐 `release.yml` 门禁）；实机 E2E 待有效签名证书 |
+| P3.1 | 依据版本实测复审兼容逻辑 | L6、L8.6–9 | 离线与英文实机 T1–T6（`9ba4a9`）已完成（`t3 v0.1.18+custom.3` 确认仍须保留图片特例）；授权卡、`zh-Hans`、独立模型切换及专项 E2E 待测 |
 | P3.2 | 依据运行和构建测量决定优化 | L8.8–9 | 离线基线已完成（更新 `run_unit_shards.py` 权重、修复 `--self-test` 临时目录残留）；运行期长稳基线待实机 |
 
 ## P0.1 首批验收
@@ -48,6 +48,8 @@
 ## 实施记录
 
 每批结束时更新页首续接位置和清单状态，在此追加简短记录。遇到阻塞时写明已完成部分和恢复条件。区分离线通过、实机通过和未验证的项目。
+
+- **实机回归 run `9ba4a9` · 2027-01-02**　将本地签名身份切换为自签名 `GeminiTaskACP Local Signing` 后完成 `make restart`（`probe Success (5162ms)`，T3 当前仍指向全局 `0.5.1`）及 `doctor --json`（`811ms`，`keychain: authorized`，`storeReadable: true`，`geminiVersion: 1.159.5.1849`，`geminiUILanguage: en` via `ax`）。在终端授予辅助功能权限后执行 `python3 scripts/test_acp_live.py --strict-permission --strict-cancel-mid-answer --json`（总耗时 `111.718s`）：**T1–T4、T6 全 PASS**（`traceAnswerExactMatch=true`、`reflows=0`，T6 `cancelPhase=mid_answer`、`cancelAnswerChars=345`），**T5** 完成任务且 `sandboxFlagCreated=true` 但 `permissionCount=0`，按矩阵规则继续记 `未测`。已补录 [gemini-compatibility.md](gemini-compatibility.md#live-run-2027-01-02-english)。未在本批复测：独立模型切换 `A → B → restore`、真实授权/二次弹窗（P0.4）、删除弹窗（P0.5）、折叠侧栏/Stop 竞态（P0.6）、附件控件/剪贴板（P0.7）、真实宿主断连（P0.8）及 `Backup can’t be completed` 提醒卡。
 
 - **P3.1–P3.2 离线取证与优化 · 2027-01-02**　在 `main`（`3f1a335`，已合入 PR #64；已清理远端 `fix/p1-remediation` / `fix/p2-remediation`）上切出 `fix/p3-remediation`：
   - **P3.1 兼容取证**：核实本机 `t3 v0.1.18+custom.3` 运行时 `acpContentBlockDisplayText` 仍将 `{"type": "image"}` 压平为 `[ACP image (mimeType)]` 并剥离 `data:` URI，因此继续保留 `T3CodeTurnPresenter` 图片特例（已同步 [gemini-db-schema.md](gemini-db-schema.md#L778)）；确认 `ProductVersionOverride` / `GEMINI_TASK_ACP_VERSION_OVERRIDE` 在 `Sources/` 零引用，已从 `scripts/build-release.sh` 与 `CONTRIBUTING.md` 移除（保留临时副本重写 `Product.version`）；`.github/workflows/release.yml` 补齐 Node wrapper 测试、离线 `npm install --offline` 版本烟测并将 `concurrency` 改为按规范化版本号互斥（`release-v<version>`）。`setup t3` / `uninstall t3` 过渡参数按决策 13 保留，待公告/迁移确认后再退出。

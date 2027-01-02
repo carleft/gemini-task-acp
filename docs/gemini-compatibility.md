@@ -17,7 +17,7 @@ A blank cell is invalid. Do not treat an app-preference language override as the
 
 Allowed cell values: `未测`, `通过`, `失败`. Every `通过` or `失败` must cite a recorded live run (see [Recording rules](#recording-rules)). `未测` stays until that operation is actually exercised on that version and **verified** UI language.
 
-The `1.159.5.1849` × `en` cells above cite [Live run 2026-12-26](#live-run-2026-12-26-english) and [Live run 2026-12-28](#live-run-2026-12-28-english). 授权 stays `未测` because T5 completed a tool call without a permission card in both runs.
+The `1.159.5.1849` × `en` cells above cite [Live run 2026-12-26](#live-run-2026-12-26-english), [Live run 2026-12-28](#live-run-2026-12-28-english), and [Live run 2027-01-02](#live-run-2027-01-02-english). 授权 stays `未测` because T5 completed a tool call without a permission card in all three runs.
 
 ## Historical matrix (pre-live, 2026-12-26)
 
@@ -94,6 +94,31 @@ English-only live E2E regression after cleanup and `make restart` on `main @ e62
 | 模型切换 | 通过 | Independent check: `Neon → Helium` (`set_model` ok, post-send `end_turn`, `doctor --json` `model=Helium`), restore `Neon` (`set_model` ok, post-send `end_turn`, `doctor --json` `model=Neon`) |
 
 Harness totals for run `41819d`: T1–T4 and T6 passed; T5 failed strict permission because no card appeared (授权 recorded as `未测`, not `通过`). Separate R1 smoke check confirmed `initialize` advertised `sessionCapabilities: {title, list, resume, close}`, and `session/list` returned `0` for an empty temp `cwd` then `1` with ISO 8601 `updatedAt` after `session/new`.
+
+## Live run 2027-01-02 (English)
+
+English-only live E2E regression after merging P0–P3 (`main @ 8f7e4b8`, PR #62–#65). UI language was **not** switched. Independent model-switch `A → B → restore`, `zh-Hans`, and `1.159.4.1815` were not exercised in this batch.
+
+| Field | Recorded |
+| --- | --- |
+| Date | 2027-01-02 |
+| macOS | `26.7.5` (`25G450`) |
+| Bridge | `main @ 8f7e4b8` (includes PR #62–#65; optimized `.build/gemini-task-acp` built and signed with local self-signed `GeminiTaskACP Local Signing`) |
+| Restart | `make restart` exit 0; T3 Gemini Task ACP probe `Success (5162ms)` (`corroborating only`; T3 points at global `0.5.1`) |
+| Model | Live E2E `Neon` (read from `doctor --json`) |
+| UI language | **Verified `en`**. Basis: `doctor --json` reported `geminiUILanguage=en` with `geminiUILanguageSource=ax`, `geminiVersion=1.159.5.1849`, `geminiVersionCompatibility=verified` |
+| Run identity | T1–T6 run `9ba4a9` (`python3 scripts/test_acp_live.py --strict-permission --strict-cancel-mid-answer --json`, total `111.718s`) |
+| Content | No raw traces, prompts, decrypted replies, chat titles, or Keychain material recorded here |
+
+| Operation | Result | Reason |
+| --- | --- | --- |
+| 发送 | 通过 | T1 (`end_turn`, `11.512s`, 32 assertions, `reflows=0`, `traceAnswerExactMatch=true`) and T3 follow-up (`end_turn`, `22.921s`, 60 assertions, `reflows=0`, `traceAnswerExactMatch=true`) passed on the bound session |
+| 流式回复 | 通过 | T2 observed 8 incremental answer chunks + 2 thought chunks (`19.552s`, 993 chars, 37 assertions, `reflows=0`); T4 observed 7 incremental answer chunks + 1 thought chunk (`15.024s`, 426 chars, 29 assertions, `reflows=0`) |
+| 授权 | 未测 | T5 completed with `end_turn` and `sandboxFlagCreated=true` (`18.854s`, 31 assertions, `permissionCount=0`); no `session/request_permission` card appeared, so `--strict-permission` failed the harness case. Cell stays `未测` per operation mapping |
+| 取消 | 通过 | T6 cancelled mid-answer (`cancelPhase=mid_answer`, `cancelAnswerChars=345`), then recovery session completed with `end_turn` (`22.951s`, 58 assertions, `reflows=0`, `traceAnswerExactMatch=true`) |
+| 模型切换 | 未测（本批） | Independent A → B → restore check not re-run in `9ba4a9`; matrix cell continues to cite `2026-12-26` / `2026-12-28` |
+
+Harness totals for run `9ba4a9`: T1–T4 and T6 passed (5/6); T5 failed strict permission only because no card appeared (授权 recorded as `未测`, not `通过`). Not covered in this run: real tool/folder authorization cards and secondary sheets (P0.4), real deletion modal (P0.5), collapsed sidebar / Stop race (P0.6), attachment UI & concurrent clipboard (P0.7), real host EOF/disconnect (P0.8), and `Backup can’t be completed` mid-turn recovery.
 
 ## What does not count as live evidence
 
