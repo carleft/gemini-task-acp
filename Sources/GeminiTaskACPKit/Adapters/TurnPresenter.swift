@@ -49,7 +49,6 @@ enum AcpPresentedEvent: Equatable {
         obsSeq: Int
     )
     case richMedia(text: String, messageId: String, source: PresenterSource, cumulativeLen: Int)
-    case permissionRequest(ApprovalRequest)
 }
 
 struct PresenterDecision: Equatable {

@@ -186,20 +186,16 @@ struct TurnSubmissionCoordinator {
             if outputClosed && !isMaybeSent {
                 let locale = L10n.resolve(environment: environment)
                 turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=0 outputClosed=1")
-                trace.begin(
+                beginTraceAndRecordIngress(
+                    trace: trace,
                     sessionId: stored.sessionId,
                     chatUUID: stored.chatUUID,
                     prompt: text,
                     turnId: turnId,
                     startedAt: turnStart,
-                    clientAdapter: selected.id
-                )
-                recorder.logPromptIngress(
-                    turnId: turnId,
+                    clientAdapter: selected.id,
                     attachments: attachments,
-                    unhandledPromptBlocks: unhandledPromptBlocks,
-                    trace: trace,
-                    writeTurnLog: false
+                    unhandledPromptBlocks: unhandledPromptBlocks
                 )
                 trace.recordEngineEvent(event: "fail", obsSeq: 0, reason: "transport-closed")
                 recorder.logEnd(
@@ -224,20 +220,16 @@ struct TurnSubmissionCoordinator {
             }
             if cancelled && !isMaybeSent {
                 turnLog.layer("acp", turnId: turnId, obsSeq: 0, event: "send_prompt", fields: "elapsedMs=\(sendMs) ok=0 cancelled=1")
-                trace.begin(
+                beginTraceAndRecordIngress(
+                    trace: trace,
                     sessionId: stored.sessionId,
                     chatUUID: stored.chatUUID,
                     prompt: text,
                     turnId: turnId,
                     startedAt: turnStart,
-                    clientAdapter: selected.id
-                )
-                recorder.logPromptIngress(
-                    turnId: turnId,
+                    clientAdapter: selected.id,
                     attachments: attachments,
-                    unhandledPromptBlocks: unhandledPromptBlocks,
-                    trace: trace,
-                    writeTurnLog: false
+                    unhandledPromptBlocks: unhandledPromptBlocks
                 )
                 turnLog.layer("engine", turnId: turnId, obsSeq: 0, event: "cancel", fields: "because=client")
                 trace.recordEngineEvent(event: "cancel", obsSeq: 0, reason: "client")
@@ -297,20 +289,16 @@ struct TurnSubmissionCoordinator {
                 event: "send_prompt",
                 fields: "elapsedMs=\(sendMs) ok=0 err=1 maybeSent=\(maybeSent) errKind=\(errKindToken)"
             )
-            trace.begin(
+            beginTraceAndRecordIngress(
+                trace: trace,
                 sessionId: stored.sessionId,
                 chatUUID: stored.chatUUID,
                 prompt: text,
                 turnId: turnId,
                 startedAt: turnStart,
-                clientAdapter: selected.id
-            )
-            recorder.logPromptIngress(
-                turnId: turnId,
+                clientAdapter: selected.id,
                 attachments: attachments,
-                unhandledPromptBlocks: unhandledPromptBlocks,
-                trace: trace,
-                writeTurnLog: false
+                unhandledPromptBlocks: unhandledPromptBlocks
             )
             if let timeoutSnapshot = driver.lastSubmitTimeoutSnapshot() {
                 let fields = timeoutSnapshot.logFields()
@@ -353,23 +341,21 @@ struct TurnSubmissionCoordinator {
             )
             return .finished(outcome)
         }
-        trace.begin(
+        beginTraceAndRecordIngress(
+            trace: trace,
             sessionId: stored.sessionId,
             chatUUID: chatUUID,
             prompt: text,
             turnId: turnId,
             startedAt: turnStart,
-            clientAdapter: selected.id
-        )
-        if driver.lastSubmitDiagnostics()?.failedTurnRetried == true {
-            trace.recordEngineEvent(event: "failed_turn_retry", obsSeq: 0, reason: "submit_new")
-        }
-        recorder.logPromptIngress(
-            turnId: turnId,
+            clientAdapter: selected.id,
             attachments: attachments,
             unhandledPromptBlocks: unhandledPromptBlocks,
-            trace: trace,
-            writeTurnLog: false
+            afterBegin: {
+                if driver.lastSubmitDiagnostics()?.failedTurnRetried == true {
+                    trace.recordEngineEvent(event: "failed_turn_retry", obsSeq: 0, reason: "submit_new")
+                }
+            }
         )
         if control.isCancelled() {
             let persistedChatUUID = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -530,6 +516,36 @@ struct TurnSubmissionCoordinator {
                 recorder: recorder
             )
         }
+    }
+
+    private func beginTraceAndRecordIngress(
+        trace: TurnTrace,
+        sessionId: String,
+        chatUUID: String,
+        prompt: String,
+        turnId: String,
+        startedAt: Date,
+        clientAdapter: String,
+        attachments: [PromptAttachment],
+        unhandledPromptBlocks: [UnhandledPromptBlock],
+        afterBegin: (() -> Void)? = nil
+    ) {
+        trace.begin(
+            sessionId: sessionId,
+            chatUUID: chatUUID,
+            prompt: prompt,
+            turnId: turnId,
+            startedAt: startedAt,
+            clientAdapter: clientAdapter
+        )
+        afterBegin?()
+        recorder.logPromptIngress(
+            turnId: turnId,
+            attachments: attachments,
+            unhandledPromptBlocks: unhandledPromptBlocks,
+            trace: trace,
+            writeTurnLog: false
+        )
     }
 
     private static func postSendPersistenceFailure(

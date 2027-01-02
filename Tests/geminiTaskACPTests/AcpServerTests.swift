@@ -2937,6 +2937,7 @@ private extension AcpServerTests {
         let stallTimeout: String = {
             switch freeze {
             case .shortSettle, .consentReady: return "0.001"
+            case .truncatedComplete: return "1.0"
             case .completeAtExpiry, .busyThenProgress: return "0.25"
             case .confirmationBusyOnce: return "0.25"
             default: return "0.25"

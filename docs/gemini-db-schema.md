@@ -125,7 +125,7 @@ Implemented in `Sources/GeminiTaskACPKit/Storage/AccountResolver.swift`:
   - `WALWatcher` uses zero debounce; `WALEventSignal` is an `NSCondition` generation counter with `wait(after:timeout:coalesce:)` (default coalesce 25 ms).
 - **Persistent handle (`PersistentChatStore`):** default `pathRefreshInterval = 0` (re-resolve path every access); caches one `ChatStoreReader` while `(path, st_dev, st_ino)` unchanged. `withReader(expectedPath:)` / `withReaderWithGeneration` fail closed on account ambiguity or mid-operation path change (`StoreError.storeChanged`). Transient `SQLITE_BUSY`/`SQLITE_LOCKED` retries once on the same path (20 ms backoff); non-transient errors never re-run the callback on another DB.
 - **Read snapshots (`ReadOnlySQLite.withReadTransaction` / `ChatStoreReader.withReadSnapshot`):** `BEGIN DEFERRED` pins one WAL snapshot across consecutive `SELECT`s inside a read.
-- **Decode cache (`ChatDecryptRowCache` / `ChatMessageDecryptor`):** keyed by `Z_PK` + `Z_OPT`, FIFO eviction, invalidated when the store handle generation changes; optional generation-checked get/store during a single read generation. Decrypted `f5` must equal SQL `ZCHATUUID` and `f1` must equal SQL `ZMESSAGEUUID`, otherwise the row is rejected.
+- **Decode cache (`ChatDecryptRowCache` / `ChatMessageDecryptor`):** keyed by `Z_PK` + `Z_OPT`, FIFO eviction, invalidated when the store handle generation changes; optional generation-checked get/store during a single read generation. When both sides are non-empty, decrypted `f5` must equal SQL `ZCHATUUID` and `f1` must equal SQL `ZMESSAGEUUID`; otherwise the row is rejected.
 
 ### 1.5 Other Core Data / SwiftData stores
 

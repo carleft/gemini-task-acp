@@ -71,9 +71,4 @@ enum TurnPollPolicy {
         if let integer = Int(exactly: seconds) { return String(integer) }
         return String(format: "%g", seconds)
     }
-
-    static func needsReconcile(_ update: StreamUpdate) -> Bool {
-        update.pendingShorterPrefix
-            || (!update.authoritative.isEmpty && update.emitted != update.authoritative)
-    }
 }

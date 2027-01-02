@@ -49,10 +49,6 @@ enum PermissionOfferedOption: Equatable {
         offered.first { $0.optionId == optionId }
     }
 
-    static func matchingKind(_ kind: String, in offered: [PermissionOfferedOption]) -> PermissionOfferedOption? {
-        offered.first { $0.kind == kind }
-    }
-
     /// Legacy ACP clients may send `result.outcome` as a bare option `kind` string (e.g. `"allow_once"`).
     static func matchingLegacyToken(_ raw: String, in offered: [PermissionOfferedOption]) -> PermissionOfferedOption? {
         offered.first { $0.kind == raw }

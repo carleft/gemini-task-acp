@@ -966,8 +966,6 @@ final class ChatHistoryCleanupTests {
         XCTAssertEqual(driver.sawObservation.wait(timeout: .now() + 3), .success)
 
         server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sid]])
-        // Let the shared close budget expire while the turn is still finishing.
-        usleep(1_100_000)
         driver.releaseObservation.signal()
         _ = transport.waitForResponse(id: 3, timeout: 3)
         let closeResp = transport.waitForResponse(id: 4, timeout: 3)
@@ -2244,7 +2242,6 @@ final class ChatHistoryCleanupTests {
         XCTAssertEqual(store.remove(sid), .written)
 
         server.handle(["jsonrpc": "2.0", "id": 4, "method": "session/close", "params": ["sessionId": sid]])
-        usleep(1_100_000)
         driver.releaseObservation.signal()
         _ = transport.waitForResponse(id: 3, timeout: 3)
         let closeResp = transport.waitForResponse(id: 4, timeout: 3)

@@ -127,6 +127,19 @@ enum ClientAdapterRegistry {
         return RuntimeConfig.cleaned(String(id.dropFirst(delegatedPrefix.count))) != nil
     }
 
+    /// Persisted `sessions.json` delegated-kind marker plus thread identity.
+    static func sessionMatchesDelegatedKind(_ kindMarksDelegated: Bool, threadId: String?) -> Bool {
+        kindMarksDelegated && (threadId == nil || delegatedThread(threadId))
+    }
+
+    /// Mismatch between stored client kind and thread id delegation prefix rules.
+    static func sessionHasConflictingIdentity(kindMarksDelegated: Bool, threadId: String?) -> Bool {
+        if kindMarksDelegated {
+            return !sessionMatchesDelegatedKind(kindMarksDelegated, threadId: threadId)
+        }
+        return hasDelegatedPrefix(threadId)
+    }
+
     static func role(threadId: String?, adapterId: String) -> Role {
         guard adapterId == T3CodeClientAdapter().id else { return .generic }
         return delegatedThread(threadId) ? .delegated : .primary
@@ -267,26 +280,6 @@ enum ClientAdapterRegistry {
             return T3CodeClientAdapter(environment: environment)
         }
         return nil
-    }
-
-    static func upgradeIfNeeded(
-        currentID: String,
-        environment: [String: String],
-        params: [String: Any],
-        prompt: String,
-        overrideLocked: Bool,
-        clientTitle: String = "",
-        clientName: String = ""
-    ) -> ClientAdapter? {
-        sessionScopedAdapter(
-            processAdapterID: currentID,
-            environment: environment,
-            params: params,
-            prompt: prompt,
-            overrideLocked: overrideLocked,
-            clientTitle: clientTitle,
-            clientName: clientName
-        )
     }
 
     /// `params` is a `session/new` payload. The process environment is the channel T3 actually fills.

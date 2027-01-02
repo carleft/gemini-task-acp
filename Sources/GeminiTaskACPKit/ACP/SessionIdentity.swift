@@ -10,11 +10,14 @@ extension SessionClientKind {
 
 extension SessionRecord {
     var isDelegated: Bool {
-        clientKind == .t3Delegated && (threadId == nil || ClientAdapterRegistry.delegatedThread(threadId))
+        ClientAdapterRegistry.sessionMatchesDelegatedKind(clientKind == .t3Delegated, threadId: threadId)
     }
 
     var conflictingIdentity: Bool {
-        clientKind == .t3Delegated ? !isDelegated : ClientAdapterRegistry.hasDelegatedPrefix(threadId)
+        ClientAdapterRegistry.sessionHasConflictingIdentity(
+            kindMarksDelegated: clientKind == .t3Delegated,
+            threadId: threadId
+        )
     }
 }
 

@@ -86,9 +86,7 @@ class BaseTurnPresenter: TurnPresenter {
                 )
             case .unknownF19Note(let fields):
                 handleUnknownF19(fields, obsSeq: obsSeq, presented: &presented, decisions: &decisions)
-            case .permissionRequired(let approval):
-                presented.append(.permissionRequest(approval))
-            case .phaseChanged, .diffDecision, .turnEnded:
+            case .permissionRequired, .phaseChanged, .diffDecision, .turnEnded:
                 break
             }
         }

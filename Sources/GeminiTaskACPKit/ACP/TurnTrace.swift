@@ -6,8 +6,6 @@ import Foundation
 /// is set, every method is a no-op and no files are created.
 /// `TurnLog` stays metadata-only; this writer is the only place reply text is persisted.
 final class TurnTrace {
-    static let shared = TurnTrace()
-
     private let injectedLogDir: String?
     private let injectedTraceDir: String?
     private let injectedEnv: [String: String]?
