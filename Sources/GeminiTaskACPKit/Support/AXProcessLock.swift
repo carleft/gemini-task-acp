@@ -705,10 +705,6 @@ final class AXProcessLock {
         return (canonical, parsed.priority, parsed.pid)
     }
 
-    static func parseTicketPID(from name: String) -> pid_t? {
-        parseTicket(from: name)?.pid
-    }
-
     private static func parseTicket(from name: String) -> ParsedTicket? {
         guard name.hasSuffix(".ticket") else { return nil }
         let stem = name.dropLast(".ticket".count)

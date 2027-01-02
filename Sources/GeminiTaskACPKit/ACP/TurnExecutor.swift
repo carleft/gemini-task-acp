@@ -1299,54 +1299,8 @@ final class TurnExecutor {
         )
     }
 
-    func requestPermission(
-        sessionId: String,
-        approval: ApprovalRequest,
-        turnId: String,
-        obsSeq: Int,
-        trace: TurnTrace? = nil
-    ) -> PermissionChoice {
-        permissionFlow.requestPermission(
-            sessionId: sessionId,
-            approval: approval,
-            turnId: turnId,
-            obsSeq: obsSeq,
-            trace: trace
-        )
-    }
-
-    func needsReconcile(_ update: StreamUpdate) -> Bool {
-        TurnPollPolicy.needsReconcile(update)
-    }
-
     func emit(sessionId: String, kind: String, text: String, messageId: String? = nil) {
         emitter.emit(sessionId: sessionId, kind: kind, text: text, messageId: messageId)
-    }
-
-    func emitToolCall(
-        sessionId: String,
-        toolCallId: String,
-        title: String,
-        kind: String,
-        status: String,
-        isUpdate: Bool,
-        rawInput: [String: String],
-        contentText: String?
-    ) {
-        emitter.emitToolCall(
-            sessionId: sessionId,
-            toolCallId: toolCallId,
-            title: title,
-            kind: kind,
-            status: status,
-            isUpdate: isUpdate,
-            rawInput: rawInput,
-            contentText: contentText
-        )
-    }
-
-    func emitImageBlock(sessionId: String, dataBase64: String, mimeType: String, messageId: String?) {
-        emitter.emitImageBlock(sessionId: sessionId, dataBase64: dataBase64, mimeType: mimeType, messageId: messageId)
     }
 
     private func finishPermissionDeadlineTurn(

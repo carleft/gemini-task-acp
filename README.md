@@ -91,7 +91,7 @@ This is a local integration, not an API proxy: `Gemini.app` still manages its ow
 | `gemini-task-acp doctor [--json]` | Strictly read-only readiness check (never prompts or writes) |
 | `gemini-task-acp help` / `--version` | Print usage or version (`<command> --help` for subcommand help) |
 
-For environment overrides (`GEMINI_TASK_ACP_DELETE_ON_CLOSE`, `GEMINI_TASK_ACP_AUTO_WAKE`), `T3CODE_HOME`/`T3_PORT`, and POSIX locale settings (default English, `LANG=zh_CN.UTF-8` for Simplified Chinese), see [`docs/configuration.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/configuration.md).
+For environment overrides (`GEMINI_TASK_ACP_DELETE_ON_CLOSE`, `GEMINI_TASK_ACP_AUTO_WAKE`), `T3CODE_HOME`/`T3_PORT`, and POSIX locale settings (default English, `LANG=zh_CN.UTF-8` for Simplified Chinese), see [`docs/configuration.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/configuration.md). Runtime settings resolve **environment variables → `~/.config/gemini-task-acp/config.json` → built-in defaults**. Some adapters derive local session titles from prompts and may land verified generated images or artifacts under `<stateDir>/media/` and `<stateDir>/artifacts/` (inline input images use temporary `<stateDir>/tmp-input/`; paths are configurable).
 
 <a id="troubleshooting"></a>
 ## Troubleshooting
@@ -113,6 +113,6 @@ More fixes (stuck replies, `last-turn.log`, `bugreport`, custom T3 signing, disp
 - Contributing, local builds, CI, and signing: [`CONTRIBUTING.md`](https://github.com/carleft/gemini-task-acp/blob/main/CONTRIBUTING.md) · [`docs/ci.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/ci.md)
 - Project docs: [`docs/README.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/README.md) · [`CHANGELOG.md`](https://github.com/carleft/gemini-task-acp/blob/main/CHANGELOG.md) · [`SECURITY.md`](https://github.com/carleft/gemini-task-acp/blob/main/SECURITY.md) · [`SUPPORT.md`](https://github.com/carleft/gemini-task-acp/blob/main/SUPPORT.md)
 
-Hit a snag? [Open an issue](https://github.com/carleft/gemini-task-acp/issues) with your client version, macOS version, and a redacted `doctor` result (never share chat contents or Keychain data). If it helps, a GitHub star helps others find it.
+Hit a snag? [Open an issue](https://github.com/carleft/gemini-task-acp/issues) with your client version, macOS version, and a redacted `doctor` result (never share chat contents or Keychain data). `gemini-task-acp bugreport` bundles metadata and local paths for maintainers—review it before sharing outside your machine. If it helps, a GitHub star helps others find it.
 
 Source-available under [MITNC-1.0](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE) (`Copyright (c) 2026 Carl Zuo`)—MIT-style rights for everyone except Anthropic, PBC, its affiliates, and its products/agents (including Claude); not an OSI-approved open-source license.

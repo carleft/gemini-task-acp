@@ -1817,24 +1817,10 @@ final class AcpSessionServer {
         }
     }
 
-    private func applyAdapter(_ adapter: ClientAdapter) {
-        lock.lock()
-        self.adapter = adapter
-        lock.unlock()
-    }
-
     func currentAdapter() -> ClientAdapter {
         lock.lock()
         defer { lock.unlock() }
         return adapter
-    }
-
-    func isFolderlessSession(_ cwd: String) -> Bool {
-        currentAdapter().isFolderlessSession(
-            cwd: cwd,
-            environment: runtimeEnvironment,
-            home: NSHomeDirectory()
-        )
     }
 
     @discardableResult

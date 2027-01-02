@@ -312,8 +312,6 @@ struct TurnEventEmitter {
                     event: "acp_send",
                     fields: "kind=agent_message_chunk messageId=\(messageId) textLen=\(markdownText?.count ?? 0) mimeType=\(mimeType ?? "-") byteSize=\(byteSize) imageKey=\(imageKey) renderMode=\(renderMode) source=image"
                 )
-            case .permissionRequest:
-                break
             }
         }
     }

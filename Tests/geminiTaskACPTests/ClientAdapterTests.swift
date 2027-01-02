@@ -453,8 +453,8 @@ final class ClientAdapterTests {
             ClientAdapterRegistry.select(clientTitle: "Zed", clientName: "zed", environment: ["T3CODE_THREAD_ID": "thread-env", "T3CODE_HOME": "/tmp/t3"]).id,
             "generic"
         )
-        XCTAssertNil(ClientAdapterRegistry.upgradeIfNeeded(
-            currentID: "generic",
+        XCTAssertNil(ClientAdapterRegistry.sessionScopedAdapter(
+            processAdapterID: "generic",
             environment: ["T3CODE_THREAD_ID": "thread-env"],
             params: ["threadId": "thread-env"],
             prompt: "You are running in T3 Code.\n<t3_code_instructions>stay</t3_code_instructions>",
@@ -463,8 +463,8 @@ final class ClientAdapterTests {
             clientName: "zed"
         ))
         XCTAssertEqual(
-            ClientAdapterRegistry.upgradeIfNeeded(
-                currentID: "generic",
+            ClientAdapterRegistry.sessionScopedAdapter(
+                processAdapterID: "generic",
                 environment: [:],
                 params: [:],
                 prompt: "<t3_code_instructions>hi</t3_code_instructions>",

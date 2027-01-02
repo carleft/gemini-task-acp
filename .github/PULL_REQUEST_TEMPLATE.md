@@ -4,8 +4,10 @@
 
 ## Tests Run
 
-- [ ] `make test`
+- [ ] `make test` (includes uncommitted edits in your working tree)
+- [ ] `bash scripts/ci.sh` on macOS for **committed HEAD** (archive snapshot; same as CI)
 - [ ] `python3 scripts/render-packaging.py --self-test`
+- [ ] Live E2E on a Mac with `Gemini.app` when behavior/runtime changed (mock Node wrapper tests are not a substitute)
 - [ ] Other (please specify):
 
 ## Privacy & Safety Checklist

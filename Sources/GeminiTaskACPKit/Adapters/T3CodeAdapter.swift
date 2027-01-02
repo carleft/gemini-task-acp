@@ -166,10 +166,6 @@ final class T3CodeClientAdapter: ClientAdapter {
         "pull_request_linking",
     ]
 
-    private static let passthroughWrapperTags = [
-        "workspace_folders",
-    ]
-
     static func compactPrompt(_ text: String) -> String {
         prepareCompactDetailed(text).text
     }
@@ -626,10 +622,6 @@ final class T3CodeClientAdapter: ClientAdapter {
         return valid.count > 1 && userRequestCloseRange(in: text, innerStart: innerStart) == nil
     }
 
-    private static func countValidUserRequestCloses(in text: String, innerStart: String.Index) -> Int {
-        validUserRequestCloseRanges(in: text, innerStart: innerStart).count
-    }
-
     private static func validUserRequestCloseRanges(
         in text: String,
         innerStart: String.Index
@@ -674,25 +666,6 @@ final class T3CodeClientAdapter: ClientAdapter {
             return nil
         }
         if valid.count == 1 { return valid[0] }
-        return nil
-    }
-
-    private static func lastUserRequestCloseRange(in text: String) -> Range<String.Index>? {
-        let token = "</user_request>"
-        var searchEnd = text.endIndex
-        while searchEnd > text.startIndex {
-            guard let range = text.range(
-                of: token,
-                options: [.caseInsensitive, .backwards],
-                range: text.startIndex..<searchEnd
-            ) else {
-                return nil
-            }
-            if hasCleanTrailingBoundary(text, after: range.upperBound) {
-                return range
-            }
-            searchEnd = range.lowerBound
-        }
         return nil
     }
 

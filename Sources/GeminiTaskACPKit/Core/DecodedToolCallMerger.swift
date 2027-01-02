@@ -15,10 +15,6 @@ extension DecodedMediaSupport {
         "fb:\(sha256Hex16(Data(toolCallFallbackSeed(for: call).utf8)))"
     }
 
-    static func toolCallFallbackID(for call: DecodedToolCall) -> String {
-        "fallback:\(sha256Hex16(Data(toolCallFallbackSeed(for: call).utf8)))"
-    }
-
     enum SharedExecResolution: Equatable {
         case dropStub
         case fallback(disambiguator: String)
@@ -80,13 +76,6 @@ extension DecodedMediaSupport {
             return .dropStub
         }
         return .fallback(disambiguator: "")
-    }
-
-    static func isAmbiguousSharedExecStub(
-        _ call: DecodedToolCall,
-        existingOwners: [DecodedToolCall]
-    ) -> Bool {
-        resolveSharedExecEmptyCall(call, existingOwners: existingOwners) == .dropStub
     }
 
     static func compatibleToolCallNames(_ left: String, _ right: String) -> Bool {

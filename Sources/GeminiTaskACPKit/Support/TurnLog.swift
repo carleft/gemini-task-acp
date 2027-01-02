@@ -662,26 +662,6 @@ final class TurnLog {
         return slot.generation
     }
 
-    private func bindSharedLastTurnIdentity() {
-        guard let identity = statLastTurnIdentity(path: path) else {
-            lastTurnIdentity = nil
-            Self.sharedLastTurnGate.lock()
-            if var slot = Self.sharedLastTurnSlots[path], slot.generation == lastTurnGeneration {
-                slot.identity = nil
-                Self.sharedLastTurnSlots[path] = slot
-            }
-            Self.sharedLastTurnGate.unlock()
-            return
-        }
-        lastTurnIdentity = identity
-        Self.sharedLastTurnGate.lock()
-        if var slot = Self.sharedLastTurnSlots[path], slot.generation == lastTurnGeneration {
-            slot.identity = identity
-            Self.sharedLastTurnSlots[path] = slot
-        }
-        Self.sharedLastTurnGate.unlock()
-    }
-
     private func mayWriteLastTurn() -> Bool {
         if lastTurnPublishDisabled { return false }
         guard lastTurnGeneration > 0 else {

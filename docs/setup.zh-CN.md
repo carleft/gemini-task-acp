@@ -123,7 +123,7 @@ Zed、Neovim 与 JetBrains 使用同一个 `gemini-task-acp` 命令。在 Zed �
 <a id="more-troubleshooting"></a>
 ## 5. 其他排查
 
-- **回复卡住或为空：** 查看 `~/.config/gemini-task-acp/last-turn.log`（仅元数据）并运行 `gemini-task-acp doctor`；若钥匙串未授权，请在交互式终端重新运行 `gemini-task-acp setup`。提交 Issue 时，维护者可通过 `gemini-task-acp bugreport` 收集脱敏诊断包。
+- **回复卡住或为空：** 查看 `~/.config/gemini-task-acp/last-turn.log`（仅元数据）并运行 `gemini-task-acp doctor`；若钥匙串未授权，请在交互式终端重新运行 `gemini-task-acp setup`。提交 Issue 时可用 `gemini-task-acp bugreport` 生成诊断包（虽经脱敏仍可能含本机路径与元数据，对外分享前请先自查）。本地会话标题与 `media/`、`artifacts/` 等落地文件默认在状态目录下，配置优先级为环境变量 → `config.json` → 默认值（见 [`configuration.md`](configuration.md)）。
 - **自定义 T3 重新构建/更新后丢失辅助功能授权：** ad-hoc 签名的启动器会改变代码身份并使授权失效。请使用固定的 Apple Development 身份和唯一稳定的 identifier 为外部自定义 T3 启动器签名；参见 [CONTRIBUTING.md](../CONTRIBUTING.md#local-code-signing-reducing-keychain-prompts-on-rebuild)。
 - **锁屏、显示器休眠或未登录：** 解锁 Mac，保持显示器唤醒或在 [`configuration.md`](configuration.md) 中检查 `auto-wake`，并打开、登录 `Gemini.app`；运行 `gemini-task-acp doctor --json`。
 - **`Gemini.app` 界面语言不受支持：** 内置 AX 控件词表仅覆盖英文与简体中文（`zh-Hans`）。若使用其他界面语言，可仅对 `Gemini.app` 切换为英文：`defaults write com.google.GeminiMacOS AppleLanguages -array en`，随后重启 `Gemini.app`。

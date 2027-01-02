@@ -91,7 +91,7 @@ gemini-task-acp setup
 | `gemini-task-acp doctor [--json]` | 严格只读环境检查（绝不弹窗或写入） |
 | `gemini-task-acp help` / `--version` | 打印帮助或版本（子命令帮助用 `<command> --help`） |
 
-环境变量覆盖（`GEMINI_TASK_ACP_DELETE_ON_CLOSE`、`GEMINI_TASK_ACP_AUTO_WAKE`）、`T3CODE_HOME`/`T3_PORT` 以及 POSIX 语言设置（默认英文，`LANG=zh_CN.UTF-8` 切换简体中文）详见 [`docs/configuration.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/configuration.md)。
+环境变量覆盖（`GEMINI_TASK_ACP_DELETE_ON_CLOSE`、`GEMINI_TASK_ACP_AUTO_WAKE`）、`T3CODE_HOME`/`T3_PORT` 以及 POSIX 语言设置（默认英文，`LANG=zh_CN.UTF-8` 切换简体中文）详见 [`docs/configuration.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/configuration.md)。运行参数按 **环境变量 → `~/.config/gemini-task-acp/config.json` → 内置默认值** 解析。部分适配器会从提示词派生本地会话标题，并可能把已核实的生成图片或产物落到 `<stateDir>/media/` 与 `<stateDir>/artifacts/`（内联输入图片临时落到 `<stateDir>/tmp-input/`；路径可配置）。
 
 <a id="troubleshooting"></a>
 ## 排查
@@ -113,6 +113,6 @@ gemini-task-acp setup
 - 参与贡献、本地构建、CI 与签名：[`CONTRIBUTING.md`](https://github.com/carleft/gemini-task-acp/blob/main/CONTRIBUTING.md) · [`docs/ci.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/ci.md)
 - 文档索引：[`docs/README.md`](https://github.com/carleft/gemini-task-acp/blob/main/docs/README.md) · [`CHANGELOG.md`](https://github.com/carleft/gemini-task-acp/blob/main/CHANGELOG.md) · [`SECURITY.md`](https://github.com/carleft/gemini-task-acp/blob/main/SECURITY.md) · [`SUPPORT.md`](https://github.com/carleft/gemini-task-acp/blob/main/SUPPORT.md)
 
-遇到问题？欢迎携带客户端版本、macOS 版本与脱敏后的 `doctor` 结果提交 [Issue](https://github.com/carleft/gemini-task-acp/issues)（请勿分享对话内容或钥匙串数据）。如果对你有帮助，欢迎点 Star。
+遇到问题？欢迎携带客户端版本、macOS 版本与脱敏后的 `doctor` 结果提交 [Issue](https://github.com/carleft/gemini-task-acp/issues)（请勿分享对话内容或钥匙串数据）。`gemini-task-acp bugreport` 会打包元数据与本机路径供维护者排查，对外分享前请先自行审阅。如果对你有帮助，欢迎点 Star。
 
 源码可用，采用 [MITNC-1.0](https://github.com/carleft/gemini-task-acp/blob/main/LICENSE)（`Copyright (c) 2026 Carl Zuo`）：向除 Anthropic, PBC、其关联方及其产品/代理（包括 Claude）外的所有人授予类 MIT 权利，非 OSI 认证的开源许可证。

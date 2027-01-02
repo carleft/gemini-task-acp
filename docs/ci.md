@@ -6,7 +6,7 @@ Only owner-pushed default branch tips and owner-authored, same-repository PRs ta
 
 ## Reproduce a check
 
-Run `bash scripts/ci.sh` from a checkout on macOS with Xcode command line tools, Python 3 and Node 22+ with npm. Commit your edits first. The script tests an archive of **HEAD**, leaving the developer's build products alone. It uses a temporary HOME and build directory, clears inherited credentials and signing variables, and cleans up on exit. It never restarts a provider. The setup and uninstall tests use mock services.
+Run `bash scripts/ci.sh` from a checkout on macOS with Xcode command line tools, Python 3 and Node 22+ with npm. Commit your edits first. The script tests an archive of **HEAD**, leaving the developer's build products alone; **uncommitted working-tree edits are not included**—use `make test` while iterating locally. It uses a temporary HOME and build directory, clears inherited credentials and signing variables, and cleans up on exit. It never restarts a provider. The setup and uninstall tests use mock services; they do **not** replace live Gemini acceptance (see `CONTRIBUTING.md` for local E2E).
 
 1. `make test` runs the dependency DAG, design guards, Swift suites and ACP mock tests once.
 2. The packaging self-test and Node setup and uninstall tests check the wrappers.

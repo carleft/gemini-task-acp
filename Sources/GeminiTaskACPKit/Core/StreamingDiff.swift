@@ -81,7 +81,6 @@ struct ThoughtStream: Equatable {
     private var lastEmittedID = ""
     private var hasRealStep = false
     private var emittedPlaceholder = false
-    private var hasEmittedAny = false
     private var emittedLineSet: Set<String> = []
 
     init(idPrefix: String = "thought", dedupAcrossTurn: Bool = false) {
@@ -142,7 +141,6 @@ struct ThoughtStream: Equatable {
                             fullLine: line
                         )
                     )
-                    hasEmittedAny = true
                     if dedupAcrossTurn { emittedLineSet.insert(line) }
                     extendedPrior = true
                     hasRealStep = true
@@ -156,7 +154,6 @@ struct ThoughtStream: Equatable {
                     fullLine: line
                 )
             )
-            hasEmittedAny = true
             if dedupAcrossTurn { emittedLineSet.insert(line) }
             if !Self.isPlaceholder(line) { hasRealStep = true }
         }
