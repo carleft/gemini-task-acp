@@ -2844,14 +2844,14 @@ private extension AcpServerTests {
                 break
             case .busyThenProgress:
                 if confirmations == 1 && !confirming && !advanced {
-                    Thread.sleep(forTimeInterval: 0.18)
+                    Thread.sleep(forTimeInterval: 0.3)
                     advanced = true
                 }
                 if advanced { snapshot.markdown = "advanced" }
                 if confirming && confirmations <= 2 { result = .transientError("busy") }
             case .completeAtExpiry:
                 // Let calmSince form on read 2, then cross the deadline on the ready read.
-                if reads == 3 { Thread.sleep(forTimeInterval: 0.18) }
+                if reads == 3 { Thread.sleep(forTimeInterval: 0.3) }
             case .confirmationHardFailure:
                 if confirming { result = .hardFailure("fixture") }
             case .confirmationBusy, .confirmationBusyOnce:
@@ -2937,9 +2937,9 @@ private extension AcpServerTests {
         let stallTimeout: String = {
             switch freeze {
             case .shortSettle, .consentReady: return "0.001"
-            case .completeAtExpiry, .busyThenProgress: return "0.12"
-            case .confirmationBusyOnce: return "0.12"
-            default: return "0.12"
+            case .completeAtExpiry, .busyThenProgress: return "0.25"
+            case .confirmationBusyOnce: return "0.25"
+            default: return "0.25"
             }
         }()
         let harness = try PipeServerHarness(stateDir: root, environment: [
