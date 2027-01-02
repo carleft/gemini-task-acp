@@ -7,6 +7,12 @@ enum GeneratedImageMediaStore {
     private static var turnProtectedPaths: Set<String> = []
     private static var turnProtectionActive = false
 
+    static func beginTurnProtection() {
+        protectLock.lock()
+        turnProtectionActive = true
+        protectLock.unlock()
+    }
+
     static func protectForActiveTurn(_ path: String) {
         let normalized = BridgeLogStore.normalizedPath(path)
         guard !normalized.isEmpty else { return }
@@ -96,7 +102,7 @@ enum GeneratedImageMediaStore {
                 maxBytes: DecodedMediaSupport.maxImageBytes,
                 requireSingleLink: true
             ), match.data == data {
-                protectForActiveTurn(path)
+                registerPublishedPathIfTurnActive(path)
                 touchPublishedFile(dirFD: dirFD, name: name)
                 prune(in: dir, keep: DecodedMediaSupport.maxMediaFiles)
                 return path
@@ -127,7 +133,7 @@ enum GeneratedImageMediaStore {
                 maxBytes: DecodedMediaSupport.maxImageBytes,
                 requireSingleLink: true
             ), match.data == data {
-                protectForActiveTurn(path)
+                registerPublishedPathIfTurnActive(path)
                 touchPublishedFile(dirFD: dirFD, name: name)
                 prune(in: dir, keep: DecodedMediaSupport.maxMediaFiles)
                 return path

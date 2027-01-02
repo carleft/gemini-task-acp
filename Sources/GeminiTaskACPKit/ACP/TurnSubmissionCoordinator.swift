@@ -176,6 +176,7 @@ struct TurnSubmissionCoordinator {
                 fields: sendFields
             )
             host.recordTurnChatUUID(sessionId: stored.sessionId, chatUUID: chatUUID)
+            host.snapshotIsolationBaseline(sessionId: stored.sessionId, chatUUID: chatUUID)
         } catch {
             let sendMs = max(0, Int((Date().timeIntervalSince(sendStarted) * 1000).rounded()))
             let driverError = error as? DriverError
@@ -267,6 +268,7 @@ struct TurnSubmissionCoordinator {
             let maybeSent = isMaybeSent ? 1 : 0
             let errorData: [String: Any]?
             if isMaybeSent {
+                host.snapshotIsolationBaseline(sessionId: stored.sessionId, chatUUID: stored.chatUUID)
                 var data: [String: Any] = ["code": "MAYBE_SENT", "maybeSent": true]
                 if outputClosed {
                     data["transportClosed"] = true

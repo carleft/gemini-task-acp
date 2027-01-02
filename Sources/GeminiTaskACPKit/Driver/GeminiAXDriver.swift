@@ -286,6 +286,24 @@ final class LiveGeminiAXDriver: AgentDriver {
         shouldCancel: (() -> Bool)?,
         lockTimeout: TimeInterval?
     ) -> ToolCardResolveResult {
+        resolveToolCard(
+            chatUUID: chatUUID,
+            allow: allow,
+            expected: expected,
+            shouldCancel: shouldCancel,
+            lockTimeout: lockTimeout,
+            allowBackupAlertDismiss: true
+        )
+    }
+
+    func resolveToolCard(
+        chatUUID: String?,
+        allow: Bool,
+        expected: ApprovalRequest?,
+        shouldCancel: (() -> Bool)?,
+        lockTimeout: TimeInterval?,
+        allowBackupAlertDismiss: Bool
+    ) -> ToolCardResolveResult {
         let actionField = expected?.allowActionField
         let semantics = expected?.actionSemantics.rawValue ?? ToolConsentActionSemantics.inTaskTool.rawValue
         if allow, expected?.isHostLevelConsent == true {
@@ -321,7 +339,13 @@ final class LiveGeminiAXDriver: AgentDriver {
                         actionSemantics: semantics
                     )
                 }
-                return resolveToolImpl(chatUUID: chatUUID, allow: allow, expected: expected, shouldCancel: shouldCancel)
+                return resolveToolImpl(
+                    chatUUID: chatUUID,
+                    allow: allow,
+                    expected: expected,
+                    shouldCancel: shouldCancel,
+                    allowBackupAlertDismiss: allowBackupAlertDismiss
+                )
             }
         } catch let error as DriverError {
             let reason: String

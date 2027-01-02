@@ -184,16 +184,20 @@ enum TurnIsolationCoordinator {
         driver: AgentDriver,
         chatUUID: String,
         kind: UnsettledTurnKind,
-        now: TimeInterval = Date().timeIntervalSince1970
+        now: TimeInterval = Date().timeIntervalSince1970,
+        prefetchedBaseline: StopTurnBaseline? = nil,
+        allowDriverQuery: Bool = true
     ) -> UnsettledTurnMarker {
         let trimmed = chatUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseline = driver.unsettledTurnBaseline(chatUUID: trimmed)
+        let baseline = prefetchedBaseline ?? (allowDriverQuery ? driver.unsettledTurnBaseline(chatUUID: trimmed) : nil)
         let (device, inode): (UInt64, UInt64)
         if let baseline, baseline.storeDevice != 0 || baseline.storeInode != 0 {
             device = baseline.storeDevice
             inode = baseline.storeInode
-        } else {
+        } else if allowDriverQuery {
             (device, inode) = driver.storeIdentity(forChatUUID: trimmed) ?? (0, 0)
+        } else {
+            (device, inode) = (0, 0)
         }
         return UnsettledTurnMarker(
             chatUUID: trimmed,

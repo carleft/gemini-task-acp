@@ -554,7 +554,8 @@ struct TurnPermissionFlow {
                     approval: approval,
                     control: control,
                     turnDeadline: turnDeadline,
-                    policy: approvalClick.policy
+                    policy: approvalClick.policy,
+                    allowBackupAlertDismiss: approvalClick.backupAlertDismissals < ApprovalClickCoordinator.maxBackupAlertDismissals
                 )
                 if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
                     approvalClick.clearRetry()
@@ -871,7 +872,8 @@ struct TurnPermissionFlow {
             approval: approval,
             control: control,
             turnDeadline: turnDeadline,
-            policy: approvalClick.policy
+            policy: approvalClick.policy,
+            allowBackupAlertDismiss: approvalClick.backupAlertDismissals < ApprovalClickCoordinator.maxBackupAlertDismissals
         )
         if (transport.outputClosed || control.isOutputClosed()), let finishDeliveryClosed {
             approvalClick.clearRetry()
@@ -1288,7 +1290,8 @@ struct TurnPermissionFlow {
         approval: ApprovalRequest,
         control: TurnControl,
         turnDeadline: Date?,
-        policy: ApprovalClickRetryPolicy
+        policy: ApprovalClickRetryPolicy,
+        allowBackupAlertDismiss: Bool = true
     ) -> ClickToolCardOutcome {
         let attempts = max(1, policy.intraRoundAttempts)
         var last = ToolCardResolveResult.failure("card-not-found")
@@ -1341,7 +1344,8 @@ struct TurnPermissionFlow {
                 allow: allow,
                 expected: approval,
                 shouldCancel: shouldCancel,
-                lockTimeout: remainingLockTimeout
+                lockTimeout: remainingLockTimeout,
+                allowBackupAlertDismiss: allowBackupAlertDismiss
             )
             if resolve.reason == "ax-lock-cancelled" {
                 if control.isCancelled() { return .resolved(.failure("cancelled")) }

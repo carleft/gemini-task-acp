@@ -435,14 +435,14 @@ struct ApprovalClickCoordinator {
         allow: Bool,
         now: TimeInterval
     ) -> ApprovalClickPollAction {
-        backupAlertDismissals += 1
-        if backupAlertDismissals > Self.maxBackupAlertDismissals {
+        if backupAlertDismissals >= Self.maxBackupAlertDismissals {
             lastFailureReason = "backup-alert-stuck"
             retry = nil
             return .failTurn(
                 message: "backup failure alert kept reappearing in Gemini.app after \(Self.maxBackupAlertDismissals) continue attempt(s); try handling it manually in Gemini.app"
             )
         }
+        backupAlertDismissals += 1
         let delay = policy.pollBackoff == 0 ? 0 : Self.backupAlertRetryDelay
         let nextAt = now + delay
         lastFailureReason = "backup-alert-dismissed"

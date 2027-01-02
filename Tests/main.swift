@@ -101,6 +101,7 @@ let suites: [(name: String, run: () throws -> Void)] = [
     ("P13Remediation", { try P13RemediationTests().runAll() }),
     ("P14Remediation", { try P14RemediationTests().runAll() }),
     ("TransportWrite", { try TransportWriteTests().runAll() }),
+    ("V060Blocker", { try V060BlockerTests().runAll() }),
 ]
 
 private func writeStderr(_ text: String) {
